@@ -404,6 +404,7 @@ function setupAppMenu() {
       submenu: [
         { label: 'Toggle Sidebar', accelerator: 'Command+B', click: () => sendCommand('toggle-sidebar') },
         { label: 'Toggle Git Changes', accelerator: 'Command+\\', click: () => sendCommand('toggle-changes') },
+        { label: 'Toggle Immersive Mode', accelerator: 'Command+Shift+F', click: () => sendCommand('toggle-immersive') },
         { type: 'separator' },
         { role: 'reload' },
         { role: 'forceReload' },

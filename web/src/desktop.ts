@@ -6,7 +6,8 @@ export type DesktopCommand =
   | 'new-thread'
   | 'command-palette'
   | 'toggle-sidebar'
-  | 'toggle-changes';
+  | 'toggle-changes'
+  | 'toggle-immersive';
 
 export interface SuperspaceDesktopBridge {
   readonly platform: 'macos';

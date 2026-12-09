@@ -60,6 +60,7 @@ export function Construct(props: ConstructProps) {
   const [viewport, setViewport] = createSignal({ w: window.innerWidth, h: window.innerHeight });
   const [sidebarOpen, setSidebarOpen] = createSignal(typeof window === 'undefined' ? true : window.innerWidth >= 768);
   const [changesToggleSeq, setChangesToggleSeq] = createSignal(0);
+  const [immersiveToggleSeq, setImmersiveToggleSeq] = createSignal(0);
   const [missionSnap, setMissionSnap] = createSignal<MissionSnapshot>({ tasks: [], cohorts: [], alerts: [] });
   const [widgetList, setWidgetList] = createSignal<WidgetManifest[]>([]);
   const [widgetProjections, setWidgetProjections] = createSignal<Record<string, WidgetProjection>>({});
@@ -485,6 +486,11 @@ export function Construct(props: ConstructProps) {
         setChangesToggleSeq((n) => n + 1);
         return;
       }
+      if (mod && e.shiftKey && e.key.toLowerCase() === 'f' && summonMode() === 'closed' && !settingsOpen()) {
+        e.preventDefault();
+        setImmersiveToggleSeq((n) => n + 1);
+        return;
+      }
       if (mod && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         jumpNextWaiting();
@@ -517,6 +523,10 @@ export function Construct(props: ConstructProps) {
       } else if (cmd === 'toggle-changes') {
         if (inForeignFrame) return;
         setChangesToggleSeq((n) => n + 1);
+      } else if (cmd === 'toggle-immersive') {
+        setSettingsOpen(false);
+        setSummonMode('closed');
+        setImmersiveToggleSeq((n) => n + 1);
       }
     });
     window.addEventListener('resize', onResize);
@@ -562,6 +572,7 @@ export function Construct(props: ConstructProps) {
             sidebarOpen={sidebarOpen()}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
             changesToggleSeq={changesToggleSeq()}
+            immersiveToggleSeq={immersiveToggleSeq()}
             onSelect={(id) => {
               setSelectedId(id);
               setSelectionSeq((n) => n + 1);

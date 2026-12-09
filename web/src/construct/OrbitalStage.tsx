@@ -43,7 +43,15 @@ import {
 } from '../state/sessionTree.ts';
 import { backgroundStore } from '../theme.ts';
 import { clearTransientSlot, setTransientSlot, stageFocusStore } from '../state/stageFocus.ts';
+import {
+  enterImmersive,
+  exitImmersive,
+  handleImmersiveEscape,
+  immersiveStore,
+  pickImmersibleSlot,
+} from '../state/immersive.ts';
 import { closeTriage, openTriage, triageStore } from '../state/triage.ts';
+import { ImmersiveLayer } from './ImmersiveLayer.tsx';
 import { TriageQueue } from './TriageQueue.tsx';
 import {
   ArtifactGlyph,
@@ -125,6 +133,8 @@ export interface OrbitalStageProps {
   onToggleSidebar: () => void;
   /** Incremented by ⌘\ to toggle Git Changes via the exact same handler as the top-bar button. */
   changesToggleSeq?: number;
+  /** Incremented by ⌘⇧F to toggle Immersive Mode for the active artifact/surface. */
+  immersiveToggleSeq?: number;
   onSelect: (placementId: string) => void;
   onUpdateContent: (artifactId: string, content: string) => Promise<void>;
   onOpenSummon: (mode: 'search' | 'agent' | 'preview') => void;
@@ -175,6 +185,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
       if (e.key !== 'Escape') return;
       const tag = (document.activeElement as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (handleImmersiveEscape()) return;
       if (focusState().transientSlot) {
         clearTransientSlot();
       }
@@ -224,6 +235,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
       setEphemeralSessionId(undefined);
       setQuickFile(undefined);
       clearTransientSlot();
+      exitImmersive();
       setMasterRatio(loadMasterRatio(sid));
       ensureSpaceExpandedLoaded(sid);
     },
@@ -584,6 +596,22 @@ export function OrbitalStage(props: OrbitalStageProps) {
       if (seq === 0 || seq === lastChangesToggleSeq) return;
       lastChangesToggleSeq = seq;
       handleToggleUtility('changes');
+    },
+  );
+
+  // Honor ⌘⇧F shortcut to enter/exit Immersive Mode on the active non-thread surface.
+  let lastImmersiveToggleSeq = 0;
+  createEffect(
+    () => props.immersiveToggleSeq ?? 0,
+    (seq) => {
+      if (seq === 0 || seq === lastImmersiveToggleSeq) return;
+      lastImmersiveToggleSeq = seq;
+      if (immersiveStore.get().slot) {
+        exitImmersive();
+        return;
+      }
+      const candidate = pickImmersibleSlot(solved().visible);
+      if (candidate) enterImmersive(candidate);
     },
   );
 
@@ -1239,6 +1267,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
               onUpdateContent={(artId, content) => props.onUpdateContent(artId, content)}
               onTogglePin={handleTogglePin}
               onPromoteSlot={handlePromoteSlot}
+              onImmerseSlot={(slot) => enterImmersive(slot)}
               onDismissSlot={handleDismissSlot}
               onExitTakeover={() => props.onMutateWorkspace?.({ mode: 'focus', showRail: true, slots: [], title: null })}
               onSendIntent={props.onSendIntent}
@@ -1249,6 +1278,24 @@ export function OrbitalStage(props: OrbitalStageProps) {
         </div>
         </Show>
       </div>
+
+      {/* Full-Bleed Immersive Artifact Mode + Auto-Receding Floating HUD */}
+      <ImmersiveLayer
+        artifacts={stageArtifacts()}
+        sessions={props.sessions}
+        now={props.now}
+        missionCtx={props.missionCtx}
+        widgetCtx={props.widgetCtx}
+        fallbackSessionId={diffSessionId()}
+        targetSessionId={props.targetSessionId}
+        targetSessionTitle={props.targetSessionTitle}
+        waitingCount={railTree().waiting.length}
+        onSelectSession={focusSession}
+        onOpenCompanionSession={handleOpenCompanionSession}
+        onUpdateContent={(artId, content) => props.onUpdateContent(artId, content)}
+        onSendIntent={props.onSendIntent}
+        onOpenNewAgent={() => props.onOpenSummon('agent')}
+      />
     </div>
   );
 }

@@ -28,6 +28,7 @@ import {
   GlobeIcon,
   LayersIcon,
   ListIcon,
+  MaximizeIcon,
   MinimizeIcon,
   PinIcon,
   SparklesIcon,
@@ -153,6 +154,7 @@ export interface DeclarativeStageProps {
   onMasterRatioChange?: (ratio: number, committed: boolean) => void;
   onTogglePin?: (slotId: string) => void;
   onPromoteSlot?: (slotId: string) => void;
+  onImmerseSlot?: (slot: WorkspaceSlot) => void;
   onSelectSession: (sessionId: string) => void;
   /** Opens a companion session (e.g. a newly started Second Opinion) beside the active thread on desktop, or navigates on phone. */
   onOpenCompanionSession?: (sessionId: string) => void;
@@ -645,6 +647,19 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                     </div>
 
                     <div class="dstage-slot-actions">
+                      <Show when={slot().kind !== 'thread' && props.onImmerseSlot}>
+                        <button
+                          type="button"
+                          class="dstage-slot-action dstage-slot-immerse"
+                          title="Immerse — full-bleed background with floating HUD (⌘⇧F)"
+                          aria-label={`Immerse ${heading()}`}
+                          onClick={() => props.onImmerseSlot?.(slot())}
+                        >
+                          <MaximizeIcon size={11} />
+                          <span>Immerse</span>
+                        </button>
+                      </Show>
+
                       <Show when={isSecondary() && props.onTogglePin && slot().id !== 'quick-file'}>
                         <button
                           type="button"

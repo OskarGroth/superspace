@@ -1,0 +1,100 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { WorkspaceSlot } from '../shared/types.ts';
+import {
+  enterImmersive,
+  exitImmersive,
+  handleImmersiveEscape,
+  immersiveStore,
+  isImmersibleSlot,
+  pickImmersibleSlot,
+  setImmersiveHud,
+  setImmersiveQuiet,
+  toggleImmersiveHud,
+} from '../web/src/state/immersive.ts';
+
+const THREAD_SLOT: WorkspaceSlot = { id: 'primary', kind: 'thread', sessionId: 's1' };
+const ARTIFACT_SLOT: WorkspaceSlot = { id: 'art-1', kind: 'artifact', artifactId: 'a1', title: 'Architecture Visual' };
+const PREVIEW_SLOT: WorkspaceSlot = { id: 'prev-1', kind: 'preview', artifactId: 'p1', title: 'Localhost :3000' };
+const CHANGES_SLOT: WorkspaceSlot = { id: 'changes-1', kind: 'changes', sessionId: 's1' };
+
+describe('immersive artifact mode state', () => {
+  beforeEach(() => {
+    exitImmersive();
+  });
+
+  it('allows immersing non-thread slots and rejects thread or undefined slots', () => {
+    expect(isImmersibleSlot(undefined)).toBe(false);
+    expect(isImmersibleSlot(THREAD_SLOT)).toBe(false);
+    expect(isImmersibleSlot(ARTIFACT_SLOT)).toBe(true);
+    expect(isImmersibleSlot(PREVIEW_SLOT)).toBe(true);
+    expect(isImmersibleSlot(CHANGES_SLOT)).toBe(true);
+    expect(isImmersibleSlot({ id: 'w1', kind: 'widget', widgetId: 'w1' })).toBe(true);
+    expect(isImmersibleSlot({ id: 'm1', kind: 'mission' })).toBe(true);
+    expect(isImmersibleSlot({ id: 't1', kind: 'terminal', sessionId: 's1' })).toBe(true);
+  });
+
+  it('picks artifact/preview/widget slots over utility slots for ⌘⇧F', () => {
+    expect(pickImmersibleSlot([THREAD_SLOT])).toBeUndefined();
+    expect(pickImmersibleSlot([THREAD_SLOT, CHANGES_SLOT])).toEqual(CHANGES_SLOT);
+    expect(pickImmersibleSlot([THREAD_SLOT, CHANGES_SLOT, PREVIEW_SLOT])).toEqual(PREVIEW_SLOT);
+    expect(pickImmersibleSlot([THREAD_SLOT, ARTIFACT_SLOT, CHANGES_SLOT])).toEqual(ARTIFACT_SLOT);
+  });
+
+  it('enters collapsed & awake, expands/collapses cleanly, and auto-collapses when marked quiet', () => {
+    enterImmersive(THREAD_SLOT);
+    expect(immersiveStore.get().slot).toBeUndefined();
+
+    enterImmersive(ARTIFACT_SLOT);
+    expect(immersiveStore.get()).toEqual({
+      slot: ARTIFACT_SLOT,
+      hud: 'collapsed',
+      quiet: false,
+    });
+
+    toggleImmersiveHud();
+    expect(immersiveStore.get().hud).toBe('expanded');
+    expect(immersiveStore.get().quiet).toBe(false);
+
+    // Clicking back into the background artifact sets quiet=true and collapses expanded sheet.
+    setImmersiveQuiet(true);
+    expect(immersiveStore.get().hud).toBe('collapsed');
+    expect(immersiveStore.get().quiet).toBe(true);
+
+    // Expanding HUD wakes it from quiet state.
+    setImmersiveHud('expanded');
+    expect(immersiveStore.get().hud).toBe('expanded');
+    expect(immersiveStore.get().quiet).toBe(false);
+  });
+
+  it('cascades Escape: expanded sheet -> collapsed pill -> exit immersive', () => {
+    expect(handleImmersiveEscape()).toBe(false);
+
+    enterImmersive(PREVIEW_SLOT);
+    setImmersiveHud('expanded');
+
+    // First Escape collapses the conversation sheet back into the quiet pill.
+    expect(handleImmersiveEscape()).toBe(true);
+    expect(immersiveStore.get().slot).toEqual(PREVIEW_SLOT);
+    expect(immersiveStore.get().hud).toBe('collapsed');
+
+    // Second Escape exits Immersive Mode completely.
+    expect(handleImmersiveEscape()).toBe(true);
+    expect(immersiveStore.get().slot).toBeUndefined();
+
+    // Subsequent Escape is ignored so other handlers can run.
+    expect(handleImmersiveEscape()).toBe(false);
+  });
+
+  it('preserves CSS invariants (literal backdrop-filter, light theme, reduced motion, macOS inset, anti-spoof scrim)', () => {
+    const css = readFileSync(resolve('web/src/construct/immersive.css'), 'utf8');
+    const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(withoutComments).not.toMatch(/backdrop-filter:\s*var\(/);
+    expect(css).toContain('-webkit-backdrop-filter: blur(');
+    expect(css).toContain(":root[data-theme='light']");
+    expect(css).toContain('@media (prefers-reduced-motion: reduce)');
+    expect(css).toContain(":root[data-desktop='macos'] .immersive-topbar");
+    expect(css).toContain('.immersive-approval-scrim');
+  });
+});
