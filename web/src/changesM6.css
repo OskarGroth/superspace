@@ -1,0 +1,509 @@
+/* Diff-first review, checkpoint timeline, worktree branch finish strip, and local commit bar.
+ * Canonical frameless open-canvas hairline styling (zero boxed cards around flow surfaces). */
+
+.changes-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.changes-updated-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 0.5px solid color-mix(in srgb, var(--amber, #d99b43) 45%, transparent);
+  background: color-mix(in srgb, var(--amber, #d99b43) 14%, transparent);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.changes-updated-chip:hover {
+  background: color-mix(in srgb, var(--amber, #d99b43) 22%, transparent);
+}
+
+.checkpoint-bar,
+.finish-strip,
+.commit-bar,
+.changes-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 14px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  border-bottom: 0.5px solid var(--line);
+}
+
+.commit-bar,
+.changes-toolbar {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.checkpoint-bar-row,
+.finish-strip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.checkpoint-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.checkpoint-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background 0.15s, color 0.15s;
+}
+
+.checkpoint-pill:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.checkpoint-pill.on {
+  background: var(--text);
+  color: var(--bg);
+}
+
+.checkpoint-pill.on .checkpoint-tag,
+.checkpoint-pill.on .checkpoint-meta {
+  background: color-mix(in srgb, var(--bg) 18%, transparent);
+  color: var(--bg);
+}
+
+.checkpoint-pill.on .diffstat .add,
+.checkpoint-pill.on .diffstat .del {
+  color: inherit;
+  opacity: 0.88;
+}
+
+.checkpoint-tag {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--pill);
+  color: var(--muted);
+}
+
+.checkpoint-meta {
+  font-size: 11.5px;
+  font-weight: 450;
+}
+
+.checkpoint-pill .diffstat {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.checkpoint-revert-btn {
+  flex-shrink: 0;
+}
+
+.checkpoint-confirm,
+.finish-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--line);
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.checkpoint-drift-warning {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #f0b35a;
+}
+
+:root[data-theme='light'] .checkpoint-drift-warning {
+  color: #925300;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .checkpoint-drift-warning {
+    color: #925300;
+  }
+}
+
+.checkpoint-confirm-actions,
+.finish-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.finish-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.finish-branch-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--text);
+  min-width: 0;
+}
+
+.finish-base-select {
+  height: 28px;
+  padding: 0 8px;
+  border: 0.5px solid var(--line);
+  border-radius: 8px;
+  background: var(--fill);
+  color: var(--text);
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 12px;
+}
+
+.finish-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.finish-reason {
+  line-height: 1.45;
+}
+
+.finish-commits {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 0.5px solid var(--line);
+}
+
+.finish-commit-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.finish-commit-oid {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.finish-commit-subject {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.finish-commit-age {
+  flex-shrink: 0;
+}
+
+.finish-confirm-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 220px;
+}
+
+.btn.revert-confirm {
+  background: var(--del-bg);
+  color: var(--del-fg);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--del-fg) 30%, transparent);
+}
+
+.btn.revert-confirm:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--del-fg) 18%, transparent);
+}
+
+.changes-notice,
+.changes-empty-state {
+  padding: 10px 14px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  border-bottom: 0.5px solid var(--line);
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.changes .card-error {
+  border-radius: 0;
+  box-shadow: none;
+  border-bottom: 0.5px solid var(--line);
+  margin: 0;
+  padding: 9px 14px;
+}
+
+.changes-tool-btn,
+.file-comment-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+
+.changes-tool-btn:hover,
+.file-comment-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.changes-tool-btn.on,
+.file-comment-btn.on {
+  background: var(--fill);
+  color: var(--text);
+}
+
+.changes-filter-input {
+  margin-left: auto;
+  min-width: 140px;
+  max-width: 240px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0.5px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.changes-filter-input::placeholder {
+  color: var(--muted);
+}
+
+.file-comment-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 14px 10px;
+  border-top: 0.5px solid var(--line);
+  background: transparent;
+}
+
+.file-comment-line-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.file-comment-line-pill {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-weight: 500;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+.file-comment-line-snippet {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.file-comment-line-clear {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.diff-line-selectable {
+  cursor: pointer;
+}
+
+.diff-line-selectable:hover {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.file-comment-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 54px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--line);
+  border-radius: 10px;
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  resize: vertical;
+}
+
+.file-comment-input::placeholder {
+  color: var(--muted);
+}
+
+.file-comment-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.diff-on-demand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+}
+
+.diff-tier-note {
+  padding: 10px 14px;
+}
+
+.commit-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+
+.commit-input:focus,
+.commit-input:focus-visible {
+  box-shadow: none;
+  outline: none;
+}
+
+.commit-bar:focus-within {
+  box-shadow: inset 0 -1.5px 0 var(--accent);
+}
+
+.commit-input::placeholder {
+  color: var(--muted);
+}
+
+@media (max-width: 700px) {
+  .checkpoint-confirm,
+  .finish-confirm {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .changes-filter-input {
+    margin-left: 0;
+    width: 100%;
+    max-width: none;
+  }
+}
+
+/* 44px touch targets on phones & coarse touch devices */
+@media (pointer: coarse) {
+  .checkpoint-pill,
+  .changes-tool-btn,
+  .file-comment-btn,
+  .changes-updated-chip,
+  .changes-refresh-btn,
+  .finish-base-select,
+  .changes-filter-input,
+  .finish-strip .btn,
+  .finish-strip .link,
+  .checkpoint-confirm .btn,
+  .checkpoint-confirm .link,
+  .checkpoint-revert-btn,
+  .file-comment-actions .btn,
+  .file-comment-actions .link,
+  .commit-bar .btn,
+  .diff-on-demand .btn,
+  .changed-file > .collapsible-bar > .collapsible-head,
+  .changed-file > .collapsible-head {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .commit-input {
+    min-height: 44px;
+  }
+}
+
+.is-phone .checkpoint-pill,
+.is-phone .changes-tool-btn,
+.is-phone .file-comment-btn,
+.is-phone .changes-updated-chip,
+.is-phone .changes-refresh-btn,
+.is-phone .finish-base-select,
+.is-phone .changes-filter-input,
+.is-phone .finish-strip .btn,
+.is-phone .finish-strip .link,
+.is-phone .checkpoint-confirm .btn,
+.is-phone .checkpoint-confirm .link,
+.is-phone .checkpoint-revert-btn,
+.is-phone .file-comment-actions .btn,
+.is-phone .file-comment-actions .link,
+.is-phone .commit-bar .btn,
+.is-phone .diff-on-demand .btn,
+.is-phone .changed-file > .collapsible-bar > .collapsible-head,
+.is-phone .changed-file > .collapsible-head {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.is-phone .commit-input {
+  min-height: 44px;
+}

@@ -1,0 +1,68 @@
+{
+  "name": "superspace",
+  "private": true,
+  "version": "0.1.0",
+  "description": "The space for superintelligence — an open-source, local-first post-AI agentic workspace.",
+  "license": "MIT",
+  "homepage": "https://superspace.sh",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OskarGroth/superspace.git"
+  },
+  "bugs": {
+    "url": "https://github.com/OskarGroth/superspace/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "dev": "node server/main.ts --dev",
+    "build": "vite build",
+    "start": "vite build && node server/main.ts",
+    "demo": "node tools/demo.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "contract": "node tools/contract.ts",
+    "lint": "oxlint -c .oxlintrc.json --deny-warnings web/src",
+    "desktop:dev": "npm --prefix desktop run dev",
+    "desktop:build": "npm --prefix desktop run build",
+    "site:dev": "vite --config site/vite.config.ts",
+    "site:build": "vite build --config site/vite.config.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.319",
+    "@solidjs/signals": "2.0.0-rc.15",
+    "@solidjs/web": "2.0.0-rc.15",
+    "@tanstack/virtual-core": "3.19.6",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "diff": "^9.0.0",
+    "parse5": "7.3.0",
+    "rehype-sanitize": "6.0.0",
+    "rehype-stringify": "10.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "11.0.0",
+    "remark-rehype": "11.1.2",
+    "shiki": "^4.5.0",
+    "solid-js": "2.0.0-rc.15",
+    "unified": "11.0.5",
+    "unist-util-visit": "5.1.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.0-next.50",
+    "@types/hast": "3.0.5",
+    "@types/node": "^26.6.5",
+    "eslint-plugin-solid": "0.18.1",
+    "oxlint": "1.89.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.4",
+    "vitest": "^5.0.5"
+  },
+  "overrides": {
+    "@solidjs/signals": "2.0.0-rc.15",
+    "@solidjs/compiler": "2.0.0-rc.15",
+    "@solidjs/babel-plugin": "2.0.0-rc.15"
+  }
+}

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Superspace</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: radial-gradient(circle at 50% 35%, #161926 0%, #09090b 72%);
+        color: #f4f4f6;
+        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+        overflow: hidden;
+      }
+      .drag-bar {
+        position: fixed;
+        inset: 0 0 auto 0;
+        height: 44px;
+        -webkit-app-region: drag;
+      }
+      main {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 32px;
+        text-align: center;
+        gap: 14px;
+      }
+      .mark {
+        width: 44px;
+        height: 44px;
+        border-radius: 50%;
+        border: 1.5px solid rgba(255, 255, 255, 0.24);
+        display: grid;
+        place-items: center;
+        margin-bottom: 4px;
+      }
+      .mark::after {
+        content: '';
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #f59e0b;
+        box-shadow: 0 0 18px rgba(245, 158, 11, 0.55);
+      }
+      h1 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 550;
+        letter-spacing: -0.02em;
+      }
+      p {
+        margin: 0;
+        max-width: 390px;
+        font-size: 14px;
+        line-height: 1.5;
+        color: rgba(244, 244, 246, 0.68);
+      }
+      .url {
+        font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+        font-size: 12px;
+        color: rgba(244, 244, 246, 0.48);
+      }
+      .actions {
+        display: flex;
+        gap: 10px;
+        margin-top: 8px;
+      }
+      button {
+        appearance: none;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(255, 255, 255, 0.06);
+        color: #f4f4f6;
+        border-radius: 999px;
+        padding: 8px 18px;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 140ms ease, border-color 140ms ease;
+      }
+      button:hover {
+        background: rgba(255, 255, 255, 0.12);
+        border-color: rgba(255, 255, 255, 0.24);
+      }
+      button.primary {
+        background: #f4f4f6;
+        color: #09090b;
+        border-color: transparent;
+      }
+      button.primary:hover {
+        background: #ffffff;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .status {
+        min-height: 18px;
+        font-size: 12px;
+        color: rgba(245, 158, 11, 0.9);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="drag-bar"></div>
+    <main>
+      <div class="mark" aria-hidden="true"></div>
+      <h1>Superspace Host Offline</h1>
+      <p>Waiting for your local Superspace host to respond. Start the background service or retry once it’s running.</p>
+      <div class="url" id="target-url"></div>
+      <div class="actions">
+        <button type="button" class="primary" id="start-btn">Start Host Service</button>
+        <button type="button" id="retry-btn">Retry</button>
+      </div>
+      <div class="status" id="status"></div>
+    </main>
+    <script>
+      const api = window.superspaceOffline;
+      const urlEl = document.getElementById('target-url');
+      const statusEl = document.getElementById('status');
+      const startBtn = document.getElementById('start-btn');
+      const retryBtn = document.getElementById('retry-btn');
+
+      if (api) {
+        urlEl.textContent = api.targetUrl || '';
+        if (!api.canStartService) {
+          startBtn.style.display = 'none';
+        }
+        startBtn.addEventListener('click', async () => {
+          startBtn.disabled = true;
+          statusEl.textContent = 'Starting dev.superspace.host…';
+          const res = await api.startHost();
+          if (!res?.ok) {
+            statusEl.textContent = res?.error || 'Could not start host service.';
+            startBtn.disabled = false;
+          }
+        });
+        retryBtn.addEventListener('click', async () => {
+          retryBtn.disabled = true;
+          statusEl.textContent = 'Checking host…';
+          const res = await api.retry();
+          if (!res?.ok) {
+            statusEl.textContent = 'Host still unreachable.';
+            retryBtn.disabled = false;
+          }
+        });
+      }
+    </script>
+  </body>
+</html>

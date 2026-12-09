@@ -1,0 +1,694 @@
+/* ---- Focus last, so no field's own resting shadow can hide it ---- */
+
+.folder:focus-visible,
+.filter:focus,
+.other:focus,
+.title-input:focus {
+  outline: none;
+  box-shadow: 0 0 0 0.5px var(--line), 0 0 0 3px var(--ring);
+}
+textarea.other {
+  padding: 10px 16px;
+}
+
+/* ---- Phone: one screen at a time (last, so it wins the cascade) ---- */
+
+@media (max-width: 700px) {
+  .app {
+    grid-template-columns: 1fr;
+  }
+  .app.has-selection .sidebar {
+    display: none;
+  }
+  .app:not(.has-selection) .main {
+    display: none;
+  }
+  .sidebar {
+    border-right: 0;
+    padding-top: env(safe-area-inset-top);
+  }
+  .main {
+    padding-top: env(safe-area-inset-top);
+  }
+  .back {
+    display: inline-block;
+  }
+  .conv-head {
+    padding: 16px 56px 10px;
+  }
+  .conv-head .back,
+  .new-session .back {
+    position: absolute;
+    left: 8px;
+    top: 18px;
+  }
+  .conv-title {
+    font-size: 22px;
+  }
+  .popover.conv-menu {
+    top: 12px;
+    right: 10px;
+  }
+  .row {
+    padding: 3px 14px;
+  }
+  .pending,
+  .composer {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .composer {
+    padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  }
+  .session {
+    padding: 9px 8px 9px 10px;
+  }
+  .new-session {
+    position: relative;
+    padding: 56px 14px 24px;
+  }
+  /* 16px stops iOS from zooming into inputs. */
+  textarea,
+  input,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+/* ---- Views ---- */
+
+.view-switch {
+  display: flex;
+  gap: 2px;
+  width: 100%;
+  order: 3;
+  margin-top: 8px;
+}
+.view-link {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.view-link:hover {
+  background: var(--hover);
+}
+.view-link.on {
+  background: var(--pill);
+  color: var(--text);
+}
+
+/* ---- Tasks ---- */
+
+.tasks-view {
+  height: 100%;
+  overflow-y: auto;
+  background: var(--bg);
+}
+.tasks-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  padding: 18px 24px 8px;
+}
+.tasks-head .view-switch {
+  width: auto;
+  order: 0;
+  margin: 0;
+}
+.board {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+  padding: 12px 24px 40px;
+  max-width: 1280px;
+}
+.board-column {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.board-column-name {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 4px 2px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.board-empty {
+  margin: 4px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.task-card {
+  background: var(--surface);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+.task-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 14px;
+}
+.task-card-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 15px;
+  line-height: 1.35;
+}
+.task-card-title .dot {
+  position: relative;
+  top: -2px;
+}
+.task-card-meta {
+  color: var(--muted);
+  font-size: 13px;
+}
+.task-card-now {
+  color: var(--text-2);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-card-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 0 14px 14px;
+}
+/* The open card's checklist: one quiet grey style, no accent and no strike-through. */
+.task-card .task {
+  color: var(--text-2);
+}
+.task-card .task.task-in_progress {
+  color: var(--text);
+}
+.task-card .task.task-completed {
+  color: var(--muted);
+  text-decoration: none;
+}
+.task-card .task .task-mark {
+  border-color: var(--muted);
+  background: none;
+}
+.task-card-outcome {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 6;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 700px) {
+  .board {
+    grid-template-columns: 1fr;
+    padding: 8px 14px 32px;
+    gap: 24px;
+  }
+  .tasks-head {
+    padding: 14px 16px 6px;
+    padding-top: calc(14px + env(safe-area-inset-top));
+  }
+}
+
+.backend-switch {
+  display: inline-flex;
+  align-self: flex-start;
+  width: fit-content;
+  gap: 2px;
+  padding: 3px;
+  margin-bottom: 14px;
+  border-radius: 999px;
+  background: var(--pill);
+}
+.backend-tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 5px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.backend-tab.on {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+.session-backend {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--pill);
+  flex-shrink: 0;
+}
+
+
+/* ---- Child lineage mark in Threads sidebar ---- */
+
+.session-child-mark {
+  color: var(--muted);
+  font-size: 12px;
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+
+/* ---- Post-AI Desk view ---- */
+
+.desk-view {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+}
+.desk-head {
+  gap: 12px;
+}
+.desk-new-btn {
+  margin-left: auto;
+}
+.desk-body {
+  flex: 1;
+  overflow-y: auto;
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 12px 24px 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.desk-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.desk-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px;
+}
+.desk-section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.desk-count-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--needs-you) 20%, transparent);
+  color: var(--text);
+}
+.desk-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Decision cards (Needs your call) */
+.desk-decision {
+  background: var(--surface);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.desk-decision-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.desk-decision-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.desk-decision-title {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 15px;
+  text-decoration: none;
+}
+.desk-decision-title:hover {
+  text-decoration: underline;
+}
+.desk-decision-cards .pending {
+  margin: 0;
+  padding: 0;
+}
+.desk-decision-cards .card {
+  box-shadow: 0 0 0 0.5px var(--line);
+  margin: 0;
+}
+.desk-decision-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.desk-decision-note {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+.pad-sm {
+  padding: 6px 0;
+}
+
+/* Orchestration family cards (Active work) */
+.desk-orch {
+  background: var(--surface);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.desk-orch-head {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 13px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.desk-orch-head:hover {
+  background: var(--hover);
+}
+.desk-orch-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.desk-orch-body .task {
+  color: var(--text-2);
+}
+.desk-orch-body .task.task-in_progress {
+  color: var(--text);
+}
+.desk-orch-body .task.task-completed {
+  color: var(--muted);
+  text-decoration: none;
+}
+.desk-orch-body .task .task-mark {
+  border-color: var(--muted);
+  background: none;
+}
+.desk-orch-title {
+  font-size: 15px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desk-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.desk-orch-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.desk-orch-stat {
+  font-size: 12px;
+  color: var(--muted);
+}
+.desk-orch-step {
+  padding: 0 16px 12px 42px;
+  font-size: 13px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desk-orch-body {
+  padding: 2px 16px 14px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.desk-orch-submeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.desk-children {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-left: 1.5px solid var(--line);
+  padding-left: 12px;
+}
+.desk-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 14px;
+}
+.desk-child:hover {
+  background: var(--hover);
+}
+.desk-child-title {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+.desk-child-note {
+  color: var(--muted);
+  font-size: 13px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desk-child-wait {
+  color: var(--text);
+  font-size: 12px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--needs-you) 20%, transparent);
+  flex-shrink: 0;
+}
+
+/* Ready to review outcomes */
+.desk-outcome {
+  background: var(--surface);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 13px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.desk-outcome-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.desk-outcome-title {
+  color: var(--text);
+  font-weight: 500;
+  font-size: 15px;
+  text-decoration: none;
+}
+.desk-outcome-title:hover {
+  text-decoration: underline;
+}
+.desk-outcome-head .when {
+  margin-left: auto;
+}
+.desk-outcome-text {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+}
+.desk-outcome-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+/* Quiet empty state */
+.desk-quiet {
+  background: var(--surface);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+  padding: 28px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.desk-quiet-title {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.desk-quiet p {
+  margin: 0;
+  font-size: 14px;
+  max-width: 420px;
+}
+
+/* ---- Sandboxed agent visual frames ---- */
+
+.markdown-segments {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sandbox-wrap {
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 0 0 0.5px var(--line), 0 6px 20px rgb(0 0 0 / 0.04);
+  overflow: hidden;
+}
+.sandbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-bottom: 0.5px solid var(--line);
+  background: var(--fill);
+  font-size: 12px;
+}
+.sandbox-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.sandbox-pill {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: 0 0 0 0.5px var(--line);
+  flex-shrink: 0;
+}
+.sandbox-title {
+  color: var(--text-2);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sandbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.sandbox-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: var(--surface);
+}
+.sandbox-source {
+  margin: 0;
+  border-radius: 0;
+  max-height: 360px;
+  overflow: auto;
+}
+.sandbox-placeholder {
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--fill);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+@media (max-width: 700px) {
+  .desk-body {
+    padding: 8px 14px 40px;
+    gap: 20px;
+  }
+  .desk-orch-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .desk-orch-main {
+    width: 100%;
+  }
+  .desk-orch-body {
+    padding: 2px 14px 14px 16px;
+  }
+  .desk-orch-step {
+    padding: 0 14px 12px 16px;
+  }
+  .desk-child-note {
+    display: none;
+  }
+}

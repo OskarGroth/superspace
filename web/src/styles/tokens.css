@@ -1,0 +1,156 @@
+/* Superspace's own look, lifted from the calm-surface prototype Oskar approved: one clean
+   solid background, the system font (SF Pro) at 17 px, quiet greys, white surfaces, capsule
+   controls, and apricot only for what needs you. The layout is the Claude app's.
+   Light or dark follows the system; ?theme=light|dark|system (remembered) forces one. */
+
+:root {
+  /* The calm-surface prototype's palette (claude/calm-surface ea3d941), as approved. */
+  --bg: #f5f5f7;
+  --sidebar: #f5f5f7;
+  --surface: #ffffff;
+  --text: #1d1d1f;
+  --text-2: #424245;
+  --muted: #6e6e73; /* Apple's secondary label: 4.9:1 on #f5f5f7 */
+  --faint: #c7c7cc;
+  --line: rgb(0 0 0 / 0.08);
+  --hover: rgb(0 0 0 / 0.045);
+  --selected: rgb(0 0 0 / 0.08);
+  --fill: rgb(0 0 0 / 0.045);
+  --code-bg: #ffffff;
+  --user-bg: rgb(0 0 0 / 0.055);
+  --pill: rgb(0 0 0 / 0.055);
+  --column: 720px;
+  --accent: #0071e3;
+  --warn: #d97706;
+  --needs-you: #ff9f5a; /* apricot: only for "needs you" */
+  --add-bg: rgb(52 199 89 / 0.13);
+  --add-fg: #1d7a37;
+  --del-bg: rgb(255 69 58 / 0.11);
+  --del-fg: #c0362c;
+  --error: #d70015;
+  --shadow: 0 0 0 0.5px var(--line), 0 10px 30px rgb(0 0 0 / 0.05);
+  --ring: color-mix(in srgb, var(--accent) 25%, transparent);
+  --window: 0 0 0 0.5px var(--line), 0 18px 50px rgb(0 0 0 / 0.07);
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  --bg: #111111;
+  --sidebar: #111111;
+  --surface: #1c1c1e;
+  --text: #f2f2f2;
+  --text-2: #c7c7c7;
+  --muted: #9a9a9a;
+  --faint: #4a4a4c;
+  --line: rgb(255 255 255 / 0.09);
+  --hover: rgb(255 255 255 / 0.07);
+  --selected: rgb(255 255 255 / 0.12);
+  --fill: rgb(255 255 255 / 0.07);
+  --code-bg: #1c1c1e;
+  --user-bg: rgb(255 255 255 / 0.08);
+  --pill: rgb(255 255 255 / 0.08);
+  --accent: #0a84ff;
+  --warn: #f59e0b;
+  --add-bg: rgb(48 209 88 / 0.15);
+  --add-fg: #6fdc8c;
+  --del-bg: rgb(255 69 58 / 0.15);
+  --del-fg: #ff8e86;
+  --error: #ff6961;
+  --shadow: 0 0 0 0.5px var(--line), 0 10px 30px rgb(0 0 0 / 0.3);
+  --window: 0 0 0 0.5px var(--line), 0 18px 50px rgb(0 0 0 / 0.35);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --bg: #111111;
+    --sidebar: #111111;
+    --surface: #1c1c1e;
+    --text: #f2f2f2;
+    --text-2: #c7c7c7;
+    --muted: #9a9a9a;
+    --faint: #4a4a4c;
+    --line: rgb(255 255 255 / 0.09);
+    --hover: rgb(255 255 255 / 0.07);
+    --selected: rgb(255 255 255 / 0.12);
+    --fill: rgb(255 255 255 / 0.07);
+    --code-bg: #1c1c1e;
+    --user-bg: rgb(255 255 255 / 0.08);
+    --pill: rgb(255 255 255 / 0.08);
+    --accent: #0a84ff;
+    --warn: #f59e0b;
+    --add-bg: rgb(48 209 88 / 0.15);
+    --add-fg: #6fdc8c;
+    --del-bg: rgb(255 69 58 / 0.15);
+    --del-fg: #ff8e86;
+    --error: #ff6961;
+    --shadow: 0 0 0 0.5px var(--line), 0 10px 30px rgb(0 0 0 / 0.3);
+    --window: 0 0 0 0.5px var(--line), 0 18px 50px rgb(0 0 0 / 0.35);
+    color-scheme: dark;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Focus and form controls in a quiet blue, never the system accent (which can be orange and
+   would read as apricot). */
+:root {
+  accent-color: var(--accent);
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+textarea:focus,
+textarea:focus-visible,
+input:focus,
+input:focus-visible,
+select:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 0.5px var(--line), 0 0 0 3px var(--ring);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 17px/1.45 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Helvetica Neue', system-ui, sans-serif;
+  letter-spacing: -0.01em;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+code,
+pre {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 12.5px;
+  letter-spacing: 0;
+}
+
+.muted {
+  color: var(--muted);
+}
+.small {
+  font-size: 13px;
+}
+.pad {
+  padding: 8px 12px;
+}
+

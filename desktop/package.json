@@ -1,0 +1,16 @@
+{
+  "name": "superspace-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Superspace macOS desktop app wrapping the local Solid 2 surface",
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "dev": "node generate-icon.mjs && electron .",
+    "icons": "node generate-icon.mjs",
+    "build": "node generate-icon.mjs && node build-app.mjs"
+  },
+  "devDependencies": {
+    "electron": "^45.6.2"
+  }
+}

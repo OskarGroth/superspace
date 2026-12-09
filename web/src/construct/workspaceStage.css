@@ -1,0 +1,1614 @@
+/* ============================================================================
+   Milestone 12B: Declarative Single-Plane Workspace Stage & Quiet Top-Bar HUD
+   Apple-quiet craft over deep obsidian:
+   - Strictly ONE non-overlapping plane (zero `position: fixed` overlays)
+   - Zero heavy chrome cages, zero mouse-chasing spotlights, zero neon rims
+   - Whisper hairlines (`0.5px`) and generous open breathing room
+   - Always literal `-webkit-backdrop-filter` / `backdrop-filter` values
+     (Vite 8 LightningCSS drops `backdrop-filter: var(...)`)
+   ============================================================================ */
+
+/* ============================================================================
+   1. Single-Plane Non-Overlapping Stage Layouts
+   ============================================================================ */
+
+.dstage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  background: transparent;
+  overflow: visible;
+}
+
+/* Focus: centered airy open column — zero box, zero border */
+.dstage-focus {
+  display: flex;
+  flex-direction: column;
+  max-width: 860px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+/* Split: clean 2-column grid honoring --master-ratio (or legacy --w1 / --w2 weights) */
+.dstage-split {
+  grid-template-columns: minmax(0, var(--w1, calc(var(--master-ratio, 56%) - 9px))) minmax(0, var(--w2, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+  gap: 18px;
+}
+
+.dstage-split.has-divider {
+  grid-template-columns: minmax(0, calc(var(--master-ratio, 56%) - 9px)) 12px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  column-gap: 3px;
+  row-gap: 18px;
+}
+
+.dstage-split.has-divider > .dstage-slot-0 {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.dstage-split.has-divider > .dstage-divider {
+  grid-column: 2;
+  grid-row: 1 / -1;
+}
+
+.dstage-split.has-divider > .dstage-slot-1 {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+/* Grid-2: balanced 2-column equal grid */
+.dstage-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+  gap: 18px;
+}
+
+/* Grid-3: hero left column spanning 2 rows + 2 stacked right slots (Review Cockpit) */
+.dstage-grid-3 {
+  grid-template-columns: minmax(0, calc(var(--master-ratio, 54%) - 8px)) minmax(0, 1fr);
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.dstage-grid-3 > .dstage-slot:first-child,
+.dstage-grid-3 > .dstage-slot-0 {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+}
+
+.dstage-grid-3 > .dstage-slot-1 {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.dstage-grid-3 > .dstage-slot-2 {
+  grid-column: 2;
+  grid-row: 2;
+}
+
+.dstage-grid-3.has-divider {
+  grid-template-columns: minmax(0, calc(var(--master-ratio, 56%) - 9px)) 12px minmax(0, 1fr);
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  column-gap: 3px;
+  row-gap: 16px;
+}
+
+.dstage-grid-3.has-divider > .dstage-slot-0 {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+}
+
+.dstage-grid-3.has-divider > .dstage-divider {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.dstage-grid-3.has-divider > .dstage-slot-1 {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+.dstage-grid-3.has-divider > .dstage-slot-2 {
+  grid-column: 3;
+  grid-row: 2;
+}
+
+/* Grid-4: clean 2x2 non-overlapping grid */
+.dstage-grid-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+/* Takeover: full-stage open presentation directly over the atmospheric backdrop */
+.dstage-takeover {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+/* Whisper-quiet draggable Master/Stack column divider */
+.dstage-divider {
+  position: relative;
+  z-index: 12;
+  width: 12px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.dstage-divider-track {
+  position: absolute;
+  top: 14px;
+  bottom: 14px;
+  width: 1px;
+  pointer-events: none;
+  background: rgb(255 255 255 / 0.14);
+  opacity: 0;
+  transition: background 140ms ease, opacity 160ms ease;
+}
+
+.dstage-divider-grip {
+  position: relative;
+  width: 2.5px;
+  height: 28px;
+  border-radius: 999px;
+  pointer-events: none;
+  background: rgb(255 255 255 / 0.36);
+  opacity: 0;
+  transition:
+    background 140ms ease,
+    opacity 160ms ease,
+    transform 140ms ease;
+}
+
+.dstage-divider:hover .dstage-divider-track,
+.dstage-divider:focus-visible .dstage-divider-track {
+  background: rgb(255 255 255 / 0.14);
+  opacity: 1;
+}
+
+.dstage-divider:hover .dstage-divider-grip,
+.dstage-divider:focus-visible .dstage-divider-grip {
+  background: rgb(255 255 255 / 0.52);
+  opacity: 0.95;
+}
+
+.dstage-divider.is-dragging .dstage-divider-track {
+  background: color-mix(in srgb, var(--accent, #8aa9ff) 38%, transparent);
+  opacity: 1;
+}
+
+.dstage-divider.is-dragging .dstage-divider-grip {
+  background: var(--accent, #8aa9ff);
+  opacity: 1;
+  transform: scaleX(1.35) scaleY(1.14);
+}
+
+/* Iframe resize shield strictly scoped inside .dstage (never position: fixed) */
+.dstage-resize-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  cursor: col-resize;
+  background: transparent;
+}
+
+.dstage.is-resizing {
+  user-select: none;
+}
+
+.dstage.is-resizing iframe {
+  pointer-events: none;
+}
+
+/* ============================================================================
+   2. Declarative Stage Slots — Open Canvas by Default, Framed Only for Viewports
+   ============================================================================ */
+
+.dstage-slot {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Open breathing room between Master/Stack columns without enclosing boxes */
+.dstage-split.has-divider > .dstage-slot-0,
+.dstage-grid-3.has-divider > .dstage-slot-0 {
+  padding-right: 10px;
+}
+
+.dstage-split.has-divider > .dstage-slot-1,
+.dstage-grid-3.has-divider > .dstage-slot-1,
+.dstage-grid-3.has-divider > .dstage-slot-2 {
+  padding-left: 10px;
+}
+
+/* Pure open whitespace separation for vertical stack & 2x2 regions (zero permanent pane seams) */
+.dstage-grid-3 > .dstage-slot-2,
+.dstage-grid-4 > .dstage-slot-2,
+.dstage-grid-4 > .dstage-slot-3 {
+  padding-top: 14px;
+}
+
+.dstage-grid-2 > .dstage-slot-1,
+.dstage-grid-4 > .dstage-slot-1,
+.dstage-grid-4 > .dstage-slot-3 {
+  padding-left: 18px;
+}
+
+/* Whisper-quiet frameless slot eyebrow (secondary slots & non-thread surfaces) */
+.dstage-slot-head {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 2px 4px 8px;
+  background: transparent;
+  border-bottom: none;
+}
+
+.dstage-focus > .dstage-slot > .dstage-slot-head,
+.dstage-takeover > .dstage-slot > .dstage-slot-head {
+  padding: 2px 4px 10px;
+}
+
+.dstage-takeover > .dstage-slot > .dstage-slot-head {
+  padding-right: 152px;
+}
+
+.dstage-slot-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dstage-slot-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--muted);
+  opacity: 0.78;
+}
+
+.dstage-slot-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.012em;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dstage-slot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dstage-slot-pin,
+.dstage-slot-action {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 0.5px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: -0.008em;
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.dstage-slot:hover .dstage-slot-pin,
+.dstage-slot:hover .dstage-slot-action,
+.dstage-slot:focus-within .dstage-slot-pin,
+.dstage-slot:focus-within .dstage-slot-action {
+  opacity: 0.88;
+}
+
+.dstage-slot-pin:hover,
+.dstage-slot-action:hover {
+  background: rgb(255 255 255 / 0.085);
+  border-color: rgb(255 255 255 / 0.08);
+  color: var(--text);
+  opacity: 1;
+}
+
+.dstage-slot-pin.is-pinned {
+  background: rgb(245 184 96 / 0.14);
+  border-color: rgb(245 184 96 / 0.28);
+  color: rgb(247 207 142);
+  opacity: 1;
+}
+
+.dstage-slot-pin.is-pinned:hover {
+  background: rgb(245 184 96 / 0.22);
+  border-color: rgb(245 184 96 / 0.38);
+  color: rgb(252 221 170);
+}
+
+.dstage-slot-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.7;
+  transition: background 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.dstage-slot:hover .dstage-slot-close,
+.dstage-slot:focus-within .dstage-slot-close {
+  opacity: 0.86;
+}
+
+.dstage-slot-close:hover {
+  background: rgb(255 255 255 / 0.09);
+  color: var(--text);
+  opacity: 1;
+}
+
+.dstage-slot-body {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: transparent;
+}
+
+/* Bounded viewport frame — strictly for foreign viewports (Terminal, Preview, Widget, Visual).
+   Crisp rounded translucent glass plane with its own neutral backdrop blur (never relies on SoftBoxMask). */
+.dstage-slot-body.is-viewport {
+  border-radius: 16px;
+  border: 0.5px solid rgb(255 255 255 / 0.08);
+  background: rgb(8 10 16 / 0.58);
+  -webkit-backdrop-filter: blur(28px);
+  backdrop-filter: blur(28px);
+  box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 0.06);
+}
+
+/* Chromeless sandboxed visual inside bounded viewport — no permanent dev toolbar */
+.dstage-slot-body.is-viewport .sandbox-wrap {
+  position: relative;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  margin: 0;
+  height: 100%;
+}
+
+.dstage-slot-body.is-viewport .sandbox-bar {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 6;
+  background: rgb(16 18 24 / 0.72);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  border: 0.5px solid rgb(255 255 255 / 0.1);
+  border-radius: 999px;
+  padding: 3px 9px;
+  min-height: 24px;
+  gap: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}
+
+.dstage-slot-body.is-viewport:hover .sandbox-bar,
+.dstage-slot-body.is-viewport:focus-within .sandbox-bar {
+  opacity: 0.92;
+  pointer-events: auto;
+}
+
+.dstage-slot-body.is-viewport .sandbox-label,
+.dstage-slot-body.is-viewport .sandbox-vp-group {
+  display: none;
+}
+
+/* Chromeless sandboxed widget inside bounded viewport — hover-only top-right glass pill when running */
+.dstage-slot-body.is-viewport .widget-pane {
+  position: relative;
+  background: transparent;
+  border: none;
+}
+
+.dstage-slot-body.is-viewport .widget-pane .widget-stage,
+.dstage-slot-body.is-viewport .widget-pane .widget-frame {
+  background: transparent;
+}
+
+.dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 6;
+  background: rgb(16 18 24 / 0.72);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  border: 0.5px solid rgb(255 255 255 / 0.1);
+  border-radius: 999px;
+  padding: 3px 8px;
+  min-height: 24px;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}
+
+.dstage-slot-body.is-viewport .widget-pane.is-running:hover .widget-bar,
+.dstage-slot-body.is-viewport .widget-pane.is-running:focus-within .widget-bar {
+  opacity: 0.92;
+  pointer-events: auto;
+}
+
+.dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar-left {
+  display: none;
+}
+
+.dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar-btn {
+  background: transparent;
+  box-shadow: none;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+
+.dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar-btn:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.1);
+}
+
+/* Host-owned intent confirmation pill docked cleanly inside .sandbox-wrap and .widget-pane */
+.intent-confirm-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border-top: 0.5px solid rgb(255 255 255 / 0.08);
+  background: rgb(16 18 24 / 0.84);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+  min-height: 40px;
+}
+
+.intent-confirm-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.intent-confirm-action {
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+  color: var(--text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.intent-confirm-detail {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.intent-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.intent-confirm-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  max-width: 240px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: none;
+  background: var(--text);
+  color: #0a0c10;
+  font-size: 12px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.intent-confirm-send:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.intent-confirm-send:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.intent-confirm-send:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.intent-confirm-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.intent-confirm-dismiss:hover {
+  background: rgb(255 255 255 / 0.1);
+  color: var(--text);
+}
+
+.intent-confirm-sent {
+  font-size: 12px;
+  font-weight: 480;
+  letter-spacing: -0.008em;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Open diff stream & mission board on obsidian — zero opaque header slabs */
+.dstage .changes,
+.dstage .changes-head,
+.dstage .mb-header {
+  background: transparent;
+}
+
+.dstage .changes-head,
+.dstage .mb-header {
+  padding-left: 4px;
+  padding-right: 4px;
+  border-bottom: 0.5px solid rgb(255 255 255 / 0.06);
+}
+
+.dstage-terminal-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* Open conversation ergonomics inside DeclarativeStage */
+.dstage .conversation.embedded {
+  flex: 1;
+  min-height: 0;
+  background: transparent;
+}
+
+.dstage .conversation.embedded .conv-head {
+  background: transparent;
+  border-bottom: none;
+  padding: 2px 10px 8px;
+  height: auto;
+  min-height: 32px;
+  gap: 8px;
+}
+
+.dstage-focus .conversation.embedded .conv-head {
+  padding: 0 4px 8px;
+}
+
+.dstage-focus .conversation.embedded .row,
+.dstage-focus .conversation.embedded .pending,
+.dstage-focus .conversation.embedded .composer {
+  max-width: 820px;
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.dstage .conversation.embedded .composer-box {
+  border-radius: 20px;
+  background: rgb(18 22 32 / 0.54);
+  -webkit-backdrop-filter: blur(32px) saturate(175%);
+  backdrop-filter: blur(32px) saturate(175%);
+  border: 0.5px solid rgb(255 255 255 / 0.12);
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 0.14),
+    0 12px 32px rgb(0 0 0 / 0.26);
+}
+
+/* Subtle top-right pill to exit takeover mode (strictly inside stage, never fixed) */
+.dstage-takeover-exit {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 0.5px solid rgb(255 255 255 / 0.14);
+  background: rgb(24 27 36 / 0.74);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.dstage-takeover-exit:hover {
+  background: rgb(36 40 52 / 0.86);
+  border-color: rgb(255 255 255 / 0.22);
+  color: var(--text);
+}
+
+/* Calm missing-target / empty slot placeholder */
+.dstage-slot-empty {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 28px 20px;
+  gap: 6px;
+}
+
+.dstage-slot-empty-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text-2);
+}
+
+.dstage-slot-empty-detail {
+  margin: 0;
+  max-width: 300px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* ============================================================================
+   3. Top-Bar WorkspaceBadge & Quiet Stage Popover
+   ============================================================================ */
+
+.ws-hud {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ws-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  max-width: 340px;
+  padding: 0 6px 0 11px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.055);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  border: 0.5px solid rgb(255 255 255 / 0.11);
+  color: var(--text-2);
+  font-size: 12px;
+  letter-spacing: -0.01em;
+}
+
+.ws-badge-title {
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 148px;
+}
+
+.ws-badge-prov {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.06);
+}
+
+.ws-badge-sep {
+  width: 0.5px;
+  height: 12px;
+  flex-shrink: 0;
+  background: rgb(255 255 255 / 0.12);
+}
+
+.ws-badge-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.ws-badge-btn:hover {
+  background: rgb(255 255 255 / 0.11);
+  color: var(--text);
+}
+
+.ws-stage-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ws-stage-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 0.5px solid rgb(255 255 255 / 0.09);
+  background: rgb(255 255 255 / 0.045);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.ws-stage-btn:hover,
+.ws-stage-btn.is-open {
+  background: rgb(255 255 255 / 0.1);
+  border-color: rgb(255 255 255 / 0.16);
+  color: var(--text);
+}
+
+.ws-caret {
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.ws-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 95;
+  min-width: 196px;
+  padding: 6px;
+  border-radius: 16px;
+  background: rgb(24 26 34 / 0.92);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  border: 0.5px solid rgb(255 255 255 / 0.13);
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 0.18),
+    0 18px 46px rgb(0 0 0 / 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: ws-popover-in 150ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes ws-popover-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.ws-popover-section {
+  padding: 5px 10px 3px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.ws-popover-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ws-popover-sep {
+  height: 0.5px;
+  margin: 5px 6px;
+  background: rgb(255 255 255 / 0.1);
+}
+
+.ws-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.ws-menu-item:hover {
+  background: rgb(255 255 255 / 0.09);
+  color: var(--text);
+}
+
+.ws-menu-item.is-active {
+  background: rgb(255 255 255 / 0.13);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.ws-menu-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  flex-shrink: 0;
+  opacity: 0.82;
+}
+
+.ws-menu-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.ws-menu-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--text);
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.ws-env-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  border: 0.5px solid rgb(255 255 255 / 0.24);
+}
+
+.ws-env-obsidian {
+  background: radial-gradient(circle at 35% 35%, #232630, #090a0e);
+}
+
+.ws-env-twilight {
+  background: radial-gradient(circle at 35% 35%, #4a4576, #141428);
+}
+
+.ws-env-midnight {
+  background: radial-gradient(circle at 35% 35%, #244a6b, #0a1524);
+}
+
+.ws-env-dawn {
+  background: radial-gradient(circle at 35% 35%, #8a6453, #24191e);
+}
+
+/* ============================================================================
+   3b. Whisper-Quiet Top-Bar Parked Slots Pill Strip (Milestone 13B)
+   ============================================================================ */
+
+.parked-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.parked-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.parked-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  max-width: 184px;
+  padding: 0 4px 0 9px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.05);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  border: 0.5px solid rgb(255 255 255 / 0.1);
+  color: var(--text-2);
+  font-size: 12px;
+  letter-spacing: -0.01em;
+  flex-shrink: 0;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.parked-chip:hover {
+  background: rgb(255 255 255 / 0.095);
+  border-color: rgb(255 255 255 / 0.16);
+  color: var(--text);
+}
+
+.parked-chip.is-pinned {
+  border-color: rgb(245 184 96 / 0.28);
+}
+
+.parked-chip-restore {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.parked-chip-pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: rgb(247 207 142);
+}
+
+.parked-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 132px;
+  font-weight: 480;
+}
+
+.parked-chip-dismiss {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.72;
+  transition: background 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.parked-chip-dismiss:hover {
+  background: rgb(255 255 255 / 0.12);
+  color: var(--text);
+  opacity: 1;
+}
+
+/* ============================================================================
+   4. Responsive Narrow-Viewport Guard
+   ============================================================================ */
+
+@media (max-width: 900px) {
+  .dstage-split,
+  .dstage-split.has-divider,
+  .dstage-grid-2,
+  .dstage-grid-3,
+  .dstage-grid-3.has-divider,
+  .dstage-grid-4 {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    gap: 14px;
+    overflow-y: auto;
+  }
+
+  .dstage-divider {
+    display: none;
+  }
+
+  .dstage-split.has-divider > .dstage-slot-0,
+  .dstage-split.has-divider > .dstage-slot-1,
+  .dstage-grid-3 > .dstage-slot:first-child,
+  .dstage-grid-3 > .dstage-slot-0,
+  .dstage-grid-3 > .dstage-slot-1,
+  .dstage-grid-3 > .dstage-slot-2,
+  .dstage-grid-3.has-divider > .dstage-slot-0,
+  .dstage-grid-3.has-divider > .dstage-slot-1,
+  .dstage-grid-3.has-divider > .dstage-slot-2 {
+    grid-column: auto;
+    grid-row: auto;
+  }
+
+  .dstage-split > .dstage-slot,
+  .dstage-grid-2 > .dstage-slot,
+  .dstage-grid-3 > .dstage-slot,
+  .dstage-grid-4 > .dstage-slot {
+    min-height: 360px;
+    padding-left: 0;
+    padding-right: 0;
+    border-left: none;
+  }
+}
+
+/* ============================================================================
+   5. Light Theme Parity (Explicit + System Preference)
+   ============================================================================ */
+
+:root[data-theme='light'] .dstage-slot-body.is-viewport {
+  background: rgb(255 255 255 / 0.64);
+  border-color: rgb(15 23 42 / 0.07);
+  box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 0.92);
+}
+
+:root[data-theme='light'] .dstage-slot-body.is-viewport .sandbox-bar {
+  background: rgb(255 255 255 / 0.82);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  border-color: rgb(15 23 42 / 0.1);
+}
+
+:root[data-theme='light'] .dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar {
+  background: rgb(255 255 255 / 0.82);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  border-color: rgb(15 23 42 / 0.1);
+}
+
+:root[data-theme='light'] .dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar-btn:hover:not(:disabled) {
+  background: rgb(15 23 42 / 0.08);
+}
+
+:root[data-theme='light'] .intent-confirm-bar {
+  background: rgb(255 255 255 / 0.84);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+  border-top-color: rgb(15 23 42 / 0.09);
+}
+
+:root[data-theme='light'] .intent-confirm-send {
+  background: #111827;
+  color: #ffffff;
+}
+
+:root[data-theme='light'] .intent-confirm-dismiss:hover {
+  background: rgb(15 23 42 / 0.08);
+}
+
+:root[data-theme='light'] .dstage .changes-head,
+:root[data-theme='light'] .dstage .mb-header {
+  border-bottom-color: rgb(15 23 42 / 0.08);
+}
+
+:root[data-theme='light'] .dstage-slot-pin:hover,
+:root[data-theme='light'] .dstage-slot-action:hover,
+:root[data-theme='light'] .dstage-slot-close:hover {
+  background: rgb(15 23 42 / 0.07);
+  border-color: rgb(15 23 42 / 0.08);
+}
+
+:root[data-theme='light'] .dstage-slot-pin.is-pinned {
+  background: rgb(217 119 6 / 0.12);
+  border-color: rgb(217 119 6 / 0.28);
+  color: rgb(161 78 6);
+}
+
+:root[data-theme='light'] .dstage-slot-pin.is-pinned:hover {
+  background: rgb(217 119 6 / 0.18);
+  border-color: rgb(217 119 6 / 0.36);
+  color: rgb(138 64 5);
+}
+
+:root[data-theme='light'] .dstage-divider-track {
+  background: rgb(15 23 42 / 0.08);
+}
+
+:root[data-theme='light'] .dstage-divider-grip {
+  background: rgb(15 23 42 / 0.24);
+}
+
+:root[data-theme='light'] .dstage-divider:hover .dstage-divider-track,
+:root[data-theme='light'] .dstage-divider:focus-visible .dstage-divider-track {
+  background: rgb(15 23 42 / 0.18);
+}
+
+:root[data-theme='light'] .dstage-divider:hover .dstage-divider-grip,
+:root[data-theme='light'] .dstage-divider:focus-visible .dstage-divider-grip {
+  background: rgb(15 23 42 / 0.52);
+}
+
+:root[data-theme='light'] .parked-chip {
+  background: rgb(255 255 255 / 0.64);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  border-color: rgb(15 23 42 / 0.09);
+}
+
+:root[data-theme='light'] .parked-chip:hover {
+  background: rgb(255 255 255 / 0.88);
+  border-color: rgb(15 23 42 / 0.14);
+}
+
+:root[data-theme='light'] .parked-chip.is-pinned {
+  border-color: rgb(217 119 6 / 0.28);
+}
+
+:root[data-theme='light'] .parked-chip-pin {
+  color: rgb(161 78 6);
+}
+
+:root[data-theme='light'] .parked-chip-dismiss:hover {
+  background: rgb(15 23 42 / 0.08);
+}
+
+:root[data-theme='light'] .dstage .conversation.embedded .composer-box {
+  background: rgb(255 255 255 / 0.72);
+  -webkit-backdrop-filter: blur(32px) saturate(175%);
+  backdrop-filter: blur(32px) saturate(175%);
+  border-color: rgb(15 23 42 / 0.09);
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 0.94),
+    0 12px 32px rgb(15 23 42 / 0.08);
+}
+
+:root[data-theme='light'] .dstage-takeover-exit {
+  background: rgb(255 255 255 / 0.78);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  border-color: rgb(15 23 42 / 0.1);
+}
+
+:root[data-theme='light'] .dstage-takeover-exit:hover {
+  background: rgb(255 255 255 / 0.92);
+  border-color: rgb(15 23 42 / 0.16);
+}
+
+:root[data-theme='light'] .ws-badge,
+:root[data-theme='light'] .ws-stage-btn {
+  background: rgb(255 255 255 / 0.64);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  border-color: rgb(15 23 42 / 0.09);
+}
+
+:root[data-theme='light'] .ws-badge-prov {
+  background: rgb(15 23 42 / 0.06);
+}
+
+:root[data-theme='light'] .ws-badge-sep {
+  background: rgb(15 23 42 / 0.1);
+}
+
+:root[data-theme='light'] .ws-badge-btn:hover,
+:root[data-theme='light'] .ws-stage-btn:hover,
+:root[data-theme='light'] .ws-stage-btn.is-open {
+  background: rgb(255 255 255 / 0.88);
+  border-color: rgb(15 23 42 / 0.14);
+}
+
+:root[data-theme='light'] .ws-popover {
+  background: rgb(255 255 255 / 0.88);
+  -webkit-backdrop-filter: blur(36px) saturate(175%);
+  backdrop-filter: blur(36px) saturate(175%);
+  border-color: rgb(15 23 42 / 0.1);
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 0.96),
+    0 18px 46px rgb(15 23 42 / 0.14);
+}
+
+:root[data-theme='light'] .ws-popover-sep {
+  background: rgb(15 23 42 / 0.08);
+}
+
+:root[data-theme='light'] .ws-menu-item:hover {
+  background: rgb(15 23 42 / 0.055);
+}
+
+:root[data-theme='light'] .ws-menu-item.is-active {
+  background: rgb(15 23 42 / 0.085);
+}
+
+:root[data-theme='light'] .ws-env-swatch {
+  border-color: rgb(15 23 42 / 0.18);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .dstage-slot-body.is-viewport {
+    background: rgb(255 255 255 / 0.64);
+    border-color: rgb(15 23 42 / 0.07);
+    box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 0.92);
+  }
+
+  :root:not([data-theme='dark']) .dstage-slot-body.is-viewport .sandbox-bar {
+    background: rgb(255 255 255 / 0.82);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    backdrop-filter: blur(18px) saturate(140%);
+    border-color: rgb(15 23 42 / 0.1);
+  }
+
+  :root:not([data-theme='dark']) .dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar {
+    background: rgb(255 255 255 / 0.82);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    backdrop-filter: blur(18px) saturate(140%);
+    border-color: rgb(15 23 42 / 0.1);
+  }
+
+  :root:not([data-theme='dark']) .dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar-btn:hover:not(:disabled) {
+    background: rgb(15 23 42 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .intent-confirm-bar {
+    background: rgb(255 255 255 / 0.84);
+    -webkit-backdrop-filter: blur(20px) saturate(150%);
+    backdrop-filter: blur(20px) saturate(150%);
+    border-top-color: rgb(15 23 42 / 0.09);
+  }
+
+  :root:not([data-theme='dark']) .intent-confirm-send {
+    background: #111827;
+    color: #ffffff;
+  }
+
+  :root:not([data-theme='dark']) .intent-confirm-dismiss:hover {
+    background: rgb(15 23 42 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .dstage .changes-head,
+  :root:not([data-theme='dark']) .dstage .mb-header {
+    border-bottom-color: rgb(15 23 42 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .dstage-slot-pin:hover,
+  :root:not([data-theme='dark']) .dstage-slot-action:hover,
+  :root:not([data-theme='dark']) .dstage-slot-close:hover {
+    background: rgb(15 23 42 / 0.07);
+    border-color: rgb(15 23 42 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .dstage-slot-pin.is-pinned {
+    background: rgb(217 119 6 / 0.12);
+    border-color: rgb(217 119 6 / 0.28);
+    color: rgb(161 78 6);
+  }
+
+  :root:not([data-theme='dark']) .dstage-slot-pin.is-pinned:hover {
+    background: rgb(217 119 6 / 0.18);
+    border-color: rgb(217 119 6 / 0.36);
+    color: rgb(138 64 5);
+  }
+
+  :root:not([data-theme='dark']) .dstage-divider-track {
+    background: rgb(15 23 42 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .dstage-divider-grip {
+    background: rgb(15 23 42 / 0.24);
+  }
+
+  :root:not([data-theme='dark']) .dstage-divider:hover .dstage-divider-track,
+  :root:not([data-theme='dark']) .dstage-divider:focus-visible .dstage-divider-track {
+    background: rgb(15 23 42 / 0.18);
+  }
+
+  :root:not([data-theme='dark']) .dstage-divider:hover .dstage-divider-grip,
+  :root:not([data-theme='dark']) .dstage-divider:focus-visible .dstage-divider-grip {
+    background: rgb(15 23 42 / 0.52);
+  }
+
+  :root:not([data-theme='dark']) .parked-chip {
+    background: rgb(255 255 255 / 0.64);
+    -webkit-backdrop-filter: blur(36px) saturate(175%);
+    backdrop-filter: blur(36px) saturate(175%);
+    border-color: rgb(15 23 42 / 0.09);
+  }
+
+  :root:not([data-theme='dark']) .parked-chip:hover {
+    background: rgb(255 255 255 / 0.88);
+    border-color: rgb(15 23 42 / 0.14);
+  }
+
+  :root:not([data-theme='dark']) .parked-chip.is-pinned {
+    border-color: rgb(217 119 6 / 0.28);
+  }
+
+  :root:not([data-theme='dark']) .parked-chip-pin {
+    color: rgb(161 78 6);
+  }
+
+  :root:not([data-theme='dark']) .parked-chip-dismiss:hover {
+    background: rgb(15 23 42 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .dstage .conversation.embedded .composer-box {
+    background: rgb(255 255 255 / 0.72);
+    -webkit-backdrop-filter: blur(32px) saturate(175%);
+    backdrop-filter: blur(32px) saturate(175%);
+    border-color: rgb(15 23 42 / 0.09);
+    box-shadow:
+      inset 0 0.5px 0 rgb(255 255 255 / 0.94),
+      0 12px 32px rgb(15 23 42 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .dstage-takeover-exit {
+    background: rgb(255 255 255 / 0.78);
+    -webkit-backdrop-filter: blur(36px) saturate(175%);
+    backdrop-filter: blur(36px) saturate(175%);
+    border-color: rgb(15 23 42 / 0.1);
+  }
+
+  :root:not([data-theme='dark']) .dstage-takeover-exit:hover {
+    background: rgb(255 255 255 / 0.92);
+    border-color: rgb(15 23 42 / 0.16);
+  }
+
+  :root:not([data-theme='dark']) .ws-badge,
+  :root:not([data-theme='dark']) .ws-stage-btn {
+    background: rgb(255 255 255 / 0.64);
+    -webkit-backdrop-filter: blur(36px) saturate(175%);
+    backdrop-filter: blur(36px) saturate(175%);
+    border-color: rgb(15 23 42 / 0.09);
+  }
+
+  :root:not([data-theme='dark']) .ws-badge-prov {
+    background: rgb(15 23 42 / 0.06);
+  }
+
+  :root:not([data-theme='dark']) .ws-badge-sep {
+    background: rgb(15 23 42 / 0.1);
+  }
+
+  :root:not([data-theme='dark']) .ws-badge-btn:hover,
+  :root:not([data-theme='dark']) .ws-stage-btn:hover,
+  :root:not([data-theme='dark']) .ws-stage-btn.is-open {
+    background: rgb(255 255 255 / 0.88);
+    border-color: rgb(15 23 42 / 0.14);
+  }
+
+  :root:not([data-theme='dark']) .ws-popover {
+    background: rgb(255 255 255 / 0.88);
+    -webkit-backdrop-filter: blur(36px) saturate(175%);
+    backdrop-filter: blur(36px) saturate(175%);
+    border-color: rgb(15 23 42 / 0.1);
+    box-shadow:
+      inset 0 0.5px 0 rgb(255 255 255 / 0.96),
+      0 18px 46px rgb(15 23 42 / 0.14);
+  }
+
+  :root:not([data-theme='dark']) .ws-popover-sep {
+    background: rgb(15 23 42 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .ws-menu-item:hover {
+    background: rgb(15 23 42 / 0.055);
+  }
+
+  :root:not([data-theme='dark']) .ws-menu-item.is-active {
+    background: rgb(15 23 42 / 0.085);
+  }
+
+  :root:not([data-theme='dark']) .ws-env-swatch {
+    border-color: rgb(15 23 42 / 0.18);
+  }
+
+  :root:not([data-theme='dark']) .intent-confirm-bar {
+    border-top-color: rgb(15 23 42 / 0.08);
+    background: rgb(255 255 255 / 0.88);
+  }
+
+  :root:not([data-theme='dark']) .intent-confirm-send {
+    background: #0f172a;
+    color: #ffffff;
+  }
+
+  :root:not([data-theme='dark']) .intent-confirm-dismiss:hover {
+    background: rgb(15 23 42 / 0.08);
+  }
+}
+
+/* ============================================================================
+   6. Shared-Element Spatial Layout Choreography (View Transitions Level 2)
+   ============================================================================ */
+
+html[data-vt-kind='split-morph'] .dstage:not(.is-resizing) > .dstage-slot,
+html[data-vt-kind='pane-swap'] .dstage:not(.is-resizing) > .dstage-slot {
+  view-transition-name: var(--vt-slot);
+  view-transition-class: dstage-morph;
+}
+
+::view-transition-group(.dstage-morph) {
+  animation-duration: 420ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(.dstage-morph),
+::view-transition-new(.dstage-morph) {
+  height: 100%;
+  overflow: clip;
+  animation-duration: 300ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-new(.dstage-morph):only-child {
+  animation: dstage-materialize 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+::view-transition-old(.dstage-morph):only-child {
+  animation: dstage-dissolve 220ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+@keyframes dstage-materialize {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes dstage-dissolve {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .dstage-slot-body.is-viewport {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: rgb(10 12 18 / 0.92);
+  }
+
+  :root[data-theme='light'] .dstage-slot-body.is-viewport {
+    background: rgb(248 250 253 / 0.94);
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme='dark']) .dstage-slot-body.is-viewport {
+      background: rgb(248 250 253 / 0.94);
+    }
+  }
+}
+
+/* ============================================================================
+   7. Reduced Motion Safety
+   ============================================================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(.dstage-morph),
+  ::view-transition-old(.dstage-morph),
+  ::view-transition-new(.dstage-morph),
+  .dstage-slot,
+  .dstage-slot-pin,
+  .dstage-slot-action,
+  .dstage-slot-close,
+  .dstage-slot-body.is-viewport .sandbox-bar,
+  .dstage-slot-body.is-viewport .widget-pane.is-running .widget-bar,
+  .dstage-divider-track,
+  .dstage-divider-grip,
+  .dstage-takeover-exit,
+  .intent-confirm-bar,
+  .intent-confirm-send,
+  .intent-confirm-dismiss,
+  .parked-chip,
+  .parked-chip-dismiss,
+  .ws-badge-btn,
+  .ws-stage-btn,
+  .ws-popover,
+  .ws-menu-item {
+    animation: none;
+    transition: none;
+  }
+}

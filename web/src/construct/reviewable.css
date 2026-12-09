@@ -1,0 +1,549 @@
+/* Reviewable artifacts (DecisionPane, ArtifactReviewBar), ChildBlockers, and live glance. */
+
+/* ---- Decision Pane (1:1 interactive mode) ---- */
+
+.decision-pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 22px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.decision-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.decision-head-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.decision-kicker {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.decision-question {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.38;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.015em;
+}
+
+.decision-reason {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.decision-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.decision-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+  transition: box-shadow 0.14s ease, background 0.14s ease;
+  text-align: left;
+}
+
+.decision-option:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.decision-option.selected {
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.decision-radio {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border-radius: 999px;
+  border: 1.5px solid var(--faint);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.14s ease;
+}
+
+.decision-option.selected .decision-radio {
+  border-color: var(--accent);
+}
+
+.decision-radio-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.decision-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.decision-option-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.decision-option-label {
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.decision-rec-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.decision-option-desc {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.decision-note-input {
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  box-shadow: inset 0 0 0 0.5px var(--line);
+}
+
+.decision-note-input::placeholder {
+  color: var(--muted);
+}
+
+.decision-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.decision-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 15px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 550;
+  transition: opacity 0.14s ease;
+}
+
+.decision-primary-btn:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.decision-primary-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.decision-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 0.14s ease;
+}
+
+.decision-ghost-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.decision-ghost-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.decision-resolved {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--add-bg);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--add-fg) 22%, transparent);
+}
+
+.decision-resolved-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.decision-resolved-choice {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.decision-resolved-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.decision-error {
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--del-bg);
+  color: var(--error);
+  font-size: 12.5px;
+}
+
+/* ---- Decision Tile (Mission Control / compact preview) ---- */
+
+.decision-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.decision-tile-q {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.decision-tile-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.decision-tile-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--pill);
+  color: var(--text-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.decision-tile-opt.recommended {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.decision-tile-opt.chosen {
+  background: var(--add-bg);
+  color: var(--add-fg);
+  font-weight: 550;
+}
+
+/* ---- Shared subtle review status pills ---- */
+
+.review-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  background: var(--pill);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.review-pill.review {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.review-pill.approved {
+  background: var(--add-bg);
+  color: var(--add-fg);
+}
+
+.review-pill.changes {
+  background: color-mix(in srgb, var(--needs-you) 18%, transparent);
+  color: var(--text);
+}
+
+/* ---- Document Artifact Review Bar (docked calm bottom bar) ---- */
+
+.review-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 14px;
+  border-top: 0.5px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 90%, var(--bg));
+}
+
+.review-bar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.review-bar-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.review-bar-label {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.review-bar-note {
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.review-bar-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.review-bar-textarea {
+  width: 100%;
+  min-height: 62px;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  box-shadow: inset 0 0 0 0.5px var(--line);
+}
+
+.review-bar-textarea::placeholder {
+  color: var(--muted);
+}
+
+/* ---- Docked Child Blockers inside Parent Thread Pane (above composer) ---- */
+
+.child-blockers {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: calc(var(--column) + 48px);
+  margin: 0 auto;
+  padding: 6px 24px 4px;
+  border-top: none;
+  background: transparent;
+  max-height: 36vh;
+  overflow: auto;
+}
+
+.child-blockers-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--needs-you) 11%, var(--surface));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--needs-you) 36%, var(--line));
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.child-blockers-summary-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.child-blockers-summary-cta {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--needs-you);
+}
+
+.child-blocker-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--needs-you) 38%, var(--line));
+}
+
+.child-blocker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.child-blocker-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.child-blocker-who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.child-blocker-label {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.child-blocker-title {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.child-blocker-open {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--fill);
+  color: var(--text);
+}
+
+.child-blocker-open:hover {
+  background: var(--hover);
+}
+
+@media (max-width: 680px), (pointer: coarse) {
+  .child-blockers {
+    padding: 4px 12px 2px;
+  }
+  .child-blocker-open {
+    min-height: 36px;
+    padding: 6px 12px;
+  }
+}
+
+/* ---- Live Glance (compact working 1-liner) ---- */
+
+.surface-tile-glance {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-item-content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.wb-item-glance {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -1,0 +1,508 @@
+import { describe, it, afterEach } from 'vitest';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import type { SessionSummary } from '../shared/types.ts';
+import {
+  cloneNodeModules,
+  copyWorktreeInclude,
+  createWorktree,
+  listWorktrees,
+  removeWorktree,
+  WorktreeError,
+} from '../server/worktrees.ts';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim();
+}
+
+function makeRepo(prefix = 'superspace-cow-'): string {
+  const repo = makeTempDir(prefix);
+  git(repo, 'init', '-q');
+  writeFileSync(join(repo, '.gitignore'), '.env.local\nsecrets/\nnode_modules/\n*.local.bin\n');
+  writeFileSync(join(repo, 'README.md'), '# hello\n');
+  mkdirSync(join(repo, 'packages', 'app'), { recursive: true });
+  writeFileSync(join(repo, 'packages', 'app', 'index.ts'), 'export const x = 1;\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-q', '-m', 'init');
+  return repo;
+}
+
+function makeSession(overrides: Partial<SessionSummary> & { id: string; cwd: string }): SessionSummary {
+  const repoRoot = overrides.cwd.split('/.superspace/worktrees/')[0];
+  return {
+    project: { key: repoRoot, name: basename(repoRoot), path: repoRoot },
+    title: `Session ${overrides.id}`,
+    lastActivity: Date.now(),
+    size: 1024,
+    status: 'not-running',
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+describe('.worktreeinclude APFS CoW copying', () => {
+  it('copies matching ignored files into fresh worktrees while skipping symlinks and escape paths', async () => {
+    const repo = makeRepo();
+    const outsideDir = makeTempDir('superspace-outside-');
+    const outsideSecret = join(outsideDir, 'outside.env');
+    writeFileSync(outsideSecret, 'TOP_SECRET=1\n');
+
+    writeFileSync(join(repo, '.env.local'), 'API_URL=http://localhost:3000\n');
+    mkdirSync(join(repo, 'secrets'), { recursive: true });
+    writeFileSync(join(repo, 'secrets', 'dev.json'), '{"ok":true}\n');
+    // File symlink pointing outside the repo.
+    symlinkSync(outsideSecret, join(repo, 'secrets', 'escaped.env'));
+    // Directory symlink pointing outside the repo.
+    symlinkSync(outsideDir, join(repo, 'secrets', 'linked-dir'));
+
+    writeFileSync(
+      join(repo, '.worktreeinclude'),
+      [
+        '.env.local',
+        'secrets/**',
+        '../outside.env',
+        '.git/config',
+        '.superspace/**',
+      ].join('\n') + '\n',
+    );
+
+    const created = await createWorktree(repo, 'inc000000001');
+    assert.equal(created.includedFiles, 2);
+    assert.equal(readFileSync(join(created.worktreeRoot, '.env.local'), 'utf8'), 'API_URL=http://localhost:3000\n');
+    assert.equal(readFileSync(join(created.worktreeRoot, 'secrets', 'dev.json'), 'utf8'), '{"ok":true}\n');
+    // Symlinks and escape targets must never be copied.
+    assert.equal(existsSync(join(created.worktreeRoot, 'secrets', 'escaped.env')), false);
+    assert.equal(existsSync(join(created.worktreeRoot, 'secrets', 'linked-dir')), false);
+    assert.equal(existsSync(join(created.worktreeRoot, 'outside.env')), false);
+    // Worktree remains clean because copied files are gitignored.
+    assert.equal(git(created.worktreeRoot, 'status', '--porcelain'), '');
+
+    // Re-running copyWorktreeInclude never overwrites existing files (COPYFILE_EXCL).
+    writeFileSync(join(created.worktreeRoot, '.env.local'), 'CUSTOM_OVERRIDE=1\n');
+    const repeat = await copyWorktreeInclude(repo, created.worktreeRoot);
+    assert.equal(repeat, 0);
+    assert.equal(readFileSync(join(created.worktreeRoot, '.env.local'), 'utf8'), 'CUSTOM_OVERRIDE=1\n');
+  });
+
+  it('ignores a symlinked .worktreeinclude file', async () => {
+    const repo = makeRepo();
+    const outsideDir = makeTempDir('superspace-wti-sym-');
+    const outsideRule = join(outsideDir, 'rules');
+    writeFileSync(outsideRule, '.env.local\n');
+    writeFileSync(join(repo, '.env.local'), 'SHOULD_NOT_COPY=1\n');
+    symlinkSync(outsideRule, join(repo, '.worktreeinclude'));
+
+    const created = await createWorktree(repo, 'symwti000001');
+    assert.equal(created.includedFiles, 0);
+    assert.equal(existsSync(join(created.worktreeRoot, '.env.local')), false);
+  });
+
+  it('enforces the 200-file cap and 50 MiB cumulative byte cap', async () => {
+    // 1. 200-file cap
+    const repoCount = makeRepo('superspace-cap-count-');
+    mkdirSync(join(repoCount, 'secrets'), { recursive: true });
+    for (let i = 0; i < 215; i++) {
+      writeFileSync(join(repoCount, 'secrets', `f-${String(i).padStart(3, '0')}.txt`), `file ${i}\n`);
+    }
+    writeFileSync(join(repoCount, '.worktreeinclude'), 'secrets/*.txt\n');
+
+    const wtCount = await createWorktree(repoCount, 'capcount0001');
+    assert.equal(wtCount.includedFiles, 200);
+
+    // 2. 50 MiB byte cap (two 30 MiB files + one tiny file => first 30 MiB + tiny fit, second 30 MiB skipped)
+    const repoBytes = makeRepo('superspace-cap-bytes-');
+    const bigBuf = Buffer.alloc(30 * 1024 * 1024, 0x61);
+    writeFileSync(join(repoBytes, 'a.local.bin'), bigBuf);
+    writeFileSync(join(repoBytes, 'b.local.bin'), bigBuf);
+    writeFileSync(join(repoBytes, '.env.local'), 'SMALL=1\n');
+    writeFileSync(join(repoBytes, '.worktreeinclude'), '*.local.bin\n.env.local\n');
+
+    const wtBytes = await createWorktree(repoBytes, 'capbytes0001');
+    // At most one 30 MiB file plus .env.local can fit under the 50 MiB cumulative cap.
+    assert.equal(wtBytes.includedFiles, 2);
+    assert.equal(existsSync(join(wtBytes.worktreeRoot, '.env.local')), true);
+    const hasA = existsSync(join(wtBytes.worktreeRoot, 'a.local.bin'));
+    const hasB = existsSync(join(wtBytes.worktreeRoot, 'b.local.bin'));
+    assert.notEqual(hasA, hasB, 'exactly one 30 MiB file should fit within the 50 MiB cap');
+  });
+});
+
+describe('macOS APFS CoW node_modules cloning', () => {
+  it('clones real node_modules on darwin while preserving internal symlinks unfollowed', async () => {
+    const repo = makeRepo('superspace-nm-');
+    mkdirSync(join(repo, 'node_modules', 'demo-pkg'), { recursive: true });
+    mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
+    writeFileSync(join(repo, 'node_modules', 'demo-pkg', 'index.js'), 'module.exports = 42;\n');
+    symlinkSync('../demo-pkg/index.js', join(repo, 'node_modules', '.bin', 'demo'));
+
+    const created = await createWorktree(repo, 'nmclone00001');
+    if (process.platform === 'darwin') {
+      assert.equal(created.clonedNodeModules, true);
+      assert.equal(
+        readFileSync(join(created.worktreeRoot, 'node_modules', 'demo-pkg', 'index.js'), 'utf8'),
+        'module.exports = 42;\n',
+      );
+      const binLink = join(created.worktreeRoot, 'node_modules', '.bin', 'demo');
+      assert.equal(lstatSync(binLink).isSymbolicLink(), true);
+      assert.equal(readlinkSync(binLink), '../demo-pkg/index.js');
+    } else {
+      assert.equal(created.clonedNodeModules, false);
+    }
+  });
+
+  it('skips symlinked node_modules without following it', async () => {
+    const repo = makeRepo('superspace-nm-sym-');
+    const externalNm = makeTempDir('superspace-ext-nm-');
+    writeFileSync(join(externalNm, 'secret.js'), 'nope\n');
+    symlinkSync(externalNm, join(repo, 'node_modules'));
+
+    const created = await createWorktree(repo, 'nmsymlink001');
+    assert.equal(created.clonedNodeModules, false);
+    assert.equal(existsSync(join(created.worktreeRoot, 'node_modules')), false);
+
+    // Direct call also refuses symlinked node_modules.
+    const cloned = await cloneNodeModules(repo, created.worktreeRoot);
+    assert.equal(cloned, false);
+  });
+});
+
+describe('listWorktrees', () => {
+  it('lists only Superspace worktrees with dirty counts, session activity, and stale detection', async () => {
+    const repo = makeRepo('superspace-list-');
+
+    // Create an external worktree outside `.superspace/worktrees/` — must NEVER appear.
+    const externalWt = join(makeTempDir('superspace-ext-wt-'), 'ext');
+    git(repo, 'worktree', 'add', '-b', 'external-branch', externalWt, 'HEAD');
+
+    // Create three Superspace worktrees: active-clean, inactive-dirty, stale-missing.
+    const wtActive = await createWorktree(repo, 'active111111');
+    const wtDirty = await createWorktree(repo, 'dirty2222222');
+    const wtStale = await createWorktree(repo, 'stale3333333');
+
+    // Make wtDirty have 1 modified tracked file + 1 untracked file => dirtyCount === 2.
+    writeFileSync(join(wtDirty.worktreeRoot, 'README.md'), '# modified\n');
+    writeFileSync(join(wtDirty.worktreeRoot, 'untracked.txt'), 'hello\n');
+
+    // Remove wtStale directory on disk so only git metadata remains.
+    rmSync(wtStale.worktreeRoot, { recursive: true, force: true });
+
+    const sessions: SessionSummary[] = [
+      // Idle session still has a live detached runner!
+      makeSession({
+        id: 'sess-active',
+        cwd: join(wtActive.worktreeRoot, 'packages', 'app'),
+        title: 'Active idle runner',
+        status: 'idle',
+        lastActivity: 1_000_000,
+      }),
+      makeSession({
+        id: 'sess-stopped',
+        cwd: wtDirty.worktreeRoot,
+        title: 'Stopped dirty session',
+        status: 'not-running',
+        lastActivity: 2_000_000,
+      }),
+    ];
+
+    // Pass both main repo and a linked worktree path to test deduplication.
+    const list = await listWorktrees([repo, wtActive.worktreeRoot], sessions);
+    assert.equal(list.length, 3);
+
+    // Must never include main checkout or external worktree.
+    assert.ok(!list.some((w) => w.path === repo));
+    assert.ok(!list.some((w) => w.path === externalWt));
+
+    // Active worktree sorts first even when its timestamp is older than inactive worktrees.
+    assert.equal(list[0].path, wtActive.worktreeRoot);
+    assert.equal(list[0].active, true);
+    assert.equal(list[0].sessionId, 'sess-active');
+    assert.equal(list[0].sessionTitle, 'Active idle runner');
+    assert.equal(list[0].dirty, false);
+    assert.equal(list[0].exists, true);
+    assert.equal(list[0].branch, 'superspace/active111111');
+
+    const dirtyItem = list.find((w) => w.path === wtDirty.worktreeRoot)!;
+    assert.ok(dirtyItem);
+    assert.equal(dirtyItem.active, false);
+    assert.equal(dirtyItem.dirty, true);
+    assert.equal(dirtyItem.dirtyCount, 2);
+    assert.equal(dirtyItem.sessionId, 'sess-stopped');
+    assert.equal(dirtyItem.exists, true);
+
+    const staleItem = list.find((w) => w.path === wtStale.worktreeRoot)!;
+    assert.ok(staleItem);
+    assert.equal(staleItem.exists, false);
+    assert.equal(staleItem.active, false);
+    assert.equal(staleItem.dirty, false);
+    assert.equal(staleItem.branch, 'superspace/stale3333333');
+  });
+});
+
+describe('removeWorktree', () => {
+  it('refuses active worktrees (409), refuses dirty worktrees without force (409), and removes dirty with force: true', async () => {
+    const repo = makeRepo('superspace-rm-');
+    const wt = await createWorktree(repo, 'rmdirty00001');
+    writeFileSync(join(wt.worktreeRoot, 'README.md'), '# dirty edit\n');
+
+    // Active worktree (even via subdirectory cwd) -> 409.
+    await assert.rejects(
+      () =>
+        removeWorktree(wt.worktreeRoot, {
+          activeWorktreePaths: new Set([join(wt.worktreeRoot, 'packages', 'app')]),
+          force: true,
+        }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 409,
+    );
+    assert.equal(existsSync(wt.worktreeRoot), true);
+
+    // Dirty worktree without force -> 409.
+    await assert.rejects(
+      () => removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set() }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 409,
+    );
+    assert.equal(existsSync(wt.worktreeRoot), true);
+
+    // Dirty worktree with force: true -> removes directory, prunes git metadata, deletes branch.
+    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), force: true });
+    assert.equal(res.removed, wt.worktreeRoot);
+    assert.equal(res.branchDeleted, 'superspace/rmdirty00001');
+    assert.equal(existsSync(wt.worktreeRoot), false);
+    assert.equal(git(repo, 'branch', '--list', 'superspace/rmdirty00001'), '');
+    assert.equal((await listWorktrees([repo], [])).length, 0);
+  });
+
+  it('removes clean worktrees without force and never deletes non-superspace branches', async () => {
+    const repo = makeRepo('superspace-rm-clean-');
+    const wt = await createWorktree(repo, 'rmclean00001');
+
+    // Clean worktree removes cleanly and deletes superspace/* branch.
+    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set() });
+    assert.equal(res.removed, wt.worktreeRoot);
+    assert.equal(res.branchDeleted, 'superspace/rmclean00001');
+    assert.equal(existsSync(wt.worktreeRoot), false);
+    assert.equal(git(repo, 'branch', '--list', 'superspace/rmclean00001'), '');
+
+    // Worktree manually switched to a user branch must NEVER delete that branch even with force: true.
+    const wtUserBranch = await createWorktree(repo, 'userbr000001');
+    git(wtUserBranch.worktreeRoot, 'checkout', '-q', '-b', 'feat/keep-my-branch');
+    const res2 = await removeWorktree(wtUserBranch.worktreeRoot, { activeWorktreePaths: new Set(), force: true });
+    assert.equal(res2.branchDeleted, undefined);
+    assert.equal(existsSync(wtUserBranch.worktreeRoot), false);
+    assert.equal(git(repo, 'branch', '--list', 'feat/keep-my-branch'), 'feat/keep-my-branch');
+  });
+
+  it('refuses main checkout, arbitrary paths, traversal paths, and symlinks (400)', async () => {
+    const repo = makeRepo('superspace-rm-sec-');
+    const outside = makeTempDir('superspace-rm-outside-');
+    writeFileSync(join(outside, 'keep.txt'), 'safe\n');
+
+    // Main checkout -> 400
+    await assert.rejects(
+      () => removeWorktree(repo, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+
+    // Arbitrary path -> 400
+    await assert.rejects(
+      () => removeWorktree(outside, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+
+    // Traversal path -> 400
+    await assert.rejects(
+      () => removeWorktree(`${repo}/.superspace/worktrees/../evil`, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+
+    // Symlink inside .superspace/worktrees pointing outside -> 400 and target stays untouched!
+    mkdirSync(join(repo, '.superspace', 'worktrees'), { recursive: true });
+    const symWt = join(repo, '.superspace', 'worktrees', 'symlinked123');
+    symlinkSync(outside, symWt);
+    await assert.rejects(
+      () => removeWorktree(symWt, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+    assert.equal(readFileSync(join(outside, 'keep.txt'), 'utf8'), 'safe\n');
+  });
+
+  it('prunes stale worktree metadata cleanly when directory was already deleted on disk', async () => {
+    const repo = makeRepo('superspace-rm-stale-');
+    const wt = await createWorktree(repo, 'rmstale00001');
+    rmSync(wt.worktreeRoot, { recursive: true, force: true });
+
+    const before = await listWorktrees([repo], []);
+    assert.equal(before.length, 1);
+    assert.equal(before[0].exists, false);
+
+    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set() });
+    assert.equal(res.removed, wt.worktreeRoot);
+    assert.equal(res.branchDeleted, 'superspace/rmstale00001');
+    assert.equal(git(repo, 'branch', '--list', 'superspace/rmstale00001'), '');
+    assert.equal((await listWorktrees([repo], [])).length, 0);
+  });
+
+  it('refuses standalone repos or unlinked directories placed under .superspace/worktrees (400)', async () => {
+    const repo = makeRepo('superspace-rm-unlinked-');
+    const fakeStandalone = join(repo, '.superspace', 'worktrees', 'standalone01');
+    mkdirSync(fakeStandalone, { recursive: true });
+    git(fakeStandalone, 'init', '-q');
+    writeFileSync(join(fakeStandalone, 'important.txt'), 'do not delete\n');
+    git(fakeStandalone, 'add', '.');
+    git(fakeStandalone, 'commit', '-q', '-m', 'standalone init');
+
+    const plainDir = join(repo, '.superspace', 'worktrees', 'plaindir0001');
+    mkdirSync(plainDir, { recursive: true });
+    writeFileSync(join(plainDir, 'notes.txt'), 'keep\n');
+
+    // Neither should be listed as a managed worktree
+    assert.equal((await listWorktrees([repo], [])).length, 0);
+
+    // Both must be refused with 400 and remain untouched on disk!
+    await assert.rejects(
+      () => removeWorktree(fakeStandalone, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+    await assert.rejects(
+      () => removeWorktree(plainDir, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+    assert.equal(readFileSync(join(fakeStandalone, 'important.txt'), 'utf8'), 'do not delete\n');
+    assert.equal(readFileSync(join(plainDir, 'notes.txt'), 'utf8'), 'keep\n');
+  });
+
+  it('removes only the targeted worktree admin entry without pruning unrelated missing user worktrees', async () => {
+    const repo = makeRepo('superspace-rm-targeted-');
+    const userWtDir = join(makeTempDir('superspace-user-wt-'), 'user-wt');
+    git(repo, 'worktree', 'add', '-b', 'user/feature', userWtDir, 'HEAD');
+    // Simulate a temporarily offline/missing user-managed worktree (e.g. unmounted volume)
+    rmSync(userWtDir, { recursive: true, force: true });
+    assert.equal(existsSync(join(repo, '.git', 'worktrees', 'user-wt')), true);
+
+    const managed = await createWorktree(repo, 'targeted0001');
+    await removeWorktree(managed.worktreeRoot, { activeWorktreePaths: new Set() });
+
+    // Managed worktree admin dir is gone, while unrelated user worktree admin dir stays intact!
+    assert.equal(existsSync(join(repo, '.git', 'worktrees', 'targeted0001')), false);
+    assert.equal(existsSync(join(repo, '.git', 'worktrees', 'user-wt')), true);
+  });
+
+  it('refuses non-force removal when a worktree contains a populated submodule directory (409)', async () => {
+    const repo = makeRepo('superspace-rm-submod-');
+    const subOrigin = makeRepo('superspace-submod-src-');
+    const subCommit = git(subOrigin, 'rev-parse', 'HEAD');
+    // Register a gitlink (160000) directly in the index without needing network/file protocol.
+    git(repo, 'update-index', '--add', '--cacheinfo', `160000,${subCommit},vendor/sub`);
+    git(repo, 'commit', '-q', '-m', 'add gitlink submodule');
+
+    const wt = await createWorktree(repo, 'submodwt0001');
+    // Populate submodule directory with an uncommitted dirty file inside the worktree.
+    mkdirSync(join(wt.worktreeRoot, 'vendor', 'sub'), { recursive: true });
+    writeFileSync(join(wt.worktreeRoot, 'vendor', 'sub', 'dirty.txt'), 'unsaved submodule work\n');
+
+    const listed = await listWorktrees([repo], []);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].dirty, true);
+
+    await assert.rejects(
+      () => removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), force: false }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 409,
+    );
+    assert.equal(readFileSync(join(wt.worktreeRoot, 'vendor', 'sub', 'dirty.txt'), 'utf8'), 'unsaved submodule work\n');
+
+    // Explicit force removal succeeds cleanly.
+    await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), force: true });
+    assert.equal(existsSync(wt.worktreeRoot), false);
+  });
+
+  it('refuses forged cross-worktree .git pointer so removing worktree A can never delete worktree B metadata (400)', async () => {
+    const repo = makeRepo('superspace-rm-cross-');
+    const wtA = await createWorktree(repo, 'worktreeA001');
+    const wtB = await createWorktree(repo, 'worktreeB002');
+    const adminB = join(repo, '.git', 'worktrees', 'worktreeB002');
+    assert.equal(existsSync(adminB), true);
+
+    // Forge worktree A's `.git` file to point at worktree B's admin directory!
+    writeFileSync(join(wtA.worktreeRoot, '.git'), `gitdir: ${adminB}\n`);
+
+    await assert.rejects(
+      () => removeWorktree(wtA.worktreeRoot, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+    // Worktree B's admin directory and checkout remain 100% intact!
+    assert.equal(existsSync(adminB), true);
+    assert.equal(existsSync(wtB.worktreeRoot), true);
+  });
+
+  it('marks staged gitlink-only updates with empty submodule dir dirty and refuses non-force removal (409)', async () => {
+    const repo = makeRepo('superspace-rm-gitlink-');
+    const subA = makeRepo('superspace-subA-');
+    const oidA = git(subA, 'rev-parse', 'HEAD');
+    const wt = await createWorktree(repo, 'gitlinkwt001');
+    // Stage a new gitlink in the worktree's index with an empty directory on disk.
+    mkdirSync(join(wt.worktreeRoot, 'vendor', 'empty-sub'), { recursive: true });
+    git(wt.worktreeRoot, 'update-index', '--add', '--cacheinfo', `160000,${oidA},vendor/empty-sub`);
+
+    const listed = await listWorktrees([repo], []);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].dirty, true);
+
+    await assert.rejects(
+      () => removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), force: false }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 409,
+    );
+    await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), force: true });
+    assert.equal(existsSync(wt.worktreeRoot), false);
+  });
+
+  it('preserves owner execute permission on executable files copied via .worktreeinclude', async () => {
+    const repo = makeRepo('superspace-inc-exec-');
+    writeFileSync(join(repo, '.gitignore'), 'run.sh\n');
+    writeFileSync(join(repo, '.worktreeinclude'), 'run.sh\n');
+    git(repo, 'add', '.gitignore', '.worktreeinclude');
+    git(repo, 'commit', '-q', '-m', 'add worktreeinclude for executable script');
+    writeFileSync(join(repo, 'run.sh'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+
+    const wt = await createWorktree(repo, 'execinc00001');
+    const copiedPath = join(wt.worktreeRoot, 'run.sh');
+    assert.equal(existsSync(copiedPath), true);
+    assert.equal((lstatSync(copiedPath).mode & 0o100) !== 0, true);
+    await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), force: true });
+  });
+});

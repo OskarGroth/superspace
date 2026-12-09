@@ -1,0 +1,903 @@
+/* ============================================================================
+   Superspace Fluid Motion System, Spring Transitions & Living UI Primitives
+   Apple-quiet craft: calm, physically coherent, fast (150-320ms), interruptible,
+   GPU-composited transform/opacity motion with full reduced-motion support.
+   ============================================================================ */
+
+:root {
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring-snappy: cubic-bezier(0.18, 0.9, 0.32, 1.06);
+  --ease-out-quiet: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 150ms;
+  --dur-med: 230ms;
+  --dur-slow: 320ms;
+}
+
+/* ============================================================================
+   MotionDrawer — Interruptible Enter/Exit Presence Transitions
+   ============================================================================ */
+
+.mdrawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 62;
+  display: flex;
+  background: rgb(6 8 12 / 0.28);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  opacity: 0;
+  will-change: opacity;
+  transition:
+    opacity var(--dur-med) var(--ease-out-quiet),
+    backdrop-filter var(--dur-med) var(--ease-out-quiet),
+    -webkit-backdrop-filter var(--dur-med) var(--ease-out-quiet);
+}
+
+:root[data-theme='light'] .mdrawer-backdrop {
+  background: rgb(15 20 30 / 0.16);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .mdrawer-backdrop {
+    background: rgb(15 20 30 / 0.16);
+  }
+}
+
+.mdrawer-backdrop[data-phase='entering'] {
+  opacity: 0;
+  backdrop-filter: blur(0px);
+  -webkit-backdrop-filter: blur(0px);
+}
+
+.mdrawer-backdrop[data-phase='open'] {
+  opacity: 1;
+}
+
+.mdrawer-backdrop[data-phase='exiting'] {
+  opacity: 0;
+  backdrop-filter: blur(0px);
+  -webkit-backdrop-filter: blur(0px);
+  pointer-events: none;
+  transition:
+    opacity 190ms var(--ease-out-quiet),
+    backdrop-filter 190ms var(--ease-out-quiet),
+    -webkit-backdrop-filter 190ms var(--ease-out-quiet);
+}
+
+.mdrawer-sheet {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  will-change: transform, opacity;
+}
+
+/* Variant: right (slide-over drawer) */
+.mdrawer-backdrop.mdrawer-variant-right {
+  justify-content: flex-end;
+  align-items: stretch;
+  padding: 52px 14px 14px;
+}
+
+.mdrawer-sheet.mdrawer-sheet-right {
+  width: min(460px, 100%);
+  height: 100%;
+  border-radius: 16px;
+  overflow: hidden;
+  background: rgb(18 21 29 / 0.94);
+  backdrop-filter: blur(26px) saturate(150%);
+  -webkit-backdrop-filter: blur(26px) saturate(150%);
+  box-shadow:
+    0 0 0 0.5px rgb(255 255 255 / 0.14),
+    inset 0 0.5px 0 rgb(255 255 255 / 0.08),
+    0 24px 60px rgb(0 0 0 / 0.42);
+  opacity: 0;
+  transform: translate3d(28px, 0, 0) scale(0.99);
+  transition:
+    transform var(--dur-med) var(--ease-spring),
+    opacity var(--dur-fast) var(--ease-out-quiet);
+}
+
+:root[data-theme='light'] .mdrawer-sheet.mdrawer-sheet-right {
+  background: rgb(255 255 255 / 0.94);
+  box-shadow:
+    0 0 0 0.5px rgb(0 0 0 / 0.1),
+    0 24px 60px rgb(0 0 0 / 0.16);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .mdrawer-sheet.mdrawer-sheet-right {
+    background: rgb(255 255 255 / 0.94);
+    box-shadow:
+      0 0 0 0.5px rgb(0 0 0 / 0.1),
+      0 24px 60px rgb(0 0 0 / 0.16);
+  }
+}
+
+.mdrawer-sheet.mdrawer-sheet-right[data-phase='entering'] {
+  opacity: 0;
+  transform: translate3d(28px, 0, 0) scale(0.99);
+}
+
+.mdrawer-sheet.mdrawer-sheet-right[data-phase='open'] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.mdrawer-sheet.mdrawer-sheet-right[data-phase='exiting'] {
+  opacity: 0;
+  transform: translate3d(24px, 0, 0) scale(0.992);
+  transition:
+    transform 200ms var(--ease-out-quiet),
+    opacity 170ms ease;
+}
+
+/* Variant: modal (centered scale + fade sheet) */
+.mdrawer-backdrop.mdrawer-variant-modal {
+  z-index: 70;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgb(6 8 12 / 0.44);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+:root[data-theme='light'] .mdrawer-backdrop.mdrawer-variant-modal {
+  background: rgb(15 20 30 / 0.22);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .mdrawer-backdrop.mdrawer-variant-modal {
+    background: rgb(15 20 30 / 0.22);
+  }
+}
+
+.mdrawer-sheet.mdrawer-sheet-modal {
+  width: min(560px, 100%);
+  max-height: min(86vh, 720px);
+  border-radius: 16px;
+  overflow: hidden;
+  background: rgb(18 21 29 / 0.94);
+  backdrop-filter: blur(28px) saturate(150%);
+  -webkit-backdrop-filter: blur(28px) saturate(150%);
+  box-shadow:
+    0 0 0 0.5px rgb(255 255 255 / 0.14),
+    inset 0 0.5px 0 rgb(255 255 255 / 0.1),
+    0 28px 72px rgb(0 0 0 / 0.5);
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.968);
+  transition:
+    transform var(--dur-med) var(--ease-spring),
+    opacity var(--dur-fast) var(--ease-out-quiet);
+}
+
+:root[data-theme='light'] .mdrawer-sheet.mdrawer-sheet-modal {
+  background: rgb(255 255 255 / 0.95);
+  box-shadow:
+    0 0 0 0.5px rgb(0 0 0 / 0.1),
+    0 24px 60px rgb(0 0 0 / 0.16);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .mdrawer-sheet.mdrawer-sheet-modal {
+    background: rgb(255 255 255 / 0.95);
+    box-shadow:
+      0 0 0 0.5px rgb(0 0 0 / 0.1),
+      0 24px 60px rgb(0 0 0 / 0.16);
+  }
+}
+
+.mdrawer-sheet.mdrawer-sheet-modal[data-phase='entering'] {
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.968);
+}
+
+.mdrawer-sheet.mdrawer-sheet-modal[data-phase='open'] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.mdrawer-sheet.mdrawer-sheet-modal[data-phase='exiting'] {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.974);
+  transition:
+    transform 190ms var(--ease-out-quiet),
+    opacity 160ms ease;
+}
+
+/* Variant: fade (full-screen glass overlay like Mission Control) */
+.mdrawer-backdrop.mdrawer-variant-fade {
+  z-index: 55;
+  padding: 0;
+  align-items: stretch;
+  justify-content: stretch;
+  background: color-mix(in srgb, var(--bg) 56%, transparent);
+  backdrop-filter: blur(22px) saturate(155%);
+  -webkit-backdrop-filter: blur(22px) saturate(155%);
+}
+
+.mdrawer-sheet.mdrawer-sheet-fade {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  opacity: 0;
+  transform: scale(1.028);
+  transition:
+    transform var(--dur-slow) var(--ease-spring),
+    opacity var(--dur-med) var(--ease-out-quiet);
+}
+
+.mdrawer-sheet.mdrawer-sheet-fade[data-phase='entering'] {
+  opacity: 0;
+  transform: scale(1.028);
+}
+
+.mdrawer-sheet.mdrawer-sheet-fade[data-phase='open'] {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.mdrawer-sheet.mdrawer-sheet-fade[data-phase='exiting'] {
+  opacity: 0;
+  transform: scale(1.02);
+  transition:
+    transform 200ms var(--ease-out-quiet),
+    opacity 180ms ease;
+}
+
+/* ============================================================================
+   SlidingTabs — Physically Gliding Frosted Glass Indicator Pill
+   ============================================================================ */
+
+.sliding-tabs {
+  --st-pad: 2px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: var(--st-pad);
+  border-radius: 9px;
+  background: rgb(255 255 255 / 0.06);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 0.1);
+  user-select: none;
+}
+
+:root[data-theme='light'] .sliding-tabs {
+  background: rgb(0 0 0 / 0.048);
+  box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / 0.07);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .sliding-tabs {
+    background: rgb(0 0 0 / 0.048);
+    box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / 0.07);
+  }
+}
+
+.sliding-tabs.size-sm {
+  --st-pad: 2px;
+  border-radius: 9px;
+}
+
+.sliding-tabs.size-md {
+  --st-pad: 3px;
+  border-radius: 10px;
+}
+
+.sliding-tabs-pill {
+  position: absolute;
+  top: var(--st-pad);
+  bottom: var(--st-pad);
+  left: var(--st-pad);
+  z-index: 0;
+  border-radius: 7px;
+  pointer-events: none;
+  opacity: 0;
+  background: rgb(255 255 255 / 0.14);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 0.2),
+    0 0 0 0.5px rgb(255 255 255 / 0.12),
+    0 2px 8px rgb(0 0 0 / 0.24);
+  will-change: transform, width;
+  transition: none;
+}
+
+.sliding-tabs.size-md .sliding-tabs-pill {
+  border-radius: 7.5px;
+}
+
+:root[data-theme='light'] .sliding-tabs-pill {
+  background: rgb(255 255 255 / 0.94);
+  box-shadow:
+    0 1px 3px rgb(0 0 0 / 0.09),
+    0 0 0 0.5px rgb(0 0 0 / 0.08);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .sliding-tabs-pill {
+    background: rgb(255 255 255 / 0.94);
+    box-shadow:
+      0 1px 3px rgb(0 0 0 / 0.09),
+      0 0 0 0.5px rgb(0 0 0 / 0.08);
+  }
+}
+
+.sliding-tabs-pill.visible {
+  opacity: 1;
+}
+
+.sliding-tabs-pill.animated {
+  transition:
+    transform var(--dur-med) var(--ease-spring),
+    width var(--dur-med) var(--ease-spring),
+    opacity var(--dur-fast) ease;
+}
+
+.sliding-tabs-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) ease,
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.sliding-tabs.size-md .sliding-tabs-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7.5px;
+  font-size: 12.5px;
+}
+
+.sliding-tabs-btn:hover {
+  color: var(--text);
+}
+
+.sliding-tabs-btn:active {
+  transform: scale(0.975);
+}
+
+.sliding-tabs-btn.on {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sliding-tabs-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.sliding-tabs-btn.on .sliding-tabs-icon {
+  opacity: 1;
+}
+
+.sliding-tabs-label {
+  line-height: 1;
+}
+
+.sliding-tabs-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4.5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--fill);
+  color: var(--muted);
+}
+
+.sliding-tabs-btn.on .sliding-tabs-badge {
+  color: var(--text);
+}
+
+/* ============================================================================
+   Malleable Split-Pane Stage & 120fps Zero-Lag Divider
+   ============================================================================ */
+
+.wb-main.split-stage,
+.split-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  overflow: hidden;
+}
+
+.wb-main.split-stage[data-mode='horizontal'],
+.split-stage[data-mode='horizontal'] {
+  flex-direction: row;
+}
+
+.wb-main.split-stage[data-mode='single'],
+.wb-main.split-stage[data-mode='vertical'],
+.wb-main.split-stage[data-orientation='vertical'],
+.split-stage[data-mode='single'],
+.split-stage[data-mode='vertical'],
+.split-stage[data-orientation='vertical'],
+.split-stage.is-vertical {
+  flex-direction: column;
+}
+
+.split-pane {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition:
+    flex-basis var(--dur-med) var(--ease-spring),
+    flex-grow var(--dur-med) var(--ease-spring),
+    opacity var(--dur-fast) var(--ease-out-quiet);
+}
+
+.split-stage[data-dragging='true'],
+.split-stage[data-dragging='true'] .split-pane {
+  user-select: none;
+  transition: none !important;
+}
+
+.split-divider {
+  position: relative;
+  flex: none;
+  width: 10px;
+  margin: 0 -4px;
+  z-index: 16;
+  cursor: col-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+}
+
+.split-stage[data-orientation='vertical'] > .split-divider,
+.split-divider[data-orientation='vertical'] {
+  width: auto;
+  height: 10px;
+  margin: -4px 0;
+  cursor: row-resize;
+}
+
+.split-divider-pill {
+  width: 3px;
+  height: 28px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 36%, transparent);
+  opacity: 0.45;
+  will-change: transform, height, width, opacity;
+  transition:
+    height var(--dur-fast) var(--ease-spring),
+    width var(--dur-fast) var(--ease-spring),
+    background var(--dur-fast) ease,
+    opacity var(--dur-fast) ease,
+    box-shadow var(--dur-fast) ease;
+}
+
+.split-stage[data-orientation='vertical'] > .split-divider .split-divider-pill,
+.split-divider[data-orientation='vertical'] .split-divider-pill {
+  width: 28px;
+  height: 3px;
+}
+
+.split-divider:hover .split-divider-pill,
+.split-divider:focus-visible .split-divider-pill {
+  opacity: 1;
+  width: 4px;
+  height: 44px;
+  background: color-mix(in srgb, var(--accent) 76%, transparent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.split-stage[data-orientation='vertical'] > .split-divider:hover .split-divider-pill,
+.split-divider[data-orientation='vertical']:hover .split-divider-pill,
+.split-divider[data-orientation='vertical']:focus-visible .split-divider-pill {
+  width: 44px;
+  height: 4px;
+}
+
+.split-divider[data-dragging='true'] .split-divider-pill,
+.split-divider:active .split-divider-pill {
+  opacity: 1;
+  width: 4px;
+  height: 58px;
+  background: var(--accent);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.split-stage[data-orientation='vertical'] > .split-divider[data-dragging='true'] .split-divider-pill,
+.split-divider[data-orientation='vertical'][data-dragging='true'] .split-divider-pill,
+.split-divider[data-orientation='vertical']:active .split-divider-pill {
+  width: 58px;
+  height: 4px;
+}
+
+/* ============================================================================
+   Malleable Header Bar & Layout Recipes Popover
+   ============================================================================ */
+
+.malleable-bar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.malleable-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.malleable-bar-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.malleable-bar-btn:active {
+  transform: scale(0.98);
+}
+
+.malleable-bar-btn.on {
+  background: var(--fill);
+  color: var(--text);
+  box-shadow: inset 0 0 0 0.5px var(--line);
+}
+
+.malleable-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 220px;
+  padding: 6px;
+  border-radius: 13px;
+  background: rgb(18 21 29 / 0.94);
+  backdrop-filter: blur(26px) saturate(150%);
+  -webkit-backdrop-filter: blur(26px) saturate(150%);
+  box-shadow:
+    0 0 0 0.5px rgb(255 255 255 / 0.14),
+    inset 0 0.5px 0 rgb(255 255 255 / 0.08),
+    0 18px 46px rgb(0 0 0 / 0.44);
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transform-origin: top right;
+  animation: malleable-pop-in var(--dur-fast) var(--ease-spring) both;
+}
+
+:root[data-theme='light'] .malleable-popover {
+  background: rgb(255 255 255 / 0.95);
+  box-shadow:
+    0 0 0 0.5px rgb(0 0 0 / 0.1),
+    0 18px 42px rgb(0 0 0 / 0.14);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .malleable-popover {
+    background: rgb(255 255 255 / 0.95);
+    box-shadow:
+      0 0 0 0.5px rgb(0 0 0 / 0.1),
+      0 18px 42px rgb(0 0 0 / 0.14);
+  }
+}
+
+.malleable-recipe-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.malleable-recipe-item:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.malleable-recipe-item:active {
+  transform: scale(0.985);
+}
+
+.malleable-recipe-item.on {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-weight: 560;
+}
+
+@keyframes malleable-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* ============================================================================
+   Living Workspace Micro-Physics (Enhances Superspace Surfaces Quietly)
+   ============================================================================ */
+
+/* Tactile press & silky background/color ease on primary interactive chrome */
+.wb-item,
+.bar-btn,
+.wb-head-toggle {
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    box-shadow var(--dur-fast) ease,
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.bar-btn:active,
+.wb-head-toggle:active {
+  transform: scale(0.98);
+}
+
+.wb-item:active {
+  transform: scale(0.98);
+}
+
+.wb-item:hover:active {
+  transform: translate3d(1px, 0, 0) scale(0.98);
+}
+
+/* Smooth width/opacity glide when toggling Sidebar (⌘B) & Inspector (⌘\) */
+.wb-sidebar {
+  transition:
+    width var(--dur-med) var(--ease-spring),
+    opacity var(--dur-med) var(--ease-out-quiet),
+    transform var(--dur-med) var(--ease-spring);
+}
+
+.wb-inspector {
+  transition:
+    width var(--dur-med) var(--ease-spring),
+    opacity var(--dur-med) var(--ease-out-quiet),
+    transform var(--dur-med) var(--ease-spring);
+}
+
+.wb-root.resizing .wb-inspector {
+  transition: none !important;
+}
+
+/* Subtle 6px vertical spring settle + fade when switching active threads/artifacts */
+.wb-sheet-motion {
+  animation: wb-sheet-settle var(--dur-med) var(--ease-spring) both;
+}
+
+@keyframes wb-sheet-settle {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.996);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Calm living breathing ring for active working agents (zero visual noise) */
+.status-dot.working,
+.dot.dot-working {
+  position: relative;
+  animation: living-dot-breathe 2.4s ease-in-out infinite;
+}
+
+.status-dot.working::after,
+.dot.dot-working::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--accent) 52%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  animation: living-ring-pulse 2.4s var(--ease-out-quiet) infinite;
+}
+
+.acard.is-working {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--line)),
+    0 12px 34px color-mix(in srgb, var(--accent) 12%, rgb(0 0 0 / 0.16));
+  animation: living-card-glow 3.2s ease-in-out infinite;
+}
+
+@keyframes living-dot-breathe {
+  0%,
+  100% {
+    opacity: 0.92;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.52;
+    transform: scale(0.92);
+  }
+}
+
+@keyframes living-ring-pulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(1.75);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.75);
+  }
+}
+
+@keyframes living-card-glow {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 36%, var(--line)),
+      0 12px 32px color-mix(in srgb, var(--accent) 10%, rgb(0 0 0 / 0.14));
+  }
+  50% {
+    box-shadow:
+      0 0 0 1.25px color-mix(in srgb, var(--accent) 56%, var(--line)),
+      0 14px 38px color-mix(in srgb, var(--accent) 18%, rgb(0 0 0 / 0.18));
+  }
+}
+
+/* Gentle hover lift & border illumination on cards and tiling panes */
+.mc-card,
+.mc-tile {
+  transition:
+    transform var(--dur-fast) var(--ease-spring),
+    box-shadow var(--dur-med) var(--ease-out-quiet),
+    border-color var(--dur-fast) ease;
+}
+
+.mc-card:hover,
+.mc-tile:hover {
+  transform: translate3d(0, -1.5px, 0);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 46%, var(--line)),
+    0 10px 26px rgb(0 0 0 / 0.14);
+}
+
+.acard {
+  transition: box-shadow var(--dur-med) var(--ease-out-quiet);
+}
+
+.acard:hover:not(.selected):not(.entered):not(.waiting) {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--text) 16%, var(--line)),
+    0 14px 36px rgb(0 0 0 / 0.12);
+}
+
+:root[data-theme='dark'] .acard:hover:not(.selected):not(.entered):not(.waiting) {
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.18),
+    0 16px 40px rgb(0 0 0 / 0.48);
+}
+
+.spane {
+  transition:
+    transform var(--dur-fast) var(--ease-spring),
+    box-shadow var(--dur-med) var(--ease-out-quiet);
+}
+
+.spane:hover:not(.selected):not(.waiting) {
+  box-shadow:
+    0 0 0 0.75px color-mix(in srgb, var(--text) 16%, var(--line)),
+    0 12px 34px rgb(0 0 0 / 0.14);
+}
+
+:root[data-theme='dark'] .spane:hover:not(.selected):not(.waiting) {
+  box-shadow:
+    0 0 0 0.75px rgb(255 255 255 / 0.16),
+    0 14px 38px rgb(0 0 0 / 0.4);
+}
+
+/* Smooth enter settle for newly added mission tasks & enabled widgets */
+.mb-task-card,
+.wp-root,
+.widget-pane {
+  animation: item-settle-in var(--dur-med) var(--ease-spring) both;
+}
+
+@keyframes item-settle-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* ============================================================================
+   Accessibility: Respect prefers-reduced-motion cleanly everywhere
+   ============================================================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  .mdrawer-backdrop,
+  .mdrawer-sheet,
+  .sliding-tabs-pill,
+  .sliding-tabs-btn,
+  .split-pane,
+  .split-divider-pill,
+  .malleable-bar-btn,
+  .malleable-recipe-item,
+  .wb-item,
+  .bar-btn,
+  .wb-head-toggle,
+  .wb-sidebar,
+  .wb-inspector,
+  .mc-card,
+  .mc-tile,
+  .acard,
+  .spane {
+    transition: none !important;
+  }
+
+  .malleable-popover,
+  .wb-sheet-motion,
+  .status-dot.working,
+  .status-dot.working::after,
+  .dot.dot-working,
+  .dot.dot-working::after,
+  .acard.is-working,
+  .mb-task-card,
+  .wp-root,
+  .widget-pane {
+    animation: none !important;
+  }
+}

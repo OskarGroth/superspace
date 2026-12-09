@@ -1,0 +1,432 @@
+// Superspace's local database (SQLite through node:sqlite, in its state folder). It never
+// leaves Oskar's devices.
+//
+// Two kinds of tables:
+// - Superspace's own data (the archive, and later names, profiles, tasks, views): migrated
+//   step by step and never dropped. A failed step stops the host rather than lose any of it.
+// - An index over the agents' sessions (for now: what each transcript's head and tail say),
+//   rebuildable at any time from the agents' own files, which stay the truth for
+//   conversations and are never written. A new index version simply rebuilds it.
+
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+/** Steps for Superspace's own data, in order; PRAGMA user_version counts those applied. */
+const DATA_MIGRATIONS: string[] = [
+  `CREATE TABLE archived (session_id TEXT PRIMARY KEY, at INTEGER NOT NULL, by TEXT NOT NULL)`,
+  `
+    CREATE TABLE agent_mail (
+      id TEXT PRIMARY KEY,
+      from_session TEXT NOT NULL,
+      to_session TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      event TEXT,
+      title TEXT,
+      body TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      state TEXT NOT NULL,
+      cid TEXT,
+      sent_at INTEGER
+    );
+    CREATE INDEX agent_mail_to_state ON agent_mail (to_session, state);
+    CREATE TABLE agent_watches (
+      watcher TEXT NOT NULL,
+      target TEXT NOT NULL,
+      since INTEGER NOT NULL,
+      cid TEXT,
+      PRIMARY KEY (watcher, target)
+    );
+    CREATE TABLE agent_seen (
+      session_id TEXT PRIMARY KEY,
+      turn_at INTEGER,
+      needs TEXT
+    );
+    CREATE TABLE agent_sends (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      from_session TEXT NOT NULL,
+      to_session TEXT NOT NULL,
+      at INTEGER NOT NULL
+    );
+    CREATE TABLE agent_answers (
+      call_key TEXT PRIMARY KEY,
+      answer_json TEXT NOT NULL,
+      at INTEGER NOT NULL
+    );
+    CREATE TABLE agent_wakes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      to_session TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      cid TEXT UNIQUE
+    );
+    CREATE TABLE agent_notes (
+      session_id TEXT PRIMARY KEY,
+      text TEXT NOT NULL,
+      at INTEGER NOT NULL
+    );
+    CREATE TABLE agent_oskar (
+      session_id TEXT PRIMARY KEY,
+      at INTEGER NOT NULL
+    );
+  `,
+  `CREATE TABLE IF NOT EXISTS agent_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+  `
+    CREATE TABLE spaces (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE artifacts (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      session_id TEXT,
+      content TEXT,
+      revision INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE placements (
+      id TEXT PRIMARY KEY,
+      space_id TEXT NOT NULL,
+      artifact_id TEXT NOT NULL,
+      x REAL NOT NULL,
+      y REAL NOT NULL,
+      w REAL NOT NULL,
+      h REAL NOT NULL,
+      z INTEGER NOT NULL DEFAULT 0,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      collapsed INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      UNIQUE (space_id, artifact_id)
+    );
+    CREATE INDEX placements_space ON placements (space_id);
+    CREATE TABLE space_edges (
+      id TEXT PRIMARY KEY,
+      space_id TEXT NOT NULL,
+      from_id TEXT NOT NULL,
+      to_id TEXT NOT NULL,
+      relation TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      UNIQUE (space_id, from_id, to_id, relation)
+    );
+    CREATE INDEX space_edges_space ON space_edges (space_id);
+    CREATE TABLE space_dismissed (
+      space_id TEXT NOT NULL,
+      artifact_id TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      PRIMARY KEY (space_id, artifact_id)
+    );
+    CREATE TABLE IF NOT EXISTS artifact_calls (
+      call_key TEXT PRIMARY KEY,
+      caller TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      artifact_id TEXT NOT NULL,
+      bytes INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS artifact_calls_caller ON artifact_calls (caller);
+  `,
+  `
+    CREATE TABLE IF NOT EXISTS artifact_calls (
+      call_key TEXT PRIMARY KEY,
+      caller TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      artifact_id TEXT NOT NULL,
+      bytes INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS artifact_calls_caller ON artifact_calls (caller);
+  `,
+  `
+    DELETE FROM artifacts
+    WHERE kind != 'thread'
+      AND id NOT IN (SELECT DISTINCT artifact_id FROM placements);
+    DELETE FROM space_edges
+    WHERE from_id NOT IN (SELECT id FROM artifacts)
+       OR to_id NOT IN (SELECT id FROM artifacts);
+    DELETE FROM space_dismissed
+    WHERE artifact_id NOT IN (SELECT id FROM artifacts);
+  `,
+  `
+    ALTER TABLE artifacts ADD COLUMN review_state TEXT;
+    ALTER TABLE artifacts ADD COLUMN request_feedback INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE artifacts ADD COLUMN review_note TEXT;
+  `,
+  `
+    ALTER TABLE artifacts ADD COLUMN review_client_id TEXT;
+    ALTER TABLE artifacts ADD COLUMN review_delivered INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE artifacts ADD COLUMN review_message TEXT;
+  `,
+  `
+    ALTER TABLE artifacts ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0;
+  `,
+  `
+    CREATE TABLE mission_tasks (
+      id TEXT PRIMARY KEY,
+      space_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      owner_session TEXT,
+      creator_session TEXT,
+      cohort_id TEXT,
+      depends_on_json TEXT NOT NULL DEFAULT '[]',
+      outcome_artifact_id TEXT,
+      outcome_note TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX mission_tasks_space ON mission_tasks (space_id, status);
+    CREATE INDEX mission_tasks_owner ON mission_tasks (owner_session);
+
+    CREATE TABLE mission_cohorts (
+      cohort_id TEXT NOT NULL,
+      parent_session TEXT NOT NULL,
+      child_session TEXT NOT NULL,
+      settled INTEGER NOT NULL DEFAULT 0,
+      settled_at INTEGER,
+      summary TEXT,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (cohort_id, child_session)
+    );
+    CREATE INDEX mission_cohorts_child ON mission_cohorts (child_session);
+    CREATE INDEX mission_cohorts_parent ON mission_cohorts (parent_session);
+
+    CREATE TABLE thread_segments (
+      thread_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      session_id TEXT NOT NULL,
+      backend TEXT NOT NULL,
+      profile TEXT,
+      model TEXT,
+      effort TEXT,
+      handoff_mode TEXT NOT NULL DEFAULT 'initial',
+      started_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      last_seen_entry_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (thread_id, seq)
+    );
+    CREATE INDEX thread_segments_session ON thread_segments (session_id);
+
+    CREATE TABLE thread_active (
+      thread_id TEXT PRIMARY KEY,
+      active_session_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `,
+  `
+    CREATE TABLE widgets (
+      id TEXT PRIMARY KEY,
+      space_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT,
+      scopes_json TEXT NOT NULL DEFAULT '[]',
+      html TEXT NOT NULL,
+      prev_html TEXT,
+      revision INTEGER NOT NULL DEFAULT 1,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      creator_session TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX widgets_space ON widgets (space_id, enabled);
+  `,
+  `
+    CREATE TABLE workspace_specs (
+      space_id TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL DEFAULT 0,
+      spec_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE workspace_spec_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      space_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      spec_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX workspace_spec_history_space ON workspace_spec_history (space_id, id DESC);
+  `,
+  `
+    CREATE TABLE review_requests (
+      client_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      sig TEXT NOT NULL,
+      result_json TEXT,
+      brief TEXT,
+      title TEXT,
+      delivery_attempt INTEGER NOT NULL DEFAULT 0,
+      delivered INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+  `,
+  `
+    CREATE TABLE quota_observations (
+      backend TEXT NOT NULL,
+      profile TEXT NOT NULL DEFAULT '',
+      data TEXT,
+      updated_at INTEGER NOT NULL,
+      watermark INTEGER NOT NULL DEFAULT 0,
+      window_watermarks TEXT,
+      PRIMARY KEY (backend, profile)
+    );
+  `,
+  `
+    CREATE TABLE mission_cohort_meta (
+      cohort_id TEXT PRIMARY KEY,
+      parent_session TEXT NOT NULL,
+      expected_count INTEGER NOT NULL DEFAULT 1,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE goals (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      objective TEXT NOT NULL,
+      verification TEXT NOT NULL DEFAULT '',
+      constraints TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      max_turns INTEGER NOT NULL DEFAULT 10,
+      turns_used INTEGER NOT NULL DEFAULT 0,
+      max_wall_ms INTEGER NOT NULL DEFAULT 3600000,
+      verify_backend TEXT,
+      verify_profile TEXT,
+      verify_rounds_used INTEGER NOT NULL DEFAULT 0,
+      max_verify_rounds INTEGER NOT NULL DEFAULT 2,
+      active_audit_session_id TEXT,
+      last_progress_digest TEXT,
+      stagnant_turns INTEGER NOT NULL DEFAULT 0,
+      pending_dispatch_cid TEXT,
+      revision INTEGER NOT NULL DEFAULT 1,
+      summary TEXT,
+      pause_reason TEXT,
+      created_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      completed_at INTEGER
+    );
+    CREATE INDEX goals_session ON goals (session_id, status);
+    CREATE TABLE goal_audits (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL,
+      round INTEGER NOT NULL,
+      auditor_session_id TEXT NOT NULL,
+      backend TEXT NOT NULL,
+      status TEXT NOT NULL,
+      verdict_excerpt TEXT,
+      created_at INTEGER NOT NULL,
+      settled_at INTEGER
+    );
+    CREATE INDEX goal_audits_goal ON goal_audits (goal_id, round);
+    CREATE INDEX goal_audits_session ON goal_audits (auditor_session_id);
+    CREATE TABLE goal_requests (
+      client_id TEXT PRIMARY KEY,
+      sig TEXT NOT NULL,
+      goal_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+  `,
+];
+
+/** Bump to rebuild the index (its tables are dropped and made again). */
+const INDEX_VERSION = 3;
+const INDEX_TABLES = `
+  CREATE TABLE transcript_meta (
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    cwd TEXT,
+    first_prompt TEXT,
+    tail_title TEXT,
+    checklist TEXT,
+    outcome TEXT
+  );
+`;
+
+/** Where a host that stopped on purpose says why (read by `tools/service.ts status`). */
+export const stoppedFile = (stateDir: string) => join(stateDir, 'stopped.json');
+
+export function recordStopped(stateDir: string, reason: string): void {
+  writeFileSync(stoppedFile(stateDir), JSON.stringify({ at: new Date().toISOString(), reason }, null, 2));
+}
+
+export function clearStopped(stateDir: string): void {
+  rmSync(stoppedFile(stateDir), { force: true });
+}
+
+/** A step of Superspace's own data failed: the host stops rather than lose that data. */
+export class MigrationError extends Error {}
+
+export class Db {
+  readonly sql: DatabaseSync;
+
+  constructor(file: string) {
+    this.sql = new DatabaseSync(file, { timeout: 2000 });
+    this.sql.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    this.migrateData();
+    this.ensureIndex();
+  }
+
+  /**
+   * The state folder's database. A file that isn't a usable database (damaged, or not SQLite)
+   * is moved aside, never deleted, and a new one started, so the host doesn't stop over it:
+   * conversations live in the agents' files, and the move keeps Superspace's own data for a
+   * look. A failed data migration still stops the host: it must never quietly lose that data.
+   */
+  static in(stateDir: string, log: (msg: string) => void = console.error): Db {
+    const file = join(stateDir, 'superspace.db');
+    try {
+      return new Db(file);
+    } catch (err) {
+      if (err instanceof MigrationError) throw err;
+      const aside = `${file}.corrupt-${Date.now()}`;
+      for (const suffix of ['', '-wal', '-shm']) if (existsSync(file + suffix)) renameSync(file + suffix, aside + suffix);
+      log(`Superspace's database could not be opened (${(err as Error).message}); moved it to ${aside} and started a new one.`);
+      return new Db(file);
+    }
+  }
+
+  private migrateData(): void {
+    const at = Number((this.sql.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+    for (let v = at; v < DATA_MIGRATIONS.length; v++) {
+      // One transaction per step: a failure leaves the data as it was, and the host stops.
+      this.sql.exec('BEGIN');
+      try {
+        this.sql.exec(DATA_MIGRATIONS[v]);
+        this.sql.exec(`PRAGMA user_version = ${v + 1}`);
+        this.sql.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.sql.exec('ROLLBACK');
+        } catch {
+          // The step's own error is the one to report.
+        }
+        throw new MigrationError(`Superspace's database could not be updated (step ${v + 1}): ${(err as Error).message}`);
+      }
+    }
+  }
+
+  private ensureIndex(): void {
+    this.sql.exec('CREATE TABLE IF NOT EXISTS index_info (key TEXT PRIMARY KEY, value TEXT)');
+    const row = this.sql.prepare("SELECT value FROM index_info WHERE key = 'version'").get() as { value: string } | undefined;
+    if (Number(row?.value) === INDEX_VERSION) {
+      try {
+        this.sql.prepare('SELECT 1 FROM transcript_meta LIMIT 1').get();
+        return;
+      } catch {
+        // Damaged: rebuilt below.
+      }
+    }
+    // Missing, older or broken: it only caches what the agents' files say, so start it afresh.
+    this.sql.exec('DROP TABLE IF EXISTS transcript_meta');
+    this.sql.exec(INDEX_TABLES);
+    this.sql.prepare("INSERT OR REPLACE INTO index_info (key, value) VALUES ('version', ?)").run(String(INDEX_VERSION));
+  }
+
+  close(): void {
+    this.sql.close();
+  }
+}

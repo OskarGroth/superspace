@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Superspace — The space for superintelligence.</title>
+    <meta
+      name="description"
+      content="An open-source, local-first workspace for Claude Code, Codex, and Antigravity. Agents orchestrate and cross-check each other on your Mac — reachable from your iPhone over Tailscale with zero cloud relays and zero telemetry."
+    />
+    <meta property="og:title" content="Superspace — The space for superintelligence." />
+    <meta
+      property="og:description"
+      content="Open-source, local-first post-AI workspace for Claude Code, Codex, and Antigravity. Zero cloud relays. Zero telemetry."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://superspace.sh" />
+    <meta property="og:image" content="https://superspace.sh/hero-desktop.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#09090b" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  </head>
+  <body>
+    <header class="nav">
+      <div class="wrap nav-inner">
+        <a href="#" class="brand">
+          <img src="/favicon.svg" alt="" class="brand-mark" width="24" height="24" />
+          <span>superspace</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#architecture" class="nav-hide-sm">Architecture</a>
+          <a href="#security" class="nav-hide-sm">Security</a>
+          <a href="#quickstart" class="nav-hide-sm">Quickstart</a>
+          <a
+            href="https://github.com/OskarGroth/superspace"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="nav-gh"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.11.78-.25.78-.55 0-.27-.01-1.16-.02-2.11-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.69 1.24 3.35.95.1-.74.4-1.24.73-1.53-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.96 10.96 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.79-.01 3.17 0 .31.21.67.79.55A11.52 11.52 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"
+              />
+            </svg>
+            <span>GitHub</span>
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <!-- Hero -->
+      <section class="hero">
+        <canvas id="hero-contours" class="hero-canvas" aria-hidden="true"></canvas>
+        <div class="wrap hero-content">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Open Source · Local-First · Zero Telemetry</span>
+          </div>
+
+          <h1>The space for superintelligence.</h1>
+
+          <p class="hero-sub">
+            An open-source, local-first workspace for Claude Code, Codex, and Antigravity. Agents orchestrate and
+            cross-check each other on your Mac — surfacing only decisions and proof, at your desk or on your iPhone
+            over Tailscale.
+          </p>
+
+          <div class="hero-actions">
+            <a href="#quickstart" class="btn btn-primary">Try in 10 seconds</a>
+            <a
+              href="https://github.com/OskarGroth/superspace"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-ghost"
+            >
+              View on GitHub
+            </a>
+            <a href="#security" class="btn btn-ghost">Security Model</a>
+          </div>
+
+          <div class="cmd-block" data-cmd-block>
+            <div class="cmd-tabs" role="tablist" aria-label="Quickstart commands">
+              <button type="button" class="cmd-tab active" role="tab" aria-selected="true" data-cmd-tab="demo">
+                Synthetic Demo
+              </button>
+              <button type="button" class="cmd-tab" role="tab" aria-selected="false" data-cmd-tab="install">
+                Install Mac Host
+              </button>
+            </div>
+            <div class="cmd-row">
+              <pre class="cmd-code"><code data-cmd-text></code></pre>
+              <button type="button" class="cmd-copy" data-cmd-copy>Copy</button>
+            </div>
+            <div class="cmd-note" data-cmd-note></div>
+          </div>
+
+          <!-- Interactive Surface Showcase -->
+          <div class="stage-wrap">
+            <div class="stage-frame" id="stage-frame">
+              <img
+                id="stage-img"
+                src="/hero-desktop.png"
+                alt="Superspace macOS Desktop App — frameless quiet obsidian canvas with live Contours relief and explicit approval card"
+                width="1360"
+                height="880"
+              />
+            </div>
+            <div class="stage-controls">
+              <div class="stage-tabs" role="tablist" aria-label="Workspace surfaces">
+                <button type="button" class="stage-tab active" role="tab" aria-selected="true" data-stage-tab="desktop">
+                  Mac App
+                </button>
+                <button type="button" class="stage-tab" role="tab" aria-selected="false" data-stage-tab="qr">
+                  2s QR Pairing
+                </button>
+                <button type="button" class="stage-tab" role="tab" aria-selected="false" data-stage-tab="mobile">
+                  iPhone over Tailscale
+                </button>
+              </div>
+              <p class="stage-caption" id="stage-caption">
+                Superspace.app on macOS — frameless obsidian window, live Contours surface, explicit Bash approval card,
+                and Dock/Tray badges.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Three Asymmetric Pillars -->
+      <section class="section" id="architecture">
+        <div class="wrap">
+          <div class="section-label">Post-AI Architecture</div>
+          <h2 class="section-title">Built for after you stop babysitting tabs.</h2>
+          <p class="section-lead">
+            Other tools build cloud relays or ask you to juggle 100 agent windows. Superspace treats orchestration as a
+            host primitive and keeps the surface calm.
+          </p>
+
+          <div class="pillars">
+            <article class="pillar">
+              <div class="pillar-num">01</div>
+              <h3>Your agents talk to each other, so you only review decisions.</h3>
+              <div class="pillar-body">
+                <p>
+                  Run Claude Code, OpenAI Codex, and Google Antigravity in isolated git worktrees behind one unified
+                  host. Agents spawn helpers, exchange structured mail, and run blind read-only cross-model audits under
+                  strict host-enforced turn and depth budgets — surfacing clear approval cards and diffs rather than raw
+                  log noise.
+                </p>
+                <div class="pillar-tags">
+                  <span class="pillar-tag">Cross-Model Council</span>
+                  <span class="pillar-tag">Isolated Worktrees</span>
+                  <span class="pillar-tag">Cross-Account Carry-Over</span>
+                </div>
+              </div>
+            </article>
+
+            <article class="pillar">
+              <div class="pillar-num">02</div>
+              <h3>A living obsidian canvas, not another boxed IDE.</h3>
+              <div class="pillar-body">
+                <p>
+                  Written from scratch in Solid 2 (~30k LOC, 17 runtime dependencies) with a frameless macOS desktop app
+                  (<code>Superspace.app</code>). Bespoke interactive artifacts materialize directly beside your thread
+                  in opaque-origin sandboxes, paired with <code>@file</code> &amp; <code>/slash</code> autocomplete,
+                  inline File Viewer, and 100% local Apple Silicon Metal Whisper dictation.
+                </p>
+                <div class="pillar-tags">
+                  <span class="pillar-tag">Solid 2 Core</span>
+                  <span class="pillar-tag">Superspace.app</span>
+                  <span class="pillar-tag">Local Metal Whisper</span>
+                </div>
+              </div>
+            </article>
+
+            <article class="pillar">
+              <div class="pillar-num">03</div>
+              <h3>One Mac host. Any device. Zero cloud relays.</h3>
+              <div class="pillar-body">
+                <p>
+                  Detached per-session runners live on your Mac Studio or MacBook and survive host restarts and updates
+                  without dropping a turn. Open <strong>Settings → Pair a device</strong>, point your iPhone camera at
+                  the single-use 60-second QR code, and approve turns or dictate prompts over private Tailscale Serve
+                  with zero-content Web Push.
+                </p>
+                <div class="pillar-tags">
+                  <span class="pillar-tag">Detached Runners</span>
+                  <span class="pillar-tag">Tailscale Serve</span>
+                  <span class="pillar-tag">60s Single-Use QR</span>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bring Your Own Subscription -->
+      <section class="section">
+        <div class="wrap">
+          <div class="section-label">Bring Your Own Subscription</div>
+          <h2 class="section-title">No API markups. No token scraping. No lock-in.</h2>
+          <p class="section-lead">
+            Superspace drives the official local CLIs you already pay for and actively scrubs API-key environment
+            variables from every child runner.
+          </p>
+
+          <div class="byos-grid">
+            <div class="byos-item">
+              <div class="byos-name">Claude Code</div>
+              <div class="byos-proto">Official Agent SDK · Multi-Profile</div>
+              <p class="byos-desc">
+                Runs on your own Claude subscription login with clean multi-account switching and explicit approvals.
+              </p>
+            </div>
+            <div class="byos-item">
+              <div class="byos-name">OpenAI Codex</div>
+              <div class="byos-proto">app-server --stdio · Seatbelt</div>
+              <p class="byos-desc">
+                Uses your ChatGPT login strictly over stdio with macOS sandbox enforcement and blind audit support.
+              </p>
+            </div>
+            <div class="byos-item">
+              <div class="byos-name">Antigravity</div>
+              <div class="byos-proto">agy acp --stdio --sandbox</div>
+              <p class="byos-desc">
+                Drives the official sandboxed ACP protocol on your Google account with live quota awareness.
+              </p>
+            </div>
+            <div class="byos-item">
+              <div class="byos-name">Metal Whisper</div>
+              <div class="byos-proto">whisper-cpp · Apple Silicon</div>
+              <p class="byos-desc">
+                ~600ms local speech-to-text on your own GPU. Voice audio never leaves your Mac.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Auditable in an Afternoon / Security -->
+      <section class="section" id="security">
+        <div class="wrap">
+          <div class="section-label">Trust &amp; Threat Model</div>
+          <h2 class="section-title">Small enough to audit in an afternoon.</h2>
+          <p class="section-lead">
+            No analytics SDKs. No hosted cloud microVMs. No silent approval bypasses. Here is what Superspace stops —
+            and what it honestly doesn’t.
+          </p>
+
+          <div class="specs-row">
+            <div>
+              <div class="spec-val">~30k</div>
+              <div class="spec-desc">Lines of Solid 2 + Node core</div>
+            </div>
+            <div>
+              <div class="spec-val">0 B</div>
+              <div class="spec-desc">Telemetry sent anywhere</div>
+            </div>
+            <div>
+              <div class="spec-val">0</div>
+              <div class="spec-desc">Cloud relays or SaaS hops</div>
+            </div>
+            <div>
+              <div class="spec-val">MIT</div>
+              <div class="spec-desc">Open source, forever</div>
+            </div>
+          </div>
+
+          <table class="threat-table">
+            <thead>
+              <tr>
+                <th>Boundary</th>
+                <th>What Superspace Stops</th>
+                <th>Honest Limit</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Network &amp; Pairing</td>
+                <td>
+                  Binds strictly to <code>127.0.0.1</code> + owner-only Tailscale Serve (<code>whois</code> identity +
+                  exact <code>Origin</code> + 256-bit install key + single-use 60s QR tickets).
+                </td>
+                <td>Anyone logged into your own Mac account or an already-paired device has your access.</td>
+              </tr>
+              <tr>
+                <td>Agent Output &amp; UI</td>
+                <td>
+                  Untrusted transcripts and agent-generated HTML run inside opaque-origin <code>sandbox=""</code> frames
+                  (<code>default-src 'none'</code>) and can never read keys or trigger approvals.
+                </td>
+                <td>If you explicitly click Allow on a destructive shell command, the command runs as you.</td>
+              </tr>
+              <tr>
+                <td>Subscriptions &amp; Apps</td>
+                <td>
+                  Never reads or pools OAuth tokens; never writes to the Claude Mac app’s settings, sockets, or live
+                  sessions.
+                </td>
+                <td>Your prompts still go directly to the model provider you chose (Anthropic, OpenAI, Google).</td>
+              </tr>
+              <tr>
+                <td>Push &amp; Desktop</td>
+                <td>
+                  OS notifications and Web Push carry zero session content — only generic wording. Desktop Electron app
+                  isolates sandboxed frames and allows audio-only main-frame mic access.
+                </td>
+                <td>Apple / browser push gateways still see notification timing metadata when Web Push is enabled.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Final Quickstart -->
+      <section class="section" id="quickstart">
+        <div class="wrap cta-section">
+          <div class="section-label">Quickstart</div>
+          <h2 class="section-title">Try it in 10 seconds without touching your real sessions.</h2>
+          <p class="section-lead">
+            Requires macOS and Node.js 23.6+. Start with the isolated synthetic demo, or install the background Mac host
+            and optional <code>Superspace.app</code> desktop wrapper.
+          </p>
+
+          <div class="cmd-block" data-cmd-block>
+            <div class="cmd-tabs" role="tablist" aria-label="Quickstart commands">
+              <button type="button" class="cmd-tab active" role="tab" aria-selected="true" data-cmd-tab="demo">
+                Synthetic Demo
+              </button>
+              <button type="button" class="cmd-tab" role="tab" aria-selected="false" data-cmd-tab="install">
+                Install Mac Host
+              </button>
+            </div>
+            <div class="cmd-row">
+              <pre class="cmd-code"><code data-cmd-text></code></pre>
+              <button type="button" class="cmd-copy" data-cmd-copy>Copy</button>
+            </div>
+            <div class="cmd-note" data-cmd-note></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="wrap footer-inner">
+        <div>Built by Oskar Groth · MIT License</div>
+        <div class="footer-links">
+          <a href="https://github.com/OskarGroth/superspace" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a
+            href="https://github.com/OskarGroth/superspace/blob/main/docs/ARCHITECTURE.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Architecture
+          </a>
+          <a
+            href="https://github.com/OskarGroth/superspace/blob/main/SECURITY.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Security
+          </a>
+          <a
+            href="https://github.com/OskarGroth/superspace/blob/main/docs/design/README.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Design Philosophy
+          </a>
+        </div>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

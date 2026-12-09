@@ -1,0 +1,1149 @@
+// Wire types shared by the local server and the web UI.
+
+/** Agent backends Superspace can drive. */
+export const BACKENDS = ['claude', 'codex', 'antigravity'] as const;
+export type BackendId = (typeof BACKENDS)[number];
+
+/** Where one of Superspace's sessions stands. */
+export type SessionStatus = 'working' | 'waiting' | 'idle' | 'not-running';
+
+/** Closed typed attention kind derived strictly from host/runtime events (never agent free text). */
+export const ATTENTION_KINDS = ['none', 'approval', 'question', 'plan', 'error', 'hold'] as const;
+export type AttentionKind = (typeof ATTENTION_KINDS)[number];
+
+export interface SessionSummary {
+  id: string;
+  /** Which agent backend runs this session (absent means Claude Code). */
+  backend?: BackendId;
+  /** Repository or folder the session belongs to; worktrees group under their repository. */
+  project: { key: string; name: string; path: string };
+  cwd: string;
+  title: string;
+  /** Last write to the transcript, epoch ms. */
+  lastActivity: number;
+  size: number;
+  status: SessionStatus;
+  /** Closed typed attention kind for badges/priority without parsing waitingFor text. */
+  attention?: AttentionKind;
+  /** What a waiting session waits for. */
+  waitingFor?: string;
+  /** Number of open permission/question/plan requests waiting for Oskar (including ended cleanup prompts). */
+  pendingCount?: number;
+  /** Number of live (non-ended) pending requests waiting for Oskar. */
+  pendingLiveCount?: number;
+  /** Oldest active pending request timestamp (epoch ms), for stable oldest-first triage ordering. */
+  pendingSince?: number;
+  /** Compact version key of active pending requests (for on-demand GET /api/sessions/:id/live refresh). */
+  pendingVersion?: string;
+  /** Short error summary when a session is stopped/waiting on an error. */
+  error?: string;
+  /** Short host note when a session's agent messaging needs Oskar. */
+  agentNote?: string;
+  /** Hidden from the list (Superspace's own view state). */
+  archived?: boolean;
+  /** The Superspace session that started it with its tools. */
+  parent?: string;
+  /** The Superspace session Oskar explicitly handed off from (cross-model carry-over). */
+  handoffFrom?: string;
+  /** Immutable id of the session this read-only second-opinion session is auditing. */
+  reviewOf?: string;
+  /** The Claude profile it belongs to, when it isn't the main one. */
+  profile?: string;
+  /** The agent's own checklist (its latest task list), when it keeps one. */
+  checklist?: ChecklistItem[];
+  /** Provenance and freshness metadata for `checklist` (distinguishing live vs prior-turn retained plans). */
+  checklistMeta?: ChecklistMeta;
+  /** The start of the agent's latest reply: where the work stands. */
+  outcome?: string;
+  /** Throttled 1-line live glance (<=120 chars) while status === 'working'. */
+  glance?: string;
+}
+
+/** A Claude app or terminal conversation Oskar may import as Superspace's own copy. */
+export interface ImportableConversation {
+  id: string;
+  /** The Claude profile whose folder holds it, when it isn't the main one. */
+  profile?: string;
+  title: string;
+  cwd: string;
+  /** The repository or folder's name. */
+  project: string;
+  /** Last write to its transcript, epoch ms. */
+  lastActivity: number;
+  /**
+   * It may still be running (in the Claude app, a terminal or the background), so it can't be
+   * imported now: 'live' when Claude Code says so, 'unknown' when Superspace can't tell (written
+   * in the last two minutes, or a session record it can't read).
+   */
+  running?: 'live' | 'unknown';
+  /** Superspace's copy from an earlier import, when there is one. */
+  copy?: string;
+}
+
+export interface ChecklistItem {
+  text: string;
+  state: 'todo' | 'doing' | 'done';
+}
+
+export interface ChecklistMeta {
+  source: BackendId;
+  /** True when the checklist was retained from a prior turn and has not yet been refreshed this turn. */
+  stale?: boolean;
+  updatedAt?: number;
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface Question {
+  question: string;
+  header?: string;
+  multiSelect: boolean;
+  options: QuestionOption[];
+}
+
+/** A permission prompt, one of Claude's questions or a plan to approve, waiting for Oskar. */
+export interface PendingRequest {
+  requestId: string;
+  kind: 'permission' | 'question' | 'plan';
+  toolName: string;
+  toolUseId?: string;
+  /** Full permission prompt sentence rendered by the bridge (e.g. Claude SDK's `title`). */
+  title?: string;
+  description?: string;
+  /** File path that triggered the permission ask, when reported. */
+  blockedPath?: string;
+  /** Why this permission request was triggered, when reported. */
+  decisionReason?: string;
+  /** MCP server provenance when the tool came from an MCP server (`source: 'sdk'` = host-registered; others = untrusted config). */
+  mcpServer?: { name: string; source: string };
+  /** Managed network approval context (e.g. Codex host/protocol). */
+  networkContext?: { host?: string; protocol?: string };
+  /** Must not be approvable by a single stray keystroke: focus Decline and suppress 1-key approve. */
+  defaultToNo?: boolean;
+  /** Must not offer a persistent "Always allow" choice. */
+  suppressAlwaysAllowRule?: boolean;
+  /** Disambiguation id for multi-subcommand approvals (e.g. Codex `zsh-exec-bridge`). */
+  approvalId?: string;
+  /** Backend supports denying and immediately interrupting the active turn (`Cancel`). */
+  canCancelTurn?: boolean;
+  input: Record<string, unknown>;
+  /** True when any string in `input` exceeded display bounds and was truncated by the host projection. */
+  inputTruncated?: boolean;
+  /** Deterministic host-computed revision binding runner generation, requestId, input, safety flags, and ended state. */
+  revision?: string;
+  questions?: Question[];
+  /** The plan Claude asks to go ahead with (kind 'plan'). */
+  plan?: string;
+  /** What "Allow for this session" would allow without asking again, when Claude Code offers it. */
+  session?: string;
+  /** What "Always allow" would allow from now on (as Claude Code proposes, e.g. in the project's local settings). */
+  always?: string;
+  since: number;
+  /** Its turn ended while it was open: it can only be denied now. */
+  ended?: boolean;
+}
+
+/** Permission modes Superspace offers (Ask, Accept edits, Plan, Auto, and Super). */
+export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'super'] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+/** Primary 4-mode ladder surfaced in UI pickers, Settings, and ⌘⇧M cycling. */
+export const PRIMARY_PERMISSION_MODES = ['super', 'auto', 'default', 'plan'] as const;
+export type PrimaryPermissionMode = (typeof PRIMARY_PERMISSION_MODES)[number];
+/** Modes permitted when approving an ExitPlanMode card (never Plan, never Super). */
+export const PLAN_APPROVAL_MODES = ['default', 'acceptEdits', 'auto'] as const;
+/** Centralized monotone privilege ceiling rank across backends. */
+export const PERMISSION_MODE_RANK: Record<PermissionMode, number> = {
+  plan: 0,
+  default: 1,
+  acceptEdits: 2,
+  auto: 3,
+  super: 4,
+};
+/** Fail-closed rank lookup: rejects unknown modes instead of returning undefined. */
+export function permissionModeRank(mode: unknown): number {
+  if (typeof mode === 'string' && Object.prototype.hasOwnProperty.call(PERMISSION_MODE_RANK, mode)) {
+    return PERMISSION_MODE_RANK[mode as PermissionMode];
+  }
+  throw new RangeError(`Unknown permission mode: ${String(mode)}`);
+}
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type Effort = (typeof EFFORTS)[number];
+
+/** How a driven session runs; unset fields use Claude Code's own defaults. */
+export interface SessionSettings {
+  permissionMode?: PermissionMode;
+  /** A model alias or id, as Claude Code accepts it (e.g. "opus"). */
+  model?: string;
+  effort?: Effort;
+}
+
+/** A file attached to a message, base64-encoded. */
+export interface Attachment {
+  name: string;
+  /** MIME type, e.g. image/png. */
+  type: string;
+  data: string;
+}
+
+/** A slash command or skill Claude Code offers. */
+export interface CommandOption {
+  name: string;
+  description?: string;
+  argumentHint?: string;
+}
+
+export interface ModelOption {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+export interface BackendOption {
+  id: BackendId;
+  label: string;
+  ready: boolean;
+  reason?: string;
+  login?: string;
+  models: ModelOption[];
+}
+
+/** Choices for starting a session. */
+export interface StartOptions {
+  folders: { path: string; git: boolean }[];
+  models: ModelOption[];
+  commands: CommandOption[];
+  profiles: ProfileOption[];
+  backends?: BackendOption[];
+  /** Host-synced global default permission mode for fresh UI-created sessions. */
+  defaultPermissionMode?: PermissionMode;
+}
+
+/** A Claude profile (one of Oskar's accounts) and whether it's logged in. */
+export interface ProfileOption {
+  name: string;
+  ready: boolean;
+  /** Why it can't start sessions, when it can't. */
+  reason?: string;
+  /** The command that logs it in, when it isn't. */
+  login?: string;
+}
+
+export interface LostMessage {
+  text: string;
+  cid?: string;
+  /** When it was sent (ms). */
+  at?: number;
+}
+
+export type QuotaStatus = 'ok' | 'warning' | 'limited' | 'unknown';
+
+export interface QuotaWindow {
+  /** Short window label (e.g. "5h", "7d", "Gemini", "Claude/GPT"). */
+  label: string;
+  /** Percentage remaining [0..100], or undefined when unknown (UI renders "—", never "0%"). */
+  remainingPercent?: number;
+  /** Reset time, epoch ms, when known. */
+  resetsAt?: number;
+  /** When this specific window was last observed, epoch ms (used for per-window freshness). */
+  updatedAt?: number;
+  status: QuotaStatus;
+}
+
+export interface ProviderQuota {
+  backend: BackendId;
+  /** Optional Claude profile name when not the main profile. */
+  profile?: string;
+  status: QuotaStatus;
+  /** Most constrained remaining percentage across active windows (or undefined → "—"). */
+  remainingPercent?: number;
+  /** Earliest reset time of the most constrained window, epoch ms. */
+  resetsAt?: number;
+  windows: QuotaWindow[];
+  /** When this snapshot was observed, epoch ms. */
+  updatedAt: number;
+  /** True when an ok/warning observation is older than the freshness window (computed at snapshot time). */
+  stale?: boolean;
+  /** Official local protocol source only (never private API polling or token scraping). */
+  source: 'claude-stream' | 'codex-rpc' | 'agy-cli';
+}
+
+export interface QuotaSnapshot {
+  providers: ProviderQuota[];
+  updatedAt: number;
+  /** Monotonic invalidation/expiry watermarks by canonical `quotaKey`, rejecting older session fallbacks. */
+  watermarks?: Record<string, number>;
+}
+
+export interface LiveActiveTool {
+  id: string;
+  name: string;
+  summary?: string;
+  startedAt: number;
+}
+
+/** Live state of a session Superspace drives. */
+export interface LiveState {
+  phase: 'starting' | 'working' | 'idle' | 'exited';
+  pending: PendingRequest[];
+  /** Text of the reply block being streamed right now. */
+  partial?: { text: string; thinking: boolean };
+  /** Epoch ms when the current working turn began (for live elapsed timers). */
+  turnStartedAt?: number;
+  /** Epoch ms when the current sub-phase (thinking vs working) began. */
+  phaseStartedAt?: number;
+  /** Bounded rolling preview of the live reasoning/thought stream (latest ~1.5 KiB). */
+  thoughtPreview?: string;
+  /** Latest live focus summary reported by the agent (e.g. Antigravity update_focus). */
+  focus?: string;
+  /** Tools currently executing mid-turn across Claude, Codex, and Antigravity. */
+  activeTools?: LiveActiveTool[];
+  /** The model actually running (a full id), as Claude Code reports it. */
+  model?: string;
+  /** The current permission mode, as Claude Code reports it (it changes e.g. when a plan is approved). */
+  permissionMode?: string;
+  /** What Oskar chose for this session. */
+  settings: SessionSettings;
+  /** Runs on a runner from an older Superspace: it can only be ended, then continued. */
+  outdated?: boolean;
+  /** A usage limit stopped the last turn; when it resets (epoch seconds), if known. */
+  limit?: { resetsAt?: number; kind?: string };
+  /** Latest ToS-safe local protocol quota signal for this session's provider (passive stream / official RPC). */
+  quota?: ProviderQuota;
+  /** Messages accepted by the host while working that the agent hasn't read yet. */
+  queued?: LostMessage[];
+  /** Messages Claude stopped before reading, kept so they can be sent again. */
+  lost?: LostMessage[];
+  /**
+   * Superspace refused something this session's agent asked of its other sessions (a limit), or is
+   * holding messages to it until Oskar writes: it needs him. Cleared once he writes to it.
+   */
+  agentNote?: string;
+  error?: string;
+}
+
+export type Answer =
+  /**
+   * `remember`: also apply Claude Code's suggestion so it isn't asked again, for this session
+   * only or as Claude Code proposes it. `mode`: the mode to continue an approved plan in.
+   */
+  | { behavior: 'allow'; remember?: 'session' | 'always'; mode?: PermissionMode }
+  | { behavior: 'deny'; message?: string; cancel?: boolean }
+  | { behavior: 'answer'; answers: Record<string, string> };
+
+export interface DiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
+}
+
+/** bb-style diff loading tier so large files stay fast without silently hiding diffs. */
+export type DiffTier = 'auto' | 'on_demand' | 'too_large';
+
+/** One file in a folder's uncommitted changes. */
+export interface ChangedFile {
+  path: string;
+  oldPath?: string;
+  status: 'modified' | 'added' | 'deleted' | 'renamed';
+  hunks: DiffHunk[];
+  added: number;
+  removed: number;
+  binary?: boolean;
+  /** Loading tier: 'auto' (<=500 lines), 'on_demand' (501..20,000 lines), 'too_large' (>20,000 lines). */
+  tier?: DiffTier;
+  /** Total changed lines before tiering/truncation. */
+  totalLines?: number;
+  /** Too long to show in full. */
+  truncated?: boolean;
+}
+
+/** Uncommitted changes in a session's folder (its repository). */
+export interface Changes {
+  git: boolean;
+  root?: string;
+  branch?: string;
+  /** Current HEAD commit OID, when on a committed branch. */
+  headOid?: string;
+  /** Snapshot fingerprint binding HEAD + porcelain status for TOCTOU-safe commits. */
+  stateToken?: string;
+  files: ChangedFile[];
+  /** More files changed than are listed. */
+  more?: boolean;
+  /** Why the changes can't be shown, when they can't. */
+  note?: string;
+}
+
+export interface BranchCommit {
+  oid: string;
+  shortOid: string;
+  subject: string;
+  authorDate: number;
+}
+
+/** Read-only cumulative diff of a worktree branch against its local base branch (`mergeBase..HEAD`). */
+export interface BranchDiff {
+  git: boolean;
+  isWorktree: boolean;
+  root?: string;
+  mainRoot?: string;
+  branch?: string;
+  headOid?: string;
+  baseBranch?: string;
+  baseOid?: string;
+  mergeBaseOid?: string;
+  /** Available local base branch candidates (excluding superspace/* branches). */
+  availableBases?: string[];
+  ahead: number;
+  behind: number;
+  /** Count of uncommitted files in this worktree (shown as a calm reminder; not part of branch diff). */
+  uncommittedCount: number;
+  commits: BranchCommit[];
+  files: ChangedFile[];
+  more?: boolean;
+  note?: string;
+  /** True when the worktree lives under `<mainRoot>/.superspace/worktrees` and can be removed via Superspace. */
+  canRemoveWorktree?: boolean;
+}
+
+/** Read-only dry-run assessment of fast-forward landing a worktree branch onto its base branch in the main checkout. */
+export interface FinishPreview {
+  canFastForward: boolean;
+  reason?: string;
+  baseBranch?: string;
+  baseOid?: string;
+  sourceBranch?: string;
+  sourceOid?: string;
+  mergeBaseOid?: string;
+  ahead: number;
+  behind: number;
+  mainRoot?: string;
+  mainBranch?: string;
+  mainClean: boolean;
+  sourceClean: boolean;
+  /** Non-empty when a live runner is active in the main checkout or source worktree. */
+  busyCheckout?: string;
+  commits: BranchCommit[];
+  canRemoveWorktree: boolean;
+  worktreePath?: string;
+}
+
+export interface FinishResult {
+  ok: true;
+  landedOid: string;
+  baseBranch: string;
+  sourceBranch: string;
+  mainRoot: string;
+  commitsLanded: number;
+}
+
+/** A zero-pollution hidden-ref per-turn git checkpoint (`refs/superspace/checkpoints/<session>/<turn>`). */
+export interface TurnCheckpoint {
+  /** Monotonic 1-based checkpoint index for this session. */
+  turn: number;
+  /** Full hidden git ref name. */
+  ref: string;
+  /** Commit OID stored under `ref`. */
+  oid: string;
+  /** Base HEAD commit OID when captured. */
+  headOid: string;
+  /** Branch name when captured (undefined when detached). */
+  branch?: string;
+  /** Why it was captured. */
+  reason: 'turn' | 'pre-revert' | 'manual';
+  /** Capture time, epoch ms. */
+  createdAt: number;
+  /** Summary diff stats vs previous checkpoint (or base HEAD for turn 1). */
+  filesChanged: number;
+  added: number;
+  removed: number;
+}
+
+export interface CheckpointList {
+  git: boolean;
+  root?: string;
+  branch?: string;
+  checkpoints: TurnCheckpoint[];
+  note?: string;
+}
+
+export interface RevertResult {
+  ok: true;
+  revertedToTurn: number;
+  revertedToOid: string;
+  /** Safety checkpoint captured right before reverting so even a revert can be undone. */
+  safetyCheckpoint?: TurnCheckpoint;
+  removedUntracked: number;
+}
+
+export interface CommitResult {
+  ok: true;
+  oid: string;
+  branch?: string;
+  summary: string;
+  filesCommitted: number;
+}
+
+/** One Superspace-managed git worktree for inventory and safe Oskar-confirmed cleanup. */
+export interface WorktreeInfo {
+  /** Absolute path to `<mainRoot>/.superspace/worktrees/<shortId>`. */
+  path: string;
+  /** Main repository root this worktree belongs to. */
+  mainRoot: string;
+  /** Repository display name. */
+  repoName: string;
+  /** Branch name (e.g. `superspace/<shortId>`). */
+  branch?: string;
+  /** True when the worktree has uncommitted tracked or untracked changes. */
+  dirty: boolean;
+  /** Count of modified/untracked files when dirty. */
+  dirtyCount?: number;
+  /** Linked Superspace session id, if known. */
+  sessionId?: string;
+  /** Linked Superspace session title, if known. */
+  sessionTitle?: string;
+  /** True when an active runner is using this worktree (removal refused while true). */
+  active: boolean;
+  /** Last known activity/mtime, epoch ms. */
+  lastActivity: number;
+  /** False when the directory was removed on disk and only stale git metadata remains. */
+  exists: boolean;
+}
+
+export interface WorktreeList {
+  worktrees: WorktreeInfo[];
+}
+
+/** Who wrote a user message that came from another Superspace session (shared/envelope.ts), not from Oskar. */
+export interface AgentSource {
+  session: string;
+  title?: string;
+  /** A notice about that session (its turn ended, it needs Oskar, it never read a message), not a message from it. */
+  notice?: 'turn' | 'needs-you' | 'not-read';
+}
+
+interface EntryBase {
+  /** Stable id: record uuid plus block index. */
+  id: string;
+  ts?: string;
+}
+
+/** One visible item in a conversation, derived from transcript records. */
+export type Entry =
+  /** imageKeys: where each image is in the transcript, for GET /api/sessions/:id/images/:key. */
+  | (EntryBase & { kind: 'user'; text: string; images: number; imageKeys?: string[]; command?: string; files?: string[]; from?: AgentSource })
+  | (EntryBase & { kind: 'compact-summary'; text: string })
+  | (EntryBase & { kind: 'assistant'; text: string })
+  | (EntryBase & { kind: 'thinking'; text: string })
+  | (EntryBase & { kind: 'tool-use'; toolUseId: string; name: string; input: Record<string, unknown> })
+  | (EntryBase & {
+      kind: 'tool-result';
+      toolUseId: string;
+      isError: boolean;
+      text: string;
+      images: number;
+      imageKeys?: string[];
+      truncated: boolean;
+      patch?: DiffHunk[];
+      agentId?: string;
+    })
+  | (EntryBase & { kind: 'notice'; tone: 'info' | 'error'; text: string })
+  /** Something a session shows beyond messages and tool calls, named by its extension; the UI shows it only with a renderer for it (web/src/extensions.ts). */
+  | (EntryBase & { kind: 'extension'; extension: string; data: unknown });
+
+export interface Page {
+  entries: Entry[];
+  /** Pass back to load earlier entries; absent at the start of the conversation. */
+  cursor?: string;
+}
+
+export type ConversationEvent =
+  | ({ type: 'reset' } & Page)
+  | { type: 'append'; entries: Entry[] }
+  | { type: 'missing' }
+  | { type: 'live'; live: LiveState | null };
+
+// ---- Spatial Construct (host-owned Artifact Graph + Space projections) ----------------
+
+export const ARTIFACT_KINDS = ['thread', 'decision', 'diff', 'document', 'visual', 'surface', 'preview', 'file', 'terminal', 'widget', 'mission'] as const;
+export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+
+export const SURFACE_TONES = ['neutral', 'accent', 'good', 'warn', 'bad'] as const;
+export type SurfaceTone = (typeof SURFACE_TONES)[number];
+
+export const SURFACE_STEP_STATUSES = ['done', 'active', 'pending', 'blocked'] as const;
+export type SurfaceStepStatus = (typeof SURFACE_STEP_STATUSES)[number];
+
+export const PRESENT_STAGE_MODES = ['side', 'focus', 'takeover'] as const;
+export type PresentStageMode = (typeof PRESENT_STAGE_MODES)[number];
+
+export interface SurfaceMetricItem {
+  label: string;
+  value: string;
+  delta?: string;
+  tone?: SurfaceTone;
+}
+
+export interface SurfaceCompareRow {
+  label: string;
+  cells: string[];
+  highlight?: number;
+}
+
+export interface SurfaceBarItem {
+  label: string;
+  value: number;
+  max?: number;
+  display?: string;
+  tone?: SurfaceTone;
+}
+
+export interface SurfaceStepItem {
+  title: string;
+  detail?: string;
+  status: SurfaceStepStatus;
+}
+
+export interface SurfaceKvItem {
+  key: string;
+  value: string;
+  mono?: boolean;
+}
+
+export type SurfaceBlock =
+  | { kind: 'metrics'; title?: string; items: SurfaceMetricItem[] }
+  | { kind: 'compare'; title?: string; columns: string[]; rows: SurfaceCompareRow[] }
+  | { kind: 'bars'; title?: string; items: SurfaceBarItem[] }
+  | { kind: 'steps'; title?: string; items: SurfaceStepItem[] }
+  | { kind: 'kv'; title?: string; items: SurfaceKvItem[] }
+  | { kind: 'callout'; title?: string; body: string; tone?: SurfaceTone };
+
+/** JSON content shape stored on a Tier-1 instant native `surface` artifact. */
+export interface SurfacePayload {
+  subtitle?: string;
+  blocks: SurfaceBlock[];
+}
+
+/**
+ * Structured non-privileged user intent emitted from a sandboxed interactive artifact or widget
+ * (`window.superspaceEmit(action, detail)`). Always requires Oskar's explicit click on host-owned
+ * chrome before delivery to a session — never auto-sends or approves anything.
+ */
+export interface ArtifactIntent {
+  action: string;
+  detail?: string;
+}
+
+export const FILE_PREVIEW_KINDS = ['image', 'video', 'audio', 'pdf', 'html', 'svg', 'mermaid', 'code'] as const;
+export type FilePreviewKind = (typeof FILE_PREVIEW_KINDS)[number];
+
+/** JSON content shape stored on a `preview` artifact (live local dev server). */
+export interface PreviewTarget {
+  /** Local loopback port (1024..65535) of the dev server being previewed. */
+  port: number;
+  /** Optional initial URL path/query starting with `/` (defaults to `/`). */
+  path?: string;
+}
+
+/** JSON content shape stored on a `file` artifact (workspace file preview). */
+export interface FilePreviewTarget {
+  /** Session-relative path inside `session.cwd`. */
+  path: string;
+  /** Optional resolved preview kind. */
+  kind?: FilePreviewKind;
+  /** Optional verified MIME type. */
+  mime?: string;
+}
+
+/** Response from `GET /api/sessions/:id/file?meta=1` describing a workspace file preview. */
+export interface FilePreviewMeta {
+  path: string;
+  name: string;
+  kind: FilePreviewKind;
+  mime: string;
+  size: number;
+  /** UTF-8 text payload returned for `html`, `svg`, `mermaid`, and `code` files (never served raw as HTML on Superspace's origin). */
+  text?: string;
+  truncated?: boolean;
+}
+
+/** A detected loopback TCP listener owned by the current user. */
+export interface DetectedPort {
+  port: number;
+  pid: number;
+  command: string;
+  cwd?: string;
+  sessionId?: string;
+  sessionTitle?: string;
+}
+
+/** Live website preview proxy status returned by `GET /api/previews`. */
+export interface PreviewStatus {
+  enabled: boolean;
+  /** Currently active loopback port routed through the separate-origin preview proxy. */
+  activePort?: number;
+  /** Monotonic activation generation for the active preview target (changes on every activate/deactivate). */
+  activeGen?: number;
+  /** Cryptographic per-activation reset token used by Tailnet previews to unlock `/__superspace_preview_activate`. */
+  resetToken?: string;
+  /** Separate-origin preview base URL matching how the client connected (local per-activation origin or tailnet). */
+  origin?: string;
+  /** When connected over Tailscale, whether the dedicated Tailscale Serve preview port is configured & listening. */
+  tailnetConfigured?: boolean;
+  /** One-time CLI command to configure Tailscale Serve preview port when not yet configured. */
+  setupHint?: string;
+  /** Loopback dev servers detected for the current user. */
+  ports: DetectedPort[];
+}
+
+export const EDGE_RELATIONS = ['spawned', 'handoff', 'diff-of', 'evidence', 'related'] as const;
+export type EdgeRelation = (typeof EDGE_RELATIONS)[number];
+
+export interface Space {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export const ARTIFACT_REVIEW_STATES = ['draft', 'review', 'approved', 'changes_requested'] as const;
+export type ArtifactReviewState = (typeof ARTIFACT_REVIEW_STATES)[number];
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface DecisionPayload {
+  question: string;
+  reason?: string;
+  options: DecisionOption[];
+  selectedOptionId?: string;
+  customNote?: string;
+  resolvedAt?: number;
+  resolvedBy?: string;
+}
+
+export interface Artifact {
+  id: string;
+  kind: ArtifactKind;
+  title: string;
+  /** Bound Superspace session id for live thread / decision / diff artifacts. */
+  sessionId?: string;
+  /** Structured content payload (markdown for `document`, HTML for sandboxed `visual`, JSON for `decision`/`preview`/`file`). */
+  content?: string;
+  /** When true on a `visual` artifact, runs inside an opaque-origin `<iframe sandbox="allow-scripts">` (never `allow-same-origin`, zero network). */
+  interactive?: boolean;
+  /** Optional review workflow state for reviewable `document`/plan and `decision` artifacts. */
+  reviewState?: ArtifactReviewState;
+  /** True when the artifact requests Oskar's explicit Proceed / Request changes feedback. */
+  requestFeedback?: boolean;
+  /** Last human feedback note when changes were requested. */
+  reviewNote?: string;
+  /** Persisted clientId of an undelivered review notification (for idempotent retry after reload). */
+  reviewClientId?: string;
+  /** True when a bound session's review notification has not yet been confirmed delivered. */
+  reviewPendingDelivery?: boolean;
+  revision: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Placement {
+  id: string;
+  spaceId: string;
+  artifactId: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  z: number;
+  pinned?: boolean;
+  collapsed?: boolean;
+  updatedAt: number;
+}
+
+export interface SpaceEdge {
+  id: string;
+  spaceId: string;
+  fromId: string;
+  toId: string;
+  relation: EdgeRelation;
+}
+
+export interface SpaceSnapshot {
+  spaces: Space[];
+  space: Space;
+  artifacts: Artifact[];
+  placements: Placement[];
+  edges: SpaceEdge[];
+  /** Total placements in this Space before page bounding (`placements.length <= totalPlacements`). */
+  totalPlacements: number;
+  /** True when additional lower-priority placements exist beyond this snapshot window. */
+  truncated: boolean;
+}
+
+// ---- Milestone 7A: Host-Owned Mission Reliability Engine -------------------------------
+
+export const MISSION_TASK_STATUSES = ['pending', 'in_progress', 'blocked', 'done', 'failed', 'canceled'] as const;
+export type MissionTaskStatus = (typeof MISSION_TASK_STATUSES)[number];
+
+/** One durable mission task in Superspace's SQLite workboard. */
+export interface MissionTask {
+  id: string;
+  spaceId: string;
+  title: string;
+  description?: string;
+  status: MissionTaskStatus;
+  /** Session currently owning or executing this task. */
+  ownerSession?: string;
+  /** Session (or 'oskar') that created this task. */
+  creatorSession?: string;
+  /** Optional cohort id grouping parallel child sessions that settle together. */
+  cohortId?: string;
+  /** Task IDs that must reach 'done' before this task is unblocked. */
+  dependsOn: string[];
+  /** Optional linked Space artifact id (plan, visual, decision, preview, file). */
+  outcomeArtifactId?: string;
+  /** Short outcome or failure summary (max 500 chars). */
+  outcomeNote?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MissionCohortMember {
+  childSession: string;
+  settled: boolean;
+  settledAt?: number;
+  summary?: string;
+}
+
+export interface MissionCohort {
+  cohortId: string;
+  parentSession: string;
+  createdAt: number;
+  settledAt?: number;
+  members: MissionCohortMember[];
+}
+
+export type MissionAlertKind = 'task_stalled' | 'child_waiting' | 'mail_blocked' | 'tool_loop';
+
+/** Deterministic zero-token stall or loop alert surfaced by the host watchdog. */
+export interface MissionAlert {
+  id: string;
+  kind: MissionAlertKind;
+  sessionId?: string;
+  taskId?: string;
+  title: string;
+  detail: string;
+  since: number;
+  /** Number of times this incident has been surfaced (capped at 3). */
+  alertCount: number;
+  dismissed?: boolean;
+}
+
+export interface MissionSnapshot {
+  tasks: MissionTask[];
+  cohorts: MissionCohort[];
+  alerts: MissionAlert[];
+}
+
+// ---- Milestone 7B: In-Thread Multi-Model Switching & Delta Handoffs --------------------
+
+export type ThreadHandoffMode = 'initial' | 'full_brief' | 'delta_since_target_last_seen';
+
+/** One provider/backend segment inside a unified logical thread timeline. */
+export interface ProviderSegment {
+  /** Monotonic 0-based order of segments within this logical thread. */
+  seq: number;
+  /** The logical thread root id (matches segment 0's sessionId). */
+  threadId: string;
+  /** Detached runner session id backing this segment. */
+  sessionId: string;
+  backend: BackendId;
+  /** Optional Claude profile name when not main. */
+  profile?: string;
+  model?: string;
+  effort?: Effort;
+  handoffMode: ThreadHandoffMode;
+  startedAt: number;
+  /** Last time this segment was active or saw turns (used for delta_since_target_last_seen). */
+  lastSeenAt: number;
+  /** Number of turns/entries already seen by this segment at its last boundary. */
+  lastSeenEntryCount?: number;
+}
+
+/** Full switching state for any session belonging to a multi-model logical thread. */
+export interface ThreadSwitchState {
+  threadId: string;
+  activeSessionId: string;
+  activeBackend: BackendId;
+  activeProfile?: string;
+  segments: ProviderSegment[];
+}
+
+export interface ThreadSwitchRequest {
+  targetBackend: BackendId;
+  profile?: string;
+  model?: string;
+  effort?: Effort;
+  note?: string;
+  clientId: string;
+}
+
+export interface ThreadSwitchResult {
+  ok: true;
+  threadId: string;
+  activeSessionId: string;
+  handoffMode: ThreadHandoffMode;
+  /** True when an earlier segment on the same backend+profile was resumed with a delta brief. */
+  reusedSegment: boolean;
+  /** Number of intermediate turns carried over in the delta/full brief. */
+  carriedTurns: number;
+  state: ThreadSwitchState;
+}
+
+// ---- Milestone 8A: Authenticated Interactive PTY Terminal ------------------------------
+
+export interface TerminalInfo {
+  id: string;
+  /** Bound Superspace session id (exports SUPERSPACE_SESSION_ID in child shell). */
+  sessionId?: string;
+  cwd: string;
+  shell: string;
+  cols: number;
+  rows: number;
+  running: boolean;
+  exitCode?: number | null;
+  exitSignal?: string | null;
+  createdAt: number;
+  /** Latest monotonic output chunk sequence number in the ring buffer. */
+  lastSeq: number;
+}
+
+export interface TerminalChunk {
+  seq: number;
+  /** UTF-8 terminal output chunk (may include ANSI escape codes). */
+  data: string;
+}
+
+export type TerminalStreamEvent =
+  | { type: 'snapshot'; info: TerminalInfo; chunks: TerminalChunk[]; truncated?: boolean }
+  | { type: 'output'; chunk: TerminalChunk }
+  | { type: 'exit'; code: number | null; signal: string | null };
+
+/** JSON content shape stored on a `terminal` artifact. */
+export interface TerminalTarget {
+  terminalId?: string;
+  sessionId?: string;
+  cwd?: string;
+}
+
+// ---- Milestone 8B: Malleable Declarative Sandboxed Widgets -----------------------------
+
+/** Closed allowlist of read-only host projections a sandboxed widget may declare. */
+export const WIDGET_SCOPES = ['sessions', 'missions', 'quota', 'previews'] as const;
+export type WidgetScope = (typeof WIDGET_SCOPES)[number];
+
+/** Persisted declarative widget definition (runs strictly in opaque-origin SandboxFrame). */
+export interface WidgetManifest {
+  id: string;
+  spaceId: string;
+  name: string;
+  description?: string;
+  /** Read-only host data scopes this widget is allowed to receive via postMessage. */
+  scopes: WidgetScope[];
+  /** Self-contained HTML/CSS/JS source rendered inside opaque-origin SandboxFrame. */
+  html: string;
+  /** True when a previous revision is stored for 1-click rollback. */
+  hasRollback: boolean;
+  revision: number;
+  /** Must be explicitly enabled by Oskar (agent-proposed widgets always start false). */
+  enabled: boolean;
+  creatorSession?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Sanitized read-only projection pushed into enabled widgets via `postMessage`. */
+export interface WidgetProjection {
+  sessions?: Array<{
+    id: string;
+    title: string;
+    backend?: BackendId;
+    status: SessionStatus;
+    attention?: AttentionKind;
+    projectName: string;
+    lastActivity: number;
+    glance?: string;
+  }>;
+  missions?: {
+    tasks: Array<{
+      id: string;
+      title: string;
+      status: MissionTaskStatus;
+      ownerSession?: string;
+      dependsOn: string[];
+    }>;
+    alertCount: number;
+  };
+  quota?: QuotaSnapshot;
+  previews?: {
+    enabled: boolean;
+    activePort?: number;
+    ports: Array<{ port: number; command: string; sessionTitle?: string }>;
+  };
+}
+
+/** JSON content shape stored on a `widget` artifact linking to a WidgetManifest. */
+export interface WidgetArtifactTarget {
+  widgetId: string;
+}
+
+// ---- Milestone 12: Workspace-as-a-Live-Artifact (Declarative Agent-Mutatable Stage) ----
+
+export const WORKSPACE_MODES = ['focus', 'split', 'grid', 'takeover'] as const;
+export type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
+
+export const WORKSPACE_ENVIRONMENTS = ['twilight', 'obsidian', 'dawn', 'midnight'] as const;
+export type WorkspaceEnvironment = (typeof WORKSPACE_ENVIRONMENTS)[number];
+
+export const WORKSPACE_SLOT_KINDS = [
+  'thread',
+  'artifact',
+  'changes',
+  'terminal',
+  'mission',
+  'widget',
+  'preview',
+] as const;
+export type WorkspaceSlotKind = (typeof WORKSPACE_SLOT_KINDS)[number];
+
+/** One non-overlapping surface slot on the single-plane declarative Space stage. */
+export interface WorkspaceSlot {
+  /** Stable slot identifier within the Space spec (e.g., 'main', 'side', 'diff'). */
+  id: string;
+  kind: WorkspaceSlotKind;
+  /** Optional plain-text heading override (<= 80 chars). */
+  title?: string;
+  /** Target session id (for thread, changes, terminal). */
+  sessionId?: string;
+  /** Target Space artifact id (for artifact, preview, widget, mission). */
+  artifactId?: string;
+  /** Target widget id (for widget). */
+  widgetId?: string;
+  /** Relative size weight (1..4). */
+  weight?: number;
+  /** When true, slot is protected from overflow parking or eviction by competing tools. */
+  pinned?: boolean;
+}
+
+/** Versioned, host-validated declarative Space composition that Oskar or an agent can mutate live. */
+export interface WorkspaceSpec {
+  spaceId: string;
+  /** Revision counter (0 = built-in default, >= 1 = customized/agent-mutated). */
+  revision: number;
+  /** Short label describing the active composition (e.g., "PR Review Cockpit"). */
+  title?: string;
+  mode: WorkspaceMode;
+  environment: WorkspaceEnvironment;
+  showRail: boolean;
+  /** Ordered slots rendered on the single non-overlapping stage (max 4). */
+  slots: WorkspaceSlot[];
+  updatedBy: 'default' | 'human' | 'agent';
+  updatedBySession?: string;
+  /** Optional one-line rationale for the mutation. */
+  note?: string;
+  updatedAt: number;
+}
+
+export interface WorkspaceMutationPatch {
+  title?: string | null;
+  mode?: WorkspaceMode;
+  environment?: WorkspaceEnvironment;
+  showRail?: boolean;
+  slots?: WorkspaceSlot[];
+  note?: string | null;
+}
+
+export interface WorkspaceStateResponse {
+  spec: WorkspaceSpec;
+  canUndo: boolean;
+  historyCount: number;
+}
+
+// ---- Autonomous Goal Contract & Native Cross-Model Council ----
+
+export const GOAL_STATUSES = ['active', 'verifying', 'paused', 'needs_human', 'met', 'exhausted', 'stopped'] as const;
+export type GoalStatus = (typeof GOAL_STATUSES)[number];
+
+export interface GoalAuditRecord {
+  id: string;
+  goalId: string;
+  round: number;
+  auditorSessionId: string;
+  backend: BackendId;
+  status: 'running' | 'approved' | 'changes_required' | 'failed';
+  verdictExcerpt?: string;
+  createdAt: number;
+  settledAt?: number;
+}
+
+export interface GoalRecord {
+  id: string;
+  sessionId: string;
+  spaceId: string;
+  objective: string;
+  verification: string;
+  constraints: string;
+  status: GoalStatus;
+  maxTurns: number;
+  turnsUsed: number;
+  maxWallMs: number;
+  /** Optional cross-model auditor backend explicitly opted into by Oskar (undefined = Off by default). */
+  verifyBackend?: BackendId;
+  verifyProfile?: string;
+  verifyRoundsUsed: number;
+  maxVerifyRounds: number;
+  activeAuditSessionId?: string;
+  stagnantTurns: number;
+  revision: number;
+  summary?: string;
+  pauseReason?: string;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+  audits: GoalAuditRecord[];
+}
+
+export interface CreateGoalRequest {
+  objective: string;
+  verification?: string;
+  constraints?: string;
+  maxTurns?: number;
+  maxWallMs?: number;
+  /** Opt-in blind cross-model verification backend (default unset / Off). */
+  verifyBackend?: BackendId;
+  verifyProfile?: string;
+  clientId?: string;
+}
+
+export interface CouncilMemberResult {
+  sessionId: string;
+  backend: BackendId;
+  profile?: string;
+  title: string;
+}
+
+export interface CouncilLaunchResult {
+  ok: true;
+  sourceSessionId: string;
+  auditors: CouncilMemberResult[];
+  skipped?: Array<{ backend: BackendId; reason: string }>;
+}

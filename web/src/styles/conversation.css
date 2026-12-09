@@ -1,0 +1,484 @@
+/* ---- Conversation ---- */
+
+.conversation {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  position: relative;
+}
+
+.conv-head {
+  position: relative;
+  padding: 36px 72px 18px;
+  text-align: center;
+}
+.conv-heading {
+  max-width: var(--column);
+  margin: 0 auto;
+}
+
+.conv-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.popover.conv-menu {
+  position: absolute;
+  top: 26px;
+  right: 20px;
+}
+.conv-head > .card-error {
+  margin-top: 8px;
+}
+
+.banner {
+  max-width: var(--column);
+  width: calc(100% - 48px);
+  margin: 0 auto 8px;
+  border-radius: 12px;
+  padding: 10px 16px;
+  background: var(--del-bg);
+  color: var(--del-fg);
+  font-size: 13px;
+}
+
+.rows {
+  flex: 1;
+}
+
+.list-edge:empty {
+  padding: 8px 0 0;
+}
+.list-edge {
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 16px 0 8px;
+}
+
+.list-foot {
+  height: 24px;
+}
+
+.row {
+  max-width: calc(var(--column) + 48px);
+  margin: 0 auto;
+  padding: 4px 24px;
+}
+
+.conv-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.to-bottom {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  background: var(--surface);
+  color: var(--text);
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: var(--shadow);
+}
+
+.user-msg {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  margin: 24px 0 10px;
+}
+
+.user-text {
+  background: var(--user-bg);
+  border-radius: 18px;
+  padding: 9px 14px;
+  max-width: 85%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.command {
+  background: var(--user-bg);
+  border-radius: 8px;
+  padding: 4px 9px;
+}
+
+.assistant {
+  margin: 10px 0;
+}
+
+.notice {
+  text-align: center;
+  font-size: 14px;
+  color: var(--muted);
+  margin: 10px 0;
+  white-space: pre-wrap;
+}
+.notice-error {
+  color: var(--error);
+}
+
+/* Input from another Superspace session: the agents' side, quieter than Oskar's own. */
+.agent-msg {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin: 24px 0 10px;
+}
+.agent-text {
+  border: 0.5px solid var(--line);
+  border-radius: 18px;
+  padding: 9px 14px;
+  max-width: 85%;
+  overflow-wrap: anywhere;
+}
+.agent-text .markdown > :first-child {
+  margin-top: 0;
+}
+.agent-text .markdown > :last-child {
+  margin-bottom: 0;
+}
+.agent-from {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 4px 14px 0;
+}
+.session-link {
+  color: inherit;
+  text-decoration: none;
+}
+.session-link:hover {
+  text-decoration: underline;
+}
+.agent-from .session-link,
+.agent-notice-text .session-link,
+.menu-info .session-link {
+  color: var(--text);
+}
+.agent-notice {
+  margin: 10px 0;
+}
+.agent-notice .collapsible-label {
+  color: var(--muted);
+  font-size: 14px;
+}
+.agent-notice-text {
+  color: var(--muted);
+  font-size: 14px;
+  padding: 2px 0 6px 16px;
+}
+
+/* ---- Markdown ---- */
+
+.markdown {
+  overflow-wrap: anywhere;
+}
+.markdown > :first-child {
+  margin-top: 0;
+}
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+.markdown p,
+.markdown ul,
+.markdown ol {
+  margin: 0.5em 0;
+}
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  font-size: 1em;
+  margin: 1em 0 0.4em;
+}
+.markdown h1,
+.markdown h2 {
+  font-size: 1.1em;
+}
+.markdown a {
+  color: var(--accent);
+}
+.md-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--fill);
+  color: var(--accent);
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 0.9em;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.md-file-chip:hover {
+  background: var(--hover);
+}
+.md-file-chip[data-copied='true']::after {
+  content: ' · copied';
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 0.85em;
+  color: var(--muted);
+}
+.markdown table {
+  border-collapse: collapse;
+  margin: 0.6em 0;
+  display: block;
+  overflow-x: auto;
+}
+.markdown th,
+.markdown td {
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  text-align: left;
+}
+.markdown blockquote {
+  margin: 0.5em 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}
+.inline-code {
+  background: var(--fill);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+.code-block,
+.shiki-wrap pre {
+  background: var(--code-bg);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 11px 14px;
+  margin: 6px 0;
+  overflow-x: auto;
+  white-space: pre;
+  max-height: 480px;
+  overflow-y: auto;
+}
+
+.shiki,
+.shiki span {
+  color: var(--shiki-light);
+}
+:root[data-theme='dark'] .shiki,
+:root[data-theme='dark'] .shiki span {
+  color: var(--shiki-dark);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .shiki,
+  :root:not([data-theme='light']) .shiki span {
+    color: var(--shiki-dark);
+  }
+}
+
+/* ---- Collapsibles, thinking, tools ---- */
+
+.collapsible-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 0;
+  font-size: 14px;
+  color: var(--muted);
+  min-width: 0;
+}
+.collapsible-head:hover {
+  color: var(--text);
+}
+
+.collapsible-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.collapsible-detail {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 13px;
+}
+
+.collapsible-body {
+  padding: 2px 0 6px 18px;
+}
+
+.thinking-text {
+  white-space: pre-wrap;
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.tool-name {
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.tool-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-state {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.tool-state.running,
+.tool-state.error,
+.tool-state.unknown {
+  display: block;
+}
+.tool-state.running {
+  background: var(--muted);
+  opacity: 1;
+  animation: pulse 1.4s ease-in-out infinite;
+}
+.tool-state.error {
+  background: var(--error);
+  opacity: 1;
+}
+
+.result-error .code-block {
+  color: var(--error);
+}
+.result-empty {
+  padding: 2px 0;
+}
+
+.tool-prompt {
+  background: var(--code-bg);
+  box-shadow: 0 0 0 0.5px var(--line);
+  border-radius: 12px;
+  padding: 8px 12px;
+  margin: 4px 0;
+  font-size: 13px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.subagent {
+  margin: 4px 0;
+}
+.subagent-body {
+  border-left: 2px solid var(--line);
+  padding-left: 6px;
+  margin-left: 4px;
+}
+.subagent-body .row {
+  padding: 2px 0 2px 8px;
+  max-width: none;
+}
+
+.diffstat .add {
+  color: var(--add-fg);
+}
+.diffstat .del {
+  color: var(--del-fg);
+}
+
+/* ---- Diffs ---- */
+
+.diff {
+  container-type: inline-size;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 10px;
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 520px;
+  margin: 4px 0;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 38px 38px 18px minmax(0, 1fr);
+  white-space: pre;
+  min-width: max-content;
+}
+.diff-line .ln {
+  color: var(--muted);
+  text-align: right;
+  padding-right: 6px;
+  user-select: none;
+}
+.diff-line .ln-compact {
+  display: none;
+}
+.diff-line .diff-sign {
+  color: var(--muted);
+  text-align: center;
+  user-select: none;
+}
+.diff-line.add {
+  background: var(--add-bg);
+}
+.diff-line.add .diff-sign,
+.diff-line.add .diff-text {
+  color: var(--add-fg);
+}
+.diff-line.del {
+  background: var(--del-bg);
+}
+.diff-line.del .diff-sign,
+.diff-line.del .diff-text {
+  color: var(--del-fg);
+}
+.diff-line.meta {
+  color: var(--muted);
+}
+.diff-text {
+  padding-right: 12px;
+}
+.diff.wrap .diff-line {
+  white-space: pre-wrap;
+  min-width: 0;
+}
+.diff.wrap .diff-text {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+@container (max-width: 520px) {
+  .diff-line {
+    grid-template-columns: 32px 16px minmax(0, 1fr);
+  }
+  .diff-line .ln-old,
+  .diff-line .ln-new {
+    display: none;
+  }
+  .diff-line .ln-compact {
+    display: block;
+  }
+}
+.hunk-gap {
+  color: var(--muted);
+  text-align: center;
+  font-size: 11px;
+  background: var(--fill);
+}
+

@@ -1,0 +1,447 @@
+/* ============================================================================
+   visionOS Neutral Frosted Material & Spatial View Transitions Choreography
+   Zero mouse spotlights, zero boxed Workbench cages, zero spinning edge rims.
+   ============================================================================ */
+
+:root {
+  /* Warm neutral milky frosted glass (dark environment) */
+  --hud-glass-bg: rgb(62 64 72 / 0.30);
+  --hud-glass-bg-capsule: rgb(64 66 74 / 0.38);
+  --hud-glass-bg-elevated: rgb(46 48 56 / 0.52);
+  --hud-glass-border: rgb(255 255 255 / 0.11);
+  --hud-glass-border-strong: rgb(255 255 255 / 0.17);
+  --hud-glass-specular-top: rgb(255 255 255 / 0.22);
+  --hud-glass-specular-top-strong: rgb(255 255 255 / 0.30);
+  --hud-glass-hairline: rgb(255 255 255 / 0.07);
+  --hud-glass-outer-ring: 0 0 0 0.5px rgb(0 0 0 / 0.28);
+  --hud-glass-shadow: 0 22px 56px rgb(0 0 0 / 0.32), 0 4px 16px rgb(0 0 0 / 0.14);
+  --hud-glass-shadow-capsule: 0 14px 36px rgb(0 0 0 / 0.26), 0 3px 10px rgb(0 0 0 / 0.12);
+  --hud-glass-shadow-elevated: 0 28px 72px rgb(0 0 0 / 0.42), 0 8px 24px rgb(0 0 0 / 0.20);
+  --hud-vt-dur: 360ms;
+  --hud-vt-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme='light'] {
+  --hud-glass-bg: rgb(255 255 255 / 0.54);
+  --hud-glass-bg-capsule: rgb(255 255 255 / 0.66);
+  --hud-glass-bg-elevated: rgb(255 255 255 / 0.78);
+  --hud-glass-border: rgb(255 255 255 / 0.72);
+  --hud-glass-border-strong: rgb(255 255 255 / 0.88);
+  --hud-glass-specular-top: rgb(255 255 255 / 0.92);
+  --hud-glass-specular-top-strong: rgb(255 255 255 / 0.98);
+  --hud-glass-hairline: rgb(15 23 42 / 0.08);
+  --hud-glass-outer-ring: 0 0 0 0.5px rgb(15 23 42 / 0.08);
+  --hud-glass-shadow: 0 20px 54px rgb(15 23 42 / 0.12), 0 4px 16px rgb(15 23 42 / 0.06);
+  --hud-glass-shadow-capsule: 0 14px 36px rgb(15 23 42 / 0.10), 0 3px 10px rgb(15 23 42 / 0.05);
+  --hud-glass-shadow-elevated: 0 26px 64px rgb(15 23 42 / 0.16), 0 6px 20px rgb(15 23 42 / 0.07);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) {
+    --hud-glass-bg: rgb(255 255 255 / 0.54);
+    --hud-glass-bg-capsule: rgb(255 255 255 / 0.66);
+    --hud-glass-bg-elevated: rgb(255 255 255 / 0.78);
+    --hud-glass-border: rgb(255 255 255 / 0.72);
+    --hud-glass-border-strong: rgb(255 255 255 / 0.88);
+    --hud-glass-specular-top: rgb(255 255 255 / 0.92);
+    --hud-glass-specular-top-strong: rgb(255 255 255 / 0.98);
+    --hud-glass-hairline: rgb(15 23 42 / 0.08);
+    --hud-glass-outer-ring: 0 0 0 0.5px rgb(15 23 42 / 0.08);
+    --hud-glass-shadow: 0 20px 54px rgb(15 23 42 / 0.12), 0 4px 16px rgb(15 23 42 / 0.06);
+    --hud-glass-shadow-capsule: 0 14px 36px rgb(15 23 42 / 0.10), 0 3px 10px rgb(15 23 42 / 0.05);
+    --hud-glass-shadow-elevated: 0 26px 64px rgb(15 23 42 / 0.16), 0 6px 20px rgb(15 23 42 / 0.07);
+  }
+}
+
+/* ============================================================================
+   1. Neutral Milky visionOS Frosted Glass (Panes, Canvas & Floating Ornaments)
+   ============================================================================ */
+
+.spane,
+.acard {
+  border-radius: 26px;
+  background: var(--hud-glass-bg);
+  -webkit-backdrop-filter: blur(44px) saturate(165%);
+  backdrop-filter: blur(44px) saturate(165%);
+  border: 0.5px solid var(--hud-glass-border);
+  box-shadow:
+    inset 0 0.5px 0 var(--hud-glass-specular-top),
+    var(--hud-glass-outer-ring),
+    var(--hud-glass-shadow);
+}
+
+/* Keep Mission Board and Widgets transparent inside frosted glass surfaces */
+.mb-root,
+.mb-head,
+.mb-filters,
+.widgets-drawer-head,
+.widgets-drawer-templates,
+.drawer-pin-strip {
+  background: transparent;
+}
+
+.spane-head,
+.acard-head {
+  background: transparent;
+  border-bottom: 0.5px solid var(--hud-glass-hairline);
+}
+
+.spane.selected,
+.acard.selected,
+.acard.entered {
+  border-color: var(--hud-glass-border-strong);
+  box-shadow:
+    inset 0 0.5px 0 var(--hud-glass-specular-top-strong),
+    0 0 0 0.5px rgb(255 255 255 / 0.16),
+    var(--hud-glass-shadow);
+}
+
+.spane.waiting,
+.acard.waiting {
+  border-color: color-mix(in srgb, var(--needs-you) 52%, var(--hud-glass-border));
+  box-shadow:
+    inset 0 0.5px 0 var(--hud-glass-specular-top),
+    0 20px 54px color-mix(in srgb, var(--needs-you) 14%, rgb(0 0 0 / 0.28));
+}
+
+/* Floating Capsule Ornaments: Top Spaces HUD Bar & Bottom Strip Dock */
+.spaces-bar {
+  position: relative;
+  margin: 12px 16px 0;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--hud-glass-bg-capsule);
+  -webkit-backdrop-filter: blur(40px) saturate(170%);
+  backdrop-filter: blur(40px) saturate(170%);
+  border: 0.5px solid var(--hud-glass-border);
+  box-shadow:
+    inset 0 0.5px 0 var(--hud-glass-specular-top),
+    var(--hud-glass-outer-ring),
+    var(--hud-glass-shadow-capsule);
+}
+
+@media (max-width: 767px) {
+  .spaces-bar {
+    margin: 8px 10px 0;
+    border-radius: 18px;
+    padding: 0 10px;
+  }
+}
+
+.strip-dock {
+  background: var(--hud-glass-bg-capsule);
+  -webkit-backdrop-filter: blur(42px) saturate(175%);
+  backdrop-filter: blur(42px) saturate(175%);
+  border: 0.5px solid var(--hud-glass-border-strong);
+  box-shadow:
+    inset 0 0.5px 0 var(--hud-glass-specular-top-strong),
+    var(--hud-glass-outer-ring),
+    var(--hud-glass-shadow-elevated);
+}
+
+/* Elevated Floating HUD Sheets, Drawers & Mission Control Cards */
+.motion-drawer-panel,
+.mdrawer-sheet.mdrawer-sheet-right,
+.mdrawer-sheet.mdrawer-sheet-modal,
+.summon-sheet,
+.mc-card,
+.mc-space {
+  border-radius: 26px;
+  background: var(--hud-glass-bg-elevated);
+  -webkit-backdrop-filter: blur(46px) saturate(170%);
+  backdrop-filter: blur(46px) saturate(170%);
+  border: 0.5px solid var(--hud-glass-border);
+  box-shadow:
+    inset 0 0.5px 0 var(--hud-glass-specular-top),
+    var(--hud-glass-outer-ring),
+    var(--hud-glass-shadow-elevated);
+}
+
+.mc-tile {
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--hud-glass-bg) 82%, transparent);
+  border: 0.5px solid var(--hud-glass-border);
+  box-shadow:
+    inset 0 0.5px 0 color-mix(in srgb, var(--hud-glass-specular-top) 60%, transparent),
+    0 6px 20px rgb(0 0 0 / 0.14);
+}
+
+/* ============================================================================
+   2. Native View Transitions API Spatial Camera Choreography
+   ============================================================================ */
+
+/* Assign view-transition-name ONLY during active split-morph / pane-swap transitions */
+html[data-vt-kind='split-morph'] [data-vt-pane='primary'],
+html[data-vt-kind='pane-swap'] [data-vt-pane='primary'] {
+  view-transition-name: vt-pane-primary;
+}
+
+html[data-vt-kind='split-morph'] [data-vt-pane='secondary'],
+html[data-vt-kind='pane-swap'] [data-vt-pane='secondary'] {
+  view-transition-name: vt-pane-secondary;
+}
+
+/* Z-depth Zoom Out (Orbital HUD -> Panes -> Canvas) */
+html[data-vt-kind='zoom-out']::view-transition-old(root) {
+  animation: hud-vt-zoom-out-old var(--hud-vt-dur) var(--hud-vt-ease) both;
+}
+
+html[data-vt-kind='zoom-out']::view-transition-new(root) {
+  animation: hud-vt-zoom-out-new var(--hud-vt-dur) var(--hud-vt-ease) both;
+}
+
+@keyframes hud-vt-zoom-out-old {
+  from {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.92);
+    filter: blur(10px);
+  }
+}
+
+@keyframes hud-vt-zoom-out-new {
+  from {
+    opacity: 0;
+    transform: scale(1.06);
+    filter: blur(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+}
+
+/* Z-depth Zoom In (Canvas -> Panes -> Orbital HUD) */
+html[data-vt-kind='zoom-in']::view-transition-old(root) {
+  animation: hud-vt-zoom-in-old var(--hud-vt-dur) var(--hud-vt-ease) both;
+}
+
+html[data-vt-kind='zoom-in']::view-transition-new(root) {
+  animation: hud-vt-zoom-in-new var(--hud-vt-dur) var(--hud-vt-ease) both;
+}
+
+@keyframes hud-vt-zoom-in-old {
+  from {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.06);
+    filter: blur(10px);
+  }
+}
+
+@keyframes hud-vt-zoom-in-new {
+  from {
+    opacity: 0;
+    transform: scale(0.93);
+    filter: blur(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+}
+
+/* Directional Spatial Parallax Cross-Glide between Spaces */
+html[data-vt-kind='space-right']::view-transition-old(root) {
+  animation: hud-vt-space-right-old var(--hud-vt-dur) var(--hud-vt-ease) both;
+}
+
+html[data-vt-kind='space-right']::view-transition-new(root) {
+  animation: hud-vt-space-right-new var(--hud-vt-dur) var(--hud-vt-ease) both;
+}
+
+html[data-vt-kind='space-left']::view-transition-old(root) {
+  animation: hud-vt-space-left-old var(--hud-vt-dur) var(--hud-vt-ease) both;
+}
+
+html[data-vt-kind='space-left']::view-transition-new(root) {
+  animation: hud-vt-space-left-new var(--hud-vt-dur) var(--hud-vt-ease) both;
+}
+
+@keyframes hud-vt-space-right-old {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-44px, 0, 0) scale(0.975);
+    filter: blur(6px);
+  }
+}
+
+@keyframes hud-vt-space-right-new {
+  from {
+    opacity: 0;
+    transform: translate3d(44px, 0, 0) scale(0.985);
+    filter: blur(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
+  }
+}
+
+@keyframes hud-vt-space-left-old {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(44px, 0, 0) scale(0.975);
+    filter: blur(6px);
+  }
+}
+
+@keyframes hud-vt-space-left-new {
+  from {
+    opacity: 0;
+    transform: translate3d(-44px, 0, 0) scale(0.985);
+    filter: blur(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
+  }
+}
+
+/* Shared-Element Morph & Swap Choreography */
+html[data-vt-kind='split-morph']::view-transition-group(vt-pane-primary),
+html[data-vt-kind='split-morph']::view-transition-group(vt-pane-secondary),
+html[data-vt-kind='pane-swap']::view-transition-group(vt-pane-primary),
+html[data-vt-kind='pane-swap']::view-transition-group(vt-pane-secondary) {
+  animation-duration: var(--hud-vt-dur);
+  animation-timing-function: var(--hud-vt-ease);
+}
+
+html[data-vt-kind='split-morph']::view-transition-old(vt-pane-primary),
+html[data-vt-kind='split-morph']::view-transition-new(vt-pane-primary),
+html[data-vt-kind='split-morph']::view-transition-old(vt-pane-secondary),
+html[data-vt-kind='split-morph']::view-transition-new(vt-pane-secondary),
+html[data-vt-kind='pane-swap']::view-transition-old(vt-pane-primary),
+html[data-vt-kind='pane-swap']::view-transition-new(vt-pane-primary),
+html[data-vt-kind='pane-swap']::view-transition-old(vt-pane-secondary),
+html[data-vt-kind='pane-swap']::view-transition-new(vt-pane-secondary) {
+  animation-duration: 280ms;
+  animation-timing-function: var(--hud-vt-ease);
+  height: 100%;
+  overflow: clip;
+}
+
+/* ============================================================================
+   3. 3D Depth Recession & Staggered Lens-Focus Entrance
+   ============================================================================ */
+
+.app-shell {
+  transition:
+    transform 360ms var(--hud-vt-ease),
+    opacity 300ms ease,
+    filter 340ms ease;
+  transform-origin: center center;
+}
+
+.app-shell.hud-sheet-open {
+  transform: perspective(1400px) translate3d(0, 0, -18px) scale(0.985);
+  filter: blur(1.5px) saturate(0.96);
+  opacity: 0.9;
+}
+
+.app-shell.recessed {
+  transform: perspective(1400px) translate3d(0, 0, -48px) scale(0.945);
+  filter: blur(8px) saturate(0.9);
+  opacity: 0.52;
+  pointer-events: none;
+}
+
+.mc-card,
+.mc-space,
+.spane {
+  animation: hud-lens-focus 340ms var(--hud-vt-ease) both;
+}
+
+.mc-card:nth-child(2),
+.mc-space:nth-child(2),
+.spane:nth-child(2) {
+  animation-delay: 40ms;
+}
+
+.mc-card:nth-child(3),
+.mc-space:nth-child(3),
+.spane:nth-child(3) {
+  animation-delay: 80ms;
+}
+
+.mc-card:nth-child(4),
+.mc-space:nth-child(4),
+.spane:nth-child(4) {
+  animation-delay: 120ms;
+}
+
+.mc-card:nth-child(5),
+.mc-space:nth-child(5),
+.spane:nth-child(5) {
+  animation-delay: 160ms;
+}
+
+.mc-card:nth-child(n + 6),
+.mc-space:nth-child(n + 6),
+.spane:nth-child(n + 6) {
+  animation-delay: 200ms;
+}
+
+@keyframes hud-lens-focus {
+  from {
+    opacity: 0;
+    transform: scale(0.975);
+    filter: blur(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+}
+
+/* ============================================================================
+   Accessibility: Complete prefers-reduced-motion Disablement
+   ============================================================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+
+  .mc-card,
+  .mc-space,
+  .spane {
+    animation: none !important;
+  }
+
+  .app-shell {
+    transition: none !important;
+  }
+
+  .app-shell.hud-sheet-open,
+  .app-shell.recessed {
+    transform: none;
+    filter: none;
+  }
+}

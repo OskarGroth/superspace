@@ -1,0 +1,288 @@
+/* Authenticated Interactive PTY Terminal Pane (Apple-quiet surface over xterm.js). */
+
+.terminal-pane {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
+}
+
+:root[data-theme='dark'] .terminal-pane {
+  background: #161618;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .terminal-pane {
+    background: #161618;
+  }
+}
+
+/* ---- Calm Toolbar ---- */
+
+.terminal-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 10px;
+  border-bottom: 0.5px solid var(--line);
+  background: var(--surface);
+}
+
+.terminal-pane.compact .terminal-toolbar {
+  min-height: 32px;
+  padding: 4px 8px;
+}
+
+.terminal-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.terminal-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted);
+  transition: background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.terminal-dot.running {
+  background: var(--add-fg);
+  box-shadow: 0 0 0 2.5px var(--add-bg);
+}
+
+.terminal-dot.connecting {
+  background: var(--accent);
+  opacity: 0.65;
+}
+
+.terminal-dot.exited {
+  background: var(--muted);
+  opacity: 0.65;
+}
+
+.terminal-dot.error {
+  background: var(--error);
+  box-shadow: 0 0 0 2.5px var(--del-bg);
+}
+
+.terminal-cwd-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 220px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text);
+  font-family: ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-pane.compact .terminal-cwd-pill {
+  max-width: 140px;
+}
+
+.terminal-shell-name {
+  flex-shrink: 0;
+  font-family: ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.terminal-status-chip {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--pill);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.terminal-status-chip.muted {
+  color: var(--muted);
+}
+
+.terminal-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.terminal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.terminal-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.terminal-btn.active {
+  background: var(--fill);
+  color: var(--text);
+}
+
+.terminal-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.terminal-pane.compact .terminal-btn-label,
+.terminal-pane.narrow .terminal-btn-label {
+  display: none;
+}
+
+/* ---- Inline Error Banner ---- */
+
+.terminal-error-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--del-bg);
+  color: var(--del-fg);
+  border-bottom: 0.5px solid var(--line);
+  font-size: 12.5px;
+}
+
+.terminal-error-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-retry-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  box-shadow: inset 0 0 0 0.5px var(--line);
+  cursor: pointer;
+}
+
+.terminal-retry-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+/* ---- xterm Island Stage ---- */
+
+.terminal-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px 6px;
+  cursor: text;
+  overflow: hidden;
+}
+
+.terminal-pane.compact .terminal-stage {
+  padding: 6px 8px 4px;
+}
+
+.terminal-viewport {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.terminal-viewport .xterm {
+  height: 100%;
+  padding: 0;
+}
+
+.terminal-viewport .xterm-viewport {
+  scrollbar-width: thin;
+}
+
+/* ---- Mobile / Narrow Quick Keys ---- */
+
+.terminal-quick-keys {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-top: 0.5px solid var(--line);
+  background: var(--surface);
+  overflow-x: auto;
+}
+
+.terminal-key-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--fill);
+  color: var(--text);
+  font-family: ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 550;
+  box-shadow: inset 0 0 0 0.5px var(--line);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 0.1s ease;
+}
+
+.terminal-key-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.terminal-key-btn:active:not(:disabled) {
+  background: var(--selected);
+}
+
+.terminal-key-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}

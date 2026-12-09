@@ -1,0 +1,172 @@
+/* ---- Layout ---- */
+
+.app {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  height: 100%;
+}
+
+.sidebar {
+  font-size: 15px;
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.sidebar-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 0;
+  padding: 18px 12px 14px 20px;
+}
+
+.brand {
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: -0.02em;
+}
+
+.offline {
+  font-size: 12px;
+  color: var(--error);
+}
+
+.filter {
+  margin: 0 12px 10px;
+  padding: 7px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.filter:focus {
+  background: var(--surface);
+  box-shadow: 0 0 0 0.5px var(--line), 0 0 0 3px var(--ring);
+}
+
+.session-list {
+  overflow-y: auto;
+  flex: 1;
+  padding: 0 8px 20px;
+}
+
+.group {
+  margin-top: 16px;
+}
+
+.group-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 4px 10px 6px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+/* The chevron shows only on hover, or while the group is folded away. */
+.group-head .chevron {
+  order: 2;
+  opacity: 0;
+}
+.group-head:hover .chevron,
+.group-head:focus-visible .chevron,
+.group-head .chevron:not(.down) {
+  opacity: 1;
+}
+
+.chevron {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.12s;
+}
+.chevron::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+}
+.chevron.down {
+  transform: rotate(90deg);
+}
+
+.session {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  color: inherit;
+  text-decoration: none;
+}
+.session:hover {
+  background: var(--hover);
+}
+.session.selected {
+  background: var(--selected);
+}
+
+.session-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.when {
+  font-size: 13px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.dot-working {
+  background: var(--muted);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+.dot-waiting {
+  background: var(--needs-you);
+}
+/* At rest a thread shows no mark at all; the slot stays so titles line up. */
+.dot-idle,
+.dot-not-running {
+  visibility: hidden;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.main {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.empty {
+  margin: auto;
+  color: var(--muted);
+}
+

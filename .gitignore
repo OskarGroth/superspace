@@ -1,0 +1,15 @@
+.DS_Store
+node_modules/
+desktop/node_modules/
+desktop/dist/
+desktop/assets/
+site/dist/
+# Local-only maintainer workflow, strategy, and private research
+AGENTS.local.md
+CLAUDE.local.md
+docs/private/
+.env*
+# Real session data is private and never committed.
+data/*.local.*
+dist/
+*.log

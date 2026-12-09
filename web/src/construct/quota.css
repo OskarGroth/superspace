@@ -1,0 +1,424 @@
+/* Calm, Apple-quiet quota telemetry rows inside UserMenu, top-bar alert chip, proactive banner, and Settings Accounts. */
+/* Design invariant (docs/design/README.md): warm amber ONLY for source-session warnings/limits — never harsh red (--error). */
+
+.quota-section {
+  padding: 5px 9px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quota-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quota-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.quota-refresh {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 6px;
+  border-radius: 5px;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.quota-refresh:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.08);
+  color: var(--text);
+}
+
+.quota-refresh:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.quota-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.quota-row.stale .quota-name,
+.quota-row.unready .quota-name {
+  color: var(--muted);
+}
+
+.quota-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.25;
+}
+
+.quota-name {
+  color: color-mix(in srgb, var(--text) 88%, transparent);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.quota-pct {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.quota-row.warning .quota-pct,
+.quota-row.limited .quota-pct {
+  color: var(--needs-you);
+  font-weight: 560;
+}
+
+.quota-row.limited .quota-pct {
+  font-weight: 600;
+}
+
+.quota-track {
+  height: 2px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.1);
+  overflow: hidden;
+}
+
+.quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 46%, transparent);
+  transition: width 0.25s ease;
+}
+
+.quota-row.warning .quota-fill,
+.quota-row.limited .quota-fill {
+  background: var(--needs-you);
+}
+
+.quota-meta {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Subtle top-bar amber chip: rendered ONLY when a provider is warning or limited. */
+.quota-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 540;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.005em;
+  white-space: nowrap;
+  color: var(--needs-you);
+  background: color-mix(in srgb, var(--needs-you) 14%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--needs-you) 36%, transparent);
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.quota-chip:hover {
+  background: color-mix(in srgb, var(--needs-you) 21%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--needs-you) 52%, transparent);
+}
+
+.quota-chip.limited {
+  font-weight: 600;
+  background: color-mix(in srgb, var(--needs-you) 18%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--needs-you) 48%, transparent);
+}
+
+.quota-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+/* Reusable proactive banner for Live conversation composer (warning / limited / host-limited). */
+.quota-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 6px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--needs-you) 10%, var(--surface));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--needs-you) 34%, transparent);
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.quota-banner.limited {
+  background: color-mix(in srgb, var(--needs-you) 14%, var(--surface));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--needs-you) 44%, transparent);
+}
+
+.quota-banner-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quota-banner-lead {
+  color: var(--text);
+  font-weight: 500;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.quota-banner-reset {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.continue-elsewhere {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.continue-elsewhere-meta {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Inline quota hint on NewSession when remembered/selected target is low or limited. */
+.new-session-quota-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--needs-you) 10%, var(--surface));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--needs-you) 34%, transparent);
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.new-session-quota-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* SettingsModal Accounts (Claude profiles) section */
+.accounts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.accounts-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.accounts-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.accounts-ident {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.accounts-name {
+  font-size: 13px;
+  font-weight: 520;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.accounts-status {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.accounts-headroom {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.accounts-headroom.warn {
+  color: var(--needs-you);
+  font-weight: 560;
+}
+
+.accounts-login {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.accounts-login code {
+  display: block;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.accounts-login-actions,
+.accounts-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.accounts-add-input {
+  flex: 1 1 140px;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 0.5px solid color-mix(in srgb, var(--text) 16%, transparent);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+/* Light theme & system-light: darker amber (>= 4.5:1 contrast on light surfaces) */
+:root[data-theme='light'] .quota-refresh:hover:not(:disabled) {
+  background: rgb(0 0 0 / 0.055);
+}
+
+:root[data-theme='light'] .quota-track {
+  background: rgb(0 0 0 / 0.08);
+}
+
+:root[data-theme='light'] .quota-chip,
+:root[data-theme='light'] .quota-row.warning .quota-pct,
+:root[data-theme='light'] .quota-row.limited .quota-pct,
+:root[data-theme='light'] .accounts-headroom.warn {
+  color: #9a5200;
+}
+
+:root[data-theme='light'] .quota-chip {
+  background: color-mix(in srgb, var(--needs-you) 18%, transparent);
+}
+
+:root[data-theme='light'] .quota-chip.limited {
+  background: color-mix(in srgb, var(--needs-you) 24%, transparent);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .quota-refresh:hover:not(:disabled) {
+    background: rgb(0 0 0 / 0.055);
+  }
+  :root:not([data-theme='dark']) .quota-track {
+    background: rgb(0 0 0 / 0.08);
+  }
+  :root:not([data-theme='dark']) .quota-chip,
+  :root:not([data-theme='dark']) .quota-row.warning .quota-pct,
+  :root:not([data-theme='dark']) .quota-row.limited .quota-pct,
+  :root:not([data-theme='dark']) .accounts-headroom.warn {
+    color: #9a5200;
+  }
+  :root:not([data-theme='dark']) .quota-chip {
+    background: color-mix(in srgb, var(--needs-you) 18%, transparent);
+  }
+  :root:not([data-theme='dark']) .quota-chip.limited {
+    background: color-mix(in srgb, var(--needs-you) 24%, transparent);
+  }
+}
+
+/* Phone (390×844) touch targets >= 44px & full-width stacked carry actions */
+@media (max-width: 767px) {
+  .quota-chip {
+    min-height: 44px;
+    padding: 0 11px;
+    font-size: 11.5px;
+    max-width: 170px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .quota-refresh,
+  .continue-elsewhere .btn,
+  .continue-elsewhere .link,
+  .new-session-quota-hint .btn,
+  .accounts-login-actions .btn,
+  .accounts-add-row .btn,
+  .accounts-add-input {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 480px) {
+  .continue-elsewhere {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .continue-elsewhere .btn {
+    width: 100%;
+    text-align: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quota-fill,
+  .quota-chip,
+  .quota-refresh {
+    transition: none;
+  }
+}

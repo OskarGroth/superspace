@@ -1,0 +1,1118 @@
+// Host-owned Mission Reliability Engine (SQLite-backed).
+//
+// Provides four deterministic, zero-token reliability primitives owned by the Superspace host:
+// 1. Durable mission task workboard (`mission_tasks`) with dependency graph & cycle prevention.
+// 2. Parallel child cohort settlement (`mission_cohorts`) so fan-out workers wake parents ONCE,
+//    while immediately releasing any child that hits a blocker (`needs-you` / approval / error).
+// 3. Deterministic host stall watchdog (`evaluateStalls`) with anti-spam cap & auto-dormancy.
+// 4. Deterministic per-session tool-loop guard (`recordToolCall`) with repeatable-tool exemptions.
+
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  MISSION_TASK_STATUSES,
+  type AttentionKind,
+  type MissionAlert,
+  type MissionAlertKind,
+  type MissionCohort,
+  type MissionCohortMember,
+  type MissionSnapshot,
+  type MissionTask,
+  type MissionTaskStatus,
+  type SessionStatus,
+} from '../shared/types.ts';
+import type { Db } from './db.ts';
+import { DriveError } from './driver.ts';
+import { DEFAULT_SPACE_ID } from './spaces.ts';
+
+export const MAX_TASK_TITLE_CHARS = 160;
+export const MAX_TASK_DESCRIPTION_CHARS = 2000;
+export const MAX_OUTCOME_NOTE_CHARS = 500;
+export const MAX_COHORT_SUMMARY_CHARS = 400;
+export const MAX_BATCHED_SUMMARY_CHARS = 2400;
+
+export const DEFAULT_STALL_THRESHOLD_MS = 5 * 60_000;
+export const DEFAULT_WAITING_THRESHOLD_MS = 3 * 60_000;
+export const DEFAULT_MAIL_THRESHOLD_MS = 2 * 60_000;
+export const DEFAULT_MAX_ALERTS_PER_INCIDENT = 3;
+export const DEFAULT_LOOP_WARN_AT = 3;
+export const DEFAULT_LOOP_STOP_AT = 20;
+
+/** Tools that agents legitimately call repeatedly in sequence without indicating a stuck loop. */
+export const REPEATABLE_TOOLS = new Set([
+  'Read',
+  'Glob',
+  'Grep',
+  'LS',
+  'list_sessions',
+  'read_session',
+  'mission_tasks',
+  'goal',
+]);
+
+const ATTENTION_WAITING_KINDS = new Set<AttentionKind>(['approval', 'question', 'plan', 'error']);
+const STALL_ALERT_KINDS = new Set<MissionAlertKind>(['task_stalled', 'child_waiting', 'mail_blocked']);
+
+export interface MissionEngineOptions {
+  /** Injectable clock for deterministic watchdog & timestamp behavior (defaults to Date.now). */
+  now?: () => number;
+  /** In-progress task with idle/missing owner stall threshold (default 5 min). */
+  stallThresholdMs?: number;
+  /** Spawned child waiting on Oskar threshold (default 3 min). */
+  waitingThresholdMs?: number;
+  /** Blocked/held mail threshold (default 2 min). */
+  mailThresholdMs?: number;
+  /** Maximum times an ongoing stall incident surfaces before going quiet (default 3). */
+  maxAlertsPerIncident?: number;
+  /** Consecutive identical tool calls before returning a warning (default 3). */
+  loopWarnAt?: number;
+  /** Consecutive identical tool calls before interrupting & alerting (default 20). */
+  loopStopAt?: number;
+}
+
+export interface CreateMissionTaskInput {
+  spaceId?: string;
+  title: string;
+  description?: string;
+  ownerSession?: string;
+  creatorSession?: string;
+  cohortId?: string;
+  dependsOn?: string[];
+  outcomeArtifactId?: string;
+}
+
+export interface UpdateMissionTaskPatch {
+  title?: string;
+  description?: string | null;
+  status?: MissionTaskStatus;
+  ownerSession?: string | null;
+  cohortId?: string | null;
+  dependsOn?: string[];
+  outcomeArtifactId?: string | null;
+  outcomeNote?: string | null;
+  /** Bypass dependency readiness guard when explicitly forcing a status transition. */
+  force?: boolean;
+}
+
+export interface CohortSettlementResult {
+  settledAll: boolean;
+  cohort?: MissionCohort;
+  batchedSummary?: string;
+}
+
+export interface StallSessionSignal {
+  id: string;
+  title: string;
+  status: SessionStatus;
+  lastActivity: number;
+  waitingFor?: string;
+  attention?: AttentionKind;
+  parent?: string;
+  error?: string;
+}
+
+export interface BlockedMailSignal {
+  sessionId: string;
+  title: string;
+  reason: string;
+  since: number;
+}
+
+export interface StallCheckInput {
+  sessions: StallSessionSignal[];
+  blockedMail?: BlockedMailSignal[];
+}
+
+export type ToolLoopDecision =
+  | { action: 'ok' }
+  | { action: 'warn'; count: number; toolName: string; message: string }
+  | { action: 'interrupt'; count: number; toolName: string; alert: MissionAlert };
+
+interface TaskRow {
+  id: string;
+  space_id: string;
+  title: string;
+  description: string | null;
+  status: string;
+  owner_session: string | null;
+  creator_session: string | null;
+  cohort_id: string | null;
+  depends_on_json: string;
+  outcome_artifact_id: string | null;
+  outcome_note: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface CohortRow {
+  cohort_id: string;
+  parent_session: string;
+  child_session: string;
+  settled: number;
+  settled_at: number | null;
+  summary: string | null;
+  created_at: number;
+}
+
+interface ToolLoopState {
+  signature: string;
+  toolName: string;
+  count: number;
+  since: number;
+}
+
+function capText(raw: string, max: number): string {
+  const trimmed = raw.replace(/\s+/g, ' ').trim();
+  if (trimmed.length <= max) return trimmed;
+  return `${trimmed.slice(0, max - 1)}…`;
+}
+
+function optionalTrimmed(value: string | null | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function normalizeIdList(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) throw new DriveError(400, 'dependsOn must be an array of task IDs.');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new DriveError(400, 'Each dependency ID must be a string.');
+    const id = item.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function parseDependsOn(json: string): string[] {
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === 'string' && v.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function rowToTask(row: TaskRow): MissionTask {
+  const status = MISSION_TASK_STATUSES.includes(row.status as MissionTaskStatus)
+    ? (row.status as MissionTaskStatus)
+    : 'pending';
+  return {
+    id: row.id,
+    spaceId: row.space_id,
+    title: row.title,
+    ...(row.description ? { description: row.description } : {}),
+    status,
+    ...(row.owner_session ? { ownerSession: row.owner_session } : {}),
+    ...(row.creator_session ? { creatorSession: row.creator_session } : {}),
+    ...(row.cohort_id ? { cohortId: row.cohort_id } : {}),
+    dependsOn: parseDependsOn(row.depends_on_json),
+    ...(row.outcome_artifact_id ? { outcomeArtifactId: row.outcome_artifact_id } : {}),
+    ...(row.outcome_note ? { outcomeNote: row.outcome_note } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowsToCohorts(rows: CohortRow[]): MissionCohort[] {
+  const grouped = new Map<string, CohortRow[]>();
+  for (const row of rows) {
+    const list = grouped.get(row.cohort_id);
+    if (list) list.push(row);
+    else grouped.set(row.cohort_id, [row]);
+  }
+  const cohorts: MissionCohort[] = [];
+  for (const [cohortId, group] of grouped) {
+    const sorted = [...group].sort((a, b) => a.created_at - b.created_at || a.child_session.localeCompare(b.child_session));
+    const members: MissionCohortMember[] = sorted.map((r) => ({
+      childSession: r.child_session,
+      settled: r.settled === 1,
+      ...(r.settled_at !== null ? { settledAt: r.settled_at } : {}),
+      ...(r.summary !== null ? { summary: r.summary } : {}),
+    }));
+    const createdAt = sorted.reduce((min, r) => Math.min(min, r.created_at), sorted[0]!.created_at);
+    const allSettled = members.length > 0 && members.every((m) => m.settled);
+    const settledAt = allSettled ? members.reduce((max, m) => Math.max(max, m.settledAt ?? 0), 0) : undefined;
+    cohorts.push({
+      cohortId,
+      parentSession: sorted[0]!.parent_session,
+      createdAt,
+      ...(settledAt !== undefined ? { settledAt } : {}),
+      members,
+    });
+  }
+  cohorts.sort((a, b) => a.createdAt - b.createdAt || a.cohortId.localeCompare(b.cohortId));
+  return cohorts;
+}
+
+function stableStringify(value: unknown, seen = new WeakSet<object>()): string {
+  if (value === null) return 'null';
+  const kind = typeof value;
+  if (kind === 'undefined') return 'undefined';
+  if (kind === 'boolean') return value ? 'true' : 'false';
+  if (kind === 'number') return String(value);
+  if (kind === 'bigint') return `${String(value)}n`;
+  if (kind === 'string') return JSON.stringify(value);
+  if (kind === 'symbol' || kind === 'function') return JSON.stringify(String(value));
+
+  const obj = value as object;
+  if (obj instanceof Date) {
+    return Number.isNaN(obj.getTime()) ? '"Invalid Date"' : JSON.stringify(obj.toISOString());
+  }
+  if (obj instanceof RegExp) {
+    return JSON.stringify(obj.toString());
+  }
+  if (seen.has(obj)) return '"[Circular]"';
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      return `[${obj.map((item) => stableStringify(item, seen)).join(',')}]`;
+    }
+    const record = obj as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const parts: string[] = [];
+    for (const k of keys) {
+      if (record[k] === undefined) continue;
+      parts.push(`${JSON.stringify(k)}:${stableStringify(record[k], seen)}`);
+    }
+    return `{${parts.join(',')}}`;
+  } finally {
+    seen.delete(obj);
+  }
+}
+
+/**
+ * Computes a deterministic, key-order-independent, circular-safe signature for a tool call.
+ */
+export function canonicalToolSignature(toolName: string, input: unknown): string {
+  const canonical = stableStringify(input);
+  const digest = createHash('sha256').update(`${toolName}\0${canonical}`).digest('hex').slice(0, 24);
+  return `${toolName}:${digest}`;
+}
+
+function isExemptToolCall(toolName: string, input: unknown): boolean {
+  if (!REPEATABLE_TOOLS.has(toolName)) return false;
+  if (toolName === 'mission_tasks') {
+    const action =
+      input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, unknown>).action
+        : undefined;
+    // Read-only list/get actions are exempt; mutating actions remain guarded.
+    if (action === 'create' || action === 'update' || action === 'delete') return false;
+    return true;
+  }
+  if (toolName === 'goal') {
+    const action =
+      input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, unknown>).action
+        : undefined;
+    // Only read-only `goal { action: "status" }` polling is exempt from consecutive tool-loop guards.
+    return action === 'status';
+  }
+  return true;
+}
+
+function formatDurationMinutes(ms: number): string {
+  const mins = Math.max(1, Math.round(ms / 60_000));
+  return `${mins}m`;
+}
+
+function formatBatchedCohortSummary(cohort: MissionCohort): string {
+  const header = `Cohort ${cohort.cohortId} settled (${cohort.members.length}/${cohort.members.length} sessions):`;
+  const lines = cohort.members.map((m) => `- ${m.childSession}: ${m.summary || 'Completed'}`);
+  const full = `${header}\n${lines.join('\n')}`;
+  if (full.length <= MAX_BATCHED_SUMMARY_CHARS) return full;
+
+  // Keep every cohort member represented within the bounded summary budget.
+  const budgetPerLine = Math.max(
+    48,
+    Math.floor((MAX_BATCHED_SUMMARY_CHARS - header.length - 1) / Math.max(1, cohort.members.length)) - 1,
+  );
+  const boundedLines = cohort.members.map((m) => {
+    const prefix = `- ${m.childSession}: `;
+    const textBudget = Math.max(16, budgetPerLine - prefix.length);
+    return `${prefix}${capText(m.summary || 'Completed', textBudget)}`;
+  });
+  const bounded = `${header}\n${boundedLines.join('\n')}`;
+  return bounded.length <= MAX_BATCHED_SUMMARY_CHARS
+    ? bounded
+    : `${bounded.slice(0, MAX_BATCHED_SUMMARY_CHARS - 1)}…`;
+}
+
+export class MissionEngine {
+  private db: Db;
+  private now: () => number;
+  private stallThresholdMs: number;
+  private waitingThresholdMs: number;
+  private mailThresholdMs: number;
+  private maxAlertsPerIncident: number;
+  private loopWarnAt: number;
+  private loopStopAt: number;
+
+  private alerts = new Map<string, MissionAlert>();
+  private toolLoops = new Map<string, ToolLoopState>();
+
+  constructor(db: Db, opts: MissionEngineOptions = {}) {
+    this.db = db;
+    this.now = opts.now ?? (() => Date.now());
+    this.stallThresholdMs = opts.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS;
+    this.waitingThresholdMs = opts.waitingThresholdMs ?? DEFAULT_WAITING_THRESHOLD_MS;
+    this.mailThresholdMs = opts.mailThresholdMs ?? DEFAULT_MAIL_THRESHOLD_MS;
+    this.maxAlertsPerIncident = Math.max(1, opts.maxAlertsPerIncident ?? DEFAULT_MAX_ALERTS_PER_INCIDENT);
+    this.loopWarnAt = Math.max(2, opts.loopWarnAt ?? DEFAULT_LOOP_WARN_AT);
+    this.loopStopAt = Math.max(this.loopWarnAt + 1, opts.loopStopAt ?? DEFAULT_LOOP_STOP_AT);
+  }
+
+  private tx<T>(fn: () => T): T {
+    if (this.db.sql.isTransaction) {
+      const sp = `sp_mission_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      this.db.sql.exec(`SAVEPOINT ${sp}`);
+      try {
+        const result = fn();
+        this.db.sql.exec(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.sql.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.sql.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // Keep the original error.
+        }
+        throw err;
+      }
+    }
+    this.db.sql.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.sql.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.sql.exec('ROLLBACK');
+      } catch {
+        // Keep the original error.
+      }
+      throw err;
+    }
+  }
+
+  // ---- SQLite mission_tasks CRUD & dependency graph -------------------------------------
+
+  listTasks(spaceId?: string): MissionTask[] {
+    const cleanSpace = optionalTrimmed(spaceId);
+    const rows = (
+      cleanSpace
+        ? this.db.sql
+            .prepare('SELECT * FROM mission_tasks WHERE space_id = ? ORDER BY created_at ASC, id ASC')
+            .all(cleanSpace)
+        : this.db.sql.prepare('SELECT * FROM mission_tasks ORDER BY created_at ASC, id ASC').all()
+    ) as unknown as TaskRow[];
+    return rows.map(rowToTask);
+  }
+
+  getTask(id: string): MissionTask | undefined {
+    const row = this.db.sql.prepare('SELECT * FROM mission_tasks WHERE id = ?').get(id) as unknown as TaskRow | undefined;
+    return row ? rowToTask(row) : undefined;
+  }
+
+  createTask(input: CreateMissionTaskInput): MissionTask {
+    if (typeof input.title !== 'string') {
+      throw new DriveError(400, 'Task title is required.');
+    }
+    const title = input.title.trim();
+    if (!title) {
+      throw new DriveError(400, 'Task title must not be empty.');
+    }
+    if (title.length > MAX_TASK_TITLE_CHARS) {
+      throw new DriveError(400, `Task title must be ${MAX_TASK_TITLE_CHARS} characters or fewer.`);
+    }
+
+    let description: string | undefined;
+    if (input.description !== undefined) {
+      if (typeof input.description !== 'string') {
+        throw new DriveError(400, 'Task description must be a string.');
+      }
+      const trimmedDesc = input.description.trim();
+      if (trimmedDesc.length > MAX_TASK_DESCRIPTION_CHARS) {
+        throw new DriveError(400, `Task description must be ${MAX_TASK_DESCRIPTION_CHARS} characters or fewer.`);
+      }
+      if (trimmedDesc) description = trimmedDesc;
+    }
+
+    const spaceId = optionalTrimmed(input.spaceId) ?? DEFAULT_SPACE_ID;
+    const ownerSession = optionalTrimmed(input.ownerSession);
+    const creatorSession = optionalTrimmed(input.creatorSession);
+    const cohortId = optionalTrimmed(input.cohortId);
+    const outcomeArtifactId = optionalTrimmed(input.outcomeArtifactId);
+    const dependsOn = normalizeIdList(input.dependsOn);
+
+    const id = `task:${randomUUID().slice(0, 10)}`;
+    const ts = this.now();
+
+    return this.tx(() => {
+      if (dependsOn.length > 0) {
+        this.assertDependenciesValid(id, dependsOn);
+      }
+      this.db.sql
+        .prepare(
+          `INSERT INTO mission_tasks (
+             id, space_id, title, description, status, owner_session, creator_session,
+             cohort_id, depends_on_json, outcome_artifact_id, outcome_note, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        )
+        .run(
+          id,
+          spaceId,
+          title,
+          description ?? null,
+          ownerSession ?? null,
+          creatorSession ?? null,
+          cohortId ?? null,
+          JSON.stringify(dependsOn),
+          outcomeArtifactId ?? null,
+          ts,
+          ts,
+        );
+      return this.getTask(id)!;
+    });
+  }
+
+  updateTask(id: string, patch: UpdateMissionTaskPatch, opts?: { force?: boolean }): MissionTask {
+    const force = patch.force === true || opts?.force === true;
+
+    return this.tx(() => {
+      const existing = this.getTask(id);
+      if (!existing) {
+        throw new DriveError(404, `Mission task not found: ${id}`);
+      }
+
+      let nextTitle = existing.title;
+      if (patch.title !== undefined) {
+        if (typeof patch.title !== 'string') {
+          throw new DriveError(400, 'Task title must be a string.');
+        }
+        const trimmed = patch.title.trim();
+        if (!trimmed) {
+          throw new DriveError(400, 'Task title must not be empty.');
+        }
+        if (trimmed.length > MAX_TASK_TITLE_CHARS) {
+          throw new DriveError(400, `Task title must be ${MAX_TASK_TITLE_CHARS} characters or fewer.`);
+        }
+        nextTitle = trimmed;
+      }
+
+      let nextDescription = existing.description;
+      if (patch.description !== undefined) {
+        if (patch.description === null) {
+          nextDescription = undefined;
+        } else {
+          if (typeof patch.description !== 'string') {
+            throw new DriveError(400, 'Task description must be a string.');
+          }
+          const trimmed = patch.description.trim();
+          if (trimmed.length > MAX_TASK_DESCRIPTION_CHARS) {
+            throw new DriveError(400, `Task description must be ${MAX_TASK_DESCRIPTION_CHARS} characters or fewer.`);
+          }
+          nextDescription = trimmed || undefined;
+        }
+      }
+
+      let nextStatus = existing.status;
+      if (patch.status !== undefined) {
+        if (!MISSION_TASK_STATUSES.includes(patch.status)) {
+          throw new DriveError(400, `Invalid mission task status: ${String(patch.status)}`);
+        }
+        nextStatus = patch.status;
+      }
+
+      let nextOwner = existing.ownerSession;
+      if (patch.ownerSession !== undefined) {
+        nextOwner = patch.ownerSession === null ? undefined : optionalTrimmed(patch.ownerSession);
+      }
+
+      let nextCohort = existing.cohortId;
+      if (patch.cohortId !== undefined) {
+        nextCohort = patch.cohortId === null ? undefined : optionalTrimmed(patch.cohortId);
+      }
+
+      let nextOutcomeArtifact = existing.outcomeArtifactId;
+      if (patch.outcomeArtifactId !== undefined) {
+        nextOutcomeArtifact = patch.outcomeArtifactId === null ? undefined : optionalTrimmed(patch.outcomeArtifactId);
+      }
+
+      let nextOutcomeNote = existing.outcomeNote;
+      if (patch.outcomeNote !== undefined) {
+        if (patch.outcomeNote === null) {
+          nextOutcomeNote = undefined;
+        } else {
+          if (typeof patch.outcomeNote !== 'string') {
+            throw new DriveError(400, 'Outcome note must be a string.');
+          }
+          const capped = capText(patch.outcomeNote, MAX_OUTCOME_NOTE_CHARS);
+          nextOutcomeNote = capped || undefined;
+        }
+      }
+
+      let nextDependsOn = existing.dependsOn;
+      if (patch.dependsOn !== undefined) {
+        nextDependsOn = normalizeIdList(patch.dependsOn);
+        this.assertDependenciesValid(id, nextDependsOn);
+      }
+
+      if (patch.status !== undefined && (nextStatus === 'in_progress' || nextStatus === 'done') && !force) {
+        const unmet: string[] = [];
+        for (const depId of nextDependsOn) {
+          const dep = this.getTask(depId);
+          if (!dep || dep.status !== 'done') {
+            unmet.push(depId);
+          }
+        }
+        if (unmet.length > 0) {
+          throw new DriveError(
+            409,
+            `Cannot mark task "${nextTitle}" as ${nextStatus}: unmet dependencies (${unmet.join(', ')}).`,
+          );
+        }
+      }
+
+      const ts = this.now();
+      this.db.sql
+        .prepare(
+          `UPDATE mission_tasks
+           SET title = ?, description = ?, status = ?, owner_session = ?, cohort_id = ?,
+               depends_on_json = ?, outcome_artifact_id = ?, outcome_note = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextTitle,
+          nextDescription ?? null,
+          nextStatus,
+          nextOwner ?? null,
+          nextCohort ?? null,
+          JSON.stringify(nextDependsOn),
+          nextOutcomeArtifact ?? null,
+          nextOutcomeNote ?? null,
+          ts,
+          id,
+        );
+
+      return this.getTask(id)!;
+    });
+  }
+
+  deleteTask(id: string): boolean {
+    const deleted = this.tx(() => {
+      const existing = this.db.sql.prepare('SELECT id FROM mission_tasks WHERE id = ?').get(id) as
+        | { id: string }
+        | undefined;
+      if (!existing) return false;
+
+      this.db.sql.prepare('DELETE FROM mission_tasks WHERE id = ?').run(id);
+
+      const others = this.db.sql
+        .prepare("SELECT id, depends_on_json FROM mission_tasks WHERE depends_on_json != '[]'")
+        .all() as { id: string; depends_on_json: string }[];
+      const ts = this.now();
+      const updateStmt = this.db.sql.prepare(
+        'UPDATE mission_tasks SET depends_on_json = ?, updated_at = ? WHERE id = ?',
+      );
+      for (const row of others) {
+        const deps = parseDependsOn(row.depends_on_json);
+        if (!deps.includes(id)) continue;
+        const cleaned = deps.filter((depId) => depId !== id);
+        updateStmt.run(JSON.stringify(cleaned), ts, row.id);
+      }
+      return true;
+    });
+
+    if (deleted) {
+      this.alerts.delete(`task_stalled:${id}`);
+    }
+    return deleted;
+  }
+
+  isTaskReady(id: string): boolean {
+    const task = this.getTask(id);
+    if (!task) return false;
+    for (const depId of task.dependsOn) {
+      const dep = this.getTask(depId);
+      if (!dep || dep.status !== 'done') return false;
+    }
+    return true;
+  }
+
+  private assertDependenciesValid(taskId: string, dependsOn: string[]): void {
+    const allRows = this.db.sql.prepare('SELECT id, depends_on_json FROM mission_tasks').all() as {
+      id: string;
+      depends_on_json: string;
+    }[];
+    const graph = new Map<string, string[]>();
+    for (const row of allRows) {
+      graph.set(row.id, parseDependsOn(row.depends_on_json));
+    }
+
+    for (const depId of dependsOn) {
+      if (depId === taskId) {
+        throw new DriveError(400, `Task cannot depend on itself (${taskId}).`);
+      }
+      if (!graph.has(depId)) {
+        throw new DriveError(400, `Dependency task not found: ${depId}`);
+      }
+    }
+
+    // Check reachability from each requested dependency back to taskId (would form a cycle).
+    const visited = new Set<string>();
+    const stack = [...dependsOn];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (current === taskId) {
+        throw new DriveError(400, 'Circular task dependency detected.');
+      }
+      if (visited.has(current)) continue;
+      visited.add(current);
+      const nextDeps = graph.get(current) ?? [];
+      for (const dep of nextDeps) {
+        if (!visited.has(dep)) stack.push(dep);
+      }
+    }
+  }
+
+  // ---- Cohort Settlement (mission_cohorts) ----------------------------------------------
+
+  registerCohortMember(cohortId: string, parentSession: string, childSession: string): MissionCohort {
+    const cleanCohort = optionalTrimmed(cohortId);
+    const cleanParent = optionalTrimmed(parentSession);
+    const cleanChild = optionalTrimmed(childSession);
+    if (!cleanCohort) throw new DriveError(400, 'cohortId is required.');
+    if (!cleanParent) throw new DriveError(400, 'parentSession is required.');
+    if (!cleanChild) throw new DriveError(400, 'childSession is required.');
+
+    return this.tx(() => {
+      const existingParent = this.db.sql
+        .prepare('SELECT parent_session FROM mission_cohorts WHERE cohort_id = ? LIMIT 1')
+        .get(cleanCohort) as { parent_session: string } | undefined;
+      if (existingParent && existingParent.parent_session !== cleanParent) {
+        throw new DriveError(409, `Cohort ${cleanCohort} already belongs to another parent session.`);
+      }
+
+      const ts = this.now();
+      this.db.sql
+        .prepare(
+          `INSERT OR IGNORE INTO mission_cohorts (
+             cohort_id, parent_session, child_session, settled, settled_at, summary, created_at
+           ) VALUES (?, ?, ?, 0, NULL, NULL, ?)`,
+        )
+        .run(cleanCohort, cleanParent, cleanChild, ts);
+
+      const rows = this.db.sql
+        .prepare('SELECT * FROM mission_cohorts WHERE cohort_id = ?')
+        .all(cleanCohort) as unknown as CohortRow[];
+      return rowsToCohorts(rows)[0]!;
+    });
+  }
+
+  listCohorts(parentSession?: string): MissionCohort[] {
+    const cleanParent = optionalTrimmed(parentSession);
+    const rows = (
+      cleanParent
+        ? this.db.sql.prepare('SELECT * FROM mission_cohorts WHERE parent_session = ?').all(cleanParent)
+        : this.db.sql.prepare('SELECT * FROM mission_cohorts').all()
+    ) as unknown as CohortRow[];
+    return rowsToCohorts(rows);
+  }
+
+  isInActiveCohort(childSession: string): { cohortId: string; parentSession: string } | undefined {
+    const cleanChild = optionalTrimmed(childSession);
+    if (!cleanChild) return undefined;
+    const row = this.db.sql
+      .prepare(
+        `SELECT cohort_id, parent_session
+         FROM mission_cohorts
+         WHERE child_session = ? AND settled = 0
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      )
+      .get(cleanChild) as { cohort_id: string; parent_session: string } | undefined;
+    return row ? { cohortId: row.cohort_id, parentSession: row.parent_session } : undefined;
+  }
+
+  /**
+   * Seals the expected member count for a cohort before spawning children so fast children never
+   * settle prematurely. Enforces cohort parent ownership so another session cannot mutate it.
+   */
+  sealCohort(cohortId: string, parentSession: string, expectedCount: number): void {
+    const cleanCohort = optionalTrimmed(cohortId);
+    const cleanParent = optionalTrimmed(parentSession);
+    if (!cleanCohort || !cleanParent) return;
+    const count = Math.max(1, Math.min(8, Math.floor(expectedCount)));
+    const ts = this.now();
+    this.tx(() => {
+      const existingMeta = this.db.sql
+        .prepare('SELECT parent_session FROM mission_cohort_meta WHERE cohort_id = ?')
+        .get(cleanCohort) as { parent_session?: string } | undefined;
+      if (existingMeta?.parent_session && existingMeta.parent_session !== cleanParent) {
+        throw new DriveError(409, `Cohort ${cleanCohort} belongs to another parent session.`);
+      }
+      const existingMember = this.db.sql
+        .prepare('SELECT parent_session FROM mission_cohorts WHERE cohort_id = ? LIMIT 1')
+        .get(cleanCohort) as { parent_session?: string } | undefined;
+      if (existingMember?.parent_session && existingMember.parent_session !== cleanParent) {
+        throw new DriveError(409, `Cohort ${cleanCohort} belongs to another parent session.`);
+      }
+      this.db.sql
+        .prepare(
+          `INSERT INTO mission_cohort_meta (cohort_id, parent_session, expected_count, created_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(cohort_id) DO UPDATE SET expected_count = MAX(expected_count, excluded.expected_count)`,
+        )
+        .run(cleanCohort, cleanParent, count, ts);
+    });
+  }
+
+  /**
+   * Records a failed worker launch on a sealed cohort by incrementing `failed_count` (never lost
+   * if later siblings call `sealCohort` with the original `cohortSize`) so the parent session is
+   * never stranded behind unfillable slots.
+   */
+  recordCohortLaunchFailed(cohortId: string, parentSession: string): CohortSettlementResult {
+    const cleanCohort = optionalTrimmed(cohortId);
+    const cleanParent = optionalTrimmed(parentSession);
+    if (!cleanCohort || !cleanParent) return { settledAll: false };
+
+    return this.tx(() => {
+      const meta = this.db.sql
+        .prepare('SELECT parent_session, expected_count, failed_count FROM mission_cohort_meta WHERE cohort_id = ?')
+        .get(cleanCohort) as { parent_session?: string; expected_count?: number; failed_count?: number } | undefined;
+      if (!meta || meta.parent_session !== cleanParent) return { settledAll: false };
+
+      const nextFailed = Number(meta.failed_count ?? 0) + 1;
+      this.db.sql
+        .prepare('UPDATE mission_cohort_meta SET failed_count = ? WHERE cohort_id = ? AND parent_session = ?')
+        .run(nextFailed, cleanCohort, cleanParent);
+
+      const rows = this.db.sql
+        .prepare('SELECT * FROM mission_cohorts WHERE cohort_id = ?')
+        .all(cleanCohort) as unknown as CohortRow[];
+      if (rows.length === 0) return { settledAll: false };
+
+      const effectiveExpected = Math.max(1, Number(meta.expected_count ?? 1) - nextFailed);
+      const cohort = rowsToCohorts(rows)[0]!;
+      if (cohort.members.length >= effectiveExpected && cohort.members.every((m) => m.settled)) {
+        return {
+          settledAll: true,
+          cohort,
+          batchedSummary: formatBatchedCohortSummary(cohort),
+        };
+      }
+      return { settledAll: false, cohort };
+    });
+  }
+
+  /**
+   * True while `parentSession` still has any unsettled cohort child OR any sealed cohort
+   * whose surviving expected members (`expected_count - failed_count`) have not yet registered.
+   */
+  hasUnsettledCohortForParent(parentSession: string): boolean {
+    const cleanParent = optionalTrimmed(parentSession);
+    if (!cleanParent) return false;
+    const unsettled = this.db.sql
+      .prepare('SELECT 1 AS ok FROM mission_cohorts WHERE parent_session = ? AND settled = 0 LIMIT 1')
+      .get(cleanParent) as { ok?: number } | undefined;
+    if (unsettled?.ok === 1) return true;
+    const missingExpected = this.db.sql
+      .prepare(
+        `SELECT 1 AS ok
+         FROM mission_cohort_meta m
+         WHERE m.parent_session = ?
+           AND (SELECT COUNT(*) FROM mission_cohorts c WHERE c.cohort_id = m.cohort_id) < MAX(0, m.expected_count - m.failed_count)
+           AND ((SELECT COUNT(*) FROM mission_cohorts c WHERE c.cohort_id = m.cohort_id) > 0 OR m.failed_count = 0)
+         LIMIT 1`,
+      )
+      .get(cleanParent) as { ok?: number } | undefined;
+    return missingExpected?.ok === 1;
+  }
+
+  recordCohortChildSettled(childSession: string, summary: string): CohortSettlementResult {
+    const cleanChild = optionalTrimmed(childSession);
+    if (!cleanChild) return { settledAll: false };
+
+    return this.tx(() => {
+      const active = this.db.sql
+        .prepare(
+          `SELECT cohort_id, parent_session
+           FROM mission_cohorts
+           WHERE child_session = ? AND settled = 0
+           ORDER BY created_at DESC
+           LIMIT 1`,
+        )
+        .get(cleanChild) as { cohort_id: string; parent_session: string } | undefined;
+
+      if (!active) return { settledAll: false };
+
+      const boundedSummary = capText(typeof summary === 'string' ? summary : '', MAX_COHORT_SUMMARY_CHARS);
+      const ts = this.now();
+      this.db.sql
+        .prepare(
+          `UPDATE mission_cohorts
+           SET settled = 1, settled_at = ?, summary = ?
+           WHERE cohort_id = ? AND child_session = ?`,
+        )
+        .run(ts, boundedSummary, active.cohort_id, cleanChild);
+
+      const rows = this.db.sql
+        .prepare('SELECT * FROM mission_cohorts WHERE cohort_id = ?')
+        .all(active.cohort_id) as unknown as CohortRow[];
+      const meta = this.db.sql
+        .prepare('SELECT expected_count, failed_count FROM mission_cohort_meta WHERE cohort_id = ?')
+        .get(active.cohort_id) as { expected_count?: number; failed_count?: number } | undefined;
+      const expected = Math.max(1, Number(meta?.expected_count ?? 1) - Number(meta?.failed_count ?? 0));
+      const cohort = rowsToCohorts(rows)[0]!;
+      const settledAll =
+        cohort.members.length >= expected && cohort.members.length > 0 && cohort.members.every((m) => m.settled);
+      if (!settledAll) {
+        return { settledAll: false, cohort };
+      }
+      return {
+        settledAll: true,
+        cohort,
+        batchedSummary: formatBatchedCohortSummary(cohort),
+      };
+    });
+  }
+
+  /**
+   * Immediately releases a child session from active cohort batching when it hits a blocker
+   * (`needs-you` / approval / error) so parent escalation is never suppressed.
+   */
+  releaseCohortOnBlocker(childSession: string): { cohortId: string; parentSession: string } | undefined {
+    const cleanChild = optionalTrimmed(childSession);
+    if (!cleanChild) return undefined;
+
+    return this.tx(() => {
+      const active = this.db.sql
+        .prepare(
+          `SELECT cohort_id, parent_session
+           FROM mission_cohorts
+           WHERE child_session = ? AND settled = 0
+           ORDER BY created_at DESC
+           LIMIT 1`,
+        )
+        .get(cleanChild) as { cohort_id: string; parent_session: string } | undefined;
+      if (!active) return undefined;
+
+      const ts = this.now();
+      this.db.sql
+        .prepare(
+          `UPDATE mission_cohorts
+           SET settled = 1, settled_at = ?, summary = COALESCE(summary, 'Blocked — needs user')
+           WHERE cohort_id = ? AND child_session = ?`,
+        )
+        .run(ts, active.cohort_id, cleanChild);
+
+      return { cohortId: active.cohort_id, parentSession: active.parent_session };
+    });
+  }
+
+  // ---- Deterministic Zero-Token Host Stall Watchdog -------------------------------------
+
+  evaluateStalls(signals: StallCheckInput): MissionAlert[] {
+    const now = this.now();
+    const sessionsById = new Map<string, StallSessionSignal>();
+    for (const s of signals.sessions) {
+      sessionsById.set(s.id, s);
+    }
+
+    const detected = new Map<string, Omit<MissionAlert, 'alertCount' | 'dismissed'>>();
+
+    // 1. task_stalled: in_progress mission_tasks whose owner is idle/not-running or missing.
+    const inProgressTasks = this.listTasks().filter((t) => t.status === 'in_progress');
+    for (const task of inProgressTasks) {
+      const owner = task.ownerSession ? sessionsById.get(task.ownerSession) : undefined;
+      const ownerInactive = !owner || owner.status === 'idle' || owner.status === 'not-running';
+      if (!ownerInactive) continue;
+
+      const since = Math.max(task.updatedAt, owner?.lastActivity ?? 0);
+      const elapsed = now - since;
+      if (elapsed < this.stallThresholdMs) continue;
+
+      const id = `task_stalled:${task.id}`;
+      const detail = owner
+        ? `Owner “${owner.title}” is ${owner.status} while task remains in progress (${formatDurationMinutes(elapsed)}).`
+        : `Marked in progress without an active owner session (${formatDurationMinutes(elapsed)}).`;
+      detected.set(id, {
+        id,
+        kind: 'task_stalled',
+        ...(task.ownerSession ? { sessionId: task.ownerSession } : {}),
+        taskId: task.id,
+        title: `Task stalled: ${task.title}`,
+        detail,
+        since,
+      });
+    }
+
+    // 2. child_waiting: spawned child session waiting on Oskar / attention kind past threshold.
+    for (const session of signals.sessions) {
+      if (!session.parent) continue;
+      const needsAttention =
+        session.status === 'waiting' ||
+        (session.attention !== undefined && ATTENTION_WAITING_KINDS.has(session.attention));
+      if (!needsAttention) continue;
+
+      const elapsed = now - session.lastActivity;
+      if (elapsed < this.waitingThresholdMs) continue;
+
+      const id = `child_waiting:${session.id}`;
+      const reason =
+        session.waitingFor?.trim() ||
+        session.error?.trim() ||
+        (session.attention && session.attention !== 'none' ? `Waiting on ${session.attention}` : 'Waiting for input');
+      detected.set(id, {
+        id,
+        kind: 'child_waiting',
+        sessionId: session.id,
+        title: `Child waiting: ${session.title}`,
+        detail: `${capText(reason, 200)} (${formatDurationMinutes(elapsed)})`,
+        since: session.lastActivity,
+      });
+    }
+
+    // 3. mail_blocked: sessions with held/blocked agent mail past threshold.
+    for (const mail of signals.blockedMail ?? []) {
+      const elapsed = now - mail.since;
+      if (elapsed < this.mailThresholdMs) continue;
+
+      const id = `mail_blocked:${mail.sessionId}`;
+      detected.set(id, {
+        id,
+        kind: 'mail_blocked',
+        sessionId: mail.sessionId,
+        title: `Mail blocked: ${mail.title}`,
+        detail: `${capText(mail.reason, 200)} (${formatDurationMinutes(elapsed)})`,
+        since: mail.since,
+      });
+    }
+
+    // Auto-clear stall alerts whose underlying condition has resolved.
+    for (const [id, alert] of this.alerts) {
+      if (STALL_ALERT_KINDS.has(alert.kind) && !detected.has(id)) {
+        this.alerts.delete(id);
+      }
+    }
+
+    // Surface new/continuing incidents respecting dismissal & anti-spam cap.
+    const surfaced: MissionAlert[] = [];
+    for (const [id, next] of detected) {
+      const existing = this.alerts.get(id);
+      if (!existing) {
+        const created: MissionAlert = { ...next, alertCount: 1 };
+        this.alerts.set(id, created);
+        surfaced.push({ ...created });
+        continue;
+      }
+
+      // Refresh metadata while keeping dismissal & alertCount intact.
+      existing.title = next.title;
+      existing.detail = next.detail;
+      existing.since = next.since;
+      existing.sessionId = next.sessionId;
+      existing.taskId = next.taskId;
+
+      if (existing.dismissed) continue;
+      if (existing.alertCount < this.maxAlertsPerIncident) {
+        existing.alertCount += 1;
+        surfaced.push({ ...existing });
+      }
+    }
+
+    return surfaced;
+  }
+
+  dismissAlert(id: string): boolean {
+    const alert = this.alerts.get(id);
+    if (!alert) return false;
+    alert.dismissed = true;
+    return true;
+  }
+
+  activeAlerts(): MissionAlert[] {
+    const out: MissionAlert[] = [];
+    for (const alert of this.alerts.values()) {
+      if (!alert.dismissed) out.push({ ...alert });
+    }
+    out.sort((a, b) => a.since - b.since || a.id.localeCompare(b.id));
+    return out;
+  }
+
+  // ---- Deterministic Tool-Loop Guard ----------------------------------------------------
+
+  recordToolCall(sessionId: string, toolName: string, input: unknown): ToolLoopDecision {
+    if (isExemptToolCall(toolName, input)) {
+      this.toolLoops.delete(sessionId);
+      return { action: 'ok' };
+    }
+
+    const signature = canonicalToolSignature(toolName, input);
+    const now = this.now();
+    const prev = this.toolLoops.get(sessionId);
+
+    let state: ToolLoopState;
+    if (prev && prev.signature === signature) {
+      state = { ...prev, count: prev.count + 1 };
+    } else {
+      state = { signature, toolName, count: 1, since: now };
+    }
+    this.toolLoops.set(sessionId, state);
+
+    if (state.count === this.loopWarnAt) {
+      return {
+        action: 'warn',
+        count: state.count,
+        toolName,
+        message: `Repeated identical ${toolName} call ${state.count} times in a row. Check whether inputs or strategy need to change.`,
+      };
+    }
+
+    if (state.count >= this.loopStopAt) {
+      const alertId = `tool_loop:${sessionId}`;
+      const existing = this.alerts.get(alertId);
+      const alertCount = existing ? Math.min(this.maxAlertsPerIncident, existing.alertCount + 1) : 1;
+      const alert: MissionAlert = {
+        id: alertId,
+        kind: 'tool_loop',
+        sessionId,
+        title: `Tool loop detected (${toolName})`,
+        detail: `Session repeated the exact same ${toolName} call ${state.count} consecutive times.`,
+        since: state.since,
+        alertCount,
+      };
+      this.alerts.set(alertId, alert);
+      return {
+        action: 'interrupt',
+        count: state.count,
+        toolName,
+        alert: { ...alert },
+      };
+    }
+
+    return { action: 'ok' };
+  }
+
+  resetToolLoop(sessionId: string): void {
+    this.toolLoops.delete(sessionId);
+    this.alerts.delete(`tool_loop:${sessionId}`);
+  }
+
+  // ---- Snapshot -------------------------------------------------------------------------
+
+  snapshot(spaceId?: string): MissionSnapshot {
+    return {
+      tasks: this.listTasks(spaceId),
+      cohorts: this.listCohorts(),
+      alerts: this.activeAlerts(),
+    };
+  }
+}

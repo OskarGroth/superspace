@@ -1,0 +1,2902 @@
+// Superspace host: shows and drives Superspace's own sessions, the ones it starts and the
+// conversations Oskar imports one at a time as forked copies, through the unmodified `claude`
+// on the claude.ai login. Binds to 127.0.0.1 only. It never writes to sessions it didn't
+// start and never calls the Claude API.
+
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { connect } from 'node:net';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, realpathSync, statSync, watch } from 'node:fs';
+import { homedir, tmpdir, userInfo } from 'node:os';
+import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash, randomUUID } from 'node:crypto';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, PRIMARY_PERMISSION_MODES, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
+import { GoalEngine } from './goals.ts';
+import { normalizeProfile } from '../shared/profiles.ts';
+import { Driver, DriveError, type DrivenMeta } from './driver.ts';
+import { authoritativePermissionMode, HandoffCoordinator } from './handoff.ts';
+import { Messaging } from './messaging.ts';
+import { MissionEngine } from './missions.ts';
+import { digestReviewReply, ReviewCoordinator } from './review.ts';
+import { TerminalManager } from './terminal.ts';
+import { ThreadSwitchService } from './threadSwitch.ts';
+import { BUILTIN_WIDGET_TEMPLATES, WidgetRegistry, buildWidgetProjection } from './widgets.ts';
+import { WORKSPACE_PRESETS, WorkspaceStore } from './workspace.ts';
+import { DEFAULT_SPACE_ID, Spaces } from './spaces.ts';
+import { attachmentsOf } from './attachments.ts';
+import { findFiles } from './files.ts';
+import { discoverLocalCommands, mergeCommands } from './commands.ts';
+import { PushManager } from './push.ts';
+import { PairingManager } from './pairing.ts';
+import { getTranscribeStatus, MAX_AUDIO_BYTES, TranscribeError, transcribeAudio } from './transcribe.ts';
+import { Archive } from './archive.ts';
+import { listDelta } from './listDelta.ts';
+import { Db, MigrationError, clearStopped, recordStopped } from './db.ts';
+import { changesIn } from './changes.ts';
+import { branchDiffIn, finishFastForward, finishPreviewIn, resolveMainCheckout } from './branch.ts';
+import { CheckpointError, checkpointDiff, commitChanges, listCheckpoints, restoreCheckpoint } from './checkpoints.ts';
+import { CheckoutBusyError, withCheckoutReservation, withCheckoutReservations } from './checkoutLock.ts';
+import { FilePreviewError, readFilePreviewMeta, streamFilePreview } from './filePreview.ts';
+import { findRepo } from './isolatedGit.ts';
+import { DEFAULT_TAILNET_PREVIEW_PORT, PreviewProxy } from './preview.ts';
+import { listWorktrees, removeWorktree, WorktreeError } from './worktrees.ts';
+import { checkCodexAuth, codexVersion } from './codex.ts';
+import { agyVersion, readAgyUsage } from './acp.ts';
+import { deriveAttention, deriveGlance } from './attention.ts';
+import { QuotaTracker, expireStaleQuota, sqliteQuotaStore } from './quota.ts';
+import { codexItemsPath, CodexTranscript, readCodexSummary } from './codexEntries.ts';
+import { IMAGE_KEY, imageFrom } from './images.ts';
+import { logTo } from './log.ts';
+import { installSecret, matches } from './secret.ts';
+import { RUNNER_PROTOCOL } from './runner.ts';
+import { errorCode, oplog, oplogThrottled } from './oplog.ts';
+import { claudeVersion, diskSpace, loginProblem, LOW_DISK_BYTES } from './health.ts';
+import { lockStateDir, REAL_STATE_DIR, stateDirFor } from './stateDir.ts';
+import { slugOf } from './paths.ts';
+import { claudeDir, inGitRepo, SESSION_ID } from './paths.ts';
+import { projectOf, TranscriptIndex } from './sessions.ts';
+import { Conversations } from './conversations.ts';
+import { createProfile, listProfiles, MAIN, openLogin, profileConfigFile, profileNamed, PROFILE_NAME, ProfileAuth } from './profiles.ts';
+import { liveness } from './registry.ts';
+import { forwardedClient, Tailnet, type Device } from './tailnet.ts';
+import { Transcript } from './transcript.ts';
+
+const HOST = '127.0.0.1';
+const PORT = Number(process.env.PORT) || 4317;
+const DEV = process.argv.includes('--dev');
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+
+/** Running as the background service (tools/service.ts sets this). */
+const SERVICE = process.env.SUPERSPACE_SERVICE === '1';
+// As a service, the host keeps its own rotating log (tools/service.ts sets the path).
+if (process.env.SUPERSPACE_LOG_FILE) logTo(process.env.SUPERSPACE_LOG_FILE);
+// Only the service uses the real state folder unless told otherwise; one host per folder.
+const STATE_DIR = stateDirFor(process.env, PORT);
+try {
+  const release = lockStateDir(STATE_DIR);
+  process.on('exit', release);
+  // Signals end the host through process.exit, so the lock is released (runners keep going).
+  // The exit code still says "ended by a signal" (128 + its number), so launchd restarts the
+  // service after a stray kill, as it did before.
+  for (const [signal, n] of [['SIGTERM', 15], ['SIGINT', 2], ['SIGHUP', 1]] as const) process.on(signal, () => process.exit(128 + n));
+} catch (err) {
+  console.error(`${(err as Error).message}. Use another PORT, or SUPERSPACE_STATE_DIR for another folder.`);
+  process.exit(1);
+}
+// Superspace's own database, in its state folder (after the lock: one host per folder).
+const db = (() => {
+  try {
+    const opened = Db.in(STATE_DIR);
+    clearStopped(STATE_DIR);
+    return opened;
+  } catch (err) {
+    if (!(err instanceof MigrationError)) throw err;
+    // Superspace's own data couldn't be updated: stop, say why (in the log and for
+    // `service.ts status`), and exit cleanly so the service isn't restarted into the same failure.
+    const reason = `${err.message}. That step was undone; earlier steps stay. Superspace stays stopped until this is fixed (see docs/TESTING.md).`;
+    console.error(reason);
+    try {
+      recordStopped(STATE_DIR, reason);
+    } catch {
+      // The log has it; exiting cleanly matters more than the note.
+    }
+    process.exit(0);
+  }
+})();
+// What Superspace's own sessions' transcripts say (kept in its database), and the
+// conversations Oskar may import (read only while he picks one).
+const own = new TranscriptIndex(db);
+const conversations = new Conversations();
+const archive = new Archive(db, STATE_DIR);
+const spaces = new Spaces(db);
+const SECRET = installSecret(STATE_DIR);
+const COMMIT = (() => {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return undefined;
+  }
+})();
+const CLAUDE_BIN = process.env.SUPERSPACE_CLAUDE_BIN || 'claude';
+const CODEX_BIN = process.env.SUPERSPACE_CODEX_BIN || 'codex';
+const AGY_BIN = process.env.SUPERSPACE_AGY_BIN || 'agy';
+const profileAuth = new ProfileAuth(CLAUDE_BIN);
+let codexAuthCache: { at: number; status: Promise<{ ok: boolean; reason?: string }> } | undefined;
+function codexAuthStatus(fresh = false): Promise<{ ok: boolean; reason?: string }> {
+  if (!fresh && codexAuthCache && Date.now() - codexAuthCache.at < 30_000) return codexAuthCache.status;
+  const status = checkCodexAuth(CODEX_BIN);
+  codexAuthCache = { at: Date.now(), status };
+  return status;
+}
+const quotaTracker = new QuotaTracker({ store: sqliteQuotaStore(db) });
+function observeSessionQuota(meta: DrivenMeta | undefined, quota: ProviderQuota | undefined): void {
+  if (!quota) return;
+  const profile = normalizeProfile(quota.backend, meta?.profile ?? quota.profile);
+  const clean: ProviderQuota = profile ? { ...quota, profile } : { ...quota };
+  if (!profile) delete clean.profile;
+  quotaTracker.observe(clean);
+}
+let agyUsageCompleted: { at: number; res: Awaited<ReturnType<typeof readAgyUsage>> } | undefined;
+let agyUsageInFlight: Promise<Awaited<ReturnType<typeof readAgyUsage>>> | undefined;
+function readAgyUsageCached(fresh = false, ttlMs = 60_000): Promise<Awaited<ReturnType<typeof readAgyUsage>>> {
+  // Always coalesce an already-running CLI read; `fresh` only bypasses completed cached results.
+  if (agyUsageInFlight) return agyUsageInFlight;
+  if (!fresh && agyUsageCompleted && Date.now() - agyUsageCompleted.at < ttlMs) {
+    return Promise.resolve(agyUsageCompleted.res);
+  }
+  const run = readAgyUsage(AGY_BIN)
+    .then((res) => {
+      agyUsageCompleted = { at: Date.now(), res };
+      if (res.quota) quotaTracker.observe(res.quota);
+      return res;
+    })
+    .finally(() => {
+      if (agyUsageInFlight === run) agyUsageInFlight = undefined;
+    });
+  agyUsageInFlight = run;
+  return run;
+}
+function agyAuthStatus(fresh = false): Promise<{ ok: boolean; reason?: string }> {
+  return readAgyUsageCached(fresh, 30_000).then((res) => res.auth);
+}
+// Every start asks again whether its profile is logged in; the options page may use a recent answer.
+// Sessions may not read or change any Superspace host's state (keys, the service's code, runner
+// keys), the Serve socket folder, or the service's launch agent.
+const serveSocket = process.env.SUPERSPACE_SERVE_SOCKET;
+const GUARDED = [
+  ...new Set([
+    STATE_DIR,
+    REAL_STATE_DIR,
+    join(homedir(), 'Library', 'Application Support', 'Superspace Dev'),
+    join(homedir(), '.superspace'),
+    // A moved socket's own folder too, but never a shared one (a socket in /tmp, or a relative path).
+    ...(serveSocket && serveSocket !== 'off' && isAbsolute(serveSocket) && !['/', '/tmp', '/private/tmp', tmpdir(), homedir()].includes(dirname(serveSocket)) ? [dirname(serveSocket)] : []),
+  ]),
+].map((p) => (existsSync(p) ? realpathSync(p) : p));
+const GUARDED_FILES = [join(homedir(), 'Library', 'LaunchAgents', 'dev.superspace.host.plist'), ...(process.env.SUPERSPACE_SERVICE_LABEL ? [join(homedir(), 'Library', 'LaunchAgents', `${process.env.SUPERSPACE_SERVICE_LABEL}.plist`)] : [])];
+const push = new PushManager(STATE_DIR);
+const pairing = new PairingManager();
+const driver = new Driver({
+  stateDir: STATE_DIR,
+  claudeBin: CLAUDE_BIN,
+  codexBin: CODEX_BIN,
+  agyBin: AGY_BIN,
+  checkFork: checkCanCopy,
+  auth: (p) => profileAuth.status(p ?? profileNamed(MAIN)!, true),
+  codexAuth: () => codexAuthStatus(true),
+  agyAuth: () => agyAuthStatus(true),
+  findTranscript: (id) => conversations.locate(id),
+  guarded: GUARDED,
+  guardedFiles: GUARDED_FILES,
+});
+// Coalesced Space SSE notifications (prevents refresh floods during rapid agent/drag updates).
+const spaceBroadcastTimers = new Map<string, NodeJS.Timeout>();
+const spaceBroadcastPayloads = new Map<string, { spaceId: string; artifactId?: string; sessionId?: string; kind?: string; fromAgent?: boolean }>();
+
+function scheduleSpaceBroadcast(
+  spaceId: string,
+  meta: { artifactId?: string; sessionId?: string; kind?: string; fromAgent?: boolean } = {},
+): void {
+  const prev = spaceBroadcastPayloads.get(spaceId);
+  spaceBroadcastPayloads.set(spaceId, {
+    spaceId,
+    artifactId: meta.artifactId ?? prev?.artifactId,
+    sessionId: meta.sessionId ?? prev?.sessionId,
+    kind: meta.kind ?? prev?.kind,
+    fromAgent: meta.fromAgent || prev?.fromAgent,
+  });
+  if (spaceBroadcastTimers.has(spaceId)) return;
+  const timer = setTimeout(() => {
+    spaceBroadcastTimers.delete(spaceId);
+    const payload = spaceBroadcastPayloads.get(spaceId);
+    spaceBroadcastPayloads.delete(spaceId);
+    if (!payload) return;
+    const raw = JSON.stringify(payload);
+    for (const res of listClients) send(res, 'space', raw);
+  }, 50);
+  timer.unref();
+  spaceBroadcastTimers.set(spaceId, timer);
+}
+
+// Host-owned Mission Reliability Engine (SQLite tasks, cohort settlement, zero-token stall watchdog, tool-loop guard).
+const missions = new MissionEngine(db);
+let missionBroadcastTimer: NodeJS.Timeout | undefined;
+function scheduleMissionBroadcast(spaceId?: string): void {
+  if (missionBroadcastTimer) return;
+  missionBroadcastTimer = setTimeout(() => {
+    missionBroadcastTimer = undefined;
+    const raw = JSON.stringify({ spaceId: spaceId ?? DEFAULT_SPACE_ID });
+    for (const res of listClients) send(res, 'missions', raw);
+  }, 60);
+  missionBroadcastTimer.unref();
+}
+
+// Host-owned Interactive PTY Terminals & Malleable Declarative Sandboxed Widgets.
+const terminals = new TerminalManager();
+const widgets = new WidgetRegistry(db);
+let widgetBroadcastTimer: NodeJS.Timeout | undefined;
+function scheduleWidgetBroadcast(spaceId?: string): void {
+  if (widgetBroadcastTimer) return;
+  widgetBroadcastTimer = setTimeout(() => {
+    widgetBroadcastTimer = undefined;
+    const raw = JSON.stringify({ spaceId: spaceId ?? DEFAULT_SPACE_ID });
+    for (const res of listClients) send(res, 'widgets', raw);
+  }, 60);
+  widgetBroadcastTimer.unref();
+}
+
+// Host-owned Declarative Workspace Spec store (live agent-mutatable Space stage with Undo/Reset).
+const workspaces = new WorkspaceStore(db);
+let workspaceBroadcastTimer: NodeJS.Timeout | undefined;
+function scheduleWorkspaceBroadcast(spaceId?: string): void {
+  if (workspaceBroadcastTimer) return;
+  workspaceBroadcastTimer = setTimeout(() => {
+    workspaceBroadcastTimer = undefined;
+    const raw = JSON.stringify({ spaceId: spaceId ?? DEFAULT_SPACE_ID });
+    for (const res of listClients) send(res, 'workspace', raw);
+  }, 50);
+  workspaceBroadcastTimer.unref();
+}
+
+// Superspace's sessions talking to each other (server/messaging.ts): only its own sessions.
+const messaging = new Messaging(driver, {
+  db,
+  stateDir: STATE_DIR,
+  hidden: (id) => archive.has(id),
+  missions,
+  onMissionChange: (spaceId) => scheduleMissionBroadcast(spaceId),
+  widgets,
+  onWidgetChange: (spaceId) => scheduleWidgetBroadcast(spaceId),
+  workspaces,
+  onWorkspaceChange: (spaceId) => scheduleWorkspaceBroadcast(spaceId),
+  handleGoalTool: (caller, args) => goals.handleGoalTool(caller, args),
+  presentArtifact: (caller, callKey, { id, kind, title, content, interactive, space, requestFeedback, decision, preview, file, surface }) => {
+    const res = spaces.presentFromAgent(caller, callKey, {
+      id,
+      kind,
+      title,
+      content,
+      interactive,
+      space,
+      requestFeedback,
+      decision,
+      preview,
+      file,
+      surface,
+    });
+    if (!res.replayed) {
+      scheduleSpaceBroadcast(res.space, { artifactId: res.id, sessionId: caller, kind, fromAgent: true });
+    }
+    return res;
+  },
+});
+/** A session's live state, with anything its agent's requests to other sessions need Oskar for. */
+function liveOf(id: string): LiveState | null {
+  const live = driver.live(id);
+  if (!live) return null;
+  const note = messaging.note(id);
+  const freshQuota = live.quota ? expireStaleQuota(live.quota) : undefined;
+  if (!note && freshQuota === live.quota) return live;
+  const out: LiveState = { ...live };
+  if (freshQuota) out.quota = freshQuota;
+  else delete out.quota;
+  if (note) out.agentNote = note;
+  return out;
+}
+
+/**
+ * A copy works in the same checkout, so it never starts from an original that may still be
+ * running: one of Superspace's own sessions mid-turn, or an imported conversation that may be
+ * live in the Claude app, a terminal or the background. Unknown counts as running.
+ */
+async function checkCanCopy(copy: DrivenMeta): Promise<void> {
+  const id = copy.forkOf!;
+  if (driver.has(id)) {
+    if (driver.live(id)?.phase === 'working') throw new DriveError(409, 'Wait for this session to finish its turn first');
+    return;
+  }
+  // Copies made before imports kept their original's path find it by id.
+  await checkStopped(id, copy.source ?? copy.forkPath ?? (await conversations.locate(id)), 'copy');
+}
+
+/** Refuses a conversation that may still be running elsewhere; unknown counts as running. */
+async function checkStopped(id: string, path: string | undefined, why: 'import' | 'copy'): Promise<void> {
+  const where = path ? conversations.profileOf(path) : undefined;
+  const mtime = path ? statSync(path, { throwIfNoEntry: false })?.mtimeMs : undefined;
+  const state = where ? await liveness(where.registry, id, mtime) : 'unknown';
+  // A copy that never got going starts from its original again, under the same rule.
+  const subject = why === 'import' ? 'This conversation' : 'This copy’s original conversation';
+  const then = why === 'import' ? 'Import it once it has stopped.' : 'Send again once it has stopped.';
+  if (state === 'live') throw new DriveError(409, `${subject} is running (in the Claude app, a terminal or the background). ${then}`);
+  if (state === 'unknown') throw new DriveError(409, `Superspace can’t tell whether ${subject.charAt(0).toLowerCase() + subject.slice(1)} is still running, so it waits. Try again a couple of minutes after it was last used; if this persists, a session record Superspace can’t read may be the cause.`);
+}
+const tailnet = new Tailnet();
+/**
+ * Owner-only Unix socket that Tailscale Serve forwards to; nothing else reaches the host
+ * remotely. Only the service opens it by default, so a dev host can't take it over.
+ */
+const SERVE_SOCKET = process.env.SUPERSPACE_SERVE_SOCKET ?? (SERVICE ? join(homedir(), '.superspace', 'serve.sock') : 'off');
+const SERVE_PUBLIC_PORT = (() => {
+  const raw = process.env.SUPERSPACE_SERVE_PUBLIC_PORT?.trim();
+  if (!raw || raw === '443') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) throw new Error(`Invalid SUPERSPACE_SERVE_PUBLIC_PORT: ${raw}`);
+  return n;
+})();
+const SERVE_TCP_PORT = (() => {
+  const m = /^tcp:(\d+)$/.exec(SERVE_SOCKET);
+  return m ? Number(m[1]) : undefined;
+})();
+const PREVIEW_DISABLED = process.env.SUPERSPACE_PREVIEW_PORT?.trim() === 'off';
+const PREVIEW_LOCAL_PORT = (() => {
+  if (PREVIEW_DISABLED) return undefined;
+  const raw = process.env.SUPERSPACE_PREVIEW_PORT?.trim();
+  if (!raw) return PORT + 2;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535 || n === PORT || n === SERVE_TCP_PORT) {
+    throw new Error(`Invalid SUPERSPACE_PREVIEW_PORT: ${raw}`);
+  }
+  return n;
+})();
+const PREVIEW_SERVE_PORT = (() => {
+  if (PREVIEW_DISABLED || SERVE_SOCKET === 'off') return undefined;
+  const raw = process.env.SUPERSPACE_PREVIEW_SERVE_PORT?.trim();
+  if (raw === 'off') return undefined;
+  if (!raw) return PORT + 3;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535 || n === PORT || n === SERVE_TCP_PORT || n === PREVIEW_LOCAL_PORT) {
+    throw new Error(`Invalid SUPERSPACE_PREVIEW_SERVE_PORT: ${raw}`);
+  }
+  return n;
+})();
+const PREVIEW_PUBLIC_PORT = (() => {
+  const raw = process.env.SUPERSPACE_PREVIEW_PUBLIC_PORT?.trim();
+  if (!raw) return DEFAULT_TAILNET_PREVIEW_PORT;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+    throw new Error(`Invalid SUPERSPACE_PREVIEW_PUBLIC_PORT: ${raw}`);
+  }
+  return n;
+})();
+const previewProxy = PREVIEW_DISABLED
+  ? undefined
+  : new PreviewProxy({
+      superspacePort: PORT,
+      servePort: SERVE_TCP_PORT,
+      localPort: PREVIEW_LOCAL_PORT,
+      serveProxyPort: PREVIEW_SERVE_PORT,
+      tailnetPublicPort: PREVIEW_PUBLIC_PORT,
+      superspacePublicPort: SERVE_PUBLIC_PORT,
+      tailnet,
+    });
+let previewReady = false;
+
+/** Where a request came from. Approvals record `by`. */
+interface RequestContext {
+  via: 'local' | 'tailnet';
+  device?: Device;
+  /** The Origin this app's own pages send. */
+  origin: string;
+  by: string;
+}
+const contexts = new WeakMap<IncomingMessage, RequestContext>();
+const contextOf = (req: IncomingMessage): RequestContext => contexts.get(req)!;
+
+/** Where Claude Code keeps a session's transcript: its profile's folder, under its folder's name. */
+function drivenPath(id: string): string | undefined {
+  const meta = driver.meta(id);
+  const dir = meta && (meta.profile ? profileNamed(meta.profile)?.dir : claudeDir());
+  return meta && dir && join(dir, 'projects', slugOf(meta.cwd), `${id}.jsonl`);
+}
+
+/**
+ * Where a session's transcript turned up when it wasn't where expected (say, a worktree's folder
+ * not reported yet). Looked for at most every 10 s while the session runs, and once after it ended.
+ */
+const located = new Map<string, { path?: string; at: number }>();
+
+/** The transcript of one of Superspace's own sessions, once there is one. */
+async function transcriptOf(id: string): Promise<string | undefined> {
+  if (!driver.has(id)) {
+    located.delete(id);
+    return undefined;
+  }
+  const expected = drivenPath(id);
+  if (expected && existsSync(expected)) return expected;
+  const known = located.get(id);
+  if (known?.path && existsSync(known.path)) return known.path;
+  if (known && (driver.live(id)?.phase === 'exited' || Date.now() - known.at < 10_000)) return undefined;
+  const path = await conversations.locate(id);
+  located.set(id, { path, at: Date.now() });
+  return path;
+}
+
+/** The original a copy shows until it has a transcript of its own. */
+async function originalOf(meta: DrivenMeta): Promise<string | undefined> {
+  if (!meta.forkOf) return undefined;
+  for (const path of [meta.source, meta.forkPath]) if (path && existsSync(path)) return path;
+  return (await transcriptOf(meta.forkOf)) ?? (await conversations.locate(meta.forkOf));
+}
+
+/** Superspace's own sessions are attached again (after a restart) before the list is first made. */
+let attached: Promise<void>;
+
+/** Superspace's own sessions: what their transcripts say, and their status from the host. */
+async function sessionList(): Promise<SessionSummary[]> {
+  await attached;
+  const kept = new Set<string>();
+  for (const id of located.keys()) if (!driver.has(id)) located.delete(id);
+  const list = await Promise.all(
+    driver.ids().map(async (id): Promise<SessionSummary> => {
+      const meta = driver.meta(id)!;
+      const live = driver.live(id)!;
+      const usesItems = meta.backend === 'codex' || meta.backend === 'antigravity';
+      const path = usesItems ? undefined : await transcriptOf(id);
+      const t = usesItems ? await readCodexSummary(driver.sessionDir(id)) : path ? await own.read(path) : undefined;
+      if (path && t) kept.add(path);
+      const cwd = t?.cwd ?? meta.cwd;
+      const checklist = usesItems ? driver.checklist(id) : t?.checklist;
+      const checklistMeta = usesItems
+        ? driver.checklistMeta(id)
+        : checklist?.length
+          ? { source: 'claude' as const, stale: false, updatedAt: t?.mtime }
+          : undefined;
+      const s: SessionSummary = {
+        id,
+        ...(meta.backend && meta.backend !== 'claude' ? { backend: meta.backend } : {}),
+        project: projectOf(cwd, slugOf(cwd)),
+        cwd,
+        title: meta.title || t?.title || meta.firstPrompt || 'New session',
+        lastActivity: t?.mtime ?? meta.createdAt,
+        size: t?.size ?? 0,
+        status: live.phase === 'exited' ? 'not-running' : live.phase === 'working' ? 'working' : 'idle',
+        ...(meta.profile ? { profile: meta.profile } : {}),
+        ...(checklist ? { checklist } : {}),
+        ...(checklistMeta ? { checklistMeta } : {}),
+        ...(t?.outcome ? { outcome: t.outcome } : {}),
+        ...(archive.has(id) ? { archived: true } : {}),
+        ...(meta.parent ? { parent: meta.parent } : {}),
+        ...(meta.handoffFrom ? { handoffFrom: meta.handoffFrom } : {}),
+        ...(meta.reviewOf ? { reviewOf: meta.reviewOf } : {}),
+      };
+      // Needing Oskar: a prompt, a question or a plan waiting for him, or an error to see.
+      const waiting = live.pending[0];
+      const note = archive.has(id) ? undefined : messaging.note(id);
+      observeSessionQuota(meta, live.quota);
+      const attention = deriveAttention(live, note);
+      if (attention !== 'none') s.attention = attention;
+      const glance = deriveGlance(live, checklist);
+      if (glance) s.glance = glance;
+      if (waiting) {
+        const livePending = live.pending.filter((p) => !p.ended);
+        const oldestPool = livePending.length ? livePending : live.pending;
+        let pendingSince: number | undefined;
+        for (const p of oldestPool) {
+          if (typeof p.since === 'number' && Number.isFinite(p.since)) {
+            pendingSince = pendingSince === undefined ? p.since : Math.min(pendingSince, p.since);
+          }
+        }
+        s.status = 'waiting';
+        s.waitingFor = waiting.kind === 'question' ? 'a question' : waiting.kind === 'plan' ? 'a plan to approve' : 'permission prompt';
+        s.pendingCount = live.pending.length;
+        s.pendingLiveCount = livePending.length;
+        if (pendingSince !== undefined) s.pendingSince = pendingSince;
+        s.pendingVersion = live.pending.map((p) => `${p.requestId}:${p.revision ?? ''}:${p.ended ? '1' : '0'}`).join(',');
+      } else if (live.error && live.phase !== 'working') {
+        s.status = 'waiting';
+        s.waitingFor = live.limit ? 'a usage limit' : live.lost?.length ? 'an unread message' : 'an error';
+        s.error = live.error.slice(0, 240);
+      } else if (note && live.phase !== 'exited') {
+        // Superspace refused its agent something, or holds other sessions' mail until Oskar writes.
+        s.status = 'waiting';
+        s.waitingFor = 'a word from you';
+        s.agentNote = note.slice(0, 240);
+      }
+      return s;
+    }),
+  );
+  // The index keeps only Superspace's own transcripts (earlier versions kept every one they mirrored).
+  // Pruned even if some failed to load: it's a cache, and their rows are simply read again later.
+  own.prune(kept);
+  return list.sort((a, b) => b.lastActivity - a.lastActivity);
+}
+
+// ---- Session list, pushed to every open page on change -------------------------------
+
+const listClients = new Set<ServerResponse>();
+let listJson = '[]';
+let listTimer: NodeJS.Timeout | undefined;
+let listDue = Infinity;
+let listRun: Promise<void> = Promise.resolve();
+
+/** Each session's summary as last sent, to send only what changed. */
+let sent = new Map<string, string>();
+let lastTimeOnly = 0;
+const TIME_ONLY_EVERY = 2000;
+let pushAlertBooted = false;
+let lastPushActionable = new Map<string, string>();
+
+function evaluatePushAlerts(list: SessionSummary[]): void {
+  const next = new Map<string, string>();
+  let hasNewBlocker = false;
+  for (const s of list) {
+    if (!driver.has(s.id)) continue;
+    const actionable =
+      s.status === 'waiting' ||
+      (s.pendingLiveCount ?? 0) > 0 ||
+      Boolean(s.attention && s.attention !== 'none');
+    if (!actionable) continue;
+    const fp = `${s.attention ?? 'waiting'}:${s.pendingVersion ?? s.pendingCount ?? 0}:${s.error ? 1 : 0}:${s.agentNote ? 1 : 0}`;
+    next.set(s.id, fp);
+    if (pushAlertBooted && lastPushActionable.get(s.id) !== fp) {
+      hasNewBlocker = true;
+    }
+  }
+  lastPushActionable = next;
+  if (!pushAlertBooted) {
+    pushAlertBooted = true;
+    return;
+  }
+  if (hasNewBlocker && push.subscriptionCount() > 0) {
+    void push.sendPing({ n: next.size }).catch(() => {});
+  }
+}
+
+/**
+ * Rescans the list; runs one at a time so an older scan never overwrites a newer one. Open
+ * pages get only what changed, and a change that's only activity times at most every 2 s.
+ */
+function refreshList(): Promise<void> {
+  listRun = listRun.then(async () => {
+    const list = await sessionList();
+    evaluatePushAlerts(list);
+    const delta = listDelta(sent, list);
+    if (!delta.upsert.length && !delta.remove.length) return;
+    if (delta.timeOnly && Date.now() - lastTimeOnly < TIME_ONLY_EVERY) {
+      scheduleList(TIME_ONLY_EVERY - (Date.now() - lastTimeOnly));
+      return;
+    }
+    if (delta.timeOnly) lastTimeOnly = Date.now();
+    sent = delta.next;
+    listJson = JSON.stringify(list);
+    const event = JSON.stringify({ upsert: delta.upsert, remove: delta.remove });
+    for (const res of listClients) send(res, 'sessions-delta', event);
+  }).catch((err) => oplog('list-failed', { error: errorCode(err) }));
+  return listRun;
+}
+
+/** Throttled: a pending refresh keeps its earlier deadline, so busy transcripts can't delay a status change. */
+function scheduleList(delay = 150): void {
+  const due = Date.now() + delay;
+  if (listTimer && listDue <= due) return;
+  clearTimeout(listTimer);
+  listDue = due;
+  listTimer = setTimeout(() => {
+    listTimer = undefined;
+    listDue = Infinity;
+    void refreshList();
+  }, delay);
+}
+
+// Transcripts change while their sessions run, which the driver reports; titles Claude Code
+// sets afterwards are picked up by a regular look.
+setInterval(() => scheduleList(0), 3000).unref();
+
+// Zero-token deterministic host stall watchdog: periodically checks stalled tasks, long-waiting
+// children, and blocked mail, broadcasting a 'missions' SSE ping whenever active alerts change.
+let lastMissionAlertKey = '';
+setInterval(() => {
+  try {
+    const sessions = JSON.parse(listJson) as SessionSummary[];
+    const active = missions.evaluateStalls({
+      sessions: sessions.map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        lastActivity: s.lastActivity,
+        waitingFor: s.waitingFor,
+        attention: s.attention,
+        parent: s.parent,
+        error: s.error,
+      })),
+      blockedMail: messaging.blockedMailSignals(),
+    });
+    const nextKey = active.map((a) => `${a.id}:${a.alertCount}`).join('|');
+    if (nextKey !== lastMissionAlertKey) {
+      lastMissionAlertKey = nextKey;
+      scheduleMissionBroadcast();
+    }
+  } catch {
+    // Non-fatal: watchdog retries next tick.
+  }
+}, 30_000).unref();
+
+// ---- Conversation streams -------------------------------------------------------------
+
+interface TranscriptReader {
+  load(): Promise<Page>;
+  earlier(cursor: string): Promise<Page>;
+  poll(): Promise<ConversationEvent | undefined>;
+}
+
+function codexReader(sessionDir: string): TranscriptReader {
+  const ct = new CodexTranscript(sessionDir);
+  return {
+    load: () => ct.load(),
+    earlier: (cursor) => ct.earlier(cursor),
+    async poll() {
+      const res = await ct.poll();
+      if (res === 'reset') return { type: 'reset', ...(await ct.load()) };
+      return res.length ? { type: 'append', entries: res } : undefined;
+    },
+  };
+}
+
+interface Stream {
+  sessionId: string;
+  transcript: TranscriptReader;
+  res: ServerResponse;
+}
+const streams = new Map<string, Stream>();
+
+let goalBroadcastTimer: NodeJS.Timeout | undefined;
+const pendingGoalSessions = new Set<string>();
+function scheduleGoalBroadcast(sessionId: string): void {
+  pendingGoalSessions.add(sessionId);
+  if (goalBroadcastTimer) return;
+  goalBroadcastTimer = setTimeout(() => {
+    goalBroadcastTimer = undefined;
+    const ids = [...pendingGoalSessions];
+    pendingGoalSessions.clear();
+    for (const sid of ids) {
+      const payload = JSON.stringify({ sessionId: sid, goal: goals.latestGoalForSession(sid) ?? null });
+      for (const res of listClients) send(res, 'goal', payload);
+    }
+  }, 40);
+  goalBroadcastTimer.unref();
+}
+
+const liveChanged = (id: string) => {
+  const current = liveOf(id);
+  observeSessionQuota(driver.meta(id), current?.quota);
+  const live = JSON.stringify({ type: 'live', live: current } satisfies ConversationEvent);
+  for (const s of streams.values()) if (s.sessionId === id) send(s.res, 'conversation', live);
+  scheduleList(0);
+  if (current?.phase === 'idle') {
+    const meta = driver.meta(id);
+    if (meta?.reviewOf) {
+      const turn = driver.lastTurn(id);
+      if (turn.at !== undefined) {
+        void goals.onAuditorTurnEnded(id, turn.reply ?? '').catch(() => {});
+      }
+    } else {
+      void goals.onSessionIdle(id).catch(() => {});
+    }
+  } else if (current?.phase === 'exited') {
+    const meta = driver.meta(id);
+    if (meta?.reviewOf) {
+      goals.onAuditorExited(id);
+    }
+  }
+};
+driver.on('change', liveChanged);
+messaging.on('attention', liveChanged);
+driver.on('sessions', () => scheduleList(0));
+
+function send(res: ServerResponse, event: string, data: string): void {
+  res.write(`event: ${event}\ndata: ${data}\n\n`);
+}
+
+function sseHeaders(res: ServerResponse): void {
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+  res.write(': ok\n\n');
+}
+
+async function openStream(id: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  // Register cleanup before any await: a close that happens earlier is never reported again.
+  let closed = false;
+  const cleanups: (() => void)[] = [];
+  res.on('close', () => {
+    closed = true;
+    for (const fn of cleanups) fn();
+  });
+
+  const backend = driver.meta(id)?.backend;
+  const usesItems = backend === 'codex' || backend === 'antigravity';
+  const path = !driver.has(id) ? undefined : usesItems ? codexItemsPath(driver.sessionDir(id)) : ((await transcriptOf(id)) ?? drivenPath(id));
+  if (closed) return;
+  if (!path) return notFound(res);
+  let file = path;
+
+  const streamId = randomUUID();
+  let transcript: TranscriptReader = usesItems ? codexReader(driver.sessionDir(id)) : new Transcript(file);
+  streams.set(streamId, { sessionId: id, transcript, res });
+  cleanups.push(() => streams.delete(streamId));
+  sseHeaders(res);
+  send(res, 'hello', JSON.stringify({ streamId }));
+
+  let polling = false;
+  let again = false;
+  let missing = false;
+  const emit = (ev: ConversationEvent | undefined) => {
+    if (!ev || closed) return;
+    // Report a missing transcript once, not on every poll.
+    if (ev.type === 'missing' && missing) return;
+    missing = ev.type === 'missing';
+    send(res, 'conversation', JSON.stringify(ev));
+  };
+  // A session Superspace just started has no transcript until its first message.
+  const waitingForFile = () => {
+    if (!driver.has(id) || existsSync(file)) return false;
+    if (usesItems) return true;
+    // A session started in a new worktree keeps its transcript under the worktree's folder,
+    // which is known only once Claude Code reports it.
+    const now = drivenPath(id);
+    if (now && now !== file) {
+      file = now;
+      transcript = new Transcript(file);
+      streams.set(streamId, { sessionId: id, transcript, res });
+      return waitingForFile();
+    }
+    return true;
+  };
+  let watching = false;
+  const watchFile = () => {
+    if (watching || closed) return;
+    try {
+      const watcher = watch(file, () => void poll());
+      cleanups.push(() => watcher.close());
+      watching = true;
+    } catch {
+      // Not there yet, or unwatchable: the interval polls.
+    }
+  };
+  const poll = async () => {
+    if (waitingForFile()) return;
+    watchFile();
+    if (polling) {
+      again = true;
+      return;
+    }
+    polling = true;
+    try {
+      do {
+        again = false;
+        emit(await transcript.poll());
+      } while (again && !closed);
+    } catch {
+      emit({ type: 'missing' });
+    } finally {
+      polling = false;
+    }
+  };
+
+  if (waitingForFile()) {
+    // A copy has no transcript of its own until its first message: show the original meanwhile.
+    const original = await originalOf(driver.meta(id)!);
+    let page: { entries: Entry[] } = { entries: [] };
+    if (original) page = await new Transcript(original).load().catch(() => page);
+    emit({ type: 'reset', entries: page.entries });
+  } else {
+    try {
+      emit({ type: 'reset', ...(await transcript.load()) });
+    } catch {
+      emit({ type: 'missing' });
+    }
+  }
+  if (driver.has(id)) emit({ type: 'live', live: liveOf(id) });
+  if (closed) return;
+  watchFile();
+  const interval = setInterval(() => void poll(), 1000);
+  const keepAlive = setInterval(() => send(res, 'ping', '{}'), 15_000);
+  cleanups.push(() => clearInterval(interval), () => clearInterval(keepAlive));
+}
+
+/** Transcript of the subagent a tool call started, found through the subagents' meta files. */
+async function subagentFile(sessionPath: string, toolUseId: string, agentId: string | null): Promise<string | undefined> {
+  const dir = join(sessionPath.slice(0, -'.jsonl'.length), 'subagents');
+  if (agentId && SESSION_ID.test(agentId)) return join(dir, `agent-${agentId}.jsonl`);
+  let files: string[];
+  try {
+    files = (await readdir(dir)).filter((f) => f.endsWith('.meta.json'));
+  } catch {
+    return undefined;
+  }
+  for (const f of files) {
+    try {
+      const meta = JSON.parse(await readFile(join(dir, f), 'utf8'));
+      if (meta?.toolUseId === toolUseId) return join(dir, f.replace(/\.meta\.json$/, '.jsonl'));
+    } catch {
+      // Skip unreadable meta files.
+    }
+  }
+  return undefined;
+}
+
+// ---- HTTP -----------------------------------------------------------------------------
+
+function json(res: ServerResponse, body: unknown, status = 200): void {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+function notFound(res: ServerResponse): void {
+  json(res, { error: 'not found' }, 404);
+}
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript',
+  '.css': 'text/css',
+  '.svg': 'image/svg+xml',
+  '.wasm': 'application/wasm',
+  '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json',
+  '.png': 'image/png',
+};
+
+async function serveStatic(pathname: string, res: ServerResponse): Promise<void> {
+  const dist = join(ROOT, 'dist');
+  const file = normalize(join(dist, pathname === '/' ? 'index.html' : pathname));
+  const target = file.startsWith(dist + '/') ? file : join(dist, 'index.html');
+  try {
+    const body = await readFile(target);
+    const headers: Record<string, string> = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream' };
+    if (pathname === '/sw.js') {
+      headers['cache-control'] = 'no-cache';
+      headers['service-worker-allowed'] = '/';
+    }
+    res.writeHead(200, headers);
+    res.end(body);
+  } catch {
+    try {
+      // Read first: headers already sent can't become an error response.
+      const index = await readFile(join(dist, 'index.html'));
+      res.writeHead(200, { 'content-type': MIME['.html'] });
+      res.end(index);
+    } catch {
+      res.writeHead(500).end('Run `npm run build` first, or use `npm run dev`.');
+    }
+  }
+}
+
+const MAX_BODY = 256 * 1024;
+// Accommodates worst-case JSON escaping (\n, \uXXXX) for a valid 256 KiB UTF-8 artifact payload + envelope metadata;
+// decoded UTF-8 byte length is enforced strictly at 256 KiB by Spaces.
+const MAX_ARTIFACT_BODY = 2 * 1024 * 1024;
+// A message with attachments, base64-encoded (a third larger than the files).
+const MAX_MESSAGE_BODY = 34 * 1024 * 1024;
+
+function assertWriteAuth(req: IncomingMessage): void {
+  // Only this app's own pages may act: other sites can't send mutations with our Origin.
+  if (String(req.headers.origin ?? '') !== contextOf(req).origin) throw new DriveError(403, 'Forbidden origin');
+  // Every change needs the install's key, which only paired browsers have.
+  if (!matches(SECRET, req.headers['x-superspace-key'])) throw new DriveError(401, 'This browser isn’t paired with Superspace yet');
+}
+
+async function readRawBody(req: IncomingMessage, max: number): Promise<Buffer> {
+  assertWriteAuth(req);
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > max) throw new DriveError(413, 'Too large');
+    chunks.push(chunk as Buffer);
+  }
+  return chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
+}
+
+async function readOriginCheckedJson(req: IncomingMessage, max = 4096): Promise<any> {
+  if (String(req.headers.origin ?? '') !== contextOf(req).origin) throw new DriveError(403, 'Forbidden origin');
+  if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) throw new DriveError(415, 'Expected JSON');
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > max) throw new DriveError(413, 'Too large');
+    chunks.push(chunk as Buffer);
+  }
+  try {
+    return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+  } catch {
+    throw new DriveError(400, 'Invalid JSON');
+  }
+}
+
+async function readJson(req: IncomingMessage, max = MAX_BODY): Promise<any> {
+  assertWriteAuth(req);
+  if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) throw new DriveError(415, 'Expected JSON');
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > max) throw new DriveError(413, 'Too large');
+    chunks.push(chunk as Buffer);
+  }
+  try {
+    return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+  } catch {
+    throw new DriveError(400, 'Invalid JSON');
+  }
+}
+
+/** Folders a new session may start in: where Oskar already works with Claude Code. */
+async function knownFolders(): Promise<string[]> {
+  const recent = new Map<string, number>();
+  for (const s of JSON.parse(listJson) as SessionSummary[]) {
+    if (s.cwd && !/\/(?:\.claude|\.superspace)\/worktrees\//.test(s.cwd)) recent.set(s.cwd, Math.max(recent.get(s.cwd) ?? 0, s.lastActivity));
+  }
+  // Claude Code's own record (per profile) of folders whose trust prompt was accepted (read only).
+  for (const profile of listProfiles()) {
+    try {
+      const config = JSON.parse(await readFile(profileConfigFile(profile), 'utf8'));
+      for (const [path, p] of Object.entries<any>(config?.projects ?? {})) {
+        if (p?.hasTrustDialogAccepted === true && !recent.has(path)) recent.set(path, 0);
+      }
+    } catch {
+      // No config: sessions alone decide.
+    }
+  }
+  return [...recent.entries()].filter(([p]) => existsSync(p)).sort((a, b) => b[1] - a[1]).map(([p]) => p);
+}
+
+// Until a session has reported Claude Code's or Codex's own list.
+const DEFAULT_MODELS: ModelOption[] = [
+  { value: 'default', label: 'Default' },
+  { value: 'opus', label: 'Opus' },
+  { value: 'sonnet', label: 'Sonnet' },
+  { value: 'haiku', label: 'Haiku' },
+];
+const DEFAULT_CODEX_MODELS: ModelOption[] = [{ value: 'default', label: 'Default' }];
+const DEFAULT_AGY_MODELS: ModelOption[] = [{ value: 'default', label: 'Default' }];
+
+const DEFAULT_PERMISSION_MODE_KEY = 'default_permission_mode';
+
+/**
+ * Reads the host-wide default permission mode for fresh UI-created sessions.
+ * - Unset row -> `'super'` (Oskar's explicit default).
+ * - Valid primary mode -> that mode.
+ * - Malformed/corrupt value -> fails safe to `'default'` (never silently grants `'super'`).
+ */
+function readDefaultPermissionMode(): PermissionMode {
+  const row = db.sql.prepare('SELECT value FROM agent_meta WHERE key = ?').get(DEFAULT_PERMISSION_MODE_KEY) as { value?: unknown } | undefined;
+  if (!row) return 'super';
+  if (typeof row.value === 'string' && PRIMARY_PERMISSION_MODES.includes(row.value as PrimaryPermissionMode)) {
+    return row.value as PermissionMode;
+  }
+  return 'default';
+}
+
+function writeDefaultPermissionMode(mode: PrimaryPermissionMode, by: string): PermissionMode {
+  db.sql.prepare('INSERT OR REPLACE INTO agent_meta (key, value) VALUES (?, ?)').run(DEFAULT_PERMISSION_MODE_KEY, mode);
+  oplog('default-permission-mode', { permissionMode: mode, by });
+  return mode;
+}
+
+async function startOptions(cwd?: string): Promise<StartOptions> {
+  const [folders, profiles, codexAuth, agyAuth] = await Promise.all([
+    knownFolders().then((list) => list.map((path) => ({ path, git: inGitRepo(path) }))),
+    profileAuth.options(),
+    codexAuthStatus(),
+    agyAuthStatus(),
+  ]);
+  const claudeModels = driver.models('claude') ?? DEFAULT_MODELS;
+  const codexModels = driver.models('codex') ?? DEFAULT_CODEX_MODELS;
+  const agyModels = driver.models('antigravity') ?? DEFAULT_AGY_MODELS;
+  const mainClaude = profiles.find((p) => p.name === MAIN) ?? profiles[0];
+  const anyClaudeReady = profiles.some((p) => p.ready);
+  const backends: BackendOption[] = [
+    {
+      id: 'claude',
+      label: 'Claude Code',
+      ready: anyClaudeReady,
+      ...(anyClaudeReady ? {} : { reason: mainClaude?.reason, login: mainClaude?.login }),
+      models: claudeModels,
+    },
+    { id: 'codex', label: 'Codex', ready: codexAuth.ok, ...(codexAuth.ok ? {} : { reason: codexAuth.reason, login: 'codex login' }), models: codexModels },
+    { id: 'antigravity', label: 'Antigravity', ready: agyAuth.ok, ...(agyAuth.ok ? {} : { reason: agyAuth.reason, login: 'agy' }), models: agyModels },
+  ];
+  const localCommands = await discoverLocalCommands(cwd).catch(() => []);
+  return {
+    folders,
+    models: claudeModels,
+    commands: mergeCommands(driver.commands(undefined, cwd), localCommands),
+    profiles,
+    backends,
+    defaultPermissionMode: readDefaultPermissionMode(),
+  };
+}
+
+function backendParamOf(body: any): BackendId | undefined {
+  if (body?.backend === undefined) return undefined;
+  if (typeof body.backend === 'string' && BACKENDS.includes(body.backend as BackendId)) return body.backend as BackendId;
+  throw new DriveError(400, `Unknown backend: ${String(body.backend)}`);
+}
+
+/** The client's id for a request, which makes asking again safe; anything else is refused. */
+function clientIdOf(body: any): string | undefined {
+  if (body?.clientId === undefined) return undefined;
+  if (typeof body.clientId === 'string' && /^[\w-]{8,64}$/.test(body.clientId)) return body.clientId;
+  throw new DriveError(400, 'Invalid client id');
+}
+
+/** A profile named in a request body: one that exists, or none (main). */
+function profileOf(body: any): string | undefined {
+  if (body?.profile === undefined || body.profile === MAIN) return undefined;
+  if (typeof body.profile !== 'string' || !PROFILE_NAME.test(body.profile) || !profileNamed(body.profile)) throw new DriveError(400, 'Unknown profile');
+  return body.profile;
+}
+
+/** Mode, model and effort from a request body; anything else is refused. */
+function settingsOf(body: any): SessionSettings {
+  const out: SessionSettings = {};
+  if (body?.permissionMode !== undefined) {
+    if (!PERMISSION_MODES.includes(body.permissionMode)) throw new DriveError(400, 'Unknown permission mode');
+    out.permissionMode = body.permissionMode;
+  }
+  if (body?.effort === null) out.effort = undefined; // Back to Claude Code's default.
+  else if (body?.effort !== undefined) {
+    if (!EFFORTS.includes(body.effort)) throw new DriveError(400, 'Unknown effort');
+    out.effort = body.effort;
+  }
+  if (body?.model !== undefined) {
+    // An alias or a model id; never anything that could read as a flag.
+    if (typeof body.model !== 'string' || !/^[\w.:\[\]-]{1,80}$/.test(body.model) || body.model.startsWith('-')) throw new DriveError(400, 'Unknown model');
+    out.model = body.model;
+  }
+  return out;
+}
+
+/** The copy each imported conversation became, by the original's id (the latest, if imported twice). */
+function importedCopies(): Map<string, string> {
+  const copies = new Map<string, { id: string; at: number }>();
+  for (const id of driver.ids()) {
+    const meta = driver.meta(id)!;
+    // Copies of Superspace's own sessions aren't imports.
+    if (!meta.forkOf || driver.has(meta.forkOf)) continue;
+    const was = copies.get(meta.forkOf);
+    if (!was || meta.createdAt > was.at) copies.set(meta.forkOf, { id, at: meta.createdAt });
+  }
+  return new Map([...copies].map(([k, v]) => [k, v.id]));
+}
+
+/**
+ * Imports one Claude app or terminal conversation, on Oskar's explicit pick: Superspace makes
+ * its own branched copy (`--resume <id> --fork-session`), under the chosen profile, and never
+ * writes the original. Refused while the original may still be running; unknown counts as
+ * running. Asked again with the same client id, it returns the copy that request made; a
+ * conversation imported already (or being imported) returns its copy, so there's one per conversation.
+ */
+/** Explicit cross-model session handoffs, serialized per clientId. */
+const handoffs = new HandoffCoordinator(driver, async (id, meta) => {
+  const usesItems = meta.backend === 'codex' || meta.backend === 'antigravity';
+  if (usesItems) {
+    const [page, summary, changes] = await Promise.all([
+      new CodexTranscript(driver.sessionDir(id), { pageSize: 200 }).load().catch(() => ({ entries: [] as Entry[] })),
+      readCodexSummary(driver.sessionDir(id)).catch(() => undefined),
+      changesIn(meta.cwd).catch(() => undefined),
+    ]);
+    return {
+      title: meta.title || summary?.title || meta.firstPrompt || 'Session',
+      entries: page.entries,
+      checklist: driver.checklist(id),
+      changes,
+    };
+  }
+  const path = await transcriptOf(id);
+  const [page, summary, changes] = await Promise.all([
+    path && existsSync(path) ? new Transcript(path, { pageSize: 200 }).load().catch(() => ({ entries: [] as Entry[] })) : Promise.resolve({ entries: [] as Entry[] }),
+    path && existsSync(path) ? own.read(path).catch(() => undefined) : Promise.resolve(undefined),
+    changesIn(meta.cwd).catch(() => undefined),
+  ]);
+  return {
+    title: meta.title || summary?.title || meta.firstPrompt || 'Session',
+    entries: page.entries,
+    checklist: summary?.checklist,
+    changes,
+  };
+});
+
+/** Blind cross-model Second Opinion coordinator (strict read-only audits). */
+const reviews = new ReviewCoordinator(driver, async (id, turn) => {
+  const meta = driver.meta(id);
+  if (!meta) throw new DriveError(404, 'Session not found');
+  const usesItems = meta.backend === 'codex' || meta.backend === 'antigravity';
+  const loadEntries = async (): Promise<{ title: string; entries: Entry[] }> => {
+    if (usesItems) {
+      const [page, summary] = await Promise.all([
+        new CodexTranscript(driver.sessionDir(id), { pageSize: 200 }).load().catch(() => ({ entries: [] as Entry[] })),
+        readCodexSummary(driver.sessionDir(id)).catch(() => undefined),
+      ]);
+      return { title: meta.title || summary?.title || meta.firstPrompt || 'Session', entries: page.entries };
+    }
+    const path = await transcriptOf(id);
+    const [page, summary] = await Promise.all([
+      path && existsSync(path) ? new Transcript(path, { pageSize: 200 }).load().catch(() => ({ entries: [] as Entry[] })) : Promise.resolve({ entries: [] as Entry[] }),
+      path && existsSync(path) ? own.read(path).catch(() => undefined) : Promise.resolve(undefined),
+    ]);
+    return { title: meta.title || summary?.title || meta.firstPrompt || 'Session', entries: page.entries };
+  };
+  const [loaded, changes, cpList] = await Promise.all([
+    loadEntries(),
+    turn !== undefined
+      ? checkpointDiff(meta.cwd, id, turn).catch(() => undefined)
+      : changesIn(meta.cwd).catch(() => undefined),
+    turn === undefined ? listCheckpoints(meta.cwd, id).catch(() => undefined) : Promise.resolve(undefined),
+  ]);
+  const latestCheckpointTurn = cpList?.checkpoints?.length ? cpList.checkpoints[cpList.checkpoints.length - 1]!.turn : undefined;
+  return {
+    title: loaded.title,
+    entries: loaded.entries,
+    changes,
+    latestCheckpointTurn,
+    checkpointChanges: (t) => checkpointDiff(meta.cwd, id, t).catch(() => undefined),
+    isArchived: (sid) => archive.has(sid),
+  };
+}, db);
+
+/** Host-owned Autonomous Goal Contract engine (bounded turns, no-progress guard, opt-in blind audit). */
+const goals = new GoalEngine({
+  db,
+  sendToSession: (sessionId, prompt, cid, assertBeforeWrite) =>
+    driver.send(sessionId, prompt, 'superspace', cid, undefined, {
+      idleOnly: true,
+      ...(assertBeforeWrite ? { assertBeforeWrite } : {}),
+    }),
+  deliveryState: (sessionId, cid) => driver.delivery(sessionId, cid),
+  interruptSession: (sessionId, by) => driver.interrupt(sessionId, by),
+  sessionMeta: (sessionId) => driver.meta(sessionId),
+  sessionLive: (sessionId) => liveOf(sessionId) ?? undefined,
+  sessionLastTurn: (sessionId) => driver.lastTurn(sessionId),
+  sessionNeedsHuman: (live) => Boolean(live && (live.pending.length > 0 || live.error || live.limit || live.agentNote)),
+  hasUnsettledWorkers: (sessionId) => missions.hasUnsettledCohortForParent(sessionId),
+  sessionChecklist: (sessionId) => {
+    const meta = driver.meta(sessionId);
+    if (!meta) return undefined;
+    if (meta.backend === 'codex' || meta.backend === 'antigravity') return driver.checklist(sessionId);
+    try {
+      const parsed = JSON.parse(listJson) as SessionSummary[];
+      return parsed.find((s) => s.id === sessionId)?.checklist;
+    } catch {
+      return undefined;
+    }
+  },
+  progressFingerprint: async (sessionId, checklist) => {
+    const cwd = driver.meta(sessionId)?.cwd;
+    const changes = cwd ? await changesIn(cwd).catch(() => undefined) : undefined;
+    const hasher = createHash('sha256');
+    // Include the content-sensitive working-tree stateToken so edits to >500-line, binary, or
+    // tiered files are never misclassified as stagnant when hunks are omitted for presentation.
+    if (changes?.stateToken) {
+      hasher.update(`state:${changes.stateToken}\n`);
+    }
+    if (changes?.files) {
+      const sorted = [...changes.files].sort((a, b) => a.path.localeCompare(b.path));
+      for (const f of sorted) {
+        hasher.update(`${f.path}:${f.status}:${f.added}:${f.removed}\n`);
+        if (f.hunks?.length) {
+          for (const h of f.hunks) {
+            hasher.update(`@${h.oldStart},${h.oldLines}+${h.newStart},${h.newLines}\n`);
+            for (const line of h.lines) hasher.update(`${line}\n`);
+          }
+        }
+      }
+    }
+    hasher.update('\n--\n');
+    if (checklist?.length) {
+      for (const c of checklist) hasher.update(`${c.state}:${c.text}\n`);
+    }
+    return hasher.digest('hex').slice(0, 24);
+  },
+  quotaStatus: (backend, profile) => {
+    const snap = quotaTracker.snapshot();
+    const normProfile = normalizeProfile(backend, profile);
+    const match = snap.providers.find((p) => p.backend === backend && (p.profile ?? undefined) === normProfile);
+    return match?.status ?? 'unknown';
+  },
+  launchBlindAudit: async ({ goal, round, targetBackend, targetProfile, assertBeforeLaunch }) => {
+    const result = await reviews.startReview({
+      sourceId: goal.sessionId,
+      targetBackend,
+      profile: targetProfile,
+      clientId: `goal-audit-${goal.id.slice(0, 12)}-r${round}`,
+      by: 'superspace',
+      titlePrefix: `Goal audit #${round}`,
+      assertBeforeStart: assertBeforeLaunch,
+      hostGoalBrief: {
+        objective: goal.objective,
+        verification: goal.verification,
+        constraints: goal.constraints,
+        round,
+      },
+    });
+    scheduleList(0);
+    return { auditorSessionId: result.id, backend: targetBackend };
+  },
+  onChange: (sessionId) => scheduleGoalBroadcast(sessionId),
+});
+
+/** In-thread multi-model switching with delta_since_target_last_seen ping-pong handoffs. */
+const threadSwitch = new ThreadSwitchService({
+  db,
+  driver,
+  readEntries: async (id) => {
+    const meta = driver.meta(id);
+    if (!meta) return [];
+    const usesItems = meta.backend === 'codex' || meta.backend === 'antigravity';
+    if (usesItems) {
+      const page = await new CodexTranscript(driver.sessionDir(id), { pageSize: 5000 }).load().catch(() => ({ entries: [] as Entry[] }));
+      return page.entries;
+    }
+    const path = await transcriptOf(id);
+    if (!path || !existsSync(path)) return [];
+    const page = await new Transcript(path, { pageSize: 5000 }).load().catch(() => ({ entries: [] as Entry[] }));
+    return page.entries;
+  },
+  readChanges: (cwd) => changesIn(cwd).catch(() => ({ git: false, files: [] })),
+  readChecklist: async (id) => {
+    const meta = driver.meta(id);
+    if (!meta) return undefined;
+    if (meta.backend === 'codex' || meta.backend === 'antigravity') return driver.checklist(id);
+    const path = await transcriptOf(id);
+    if (!path || !existsSync(path)) return undefined;
+    const summary = await own.read(path).catch(() => undefined);
+    return summary?.checklist;
+  },
+});
+
+/** Imports in progress, by the original's id: a second request (another tap, another device) waits for the first. */
+const importing = new Map<string, Promise<string>>();
+
+async function importConversation(body: any, by: string): Promise<string> {
+  const clientId = clientIdOf(body);
+  if (!clientId) throw new DriveError(400, 'Invalid client id');
+  const id = String(body?.id ?? '');
+  if (!SESSION_ID.test(id)) throw new DriveError(400, 'Pick a conversation');
+  const target = body?.profile === undefined ? undefined : (profileOf(body) ?? MAIN);
+  const made = driver.startedBy(clientId);
+  if (made) {
+    if (made.forkOf !== id || (target && target !== (made.profile ?? MAIN))) throw new DriveError(409, 'That request id was already used for something else');
+    return made.id;
+  }
+  if (driver.has(id)) throw new DriveError(409, 'That conversation is already one of Superspace’s sessions');
+  // One copy per conversation: imported already (or being imported), it's that copy.
+  const copy = importedCopies().get(id);
+  if (copy) return copy;
+  const pending = importing.get(id);
+  if (pending) return pending;
+  const started = importNew(id, body, by, clientId).finally(() => importing.delete(id));
+  importing.set(id, started);
+  return started;
+}
+
+async function importNew(id: string, body: any, by: string, clientId: string): Promise<string> {
+  const from = body?.from === undefined || body.from === MAIN ? undefined : String(body.from);
+  const found = await conversations.find(id, from);
+  if (!found) throw new DriveError(404, 'That conversation isn’t there any more');
+  await checkStopped(id, found.path, 'import');
+  const info = await conversations.read(found.path);
+  if (!info?.cwd || !existsSync(info.cwd)) throw new DriveError(400, 'The conversation’s folder is gone');
+  const profile = body?.profile === undefined ? (found.profile.name === MAIN ? undefined : found.profile.name) : profileOf(body);
+  // In another profile, or when it ended up in another folder (a worktree) than the one its
+  // transcript is kept under, Claude Code resumes it by its transcript's path, reading that file only.
+  const sameFolder = dirname(found.path).endsWith(`/${slugOf(info.cwd)}`);
+  const forkPath = (profile ?? MAIN) === found.profile.name && sameFolder ? undefined : found.path;
+  const copy = await driver.start({ cwd: info.cwd, forkOf: id, forkPath, source: found.path, profile, title: info.title?.slice(0, 160), by, clientId });
+  oplog('session-imported', { session: copy, profile: profile ?? MAIN, by });
+  return copy;
+}
+
+/**
+ * Checks whether landing a worktree branch onto `mainRoot` would conflict with a live or busy
+ * session. Uses the stricter live-runner policy on `mainRoot` (even idle runners block landing
+ * because `git merge --ff-only` updates the main working tree) and refuses any busy or sibling
+ * live runner in `sourceRoot`.
+ */
+async function findBusyFinishCheckout(
+  currentSessionId: string,
+  mainRoot: string,
+  sourceRoot: string,
+): Promise<string | undefined> {
+  for (const sid of driver.ids()) {
+    const live = driver.live(sid);
+    const isLive = Boolean(live && live.phase !== 'exited');
+    const busy = await driver.isBusy(sid);
+    if (!isLive && !busy) continue;
+    const scwd = driver.meta(sid)?.cwd;
+    if (!scwd) continue;
+    const otherRepo = await findRepo(scwd).catch(() => undefined);
+    if (!otherRepo) continue;
+    let otherRoot: string;
+    try {
+      otherRoot = realpathSync(otherRepo.root);
+    } catch {
+      continue;
+    }
+    if (otherRoot === mainRoot) {
+      return busy
+        ? 'Wait for the active session running in the main checkout to finish before landing.'
+        : 'Stop the live session open on the main checkout before landing into it.';
+    }
+    if (otherRoot === sourceRoot) {
+      if (busy) return 'Wait for the active turn in this worktree to finish before landing.';
+      if (sid !== currentSessionId) return 'Another live session is attached to this worktree. Stop it before landing.';
+    }
+  }
+  return undefined;
+}
+
+async function handlePost(req: IncomingMessage, res: ServerResponse, parts: string[]): Promise<void> {
+  // Single-use pairing redemption (called by an unpaired browser on localhost or Tailscale; Origin-checked + lockout-protected).
+  if (parts[1] === 'pair' && parts[2] === 'redeem' && parts.length === 3) {
+    const body = await readOriginCheckedJson(req, 4096);
+    const by = contextOf(req).by;
+    const result = pairing.redeem({ code: body?.code, token: body?.token, clientKey: by });
+    if (!result.ok) {
+      if (result.lockoutJustTriggered) {
+        oplogThrottled('pair-lockout', `${result.lockoutScope ?? 'client'}:${by}`, {
+          by,
+          scope: result.lockoutScope,
+        }, 30_000);
+      }
+      return json(res, { error: result.error }, result.status);
+    }
+    oplog('pair-redeemed', { by, ticketId: result.ticketId });
+    return json(res, { ok: true, key: SECRET });
+  }
+  // Raw audio upload for local Metal Whisper voice transcription (strictly bounded at 15 MiB).
+  if (parts[1] === 'transcribe' && parts.length === 2) {
+    const audio = await readRawBody(req, MAX_AUDIO_BYTES);
+    const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined;
+    const hint = typeof req.headers['x-superspace-hint'] === 'string' ? req.headers['x-superspace-hint'] : undefined;
+    try {
+      const result = await transcribeAudio(audio, contentType, { hint });
+      return json(res, result);
+    } catch (err) {
+      if (err instanceof TranscribeError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  // Messages may carry attachments; artifact content may be up to 256 KiB plus JSON overhead.
+  const withFiles = parts[1] === 'sessions' && (parts.length === 2 || (parts.length === 4 && parts[3] === 'messages'));
+  const isArtifactWrite =
+    (parts[1] === 'spaces' && parts[3] === 'artifacts' && (parts.length === 4 || parts.length === 5)) ||
+    parts[1] === 'widgets';
+  const body = await readJson(req, withFiles ? MAX_MESSAGE_BODY : isArtifactWrite ? MAX_ARTIFACT_BODY : MAX_BODY);
+  const by = contextOf(req).by;
+  if (parts[1] === 'pair' && parts.length === 3) {
+    if (parts[2] === 'create') {
+      const replaceId = typeof body?.replaceId === 'string' && body.replaceId.trim() ? body.replaceId.trim() : undefined;
+      const ticket = pairing.create({ replaceId });
+      // Only advertise a Tailscale HTTPS QR URL when THIS host instance is actually serving over Tailscale Serve.
+      const serveActive = SERVE_SOCKET !== 'off' && serveServer.listening;
+      const self = serveActive ? await tailnet.self().catch(() => undefined) : undefined;
+      const tailnetBase = self
+        ? `https://${SERVE_PUBLIC_PORT ? `${self.dnsName}:${SERVE_PUBLIC_PORT}` : self.dnsName}`
+        : undefined;
+      const base = tailnetBase ?? contextOf(req).origin;
+      const url = `${base}/#pair-code=${ticket.token}`;
+      const remoteReachable = Boolean(tailnetBase);
+      oplog('pair-created', { by, ticketId: ticket.id, viaTailnet: remoteReachable });
+      return json(res, {
+        id: ticket.id,
+        code: ticket.code,
+        displayCode: ticket.displayCode,
+        url,
+        tailnetUrl: tailnetBase,
+        remoteReachable,
+        expiresAt: ticket.expiresAt,
+        ttlMs: ticket.ttlMs,
+      });
+    }
+    if (parts[2] === 'cancel') {
+      const id = typeof body?.id === 'string' && body.id.trim() ? body.id.trim() : undefined;
+      pairing.cancel(id);
+      return json(res, { ok: true });
+    }
+    return notFound(res);
+  }
+  if (parts[1] === 'push' && parts.length === 3) {
+    if (parts[2] === 'subscribe') {
+      try {
+        return json(res, { ok: true, ...push.subscribe(body?.subscription, by) });
+      } catch (err) {
+        throw new DriveError(400, err instanceof Error ? err.message : 'Invalid push subscription');
+      }
+    }
+    if (parts[2] === 'unsubscribe') {
+      const endpoint = typeof body?.endpoint === 'string' ? body.endpoint.trim() : '';
+      return json(res, { ok: true, ...push.unsubscribe(endpoint) });
+    }
+    if (parts[2] === 'test') {
+      const targetEndpoint = typeof body?.endpoint === 'string' && body.endpoint.trim() ? body.endpoint.trim() : undefined;
+      const result = await push.sendPing({ test: true }, { force: true, targetEndpoint });
+      return json(res, { ok: true, ...result });
+    }
+    return notFound(res);
+  }
+  if (parts[1] === 'goals' && parts.length === 4) {
+    const goalId = parts[2];
+    const act = parts[3];
+    if (!SESSION_ID.test(goalId)) throw new DriveError(404, 'Goal not found');
+    const expectedRevision = typeof body?.revision === 'number' && Number.isInteger(body.revision) ? body.revision : undefined;
+    if (act === 'pause') return json(res, { goal: goals.pauseGoal(goalId, by, expectedRevision, typeof body?.reason === 'string' ? body.reason : undefined) });
+    if (act === 'resume') return json(res, { goal: await goals.resumeGoal(goalId, by, expectedRevision) });
+    if (act === 'stop') return json(res, { goal: await goals.stopGoal(goalId, by, expectedRevision) });
+    return notFound(res);
+  }
+  if (parts[1] === 'settings' && parts.length === 3 && parts[2] === 'default-mode') {
+    const mode = body?.permissionMode;
+    if (typeof mode !== 'string' || !PRIMARY_PERMISSION_MODES.includes(mode as PrimaryPermissionMode)) {
+      throw new DriveError(400, 'Choose Super, Auto, Ask, or Plan as the default permission mode');
+    }
+    const defaultPermissionMode = writeDefaultPermissionMode(mode as PrimaryPermissionMode, by);
+    return json(res, { ok: true, defaultPermissionMode });
+  }
+  if (parts[1] === 'sessions' && parts.length === 2) {
+    const cwd = String(body.cwd ?? '');
+    const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+    const attachments = attachmentsOf(body.attachments);
+    if (!prompt.trim() && !attachments.length) throw new DriveError(400, 'Write a first message');
+    if (!(await knownFolders()).includes(cwd)) throw new DriveError(400, 'Pick a folder you already use with Claude Code');
+    const backend = backendParamOf(body);
+    const worktree = body.worktree === true;
+    if (worktree && !inGitRepo(cwd)) throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
+    const id = await driver.start({ cwd, backend, prompt, attachments, by, settings: settingsOf(body), worktree, profile: backend && backend !== 'claude' ? undefined : profileOf(body), clientId: clientIdOf(body) });
+    return json(res, { id });
+  }
+  if (parts[1] === 'profiles' && parts.length === 2) {
+    // A new profile's empty folder; Oskar logs it in through Anthropic's own flow.
+    const name = String(body.name ?? '');
+    if (!PROFILE_NAME.test(name) || name === MAIN) throw new DriveError(400, 'Use lowercase letters, digits and dashes');
+    if (profileNamed(name)) throw new DriveError(409, 'There’s already a profile with that name');
+    try {
+      createProfile(name);
+    } catch (err) {
+      throw new DriveError(400, (err as Error).message);
+    }
+    scheduleList(0);
+    return json(res, { profiles: await profileAuth.options() });
+  }
+  if (parts[1] === 'profiles' && parts.length === 4 && parts[3] === 'login') {
+    // Only at the Mac itself: it opens Terminal there, which a phone couldn't see.
+    const profile = profileNamed(parts[2]);
+    if (!profile) throw new DriveError(404, 'Unknown profile');
+    if (contextOf(req).via !== 'local') throw new DriveError(403, 'Log in at the Mac: open Terminal there and run the command shown');
+    quotaTracker.invalidate('claude', profile.name);
+    await openLogin(profile, join(STATE_DIR, 'login'));
+    return json(res, { ok: true });
+  }
+  if (parts[1] === 'previews' && parts.length === 3 && parts[2] === 'activate') {
+    if (!previewProxy || !previewReady) {
+      throw new DriveError(503, 'Live website preview proxy is not enabled on this host.');
+    }
+    if (body.port === null) {
+      previewProxy.deactivate();
+      const evPayload = JSON.stringify({ activePort: undefined, activeGen: undefined });
+      for (const client of listClients) send(client, 'preview', evPayload);
+      return json(res, { ok: true, activePort: undefined, activeGen: undefined });
+    }
+    const ctx = contextOf(req);
+    const activated = await previewProxy.activate(Number(body.port), { via: ctx.via, ownerDeviceId: ctx.device?.id });
+    oplog('preview-activated', { port: activated.port, pid: activated.pid, gen: activated.gen, command: activated.command, by });
+    const evPayload = JSON.stringify({ activePort: activated.port, activeGen: activated.gen });
+    for (const client of listClients) send(client, 'preview', evPayload);
+    await refreshList();
+    const sessions = (JSON.parse(listJson) as SessionSummary[]).map((s) => ({
+      id: s.id,
+      title: s.title,
+      cwd: s.cwd,
+    }));
+    const status = await previewProxy.status(ctx.via, req.headers.host ?? '', sessions, {
+      callerDeviceId: ctx.device?.id,
+      includeResetToken: true,
+    });
+    return json(res, { ok: true, ...status });
+  }
+  if (parts[1] === 'import' && parts.length === 2) return json(res, { id: await importConversation(body, by) });
+  if (parts[1] === 'terminals') {
+    const TERM_ID = /^term[_-][\w-]{4,48}$/;
+    if (parts.length === 2) {
+      const cols = typeof body.cols === 'number' ? body.cols : undefined;
+      const rows = typeof body.rows === 'number' ? body.rows : undefined;
+      const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+      if (sessionId) {
+        if (!SESSION_ID.test(sessionId) || !driver.has(sessionId)) throw new DriveError(404, 'Session not found');
+        const cwd = driver.meta(sessionId)?.cwd;
+        if (!cwd || !existsSync(cwd)) throw new DriveError(400, 'Session folder is unavailable');
+        const info = terminals.getOrCreateForSession(sessionId, cwd, { cols, rows });
+        return json(res, info);
+      }
+      const rawCwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
+      const allowedFolders = new Set<string>([
+        ...(await knownFolders()),
+        ...driver.ids().map((sid) => driver.meta(sid)?.cwd).filter((p): p is string => Boolean(p)),
+      ]);
+      const cwd = rawCwd ?? [...allowedFolders][0];
+      if (!cwd || !allowedFolders.has(cwd) || !existsSync(cwd)) {
+        throw new DriveError(400, 'Pick a known workspace folder to open a terminal');
+      }
+      const info = terminals.create({ cwd, cols, rows });
+      return json(res, info);
+    }
+    const termId = parts[2] ?? '';
+    if (!TERM_ID.test(termId)) throw new DriveError(404, 'Terminal not found');
+    if (parts.length === 4 && parts[3] === 'input') {
+      if (typeof body.data !== 'string') throw new DriveError(400, 'Terminal input data must be a string');
+      terminals.write(termId, body.data);
+      return json(res, { ok: true });
+    }
+    if (parts.length === 4 && parts[3] === 'resize') {
+      const cols = Number(body.cols);
+      const rows = Number(body.rows);
+      if (!Number.isFinite(cols) || !Number.isFinite(rows)) throw new DriveError(400, 'Invalid terminal dimensions');
+      const info = terminals.resize(termId, cols, rows);
+      return json(res, info);
+    }
+    if (parts.length === 4 && parts[3] === 'close') {
+      const closed = terminals.close(termId);
+      if (!closed) throw new DriveError(404, 'Terminal not found');
+      return json(res, { ok: true });
+    }
+    return notFound(res);
+  }
+  if (parts[1] === 'workspace') {
+    const spaceId = typeof body.spaceId === 'string' && /^[\w-]{1,64}$/.test(body.spaceId)
+      ? body.spaceId
+      : typeof body.space === 'string' && /^[\w-]{1,64}$/.test(body.space)
+        ? body.space
+        : DEFAULT_SPACE_ID;
+    if (parts.length === 3 && parts[2] === 'mutate') {
+      const actorBy = body.by === 'agent' ? 'agent' : 'human';
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
+      const state = workspaces.mutate(spaceId, body.patch ?? body, { by: actorBy, sessionId });
+      scheduleWorkspaceBroadcast(state.spec.spaceId);
+      return json(res, state);
+    }
+    if (parts.length === 3 && parts[2] === 'undo') {
+      const state = workspaces.undo(spaceId);
+      scheduleWorkspaceBroadcast(state.spec.spaceId);
+      return json(res, state);
+    }
+    if (parts.length === 3 && parts[2] === 'reset') {
+      const state = workspaces.reset(spaceId);
+      scheduleWorkspaceBroadcast(state.spec.spaceId);
+      return json(res, state);
+    }
+    return notFound(res);
+  }
+  if (parts[1] === 'widgets') {
+    const SAFE_WIDGET_ID = /^[\w:.-]{1,80}$/;
+    if (parts.length === 2) {
+      const spaceId = typeof body.spaceId === 'string' && /^[\w-]{1,64}$/.test(body.spaceId) ? body.spaceId : DEFAULT_SPACE_ID;
+      if (typeof body.templateId === 'string' && body.templateId.trim()) {
+        const tpl = BUILTIN_WIDGET_TEMPLATES.find((t) => t.id === body.templateId.trim());
+        if (!tpl) throw new DriveError(404, `Unknown widget template: ${body.templateId}`);
+        const created = widgets.createWidget({
+          spaceId,
+          name: tpl.name,
+          description: tpl.description,
+          scopes: [...tpl.scopes],
+          html: tpl.html,
+          enabled: true,
+        });
+        scheduleWidgetBroadcast(created.spaceId);
+        return json(res, { widget: created });
+      }
+      const rawScopes = Array.isArray(body.scopes) ? body.scopes : [];
+      const scopes = rawScopes.filter((s: unknown): s is WidgetScope => typeof s === 'string' && (WIDGET_SCOPES as readonly string[]).includes(s));
+      if (scopes.length !== rawScopes.length) throw new DriveError(400, `Scopes must be from: ${WIDGET_SCOPES.join(', ')}`);
+      const created = widgets.createWidget({
+        spaceId,
+        name: String(body.name ?? ''),
+        description: typeof body.description === 'string' ? body.description : undefined,
+        scopes,
+        html: String(body.html ?? ''),
+        enabled: body.enabled === true,
+      });
+      scheduleWidgetBroadcast(created.spaceId);
+      return json(res, { widget: created });
+    }
+    let widgetId = '';
+    try {
+      widgetId = decodeURIComponent(parts[2] ?? '');
+    } catch {
+      return notFound(res);
+    }
+    if (!SAFE_WIDGET_ID.test(widgetId)) return notFound(res);
+    if (parts.length === 4 && parts[3] === 'enable') {
+      if (typeof body.enabled !== 'boolean') throw new DriveError(400, 'Specify enabled: true or false');
+      const updated = widgets.setEnabled(widgetId, body.enabled);
+      scheduleWidgetBroadcast(updated.spaceId);
+      return json(res, { widget: updated });
+    }
+    if (parts.length === 4 && parts[3] === 'rollback') {
+      const rolled = widgets.rollbackWidget(widgetId);
+      scheduleWidgetBroadcast(rolled.spaceId);
+      return json(res, { widget: rolled });
+    }
+    if (parts.length === 4 && parts[3] === 'delete') {
+      const existing = widgets.getWidget(widgetId);
+      if (!existing) throw new DriveError(404, 'Widget not found');
+      widgets.deleteWidget(widgetId);
+      scheduleWidgetBroadcast(existing.spaceId);
+      return json(res, { ok: true });
+    }
+    return notFound(res);
+  }
+  if (parts[1] === 'missions') {
+    const SAFE_ID = /^[\w:.-]{1,80}$/;
+    if (parts[2] === 'tasks' && parts.length === 3) {
+      const spaceId = typeof body.spaceId === 'string' && /^[\w-]{1,64}$/.test(body.spaceId) ? body.spaceId : DEFAULT_SPACE_ID;
+      const task = missions.createTask({
+        spaceId,
+        title: String(body.title ?? ''),
+        description: typeof body.description === 'string' ? body.description : undefined,
+        ownerSession: typeof body.ownerSession === 'string' ? body.ownerSession : undefined,
+        creatorSession: 'oskar',
+        cohortId: typeof body.cohortId === 'string' ? body.cohortId : undefined,
+        dependsOn: Array.isArray(body.dependsOn) ? body.dependsOn.filter((d: unknown): d is string => typeof d === 'string') : undefined,
+        outcomeArtifactId: typeof body.outcomeArtifactId === 'string' ? body.outcomeArtifactId : undefined,
+      });
+      scheduleMissionBroadcast(task.spaceId);
+      return json(res, { task });
+    }
+    if (parts[2] === 'tasks' && parts[3]) {
+      let taskId = '';
+      try {
+        taskId = decodeURIComponent(parts[3]);
+      } catch {
+        return notFound(res);
+      }
+      if (!SAFE_ID.test(taskId)) return notFound(res);
+      if (parts.length === 4) {
+        const status =
+          body.status === undefined
+            ? undefined
+            : typeof body.status === 'string' && MISSION_TASK_STATUSES.includes(body.status as MissionTaskStatus)
+              ? (body.status as MissionTaskStatus)
+              : (() => {
+                  throw new DriveError(400, `Unknown mission task status: ${String(body.status)}`);
+                })();
+        const task = missions.updateTask(
+          taskId,
+          {
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(body.description === null || typeof body.description === 'string' ? { description: body.description } : {}),
+            ...(status ? { status } : {}),
+            ...(body.ownerSession === null || typeof body.ownerSession === 'string' ? { ownerSession: body.ownerSession } : {}),
+            ...(body.cohortId === null || typeof body.cohortId === 'string' ? { cohortId: body.cohortId } : {}),
+            ...(Array.isArray(body.dependsOn) ? { dependsOn: body.dependsOn.filter((d: unknown): d is string => typeof d === 'string') } : {}),
+            ...(body.outcomeArtifactId === null || typeof body.outcomeArtifactId === 'string' ? { outcomeArtifactId: body.outcomeArtifactId } : {}),
+            ...(body.outcomeNote === null || typeof body.outcomeNote === 'string' ? { outcomeNote: body.outcomeNote } : {}),
+          },
+          { force: body.force === true },
+        );
+        scheduleMissionBroadcast(task.spaceId);
+        return json(res, { task });
+      }
+      if (parts.length === 5 && parts[4] === 'delete') {
+        const existing = missions.getTask(taskId);
+        if (!existing) throw new DriveError(404, 'Mission task not found');
+        missions.deleteTask(taskId);
+        scheduleMissionBroadcast(existing.spaceId);
+        return json(res, { ok: true });
+      }
+    }
+    if (parts[2] === 'alerts' && parts[3] && parts.length === 5 && parts[4] === 'dismiss') {
+      let alertId = '';
+      try {
+        alertId = decodeURIComponent(parts[3]);
+      } catch {
+        return notFound(res);
+      }
+      if (!SAFE_ID.test(alertId)) return notFound(res);
+      const dismissed = missions.dismissAlert(alertId);
+      if (!dismissed) throw new DriveError(404, 'Mission alert not found');
+      scheduleMissionBroadcast();
+      return json(res, { ok: true });
+    }
+    return notFound(res);
+  }
+  if (parts[1] === 'threads' && parts.length === 4 && parts[3] === 'switch') {
+    const id = parts[2];
+    if (!id || !SESSION_ID.test(id)) throw new DriveError(404, 'Thread not found');
+    if (driver.meta(id)?.reviewOf) throw new DriveError(409, 'Second-opinion sessions are read-only and cannot switch backends');
+    const clientId = clientIdOf(body);
+    if (!clientId) throw new DriveError(400, 'Invalid client id');
+    const targetBackend = backendParamOf({ backend: body?.targetBackend ?? body?.backend });
+    if (!targetBackend) throw new DriveError(400, 'Pick an agent backend to switch to');
+    const profile =
+      body?.profile === undefined
+        ? undefined
+        : targetBackend === 'claude'
+          ? profileOf(body)
+          : body.profile === MAIN
+            ? undefined
+            : (() => {
+                throw new DriveError(400, 'Only Claude Code supports named profiles');
+              })();
+    const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 80) : undefined;
+    const effort =
+      body?.effort === undefined
+        ? undefined
+        : typeof body.effort === 'string' && EFFORTS.includes(body.effort as (typeof EFFORTS)[number])
+          ? (body.effort as (typeof EFFORTS)[number])
+          : (() => {
+              throw new DriveError(400, `Unknown effort: ${String(body.effort)}`);
+            })();
+    const note = typeof body?.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 4000) : undefined;
+    const result = await threadSwitch.switchBackend({
+      sessionId: id,
+      targetBackend,
+      profile,
+      model,
+      effort,
+      note,
+      clientId,
+      by,
+    });
+    scheduleList(0);
+    return json(res, result);
+  }
+  if (parts[1] === 'spaces') {
+    const SAFE_ID = /^[\w:-]{1,64}$/;
+    if (parts.length === 2) {
+      const space = spaces.createSpace(String(body.name ?? ''));
+      scheduleSpaceBroadcast(space.id);
+      return json(res, { space });
+    }
+    const spaceId = parts[2];
+    if (!spaceId || !SAFE_ID.test(spaceId)) throw new DriveError(404, 'Space not found');
+    if (parts[3] === 'rename' && parts.length === 4) {
+      const space = spaces.renameSpace(spaceId, String(body.name ?? ''));
+      scheduleSpaceBroadcast(spaceId);
+      return json(res, { space });
+    }
+    if (parts[3] === 'tidy' && parts.length === 4) {
+      const placements = spaces.tidySpace(spaceId, body.includePinned === true);
+      scheduleSpaceBroadcast(spaceId);
+      return json(res, { placements });
+    }
+    if (parts[3] === 'artifacts' && parts.length === 4) {
+      const sessionId = typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : undefined;
+      if (sessionId && (!SESSION_ID.test(sessionId) || !driver.has(sessionId))) {
+        throw new DriveError(404, 'Session not found');
+      }
+      const created = spaces.createArtifact(spaceId, {
+        kind: body.kind,
+        title: typeof body.title === 'string' ? body.title : '',
+        sessionId,
+        content: typeof body.content === 'string' ? body.content : undefined,
+        interactive: body.interactive === true ? true : undefined,
+        decision: body.decision,
+        surface: body.surface,
+        preview: body.preview,
+        file: body.file,
+        requestFeedback: body.requestFeedback === true ? true : undefined,
+        nearArtifactId: typeof body.nearArtifactId === 'string' && SAFE_ID.test(body.nearArtifactId) ? body.nearArtifactId : undefined,
+        relation: typeof body.relation === 'string' ? (body.relation as any) : undefined,
+        x: typeof body.x === 'number' ? body.x : undefined,
+        y: typeof body.y === 'number' ? body.y : undefined,
+        w: typeof body.w === 'number' ? body.w : undefined,
+        h: typeof body.h === 'number' ? body.h : undefined,
+      });
+      scheduleSpaceBroadcast(spaceId, { artifactId: created.artifact.id, kind: created.artifact.kind });
+      return json(res, created);
+    }
+    if (parts[3] === 'artifacts' && parts.length === 5) {
+      let artifactId = '';
+      try {
+        artifactId = decodeURIComponent(parts[4] ?? '');
+      } catch {
+        throw new DriveError(400, 'Invalid artifact id');
+      }
+      if (!SAFE_ID.test(artifactId)) throw new DriveError(404, 'Not found');
+      const { artifact, spaceIds } = spaces.updateArtifact(spaceId, artifactId, {
+        title: typeof body.title === 'string' ? body.title : undefined,
+        content: typeof body.content === 'string' ? body.content : undefined,
+      });
+      for (const sid of spaceIds) scheduleSpaceBroadcast(sid, { artifactId: artifact.id, kind: artifact.kind });
+      return json(res, { artifact });
+    }
+    if (parts[3] === 'placements' && parts.length === 5 && SAFE_ID.test(parts[4])) {
+      const placement = spaces.updatePlacement(spaceId, parts[4], {
+        x: typeof body.x === 'number' ? body.x : undefined,
+        y: typeof body.y === 'number' ? body.y : undefined,
+        w: typeof body.w === 'number' ? body.w : undefined,
+        h: typeof body.h === 'number' ? body.h : undefined,
+        z: typeof body.z === 'number' ? body.z : undefined,
+        pinned: typeof body.pinned === 'boolean' ? body.pinned : undefined,
+        collapsed: typeof body.collapsed === 'boolean' ? body.collapsed : undefined,
+      });
+      scheduleSpaceBroadcast(spaceId);
+      return json(res, { placement });
+    }
+    if (parts[3] === 'placements' && parts.length === 6 && SAFE_ID.test(parts[4]) && parts[5] === 'remove') {
+      spaces.removePlacement(spaceId, parts[4]);
+      scheduleSpaceBroadcast(spaceId);
+      return json(res, { ok: true });
+    }
+    throw new DriveError(404, 'Not found');
+  }
+  if (parts[1] === 'artifacts' && parts.length === 4 && parts[3] === 'review') {
+    const SAFE_ID = /^[\w:-]{1,64}$/;
+    let artifactId = '';
+    try {
+      artifactId = decodeURIComponent(parts[2] ?? '');
+    } catch {
+      throw new DriveError(400, 'Invalid artifact id');
+    }
+    if (!SAFE_ID.test(artifactId)) throw new DriveError(404, 'Artifact not found');
+    const action = body.action;
+    if (action !== 'approve' && action !== 'changes_requested' && action !== 'decide') {
+      throw new DriveError(400, 'Invalid review action');
+    }
+    if (typeof body.expectedRevision !== 'number' || !Number.isInteger(body.expectedRevision)) {
+      throw new DriveError(400, 'Missing expectedRevision');
+    }
+    const clientId = typeof body.clientId === 'string' && body.clientId.trim() ? body.clientId.trim() : undefined;
+    const reviewed = spaces.reviewArtifact(artifactId, {
+      action,
+      note: typeof body.note === 'string' ? body.note : undefined,
+      optionId: typeof body.optionId === 'string' ? body.optionId : undefined,
+      by,
+      expectedRevision: body.expectedRevision,
+      clientId,
+    });
+    for (const sid of reviewed.spaceIds) {
+      scheduleSpaceBroadcast(sid, { artifactId: reviewed.artifact.id, sessionId: reviewed.artifact.sessionId, kind: reviewed.artifact.kind });
+    }
+    let delivered = Boolean(reviewed.alreadyDelivered);
+    let deliveryError: string | undefined;
+    let finalArtifact = reviewed.artifact;
+    const targetSession = reviewed.artifact.sessionId;
+    if (!delivered && targetSession) {
+      if (driver.has(targetSession)) {
+        try {
+          await driver.send(targetSession, reviewed.messageText, by, reviewed.clientId);
+          finalArtifact = spaces.markReviewDelivered(reviewed.artifact.id, reviewed.clientId) ?? finalArtifact;
+          delivered = true;
+          for (const sid of reviewed.spaceIds) {
+            scheduleSpaceBroadcast(sid, { artifactId: finalArtifact.id, sessionId: finalArtifact.sessionId, kind: finalArtifact.kind });
+          }
+        } catch (err) {
+          deliveryError = err instanceof Error ? err.message : 'Could not deliver feedback to session';
+        }
+      } else {
+        deliveryError = 'Bound session is no longer available';
+      }
+    }
+    return json(res, { artifact: finalArtifact, delivered, ...(deliveryError ? { deliveryError } : {}) });
+  }
+  if (parts[1] === 'worktrees' && parts.length === 3 && parts[2] === 'remove') {
+    await attached;
+    const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
+    if (!rawPath) throw new DriveError(400, 'Worktree path is required');
+    const removed = await withCheckoutReservation(rawPath, async () => {
+      const activeWorktreePaths = new Set<string>();
+      for (const sid of driver.ids()) {
+        const live = driver.live(sid);
+        if (!live || live.phase === 'exited') continue;
+        const scwd = driver.meta(sid)?.cwd;
+        if (!scwd) continue;
+        activeWorktreePaths.add(scwd);
+        try {
+          activeWorktreePaths.add(realpathSync(scwd));
+        } catch {
+          // Ignore missing path.
+        }
+        const repo = await findRepo(scwd).catch(() => undefined);
+        if (repo?.root) {
+          activeWorktreePaths.add(repo.root);
+          try {
+            activeWorktreePaths.add(realpathSync(repo.root));
+          } catch {
+            // Ignore missing path.
+          }
+        }
+      }
+      return removeWorktree(rawPath, {
+        activeWorktreePaths,
+        force: body.force === true,
+      });
+    });
+    oplog('worktree-removed', { path: removed.removed, branch: removed.branchDeleted, force: body.force === true, by });
+    return json(res, { ok: true, ...removed });
+  }
+  const id = parts[2];
+  if (parts[1] !== 'sessions' || !id || !SESSION_ID.test(id)) throw new DriveError(404, 'Not found');
+  const action = parts.slice(3).join('/');
+  if (action === 'fork') {
+    // Asked again (the reply was lost): the copy that request made, whatever has changed since.
+    const clientId = clientIdOf(body);
+    const made = clientId ? driver.startedBy(clientId) : undefined;
+    if (made?.forkOf === id) return json(res, { id: made.id });
+    // Continue one of Superspace's sessions as a copy (e.g. in another profile at a usage limit).
+    if (!driver.has(id)) throw new DriveError(404, 'Not found');
+    const srcMeta = driver.meta(id);
+    if (srcMeta?.reviewOf) throw new DriveError(409, 'Second-opinion sessions are read-only and cannot be forked');
+    if (await driver.isBusy(id)) throw new DriveError(409, 'Wait for the current turn and open prompts to finish before copying this session');
+    await refreshList();
+    const original = (JSON.parse(listJson) as SessionSummary[]).find((s) => s.id === id);
+    if (!original?.cwd || !existsSync(original.cwd)) throw new DriveError(400, 'The session’s folder is gone');
+    const prompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt : undefined;
+    // A copy runs under the original's profile unless another is chosen (e.g. at a usage limit).
+    // In another profile, Claude Code resumes the original by its transcript's path: it reads
+    // that file and writes the copy into the new profile's folder, never touching the original.
+    const profile = body.profile === undefined ? original.profile : profileOf(body);
+    let forkPath: string | undefined;
+    if (profile !== original.profile) {
+      forkPath = await transcriptOf(id);
+      if (!forkPath || !existsSync(forkPath)) throw new DriveError(400, 'This session has no conversation to carry over yet');
+    }
+    // Preserve authoritative source permission mode so forking never escalates e.g. plan -> default.
+    const carriedMode = authoritativePermissionMode(driver.live(id), srcMeta?.settings);
+    const carriedSettings: SessionSettings = { ...(srcMeta?.settings ?? {}), permissionMode: carriedMode };
+    // Carried on in another profile, it keeps its name (the menu says which profile); a copy in the same one is "Copy of".
+    const title = forkPath || original.title.startsWith('Copy of ') ? original.title : `Copy of ${original.title}`.slice(0, 160);
+    const forkId = await driver.start({ cwd: original.cwd, prompt, forkOf: id, forkPath, profile, title, settings: carriedSettings, by, clientId });
+    return json(res, { id: forkId });
+  }
+  if (action === 'handoff') {
+    const clientId = clientIdOf(body);
+    if (!clientId) throw new DriveError(400, 'Invalid client id');
+    if (driver.meta(id)?.reviewOf) throw new DriveError(409, 'Second-opinion sessions are read-only and cannot be handed off');
+    const backend = backendParamOf(body);
+    if (!backend) throw new DriveError(400, 'Pick an agent to hand off to');
+    if (body?.permissionMode !== undefined) throw new DriveError(400, 'Permission mode is carried over from the source session');
+    const profile = body?.profile === undefined ? undefined : backend === 'claude' ? profileOf(body) : body.profile === MAIN ? undefined : (() => { throw new DriveError(400, 'Only Claude Code supports named profiles'); })();
+    const note = typeof body?.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 4000) : undefined;
+    const newId = await handoffs.handoff({ sourceId: id, targetBackend: backend, profile, note, clientId, by });
+    return json(res, { id: newId });
+  }
+  if (action === 'goal') {
+    const spaceId = typeof body?.spaceId === 'string' && /^[\w-]{1,64}$/.test(body.spaceId) ? body.spaceId : DEFAULT_SPACE_ID;
+    const reqPayload: CreateGoalRequest = {
+      objective: typeof body?.objective === 'string' ? body.objective : '',
+      verification: typeof body?.verification === 'string' ? body.verification : undefined,
+      constraints: typeof body?.constraints === 'string' ? body.constraints : undefined,
+      maxTurns: typeof body?.maxTurns === 'number' ? body.maxTurns : undefined,
+      maxWallMs: typeof body?.maxWallMs === 'number' ? body.maxWallMs : undefined,
+      verifyBackend: body?.verifyBackend ? backendParamOf({ backend: body.verifyBackend }) : undefined,
+      verifyProfile: body?.verifyProfile === undefined ? undefined : profileOf({ profile: body.verifyProfile }),
+      clientId: clientIdOf(body),
+    };
+    const goal = await goals.createGoal(id, spaceId, reqPayload, by);
+    return json(res, { goal });
+  }
+  if (action === 'council') {
+    const clientId = clientIdOf(body);
+    if (!clientId) throw new DriveError(400, 'Invalid client id');
+    const sourceMeta = driver.meta(id);
+    if (!sourceMeta) throw new DriveError(404, 'Session not found');
+    if (sourceMeta.reviewOf) throw new DriveError(409, 'Cannot launch a council on a read-only second-opinion session');
+    const sourceBackend: BackendId = sourceMeta.backend ?? 'claude';
+    const opts = await startOptions(sourceMeta.cwd);
+    const otherBackends = BACKENDS.filter((b) => b !== sourceBackend);
+    const auditors: CouncilMemberResult[] = [];
+    const skipped: Array<{ backend: BackendId; reason: string }> = [];
+    const readyTargets = otherBackends.filter((b) => {
+      const opt = opts.backends?.find((x) => x.id === b);
+      if (opt && !opt.ready) {
+        skipped.push({ backend: b, reason: opt.reason ?? 'Not signed in' });
+        return false;
+      }
+      return true;
+    });
+    if (!readyTargets.length) {
+      throw new DriveError(412, 'No other model families are signed in for a cross-model council.');
+    }
+    const launched = await Promise.allSettled(
+      readyTargets.map(async (targetBackend) => {
+        const resReview = await reviews.startReview({
+          sourceId: id,
+          targetBackend,
+          clientId: `${clientId.slice(0, 48)}-${targetBackend}`,
+          by,
+          titlePrefix: 'Council',
+        });
+        const meta = driver.meta(resReview.id);
+        return {
+          sessionId: resReview.id,
+          backend: targetBackend,
+          title: meta?.title ?? `Council (${targetBackend})`,
+        } satisfies CouncilMemberResult;
+      }),
+    );
+    for (let i = 0; i < launched.length; i++) {
+      const outcome = launched[i];
+      if (outcome.status === 'fulfilled') auditors.push(outcome.value);
+      else skipped.push({ backend: readyTargets[i], reason: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason) });
+    }
+    if (!auditors.length) {
+      throw new DriveError(409, skipped[0]?.reason ?? 'Could not start any council auditors');
+    }
+    scheduleList(0);
+    const payload: CouncilLaunchResult = { ok: true, sourceSessionId: id, auditors, ...(skipped.length ? { skipped } : {}) };
+    return json(res, payload);
+  }
+  if (action === 'review') {
+    const clientId = clientIdOf(body);
+    if (!clientId) throw new DriveError(400, 'Invalid client id');
+    const backend = backendParamOf(body);
+    if (!backend) throw new DriveError(400, 'Pick a model family for the second opinion');
+    const profile = body?.profile === undefined ? undefined : backend === 'claude' ? profileOf(body) : body.profile === MAIN ? undefined : (() => { throw new DriveError(400, 'Only Claude Code supports named profiles'); })();
+    const turn =
+      body?.turn === undefined || body?.turn === null
+        ? undefined
+        : typeof body.turn === 'number' && Number.isInteger(body.turn) && body.turn >= 0
+          ? body.turn
+          : (() => {
+              throw new DriveError(400, 'Invalid checkpoint turn');
+            })();
+    const result = await reviews.startReview({ sourceId: id, targetBackend: backend, turn, profile, clientId, by });
+    scheduleList(0);
+    return json(res, result);
+  }
+  if (action === 'forward-review') {
+    const clientId = clientIdOf(body);
+    if (!clientId) throw new DriveError(400, 'Invalid client id');
+    const expectedTargetId = typeof body?.expectedTargetId === 'string' ? body.expectedTargetId.trim() : '';
+    const expectedReplyDigest = typeof body?.expectedReplyDigest === 'string' ? body.expectedReplyDigest.trim() : '';
+    const allowResume = body?.allowResume === true;
+    const result = await reviews.forwardReview({
+      auditorId: id,
+      expectedTargetId,
+      expectedReplyDigest,
+      allowResume,
+      clientId,
+      by,
+    });
+    scheduleList(0);
+    return json(res, result);
+  }
+  if (action === 'messages') {
+    await driver.send(id, String(body.text ?? ''), by, clientIdOf(body), attachmentsOf(body.attachments));
+    return json(res, { ok: true });
+  }
+  if (action === 'settings') {
+    await driver.configure(id, settingsOf(body), by);
+    return json(res, { ok: true });
+  }
+  if (action === 'interrupt') {
+    await driver.interrupt(id, by);
+    return json(res, { ok: true });
+  }
+  if (action === 'archive') {
+    // Hidden or shown again; it changes nothing but Superspace's list.
+    if (!driver.has(id)) throw new DriveError(404, 'Not found');
+    if (typeof body.archived !== 'boolean') throw new DriveError(400, 'Say whether to archive');
+    await archive.set(id, body.archived, by);
+    scheduleList(0);
+    return json(res, { ok: true });
+  }
+  if (action === 'title') {
+    const title = typeof body.title === 'string' ? body.title.replace(/\s+/g, ' ').trim().slice(0, 160) : '';
+    if (!title) throw new DriveError(400, 'Write a title');
+    await driver.rename(id, title, by);
+    scheduleList(0);
+    return json(res, { ok: true });
+  }
+  if (action === 'lost/dismiss') {
+    await driver.dismissLost(id, by);
+    return json(res, { ok: true });
+  }
+  if (action === 'delete') {
+    // Superspace's own record only; the transcript (and so the conversation) stays.
+    await driver.remove(id, by);
+    scheduleList(0);
+    return json(res, { ok: true });
+  }
+  if (action === 'stop') {
+    await driver.stop(id, by);
+    return json(res, { ok: true });
+  }
+  if (parts[3] === 'checkpoints' && parts.length === 6 && parts[5] === 'revert') {
+    const cwd = driver.meta(id)?.cwd;
+    if (!cwd || !existsSync(cwd)) throw new DriveError(404, 'Session folder not found');
+    const rawTurn = parts[4] ?? '';
+    if (!/^[1-9]\d{0,6}$/.test(rawTurn)) throw new DriveError(400, 'Invalid checkpoint turn');
+    await driver.flushCheckpoints(id);
+    const targetRepo = await findRepo(cwd);
+    if (!targetRepo) throw new DriveError(400, 'That folder is not a git repository');
+    const targetRoot = realpathSync(targetRepo.root);
+    const result = await withCheckoutReservation(targetRoot, async () => {
+      for (const sid of driver.ids()) {
+        if (!(await driver.isBusy(sid))) continue;
+        const scwd = driver.meta(sid)?.cwd;
+        if (!scwd) continue;
+        const otherRepo = sid === id ? targetRepo : await findRepo(scwd).catch(() => undefined);
+        if (otherRepo && realpathSync(otherRepo.root) === targetRoot) {
+          throw new DriveError(409, 'Wait for active sessions in this checkout to finish their turn before reverting.');
+        }
+      }
+      return restoreCheckpoint(cwd, id, Number(rawTurn));
+    });
+    oplog('checkpoint-reverted', { session: id, turn: result.revertedToTurn, oid: result.revertedToOid, by });
+    return json(res, result);
+  }
+  if (action === 'commit') {
+    const cwd = driver.meta(id)?.cwd;
+    if (!cwd || !existsSync(cwd)) throw new DriveError(404, 'Session folder not found');
+    const expectedState = typeof body.expectedState === 'string' ? body.expectedState.trim() : '';
+    if (!/^[0-9a-f]{20}$/.test(expectedState)) {
+      throw new DriveError(400, 'Refresh changes before committing (missing snapshot token).');
+    }
+    await driver.flushCheckpoints(id);
+    const targetRepo = await findRepo(cwd);
+    if (!targetRepo) throw new DriveError(400, 'That folder is not a git repository');
+    const targetRoot = realpathSync(targetRepo.root);
+    const result = await withCheckoutReservation(targetRoot, async () => {
+      for (const sid of driver.ids()) {
+        if (!(await driver.isBusy(sid))) continue;
+        const scwd = driver.meta(sid)?.cwd;
+        if (!scwd) continue;
+        const otherRepo = sid === id ? targetRepo : await findRepo(scwd).catch(() => undefined);
+        if (otherRepo && realpathSync(otherRepo.root) === targetRoot) {
+          throw new DriveError(409, 'Wait for active sessions in this checkout to finish their turn before committing.');
+        }
+      }
+      return commitChanges(cwd, {
+        message: typeof body.message === 'string' ? body.message : '',
+        expectedBranch: typeof body.expectedBranch === 'string' ? body.expectedBranch : undefined,
+        expectedState,
+      });
+    });
+    oplog('changes-committed', { session: id, oid: result.oid, branch: result.branch, files: result.filesCommitted, by });
+    return json(res, result);
+  }
+  if (action === 'finish') {
+    const cwd = driver.meta(id)?.cwd;
+    if (!cwd || !existsSync(cwd)) throw new DriveError(404, 'Session folder not found');
+    const expectedBaseBranch = typeof body.expectedBaseBranch === 'string' ? body.expectedBaseBranch.trim() : '';
+    const expectedBaseOid = typeof body.expectedBaseOid === 'string' ? body.expectedBaseOid.trim() : '';
+    const expectedSourceOid = typeof body.expectedSourceOid === 'string' ? body.expectedSourceOid.trim() : '';
+    const confirmTarget = typeof body.confirmTarget === 'string' ? body.confirmTarget.trim() : '';
+    if (!expectedBaseBranch || !expectedBaseOid || !expectedSourceOid || !confirmTarget) {
+      throw new DriveError(400, 'Missing required landing confirmation parameters');
+    }
+    await driver.flushCheckpoints(id);
+    const sourceRepo = await findRepo(cwd);
+    if (!sourceRepo) throw new DriveError(400, 'That folder is not a git repository');
+    const main = await resolveMainCheckout(sourceRepo);
+    if (!main) throw new DriveError(400, 'This session is not running in a linked git worktree');
+    const sourceRoot = realpathSync(sourceRepo.root);
+    // Atomically reserve both mainRoot and sourceRoot (deduplicating nested managed worktrees
+    // while also locking external linked worktrees outside mainRoot).
+    const result = await withCheckoutReservations([main.mainRoot, sourceRoot], () =>
+      finishFastForward(
+        cwd,
+        { expectedBaseBranch, expectedBaseOid, expectedSourceOid, confirmTarget },
+        (mainRoot, sourceRoot) => findBusyFinishCheckout(id, mainRoot, sourceRoot),
+      ),
+    );
+    oplog('worktree-finished', {
+      session: id,
+      sourceBranch: result.sourceBranch,
+      baseBranch: result.baseBranch,
+      oid: result.landedOid,
+      commits: result.commitsLanded,
+      by,
+    });
+    return json(res, result);
+  }
+  if (parts[3] === 'requests' && parts.length === 5) {
+    const a = body.answer;
+    let answer: Answer;
+    if (a?.behavior === 'allow') {
+      if (a.mode !== undefined && !PERMISSION_MODES.includes(a.mode)) throw new DriveError(400, 'Unknown permission mode');
+      if (a.remember !== undefined && a.remember !== 'session' && a.remember !== 'always') throw new DriveError(400, 'Invalid answer');
+      answer = { behavior: 'allow', remember: a.remember, mode: a.mode };
+    }
+    else if (a?.behavior === 'deny') answer = { behavior: 'deny', message: typeof a.message === 'string' ? a.message.slice(0, 2000) : undefined, ...(a.cancel === true ? { cancel: true } : {}) };
+    else if (a?.behavior === 'answer' && a.answers && typeof a.answers === 'object') {
+      const answers: Record<string, string> = {};
+      for (const [q, v] of Object.entries(a.answers)) if (typeof v === 'string') answers[q] = v.slice(0, 4000);
+      answer = { behavior: 'answer', answers };
+    } else throw new DriveError(400, 'Invalid answer');
+    const expectedRevision = typeof body.expectedRevision === 'string' && body.expectedRevision.trim() ? body.expectedRevision.trim() : undefined;
+    const outcome = await driver.answer(id, parts[4], answer, by, { expectedRevision });
+    return json(res, { ok: true, confirmed: outcome.confirmed }, outcome.confirmed ? 200 : 202);
+  }
+  throw new DriveError(404, 'Not found');
+}
+
+async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
+  if (req.method === 'POST') {
+    if (!ready) {
+      res.setHeader('Retry-After', '1');
+      return json(res, { error: 'Superspace is starting; try again in a moment' }, 503);
+    }
+    try {
+      return await handlePost(req, res, parts);
+    } catch (err) {
+      if (
+        err instanceof DriveError ||
+        err instanceof CheckpointError ||
+        err instanceof WorktreeError ||
+        err instanceof CheckoutBusyError ||
+        err instanceof FilePreviewError
+      ) {
+        return json(res, { error: err.message }, err.status);
+      }
+      throw err;
+    }
+  }
+  if (req.method === 'DELETE' && parts[1] === 'terminals' && parts.length === 3) {
+    try {
+      assertWriteAuth(req);
+      const termId = decodeURIComponent(parts[2] ?? '');
+      if (!/^term[_-][\w-]{4,48}$/.test(termId)) return notFound(res);
+      const closed = terminals.close(termId);
+      if (!closed) return notFound(res);
+      return json(res, { ok: true });
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  const isFileRoute = req.method === 'HEAD' && parts[1] === 'sessions' && parts.length === 4 && parts[3] === 'file';
+  if (req.method !== 'GET' && !isFileRoute) return json(res, { error: 'Method not allowed' }, 405);
+
+  if (parts[1] === 'health' && parts.length === 2) return json(res, await health());
+  // Which code is running, for tools/service.ts status.
+  if (parts[1] === 'version' && parts.length === 2) return json(res, { commit: COMMIT, protocol: RUNNER_PROTOCOL });
+  if (parts[1] === 'previews' && parts.length === 2) {
+    if (!previewProxy || !previewReady) {
+      return json(res, { enabled: false, ports: [] });
+    }
+    await refreshList();
+    const sessions = (JSON.parse(listJson) as SessionSummary[]).map((s) => ({
+      id: s.id,
+      title: s.title,
+      cwd: s.cwd,
+    }));
+    const ctx = contextOf(req);
+    return json(
+      res,
+      await previewProxy.status(ctx.via, req.headers.host ?? '', sessions, {
+        callerDeviceId: ctx.device?.id,
+        includeResetToken: false,
+      }),
+    );
+  }
+  if (parts[1] === 'terminals' && parts.length === 2) {
+    const sid = url.searchParams.get('sessionId') ?? undefined;
+    return json(res, { terminals: terminals.list(sid) });
+  }
+  if (parts[1] === 'terminals' && parts.length === 4 && parts[3] === 'stream') {
+    const termId = parts[2] ?? '';
+    if (!/^term[_-][\w-]{4,48}$/.test(termId)) return notFound(res);
+    const rawSince = Number(url.searchParams.get('sinceSeq') ?? '0');
+    const sinceSeq = Number.isInteger(rawSince) && rawSince >= 0 ? rawSince : 0;
+    const snap = terminals.readSince(termId, sinceSeq);
+    if (!snap) return notFound(res);
+    sseHeaders(res);
+    let closed = false;
+    const onOutput = (id: string, chunk: { seq: number; data: string }) => {
+      if (closed || id !== termId) return;
+      const ev: TerminalStreamEvent = { type: 'output', chunk };
+      send(res, 'terminal', JSON.stringify(ev));
+    };
+    const onExit = (id: string, info: { code: number | null; signal: string | null }) => {
+      if (closed || id !== termId) return;
+      const ev: TerminalStreamEvent = { type: 'exit', code: info.code, signal: info.signal };
+      send(res, 'terminal', JSON.stringify(ev));
+    };
+    const keepAlive = setInterval(() => {
+      if (!closed) send(res, 'ping', '{}');
+    }, 15_000);
+    res.on('close', () => {
+      closed = true;
+      clearInterval(keepAlive);
+      terminals.off('output', onOutput);
+      terminals.off('exit', onExit);
+    });
+    terminals.on('output', onOutput);
+    terminals.on('exit', onExit);
+    const snapEv: TerminalStreamEvent = {
+      type: 'snapshot',
+      info: snap.info,
+      chunks: snap.chunks,
+      ...(snap.truncated ? { truncated: true } : {}),
+    };
+    send(res, 'terminal', JSON.stringify(snapEv));
+    return;
+  }
+  if (parts[1] === 'workspace' && parts.length === 2) {
+    const spaceId = url.searchParams.get('space') ?? undefined;
+    if (spaceId && !/^[\w-]{1,64}$/.test(spaceId)) return notFound(res);
+    return json(res, { ...workspaces.getState(spaceId), presets: WORKSPACE_PRESETS });
+  }
+  if (parts[1] === 'widgets' && parts.length === 2) {
+    await refreshList();
+    const spaceId = url.searchParams.get('space') ?? undefined;
+    if (spaceId && !/^[\w-]{1,64}$/.test(spaceId)) return notFound(res);
+    const list = widgets.listWidgets(spaceId);
+    const sessions = JSON.parse(listJson) as SessionSummary[];
+    const missionSnap = missions.snapshot(spaceId);
+    const quota = quotaTracker.snapshot();
+    const ctx = contextOf(req);
+    const previews =
+      previewProxy && previewReady
+        ? await previewProxy
+            .status(
+              ctx.via,
+              req.headers.host ?? '',
+              sessions.map((s) => ({ id: s.id, title: s.title, cwd: s.cwd })),
+              { callerDeviceId: ctx.device?.id, includeResetToken: false },
+            )
+            .catch(() => undefined)
+        : undefined;
+    const projections: Record<string, ReturnType<typeof buildWidgetProjection>> = {};
+    for (const w of list) {
+      if (w.enabled) {
+        projections[w.id] = buildWidgetProjection(w.scopes, {
+          sessions,
+          missions: missionSnap,
+          quota,
+          previews,
+        });
+      }
+    }
+    return json(res, {
+      widgets: list,
+      projections,
+      templates: BUILTIN_WIDGET_TEMPLATES.map(({ id, name, description, scopes }) => ({ id, name, description, scopes })),
+    });
+  }
+  if (parts[1] === 'transcribe' && parts[2] === 'status' && parts.length === 3) {
+    return json(res, getTranscribeStatus());
+  }
+  if (parts[1] === 'push' && parts[2] === 'status' && parts.length === 3) {
+    const endpoint = url.searchParams.get('endpoint') ?? '';
+    return json(res, {
+      publicKey: push.publicKey(),
+      count: push.subscriptionCount(),
+      subscribed: endpoint ? push.hasEndpoint(endpoint) : false,
+    });
+  }
+  if (parts[1] === 'missions' && parts.length === 2) {
+    await refreshList();
+    const spaceId = url.searchParams.get('space') ?? undefined;
+    if (spaceId && !/^[\w-]{1,64}$/.test(spaceId)) return notFound(res);
+    const sessions = JSON.parse(listJson) as SessionSummary[];
+    missions.evaluateStalls({
+      sessions: sessions.map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        lastActivity: s.lastActivity,
+        waitingFor: s.waitingFor,
+        attention: s.attention,
+        parent: s.parent,
+        error: s.error,
+      })),
+      blockedMail: messaging.blockedMailSignals(),
+    });
+    return json(res, missions.snapshot(spaceId));
+  }
+  if (parts[1] === 'threads' && parts.length === 4 && parts[3] === 'segments') {
+    const id = parts[2];
+    if (!id || !SESSION_ID.test(id)) return notFound(res);
+    const state = threadSwitch.getState(id);
+    if (!state) return notFound(res);
+    return json(res, state);
+  }
+  if (parts[1] === 'worktrees' && parts.length === 2) {
+    await refreshList();
+    const sessions = JSON.parse(listJson) as SessionSummary[];
+    // Only probe historical Claude folders that actually have a `.superspace` directory so a
+    // headless LaunchAgent never triggers macOS TCC `open()` prompts on unrelated external volumes.
+    const foldersWithSuperspace = (await knownFolders()).filter((p) => existsSync(join(p, '.superspace')));
+    const repoRoots = [
+      ...foldersWithSuperspace,
+      ...sessions.flatMap((s) => [s.project.path, s.cwd].filter(Boolean)),
+      ...driver.worktrees().map((w) => w.origin),
+    ];
+    return json(res, { worktrees: await listWorktrees(repoRoots, sessions) });
+  }
+  if (parts[1] === 'whoami' && parts.length === 2) {
+    const ctx = contextOf(req);
+    const rawUser = (() => {
+      try {
+        return userInfo().username;
+      } catch {
+        return '';
+      }
+    })();
+    const owner = rawUser ? rawUser.charAt(0).toUpperCase() + rawUser.slice(1) : 'Workspace';
+    return json(res, { via: ctx.via, device: ctx.device?.name, owner });
+  }
+  if (parts[1] === 'options' && parts.length === 2) {
+    await refreshList();
+    return json(res, await startOptions(url.searchParams.get('cwd') ?? undefined));
+  }
+  // Paths in a folder a new session may start in, for @-mentions.
+  if (parts[1] === 'files' && parts.length === 2) {
+    const cwd = url.searchParams.get('cwd') ?? '';
+    if (!(await knownFolders()).includes(cwd)) return notFound(res);
+    return json(res, await findFiles(cwd, url.searchParams.get('q') ?? ''));
+  }
+
+  if (parts[1] === 'sessions' && parts.length === 2) {
+    await refreshList();
+    return json(res, JSON.parse(listJson));
+  }
+  if (parts[1] === 'quota' && parts.length === 2) {
+    await attached;
+    // Refresh latest live runner quota observations + 60s-cached official `agy usage --json`.
+    for (const id of driver.ids()) {
+      observeSessionQuota(driver.meta(id), driver.live(id)?.quota);
+    }
+    await quotaTracker.refreshAgy(() => readAgyUsageCached(false, 60_000).then((r) => r.quota)).catch(() => {});
+    return json(res, quotaTracker.snapshot());
+  }
+  if (parts[1] === 'spaces' && parts.length === 2) {
+    await refreshList();
+    const spaceId = url.searchParams.get('space') || DEFAULT_SPACE_ID;
+    if (!/^[\w-]{1,40}$/.test(spaceId)) return notFound(res);
+    const rawOffset = url.searchParams.get('offset');
+    const rawLimit = url.searchParams.get('limit');
+    const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : undefined;
+    const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : undefined;
+    try {
+      return json(res, spaces.snapshot(spaceId, JSON.parse(listJson) as SessionSummary[], { offset, limit }));
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  // Conversations Oskar may import, read only now that he's picking one.
+  if (parts[1] === 'conversations' && parts.length === 2) {
+    await attached;
+    return json(res, await conversations.list((url.searchParams.get('q') ?? '').slice(0, 200), (id) => driver.has(id), importedCopies()));
+  }
+  if (parts[1] === 'events' && parts.length === 2) {
+    const keepAlive = setInterval(() => send(res, 'ping', '{}'), 15_000);
+    res.on('close', () => {
+      clearInterval(keepAlive);
+      listClients.delete(res);
+    });
+    sseHeaders(res);
+    await refreshList();
+    // The whole list first, then (from the same moment) only what changes.
+    if (!res.closed) {
+      send(res, 'sessions', listJson);
+      listClients.add(res);
+    }
+    return;
+  }
+  const id = parts[2];
+  if (parts[1] !== 'sessions' || !id || !SESSION_ID.test(id)) return notFound(res);
+
+  if (parts[3] === 'stream' && parts.length === 4) return openStream(id, req, res);
+  if (parts[3] === 'live' && parts.length === 4 && driver.has(id)) return json(res, liveOf(id));
+  if (parts[3] === 'goal' && parts.length === 4 && driver.has(id)) {
+    return json(res, { goal: goals.latestGoalForSession(id) ?? null });
+  }
+  if (parts[3] === 'review-info' && parts.length === 4 && driver.has(id)) {
+    const meta = driver.meta(id);
+    if (!meta?.reviewOf) return notFound(res);
+    const { reply } = driver.lastTurn(id);
+    const trimmed = reply?.trim() ?? '';
+    const targetId = meta.reviewOf;
+    const targetMeta = driver.meta(targetId);
+    const targetLive = targetMeta ? driver.live(targetId) : undefined;
+    const auditorLive = driver.live(id);
+    return json(res, {
+      reviewOf: targetId,
+      replyDigest: trimmed ? digestReviewReply(trimmed) : undefined,
+      replyPreview: trimmed ? (trimmed.length > 600 ? `${trimmed.slice(0, 599)}…` : trimmed) : undefined,
+      replyChars: trimmed.length,
+      auditorPhase: auditorLive?.phase ?? 'exited',
+      targetExists: Boolean(targetMeta),
+      targetArchived: archive.has(targetId),
+      targetTitle: targetMeta?.title || targetMeta?.firstPrompt || 'Original session',
+      targetPhase: targetLive?.phase ?? 'exited',
+      targetPendingCount: targetLive?.pending.length ?? 0,
+    });
+  }
+  // For the composer of a session Superspace drives: its commands (merged with local skills/commands) and folder files.
+  if (parts[3] === 'commands' && parts.length === 4 && driver.has(id)) {
+    const localCommands = await discoverLocalCommands(driver.meta(id)?.cwd).catch(() => []);
+    return json(res, mergeCommands(driver.commands(id), localCommands));
+  }
+  if (parts[3] === 'files' && parts.length === 4 && driver.has(id)) return json(res, await findFiles(driver.meta(id)!.cwd, url.searchParams.get('q') ?? ''));
+
+  if (parts[3] === 'earlier' && parts.length === 4) {
+    const stream = streams.get(url.searchParams.get('stream') ?? '');
+    const cursor = url.searchParams.get('cursor');
+    if (!stream || !cursor || stream.sessionId !== id) return notFound(res);
+    return json(res, await stream.transcript.earlier(cursor));
+  }
+
+  // Workspace file preview (hardened O_NOFOLLOW_ANY handle-bound reads; HTML/SVG/Mermaid/code only via ?meta=1 JSON).
+  if (parts[3] === 'file' && parts.length === 4 && driver.has(id)) {
+    const cwd = driver.meta(id)?.cwd;
+    if (!cwd || !existsSync(cwd)) return notFound(res);
+    const relPath = url.searchParams.get('path') ?? '';
+    const fileGuarded = [...GUARDED, ...listProfiles().map((p) => p.dir)];
+    try {
+      if (url.searchParams.get('meta') === '1') {
+        if (req.method !== 'GET') return json(res, { error: 'Method not allowed' }, 405);
+        return json(res, await readFilePreviewMeta(cwd, relPath, fileGuarded));
+      }
+      await streamFilePreview(req, res, cwd, relPath, fileGuarded);
+      return;
+    } catch (err) {
+      if (err instanceof FilePreviewError) {
+        if (req.method === 'HEAD') {
+          res.writeHead(err.status).end();
+          return;
+        }
+        return json(res, { error: err.message }, err.status);
+      }
+      throw err;
+    }
+  }
+  // An image from the session's transcript (an image Oskar sent, or a tool's screenshot).
+  if (parts[3] === 'images' && parts.length === 5 && IMAGE_KEY.test(parts[4])) {
+    const path = await transcriptOf(id);
+    const image = path && existsSync(path) ? await imageFrom(path, parts[4]).catch(() => undefined) : undefined;
+    if (!image) return notFound(res);
+    // Immutable: a record's image never changes. The CSP keeps an image from ever running as a page.
+    res.writeHead(200, { 'content-type': image.type, 'cache-control': 'private, max-age=31536000, immutable', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'", 'x-content-type-options': 'nosniff' });
+    return void res.end(image.data);
+  }
+  // Uncommitted changes in the session's folder (read-only git, with optional ?file= on-demand load).
+  if (parts[3] === 'changes' && parts.length === 4) {
+    const cwd = driver.meta(id)?.cwd;
+    if (!cwd || !existsSync(cwd)) return notFound(res);
+    const file = url.searchParams.get('file') ?? undefined;
+    return json(res, await changesIn(cwd, file ? { file } : undefined));
+  }
+  // Worktree cumulative branch diff (`mergeBase..HEAD`) against local base branch.
+  if (parts[3] === 'branch' && parts.length === 4) {
+    const meta = driver.meta(id);
+    const cwd = meta?.cwd;
+    if (!cwd || !existsSync(cwd)) return notFound(res);
+    const baseBranch = url.searchParams.get('base') ?? undefined;
+    const file = url.searchParams.get('file') ?? undefined;
+    return json(
+      res,
+      await branchDiffIn(cwd, {
+        ...(baseBranch ? { baseBranch } : {}),
+        ...(meta?.baseBranch ? { storedBaseBranch: meta.baseBranch } : {}),
+        ...(file ? { file } : {}),
+      }),
+    );
+  }
+  // Read-only dry-run preview for fast-forward landing a worktree branch into its local base branch.
+  if (parts[3] === 'finish' && parts.length === 5 && parts[4] === 'preview') {
+    const meta = driver.meta(id);
+    const cwd = meta?.cwd;
+    if (!cwd || !existsSync(cwd)) return notFound(res);
+    const baseBranch = url.searchParams.get('base') ?? undefined;
+    return json(
+      res,
+      await finishPreviewIn(cwd, {
+        ...(baseBranch ? { baseBranch } : {}),
+        ...(meta?.baseBranch ? { storedBaseBranch: meta.baseBranch } : {}),
+        findBusyCheckout: (mainRoot, sourceRoot) => findBusyFinishCheckout(id, mainRoot, sourceRoot),
+      }),
+    );
+  }
+  // Per-turn hidden-ref git checkpoints and incremental turn diffs.
+  if (parts[3] === 'checkpoints' && parts.length === 4) {
+    const cwd = driver.meta(id)?.cwd;
+    if (!cwd || !existsSync(cwd)) return notFound(res);
+    await driver.flushCheckpoints(id);
+    try {
+      return json(res, await listCheckpoints(cwd, id));
+    } catch (err) {
+      if (err instanceof CheckpointError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  if (parts[3] === 'checkpoints' && parts.length === 6 && parts[5] === 'diff') {
+    const cwd = driver.meta(id)?.cwd;
+    if (!cwd || !existsSync(cwd)) return notFound(res);
+    const rawTurn = parts[4] ?? '';
+    if (!/^[1-9]\d{0,6}$/.test(rawTurn)) return json(res, { error: 'Invalid checkpoint turn' }, 400);
+    const file = url.searchParams.get('file') ?? undefined;
+    try {
+      return json(res, await checkpointDiff(cwd, id, Number(rawTurn), file ? { file } : undefined));
+    } catch (err) {
+      if (err instanceof CheckpointError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  if (parts[3] === 'subagents' && parts.length === 5 && SESSION_ID.test(parts[4])) {
+    const path = await transcriptOf(id);
+    const file = path && (await subagentFile(path, parts[4], url.searchParams.get('agent')));
+    if (!file) return notFound(res);
+    try {
+      return json(res, await new Transcript(file, { pageSize: 5000, sidechain: true }).load());
+    } catch {
+      return notFound(res);
+    }
+  }
+  return notFound(res);
+}
+
+let vite: import('vite').ViteDevServer | undefined;
+
+function parentFrameSrcFor(req: IncomingMessage): string {
+  const ctx = contexts.get(req);
+  if (!ctx || !previewProxy) return "'none'";
+  if (ctx.via === 'local') {
+    const port = previewProxy.localPort ?? PREVIEW_LOCAL_PORT;
+    return port ? `http://*.localhost:${port}` : "'none'";
+  }
+  const dnsHost = ctx.origin.replace(/^https:\/\//, '').split(':')[0];
+  const servePort = previewProxy.serveProxyPort ?? PREVIEW_SERVE_PORT;
+  return dnsHost && servePort ? `https://${dnsHost}:${PREVIEW_PUBLIC_PORT}` : "'none'";
+}
+
+function handle(req: IncomingMessage, res: ServerResponse): void {
+  // Admission is by network identity, not a cookie: never let another page frame this one,
+  // and pin `frame-src` strictly to Superspace's separate-origin preview proxy so interactive
+  // `srcdoc` artifacts can never exfiltrate data via `location.replace("https://...")`.
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy', `frame-ancestors 'none'; frame-src ${parentFrameSrcFor(req)}`);
+  const url = new URL(req.url ?? '/', 'http://superspace');
+  if (url.pathname.startsWith('/api/')) {
+    handleApi(req, res, url).catch(() => {
+      if (!res.headersSent) json(res, { error: 'internal error' }, 500);
+      else res.end();
+    });
+    return;
+  }
+  if (vite) vite.middlewares(req, res);
+  else void serveStatic(url.pathname, res);
+}
+
+function refuse(res: ServerResponse, status: number, message: string): void {
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }).end(message);
+}
+
+// Local use on this Mac: http://localhost:PORT. Never counts as one of Oskar's remote devices.
+const server = createServer((req, res) => {
+  // Reject other origins' pages reaching us through DNS rebinding.
+  if (!ALLOWED_HOSTS.has(req.headers.host ?? '')) return refuse(res, 403, 'Forbidden');
+  contexts.set(req, { via: 'local', origin: `http://${req.headers.host}`, by: 'this Mac (local)' });
+  handle(req, res);
+});
+
+// Remote use: Tailscale Serve → this socket. Only Oskar's own devices get through.
+const serveServer = createServer((req, res) => {
+  // Every refusal is written to the host log (who and why, never what was asked for).
+  let ip: string | undefined;
+  const turnAway = (status: number, message: string, why = message) => {
+    oplogThrottled('remote-refused', `${why}|${ip}`, { status, reason: why, peer: ip });
+    refuse(res, status, message);
+  };
+  void (async () => {
+    const self = await tailnet.self();
+    if (!self) return turnAway(503, 'Tailscale is not running on the host.');
+    const expectedHost = SERVE_PUBLIC_PORT ? `${self.dnsName}:${SERVE_PUBLIC_PORT}` : self.dnsName;
+    if (req.headers.host !== expectedHost) return turnAway(403, 'Forbidden', 'unexpected host name');
+    // Serve names the tailnet user it saw; it must be the owner (defense in depth).
+    if (req.headers['tailscale-user-login'] !== self.owner) return turnAway(403, 'Only the host owner’s devices can connect.', 'not the owner’s login');
+    ip = forwardedClient(req.headers['x-forwarded-for']);
+    if (!ip) return turnAway(403, 'Forbidden', 'no client address');
+    const answer = await tailnet.lookup(ip);
+    if ('unavailable' in answer) return turnAway(503, 'Could not check this device with Tailscale. Try again.');
+    if ('refused' in answer) return turnAway(403, answer.refused);
+    const device = answer.device;
+    contexts.set(req, { via: 'tailnet', device, origin: `https://${expectedHost}`, by: `${device.name} (${device.id})` });
+    handle(req, res);
+  })().catch((err) => {
+    oplog('remote-error', { error: errorCode(err) });
+    refuse(res, 500, 'Internal error');
+  });
+});
+
+/** True if another process is serving on the socket path. */
+function socketInUse(path: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = connect(path);
+    s.once('connect', () => {
+      s.destroy();
+      resolve(true);
+    });
+    s.once('error', () => resolve(false));
+  });
+}
+
+async function listenServeSocket(): Promise<void> {
+  if (SERVE_SOCKET === 'off') return;
+  // macOS Tailscale.app runs inside a sandboxed System Extension that cannot dial unix: sockets,
+  // so SUPERSPACE_SERVE_SOCKET=tcp:<port> binds serveServer strictly to 127.0.0.1:<port>.
+  const tcp = /^tcp:(\d+)$/.exec(SERVE_SOCKET);
+  if (tcp) {
+    const servePort = Number(tcp[1]);
+    if (!Number.isInteger(servePort) || servePort < 1024 || servePort > 65535 || servePort === PORT) {
+      throw new Error(`Invalid Tailscale Serve loopback port: ${SERVE_SOCKET}`);
+    }
+    await new Promise<void>((resolve, reject) => {
+      serveServer.once('error', reject);
+      serveServer.listen(servePort, HOST, () => resolve());
+    });
+    return;
+  }
+  await mkdir(dirname(SERVE_SOCKET), { recursive: true, mode: 0o700 });
+  await chmod(dirname(SERVE_SOCKET), 0o700);
+  // Never take over a socket another host is serving on.
+  if (await socketInUse(SERVE_SOCKET)) throw new Error(`another Superspace host is already serving on ${SERVE_SOCKET}`);
+  await rm(SERVE_SOCKET, { force: true });
+  await new Promise<void>((resolve, reject) => {
+    serveServer.once('error', reject);
+    serveServer.listen(SERVE_SOCKET, () => resolve());
+  });
+  // Owner only: Tailscale (root) and this user can connect, nobody else.
+  await chmod(SERVE_SOCKET, 0o600);
+}
+
+if (DEV) {
+  vite = await (await import('vite')).createServer({ configFile: join(ROOT, 'vite.config.ts'), server: { middlewareMode: true, hmr: { server } }, appType: 'spa' });
+}
+
+// As a service, keep this Mac from idle-sleeping while the host runs. The assertion ends
+// with this process; the Mac's sleep settings are not changed.
+if (process.env.SUPERSPACE_KEEP_AWAKE === '1' && process.platform === 'darwin') {
+  spawn('/usr/bin/caffeinate', ['-i', '-s', '-w', String(process.pid)], { stdio: 'ignore' }).unref();
+}
+
+// ---- Health -------------------------------------------------------------------------------
+
+const STARTED_AT = Date.now();
+let claudeVersionNow: string | undefined;
+let versionChecked = false;
+let versionCheck: Promise<void> | undefined;
+let versionCheckedAt = 0;
+
+/**
+ * Asks `claude --version`; the first answer, and any change (Claude Code updated itself), go
+ * to the host log. One at a time: callers meanwhile share the check in progress.
+ */
+function checkClaudeVersion(): Promise<void> {
+  versionCheck ??= (async () => {
+    const version = await claudeVersion(CLAUDE_BIN);
+    if (!versionChecked || version !== claudeVersionNow) oplog(versionChecked ? 'claude-version-changed' : 'claude-version', { version: version ?? 'unavailable', was: claudeVersionNow });
+    versionChecked = true;
+    versionCheckedAt = Date.now();
+    claudeVersionNow = version;
+  })().finally(() => (versionCheck = undefined));
+  return versionCheck;
+}
+setInterval(() => void checkClaudeVersion(), 10 * 60_000).unref();
+
+/**
+ * What Oskar (or a monitor) needs to tell whether the host can do its job: the `claude` it
+ * runs, which profiles are logged in, remote access, disk space and its own sessions. Nothing
+ * from any session. `problems` says in plain words what's wrong, if anything.
+ */
+async function health() {
+  // claude couldn't be run when last asked: ask again now (at most every 10 s) rather than in 10 minutes.
+  if (!claudeVersionNow && (versionCheck || Date.now() - versionCheckedAt > 10_000)) await checkClaudeVersion();
+  const [profiles, disk, codexVer, codexAuth, agyVer, agyAuth] = await Promise.all([
+    profileAuth.options(),
+    diskSpace(STATE_DIR),
+    codexVersion(CODEX_BIN),
+    codexAuthStatus(),
+    agyVersion(AGY_BIN),
+    agyAuthStatus(),
+  ]);
+  const problems: string[] = [];
+  if (!claudeVersionNow) problems.push('claude can’t be run');
+  if (sessionsLoadFailed) problems.push('Superspace couldn’t load its own sessions at start, so some may be missing (host.log has the error)');
+  if (messaging.persistError()) problems.push(`Superspace couldn’t save agent mailbox state (${messaging.persistError()})`);
+  for (const p of profiles) if (!p.ready) problems.push(loginProblem(p));
+  const serve = SERVE_SOCKET === 'off' ? 'off' : serveServer.listening ? 'listening' : 'not listening';
+  if (serve === 'not listening') problems.push('The Tailscale Serve socket isn’t open, so other devices can’t reach this host');
+  if (disk && disk.freeBytes < LOW_DISK_BYTES) problems.push(`Low disk space: ${Math.round(disk.freeBytes / 1024 ** 2)} MB free`);
+  const ids = driver.ids();
+  return {
+    ok: problems.length === 0,
+    problems,
+    commit: COMMIT,
+    protocol: RUNNER_PROTOCOL,
+    startedAt: STARTED_AT,
+    ready,
+    claude: { version: claudeVersionNow },
+    codex: { version: codexVer, loggedIn: codexAuth.ok, ...(codexAuth.ok ? {} : { reason: codexAuth.reason }) },
+    antigravity: { version: agyVer, loggedIn: agyAuth.ok, ...(agyAuth.ok ? {} : { reason: agyAuth.reason }) },
+    profiles: profiles.map((p) => ({ name: p.name, loggedIn: p.ready, ...(p.ready ? {} : { reason: p.reason }) })),
+    serve,
+    disk,
+    sessions: { driven: ids.length, running: ids.filter((id) => driver.live(id)?.phase !== 'exited').length },
+    // Made by Superspace's sessions and never removed by it: GET /api/worktrees lists them.
+    worktrees: driver.worktrees().filter((w) => w.exists).length,
+  };
+}
+
+// Re-attach to sessions from earlier runs without holding up the server.
+// Until Superspace's own sessions are attached again (after a restart), changes are answered
+// "starting, try again" rather than "not found", so nothing sent in that window is refused.
+let ready = false;
+let sessionsLoadFailed = false;
+const initDelay = Number(process.env.SUPERSPACE_TEST_INIT_DELAY_MS) || 0; // Tests only: widen the window.
+attached = new Promise((r) => setTimeout(r, initDelay))
+  // The mailbox first, so tool calls replayed from runner logs are heard.
+  .then(() => messaging.load())
+  .then(() => driver.init())
+  .catch((err) => {
+    sessionsLoadFailed = true;
+    oplog('sessions-load-failed', { error: errorCode(err) });
+  })
+  .finally(() => {
+    ready = true;
+    // Only now, with every session loaded, are agents' calls answered and turn ends noticed. If
+    // they didn't load, never: the mailbox would take every session for gone.
+    if (!sessionsLoadFailed) messaging.start();
+  });
+// Until then the list waits (the page says "Loading…"), rather than showing none of them.
+
+server.listen(PORT, HOST, () => {
+  console.log(`Superspace: http://localhost:${PORT}${DEV ? ' (dev)' : ''}`);
+  // Run by hand, the host shows how to pair this Mac's browser; as a service it never logs the key.
+  if (!SERVICE) console.log(`Pair this browser: http://localhost:${PORT}/#pair=${SECRET}`);
+  console.log(`Claude profiles: ${listProfiles().map((p) => p.dir).join(', ')}; Superspace sessions in ${STATE_DIR}`);
+  oplog('host-started', { commit: COMMIT?.slice(0, 12), protocol: RUNNER_PROTOCOL, port: PORT, service: SERVICE });
+  void checkClaudeVersion();
+});
+listenServeSocket().then(
+  () => SERVE_SOCKET !== 'off' && console.log(`Tailscale Serve socket: ${SERVE_SOCKET}`),
+  (err) => {
+    console.error(`Could not open the Tailscale Serve socket: ${err.message}`);
+    // As a service, remote access is the point: fail so launchd restarts and the log shows why.
+    if (SERVICE) process.exit(1);
+  },
+);
+if (previewProxy) {
+  previewProxy.start().then(
+    () => {
+      previewReady = true;
+      console.log(
+        `Preview proxy (separate origin): http://127.0.0.1:${previewProxy.localPort}${
+          previewProxy.serveProxyPort ? ` (Tailscale Serve :${PREVIEW_PUBLIC_PORT} -> 127.0.0.1:${previewProxy.serveProxyPort})` : ''
+        }`,
+      );
+    },
+    (err) => {
+      oplog('preview-proxy-failed', { error: errorCode(err) });
+      console.error(`Could not start separate-origin preview proxy: ${(err as Error).message}`);
+    },
+  );
+  process.on('exit', () => {
+    terminals.closeAll();
+    void previewProxy.close();
+  });
+} else {
+  process.on('exit', () => {
+    terminals.closeAll();
+  });
+}
