@@ -42,7 +42,29 @@ const PLIST_PATH = join(homedir(), 'Library', 'LaunchAgents', `${SERVICE_LABEL}.
 const DEFAULT_STATE_DIR = join(homedir(), 'Library', 'Application Support', 'Superspace');
 const EXPLICIT_STATE_DIR = process.env.SUPERSPACE_STATE_DIR?.trim() || undefined;
 const WINDOW_STATE_FILE = join(EXPLICIT_STATE_DIR || DEFAULT_STATE_DIR, 'desktop-window.json');
+const TARGET_CONFIG_FILE = join(EXPLICIT_STATE_DIR || DEFAULT_STATE_DIR, 'desktop-target.json');
 const SECRET_FORMAT = /^[0-9a-f]{64}$/;
+
+function readSavedTargetUrl() {
+  try {
+    const raw = JSON.parse(readFileSync(TARGET_CONFIG_FILE, 'utf8'));
+    return typeof raw?.url === 'string' && raw.url.trim() ? raw.url.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeSavedTargetUrl(url) {
+  mkdirSync(dirname(TARGET_CONFIG_FILE), { recursive: true, mode: 0o700 });
+  if (!url) {
+    writeFileSync(TARGET_CONFIG_FILE, JSON.stringify({ url: `http://localhost:${DEFAULT_PORT}` }, null, 2) + '\n', {
+      mode: 0o600,
+    });
+    return;
+  }
+  const parsed = parseTargetOrigin(url);
+  writeFileSync(TARGET_CONFIG_FILE, JSON.stringify({ url: parsed.origin }, null, 2) + '\n', { mode: 0o600 });
+}
 
 function parseTargetOrigin(raw) {
   const input = (raw || `http://localhost:${DEFAULT_PORT}`).trim();
@@ -63,7 +85,21 @@ function parseTargetOrigin(raw) {
   return { origin: parsed.origin, isLocal, isDefaultLocal };
 }
 
-const TARGET = parseTargetOrigin(process.env.SUPERSPACE_DESKTOP_URL);
+function resolveInitialTarget() {
+  const envUrl = process.env.SUPERSPACE_DESKTOP_URL?.trim();
+  if (envUrl) return parseTargetOrigin(envUrl);
+  const saved = readSavedTargetUrl();
+  if (saved) {
+    try {
+      return parseTargetOrigin(saved);
+    } catch {
+      // Ignore corrupt saved target and fall back safely to localhost.
+    }
+  }
+  return parseTargetOrigin(undefined);
+}
+
+const TARGET = resolveInitialTarget();
 const OFFLINE_PATH = join(__dirname, 'offline.html');
 const OFFLINE_URL = pathToFileURL(OFFLINE_PATH);
 
@@ -92,6 +128,8 @@ let offlineRetryMs = 2500;
 let showingOffline = false;
 let navInFlight = false;
 let activeNotification = null;
+let loadedHostCommit = null;
+let lastVersionProbeAt = 0;
 
 function isOfflineUrl(raw) {
   try {
@@ -205,6 +243,40 @@ async function verifyLocalHostProof(secret, timeoutMs = 1500) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchHostCommit(timeoutMs = 1200) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${TARGET.origin}/api/version`, { signal: ctrl.signal });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return typeof data?.commit === 'string' && data.commit.trim() ? data.commit.trim() : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkHostUpdateAndReload(force = false) {
+  if (!mainWindow || mainWindow.isDestroyed() || showingOffline || navInFlight) return false;
+  const now = Date.now();
+  if (!force && now - lastVersionProbeAt < 10_000) return false;
+  lastVersionProbeAt = now;
+  const latest = await fetchHostCommit(1200);
+  if (!latest) return false;
+  if (!loadedHostCommit) {
+    loadedHostCommit = latest;
+    return false;
+  }
+  if (latest !== loadedHostCommit) {
+    loadedHostCommit = latest;
+    mainWindow.webContents.reloadIgnoringCache();
+    return true;
+  }
+  return false;
 }
 
 async function isHostReachable(timeoutMs = 1500) {
@@ -360,6 +432,22 @@ function setupAppMenu() {
         { role: 'about' },
         { type: 'separator' },
         { label: 'Settings…', accelerator: 'Command+,', click: () => sendCommand('settings') },
+        {
+          label: 'Check for Live UI Update',
+          click: () => {
+            void checkHostUpdateAndReload(true).then((reloaded) => {
+              if (!reloaded && mainWindow && !mainWindow.isDestroyed() && !showingOffline) {
+                mainWindow.webContents.reloadIgnoringCache();
+              }
+            });
+          },
+        },
+        {
+          label: 'Switch Host…',
+          click: () => {
+            void showOfflineScreen();
+          },
+        },
         { type: 'separator' },
         { role: 'services' },
         { type: 'separator' },
@@ -478,6 +566,7 @@ async function loadSuperspaceOrOffline() {
     if (reachable) {
       stopOfflinePoll();
       showingOffline = false;
+      loadedHostCommit = await fetchHostCommit(1200);
       await mainWindow.loadURL(TARGET.origin);
       offlineRetryMs = 2500;
       return;
@@ -573,6 +662,9 @@ async function createWindow() {
 
   win.on('resized', () => saveWindowBounds(win));
   win.on('moved', () => saveWindowBounds(win));
+  win.on('focus', () => {
+    void checkHostUpdateAndReload(false);
+  });
   win.on('closed', () => {
     stopOfflinePoll();
     if (mainWindow === win) mainWindow = null;
@@ -700,6 +792,64 @@ ipcMain.handle('superspace:offline-retry', async (event) => {
     await loadSuperspaceOrOffline();
   }
   return { ok: reachable };
+});
+
+ipcMain.handle('superspace:offline-set-target', async (event, rawUrl) => {
+  if (!isOfflineMainFrame(event)) return { ok: false, error: 'Unauthorized' };
+  try {
+    const clean = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    const parsed = parseTargetOrigin(clean || undefined);
+    writeSavedTargetUrl(parsed.origin);
+    quitting = true;
+    app.relaunch();
+    app.exit(0);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Invalid host URL.' };
+  }
+});
+
+// On-demand real-pixel luminance sampler for Immersive Mode borderless HUD ink contrast.
+// Strictly captures a tiny capped strip of the live rendered viewport (never full screen, never raw pixels returned).
+ipcMain.handle('superspace:sample-backdrop-luminance', async (event, rect) => {
+  if (!isTrustedMainFrame(event) || !mainWindow || mainWindow.isDestroyed()) return null;
+  if (!rect || typeof rect !== 'object') return null;
+  const bounds = mainWindow.getContentBounds();
+  const maxW = Math.max(1, Math.floor(bounds.width));
+  const maxH = Math.max(1, Math.floor(bounds.height));
+
+  const x = Math.max(0, Math.min(maxW - 2, Math.floor(Number(rect.x) || 0)));
+  const y = Math.max(0, Math.min(maxH - 2, Math.floor(Number(rect.y) || 0)));
+  const width = Math.max(2, Math.min(1200, maxW - x, Math.floor(Number(rect.width) || 0)));
+  const height = Math.max(2, Math.min(120, maxH - y, Math.floor(Number(rect.height) || 0)));
+  if (width < 2 || height < 2) return null;
+
+  try {
+    const img = await mainWindow.webContents.capturePage({ x, y, width, height });
+    if (img.isEmpty()) return null;
+    const small = img.resize({
+      width: Math.max(2, Math.min(24, width)),
+      height: Math.max(2, Math.min(6, height)),
+      quality: 'good',
+    });
+    const buf = small.toBitmap();
+    if (!buf || buf.length < 4) return null;
+    let sumLum = 0;
+    let count = 0;
+    for (let i = 0; i + 3 < buf.length; i += 4) {
+      // Electron NativeImage.toBitmap() uses BGRA byte order.
+      const b = buf[i] / 255;
+      const g = buf[i + 1] / 255;
+      const r = buf[i + 2] / 255;
+      sumLum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      count += 1;
+    }
+    if (count === 0) return null;
+    const luminance = Number((sumLum / count).toFixed(3));
+    return { luminance, tone: luminance < 0.5 ? 'dark' : 'light' };
+  } catch {
+    return null;
+  }
 });
 
 app.on('second-instance', () => {

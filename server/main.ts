@@ -6,7 +6,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, realpathSync, statSync, watch } from 'node:fs';
+import { createReadStream, existsSync, realpathSync, statSync, watch } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
@@ -2273,6 +2273,59 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     if (!/^[0-9a-f]{16,64}$/i.test(nonce)) return json(res, { error: 'Invalid nonce' }, 400);
     const proof = createHmac('sha256', SECRET).update(`superspace-host-proof:${nonce.toLowerCase()}`).digest('hex');
     return json(res, { ok: true, proof });
+  }
+  // Thin desktop shell sync endpoints (strictly gated by local/Tailscale admission) for 1-second MacBook updates.
+  if (parts[1] === 'desktop' && parts.length === 3) {
+    const desktopDir = join(ROOT, 'desktop');
+    if (parts[2] === 'shell.json') {
+      try {
+        const pkg = JSON.parse(await readFile(join(desktopDir, 'package.json'), 'utf8')) as { version?: string };
+        const runtimePkg = JSON.stringify(
+          { name: 'superspace', version: pkg.version ?? '0.1.0', type: 'module', main: 'main.mjs' },
+          null,
+          2,
+        ) + '\n';
+        const files: Record<string, string> = {
+          'package.json': runtimePkg,
+          'main.mjs': await readFile(join(desktopDir, 'main.mjs'), 'utf8'),
+          'preload.cjs': await readFile(join(desktopDir, 'preload.cjs'), 'utf8'),
+          'offline.html': await readFile(join(desktopDir, 'offline.html'), 'utf8'),
+        };
+        const binaryFiles: Record<string, string> = {};
+        for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png']) {
+          const iconPath = join(desktopDir, 'assets', icon);
+          if (existsSync(iconPath)) {
+            binaryFiles[`assets/${icon}`] = (await readFile(iconPath)).toString('base64');
+          }
+        }
+        return json(res, { commit: COMMIT, version: pkg.version ?? '0.1.0', files, binaryFiles });
+      } catch {
+        return json(res, { error: 'Desktop shell sources unavailable on this host' }, 404);
+      }
+    }
+    if (parts[2] === 'sync.sh') {
+      const scriptPath = join(ROOT, 'tools', 'sync-desktop-macbook.sh');
+      if (!existsSync(scriptPath)) return notFound(res);
+      const body = await readFile(scriptPath, 'utf8');
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(body);
+      return;
+    }
+    if (parts[2] === 'app.zip') {
+      const zipPath = join(desktopDir, 'dist', 'Superspace-macOS.zip');
+      if (!existsSync(zipPath)) {
+        return json(res, { error: 'Superspace-macOS.zip not built yet (run `npm run desktop:build` on the host)' }, 404);
+      }
+      const st = statSync(zipPath);
+      res.writeHead(200, {
+        'content-type': 'application/zip',
+        'content-length': String(st.size),
+        'content-disposition': 'attachment; filename="Superspace-macOS.zip"',
+        'cache-control': 'no-store',
+      });
+      createReadStream(zipPath).pipe(res);
+      return;
+    }
   }
   if (parts[1] === 'previews' && parts.length === 2) {
     if (!previewProxy || !previewReady) {

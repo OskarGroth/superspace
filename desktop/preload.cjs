@@ -42,11 +42,21 @@ if (isApprovedOfflineDoc) {
     canStartService: params.get('service') === '1',
     startHost: () => ipcRenderer.invoke('superspace:offline-start-host'),
     retry: () => ipcRenderer.invoke('superspace:offline-retry'),
+    setTargetUrl: (url) => ipcRenderer.invoke('superspace:offline-set-target', typeof url === 'string' ? url : ''),
   });
 } else if (isApprovedOnlineDoc) {
   contextBridge.exposeInMainWorld('superspaceDesktop', {
     platform: 'macos',
     getLocalPairingKey: () => ipcRenderer.invoke('superspace:get-local-key'),
+    sampleBackdropLuminance: (rect) => {
+      if (!rect || typeof rect !== 'object') return Promise.resolve(null);
+      return ipcRenderer.invoke('superspace:sample-backdrop-luminance', {
+        x: Number(rect.x) || 0,
+        y: Number(rect.y) || 0,
+        width: Number(rect.width) || 0,
+        height: Number(rect.height) || 0,
+      });
+    },
     setAttentionCount: (count) => {
       const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
       ipcRenderer.send('superspace:set-attention', n);

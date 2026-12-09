@@ -89,4 +89,10 @@ plistSet(
 // Ad-hoc sign the bundle so macOS LaunchServices, Dock, and TCC permissions work cleanly.
 execFileSync('codesign', ['--force', '--deep', '--sign', '-', TARGET_APP], { stdio: 'inherit' });
 
+// Also emit a compact macOS zip archive for one-command Tailscale sync to secondary Macs.
+const ZIP_PATH = join(OUT_DIR, 'Superspace-macOS.zip');
+rmSync(ZIP_PATH, { force: true });
+execFileSync('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', TARGET_APP, ZIP_PATH], { stdio: 'inherit' });
+
 console.log(`Built macOS app bundle: ${TARGET_APP}`);
+console.log(`Built macOS archive:    ${ZIP_PATH}`);

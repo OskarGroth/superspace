@@ -2,7 +2,6 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Entry, WorkspaceSlot } from '../shared/types.ts';
-import { extractArtifactSkyPalette } from '../web/src/construct/skyPalette.ts';
 import {
   enterImmersive,
   exitImmersive,
@@ -104,20 +103,17 @@ describe('immersive artifact mode state', () => {
     expect(summary.streaming).toBe(false);
   });
 
-  it('extracts vibrant two-stop Sky Smoke palettes from artifact CSS gradients and stays neutral on plain pages', () => {
-    const html = `<style>body{background:linear-gradient(135deg,#6b21a8,#ec4899);color:#fff;}</style>`;
-    const pal = extractArtifactSkyPalette(html, true);
-    expect(pal.hasChromatic).toBe(true);
-    expect(pal.surfaceTone).toBe('dark');
-    const stops = [pal.a, pal.b];
-    expect(stops.some(([r, g]) => r > 0.7 && r > g)).toBe(true);
-    expect(stops.some(([, g, b]) => b > 0.65 && b > g)).toBe(true);
+  it('keeps sky-dock transform-free, hides preview-toolbar, and exposes Electron luminance probe + host switcher', () => {
+    const css = readFileSync(resolve('web/src/construct/immersive.css'), 'utf8');
+    expect(css).toContain('.immersive-canvas .preview-toolbar');
+    expect(css).not.toContain('backdrop-filter: url(');
+    // .sky-dock must stay transform-free so Chromium never traps backdrop-filter roots.
+    const dockBlock = css.match(/\.sky-dock\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(dockBlock).not.toContain('transform:');
 
-    const neutralLight = extractArtifactSkyPalette('# Plain Markdown Note', true, false);
-    expect(neutralLight.hasChromatic).toBe(false);
-    expect(neutralLight.surfaceTone).toBe('light');
-    // Neutral fallback must never inject fake blue chroma.
-    expect(Math.abs(neutralLight.a[2] - neutralLight.a[0])).toBeLessThan(0.1);
+    const mainJs = readFileSync(resolve('desktop/main.mjs'), 'utf8');
+    expect(mainJs).toContain('superspace:sample-backdrop-luminance');
+    expect(mainJs).toContain('superspace:offline-set-target');
   });
 
   it('preserves CSS invariants (literal backdrop-filter, light theme, reduced motion, macOS inset, anti-spoof scrim)', () => {

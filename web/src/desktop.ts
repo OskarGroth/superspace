@@ -9,9 +9,20 @@ export type DesktopCommand =
   | 'toggle-changes'
   | 'toggle-immersive';
 
+export interface BackdropLuminanceSample {
+  luminance: number;
+  tone: 'dark' | 'light';
+}
+
 export interface SuperspaceDesktopBridge {
   readonly platform: 'macos';
   getLocalPairingKey(): Promise<string | null>;
+  sampleBackdropLuminance?(rect: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }): Promise<BackdropLuminanceSample | null>;
   setAttentionCount(count: number): void;
   notify(payload: { waitingCount: number; targetSessionId?: string }): void;
   onFocusTarget(cb: (payload: { sessionId?: string }) => void): () => void;

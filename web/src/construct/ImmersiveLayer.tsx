@@ -18,6 +18,7 @@ import type {
 import { fromStore } from '../adapter.ts';
 import { Changes } from '../Changes.tsx';
 import { Conversation } from '../Conversation.tsx';
+import { desktopBridge } from '../desktop.ts';
 import { backendLabel, plainTitle } from '../format.ts';
 import { PendingCards } from '../Live.tsx';
 import { Markdown } from '../Markdown.tsx';
@@ -47,8 +48,6 @@ import {
   PlusIcon,
 } from './icons.tsx';
 import { MissionBoard } from './MissionBoard.tsx';
-import { extractArtifactSkyPalette } from './skyPalette.ts';
-import { SkySmokeCanvas } from './SkySmokeCanvas.tsx';
 import { TerminalPane } from './TerminalPane.tsx';
 import { WidgetPane } from './WidgetPane.tsx';
 import './immersive.css';
@@ -516,7 +515,7 @@ function ImmersiveSessionHud(props: {
           </div>
         </Show>
 
-        {/* Borderless Luminous Sky Ribbon — auto-growing multi-line prompt + floating micro-pills */}
+        {/* Floating Luminous Sky Capsule — auto-growing prompt + micro-pills */}
         <div class={['sky-bar', { 'is-typing': isTypingMode() }]} role="region" aria-label="Floating prompt and actions">
           <button
             type="button"
@@ -878,22 +877,95 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     return false;
   });
 
-  const smokePalette = createMemo(() => {
-    const light =
-      typeof document !== 'undefined' &&
-      (document.documentElement.dataset.theme === 'light' ||
-        (document.documentElement.dataset.theme !== 'dark' &&
-          typeof matchMedia === 'function' &&
-          matchMedia('(prefers-color-scheme: light)').matches));
+  const defaultSurfaceTone = createMemo<'dark' | 'light'>(() => {
     const s = slot();
-    if (s?.kind === 'terminal') {
-      return extractArtifactSkyPalette(undefined, false, false);
+    if (!s || s.kind === 'terminal') return 'dark';
+    if (isFlowArtifact()) {
+      const light =
+        typeof document !== 'undefined' &&
+        (document.documentElement.dataset.theme === 'light' ||
+          (document.documentElement.dataset.theme !== 'dark' &&
+            typeof matchMedia === 'function' &&
+            matchMedia('(prefers-color-scheme: light)').matches));
+      return light ? 'light' : 'dark';
     }
-    const art = resolvedArtifact();
-    const wid = resolvedWidget();
-    const isStyled = Boolean(wid?.html) || art?.kind === 'visual';
-    const artContent = wid?.html ?? art?.content;
-    return extractArtifactSkyPalette(artContent, light, isStyled);
+    return 'dark';
+  });
+
+  const [probedTone, setProbedTone] = createSignal<'dark' | 'light' | undefined>(undefined);
+  const surfaceTone = createMemo<'dark' | 'light'>(() => probedTone() ?? defaultSurfaceTone());
+
+  let rootEl: HTMLDivElement | undefined;
+  let probeTimer: ReturnType<typeof setTimeout> | undefined;
+  let probeSeq = 0;
+
+  const scheduleBackdropProbe = (delayMs = 240) => {
+    const sampler = desktopBridge()?.sampleBackdropLuminance;
+    if (!sampler) return;
+    if (probeTimer) clearTimeout(probeTimer);
+    probeTimer = setTimeout(() => {
+      probeTimer = undefined;
+      const root = rootEl;
+      if (!root || !immersiveStore.get().slot) return;
+      const bar = root.querySelector<HTMLElement>('.sky-bar');
+      const dockRect = bar?.getBoundingClientRect();
+      // Sample an unobstructed 18px strip directly above the borderless bar (or beside the dock if a card is open).
+      const hasCard = Boolean(root.querySelector('.sky-card'));
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const rect = dockRect && dockRect.width > 20
+        ? hasCard
+          ? {
+              x: Math.max(12, dockRect.left > 84 ? dockRect.left - 72 : Math.min(vw - 76, dockRect.right + 16)),
+              y: Math.max(48, dockRect.top - 4),
+              width: 56,
+              height: 28,
+            }
+          : {
+              x: Math.max(16, dockRect.left),
+              y: Math.max(48, dockRect.top - 26),
+              width: Math.min(vw - 32, Math.max(120, dockRect.width)),
+              height: 18,
+            }
+        : {
+            x: Math.round(vw * 0.3),
+            y: Math.max(48, vh - 84),
+            width: Math.round(vw * 0.4),
+            height: 18,
+          };
+      const seq = ++probeSeq;
+      void sampler(rect)
+        .then((res) => {
+          if (seq !== probeSeq || !res) return;
+          setProbedTone(res.tone);
+        })
+        .catch(() => {});
+    }, delayMs);
+  };
+
+  // Re-probe real backdrop pixels only on slot/artifact/widget switch (never in a 60fps loop).
+  createEffect(
+    () => ({
+      s: slot(),
+      artId: resolvedArtifact()?.id,
+      artUpdated: resolvedArtifact()?.updatedAt,
+      widId: resolvedWidget()?.id,
+    }),
+    ({ s }) => {
+      setProbedTone(undefined);
+      if (s) {
+        scheduleBackdropProbe(260);
+      }
+    },
+  );
+
+  onSettled(() => {
+    const onResize = () => scheduleBackdropProbe(220);
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      if (probeTimer) clearTimeout(probeTimer);
+      window.removeEventListener('resize', onResize);
+    };
   });
 
   const handleCanvasInteract = () => {
@@ -908,13 +980,14 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     <Show when={slot()}>
       {(activeSlot) => (
         <div
+          ref={(el) => (rootEl = el)}
           class={[
             'immersive-root',
             {
               'is-quiet': quiet() && hud() === 'collapsed' && !hasPending() && !draftActive(),
               'is-flow': isFlowArtifact(),
               'is-hud-expanded': hud() !== 'collapsed',
-              'is-surface-light': smokePalette().surfaceTone === 'light',
+              'is-surface-light': surfaceTone() === 'light',
             },
           ]}
           role="region"
@@ -922,7 +995,11 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
           data-immersive-kind={activeSlot().kind}
         >
           {/* Layer 0: Full-Bleed Background Artifact */}
-          <div class="immersive-canvas" onPointerDown={handleCanvasInteract}>
+          <div
+            class="immersive-canvas"
+            onPointerDown={handleCanvasInteract}
+            onScroll={() => scheduleBackdropProbe(220)}
+          >
             <Switch>
               <Match when={activeSlot().kind === 'artifact' || activeSlot().kind === 'preview'}>
                 <Show
@@ -1079,12 +1156,6 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
               </Show>
             </button>
           </div>
-
-          {/* Layer 2.5: Real-Time WebGL GLSL Sky Smoke Shader (unclipped Gaussian bloom + optical grain) */}
-          <SkySmokeCanvas
-            palette={smokePalette()}
-            quiet={quiet() && hud() === 'collapsed' && !hasPending() && !draftActive()}
-          />
 
           {/* Layer 2 & 3: Sky Fluid Card Deck + Borderless Glowing Bar */}
           <Show
