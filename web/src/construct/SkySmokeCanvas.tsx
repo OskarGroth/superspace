@@ -56,9 +56,9 @@ void main() {
   float gradT = clamp(uv.x * 0.72 + uv.y * 0.28 + drift, 0.0, 1.0);
   vec3 smokeCol = mix(uColorA, uColorB, gradT);
 
-  // Subtle brighter core tint for light-mode pastel glow vs rich jewel glow in dark mode.
-  vec3 bloomTint = mix(smokeCol * 1.18 + vec3(0.06), mix(smokeCol, vec3(1.0), 0.22), uLight);
-  vec3 glassTint = mix(smokeCol * 0.55 + vec3(0.04), mix(smokeCol, vec3(1.0), 0.48), uLight);
+  // Calm frosted tint (restrained Apple glass, zero neon bloom).
+  vec3 bloomTint = mix(smokeCol * 0.95, mix(smokeCol, vec3(0.95), 0.28), uLight);
+  vec3 glassTint = mix(smokeCol * 0.42 + vec3(0.04), mix(smokeCol, vec3(1.0), 0.58), uLight);
 
   vec3 accumRGB = vec3(0.0);
   float accumA = 0.0;
@@ -75,11 +75,11 @@ void main() {
     float d = sdRoundBox(px - sh.xy, sh.zw, pm.x);
     float sigma = max(pm.y, 6.0);
 
-    // 1. Unclipped two-layer mathematical Gaussian Smoke bloom (tight core glow + wide silky veil).
+    // 1. Restrained unclipped mathematical Gaussian Smoke bloom (subtle halo, zero neon glare).
     float dPos = max(d, 0.0);
     float coreGlow = exp(-(dPos * dPos) / (2.0 * sigma * sigma));
-    float wideSmoke = exp(-dPos / (sigma * 1.55)) * 0.42;
-    float halo = (coreGlow * 0.68 + wideSmoke) * strength;
+    float wideSmoke = exp(-dPos / (sigma * 1.3)) * 0.22;
+    float halo = (coreGlow * 0.56 + wideSmoke) * strength;
 
     // 2. Inside card tint + subtle optical grain + top-edge Fresnel specular sheen.
     float inside = smoothstep(1.2, -1.2, d);
@@ -87,12 +87,12 @@ void main() {
 
     // Fine 1px specular rim hugging the exact SDF boundary (only for boxed cards, not borderless ribbon).
     float isCard = step(0.05, pm.z);
-    float rim = exp(-abs(d) * 1.35) * isCard * strength;
+    float rim = exp(-abs(d) * 1.45) * isCard * strength;
     float topBias = clamp(1.0 - ((px.y - (sh.y - sh.w)) / max(sh.w * 2.0, 1.0)), 0.0, 1.0);
-    float rimIntensity = rim * (0.14 + 0.22 * topBias);
+    float rimIntensity = rim * (0.1 + 0.16 * topBias);
 
     // Composite halo + card wash + specular rim in premultiplied alpha space.
-    float outHaloA = halo * (1.0 - inside * 0.65) * mix(0.46, 0.36, uLight);
+    float outHaloA = halo * (1.0 - inside * 0.72) * mix(0.24, 0.17, uLight);
     vec3 outCol = bloomTint * outHaloA
                 + (glassTint + vec3(grain)) * fillA
                 + vec3(1.0) * rimIntensity;
@@ -250,8 +250,8 @@ export function SkySmokeCanvas(props: { palette: SkyPalette; quiet: boolean }) {
             hw: r.width * 0.5,
             hh: r.height * 0.5,
             radius: 16,
-            sigma: 26,
-            fillAlpha: 0.24,
+            sigma: 20,
+            fillAlpha: 0.11,
             strength: 1.0,
           };
         } else {
@@ -273,9 +273,9 @@ export function SkySmokeCanvas(props: { palette: SkyPalette; quiet: boolean }) {
             hw: r.width * 0.5,
             hh: r.height * 0.5,
             radius: 16,
-            sigma: fanned ? 24 : 16,
-            fillAlpha: fanned ? 0.2 : 0.12,
-            strength: fanned ? 0.92 : 0.45,
+            sigma: fanned ? 18 : 13,
+            fillAlpha: fanned ? 0.1 : 0.06,
+            strength: fanned ? 0.85 : 0.35,
           };
         } else {
           targets[1] = { ...EMPTY_SHAPE };
@@ -296,9 +296,9 @@ export function SkySmokeCanvas(props: { palette: SkyPalette; quiet: boolean }) {
             hw: Math.max(20, r.width * 0.46),
             hh: Math.max(8, r.height * 0.36),
             radius: Math.min(r.height * 0.5, 16),
-            sigma: typing ? 22 : 16,
+            sigma: typing ? 18 : 13,
             fillAlpha: 0.0,
-            strength: (typing ? 0.95 : 0.55) * quietScale,
+            strength: (typing ? 0.72 : 0.34) * quietScale,
           };
         } else {
           targets[2] = { ...EMPTY_SHAPE };
