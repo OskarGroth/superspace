@@ -1,17 +1,18 @@
-// Immersive Artifact Mode — Full-Bleed Background Surface + Auto-Receding Floating HUD.
+// Immersive Artifact Mode — Full-Bleed Background Surface + Sky-Inspired Floating Overlay.
 //
 // Promotes any non-thread surface (Live Preview, Sandboxed Widget, Interactive Visual,
 // Native Surface, Note/File, Mission Board, Changes, Terminal) to 100vw x 100vh while
-// navigation and chat recede into a compact, auto-collapsing floating overlay.
+// workspace UI recedes into a compact, stacked frosted glass card + floating action pills
+// underneath (inspired by Sky for Mac).
 //
 // Security invariants preserved verbatim:
 // - Sandboxed widgets & visuals stay inside their exact opaque-origin `sandbox="allow-scripts"`
 //   frames (`default-src 'none'`, zero `allow-same-origin`).
 // - Live previews stay inside Superspace's separate-origin preview proxy iframe.
-// - Pending approval prompts NEVER auto-hide and display a subtle dim scrim over the background
-//   artifact so an untrusted full-screen surface can never spoof a host approval card.
+// - Pending approval prompts NEVER auto-hide and display a subtle depth-blur scrim over the
+//   background artifact so an untrusted full-screen surface can never spoof a host approval card.
 
-import { createEffect, createMemo, createSignal, Match, onSettled, Show, Switch, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
 import type {
   Artifact,
   ArtifactIntent,
@@ -20,15 +21,18 @@ import type {
 import { fromStore } from '../adapter.ts';
 import { Changes } from '../Changes.tsx';
 import { Conversation } from '../Conversation.tsx';
-import { plainTitle } from '../format.ts';
+import { backendLabel, plainTitle } from '../format.ts';
 import { PendingCards } from '../Live.tsx';
+import { Markdown } from '../Markdown.tsx';
 import { getConversation } from '../state/conversation.ts';
 import {
   exitImmersive,
+  extractLatestSkyTurn,
   immersiveStore,
   setImmersiveHud,
   setImmersiveQuiet,
   toggleImmersiveHud,
+  type ImmersiveHudState,
 } from '../state/immersive.ts';
 import { unpaired } from '../state/key.ts';
 import { outboxFor } from '../state/outbox.ts';
@@ -40,7 +44,6 @@ import {
   type SurfaceMissionContext,
   type SurfaceWidgetContext,
 } from './ArtifactSurface.tsx';
-import { ContentBlurLayer } from './ContentBlurLayer.tsx';
 import {
   ChevronUpIcon,
   MinimizeIcon,
@@ -52,7 +55,7 @@ import { WidgetPane } from './WidgetPane.tsx';
 import './immersive.css';
 
 const IDLE_QUIET_MS = 4000;
-const BOTTOM_WAKE_ZONE_PX = 96;
+const BOTTOM_WAKE_ZONE_PX = 104;
 const TOP_LEFT_WAKE_X_PX = 320;
 const TOP_LEFT_WAKE_Y_PX = 76;
 
@@ -86,12 +89,12 @@ function parseWidgetArtifactId(content?: string): string | undefined {
 function SendArrowIcon() {
   return (
     <svg
-      width="14"
-      height="14"
+      width="13"
+      height="13"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      stroke-width="2"
+      stroke-width="2.1"
       stroke-linecap="round"
       stroke-linejoin="round"
       aria-hidden="true"
@@ -102,15 +105,54 @@ function SendArrowIcon() {
   );
 }
 
+function HistoryIcon() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.9"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l3 2" />
+    </svg>
+  );
+}
+
+function CheckTinyIcon() {
+  return (
+    <svg
+      width="11"
+      height="11"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M20 6 9 17l-5-5" />
+    </svg>
+  );
+}
+
 /**
- * Floating HUD controller bound to a specific steering session.
- * Separated into a keyed child component so `getConversation(sessionId)` is opened cleanly once per session.
+ * Sky-inspired floating HUD bound to a steering session:
+ * - Stacked frosted glass card (compact single-turn card with peeking history lip,
+ *   collapsible to a quiet prompt bar or expandable to full conversation history)
+ * - Floating translucent action strip directly underneath on the live background
  */
 function ImmersiveSessionHud(props: {
   session: SessionSummary;
-  hud: 'collapsed' | 'expanded';
+  hud: ImmersiveHudState;
   quiet: boolean;
-  artifactHeading: string;
   onWake: () => void;
   onPointerInsideChange: (inside: boolean) => void;
   onDraftActiveChange: (active: boolean) => void;
@@ -129,25 +171,22 @@ function ImmersiveSessionHud(props: {
   let inputEl: HTMLInputElement | undefined;
 
   const live = createMemo(() => convState().live);
+  const entries = createMemo(() => convState().entries);
   const pendingCount = createMemo(() => live()?.pending.length ?? 0);
   const hasPending = createMemo(() => pendingCount() > 0 && !props.session.reviewOf);
   const isWorking = createMemo(() => live()?.phase === 'working' || props.session.status === 'working');
   const isWaiting = createMemo(() => hasPending() || props.session.status === 'waiting');
 
-  const liveSnippet = createMemo<string | undefined>(() => {
-    if (hasPending()) return 'Needs approval';
-    const lv = live();
-    if (!lv || lv.phase !== 'working') return undefined;
-    const focus = lv.focus?.trim();
-    if (focus) return focus;
-    const activeTool = lv.activeTools?.[0];
-    if (activeTool) return activeTool.summary ? `${activeTool.name}: ${activeTool.summary}` : activeTool.name;
-    const partial = lv.partial?.text?.trim();
-    if (partial) {
-      const firstLine = partial.split('\n').find((l) => l.trim().length > 0)?.trim() ?? '';
-      if (firstLine) return firstLine.slice(0, 72);
-    }
-    return lv.partial?.thinking ? 'Thinking…' : 'Working…';
+  const skyTurn = createMemo(() => extractLatestSkyTurn(entries(), live()));
+
+  const sessionTitle = createMemo(() => plainTitle(props.session.title));
+  const backendName = createMemo(() => backendLabel(props.session.backend ?? 'claude'));
+  const isReadOnly = createMemo(() => Boolean(props.session.reviewOf) || isUnpaired());
+
+  // Surface approvals immediately on the Sky card (never hidden behind collapsed bar).
+  const effectiveHud = createMemo<ImmersiveHudState>(() => {
+    if (hasPending() && props.hud === 'collapsed') return 'card';
+    return props.hud;
   });
 
   createEffect(
@@ -169,16 +208,13 @@ function ImmersiveSessionHud(props: {
     props.onDraftActiveChange(false);
   });
 
-  const sessionTitle = createMemo(() => plainTitle(props.session.title));
-  const isReadOnly = createMemo(() => Boolean(props.session.reviewOf) || isUnpaired());
-
-  const submitQuickCommand = () => {
+  const submitPrompt = () => {
     const text = draft().trim();
     if (!text || isReadOnly()) return;
     setVoiceErr(undefined);
     outboxFor(props.session.id).send(text);
     setDraft('');
-    setImmersiveHud('expanded');
+    setImmersiveHud('card');
   };
 
   const handleTranscript = (text: string) => {
@@ -191,8 +227,20 @@ function ImmersiveSessionHud(props: {
   };
 
   const effectiveQuiet = createMemo(
-    () => props.quiet && props.hud === 'collapsed' && !hasPending() && !draft().trim() && !inputFocused(),
+    () => props.quiet && effectiveHud() === 'collapsed' && !hasPending() && !draft().trim() && !inputFocused(),
   );
+
+  const showStackedLip = createMemo(
+    () => effectiveHud() === 'card' && skyTurn().turnCount > 1,
+  );
+
+  const collapsedStatusText = createMemo(() => {
+    if (hasPending()) return 'Needs approval';
+    const st = skyTurn().statusText;
+    if (st) return st;
+    if (isWorking()) return 'Working…';
+    return undefined;
+  });
 
   return (
     <>
@@ -203,9 +251,10 @@ function ImmersiveSessionHud(props: {
 
       <div
         class={[
-          'immersive-dock',
+          'sky-dock',
           {
-            'is-expanded': props.hud === 'expanded',
+            'is-card': effectiveHud() === 'card',
+            'is-history': effectiveHud() === 'history',
             'is-quiet': effectiveQuiet(),
             'has-pending': hasPending(),
           },
@@ -219,10 +268,236 @@ function ImmersiveSessionHud(props: {
         }}
         onPointerDown={() => props.onWake()}
       >
-        {/* Expanded Frosted Conversation Sheet (single unified Conversation header + Hide chip) */}
-        <Show when={props.hud === 'expanded'}>
-          <section class="immersive-sheet" aria-label={`Conversation: ${sessionTitle()}`}>
-            <div class="immersive-sheet-body">
+        {/* Stacked Frosted Glass Card Container */}
+        <div class="sky-stack">
+          {/* Peeking previous-turn card lip (Sky signature) */}
+          <Show when={showStackedLip()}>
+            <button
+              type="button"
+              class="sky-stack-back"
+              title={`Show all ${skyTurn().turnCount} turns`}
+              aria-label={`Show all ${skyTurn().turnCount} turns in history`}
+              onClick={() => setImmersiveHud('history')}
+            />
+          </Show>
+
+          {/* Mode 1: Collapsed Quiet Prompt Slab */}
+          <Show when={effectiveHud() === 'collapsed'}>
+            <div class="sky-card sky-card-collapsed" role="region" aria-label="Floating agent prompt">
+              <button
+                type="button"
+                class="sky-mark-btn"
+                title={`Open ${sessionTitle()}`}
+                aria-label={`Open ${sessionTitle()} card`}
+                onClick={() => toggleImmersiveHud()}
+              >
+                <span
+                  class={[
+                    'sky-mark',
+                    {
+                      'is-waiting': isWaiting(),
+                      'is-working': !isWaiting() && isWorking(),
+                    },
+                  ]}
+                  aria-hidden="true"
+                />
+                <Show when={collapsedStatusText()}>
+                  {(txt) => <span class={['sky-collapsed-status', { 'is-waiting': isWaiting() }]}>{txt()}</span>}
+                </Show>
+              </button>
+
+              <Show
+                when={!isReadOnly()}
+                fallback={
+                  <button
+                    type="button"
+                    class="sky-prompt-readonly"
+                    onClick={() => setImmersiveHud('card')}
+                  >
+                    {isUnpaired() ? 'Read-only · View latest turn' : `${sessionTitle()} · View latest turn`}
+                  </button>
+                }
+              >
+                <form
+                  class="sky-prompt-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    submitPrompt();
+                  }}
+                >
+                  <input
+                    ref={(el) => (inputEl = el)}
+                    type="text"
+                    class="sky-prompt-input"
+                    value={draft()}
+                    placeholder={`Ask ${sessionTitle()}…`}
+                    aria-label={`Ask ${sessionTitle()}`}
+                    onFocus={() => {
+                      setInputFocused(true);
+                      props.onWake();
+                    }}
+                    onBlur={() => setInputFocused(false)}
+                    onInput={(e) => {
+                      setDraft(e.currentTarget.value);
+                      props.onWake();
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        if (draft().trim()) {
+                          setDraft('');
+                        } else {
+                          inputEl?.blur();
+                          setImmersiveQuiet(true);
+                        }
+                      }
+                    }}
+                  />
+                  <Show when={draft().trim().length > 0}>
+                    <button type="submit" class="sky-send-btn" title="Send (Enter)" aria-label="Send message">
+                      <SendArrowIcon />
+                    </button>
+                  </Show>
+                </form>
+              </Show>
+
+              <button
+                type="button"
+                class="sky-expand-btn"
+                title="Open latest turn card"
+                aria-label="Open latest turn card"
+                onClick={() => setImmersiveHud('card')}
+              >
+                <ChevronUpIcon size={14} />
+              </button>
+            </div>
+          </Show>
+
+          {/* Mode 2: Sky Single-Turn Frosted Glass Card */}
+          <Show when={effectiveHud() === 'card'}>
+            <section class="sky-card sky-card-turn" aria-label={`Active turn: ${sessionTitle()}`}>
+              {/* Top Prompt Line (■ find a good bar near there) */}
+              <div class="sky-turn-prompt">
+                <span
+                  class={[
+                    'sky-mark',
+                    {
+                      'is-waiting': isWaiting(),
+                      'is-working': !isWaiting() && isWorking(),
+                    },
+                  ]}
+                  aria-hidden="true"
+                />
+                <span class="sky-turn-prompt-text">
+                  {skyTurn().promptText ?? sessionTitle()}
+                </span>
+              </div>
+
+              {/* Compact Translucent Tool Pills (Sky style: [Search Maps ✓]) */}
+              <Show when={skyTurn().tools.length > 0}>
+                <div class="sky-tools">
+                  <For each={skyTurn().tools}>
+                    {(tool) => (
+                      <span class={['sky-tool-pill', { 'is-running': !tool.done, 'is-failed': tool.failed }]}>
+                        <span class="sky-tool-dot" aria-hidden="true" />
+                        <span class="sky-tool-label">{tool.label}</span>
+                        <Show when={tool.done && !tool.failed}>
+                          <CheckTinyIcon />
+                        </Show>
+                      </span>
+                    )}
+                  </For>
+                  <Show when={skyTurn().extraTools > 0}>
+                    <span class="sky-tool-pill sky-tool-more">+{skyTurn().extraTools}</span>
+                  </Show>
+                </div>
+              </Show>
+
+              {/* Pending Approval Card surfaces directly inside the Sky slab when awaiting user input */}
+              <Show when={hasPending() && live()}>
+                {(lv) => (
+                  <div class="sky-pending-wrap">
+                    <PendingCards sessionId={props.session.id} live={lv()} cwd={props.session.cwd} />
+                  </div>
+                )}
+              </Show>
+
+              {/* Crisp Airy Reply Body */}
+              <div class="sky-turn-reply">
+                <Show
+                  when={skyTurn().replyText}
+                  fallback={
+                    <Show
+                      when={skyTurn().statusText}
+                      fallback={
+                        <Show when={!hasPending()}>
+                          <p class="sky-turn-empty">Ask a question or dictate a change below.</p>
+                        </Show>
+                      }
+                    >
+                      {(st) => (
+                        <div class="sky-turn-working">
+                          <span class="sky-working-dot" aria-hidden="true" />
+                          <span>{st()}</span>
+                        </div>
+                      )}
+                    </Show>
+                  }
+                >
+                  {(reply) => <Markdown text={reply()} streaming={skyTurn().streaming} />}
+                </Show>
+              </div>
+
+              {/* Whisper-Quiet Inline Follow-up Bar */}
+              <Show when={!isReadOnly()}>
+                <form
+                  class="sky-followup-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    submitPrompt();
+                  }}
+                >
+                  <input
+                    ref={(el) => (inputEl = el)}
+                    type="text"
+                    class="sky-followup-input"
+                    value={draft()}
+                    placeholder="Ask a follow-up…"
+                    aria-label={`Follow up with ${sessionTitle()}`}
+                    onFocus={() => {
+                      setInputFocused(true);
+                      props.onWake();
+                    }}
+                    onBlur={() => setInputFocused(false)}
+                    onInput={(e) => {
+                      setDraft(e.currentTarget.value);
+                      props.onWake();
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        if (draft().trim()) {
+                          setDraft('');
+                        } else {
+                          inputEl?.blur();
+                          setImmersiveHud('collapsed');
+                        }
+                      }
+                    }}
+                  />
+                  <Show when={draft().trim().length > 0}>
+                    <button type="submit" class="sky-send-btn" title="Send (Enter)" aria-label="Send follow-up">
+                      <SendArrowIcon />
+                    </button>
+                  </Show>
+                </form>
+              </Show>
+            </section>
+          </Show>
+
+          {/* Mode 3: Full Scrollable Thread History inside the same Frosted Sky Slab */}
+          <Show when={effectiveHud() === 'history'}>
+            <section class="sky-card sky-card-history" aria-label={`Conversation history: ${sessionTitle()}`}>
               <Show when={props.session.id} keyed>
                 {(_sid) => (
                   <Conversation
@@ -231,138 +506,95 @@ function ImmersiveSessionHud(props: {
                     headerEnd={
                       <button
                         type="button"
-                        class="immersive-chip-btn"
-                        title="Collapse to floating pill (Esc)"
-                        aria-label="Collapse conversation"
-                        onClick={() => setImmersiveHud('collapsed')}
+                        class="sky-inline-btn"
+                        title="Back to single-turn card (Esc)"
+                        onClick={() => setImmersiveHud('card')}
                       >
-                        <span>Hide</span>
+                        Latest
                       </button>
                     }
                     onOpenCompanionSession={props.onOpenCompanionSession}
                   />
                 )}
               </Show>
-            </div>
-          </section>
-        </Show>
+            </section>
+          </Show>
+        </div>
 
-        {/* Collapsed State: Pending Approval Cards ALWAYS surface above the pill & never auto-hide */}
-        <Show when={props.hud === 'collapsed' && hasPending() && live()}>
-          {(lv) => (
-            <div class="immersive-pending-stack">
-              <PendingCards sessionId={props.session.id} live={lv()} cwd={props.session.cwd} />
+        {/* Floating Translucent Action Strip Underneath the Card (Sky signature: [Orb] SUPERSPACE [pills...]) */}
+        <div class="sky-actions" role="toolbar" aria-label="Floating workspace actions">
+          <button
+            type="button"
+            class="sky-brand"
+            title={effectiveHud() === 'collapsed' ? 'Open card' : 'Collapse card'}
+            onClick={() => toggleImmersiveHud()}
+          >
+            <span
+              class={[
+                'sky-brand-orb',
+                {
+                  'is-waiting': isWaiting(),
+                  'is-working': !isWaiting() && isWorking(),
+                },
+              ]}
+              aria-hidden="true"
+            />
+            <span class="sky-brand-name">SUPERSPACE</span>
+          </button>
+
+          <Show when={!isReadOnly()}>
+            <div class="sky-action-pill sky-action-voice">
+              <VoiceButton
+                hint={props.session.project.name}
+                onTranscript={handleTranscript}
+                onError={(msg) => setVoiceErr(msg)}
+              />
+            </div>
+          </Show>
+
+          <button
+            type="button"
+            class={['sky-action-pill', { 'is-active': effectiveHud() === 'history' }]}
+            title={effectiveHud() === 'history' ? 'Show latest turn card' : 'Show full conversation history'}
+            onClick={() => setImmersiveHud(effectiveHud() === 'history' ? 'card' : 'history')}
+          >
+            <HistoryIcon />
+            <span>
+              {effectiveHud() === 'history'
+                ? 'Latest'
+                : skyTurn().turnCount > 1
+                  ? `History · ${skyTurn().turnCount}`
+                  : 'History'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="sky-action-pill"
+            title={`Active model: ${backendName()} — click to switch or view thread`}
+            onClick={() => setImmersiveHud('history')}
+          >
+            <span>{backendName()}</span>
+          </button>
+
+          <Show when={effectiveHud() !== 'collapsed' && !hasPending()}>
+            <button
+              type="button"
+              class="sky-action-pill"
+              title="Collapse card out of the way (Esc)"
+              onClick={() => setImmersiveHud('collapsed')}
+            >
+              <span>Hide</span>
+            </button>
+          </Show>
+        </div>
+
+        <Show when={voiceErr()}>
+          {(err) => (
+            <div class="sky-voice-err" role="status">
+              {err()}
             </div>
           )}
-        </Show>
-
-        {/* Collapsed Floating Dynamic-Island / Spotlight Command Pill */}
-        <Show when={props.hud === 'collapsed'}>
-          <div class="immersive-pill" role="region" aria-label="Floating agent command bar">
-            <button
-              type="button"
-              class={['immersive-pill-status', { 'is-working': isWorking(), 'is-waiting': isWaiting() }]}
-              title={`Open ${sessionTitle()} conversation`}
-              aria-label={`Expand ${sessionTitle()} conversation`}
-              onClick={() => toggleImmersiveHud()}
-            >
-              <span
-                class={[
-                  'immersive-orb',
-                  {
-                    'is-waiting': isWaiting(),
-                    'is-working': !isWaiting() && isWorking(),
-                  },
-                ]}
-                aria-hidden="true"
-              />
-              <Show when={liveSnippet()}>
-                {(snippet) => <span class="immersive-pill-snippet">{snippet()}</span>}
-              </Show>
-            </button>
-
-            <Show when={!isReadOnly()} fallback={
-              <button
-                type="button"
-                class="immersive-pill-readonly"
-                onClick={() => setImmersiveHud('expanded')}
-              >
-                {isUnpaired() ? 'Read-only · Open conversation' : `${sessionTitle()} · View thread`}
-              </button>
-            }>
-              <form
-                class="immersive-pill-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  submitQuickCommand();
-                }}
-              >
-                <input
-                  ref={(el) => (inputEl = el)}
-                  type="text"
-                  class="immersive-pill-input"
-                  value={draft()}
-                  placeholder={`Ask ${sessionTitle()}…`}
-                  aria-label={`Message ${sessionTitle()}`}
-                  onFocus={() => {
-                    setInputFocused(true);
-                    props.onWake();
-                  }}
-                  onBlur={() => setInputFocused(false)}
-                  onInput={(e) => {
-                    setDraft(e.currentTarget.value);
-                    props.onWake();
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      e.stopPropagation();
-                      if (draft().trim()) {
-                        setDraft('');
-                      } else {
-                        inputEl?.blur();
-                        setImmersiveQuiet(true);
-                      }
-                    }
-                  }}
-                />
-                <Show when={draft().trim().length > 0}>
-                  <button
-                    type="submit"
-                    class="immersive-pill-send"
-                    title="Send message (Enter)"
-                    aria-label="Send message"
-                  >
-                    <SendArrowIcon />
-                  </button>
-                </Show>
-              </form>
-
-              <div class="immersive-pill-voice">
-                <VoiceButton
-                  hint={props.session.project.name}
-                  onTranscript={handleTranscript}
-                  onError={(msg) => setVoiceErr(msg)}
-                />
-              </div>
-            </Show>
-
-            <button
-              type="button"
-              class="immersive-pill-expand"
-              title="Expand conversation"
-              aria-label="Expand conversation"
-              onClick={() => setImmersiveHud('expanded')}
-            >
-              <ChevronUpIcon size={14} />
-            </button>
-          </div>
-          <Show when={voiceErr()}>
-            {(err) => (
-              <div class="immersive-pill-err" role="status">
-                {err()}
-              </div>
-            )}
-          </Show>
         </Show>
       </div>
     </>
@@ -396,10 +628,10 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
 
   const scheduleIdleQuiet = () => {
     clearIdleTimer();
-    if (!slot() || hud() === 'expanded' || pointerInHud() || draftActive() || hasPending()) return;
+    if (!slot() || hud() !== 'collapsed' || pointerInHud() || draftActive() || hasPending()) return;
     idleTimer = setTimeout(() => {
       const cur = immersiveStore.get();
-      if (!cur.slot || cur.hud === 'expanded') return;
+      if (!cur.slot || cur.hud !== 'collapsed') return;
       if (pointerInHud() || draftActive() || hasPending()) return;
       setImmersiveQuiet(true);
     }, IDLE_QUIET_MS);
@@ -412,7 +644,6 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     scheduleIdleQuiet();
   };
 
-  // Reschedule auto-quiet whenever HUD state, hover, draft, or pending status changes.
   createEffect(
     () => ({
       active: Boolean(slot()),
@@ -423,21 +654,20 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     }),
     ({ active, hudMode, inHud, typing, pending }) => {
       clearIdleTimer();
-      if (!active || hudMode === 'expanded' || inHud || typing || pending) return;
+      if (!active || hudMode !== 'collapsed' || inHud || typing || pending) return;
       idleTimer = setTimeout(() => {
         const cur = immersiveStore.get();
-        if (!cur.slot || cur.hud === 'expanded') return;
+        if (!cur.slot || cur.hud !== 'collapsed') return;
         setImmersiveQuiet(true);
       }, IDLE_QUIET_MS);
     },
   );
 
   // Detect clicks inside sandboxed/separate-origin iframes via window blur + activeElement === IFRAME,
-  // and gently wake the HUD when the pointer approaches the bottom dock or top-left exit corner.
+  // and wake the HUD gently when the pointer approaches the bottom dock or top-left exit corner.
   onSettled(() => {
     const onWindowBlur = () => {
       if (!immersiveStore.get().slot) return;
-      // Microtask lets document.activeElement settle onto the clicked iframe.
       queueMicrotask(() => {
         if (!immersiveStore.get().slot) return;
         if (document.activeElement instanceof HTMLIFrameElement) {
@@ -515,7 +745,6 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     return sid ? props.sessions.get(sid) : undefined;
   });
 
-  // Target conversation for the floating HUD: prefer workspace intent target, then slot's session, then fallback.
   const hudSession = createMemo<SessionSummary | undefined>(() => {
     if (props.targetSessionId) {
       const hit = props.sessions.get(props.targetSessionId);
@@ -562,8 +791,8 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
   const handleCanvasInteract = () => {
     if (!hasPending()) {
       setImmersiveQuiet(true);
-    } else if (hud() === 'expanded') {
-      setImmersiveHud('collapsed');
+    } else if (hud() === 'history') {
+      setImmersiveHud('card');
     }
   };
 
@@ -576,7 +805,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
             {
               'is-quiet': quiet() && hud() === 'collapsed' && !hasPending() && !draftActive(),
               'is-flow': isFlowArtifact(),
-              'is-hud-expanded': hud() === 'expanded',
+              'is-hud-expanded': hud() !== 'collapsed',
             },
           ]}
           role="region"
@@ -593,7 +822,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                   fallback={
                     <div class="immersive-empty">
                       <p>This artifact is no longer available.</p>
-                      <button type="button" class="immersive-chip-btn" onClick={() => exitImmersive()}>
+                      <button type="button" class="sky-inline-btn" onClick={() => exitImmersive()}>
                         Return to workspace
                       </button>
                     </div>
@@ -632,7 +861,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                   fallback={
                     <div class="immersive-empty">
                       <p>Widget unavailable.</p>
-                      <button type="button" class="immersive-chip-btn" onClick={() => exitImmersive()}>
+                      <button type="button" class="sky-inline-btn" onClick={() => exitImmersive()}>
                         Return to workspace
                       </button>
                     </div>
@@ -703,11 +932,6 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
             </Switch>
           </div>
 
-          {/* Layer 0.5: Borderless Feathered Optical Blur behind floating expanded conversation */}
-          <Show when={hud() === 'expanded'}>
-            <ContentBlurLayer class="immersive-blur-layer" />
-          </Show>
-
           {/* Layer 1: Whisper-Quiet Top-Left Exit Pill */}
           <div
             class="immersive-topbar"
@@ -740,20 +964,20 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                   class="immersive-exit-badge"
                   title={`${props.waitingCount} ${props.waitingCount === 1 ? 'thread needs' : 'threads need'} your attention`}
                 >
-                  <span class="immersive-orb is-waiting" aria-hidden="true" />
+                  <span class="sky-orb-dot is-waiting" aria-hidden="true" />
                   <span>{props.waitingCount}</span>
                 </span>
               </Show>
             </button>
           </div>
 
-          {/* Layer 2 & 3: Floating Auto-Receding Agent HUD */}
+          {/* Layer 2 & 3: Sky-Inspired Stacked Frosted Card + Floating Action Strip */}
           <Show
             when={hudSession()}
             fallback={
               <Show when={props.onOpenNewAgent}>
                 <div
-                  class={['immersive-dock', { 'is-quiet': quiet() }]}
+                  class={['sky-dock', { 'is-quiet': quiet() }]}
                   onPointerEnter={() => {
                     setPointerInHud(true);
                     wakeHud();
@@ -762,7 +986,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                 >
                   <button
                     type="button"
-                    class="immersive-pill immersive-pill-new"
+                    class="sky-card sky-card-collapsed sky-new-agent-btn"
                     onClick={() => {
                       exitImmersive();
                       props.onOpenNewAgent?.();
@@ -782,7 +1006,6 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                     session={sess()}
                     hud={hud()}
                     quiet={quiet()}
-                    artifactHeading={heading()}
                     onWake={wakeHud}
                     onPointerInsideChange={setPointerInHud}
                     onDraftActiveChange={setDraftActive}

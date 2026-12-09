@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { WorkspaceSlot } from '../shared/types.ts';
+import type { Entry, WorkspaceSlot } from '../shared/types.ts';
 import {
   enterImmersive,
   exitImmersive,
+  extractLatestSkyTurn,
   handleImmersiveEscape,
   immersiveStore,
   isImmersibleSlot,
@@ -42,7 +43,7 @@ describe('immersive artifact mode state', () => {
     expect(pickImmersibleSlot([THREAD_SLOT, ARTIFACT_SLOT, CHANGES_SLOT])).toEqual(ARTIFACT_SLOT);
   });
 
-  it('enters collapsed & awake, expands/collapses cleanly, and auto-collapses when marked quiet', () => {
+  it('enters collapsed & awake, toggles Sky card cleanly, and auto-collapses when marked quiet', () => {
     enterImmersive(THREAD_SLOT);
     expect(immersiveStore.get().slot).toBeUndefined();
 
@@ -54,37 +55,52 @@ describe('immersive artifact mode state', () => {
     });
 
     toggleImmersiveHud();
-    expect(immersiveStore.get().hud).toBe('expanded');
+    expect(immersiveStore.get().hud).toBe('card');
     expect(immersiveStore.get().quiet).toBe(false);
 
-    // Clicking back into the background artifact sets quiet=true and collapses expanded sheet.
     setImmersiveQuiet(true);
     expect(immersiveStore.get().hud).toBe('collapsed');
     expect(immersiveStore.get().quiet).toBe(true);
 
-    // Expanding HUD wakes it from quiet state.
-    setImmersiveHud('expanded');
-    expect(immersiveStore.get().hud).toBe('expanded');
+    setImmersiveHud('history');
+    expect(immersiveStore.get().hud).toBe('history');
     expect(immersiveStore.get().quiet).toBe(false);
   });
 
-  it('cascades Escape: expanded sheet -> collapsed pill -> exit immersive', () => {
+  it('cascades Escape: full history -> Sky card -> collapsed prompt -> exit immersive', () => {
     expect(handleImmersiveEscape()).toBe(false);
 
     enterImmersive(PREVIEW_SLOT);
-    setImmersiveHud('expanded');
+    setImmersiveHud('history');
 
-    // First Escape collapses the conversation sheet back into the quiet pill.
     expect(handleImmersiveEscape()).toBe(true);
-    expect(immersiveStore.get().slot).toEqual(PREVIEW_SLOT);
-    expect(immersiveStore.get().hud).toBe('collapsed');
+    expect(immersiveStore.get().hud).toBe('card');
 
-    // Second Escape exits Immersive Mode completely.
+    expect(handleImmersiveEscape()).toBe(true);
+    expect(immersiveStore.get().hud).toBe('collapsed');
+    expect(immersiveStore.get().slot).toEqual(PREVIEW_SLOT);
+
     expect(handleImmersiveEscape()).toBe(true);
     expect(immersiveStore.get().slot).toBeUndefined();
 
-    // Subsequent Escape is ignored so other handlers can run.
     expect(handleImmersiveEscape()).toBe(false);
+  });
+
+  it('extracts latest Sky turn prompt, compact tool pills, reply, and turn count cleanly', () => {
+    const entries: Entry[] = [
+      { id: 'u1', kind: 'user', text: 'First question', images: 0 },
+      { id: 'a1', kind: 'assistant', text: 'First answer' },
+      { id: 'u2', kind: 'user', text: 'find a good bar near there', images: 0 },
+      { id: 't1', kind: 'tool-use', toolUseId: 'tu-1', name: 'Read', input: { file_path: '/Users/demo/bars.md' } },
+      { id: 'r1', kind: 'tool-result', toolUseId: 'tu-1', isError: false, text: 'ok', images: 0, truncated: false },
+      { id: 'a2', kind: 'assistant', text: 'Here are some great bars near Mijote.' },
+    ];
+    const summary = extractLatestSkyTurn(entries, null);
+    expect(summary.turnCount).toBe(2);
+    expect(summary.promptText).toBe('find a good bar near there');
+    expect(summary.tools).toEqual([{ id: 'tu-1', label: 'Read · bars.md', done: true }]);
+    expect(summary.replyText).toBe('Here are some great bars near Mijote.');
+    expect(summary.streaming).toBe(false);
   });
 
   it('preserves CSS invariants (literal backdrop-filter, light theme, reduced motion, macOS inset, anti-spoof scrim)', () => {

@@ -305,25 +305,6 @@ const CONTENT_SELECTORS: Array<{
     padX: 20,
     padY: 14,
   },
-
-  // Immersive Mode borderless floating conversation — identical content selectors & padding
-  // to `.dstage .conversation` over the atmospheric background, with the immersed artifact as bg.
-  { selector: '.immersive-sheet .conversation .conv-head', padX: 18, padY: 12 },
-  {
-    selector: '.immersive-sheet .conversation .row > *, .immersive-sheet .conversation .empty',
-    clipSelector: '.immersive-sheet .conv-viewport',
-    padX: 24,
-    padY: 16,
-  },
-  {
-    selector:
-      '.immersive-sheet .conversation .composer, .immersive-sheet .conversation .pending, ' +
-      '.immersive-sheet .conversation .pinned-tasks, .immersive-sheet .conversation .banner, ' +
-      '.immersive-sheet .conversation .card-error, .immersive-sheet .conversation .to-bottom, ' +
-      '.immersive-sheet .conversation .review-forward-bar',
-    padX: 22,
-    padY: 14,
-  },
 ];
 
 /**

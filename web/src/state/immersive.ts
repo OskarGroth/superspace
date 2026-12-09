@@ -1,21 +1,48 @@
-// Local-only state for Immersive Artifact Mode.
+// Local-only state & pure turn-extraction helpers for Immersive Artifact Mode.
 // Promotes any non-thread artifact/preview/widget/surface to full-bleed 100vw x 100vh background
-// while workspace chrome recedes into an auto-collapsing floating HUD.
+// while workspace UI recedes into a Sky-inspired stacked frosted glass card + floating action strip.
 // Intentionally local-only (never mutates WorkspaceSpec or pollutes Workspace Undo history).
 
-import type { WorkspaceSlot } from '../../../shared/types.ts';
+import type { Entry, LiveState, WorkspaceSlot } from '../../../shared/types.ts';
 import { Store } from './store.ts';
 
-export type ImmersiveHudState = 'collapsed' | 'expanded';
+export type ImmersiveHudState = 'collapsed' | 'card' | 'history';
 
 export interface ImmersiveState {
   /** Currently promoted full-bleed slot, or undefined when in standard stage view. */
   slot: WorkspaceSlot | undefined;
-  /** Floating HUD mode: compact bottom command pill vs frosted conversation sheet. */
+  /** Floating HUD mode: compact prompt slab, Sky single-turn card, or full scrollable thread history. */
   hud: ImmersiveHudState;
   /** True when user is actively interacting with the background artifact so floating chrome dims/recedes. */
   quiet: boolean;
 }
+
+export interface SkyToolChip {
+  id: string;
+  label: string;
+  done: boolean;
+  failed?: boolean;
+}
+
+export interface SkyTurnSummary {
+  /** Total number of user-initiated turns in the loaded conversation. */
+  turnCount: number;
+  /** Latest user prompt text (if any). */
+  promptText?: string;
+  /** Compact tool pills for the latest turn (matching Sky's translucent tool badges). */
+  tools: SkyToolChip[];
+  /** Extra hidden tool count beyond the visible chip cap. */
+  extraTools: number;
+  /** Latest assistant reply markdown text (or live streaming partial text). */
+  replyText?: string;
+  /** True while replyText is actively streaming. */
+  streaming: boolean;
+  /** Live working/thinking status label when no reply text has arrived yet. */
+  statusText?: string;
+}
+
+const MAX_TOOL_CHIPS = 3;
+const IGNORED_META_TOOLS = new Set(['TodoWrite', 'update_steps', 'update_focus']);
 
 export const immersiveStore = new Store<ImmersiveState>({
   slot: undefined,
@@ -38,6 +65,99 @@ export function pickImmersibleSlot(visibleSlots: readonly WorkspaceSlot[]): Work
   if (candidates.length === 0) return undefined;
   const preferred = candidates.find((s) => s.kind === 'preview' || s.kind === 'widget' || s.kind === 'artifact');
   return preferred ?? candidates[0];
+}
+
+function summarizeToolLabel(name: string, input?: Record<string, unknown>): string {
+  const cleanName = name.replace(/^mcp__[^_]+__/, '');
+  if (!input) return cleanName;
+  const raw =
+    (typeof input.description === 'string' && input.description) ||
+    (typeof input.file_path === 'string' && input.file_path.split('/').pop()) ||
+    (typeof input.path === 'string' && input.path.split('/').pop()) ||
+    (typeof input.pattern === 'string' && input.pattern) ||
+    (typeof input.query === 'string' && input.query) ||
+    (typeof input.command === 'string' && input.command.split('\n')[0]);
+  if (!raw) return cleanName;
+  const compact = raw.trim().slice(0, 32);
+  return compact ? `${cleanName} · ${compact}${raw.trim().length > 32 ? '…' : ''}` : cleanName;
+}
+
+/**
+ * Extracts the latest prompt, compact tool pills, and reply for the Sky-style single-turn card
+ * without duplicating full conversation state.
+ */
+export function extractLatestSkyTurn(entries: readonly Entry[], live: LiveState | null): SkyTurnSummary {
+  const resultsById = new Map<string, Extract<Entry, { kind: 'tool-result' }>>();
+  for (const e of entries) {
+    if (e.kind === 'tool-result') resultsById.set(e.toolUseId, e);
+  }
+
+  const turns: Entry[][] = [];
+  for (const e of entries) {
+    if (e.kind === 'user' || e.kind === 'compact-summary') {
+      turns.push([e]);
+    } else if (turns.length > 0) {
+      turns[turns.length - 1]!.push(e);
+    } else if (e.kind === 'assistant' || e.kind === 'tool-use') {
+      turns.push([e]);
+    }
+  }
+
+  const lastTurn = turns[turns.length - 1] ?? [];
+  let promptText: string | undefined;
+  let lastAssistant: string | undefined;
+  const allTools: SkyToolChip[] = [];
+
+  for (const e of lastTurn) {
+    if (e.kind === 'user' && e.text.trim()) {
+      promptText = e.text.trim();
+    } else if (e.kind === 'assistant' && e.text.trim()) {
+      lastAssistant = e.text.trim();
+    } else if (e.kind === 'tool-use' && !IGNORED_META_TOOLS.has(e.name)) {
+      const res = resultsById.get(e.toolUseId);
+      allTools.push({
+        id: e.toolUseId,
+        label: summarizeToolLabel(e.name, e.input),
+        done: Boolean(res),
+        ...(res?.isError ? { failed: true } : {}),
+      });
+    }
+  }
+
+  // Merge any actively running live tools that aren't already in the transcript list.
+  if (live?.activeTools?.length) {
+    const seen = new Set(allTools.map((t) => t.id));
+    for (const active of live.activeTools) {
+      if (seen.has(active.id) || IGNORED_META_TOOLS.has(active.name)) continue;
+      const summary = active.summary?.trim();
+      const label = summary
+        ? `${active.name} · ${summary.slice(0, 32)}${summary.length > 32 ? '…' : ''}`
+        : active.name;
+      allTools.push({ id: active.id, label, done: false });
+    }
+  }
+
+  const partialText = live?.phase === 'working' ? live.partial?.text?.trim() : undefined;
+  const streaming = Boolean(partialText);
+  const replyText = partialText || lastAssistant;
+
+  let statusText: string | undefined;
+  if (live?.phase === 'working' && !partialText) {
+    statusText = live.focus?.trim() || (live.partial?.thinking ? 'Thinking…' : 'Working…');
+  }
+
+  const visibleTools = allTools.slice(-MAX_TOOL_CHIPS);
+  const extraTools = Math.max(0, allTools.length - visibleTools.length);
+
+  return {
+    turnCount: turns.length,
+    ...(promptText ? { promptText } : {}),
+    tools: visibleTools,
+    extraTools,
+    ...(replyText ? { replyText } : {}),
+    streaming,
+    ...(statusText ? { statusText } : {}),
+  };
 }
 
 export function enterImmersive(slot: WorkspaceSlot): void {
@@ -65,14 +185,14 @@ export function setImmersiveHud(hud: ImmersiveHudState): void {
   immersiveStore.set({
     ...cur,
     hud,
-    quiet: hud === 'expanded' ? false : cur.quiet,
+    quiet: hud !== 'collapsed' ? false : cur.quiet,
   });
 }
 
 export function toggleImmersiveHud(): void {
   const cur = immersiveStore.get();
   if (!cur.slot) return;
-  const next: ImmersiveHudState = cur.hud === 'expanded' ? 'collapsed' : 'expanded';
+  const next: ImmersiveHudState = cur.hud === 'collapsed' ? 'card' : 'collapsed';
   immersiveStore.set({
     ...cur,
     hud: next,
@@ -83,7 +203,7 @@ export function toggleImmersiveHud(): void {
 export function setImmersiveQuiet(quiet: boolean): void {
   const cur = immersiveStore.get();
   if (!cur.slot) return;
-  if (cur.quiet === quiet && !(quiet && cur.hud === 'expanded')) return;
+  if (cur.quiet === quiet && !(quiet && cur.hud !== 'collapsed')) return;
   immersiveStore.set({
     ...cur,
     hud: quiet ? 'collapsed' : cur.hud,
@@ -93,14 +213,18 @@ export function setImmersiveQuiet(quiet: boolean): void {
 
 /**
  * Handles Escape inside Immersive Mode:
- * 1) If the floating conversation sheet is expanded, collapse it back to the quiet pill.
- * 2) If already collapsed, exit Immersive Mode back to the standard stage.
- * Returns true if Immersive Mode consumed the Escape key.
+ * 1) Full history -> Sky single-turn card
+ * 2) Sky card -> collapsed prompt bar
+ * 3) Collapsed -> exit Immersive Mode back to normal workspace
  */
 export function handleImmersiveEscape(): boolean {
   const cur = immersiveStore.get();
   if (!cur.slot) return false;
-  if (cur.hud === 'expanded') {
+  if (cur.hud === 'history') {
+    immersiveStore.set({ ...cur, hud: 'card', quiet: false });
+    return true;
+  }
+  if (cur.hud === 'card') {
     immersiveStore.set({ ...cur, hud: 'collapsed', quiet: false });
     return true;
   }
