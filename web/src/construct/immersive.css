@@ -167,11 +167,11 @@
   padding: 0 12px 0 10px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(20, 23, 31, 0.64);
+  background: rgba(18, 21, 29, 0.34);
   color: rgba(248, 250, 252, 0.92);
-  -webkit-backdrop-filter: blur(22px) saturate(145%);
-  backdrop-filter: blur(22px) saturate(145%);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+  -webkit-backdrop-filter: blur(28px) contrast(0.52) brightness(0.48) saturate(1.18);
+  backdrop-filter: blur(28px) contrast(0.52) brightness(0.48) saturate(1.18);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2), inset 0 0.5px 0 rgba(255, 255, 255, 0.18);
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
@@ -179,8 +179,8 @@
 }
 
 .immersive-exit-pill:hover {
-  background: rgba(28, 32, 43, 0.8);
-  border-color: rgba(255, 255, 255, 0.26);
+  background: rgba(24, 28, 38, 0.5);
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
 .immersive-exit-sep {
@@ -294,9 +294,9 @@
   border-radius: 14px 14px 0 0;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-bottom: none;
-  background: rgba(34, 39, 52, 0.56);
-  -webkit-backdrop-filter: blur(28px) saturate(140%);
-  backdrop-filter: blur(28px) saturate(140%);
+  background: rgba(24, 28, 38, 0.26);
+  -webkit-backdrop-filter: blur(36px) contrast(0.5) brightness(0.52) saturate(1.16);
+  backdrop-filter: blur(36px) contrast(0.5) brightness(0.52) saturate(1.16);
   cursor: pointer;
   padding: 0;
   transition: height 160ms ease, background 160ms ease, transform 160ms ease;
@@ -304,23 +304,23 @@
 
 .sky-stack-back:hover {
   height: 15px;
-  background: rgba(44, 50, 66, 0.72);
+  background: rgba(34, 40, 54, 0.42);
 }
 
-/* Main Frosted Sky Glass Slab */
+/* Main Frosted Sky Glass Slab — luminance-compressed vibrancy over any background */
 .sky-card {
   pointer-events: auto;
   width: 100%;
-  border-radius: 20px;
+  border-radius: 22px;
   border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(24, 28, 38, 0.74);
+  background: rgba(16, 19, 27, 0.34);
   color: #f1f5f9;
-  -webkit-backdrop-filter: blur(36px) saturate(150%);
-  backdrop-filter: blur(36px) saturate(150%);
+  -webkit-backdrop-filter: blur(44px) contrast(0.48) brightness(0.44) saturate(1.22);
+  backdrop-filter: blur(44px) contrast(0.48) brightness(0.44) saturate(1.22);
   box-shadow:
-    0 22px 58px rgba(0, 0, 0, 0.42),
-    0 4px 16px rgba(0, 0, 0, 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    0 20px 54px rgba(0, 0, 0, 0.34),
+    0 3px 12px rgba(0, 0, 0, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
   box-sizing: border-box;
   overflow: hidden;
   animation: sky-card-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -716,11 +716,11 @@
   padding: 0 10px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(24, 28, 38, 0.44);
-  color: rgba(248, 250, 252, 0.9);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-  backdrop-filter: blur(18px) saturate(140%);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  background: rgba(18, 22, 31, 0.28);
+  color: rgba(248, 250, 252, 0.92);
+  -webkit-backdrop-filter: blur(24px) contrast(0.55) brightness(0.55) saturate(1.18);
+  backdrop-filter: blur(24px) contrast(0.55) brightness(0.55) saturate(1.18);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
@@ -729,7 +729,7 @@
 
 .sky-action-pill:hover,
 .sky-action-pill.is-active {
-  background: rgba(34, 40, 54, 0.68);
+  background: rgba(28, 34, 48, 0.48);
   border-color: rgba(255, 255, 255, 0.34);
 }
 
@@ -756,14 +756,16 @@
 /* ── Light Theme Parity (Sky's Iconic Cool Frosted Daylight Glass) ────────── */
 
 :root[data-theme='light'] .immersive-exit-pill {
-  background: rgba(240, 245, 250, 0.78);
-  border-color: rgba(255, 255, 255, 0.72);
+  background: rgba(244, 248, 252, 0.34);
+  border-color: rgba(255, 255, 255, 0.64);
   color: #0f172a;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12);
+  -webkit-backdrop-filter: blur(28px) contrast(0.42) brightness(1.52) saturate(1.14);
+  backdrop-filter: blur(28px) contrast(0.42) brightness(1.52) saturate(1.14);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08), inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
 }
 
 :root[data-theme='light'] .immersive-exit-pill:hover {
-  background: rgba(248, 250, 252, 0.92);
+  background: rgba(248, 251, 255, 0.52);
 }
 
 :root[data-theme='light'] .immersive-exit-sep {
@@ -784,22 +786,26 @@
 }
 
 :root[data-theme='light'] .sky-stack-back {
-  background: rgba(226, 234, 242, 0.62);
-  border-color: rgba(255, 255, 255, 0.55);
+  background: rgba(236, 242, 248, 0.28);
+  border-color: rgba(255, 255, 255, 0.56);
+  -webkit-backdrop-filter: blur(36px) contrast(0.42) brightness(1.5) saturate(1.12);
+  backdrop-filter: blur(36px) contrast(0.42) brightness(1.5) saturate(1.12);
 }
 
 :root[data-theme='light'] .sky-stack-back:hover {
-  background: rgba(235, 241, 247, 0.78);
+  background: rgba(242, 247, 252, 0.44);
 }
 
 :root[data-theme='light'] .sky-card {
-  background: rgba(234, 240, 246, 0.78);
-  border-color: rgba(255, 255, 255, 0.72);
+  background: rgba(244, 248, 252, 0.32);
+  border-color: rgba(255, 255, 255, 0.66);
   color: #0f172a;
+  -webkit-backdrop-filter: blur(44px) contrast(0.38) brightness(1.62) saturate(1.15);
+  backdrop-filter: blur(44px) contrast(0.38) brightness(1.62) saturate(1.15);
   box-shadow:
-    0 22px 54px rgba(15, 23, 42, 0.2),
-    0 4px 14px rgba(15, 23, 42, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    0 18px 48px rgba(15, 23, 42, 0.14),
+    0 2px 10px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.88);
 }
 
 :root[data-theme='light'] .sky-mark {
@@ -865,16 +871,18 @@
 }
 
 :root[data-theme='light'] .sky-action-pill {
-  background: rgba(242, 246, 250, 0.58);
-  border-color: rgba(255, 255, 255, 0.66);
-  color: rgba(15, 23, 42, 0.86);
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.1);
+  background: rgba(244, 248, 252, 0.3);
+  border-color: rgba(255, 255, 255, 0.62);
+  color: rgba(15, 23, 42, 0.88);
+  -webkit-backdrop-filter: blur(24px) contrast(0.44) brightness(1.52) saturate(1.14);
+  backdrop-filter: blur(24px) contrast(0.44) brightness(1.52) saturate(1.14);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08), inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
 }
 
 :root[data-theme='light'] .sky-action-pill:hover,
 :root[data-theme='light'] .sky-action-pill.is-active {
-  background: rgba(250, 252, 255, 0.84);
-  border-color: rgba(255, 255, 255, 0.9);
+  background: rgba(250, 252, 255, 0.54);
+  border-color: rgba(255, 255, 255, 0.86);
 }
 
 :root[data-theme='light'] .sky-action-voice .voice-btn {
@@ -887,19 +895,32 @@
 }
 
 @media (prefers-color-scheme: light) {
-  :root:not([data-theme='dark']) .sky-card {
-    background: rgba(234, 240, 246, 0.78);
-    border-color: rgba(255, 255, 255, 0.72);
+  :root:not([data-theme='dark']) .immersive-exit-pill {
+    background: rgba(244, 248, 252, 0.34);
+    border-color: rgba(255, 255, 255, 0.64);
     color: #0f172a;
+    -webkit-backdrop-filter: blur(28px) contrast(0.42) brightness(1.52) saturate(1.14);
+    backdrop-filter: blur(28px) contrast(0.42) brightness(1.52) saturate(1.14);
+  }
+  :root:not([data-theme='dark']) .sky-card {
+    background: rgba(244, 248, 252, 0.32);
+    border-color: rgba(255, 255, 255, 0.66);
+    color: #0f172a;
+    -webkit-backdrop-filter: blur(44px) contrast(0.38) brightness(1.62) saturate(1.15);
+    backdrop-filter: blur(44px) contrast(0.38) brightness(1.62) saturate(1.15);
   }
   :root:not([data-theme='dark']) .sky-stack-back {
-    background: rgba(226, 234, 242, 0.62);
-    border-color: rgba(255, 255, 255, 0.55);
+    background: rgba(236, 242, 248, 0.28);
+    border-color: rgba(255, 255, 255, 0.56);
+    -webkit-backdrop-filter: blur(36px) contrast(0.42) brightness(1.5) saturate(1.12);
+    backdrop-filter: blur(36px) contrast(0.42) brightness(1.5) saturate(1.12);
   }
   :root:not([data-theme='dark']) .sky-action-pill {
-    background: rgba(242, 246, 250, 0.58);
-    border-color: rgba(255, 255, 255, 0.66);
-    color: rgba(15, 23, 42, 0.86);
+    background: rgba(244, 248, 252, 0.3);
+    border-color: rgba(255, 255, 255, 0.62);
+    color: rgba(15, 23, 42, 0.88);
+    -webkit-backdrop-filter: blur(24px) contrast(0.44) brightness(1.52) saturate(1.14);
+    backdrop-filter: blur(24px) contrast(0.44) brightness(1.52) saturate(1.14);
   }
 }
 
