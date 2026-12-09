@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Entry, WorkspaceSlot } from '../shared/types.ts';
+import { extractArtifactSkyPalette } from '../web/src/construct/skyPalette.ts';
 import {
   enterImmersive,
   exitImmersive,
@@ -101,6 +102,18 @@ describe('immersive artifact mode state', () => {
     expect(summary.tools).toEqual([{ id: 'tu-1', label: 'Read · bars.md', done: true }]);
     expect(summary.replyText).toBe('Here are some great bars near Mijote.');
     expect(summary.streaming).toBe(false);
+  });
+
+  it('extracts vibrant two-stop Sky Smoke palettes from artifact CSS gradients with safe fallbacks', () => {
+    const html = `<style>body{background:linear-gradient(135deg,#6b21a8,#ec4899);color:#fff;}</style>`;
+    const pal = extractArtifactSkyPalette(html, true);
+    expect(pal.a[0]).toBeGreaterThan(0.3);
+    expect(pal.a[2]).toBeGreaterThan(0.5);
+    expect(pal.b[0]).toBeGreaterThan(0.6);
+
+    const fallback = extractArtifactSkyPalette(undefined, false);
+    expect(fallback.a).toHaveLength(3);
+    expect(fallback.b).toHaveLength(3);
   });
 
   it('preserves CSS invariants (literal backdrop-filter, light theme, reduced motion, macOS inset, anti-spoof scrim)', () => {

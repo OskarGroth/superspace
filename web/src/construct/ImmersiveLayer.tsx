@@ -47,6 +47,8 @@ import {
   PlusIcon,
 } from './icons.tsx';
 import { MissionBoard } from './MissionBoard.tsx';
+import { extractArtifactSkyPalette } from './skyPalette.ts';
+import { SkySmokeCanvas } from './SkySmokeCanvas.tsx';
 import { TerminalPane } from './TerminalPane.tsx';
 import { WidgetPane } from './WidgetPane.tsx';
 import './immersive.css';
@@ -462,7 +464,6 @@ function ImmersiveSessionHud(props: {
                     if (!deckFanned()) setDeckFanned(true);
                   }}
                 >
-                  <div class="sky-card-bloom" aria-hidden="true" />
                   <section
                     class="sky-card sky-card-turn"
                     aria-label={deckFanned() ? (prev().promptText ?? 'Previous turn') : 'Show previous turn'}
@@ -475,7 +476,6 @@ function ImmersiveSessionHud(props: {
 
             {/* Front Active Turn Card: smooth spring height growth as response streams */}
             <div class="sky-card-shell sky-deck-front">
-              <div class="sky-card-bloom" aria-hidden="true" />
               <div ref={(el) => (frontCardHeightEl = el)} class="sky-card sky-card-height-shell">
                 <section
                   ref={(el) => (frontCardMeasureEl = el)}
@@ -492,7 +492,6 @@ function ImmersiveSessionHud(props: {
         {/* Mode 2: Full Scrollable Thread History inside the same Luminous Sky Slab */}
         <Show when={effectiveHud() === 'history'}>
           <div class="sky-card-shell">
-            <div class="sky-card-bloom" aria-hidden="true" />
             <section class="sky-card sky-card-history" aria-label={`Conversation history: ${sessionTitle()}`}>
               <Show when={props.session.id} keyed>
                 {(_sid) => (
@@ -519,8 +518,6 @@ function ImmersiveSessionHud(props: {
 
         {/* Borderless Luminous Sky Ribbon — auto-growing multi-line prompt + floating micro-pills */}
         <div class={['sky-bar', { 'is-typing': isTypingMode() }]} role="region" aria-label="Floating prompt and actions">
-          <div class="sky-bar-bloom" aria-hidden="true" />
-
           <button
             type="button"
             class="sky-orb-btn"
@@ -881,6 +878,17 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     return false;
   });
 
+  const smokePalette = createMemo(() => {
+    const light =
+      typeof document !== 'undefined' &&
+      (document.documentElement.dataset.theme === 'light' ||
+        (document.documentElement.dataset.theme !== 'dark' &&
+          typeof matchMedia === 'function' &&
+          matchMedia('(prefers-color-scheme: light)').matches));
+    const artContent = resolvedArtifact()?.content ?? resolvedWidget()?.html;
+    return extractArtifactSkyPalette(artContent, light);
+  });
+
   const handleCanvasInteract = () => {
     if (!hasPending()) {
       setImmersiveQuiet(true);
@@ -1064,6 +1072,12 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
             </button>
           </div>
 
+          {/* Layer 2.5: Real-Time WebGL GLSL Sky Smoke Shader (unclipped Gaussian bloom + optical grain) */}
+          <SkySmokeCanvas
+            palette={smokePalette()}
+            quiet={quiet() && hud() === 'collapsed' && !hasPending() && !draftActive()}
+          />
+
           {/* Layer 2 & 3: Sky Fluid Card Deck + Borderless Glowing Bar */}
           <Show
             when={hudSession()}
@@ -1085,7 +1099,6 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                       props.onOpenNewAgent?.();
                     }}
                   >
-                    <div class="sky-bar-bloom" aria-hidden="true" />
                     <PlusIcon size={14} />
                     <span>New Agent</span>
                   </button>

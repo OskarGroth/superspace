@@ -236,6 +236,17 @@
   to { opacity: 1; }
 }
 
+/* ── Layer 2.5: Real-Time WebGL GLSL Sky Smoke Canvas ─────────────────────── */
+
+.sky-smoke-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 73;
+  pointer-events: none;
+}
+
 /* ── Layer 3: Sky Dock — Compact Stacked Luminous Cards + Borderless Ribbon ── */
 
 .sky-dock {
@@ -315,10 +326,6 @@
   overflow: hidden;
 }
 
-.sky-deck-back:not(.is-fanned) .sky-card-bloom {
-  opacity: 0.45;
-}
-
 .sky-deck-back.is-fanned {
   max-height: 240px;
   margin-bottom: 0;
@@ -384,31 +391,19 @@
   }
 }
 
-/* Soft unclipped ambient light halo behind the card (zero hard clipped backdrop-filter box) */
-.sky-card-bloom {
-  position: absolute;
-  inset: -6px;
-  border-radius: 22px;
-  pointer-events: none;
-  z-index: 0;
-  box-shadow:
-    0 0 38px rgba(148, 185, 255, 0.22),
-    0 12px 32px rgba(0, 0, 0, 0.22);
-}
-
-/* High-Saturation Luminous Sky Glass Card (Dark Mode — jewel-toned glass) */
+/* High-Saturation Luminous Sky Glass Card (live optical blur layered cleanly atop WebGL SkySmokeCanvas) */
 .sky-card {
   position: relative;
   z-index: 1;
   pointer-events: auto;
   width: 100%;
   border-radius: 16px;
-  border: 0.5px solid rgba(255, 255, 255, 0.18);
-  background: rgba(12, 16, 28, 0.26);
+  border: 0.5px solid rgba(255, 255, 255, 0.16);
+  background: rgba(12, 16, 28, 0.24);
   color: rgba(248, 250, 252, 0.95);
-  -webkit-backdrop-filter: blur(44px) saturate(2.1) contrast(0.76) brightness(0.58);
-  backdrop-filter: blur(44px) saturate(2.1) contrast(0.76) brightness(0.58);
-  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
+  -webkit-backdrop-filter: blur(40px) saturate(1.9) contrast(0.76) brightness(0.6);
+  backdrop-filter: blur(40px) saturate(1.9) contrast(0.76) brightness(0.6);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.2);
   box-sizing: border-box;
   overflow: hidden;
 }
@@ -609,24 +604,6 @@
   align-items: flex-start;
   width: 100%;
   padding: 4px 6px;
-}
-
-/* Subtle unclipped soft glow ONLY behind active typing ribbon (never a clipped UFO oval!) */
-.sky-bar-bloom {
-  position: absolute;
-  inset: -4px -10px;
-  border-radius: 999px;
-  pointer-events: none;
-  z-index: 0;
-  background: rgba(148, 185, 255, 0.22);
-  filter: blur(18px);
-  opacity: 0.55;
-  transition: opacity 200ms ease, background 200ms ease;
-}
-
-.sky-bar.is-typing .sky-bar-bloom {
-  opacity: 0.9;
-  background: rgba(168, 200, 255, 0.3);
 }
 
 .sky-new-agent-btn {
@@ -855,19 +832,13 @@
   backdrop-filter: blur(36px) saturate(2.0) contrast(0.6) brightness(1.52);
 }
 
-:root[data-theme='light'] .sky-card-bloom {
-  box-shadow:
-    0 0 40px rgba(255, 255, 255, 0.34),
-    0 12px 32px rgba(15, 23, 42, 0.12);
-}
-
 :root[data-theme='light'] .sky-card {
-  background: rgba(255, 255, 255, 0.36);
-  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.32);
+  border-color: rgba(255, 255, 255, 0.38);
   color: #0f172a;
-  -webkit-backdrop-filter: blur(44px) saturate(2.1) contrast(0.52) brightness(1.64);
-  backdrop-filter: blur(44px) saturate(2.1) contrast(0.52) brightness(1.64);
-  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.65);
+  -webkit-backdrop-filter: blur(40px) saturate(1.9) contrast(0.56) brightness(1.56);
+  backdrop-filter: blur(40px) saturate(1.9) contrast(0.56) brightness(1.56);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.6);
 }
 
 :root[data-theme='light'] .sky-turn-head {
@@ -895,12 +866,6 @@
   border-color: rgba(15, 23, 42, 0.14);
   background: rgba(255, 255, 255, 0.46);
   color: #0f172a;
-}
-
-/* Keep the bottom Sky bar sheer & crisp across BOTH bright and dark artifacts (matching Sky's light-mode screenshots!) */
-:root[data-theme='light'] .sky-bar-bloom {
-  background: rgba(148, 175, 220, 0.24);
-  filter: blur(18px);
 }
 
 :root[data-theme='light'] .sky-bar textarea.sky-ribbon-input,
