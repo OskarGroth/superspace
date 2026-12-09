@@ -306,27 +306,14 @@ const CONTENT_SELECTORS: Array<{
     padY: 14,
   },
 
-  // Immersive Mode borderless floating conversation — hug ONLY actual drawn text blocks,
-  // shrink-wrapped user pills, header controls, pending cards, and composer so empty
-  // horizontal/vertical space stays 100% sharp over the live background artifact.
+  // Immersive Mode borderless floating conversation — identical content selectors & padding
+  // to `.dstage .conversation` over the atmospheric background, with the immersed artifact as bg.
+  { selector: '.immersive-sheet .conversation .conv-head', padX: 18, padY: 12 },
   {
-    selector:
-      '.immersive-sheet .conversation .conv-head .conv-title, ' +
-      '.immersive-sheet .conversation .conv-head > :not(.conv-heading)',
-    padX: 14,
-    padY: 8,
-  },
-  {
-    selector:
-      '.immersive-sheet .conversation .row .user-text, ' +
-      '.immersive-sheet .conversation .row .assistant .md > *, ' +
-      '.immersive-sheet .conversation .row .fold, ' +
-      '.immersive-sheet .conversation .row .live-pulse-row, ' +
-      '.immersive-sheet .conversation .row .child-worker-row, ' +
-      '.immersive-sheet .conversation .empty',
+    selector: '.immersive-sheet .conversation .row > *, .immersive-sheet .conversation .empty',
     clipSelector: '.immersive-sheet .conv-viewport',
-    padX: 18,
-    padY: 10,
+    padX: 24,
+    padY: 16,
   },
   {
     selector:
@@ -334,8 +321,8 @@ const CONTENT_SELECTORS: Array<{
       '.immersive-sheet .conversation .pinned-tasks, .immersive-sheet .conversation .banner, ' +
       '.immersive-sheet .conversation .card-error, .immersive-sheet .conversation .to-bottom, ' +
       '.immersive-sheet .conversation .review-forward-bar',
-    padX: 18,
-    padY: 12,
+    padX: 22,
+    padY: 14,
   },
 ];
 
