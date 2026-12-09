@@ -2312,8 +2312,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       return;
     }
     if (parts[2] === 'app.zip') {
-      const zipPath = join(desktopDir, 'dist', 'Superspace-macOS.zip');
-      if (!existsSync(zipPath)) {
+      const stateZip = join(STATE_DIR, 'desktop', 'Superspace-macOS.zip');
+      const repoZip = join(desktopDir, 'dist', 'Superspace-macOS.zip');
+      const zipPath = existsSync(stateZip) ? stateZip : existsSync(repoZip) ? repoZip : undefined;
+      if (!zipPath) {
         return json(res, { error: 'Superspace-macOS.zip not built yet (run `npm run desktop:build` on the host)' }, 404);
       }
       const st = statSync(zipPath);

@@ -3,6 +3,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -93,6 +94,14 @@ execFileSync('codesign', ['--force', '--deep', '--sign', '-', TARGET_APP], { std
 const ZIP_PATH = join(OUT_DIR, 'Superspace-macOS.zip');
 rmSync(ZIP_PATH, { force: true });
 execFileSync('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', TARGET_APP, ZIP_PATH], { stdio: 'inherit' });
+
+// Mirror archive into Superspace's state dir so the background LaunchAgent release worktree can serve it directly.
+const stateDesktopDir = join(
+  process.env.SUPERSPACE_STATE_DIR?.trim() || join(homedir(), 'Library', 'Application Support', 'Superspace'),
+  'desktop',
+);
+mkdirSync(stateDesktopDir, { recursive: true, mode: 0o700 });
+copyFileSync(ZIP_PATH, join(stateDesktopDir, 'Superspace-macOS.zip'));
 
 console.log(`Built macOS app bundle: ${TARGET_APP}`);
 console.log(`Built macOS archive:    ${ZIP_PATH}`);
