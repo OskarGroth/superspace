@@ -497,23 +497,23 @@
   inset: 0;
   z-index: 66;
   pointer-events: none;
-  background: rgba(11, 12, 16, 0.56);
-  -webkit-backdrop-filter: blur(32px) saturate(145%);
-  backdrop-filter: blur(32px) saturate(145%);
+  background: rgba(11, 13, 18, 0.24);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+  backdrop-filter: blur(28px) saturate(165%);
   transition: opacity 200ms ease;
 }
 
 :root[data-theme='light'] .immersive-root > .immersive-blur-layer {
-  background: rgba(250, 251, 253, 0.74);
-  -webkit-backdrop-filter: blur(34px) saturate(135%);
-  backdrop-filter: blur(34px) saturate(135%);
+  background: rgba(255, 255, 255, 0.34);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+  backdrop-filter: blur(28px) saturate(165%);
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']) .immersive-root > .immersive-blur-layer {
-    background: rgba(250, 251, 253, 0.74);
-    -webkit-backdrop-filter: blur(34px) saturate(135%);
-    backdrop-filter: blur(34px) saturate(135%);
+    background: rgba(255, 255, 255, 0.34);
+    -webkit-backdrop-filter: blur(28px) saturate(165%);
+    backdrop-filter: blur(28px) saturate(165%);
   }
 }
 
@@ -569,6 +569,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  padding-bottom: 4px;
 }
 
 .immersive-sheet-body .conversation.embedded {
@@ -581,6 +582,11 @@
   padding: 8px 6px 10px;
   border-bottom: none;
   background: transparent;
+}
+
+.immersive-sheet-body .conversation.embedded .conv-title {
+  width: fit-content;
+  max-width: 100%;
 }
 
 .immersive-sheet-body .conversation.embedded .conv-viewport {

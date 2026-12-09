@@ -705,7 +705,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
 
           {/* Layer 0.5: Borderless Feathered Optical Blur behind floating expanded conversation */}
           <Show when={hud() === 'expanded'}>
-            <ContentBlurLayer falloffPx={36} class="immersive-blur-layer" />
+            <ContentBlurLayer falloffPx={22} class="immersive-blur-layer" />
           </Show>
 
           {/* Layer 1: Whisper-Quiet Top-Left Exit Pill */}
