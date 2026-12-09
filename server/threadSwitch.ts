@@ -15,7 +15,7 @@
 //   per-handoff randomized untrusted-data boundary (`<<<SUPERSPACE_DELTA_<12-hex>>>>`), capped at
 //   MAX_HANDOFF_CHARS (16,000 chars), scrubbed of ASCII control chars and boundary tokens, and
 //   excluding thinking blocks, raw tool dumps, attachments, notices, and extensions.
-// - Provenance is preserved (`Oskar:` vs `[Agent mail ...]:` vs `<SourceBackend>:`).
+// - Provenance is preserved (`User:` vs `[Agent mail ...]:` vs `<SourceBackend>:`).
 // - Authoritative `permissionMode` is re-read from the active session after async I/O and is
 //   never escalated.
 // - Never reads, stores, pools, or forwards auth tokens — drives existing detached runners only.

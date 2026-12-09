@@ -4,7 +4,7 @@
 
 ## Select evidence
 
-Substantive PRs require [independent agent review](DEVELOPMENT.md#independent-pr-review) before merge. The lanes below select test and runtime evidence; review does not require a full suite.
+Substantive PRs require [independent review](DEVELOPMENT.md#independent-review) before merge. The lanes below select test and runtime evidence; review does not require a full suite.
 
 | Change | Useful evidence |
 | --- | --- |

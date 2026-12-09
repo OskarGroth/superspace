@@ -26,6 +26,7 @@ import {
   Tray,
 } from 'electron';
 import { execFile } from 'node:child_process';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -186,6 +187,26 @@ function readLocalPairingSecret() {
   }
 }
 
+async function verifyLocalHostProof(secret, timeoutMs = 1500) {
+  if (!secret || !TARGET.isLocal) return false;
+  const nonce = randomBytes(16).toString('hex');
+  const expected = createHmac('sha256', secret).update(`superspace-host-proof:${nonce}`).digest();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${TARGET.origin}/api/pair/prove?nonce=${nonce}`, { signal: ctrl.signal });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (typeof data?.proof !== 'string' || !/^[0-9a-f]{64}$/i.test(data.proof)) return false;
+    const actual = Buffer.from(data.proof, 'hex');
+    return actual.length === expected.length && timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function isHostReachable(timeoutMs = 1500) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -194,12 +215,19 @@ async function isHostReachable(timeoutMs = 1500) {
       fetch(`${TARGET.origin}/api/version`, { signal: ctrl.signal }),
       fetch(`${TARGET.origin}/`, { method: 'HEAD', signal: ctrl.signal }),
     ]);
-    return verRes.ok && rootRes.ok;
+    if (!verRes.ok || !rootRes.ok) return false;
   } catch {
     return false;
   } finally {
     clearTimeout(timer);
   }
+  // When targeting a local host with a known install secret, cryptographically prove the listener
+  // owns that secret so a local port squatter can never spoof the UI or steal the pairing key.
+  const localSecret = readLocalPairingSecret();
+  if (localSecret) {
+    return await verifyLocalHostProof(localSecret, timeoutMs);
+  }
+  return true;
 }
 
 function canStartLaunchAgent() {
@@ -614,9 +642,13 @@ async function createWindow() {
 }
 
 // IPC handlers (strictly origin-gated to the verified main frame)
-ipcMain.handle('superspace:get-local-key', (event) => {
+ipcMain.handle('superspace:get-local-key', async (event) => {
   if (!isTrustedMainFrame(event) || !TARGET.isLocal) return null;
-  return readLocalPairingSecret();
+  const secret = readLocalPairingSecret();
+  if (!secret) return null;
+  // Re-verify host proof right before releasing the key over IPC.
+  const proved = await verifyLocalHostProof(secret, 1500);
+  return proved ? secret : null;
 });
 
 ipcMain.on('superspace:set-attention', (event, count) => {

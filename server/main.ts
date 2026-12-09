@@ -11,7 +11,7 @@ import { homedir, tmpdir, userInfo } from 'node:os';
 import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, PRIMARY_PERMISSION_MODES, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
 import { GoalEngine } from './goals.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
@@ -1657,7 +1657,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         title: String(body.title ?? ''),
         description: typeof body.description === 'string' ? body.description : undefined,
         ownerSession: typeof body.ownerSession === 'string' ? body.ownerSession : undefined,
-        creatorSession: 'oskar',
+        creatorSession: 'owner',
         cohortId: typeof body.cohortId === 'string' ? body.cohortId : undefined,
         dependsOn: Array.isArray(body.dependsOn) ? body.dependsOn.filter((d: unknown): d is string => typeof d === 'string') : undefined,
         outcomeArtifactId: typeof body.outcomeArtifactId === 'string' ? body.outcomeArtifactId : undefined,
@@ -2267,6 +2267,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (parts[1] === 'health' && parts.length === 2) return json(res, await health());
   // Which code is running, for tools/service.ts status.
   if (parts[1] === 'version' && parts.length === 2) return json(res, { commit: COMMIT, protocol: RUNNER_PROTOCOL });
+  // Challenge-response proof for the local desktop app so a port-4317 squatter can never trick it into releasing the pairing key.
+  if (parts[1] === 'pair' && parts[2] === 'prove' && parts.length === 3) {
+    const nonce = url.searchParams.get('nonce') ?? '';
+    if (!/^[0-9a-f]{16,64}$/i.test(nonce)) return json(res, { error: 'Invalid nonce' }, 400);
+    const proof = createHmac('sha256', SECRET).update(`superspace-host-proof:${nonce.toLowerCase()}`).digest('hex');
+    return json(res, { ok: true, proof });
+  }
   if (parts[1] === 'previews' && parts.length === 2) {
     if (!previewProxy || !previewReady) {
       return json(res, { enabled: false, ports: [] });

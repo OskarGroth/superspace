@@ -16,12 +16,12 @@ const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; m
   desktop: {
     src: '/hero-desktop.png',
     alt: 'Superspace macOS Desktop App — frameless quiet obsidian canvas with live Contours relief and explicit approval card',
-    caption: 'Superspace.app on macOS — frameless obsidian window, live Contours surface, explicit Bash approval card, and Dock/Tray badges.',
+    caption: 'Superspace.app on macOS — frameless calm studio window, live surface, explicit Bash approval card, and Dock/Tray badges.',
   },
   qr: {
     src: '/hero-qr.png',
     alt: 'Superspace Settings — single-use 60-second QR code and 6-digit pairing code for iPhone over Tailscale',
-    caption: 'Settings → Pair a device — point your iPhone Camera at a single-use 60-second QR code. Permanent keys never enter URLs or logs.',
+    caption: 'Settings → Pair a device — point your iPhone Camera at a single-use 60-second QR code. Permanent keys stay off QR links.',
   },
   mobile: {
     src: '/hero-mobile.png',
@@ -59,7 +59,7 @@ const COMMANDS: Record<string, { cmd: string; note: string }> = {
   },
   install: {
     cmd: 'git clone https://github.com/OskarGroth/superspace.git && cd superspace && npm i && node tools/service.ts install',
-    note: 'Installs local Mac background host + Tailscale Serve with detached runners.',
+    note: 'Installs local Mac background host (then enable Tailscale Serve for remote iPhone access).',
   },
 };
 

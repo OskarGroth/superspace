@@ -161,7 +161,7 @@
               <h3>A living obsidian canvas, not another boxed IDE.</h3>
               <div class="pillar-body">
                 <p>
-                  Written from scratch in Solid 2 (~30k LOC, 17 runtime dependencies) with a frameless macOS desktop app
+                  Written from scratch in Solid 2 (~53k SLOC TypeScript, 18 runtime dependencies) with a frameless macOS desktop app
                   (<code>Superspace.app</code>). Bespoke interactive artifacts materialize directly beside your thread
                   in opaque-origin sandboxes, paired with <code>@file</code> &amp; <code>/slash</code> autocomplete,
                   inline File Viewer, and 100% local Apple Silicon Metal Whisper dictation.
@@ -250,8 +250,8 @@
 
           <div class="specs-row">
             <div>
-              <div class="spec-val">~30k</div>
-              <div class="spec-desc">Lines of Solid 2 + Node core</div>
+              <div class="spec-val">~53k</div>
+              <div class="spec-desc">SLOC of Solid 2 + Node TypeScript</div>
             </div>
             <div>
               <div class="spec-val">0 B</div>
@@ -287,8 +287,9 @@
               <tr>
                 <td>Agent Output &amp; UI</td>
                 <td>
-                  Untrusted transcripts and agent-generated HTML run inside opaque-origin <code>sandbox=""</code> frames
-                  (<code>default-src 'none'</code>) and can never read keys or trigger approvals.
+                  Markdown is strictly sanitized; interactive agent visuals run inside opaque-origin
+                  <code>sandbox="allow-scripts"</code> frames (no <code>allow-same-origin</code>, zero network/storage)
+                  and can never read keys or trigger approvals.
                 </td>
                 <td>If you explicitly click Allow on a destructive shell command, the command runs as you.</td>
               </tr>

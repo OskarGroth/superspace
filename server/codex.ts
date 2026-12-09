@@ -14,8 +14,21 @@ import { PERMISSION_MODES, type Effort, type PermissionMode, type SessionSetting
 import type { AuthStatus, LaunchMode } from './claude.ts';
 import type { LaunchExtra } from './backends.ts';
 
-const SCRUB_EXACT = new Set(['CLAUDECODE', 'NODE_OPTIONS', 'DEBUG', 'CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_PROJECT_ID']);
-const SCRUB_PREFIX = ['OPENAI_', 'AZURE_OPENAI_', 'CODEX_', 'ANTHROPIC_', 'CLAUDE_', 'OTEL_'];
+const SCRUB_EXACT = new Set([
+  'CLAUDECODE',
+  'NODE_OPTIONS',
+  'DEBUG',
+  'CODEX_API_KEY',
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'OPENAI_ORG_ID',
+  'OPENAI_PROJECT_ID',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+]);
+const SCRUB_PREFIX = ['OPENAI_', 'AZURE_OPENAI_', 'CODEX_', 'ANTHROPIC_', 'CLAUDE_', 'GEMINI_', 'OTEL_'];
 const KEEP = new Set(['CODEX_HOME']);
 
 /** Scrubbed environment for Codex child processes (zero API-key or base-URL overrides). */

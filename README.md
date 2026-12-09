@@ -38,7 +38,7 @@
 Most AI coding tools either put your repos on a **cloud relay** or ask you to **babysit 100 agent tabs**. Superspace is built for what comes after:
 
 - **Post-AI orchestration, not tab babysitting:** Run **Claude Code**, **OpenAI Codex**, and **Google Antigravity** side by side in isolated git worktrees. Agents delegate, message, and blind-audit each other under host-enforced budgets — surfacing only clear decisions, diffs, and proof.
-- **A living obsidian surface:** Built from scratch in **Solid 2** (~30k LOC, 17 runtime dependencies) with a frameless macOS desktop app (`Superspace.app`), `@file` & `/slash` autocomplete, syntax-highlighted File Viewer, 100% local **Metal Whisper** voice dictation, and opaque-origin sandboxed generative artifacts.
+- **A living workspace surface:** Built from scratch in **Solid 2** (~53k SLOC TypeScript, 18 runtime dependencies) with a frameless macOS desktop app (`Superspace.app`), `@file` & `/slash` autocomplete, syntax-highlighted File Viewer, 100% local **Metal Whisper** voice dictation, and opaque-origin sandboxed generative artifacts.
 - **Strictly yours:** One background host on your Mac with detached per-session runners that survive restarts and updates. Pair your iPhone in 2 seconds with a single-use 60-second **QR code** over private **Tailscale Serve** — zero cloud relays, zero API billing, zero telemetry.
 
 ---
@@ -61,8 +61,11 @@ npm run demo
 # Local dev host (binds 127.0.0.1:4317)
 npm run dev
 
-# Optional: Install background LaunchAgent + Tailscale Serve (detached runners survive restarts)
+# Optional: Install background LaunchAgent (detached runners survive restarts)
 node tools/service.ts install
+
+# Optional: Expose to your own devices over private Tailscale Serve
+/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=443 http://127.0.0.1:4318
 
 # Optional: Build standalone macOS desktop app (desktop/dist/Superspace.app)
 npm --prefix desktop install && node desktop/node_modules/electron/install.js
@@ -80,7 +83,7 @@ To pair your iPhone or another browser, open **Settings (`⌘,`) → Connection 
 | **Bring Your Own Subscription** | Drives unmodified `claude`, `codex app-server --stdio`, and `agy acp --stdio --sandbox` on your own logins. Scrubs API-key env vars from child runners; never reads or pools credentials. |
 | **Private Network Only** | Binds `127.0.0.1` + owner-only Tailscale Serve (`whois` device identity + owner login + 256-bit pairing key + exact `Origin` check on every write). Never binds `0.0.0.0`, never uses Funnel or cloud relays. |
 | **Zero Telemetry** | Literally zero analytics SDKs or phone-home requests. Zero-content push & OS notifications carry no session titles, prompts, or paths. |
-| **Explicit Approvals & Sandboxes** | Approvals stay manual by default. Agent-presented HTML/interactive UIs execute inside opaque-origin `sandbox=""` frames (`default-src 'none'` CSP) with zero access to storage or keys. |
+| **Explicit Approvals & Sandboxes** | Approvals stay manual by default. Markdown is sanitized HTML; interactive agent visuals execute inside opaque-origin `sandbox="allow-scripts"` frames (`default-src 'none'` CSP, no `allow-same-origin`) with zero access to storage, network, or keys. |
 | **Never Interferes With Other Apps** | Never writes to the Claude Mac app's settings or live sessions; optional conversation import creates an explicit forked copy. |
 
 Read the full threat model — including what Superspace stops and what it doesn't — in [`SECURITY.md`](SECURITY.md) and [`docs/SECURITY.md`](docs/SECURITY.md).

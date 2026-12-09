@@ -20,7 +20,7 @@
     "dev": "node server/main.ts --dev",
     "build": "vite build",
     "start": "vite build && node server/main.ts",
-    "demo": "node tools/demo.ts",
+    "demo": "vite build && node tools/demo-run.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "contract": "node tools/contract.ts",

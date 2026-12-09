@@ -10,7 +10,7 @@
 // - All carried-over text, titles, checklist items, and file paths live inside a per-handoff
 //   randomized boundary marked as untrusted context data, never new instructions or approvals.
 // - Thinking blocks, raw tool-use / tool-result dumps, extensions, and attachments are excluded.
-// - Provenance is preserved (`Oskar:` vs `[Agent mail ...]:` vs `<SourceBackend>:`).
+// - Provenance is preserved (`User:` vs `[Agent mail ...]:` vs `<SourceBackend>:`).
 // - Permission mode is taken from the source session's fresh authoritative host state (re-read
 //   after async reads and refused while settings are being updated) so it is never escalated.
 // - Strict idempotency by `clientId` (completed, in-flight, and shared with Driver.starting)

@@ -39,13 +39,23 @@ export function claudeLaunchClass(_mode: PermissionMode): ClaudeLaunchClass {
  * subscription login, hand it a token, tie it to another Claude Code session (when the
  * host itself was started from one, e.g. inside the Claude app) or send data elsewhere.
  */
-const SCRUB_EXACT = new Set(['CLAUDECODE', 'NODE_OPTIONS', 'DEBUG']);
+const SCRUB_EXACT = new Set([
+  'CLAUDECODE',
+  'NODE_OPTIONS',
+  'DEBUG',
+  'CODEX_API_KEY',
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'OPENAI_ORG_ID',
+  'OPENAI_PROJECT_ID',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+]);
 const KEEP = new Set(['CLAUDE_CONFIG_DIR']);
-// ANTHROPIC_*: keys, tokens, base URLs, headers, provider settings.
-// CLAUDE_CODE_*: OAuth tokens, provider switches, bare mode, and a parent session's
-// messaging socket, token and ids. CLAUDE_AGENT_SDK_*: a parent SDK host's settings.
-// CLAUDE_*: a parent session's pid, effort, plugin data and similar.
-const SCRUB_PREFIX = ['ANTHROPIC_', 'CLAUDE_', 'OTEL_'];
+// Scrub all provider API keys, tokens, base URLs, and parent-session variables across harnesses.
+const SCRUB_PREFIX = ['ANTHROPIC_', 'CLAUDE_', 'OPENAI_', 'AZURE_OPENAI_', 'CODEX_', 'GEMINI_', 'OTEL_'];
 
 export function childEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};

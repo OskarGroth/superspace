@@ -1,31 +1,31 @@
 # Prior Art & Reference Projects
 
-**Summary:** Superspace builds on proven ideas from three open-source projects in the same category and integrates with official local agent harnesses. This page credits the open-source work that inspired Superspace's architecture and notes where our local-first privacy boundaries intentionally differ.
+**Summary:** Superspace builds on ideas from open-source projects in the local-agent workspace space and integrates with official local agent harnesses. This page credits the projects that inspired Superspace's architecture and notes our own local-first design choices.
 
 ## Open-source inspirations
 
 ### 1. OpenClaw (`openclaw/openclaw`)
-- **Why it matters:** Proved **Solid 2** works cleanly for high-frequency streaming agent Control UIs, reactive views, and multi-agent rosters running unmodified local CLIs.
+- **Inspiration:** Showed how a fast, reactive Control UI and local-first gateway can orchestrate unmodified local agent CLIs across concurrent sessions.
 - **Ideas adapted:**
-  - Solid 2 architecture (`@solidjs/signals`, fine-grained updates across concurrent live threads, thin state adapters).
-  - Running unmodified local agent CLIs on the user's own logins.
+  - Fine-grained reactive UI architecture (`@solidjs/signals`, thin state adapters) for high-frequency streaming threads.
+  - Driving unmodified local agent CLIs on the user's own logins.
   - Multi-agent attention rules and workspace isolation patterns.
-- **Where Superspace differs:** Strictly single-owner Mac host + Tailscale Serve with zero cloud sync layers and zero public gateway ports.
+- **Superspace's design choice:** Scoped strictly to a single-owner Mac host + private Tailscale Serve with no public gateway ports.
 
 ### 2. bb (`get-bb/bb`, Sawyer Hood)
-- **Why it matters:** Demonstrated a malleable, artifact-oriented agent workspace where views and panels evolve cleanly alongside threads.
+- **Inspiration:** Demonstrated a malleable, artifact-oriented agent workspace where bespoke views and panels live directly alongside conversations.
 - **Ideas adapted:**
   - Timeline/card ergonomics, one-indicator-per-thread calmness, and isolated worktree workflows.
   - Sandboxed iframe isolation for agent-generated UI previews and interactive artifacts.
-- **Where Superspace differs:** Zero credential reading or account pooling, zero hosted relays or telemetry, and strict opaque-origin `default-src 'none'` CSP sandboxes for agent-presented UI.
+- **Superspace's design choice:** Strictly local-only Mac host + Tailscale Serve with opaque-origin `default-src 'none'` CSP sandboxes and per-install key auth.
 
 ### 3. T3 Code (`pingdotgg/t3code`)
-- **Why it matters:** Pioneered **BYOS (Bring Your Own Subscription)** multi-model harness control across Claude Code, Codex, and ACP-compatible CLIs.
+- **Inspiration:** Showed how a clean BYOS (Bring Your Own Subscription) multi-model control surface can drive Claude Code, Codex, and ACP-compatible CLIs side by side.
 - **Ideas adapted:**
   - Unified multi-model backend abstraction (`server/backends.ts`) driving official installed CLIs/SDKs side by side.
   - Mid-thread model handoff, cross-model blind review workflows, isolated per-thread git worktrees, and streamlined diff review.
-  - Decoupled host + web + optional Electron macOS desktop wrapper (`desktop/`).
-- **Where Superspace differs:** Zero hosted relay infrastructure and zero telemetry — remote access runs strictly over private Tailscale Serve with `tailscale whois` device verification and single-use 60-second QR pairing.
+  - Decoupled host + web UI + optional Electron macOS desktop wrapper (`desktop/`).
+- **Superspace's design choice:** Self-hosted Tailscale Serve with `tailscale whois` device verification, single-use 60-second QR pairing, and zero telemetry.
 
 ## Official local agent harnesses
 
