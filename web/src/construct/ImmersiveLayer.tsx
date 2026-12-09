@@ -40,6 +40,7 @@ import {
   type SurfaceMissionContext,
   type SurfaceWidgetContext,
 } from './ArtifactSurface.tsx';
+import { ContentBlurLayer } from './ContentBlurLayer.tsx';
 import {
   ChevronUpIcon,
   MinimizeIcon,
@@ -701,6 +702,11 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
               </Match>
             </Switch>
           </div>
+
+          {/* Layer 0.5: Borderless Feathered Optical Blur behind floating expanded conversation */}
+          <Show when={hud() === 'expanded'}>
+            <ContentBlurLayer falloffPx={36} class="immersive-blur-layer" />
+          </Show>
 
           {/* Layer 1: Whisper-Quiet Top-Left Exit Pill */}
           <div

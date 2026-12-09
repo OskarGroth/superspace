@@ -305,6 +305,25 @@ const CONTENT_SELECTORS: Array<{
     padX: 20,
     padY: 14,
   },
+
+  // Immersive Mode borderless floating conversation — hug header, actual drawn messages,
+  // pending cards, and composer with smooth feathered optical blur (zero boxed chrome).
+  { selector: '.immersive-sheet .conversation .conv-head', padX: 30, padY: 18 },
+  {
+    selector: '.immersive-sheet .conversation .row > *, .immersive-sheet .conversation .empty',
+    clipSelector: '.immersive-sheet .conv-viewport',
+    padX: 36,
+    padY: 22,
+  },
+  {
+    selector:
+      '.immersive-sheet .conversation .composer, .immersive-sheet .conversation .pending, ' +
+      '.immersive-sheet .conversation .pinned-tasks, .immersive-sheet .conversation .banner, ' +
+      '.immersive-sheet .conversation .card-error, .immersive-sheet .conversation .to-bottom, ' +
+      '.immersive-sheet .conversation .review-forward-bar',
+    padX: 32,
+    padY: 20,
+  },
 ];
 
 /**

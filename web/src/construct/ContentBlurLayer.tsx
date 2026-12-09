@@ -10,9 +10,9 @@ import {
   renderSoftMaskDataUrl,
 } from './softBoxMask.ts';
 
-const MASK_FALLOFF_PX = 26;
+const DEFAULT_MASK_FALLOFF_PX = 26;
 
-export function ContentBlurLayer() {
+export function ContentBlurLayer(props: { falloffPx?: number; class?: string } = {}) {
   let layerEl: HTMLDivElement | undefined;
 
   onSettled(() => {
@@ -20,6 +20,7 @@ export function ContentBlurLayer() {
     const host = el?.parentElement;
     if (!el || !host) return;
 
+    const falloffPx = props.falloffPx ?? DEFAULT_MASK_FALLOFF_PX;
     const scratchCanvas = document.createElement('canvas');
     let lastFingerprint = '';
     let rafId = 0;
@@ -43,7 +44,7 @@ export function ContentBlurLayer() {
         return;
       }
 
-      const mask = computeSoftBoxMask(box.width, box.height, rects, MASK_FALLOFF_PX);
+      const mask = computeSoftBoxMask(box.width, box.height, rects, falloffPx);
       const url = renderSoftMaskDataUrl(mask, scratchCanvas);
       if (!url) return;
 
@@ -96,5 +97,5 @@ export function ContentBlurLayer() {
     };
   });
 
-  return <div ref={(el) => (layerEl = el)} class="content-blur-layer" aria-hidden="true" />;
+  return <div ref={(el) => (layerEl = el)} class={['content-blur-layer', props.class]} aria-hidden="true" />;
 }
