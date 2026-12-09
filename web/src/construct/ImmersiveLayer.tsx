@@ -885,8 +885,15 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
         (document.documentElement.dataset.theme !== 'dark' &&
           typeof matchMedia === 'function' &&
           matchMedia('(prefers-color-scheme: light)').matches));
-    const artContent = resolvedArtifact()?.content ?? resolvedWidget()?.html;
-    return extractArtifactSkyPalette(artContent, light);
+    const s = slot();
+    if (s?.kind === 'terminal') {
+      return extractArtifactSkyPalette(undefined, false, false);
+    }
+    const art = resolvedArtifact();
+    const wid = resolvedWidget();
+    const isStyled = Boolean(wid?.html) || art?.kind === 'visual';
+    const artContent = wid?.html ?? art?.content;
+    return extractArtifactSkyPalette(artContent, light, isStyled);
   });
 
   const handleCanvasInteract = () => {
@@ -907,6 +914,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
               'is-quiet': quiet() && hud() === 'collapsed' && !hasPending() && !draftActive(),
               'is-flow': isFlowArtifact(),
               'is-hud-expanded': hud() !== 'collapsed',
+              'is-surface-light': smokePalette().surfaceTone === 'light',
             },
           ]}
           role="region"

@@ -104,16 +104,20 @@ describe('immersive artifact mode state', () => {
     expect(summary.streaming).toBe(false);
   });
 
-  it('extracts vibrant two-stop Sky Smoke palettes from artifact CSS gradients with safe fallbacks', () => {
+  it('extracts vibrant two-stop Sky Smoke palettes from artifact CSS gradients and stays neutral on plain pages', () => {
     const html = `<style>body{background:linear-gradient(135deg,#6b21a8,#ec4899);color:#fff;}</style>`;
     const pal = extractArtifactSkyPalette(html, true);
-    expect(pal.a[0]).toBeGreaterThan(0.3);
-    expect(pal.a[2]).toBeGreaterThan(0.5);
-    expect(pal.b[0]).toBeGreaterThan(0.6);
+    expect(pal.hasChromatic).toBe(true);
+    expect(pal.surfaceTone).toBe('dark');
+    const stops = [pal.a, pal.b];
+    expect(stops.some(([r, g]) => r > 0.7 && r > g)).toBe(true);
+    expect(stops.some(([, g, b]) => b > 0.65 && b > g)).toBe(true);
 
-    const fallback = extractArtifactSkyPalette(undefined, false);
-    expect(fallback.a).toHaveLength(3);
-    expect(fallback.b).toHaveLength(3);
+    const neutralLight = extractArtifactSkyPalette('# Plain Markdown Note', true, false);
+    expect(neutralLight.hasChromatic).toBe(false);
+    expect(neutralLight.surfaceTone).toBe('light');
+    // Neutral fallback must never inject fake blue chroma.
+    expect(Math.abs(neutralLight.a[2] - neutralLight.a[0])).toBeLessThan(0.1);
   });
 
   it('preserves CSS invariants (literal backdrop-filter, light theme, reduced motion, macOS inset, anti-spoof scrim)', () => {

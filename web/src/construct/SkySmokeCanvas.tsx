@@ -151,7 +151,12 @@ function isLightThemeActive(): boolean {
 
 export function SkySmokeCanvas(props: { palette: SkyPalette; quiet: boolean }) {
   let canvasEl: HTMLCanvasElement | undefined;
-  let latestPalette: SkyPalette = { a: [0.32, 0.48, 0.88], b: [0.22, 0.66, 0.78] };
+  let latestPalette: SkyPalette = {
+    a: [0.46, 0.48, 0.52],
+    b: [0.42, 0.44, 0.48],
+    hasChromatic: false,
+    surfaceTone: 'dark',
+  };
   let latestQuiet = false;
   let triggerDraw: (() => void) | undefined;
 
@@ -238,6 +243,7 @@ export function SkySmokeCanvas(props: { palette: SkyPalette; quiet: boolean }) {
     const measureTargets = () => {
       const hostRect = host.getBoundingClientRect();
       const quietScale = latestQuiet ? 0.35 : 1.0;
+      const chromaticScale = latestPalette.hasChromatic ? 1.0 : 0.42;
 
       // Slot 0: Front active card OR History card
       const frontCard = host.querySelector<HTMLElement>('.sky-deck-front .sky-card, .sky-card-history');
@@ -251,8 +257,8 @@ export function SkySmokeCanvas(props: { palette: SkyPalette; quiet: boolean }) {
             hh: r.height * 0.5,
             radius: 16,
             sigma: 20,
-            fillAlpha: 0.11,
-            strength: 1.0,
+            fillAlpha: latestPalette.hasChromatic ? 0.1 : 0.04,
+            strength: 1.0 * chromaticScale,
           };
         } else {
           targets[0] = { ...EMPTY_SHAPE };
@@ -274,8 +280,8 @@ export function SkySmokeCanvas(props: { palette: SkyPalette; quiet: boolean }) {
             hh: r.height * 0.5,
             radius: 16,
             sigma: fanned ? 18 : 13,
-            fillAlpha: fanned ? 0.1 : 0.06,
-            strength: fanned ? 0.85 : 0.35,
+            fillAlpha: (fanned ? 0.09 : 0.05) * chromaticScale,
+            strength: (fanned ? 0.82 : 0.32) * chromaticScale,
           };
         } else {
           targets[1] = { ...EMPTY_SHAPE };
@@ -298,7 +304,7 @@ export function SkySmokeCanvas(props: { palette: SkyPalette; quiet: boolean }) {
             radius: Math.min(r.height * 0.5, 16),
             sigma: typing ? 18 : 13,
             fillAlpha: 0.0,
-            strength: (typing ? 0.72 : 0.34) * quietScale,
+            strength: (typing ? 0.68 : 0.3) * quietScale * chromaticScale,
           };
         } else {
           targets[2] = { ...EMPTY_SHAPE };

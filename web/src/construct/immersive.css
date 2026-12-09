@@ -904,6 +904,41 @@
   color: rgba(255, 255, 255, 0.94);
 }
 
+/* Adaptive dark-ink bar & chips whenever the immersed artifact itself has a light/white background */
+.immersive-root.is-surface-light .sky-bar textarea.sky-ribbon-input,
+.immersive-root.is-surface-light .sky-bar-brand-label {
+  color: rgba(15, 23, 42, 0.84);
+  caret-color: #0f172a;
+  text-shadow: 0 1px 10px rgba(255, 255, 255, 0.85);
+}
+
+.immersive-root.is-surface-light .sky-bar textarea.sky-ribbon-input::placeholder {
+  color: rgba(15, 23, 42, 0.48);
+}
+
+.immersive-root.is-surface-light .sky-ribbon-send {
+  border-color: rgba(15, 23, 42, 0.16);
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+}
+
+.immersive-root.is-surface-light .sky-action-pill {
+  border-color: rgba(15, 23, 42, 0.12);
+  background: rgba(15, 23, 42, 0.055);
+  color: rgba(15, 23, 42, 0.82);
+  text-shadow: none;
+}
+
+.immersive-root.is-surface-light .sky-action-pill:hover,
+.immersive-root.is-surface-light .sky-action-pill.is-active {
+  background: rgba(15, 23, 42, 0.11);
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+.immersive-root.is-surface-light .sky-action-voice .voice-btn {
+  color: rgba(15, 23, 42, 0.8);
+}
+
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']) .sky-card {
     background: rgba(244, 248, 252, 0.42);
