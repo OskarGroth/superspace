@@ -552,55 +552,74 @@ function ImmersiveSessionHud(props: {
               </button>
             }
           >
-            <form
-              class="sky-ribbon-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                submitPrompt();
-              }}
-            >
-              <textarea
-                ref={(el) => (textareaEl = el)}
-                rows={1}
-                class="sky-ribbon-input"
-                value={draft()}
-                placeholder={isWaiting() ? 'Needs approval…' : isWorking() ? 'Working…' : 'SUPERSPACE'}
-                aria-label={`Ask ${sessionTitle()}`}
-                onFocus={() => {
-                  setInputFocused(true);
-                  props.onWake();
-                }}
-                onBlur={() => setInputFocused(false)}
-                onInput={(e) => {
-                  setDraft(e.currentTarget.value);
-                  props.onWake();
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-                    e.preventDefault();
-                    submitPrompt();
-                    return;
-                  }
-                  if (e.key === 'Escape') {
-                    e.stopPropagation();
-                    if (draft().trim()) {
-                      setDraft('');
-                    } else {
-                      textareaEl?.blur();
-                      setImmersiveQuiet(true);
-                    }
-                  }
-                }}
-              />
-              <Show when={draft().trim().length > 0}>
-                <button type="submit" class="sky-ribbon-send" title="Send (Enter)" aria-label="Send message">
-                  <SendArrowIcon />
+            <Show
+              when={isTypingMode()}
+              fallback={
+                <button
+                  type="button"
+                  class="sky-bar-brand-label"
+                  title="Click to type a prompt"
+                  onClick={() => {
+                    setInputFocused(true);
+                    props.onWake();
+                    queueMicrotask(() => textareaEl?.focus());
+                  }}
+                >
+                  {isWaiting() ? 'NEEDS APPROVAL' : isWorking() ? 'WORKING…' : 'SUPERSPACE'}
                 </button>
-              </Show>
-            </form>
+              }
+            >
+              <form
+                class="sky-ribbon-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitPrompt();
+                }}
+              >
+                <textarea
+                  ref={(el) => (textareaEl = el)}
+                  rows={1}
+                  class="sky-ribbon-input"
+                  value={draft()}
+                  placeholder={`Ask ${sessionTitle()}…`}
+                  aria-label={`Ask ${sessionTitle()}`}
+                  onFocus={() => {
+                    setInputFocused(true);
+                    props.onWake();
+                  }}
+                  onBlur={() => setInputFocused(false)}
+                  onInput={(e) => {
+                    setDraft(e.currentTarget.value);
+                    props.onWake();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                      e.preventDefault();
+                      submitPrompt();
+                      return;
+                    }
+                    if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      if (draft().trim()) {
+                        setDraft('');
+                      } else {
+                        textareaEl?.blur();
+                        setInputFocused(false);
+                        setImmersiveQuiet(true);
+                      }
+                    }
+                  }}
+                />
+                <Show when={draft().trim().length > 0}>
+                  <button type="submit" class="sky-ribbon-send" title="Send (Enter)" aria-label="Send message">
+                    <SendArrowIcon />
+                  </button>
+                </Show>
+              </form>
+            </Show>
           </Show>
 
-          <Show when={!draft().trim()}>
+          <Show when={!isTypingMode()}>
             <div class="sky-micro-pills" role="toolbar" aria-label="Floating workspace actions">
               <Show when={!isReadOnly()}>
                 <div class="sky-action-pill sky-action-voice">

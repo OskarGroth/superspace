@@ -384,18 +384,16 @@
   }
 }
 
-/* Luminous outer bloom radiating straight from the background colors behind the card */
+/* Soft unclipped ambient light halo behind the card (zero hard clipped backdrop-filter box) */
 .sky-card-bloom {
   position: absolute;
-  inset: -24px;
-  border-radius: 40px;
+  inset: -6px;
+  border-radius: 22px;
   pointer-events: none;
   z-index: 0;
-  background: rgba(255, 255, 255, 0.04);
-  -webkit-backdrop-filter: blur(28px) saturate(2.1) brightness(1.42);
-  backdrop-filter: blur(28px) saturate(2.1) brightness(1.42);
-  -webkit-mask-image: radial-gradient(ellipse 56% 56% at 50% 50%, #000 58%, transparent 100%);
-  mask-image: radial-gradient(ellipse 56% 56% at 50% 50%, #000 58%, transparent 100%);
+  box-shadow:
+    0 0 38px rgba(148, 185, 255, 0.22),
+    0 12px 32px rgba(0, 0, 0, 0.22);
 }
 
 /* High-Saturation Luminous Sky Glass Card (Dark Mode — jewel-toned glass) */
@@ -406,10 +404,10 @@
   width: 100%;
   border-radius: 16px;
   border: 0.5px solid rgba(255, 255, 255, 0.18);
-  background: rgba(12, 16, 28, 0.24);
+  background: rgba(12, 16, 28, 0.26);
   color: rgba(248, 250, 252, 0.95);
-  -webkit-backdrop-filter: blur(48px) saturate(2.2) contrast(0.76) brightness(0.56);
-  backdrop-filter: blur(48px) saturate(2.2) contrast(0.76) brightness(0.56);
+  -webkit-backdrop-filter: blur(44px) saturate(2.1) contrast(0.76) brightness(0.58);
+  backdrop-filter: blur(44px) saturate(2.1) contrast(0.76) brightness(0.58);
   box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
   box-sizing: border-box;
   overflow: hidden;
@@ -588,42 +586,47 @@
   background: rgba(255, 255, 255, 0.18);
 }
 
-/* ── Borderless Luminous Sky Bar (ZERO box! Just [Orb] | text + micro-pills) ── */
+/* ── Borderless Sky Action & Typing Ribbon (tight cluster, ZERO clipped oval!) ── */
 
 .sky-bar {
   position: relative;
   pointer-events: auto;
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  width: 100%;
-  min-height: 36px;
-  padding: 4px 6px;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 2px 4px;
   border: none;
   border-radius: 0;
   background: transparent;
   box-sizing: border-box;
 }
 
-/* Background-colored luminous glow ribbon behind the borderless bar (Sky Switch 2 shot!) */
+.sky-bar.is-typing {
+  align-items: flex-start;
+  width: 100%;
+  padding: 4px 6px;
+}
+
+/* Subtle unclipped soft glow ONLY behind active typing ribbon (never a clipped UFO oval!) */
 .sky-bar-bloom {
   position: absolute;
-  inset: -18px -28px;
+  inset: -4px -10px;
   border-radius: 999px;
   pointer-events: none;
   z-index: 0;
-  background: rgba(255, 255, 255, 0.05);
-  -webkit-backdrop-filter: blur(26px) saturate(2.1) brightness(1.48);
-  backdrop-filter: blur(26px) saturate(2.1) brightness(1.48);
-  -webkit-mask-image: radial-gradient(ellipse 52% 52% at 50% 50%, #000 38%, transparent 100%);
-  mask-image: radial-gradient(ellipse 52% 52% at 50% 50%, #000 38%, transparent 100%);
-  transition: opacity 200ms ease, transform 200ms ease;
+  background: rgba(148, 185, 255, 0.22);
+  filter: blur(18px);
+  opacity: 0.55;
+  transition: opacity 200ms ease, background 200ms ease;
 }
 
 .sky-bar.is-typing .sky-bar-bloom {
-  background: rgba(255, 255, 255, 0.08);
-  -webkit-backdrop-filter: blur(30px) saturate(2.2) brightness(1.56);
-  backdrop-filter: blur(30px) saturate(2.2) brightness(1.56);
+  opacity: 0.9;
+  background: rgba(168, 200, 255, 0.3);
 }
 
 .sky-new-agent-btn {
@@ -694,14 +697,16 @@
   gap: 8px;
 }
 
-.sky-ribbon-input {
+.sky-bar textarea.sky-ribbon-input {
   flex: 1;
   min-width: 0;
   min-height: 24px;
   max-height: 108px;
-  padding: 2px 0;
+  padding: 1px 0;
+  margin: 0;
   border: none;
   outline: none;
+  box-shadow: none;
   resize: none;
   overflow-y: auto;
   background: transparent;
@@ -712,21 +717,14 @@
   font-weight: 450;
   letter-spacing: -0.01em;
   font-family: inherit;
-  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.28);
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.34);
 }
 
-.sky-ribbon-input::placeholder {
-  color: rgba(255, 255, 255, 0.8);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-}
-
-.sky-bar.is-typing .sky-ribbon-input::placeholder {
+.sky-bar textarea.sky-ribbon-input::placeholder {
+  color: rgba(255, 255, 255, 0.72);
   font-size: 14.5px;
   font-weight: 400;
   letter-spacing: -0.01em;
-  color: rgba(255, 255, 255, 0.62);
 }
 
 .sky-bar-brand-label {
@@ -734,12 +732,14 @@
   z-index: 1;
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.86);
-  font-size: 12px;
+  padding: 2px 4px 2px 0;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.28);
-  cursor: pointer;
+  letter-spacing: 0.07em;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.34);
+  cursor: text;
+  white-space: nowrap;
 }
 
 .sky-ribbon-send {
@@ -762,30 +762,30 @@
   background: rgba(255, 255, 255, 0.36);
 }
 
-/* Featherlight Floating Micro-Pills (Sky style: [Attach ▾] [Settings] [New Chat]) */
+/* Sleek 7px Sky Micro-Chips ([Attach] [Settings] [New Chat] — sheer glass, NEVER chunky opaque pills) */
 .sky-micro-pills {
   position: relative;
   z-index: 1;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
 .sky-action-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 23px;
-  padding: 0 9px;
-  border-radius: 999px;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 7px;
   border: 0.5px solid rgba(255, 255, 255, 0.28);
-  background: rgba(255, 255, 255, 0.16);
-  color: rgba(255, 255, 255, 0.94);
-  -webkit-backdrop-filter: blur(20px) saturate(1.6);
-  backdrop-filter: blur(20px) saturate(1.6);
-  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.18);
-  font-size: 11.5px;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.92);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  font-size: 11px;
   font-weight: 500;
   cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease;
@@ -793,18 +793,18 @@
 
 .sky-action-pill:hover,
 .sky-action-pill.is-active {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.26);
   border-color: rgba(255, 255, 255, 0.44);
 }
 
 .sky-action-voice {
-  padding: 0 3px;
+  padding: 0 2px;
 }
 
 .sky-action-voice .voice-btn {
-  height: 21px;
-  min-width: 21px;
-  color: rgba(255, 255, 255, 0.94);
+  height: 20px;
+  min-width: 20px;
+  color: rgba(255, 255, 255, 0.92);
 }
 
 .sky-voice-err {
@@ -856,17 +856,17 @@
 }
 
 :root[data-theme='light'] .sky-card-bloom {
-  background: rgba(255, 255, 255, 0.08);
-  -webkit-backdrop-filter: blur(28px) saturate(2.0) brightness(1.52);
-  backdrop-filter: blur(28px) saturate(2.0) brightness(1.52);
+  box-shadow:
+    0 0 40px rgba(255, 255, 255, 0.34),
+    0 12px 32px rgba(15, 23, 42, 0.12);
 }
 
 :root[data-theme='light'] .sky-card {
   background: rgba(255, 255, 255, 0.36);
   border-color: rgba(255, 255, 255, 0.42);
   color: #0f172a;
-  -webkit-backdrop-filter: blur(48px) saturate(2.15) contrast(0.52) brightness(1.66);
-  backdrop-filter: blur(48px) saturate(2.15) contrast(0.52) brightness(1.66);
+  -webkit-backdrop-filter: blur(44px) saturate(2.1) contrast(0.52) brightness(1.64);
+  backdrop-filter: blur(44px) saturate(2.1) contrast(0.52) brightness(1.64);
   box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.65);
 }
 
@@ -897,47 +897,46 @@
   color: #0f172a;
 }
 
-/* Light-mode borderless bar: clean frosted-dark or crisp glass pills so text stays legible on BOTH bright & dark backgrounds */
+/* Keep the bottom Sky bar sheer & crisp across BOTH bright and dark artifacts (matching Sky's light-mode screenshots!) */
 :root[data-theme='light'] .sky-bar-bloom {
-  background: rgba(255, 255, 255, 0.14);
-  -webkit-backdrop-filter: blur(28px) saturate(1.9) contrast(0.6) brightness(1.48);
-  backdrop-filter: blur(28px) saturate(1.9) contrast(0.6) brightness(1.48);
+  background: rgba(148, 175, 220, 0.24);
+  filter: blur(18px);
 }
 
-:root[data-theme='light'] .sky-ribbon-input,
+:root[data-theme='light'] .sky-bar textarea.sky-ribbon-input,
 :root[data-theme='light'] .sky-bar-brand-label {
-  color: #0f172a;
-  caret-color: #0f172a;
-  text-shadow: 0 1px 12px rgba(255, 255, 255, 0.72);
+  color: rgba(255, 255, 255, 0.94);
+  caret-color: #ffffff;
+  text-shadow: 0 1px 8px rgba(15, 23, 42, 0.48);
 }
 
-:root[data-theme='light'] .sky-ribbon-input::placeholder {
-  color: rgba(15, 23, 42, 0.72);
+:root[data-theme='light'] .sky-bar textarea.sky-ribbon-input::placeholder {
+  color: rgba(255, 255, 255, 0.78);
 }
 
 :root[data-theme='light'] .sky-ribbon-send {
-  border-color: rgba(15, 23, 42, 0.18);
-  background: rgba(15, 23, 42, 0.1);
-  color: #0f172a;
+  border-color: rgba(255, 255, 255, 0.36);
+  background: rgba(15, 23, 42, 0.24);
+  color: #ffffff;
 }
 
 :root[data-theme='light'] .sky-action-pill {
-  border-color: rgba(15, 23, 42, 0.14);
-  background: rgba(255, 255, 255, 0.34);
-  color: rgba(15, 23, 42, 0.88);
-  text-shadow: none;
-  -webkit-backdrop-filter: blur(22px) saturate(1.8) contrast(0.6) brightness(1.48);
-  backdrop-filter: blur(22px) saturate(1.8) contrast(0.6) brightness(1.48);
+  border-color: rgba(255, 255, 255, 0.32);
+  background: rgba(15, 23, 42, 0.16);
+  color: rgba(255, 255, 255, 0.94);
+  text-shadow: 0 1px 4px rgba(15, 23, 42, 0.36);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
 }
 
 :root[data-theme='light'] .sky-action-pill:hover,
 :root[data-theme='light'] .sky-action-pill.is-active {
-  background: rgba(255, 255, 255, 0.56);
-  border-color: rgba(15, 23, 42, 0.24);
+  background: rgba(15, 23, 42, 0.28);
+  border-color: rgba(255, 255, 255, 0.48);
 }
 
 :root[data-theme='light'] .sky-action-voice .voice-btn {
-  color: rgba(15, 23, 42, 0.86);
+  color: rgba(255, 255, 255, 0.94);
 }
 
 @media (prefers-color-scheme: light) {
@@ -945,8 +944,8 @@
     background: rgba(255, 255, 255, 0.36);
     border-color: rgba(255, 255, 255, 0.42);
     color: #0f172a;
-    -webkit-backdrop-filter: blur(48px) saturate(2.15) contrast(0.52) brightness(1.66);
-    backdrop-filter: blur(48px) saturate(2.15) contrast(0.52) brightness(1.66);
+    -webkit-backdrop-filter: blur(44px) saturate(2.1) contrast(0.52) brightness(1.64);
+    backdrop-filter: blur(44px) saturate(2.1) contrast(0.52) brightness(1.64);
   }
   :root:not([data-theme='dark']) .sky-turn-head {
     color: rgba(15, 23, 42, 0.62);
@@ -957,18 +956,6 @@
   :root:not([data-theme='dark']) .sky-tool-pill {
     background: rgba(15, 23, 42, 0.075);
     color: rgba(15, 23, 42, 0.86);
-  }
-  :root:not([data-theme='dark']) .sky-ribbon-input,
-  :root:not([data-theme='dark']) .sky-bar-brand-label {
-    color: #0f172a;
-    caret-color: #0f172a;
-    text-shadow: 0 1px 12px rgba(255, 255, 255, 0.72);
-  }
-  :root:not([data-theme='dark']) .sky-action-pill {
-    border-color: rgba(15, 23, 42, 0.14);
-    background: rgba(255, 255, 255, 0.34);
-    color: rgba(15, 23, 42, 0.88);
-    text-shadow: none;
   }
 }
 
