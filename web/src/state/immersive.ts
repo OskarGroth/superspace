@@ -24,9 +24,21 @@ export interface SkyToolChip {
   failed?: boolean;
 }
 
+export interface SkyTurnCard {
+  id: string;
+  promptText?: string;
+  tools: SkyToolChip[];
+  extraTools: number;
+  replyText?: string;
+  streaming: boolean;
+  statusText?: string;
+}
+
 export interface SkyTurnSummary {
   /** Total number of user-initiated turns in the loaded conversation. */
   turnCount: number;
+  /** Up to the last N turns for Sky's stacked compact cards. */
+  recentTurns: SkyTurnCard[];
   /** Latest user prompt text (if any). */
   promptText?: string;
   /** Compact tool pills for the latest turn (matching Sky's translucent tool badges). */
@@ -103,60 +115,77 @@ export function extractLatestSkyTurn(entries: readonly Entry[], live: LiveState 
     }
   }
 
-  const lastTurn = turns[turns.length - 1] ?? [];
-  let promptText: string | undefined;
-  let lastAssistant: string | undefined;
-  const allTools: SkyToolChip[] = [];
+  const buildTurnCard = (turn: Entry[], isLatest: boolean, idx: number): SkyTurnCard => {
+    let promptText: string | undefined;
+    let lastAssistant: string | undefined;
+    const allTools: SkyToolChip[] = [];
 
-  for (const e of lastTurn) {
-    if (e.kind === 'user' && e.text.trim()) {
-      promptText = e.text.trim();
-    } else if (e.kind === 'assistant' && e.text.trim()) {
-      lastAssistant = e.text.trim();
-    } else if (e.kind === 'tool-use' && !IGNORED_META_TOOLS.has(e.name)) {
-      const res = resultsById.get(e.toolUseId);
-      allTools.push({
-        id: e.toolUseId,
-        label: summarizeToolLabel(e.name, e.input),
-        done: Boolean(res),
-        ...(res?.isError ? { failed: true } : {}),
-      });
+    for (const e of turn) {
+      if (e.kind === 'user' && e.text.trim()) {
+        promptText = e.text.trim();
+      } else if (e.kind === 'assistant' && e.text.trim()) {
+        lastAssistant = e.text.trim();
+      } else if (e.kind === 'tool-use' && !IGNORED_META_TOOLS.has(e.name)) {
+        const res = resultsById.get(e.toolUseId);
+        allTools.push({
+          id: e.toolUseId,
+          label: summarizeToolLabel(e.name, e.input),
+          done: Boolean(res),
+          ...(res?.isError ? { failed: true } : {}),
+        });
+      }
     }
-  }
 
-  // Merge any actively running live tools that aren't already in the transcript list.
-  if (live?.activeTools?.length) {
-    const seen = new Set(allTools.map((t) => t.id));
-    for (const active of live.activeTools) {
-      if (seen.has(active.id) || IGNORED_META_TOOLS.has(active.name)) continue;
-      const summary = active.summary?.trim();
-      const label = summary
-        ? `${active.name} · ${summary.slice(0, 32)}${summary.length > 32 ? '…' : ''}`
-        : active.name;
-      allTools.push({ id: active.id, label, done: false });
+    if (isLatest && live?.activeTools?.length) {
+      const seen = new Set(allTools.map((t) => t.id));
+      for (const active of live.activeTools) {
+        if (seen.has(active.id) || IGNORED_META_TOOLS.has(active.name)) continue;
+        const summary = active.summary?.trim();
+        const label = summary
+          ? `${active.name} · ${summary.slice(0, 32)}${summary.length > 32 ? '…' : ''}`
+          : active.name;
+        allTools.push({ id: active.id, label, done: false });
+      }
     }
-  }
 
-  const partialText = live?.phase === 'working' ? live.partial?.text?.trim() : undefined;
-  const streaming = Boolean(partialText);
-  const replyText = partialText || lastAssistant;
+    const partialText = isLatest && live?.phase === 'working' ? live.partial?.text?.trim() : undefined;
+    const streaming = Boolean(partialText);
+    const replyText = partialText || lastAssistant;
 
-  let statusText: string | undefined;
-  if (live?.phase === 'working' && !partialText) {
-    statusText = live.focus?.trim() || (live.partial?.thinking ? 'Thinking…' : 'Working…');
-  }
+    let statusText: string | undefined;
+    if (isLatest && live?.phase === 'working' && !partialText) {
+      statusText = live.focus?.trim() || (live.partial?.thinking ? 'Thinking…' : 'Working…');
+    }
 
-  const visibleTools = allTools.slice(-MAX_TOOL_CHIPS);
-  const extraTools = Math.max(0, allTools.length - visibleTools.length);
+    const visibleTools = allTools.slice(-MAX_TOOL_CHIPS);
+    const extraTools = Math.max(0, allTools.length - visibleTools.length);
+
+    return {
+      id: turn[0]?.id ?? `turn-${idx}`,
+      ...(promptText ? { promptText } : {}),
+      tools: visibleTools,
+      extraTools,
+      ...(replyText ? { replyText } : {}),
+      streaming,
+      ...(statusText ? { statusText } : {}),
+    };
+  };
+
+  const recentSlice = turns.slice(-2);
+  const recentTurns = recentSlice.map((turn, i) =>
+    buildTurnCard(turn, i === recentSlice.length - 1, turns.length - recentSlice.length + i),
+  );
+  const latest = recentTurns[recentTurns.length - 1] ?? buildTurnCard([], true, 0);
 
   return {
     turnCount: turns.length,
-    ...(promptText ? { promptText } : {}),
-    tools: visibleTools,
-    extraTools,
-    ...(replyText ? { replyText } : {}),
-    streaming,
-    ...(statusText ? { statusText } : {}),
+    recentTurns: recentTurns.length > 0 ? recentTurns : [latest],
+    ...(latest.promptText ? { promptText: latest.promptText } : {}),
+    tools: latest.tools,
+    extraTools: latest.extraTools,
+    ...(latest.replyText ? { replyText: latest.replyText } : {}),
+    streaming: latest.streaming,
+    ...(latest.statusText ? { statusText: latest.statusText } : {}),
   };
 }
 
