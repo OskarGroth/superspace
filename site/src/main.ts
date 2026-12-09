@@ -15,8 +15,8 @@ const stageFrame = document.getElementById('stage-frame');
 const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; mobile?: boolean }> = {
   desktop: {
     src: '/hero-desktop.png',
-    alt: 'Superspace macOS Desktop App — frameless quiet obsidian canvas with live Contours relief and explicit approval card',
-    caption: 'Superspace.app on macOS — frameless calm studio window, live surface, explicit Bash approval card, and Dock/Tray badges.',
+    alt: 'Superspace macOS Desktop App — calm studio workspace with explicit Bash approval card',
+    caption: 'Superspace.app on macOS — calm studio workspace, explicit Bash approval card, and native Dock/Tray badges.',
   },
   qr: {
     src: '/hero-qr.png',

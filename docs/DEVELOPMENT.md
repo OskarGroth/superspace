@@ -34,7 +34,7 @@ It combines **T3 Code’s** BYOS multi-model control, **bb’s** malleable works
 
 - **Runtime:** Node `>= 23.6` running TypeScript directly on the server, SQLite (`superspace.db`) for Superspace state and rebuildable transcript indexes, detached background runners per active session.
 - **Frontend:** **Solid 2** (`2.0.0-rc.15`, pinned across `@solidjs/*` packages) + Vite + TypeScript + `oxlint` (`eslint-plugin-solid`). Follow the Solid 2 rules in [AGENTS.md](../AGENTS.md#solid-2-rules).
-- **Desktop app (optional):** Self-contained Electron macOS wrapper in `desktop/` (`npm run desktop:build` → `desktop/dist/Superspace.app`) with frameless `hiddenInset` chrome, origin-gated local IPC auto-pairing, Dock badge, Menu Bar Tray, and zero-content native notifications.
+- **Desktop app (optional):** Self-contained Electron macOS wrapper in `desktop/` (`npm run desktop:build` → `desktop/dist/Superspace.app`) with integrated macOS title-bar chrome (`hiddenInset`), origin-gated local IPC auto-pairing, Dock badge, Menu Bar Tray, and zero-content native notifications.
 - **Backends:**
   - **Claude Code:** Pinned `@anthropic-ai/claude-agent-sdk` pointing `pathToClaudeCodeExecutable` at the installed `claude` CLI, `claude auth status` verified before launch, scrubbed env, explicit `canUseTool` prompts.
   - **Codex:** `codex app-server --stdio` on ChatGPT login with macOS Seatbelt sandboxing and host-owned dynamic tools.

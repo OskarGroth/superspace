@@ -27,7 +27,7 @@
 
 <br />
 
-<img src="docs/assets/hero-desktop.png" alt="Superspace macOS Desktop App — frameless quiet obsidian workspace with live Contours surface and explicit Bash approval card" width="960" />
+<img src="docs/assets/hero-desktop.png" alt="Superspace macOS Desktop App — calm studio workspace with explicit Bash approval card" width="960" />
 
 </div>
 
@@ -38,7 +38,7 @@
 Most AI coding tools either put your repos on a **cloud relay** or ask you to **babysit 100 agent tabs**. Superspace is built for what comes after:
 
 - **Post-AI orchestration, not tab babysitting:** Run **Claude Code**, **OpenAI Codex**, and **Google Antigravity** side by side in isolated git worktrees. Agents delegate, message, and blind-audit each other under host-enforced budgets — surfacing only clear decisions, diffs, and proof.
-- **A living workspace surface:** Built from scratch in **Solid 2** (~53k SLOC TypeScript, 18 runtime dependencies) with a frameless macOS desktop app (`Superspace.app`), `@file` & `/slash` autocomplete, syntax-highlighted File Viewer, 100% local **Metal Whisper** voice dictation, and opaque-origin sandboxed generative artifacts.
+- **A living workspace surface:** Built from scratch in **Solid 2** (~53k SLOC TypeScript, 18 runtime dependencies) with a dedicated macOS desktop app (`Superspace.app`), `@file` & `/slash` autocomplete, syntax-highlighted File Viewer, 100% local **Metal Whisper** voice dictation, and opaque-origin sandboxed generative artifacts.
 - **Strictly yours:** One background host on your Mac with detached per-session runners that survive restarts and updates. Pair your iPhone in 2 seconds with a single-use 60-second **QR code** over private **Tailscale Serve** — zero cloud relays, zero API billing, zero telemetry.
 
 ---
@@ -113,7 +113,7 @@ Read the full threat model — including what Superspace stops and what it doesn
 - **Multi-Model & Cross-Model Council:** Claude Code, Codex, and Antigravity behind one unified surface with mid-thread handoff, blind read-only second opinions, and cross-account carry-over.
 - **Git Worktrees & Diff Review:** Isolated per-thread worktrees, side-by-side diffs, inline File Viewer (`#Lstart-Lend`), and embedded xterm worktree terminals.
 - **Voice & Mobile:** 100% local Apple Silicon **Metal Whisper** dictation (~600ms), iPhone-tuned typography, zero-content Web Push (pure Node VAPID + `aes128gcm`), and single-use 60s QR pairing.
-- **macOS Desktop App (`Superspace.app`):** Frameless `hiddenInset` obsidian window, silent localhost IPC auto-pairing, Dock badge, Menu Bar Tray, and native zero-content Notifications.
+- **macOS Desktop App (`Superspace.app`):** Dedicated macOS window (integrated title bar, zero browser chrome), automatic local pairing with HMAC host verification, Dock badge, Menu Bar Tray, and native zero-content Notifications.
 
 ---
 
