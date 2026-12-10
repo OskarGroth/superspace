@@ -29,6 +29,8 @@ public final class MetalRenderer {
     private let contoursPipeline: MTLRenderPipelineState
     private let artifactPipeline: MTLRenderPipelineState
     private let artifactTexturePipeline: MTLRenderPipelineState
+    private let kawaseDownPipeline: MTLRenderPipelineState
+    private let kawaseUpPipeline: MTLRenderPipelineState
     private let blitPipeline: MTLRenderPipelineState
     private let uiPipeline: MTLRenderPipelineState
     private let textPipeline: MTLRenderPipelineState
@@ -45,12 +47,20 @@ public final class MetalRenderer {
     private let initialMaxTextVertices = 98304 // 16384 * 6 (exact multiple of 6)
     private let hardMaxTextVertices = 524280   // 87380 * 6 (exact multiple of 6 for per-glyph quads)
 
-    // Offscreen render targets (12Hz cached Quarter-Res Contours + Scissored Quarter-Res Glass Backdrop + 2x2 fallback)
+    // Offscreen render targets (Contours + Scissored Dual-Kawase Pyramid: Quarter -> Eighth -> Sixteenth -> Eighth -> Quarter)
     private let fallbackGlassTex: MTLTexture
     private var contoursHalfTex: MTLTexture?
     private var blurQuarter: MTLTexture?
+    private var blurEighth: MTLTexture?
+    private var blurSixteenth: MTLTexture?
     private var captureTex: MTLTexture?
     private var cachedTexSize: (Int, Int) = (0, 0)
+
+    private struct BlurUniformsGPU {
+        var texelSize: SIMD2<Float>
+        var offset: Float
+        var pad: Float = 0
+    }
 
     // Cached Contours state
     private var lastContoursRenderTime: Double = -10.0
@@ -126,6 +136,8 @@ public final class MetalRenderer {
         self.contoursPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "contoursFragment", blending: false)
         self.artifactPipeline = try makePipe(vertex: "artifactVertex", fragment: "artifactSceneFragment", blending: true)
         self.artifactTexturePipeline = try makePipe(vertex: "artifactVertex", fragment: "artifactTextureFragment", blending: true)
+        self.kawaseDownPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "kawaseDownFragment", blending: false)
+        self.kawaseUpPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "kawaseUpFragment", blending: false)
         self.blitPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "blitSceneFragment", blending: false)
         self.uiPipeline = try makePipe(vertex: "uiSurfaceVertex", fragment: "uiSurfaceFragment", blending: true)
         self.textPipeline = try makePipe(vertex: "textVertex", fragment: "textFragment", blending: true)
@@ -180,6 +192,8 @@ public final class MetalRenderer {
 
         contoursHalfTex = makeTex(w / 4, h / 4)
         blurQuarter = makeTex(w / 4, h / 4)
+        blurEighth = makeTex(w / 8, h / 8)
+        blurSixteenth = makeTex(w / 16, h / 16)
         captureTex = needCapture ? makeTex(w, h, shared: true) : nil
         lastContoursSize = (0, 0)
     }
@@ -365,44 +379,76 @@ public final class MetalRenderer {
             }
         }
 
-        // === PASS 1: Scissored Quarter-Res Glass Backdrop ===
+        // === PASS 1 & 2: Scissored Multi-Pass Dual-Kawase Frosted Sky Smoke Blur ===
+        // Renders actual behind-glass content (Contours + Companion Slots + Web IOSurface + Base Chat)
+        // into `blurQuarter`, then runs 4 scissored Dual-Kawase passes (Quarter -> Eighth -> Sixteenth
+        // -> Eighth -> Quarter) for silky ~56px frosted optical smoke with zero doubled-text ghosting!
         var activeBlurTex: MTLTexture = contoursHalfTex ?? fallbackGlassTex
-        if !glassBandsPx.isEmpty {
-            let needsOverlayBlur = !state.pendingRequests.isEmpty || selection.searchOpen || commandPalette.isOpen || state.settingsOpen
-            let needsSceneInBlur = expClamped > 0.01 || needsOverlayBlur || layoutInfo.webSlot != nil || layoutInfo.shaderSlot != nil
-            if needsSceneInBlur {
-                let brp = MTLRenderPassDescriptor()
-                brp.colorAttachments[0].texture = blurQuarter
-                brp.colorAttachments[0].loadAction = .dontCare
-                brp.colorAttachments[0].storeAction = .store
-                if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: brp) {
-                    let scaleX = CGFloat(blurQuarter.width) / CGFloat(max(1, pxW))
-                    let scaleY = CGFloat(blurQuarter.height) / CGFloat(max(1, pxH))
-                    for band in glassBandsPx {
-                        let x = max(0, min(blurQuarter.width - 1, Int(floor(band.minX * scaleX)) - 6))
-                        let y = max(0, min(blurQuarter.height - 1, Int(floor(band.minY * scaleY)) - 6))
-                        let maxX = max(x + 1, min(blurQuarter.width, Int(ceil(band.maxX * scaleX)) + 6))
-                        let maxY = max(y + 1, min(blurQuarter.height, Int(ceil(band.maxY * scaleY)) + 6))
-                        enc.setScissorRect(MTLScissorRect(x: x, y: y, width: max(1, maxX - x), height: max(1, maxY - y)))
-                        encodeBackdropContent(enc)
-                        if needsOverlayBlur {
-                            var res = SIMD2<Float>(Float(pxW), Float(pxH))
-                            encodeLayerDraw(
-                                enc: enc,
-                                layerIndex: RenderLayer.base.rawValue,
-                                ranges: batchRanges,
-                                slot: currentSlot,
-                                res: &res,
-                                blurTex: contoursHalfTex ?? fallbackGlassTex
-                            )
-                        }
-                    }
-                    enc.endEncoding()
+        if !glassBandsPx.isEmpty, let blurEighth = blurEighth, let blurSixteenth = blurSixteenth {
+            // Pass 1A: Capture real behind-glass content into scissored quarter-res target
+            let brp = MTLRenderPassDescriptor()
+            brp.colorAttachments[0].texture = blurQuarter
+            brp.colorAttachments[0].loadAction = .clear
+            brp.colorAttachments[0].clearColor = lightMode > 0.5
+                ? MTLClearColor(red: 0.90, green: 0.93, blue: 0.97, alpha: 1.0)
+                : MTLClearColor(red: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
+            brp.colorAttachments[0].storeAction = .store
+            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: brp) {
+                let scaleX = CGFloat(blurQuarter.width) / CGFloat(max(1, pxW))
+                let scaleY = CGFloat(blurQuarter.height) / CGFloat(max(1, pxH))
+                for band in glassBandsPx {
+                    let pad = 32
+                    let x = max(0, min(blurQuarter.width - 1, Int(floor(band.minX * scaleX)) - pad))
+                    let y = max(0, min(blurQuarter.height - 1, Int(floor(band.minY * scaleY)) - pad))
+                    let maxX = max(x + 1, min(blurQuarter.width, Int(ceil(band.maxX * scaleX)) + pad))
+                    let maxY = max(y + 1, min(blurQuarter.height, Int(ceil(band.maxY * scaleY)) + pad))
+                    enc.setScissorRect(MTLScissorRect(x: x, y: y, width: max(1, maxX - x), height: max(1, maxY - y)))
+                    encodeBackdropContent(enc)
+                    var res = SIMD2<Float>(Float(pxW), Float(pxH))
+                    encodeLayerDraw(
+                        enc: enc,
+                        layerIndex: RenderLayer.base.rawValue,
+                        ranges: batchRanges,
+                        slot: currentSlot,
+                        res: &res,
+                        blurTex: contoursHalfTex ?? fallbackGlassTex
+                    )
                 }
-                activeBlurTex = blurQuarter
-            } else if let cTex = contoursHalfTex {
-                activeBlurTex = cTex
+                enc.endEncoding()
             }
+
+            func encodeScissoredKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float, padTexels: Int) {
+                let krp = MTLRenderPassDescriptor()
+                krp.colorAttachments[0].texture = dst
+                krp.colorAttachments[0].loadAction = .dontCare
+                krp.colorAttachments[0].storeAction = .store
+                guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: krp) else { return }
+                var u = BlurUniformsGPU(
+                    texelSize: SIMD2<Float>(1.0 / Float(max(1, src.width)), 1.0 / Float(max(1, src.height))),
+                    offset: offset
+                )
+                enc.setRenderPipelineState(pipeline)
+                enc.setFragmentTexture(src, index: 0)
+                enc.setFragmentBytes(&u, length: MemoryLayout<BlurUniformsGPU>.stride, index: 0)
+                let sx = CGFloat(dst.width) / CGFloat(max(1, pxW))
+                let sy = CGFloat(dst.height) / CGFloat(max(1, pxH))
+                for band in glassBandsPx {
+                    let x = max(0, min(dst.width - 1, Int(floor(band.minX * sx)) - padTexels))
+                    let y = max(0, min(dst.height - 1, Int(floor(band.minY * sy)) - padTexels))
+                    let maxX = max(x + 1, min(dst.width, Int(ceil(band.maxX * sx)) + padTexels))
+                    let maxY = max(y + 1, min(dst.height, Int(ceil(band.maxY * sy)) + padTexels))
+                    enc.setScissorRect(MTLScissorRect(x: x, y: y, width: max(1, maxX - x), height: max(1, maxY - y)))
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                }
+                enc.endEncoding()
+            }
+
+            // Pass 1B..1E: 4-pass scissored Dual-Kawase pyramid (Quarter -> Eighth -> Sixteenth -> Eighth -> Quarter)
+            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurQuarter, dst: blurEighth, offset: 1.6, padTexels: 14)
+            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurEighth, dst: blurSixteenth, offset: 2.0, padTexels: 6)
+            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurSixteenth, dst: blurEighth, offset: 2.0, padTexels: 8)
+            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurEighth, dst: blurQuarter, offset: 2.4, padTexels: 8)
+            activeBlurTex = blurQuarter
         }
 
         // === PASS 3: Unified Full-Res Retina Composite ===

@@ -832,26 +832,22 @@ fragment float4 uiSurfaceFragment(
         float2 normDir = in.localPos / max(length(in.localPos), 1e-4);
         float2 refractOffset = normDir * edgeLens * 0.0085 * glassStrength;
 
-        // In-shader 9-tap Dual-Kawase-Up filter over quarter-res backdrop (silky 36px frosted blur
-        // with zero extra TBDR render pass barriers!) + subtle chromatic rim dispersion
-        float2 texel = float2(1.0 / max(float(blurTex.get_width()), 1.0), 1.0 / max(float(blurTex.get_height()), 1.0));
+        // Sample true multi-pass Dual-Kawase blurred scene (`blurQuarter` from Quarter->Eighth->Sixteenth->Eighth->Quarter)
+        // with gentle 5-tap micro-softening & subtle visionOS chromatic rim dispersion (zero ghosting!)
         float2 uv0 = in.screenUV + refractOffset;
-        float2 hp = texel * 2.35;
-        float3 kSum = float3(0.0);
-        kSum += blurTex.sample(s, uv0 + float2(-hp.x * 2.0, 0.0)).rgb;
-        kSum += blurTex.sample(s, uv0 + float2(-hp.x,  hp.y)).rgb * 2.0;
-        kSum += blurTex.sample(s, uv0 + float2( 0.0,   hp.y * 2.0)).rgb;
-        kSum += blurTex.sample(s, uv0 + float2( hp.x,  hp.y)).rgb * 2.0;
-        kSum += blurTex.sample(s, uv0 + float2( hp.x * 2.0, 0.0)).rgb;
-        kSum += blurTex.sample(s, uv0 + float2( hp.x, -hp.y)).rgb * 2.0;
-        kSum += blurTex.sample(s, uv0 + float2( 0.0,  -hp.y * 2.0)).rgb;
-        kSum += blurTex.sample(s, uv0 + float2(-hp.x, -hp.y)).rgb * 2.0;
-        float3 softAvg = kSum / 12.0;
-        // Subtle chromatic dispersion near glass edges
-        if (edgeLens > 0.05) {
-            softAvg.r = mix(softAvg.r, blurTex.sample(s, in.screenUV + refractOffset * 1.18).r, edgeLens * 0.5);
-            softAvg.b = mix(softAvg.b, blurTex.sample(s, in.screenUV + refractOffset * 0.82).b, edgeLens * 0.5);
-        }
+        float3 blurred;
+        blurred.r = blurTex.sample(s, in.screenUV + refractOffset * 1.15).r;
+        blurred.g = blurTex.sample(s, uv0).g;
+        blurred.b = blurTex.sample(s, in.screenUV + refractOffset * 0.85).b;
+
+        float2 micro = float2(0.0020, 0.0034);
+        float3 softAvg = (
+            blurred * 2.0 +
+            blurTex.sample(s, uv0 + float2( micro.x,  micro.y)).rgb +
+            blurTex.sample(s, uv0 + float2(-micro.x,  micro.y)).rgb +
+            blurTex.sample(s, uv0 + float2( micro.x, -micro.y)).rgb +
+            blurTex.sample(s, uv0 + float2(-micro.x, -micro.y)).rgb
+        ) / 6.0;
 
         // Fast linear-light perceptual luminance approximation (avoids 4 pow() calls per pixel!)
         float3 sqAvg = softAvg * softAvg;
