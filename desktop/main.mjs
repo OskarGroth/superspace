@@ -18,6 +18,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   screen,
   session,
@@ -43,7 +44,28 @@ const DEFAULT_STATE_DIR = join(homedir(), 'Library', 'Application Support', 'Sup
 const EXPLICIT_STATE_DIR = process.env.SUPERSPACE_STATE_DIR?.trim() || undefined;
 const WINDOW_STATE_FILE = join(EXPLICIT_STATE_DIR || DEFAULT_STATE_DIR, 'desktop-window.json');
 const TARGET_CONFIG_FILE = join(EXPLICIT_STATE_DIR || DEFAULT_STATE_DIR, 'desktop-target.json');
+const APP_ICON_CONFIG_FILE = join(EXPLICIT_STATE_DIR || DEFAULT_STATE_DIR, 'desktop-icon.json');
+const VALID_APP_ICON_MODES = new Set(['system', 'dark', 'light']);
 const SECRET_FORMAT = /^[0-9a-f]{64}$/;
+
+function readSavedAppIconMode() {
+  try {
+    const raw = JSON.parse(readFileSync(APP_ICON_CONFIG_FILE, 'utf8'));
+    if (typeof raw?.mode === 'string' && VALID_APP_ICON_MODES.has(raw.mode)) {
+      return raw.mode;
+    }
+  } catch {
+    // Default to following macOS System Appearance.
+  }
+  return 'system';
+}
+
+function writeSavedAppIconMode(mode) {
+  const clean = typeof mode === 'string' && VALID_APP_ICON_MODES.has(mode) ? mode : 'system';
+  mkdirSync(dirname(APP_ICON_CONFIG_FILE), { recursive: true, mode: 0o700 });
+  writeFileSync(APP_ICON_CONFIG_FILE, JSON.stringify({ mode: clean }, null, 2) + '\n', { mode: 0o600 });
+  return clean;
+}
 
 function readSavedTargetUrl() {
   try {
@@ -130,6 +152,39 @@ let navInFlight = false;
 let activeNotification = null;
 let loadedHostCommit = null;
 let lastVersionProbeAt = 0;
+let appIconMode = readSavedAppIconMode();
+const dockIconCache = { dark: null, light: null };
+
+function loadDockIconVariant(variant) {
+  if (dockIconCache[variant]) return dockIconCache[variant];
+  const fileName = variant === 'dark' ? 'dock-icon-dark.png' : 'dock-icon-light.png';
+  const iconPath = join(__dirname, 'assets', fileName);
+  if (!existsSync(iconPath)) return null;
+  const img = nativeImage.createFromPath(iconPath);
+  if (img.isEmpty()) return null;
+  dockIconCache[variant] = img;
+  return img;
+}
+
+function applyDockIcon() {
+  if (process.platform !== 'darwin' || !app.dock) return;
+  const resolved =
+    appIconMode === 'dark'
+      ? 'dark'
+      : appIconMode === 'light'
+        ? 'light'
+        : nativeTheme.shouldUseDarkColors
+          ? 'dark'
+          : 'light';
+  const img = loadDockIconVariant(resolved);
+  if (img) {
+    try {
+      app.dock.setIcon(img);
+    } catch {
+      // Ignore if dock is momentarily unavailable during startup/shutdown.
+    }
+  }
+}
 
 function isOfflineUrl(raw) {
   try {
@@ -809,6 +864,18 @@ ipcMain.handle('superspace:offline-set-target', async (event, rawUrl) => {
   }
 });
 
+ipcMain.handle('superspace:get-app-icon', (event) => {
+  if (!isTrustedMainFrame(event)) return 'system';
+  return appIconMode;
+});
+
+ipcMain.handle('superspace:set-app-icon', (event, rawMode) => {
+  if (!isTrustedMainFrame(event)) return appIconMode;
+  appIconMode = writeSavedAppIconMode(rawMode);
+  applyDockIcon();
+  return appIconMode;
+});
+
 // On-demand real-pixel luminance sampler for Immersive Mode borderless HUD ink contrast.
 // Strictly captures a tiny capped strip of the live rendered viewport (never full screen, never raw pixels returned).
 ipcMain.handle('superspace:sample-backdrop-luminance', async (event, rect) => {
@@ -925,6 +992,12 @@ app.whenReady().then(async () => {
     callback(false);
   });
 
+  applyDockIcon();
+  nativeTheme.on('updated', () => {
+    if (appIconMode === 'system') {
+      applyDockIcon();
+    }
+  });
   setupAppMenu();
   setupTray();
   await createWindow();

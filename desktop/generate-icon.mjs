@@ -13,6 +13,10 @@ const ICONSET_DIR = join(ASSETS_DIR, 'Superspace.iconset');
 const ICON_BUNDLE = join(__dirname, 'Superspace.icon');
 const SOURCE_PNG = join(__dirname, 'icon-source.png');
 const ACTOOL_OUT = join(ASSETS_DIR, 'actool-out');
+const ICTOOL_PATH = '/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool';
+const RAW_DARK_PNG = join(ASSETS_DIR, 'raw-ictool-dark.png');
+const RAW_LIGHT_PNG = join(ASSETS_DIR, 'raw-ictool-light.png');
+const WEB_PUBLIC_DIR = join(__dirname, '..', 'web', 'public');
 
 mkdirSync(ASSETS_DIR, { recursive: true });
 rmSync(ICONSET_DIR, { recursive: true, force: true });
@@ -68,6 +72,42 @@ if (existsSync(ICON_BUNDLE)) {
     // Fall back to Swift CoreGraphics below if Xcode actool is not installed.
   } finally {
     rmSync(ACTOOL_OUT, { recursive: true, force: true });
+  }
+}
+
+// Export genuine Apple Liquid Glass Light & Dark 512px renders via Icon Composer's ictool when installed,
+// so the desktop app can switch Dock icons live (System / Dark / Light) at exact macOS proportions.
+let exportedIcToolRenders = false;
+if (existsSync(ICON_BUNDLE) && existsSync(ICTOOL_PATH)) {
+  try {
+    for (const [rendition, outFile] of [
+      ['Dark', RAW_DARK_PNG],
+      ['Default', RAW_LIGHT_PNG],
+    ]) {
+      execFileSync(
+        ICTOOL_PATH,
+        [
+          ICON_BUNDLE,
+          '--export-image',
+          '--output-file',
+          outFile,
+          '--platform',
+          'macOS',
+          '--rendition',
+          rendition,
+          '--width',
+          '512',
+          '--height',
+          '512',
+          '--scale',
+          '1',
+        ],
+        { stdio: 'pipe' },
+      );
+    }
+    exportedIcToolRenders = existsSync(RAW_DARK_PNG) && existsSync(RAW_LIGHT_PNG);
+  } catch {
+    exportedIcToolRenders = false;
   }
 }
 
@@ -134,6 +174,59 @@ func renderAppIcon(source: CGImage, size: Int) -> CGImage {
   return ctx.makeImage()!
 }
 
+// Frame a full-bleed ictool Liquid Glass render into Apple's exact macOS Dock canvas proportions
+// (82% squircle inside transparent 512px canvas + authentic soft Dock drop shadow) for app.dock.setIcon().
+func frameDockIcon(source: CGImage, size: Int) -> CGImage {
+  let s = CGFloat(size)
+  let colorSpace = CGColorSpaceCreateDeviceRGB()
+  let ctx = CGContext(
+    data: nil,
+    width: size,
+    height: size,
+    bitsPerComponent: 8,
+    bytesPerRow: 0,
+    space: colorSpace,
+    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+  )!
+  ctx.setAllowsAntialiasing(true)
+  ctx.setShouldAntialias(true)
+  ctx.interpolationQuality = .high
+
+  let iconW = s * 0.8203
+  let x = (s - iconW) * 0.5
+  let y = (s - iconW) * 0.456
+  let rect = CGRect(x: x, y: y, width: iconW, height: iconW)
+
+  ctx.saveGState()
+  ctx.setShadow(
+    offset: CGSize(width: 0, height: -s * 0.015),
+    blur: s * 0.028,
+    color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.34)
+  )
+  ctx.draw(source, in: rect)
+  ctx.restoreGState()
+
+  return ctx.makeImage()!
+}
+
+func resizeImage(_ source: CGImage, size: Int) -> CGImage {
+  let colorSpace = CGColorSpaceCreateDeviceRGB()
+  let ctx = CGContext(
+    data: nil,
+    width: size,
+    height: size,
+    bitsPerComponent: 8,
+    bytesPerRow: 0,
+    space: colorSpace,
+    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+  )!
+  ctx.setAllowsAntialiasing(true)
+  ctx.setShouldAntialias(true)
+  ctx.interpolationQuality = .high
+  ctx.draw(source, in: CGRect(x: 0, y: 0, width: size, height: size))
+  return ctx.makeImage()!
+}
+
 // Crisp monochrome dual-crescent interlocking portal matching the Platinum Portal app icon
 func renderTrayTemplate(size: Int) -> CGImage {
   let s = CGFloat(size)
@@ -186,6 +279,9 @@ let iconsetDir = args[1]
 let assetsDir = args[2]
 let sourcePath = args[3]
 let renderFallbackAppIcon = args[4] == "1"
+let rawDarkPath = args[5]
+let rawLightPath = args[6]
+let webPublicDir = args[7]
 
 if renderFallbackAppIcon {
   guard let nsImg = NSImage(contentsOfFile: sourcePath),
@@ -211,6 +307,24 @@ if renderFallbackAppIcon {
   savePNG(renderAppIcon(source: cgSource, size: 512), to: assetsDir + "/icon-512.png")
 }
 
+if !rawDarkPath.isEmpty,
+   let darkImg = NSImage(contentsOfFile: rawDarkPath),
+   let darkCg = darkImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+  savePNG(frameDockIcon(source: darkCg, size: 512), to: assetsDir + "/dock-icon-dark.png")
+  if !webPublicDir.isEmpty {
+    savePNG(resizeImage(darkCg, size: 128), to: webPublicDir + "/icon-dark.png")
+  }
+}
+
+if !rawLightPath.isEmpty,
+   let lightImg = NSImage(contentsOfFile: rawLightPath),
+   let lightCg = lightImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+  savePNG(frameDockIcon(source: lightCg, size: 512), to: assetsDir + "/dock-icon-light.png")
+  if !webPublicDir.isEmpty {
+    savePNG(resizeImage(lightCg, size: 128), to: webPublicDir + "/icon-light.png")
+  }
+}
+
 savePNG(renderTrayTemplate(size: 18), to: assetsDir + "/trayTemplate.png")
 savePNG(renderTrayTemplate(size: 36), to: assetsDir + "/trayTemplate@2x.png")
 `;
@@ -222,9 +336,23 @@ if (!compiledLiquidGlass) {
   mkdirSync(ICONSET_DIR, { recursive: true });
 }
 
-execFileSync('swift', ['-e', swiftSource, ICONSET_DIR, ASSETS_DIR, SOURCE_PNG, compiledLiquidGlass ? '0' : '1'], {
-  stdio: 'inherit',
-});
+execFileSync(
+  'swift',
+  [
+    '-e',
+    swiftSource,
+    ICONSET_DIR,
+    ASSETS_DIR,
+    SOURCE_PNG,
+    compiledLiquidGlass ? '0' : '1',
+    exportedIcToolRenders ? RAW_DARK_PNG : '',
+    exportedIcToolRenders ? RAW_LIGHT_PNG : '',
+    exportedIcToolRenders && existsSync(WEB_PUBLIC_DIR) ? WEB_PUBLIC_DIR : '',
+  ],
+  { stdio: 'inherit' },
+);
+rmSync(RAW_DARK_PNG, { force: true });
+rmSync(RAW_LIGHT_PNG, { force: true });
 
 const icnsPath = join(ASSETS_DIR, 'icon.icns');
 if (!compiledLiquidGlass) {

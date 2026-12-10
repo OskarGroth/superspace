@@ -3853,6 +3853,46 @@
   justify-content: center;
 }
 
+.settings-icon-swatch {
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(ellipse 110% 100% at 50% 0%, rgb(255 255 255 / 0.08) 0%, rgb(0 0 0 / 0.18) 100%);
+}
+
+.settings-icon-swatch.swatch-icon-light {
+  background: radial-gradient(ellipse 110% 100% at 50% 0%, rgb(255 255 255 / 0.16) 0%, rgb(15 20 32 / 0.24) 100%);
+}
+
+.settings-app-icon-img {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 4px 10px rgb(0 0 0 / 0.36));
+}
+
+.settings-app-icon-split {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  filter: drop-shadow(0 4px 10px rgb(0 0 0 / 0.36));
+}
+
+.settings-app-icon-split .settings-app-icon-img {
+  position: absolute;
+  inset: 0;
+  filter: none;
+}
+
+.settings-app-icon-split .split-dark {
+  clip-path: polygon(0 0, 58% 0, 42% 100%, 0 100%);
+}
+
+.settings-app-icon-split .split-light {
+  clip-path: polygon(58% 0, 100% 0, 100% 100%, 42% 100%);
+}
+
 .swatch-bg-contours {
   background:
     repeating-radial-gradient(

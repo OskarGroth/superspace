@@ -5,6 +5,7 @@ import { createMemo, createSignal, For, Match, onSettled, Show, Switch } from 's
 import { PRIMARY_PERMISSION_MODES, type PrimaryPermissionMode } from '../../../shared/types.ts';
 import { fromStore } from '../adapter.ts';
 import { post } from '../api.ts';
+import { desktopBridge, type AppIconMode } from '../desktop.ts';
 import { invalidateStartOptions, MODE_HINT, MODE_LABEL, startOptions } from '../settings.tsx';
 import { defaultPermissionModeStore, saveDefaultPermissionMode } from '../state/permissionPrefs.ts';
 import { disablePush, enablePush, getPushStatus, sendTestPush, type PushClientStatus } from '../state/push.ts';
@@ -43,6 +44,12 @@ const THEME_OPTIONS: { id: ThemePreference; label: string; hint: string }[] = [
   { id: 'system', label: 'System', hint: 'Match macOS / iOS' },
 ];
 
+const APP_ICON_OPTIONS: { id: AppIconMode; label: string; hint: string }[] = [
+  { id: 'system', label: 'System', hint: 'Match macOS' },
+  { id: 'dark', label: 'Dark', hint: 'Obsidian glass' },
+  { id: 'light', label: 'Light', hint: 'Porcelain glass' },
+];
+
 const BACKGROUND_OPTIONS: { id: BackgroundStyle; label: string; hint: string }[] = [
   { id: 'contours', label: 'Contours', hint: '3D sculpted relief' },
   { id: 'depth', label: 'Depth', hint: '3D shafts & bokeh' },
@@ -70,6 +77,9 @@ export function SettingsModal(props: SettingsModalProps) {
   const activeTheme = fromStore(themeStore);
   const activeBg = fromStore(backgroundStore);
   const activeDefaultMode = fromStore(defaultPermissionModeStore);
+  const bridge = desktopBridge();
+  const hasAppIconPicker = Boolean(bridge?.getAppIconMode && bridge?.setAppIconMode);
+  const [appIconMode, setAppIconMode] = createSignal<AppIconMode>('system');
   const [modeBusy, setModeBusy] = createSignal(false);
   const [modeError, setModeError] = createSignal<string>();
   const [voiceStatus, setVoiceStatus] = createSignal<TranscribeStatusClient | undefined>(undefined);
@@ -183,11 +193,34 @@ export function SettingsModal(props: SettingsModalProps) {
     void startOptions(true).catch(() => {});
     void fetchTranscribeStatus(true).then((s) => setVoiceStatus(s));
     void getPushStatus().then((s) => setPushStatus(s));
+    if (bridge?.getAppIconMode) {
+      void bridge
+        .getAppIconMode()
+        .then((mode) => {
+          if (!pairDisposed && (mode === 'system' || mode === 'dark' || mode === 'light')) {
+            setAppIconMode(mode);
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       pairDisposed = true;
       cancelPairing(true);
     };
   });
+
+  const pickAppIcon = async (mode: AppIconMode) => {
+    setAppIconMode(mode);
+    if (!bridge?.setAppIconMode) return;
+    try {
+      const saved = await bridge.setAppIconMode(mode);
+      if (saved === 'system' || saved === 'dark' || saved === 'light') {
+        setAppIconMode(saved);
+      }
+    } catch {
+      // Ignore transient IPC error if window is closing.
+    }
+  };
 
   const handleTogglePush = async () => {
     if (pushBusy()) return;
@@ -314,6 +347,63 @@ export function SettingsModal(props: SettingsModalProps) {
               </For>
             </div>
           </section>
+
+          <Show when={hasAppIconPicker}>
+            <section class="settings-section" aria-labelledby="settings-app-icon-label">
+              <div class="settings-section-head">
+                <span id="settings-app-icon-label" class="settings-section-title">
+                  App icon
+                </span>
+                <span class="settings-section-note">Saved on this Mac</span>
+              </div>
+
+              <div class="settings-theme-grid" role="radiogroup" aria-label="App icon">
+                <For each={APP_ICON_OPTIONS}>
+                  {(opt) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={appIconMode() === opt.id ? 'true' : 'false'}
+                      class={['settings-theme-card', { active: appIconMode() === opt.id }]}
+                      onClick={() => void pickAppIcon(opt.id)}
+                    >
+                      <div class={['settings-theme-swatch', 'settings-icon-swatch', `swatch-icon-${opt.id}`]} aria-hidden="true">
+                        <Show
+                          when={opt.id === 'system'}
+                          fallback={
+                            <img
+                              class="settings-app-icon-img"
+                              src={opt.id === 'dark' ? '/icon-dark.png' : '/icon-light.png'}
+                              alt=""
+                            />
+                          }
+                        >
+                          <div class="settings-app-icon-split">
+                            <img class="settings-app-icon-img split-dark" src="/icon-dark.png" alt="" />
+                            <img class="settings-app-icon-img split-light" src="/icon-light.png" alt="" />
+                          </div>
+                        </Show>
+                      </div>
+                      <div class="settings-theme-meta">
+                        <span class="settings-theme-name">
+                          <Switch fallback={<MonitorIcon size={13} />}>
+                            <Match when={opt.id === 'dark'}>
+                              <MoonIcon size={13} />
+                            </Match>
+                            <Match when={opt.id === 'light'}>
+                              <SunIcon size={13} />
+                            </Match>
+                          </Switch>
+                          <span>{opt.label}</span>
+                        </span>
+                        <span class="settings-theme-hint">{opt.hint}</span>
+                      </div>
+                    </button>
+                  )}
+                </For>
+              </div>
+            </section>
+          </Show>
 
           <section class="settings-section" aria-labelledby="settings-background-label">
             <div class="settings-section-head">

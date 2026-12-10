@@ -60,7 +60,7 @@ writeFileSync(
 for (const file of ['main.mjs', 'preload.cjs', 'offline.html']) {
   copyFileSync(join(__dirname, file), join(appDir, file));
 }
-for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png']) {
+for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png', 'dock-icon-dark.png', 'dock-icon-light.png']) {
   const src = join(__dirname, 'assets', icon);
   if (existsSync(src)) copyFileSync(src, join(appDir, 'assets', icon));
 }
@@ -113,7 +113,7 @@ copyFileSync(ICON_PATH, join(stateDesktopDir, 'icon.icns'));
 if (existsSync(ASSETS_CAR_PATH)) {
   copyFileSync(ASSETS_CAR_PATH, join(stateDesktopDir, 'Assets.car'));
 }
-for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png']) {
+for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png', 'dock-icon-dark.png', 'dock-icon-light.png']) {
   const src = join(__dirname, 'assets', icon);
   if (existsSync(src)) copyFileSync(src, join(stateDesktopDir, icon));
 }

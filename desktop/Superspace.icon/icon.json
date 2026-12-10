@@ -25,6 +25,9 @@
           "glass" : true,
           "hidden-specializations" : [
             {
+              "value" : false
+            },
+            {
               "appearance" : "dark",
               "value" : true
             },
@@ -38,8 +41,10 @@
         },
         {
           "glass" : true,
-          "hidden" : true,
           "hidden-specializations" : [
+            {
+              "value" : true
+            },
             {
               "appearance" : "dark",
               "value" : false

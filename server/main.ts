@@ -2293,7 +2293,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         };
         const binaryFiles: Record<string, string> = {};
         const stateDesktopDir = join(STATE_DIR, 'desktop');
-        for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png']) {
+        for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png', 'dock-icon-dark.png', 'dock-icon-light.png']) {
           const statePath = join(stateDesktopDir, icon);
           const repoPath = join(desktopDir, 'assets', icon);
           const iconPath = existsSync(statePath) ? statePath : repoPath;

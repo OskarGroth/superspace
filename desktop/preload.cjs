@@ -48,6 +48,9 @@ if (isApprovedOfflineDoc) {
   contextBridge.exposeInMainWorld('superspaceDesktop', {
     platform: 'macos',
     getLocalPairingKey: () => ipcRenderer.invoke('superspace:get-local-key'),
+    getAppIconMode: () => ipcRenderer.invoke('superspace:get-app-icon'),
+    setAppIconMode: (mode) =>
+      ipcRenderer.invoke('superspace:set-app-icon', typeof mode === 'string' ? mode : 'system'),
     sampleBackdropLuminance: (rect) => {
       if (!rect || typeof rect !== 'object') return Promise.resolve(null);
       return ipcRenderer.invoke('superspace:sample-backdrop-luminance', {

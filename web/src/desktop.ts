@@ -9,6 +9,8 @@ export type DesktopCommand =
   | 'toggle-changes'
   | 'toggle-immersive';
 
+export type AppIconMode = 'system' | 'dark' | 'light';
+
 export interface BackdropLuminanceSample {
   luminance: number;
   tone: 'dark' | 'light';
@@ -17,6 +19,8 @@ export interface BackdropLuminanceSample {
 export interface SuperspaceDesktopBridge {
   readonly platform: 'macos';
   getLocalPairingKey(): Promise<string | null>;
+  getAppIconMode?(): Promise<AppIconMode>;
+  setAppIconMode?(mode: AppIconMode): Promise<AppIconMode>;
   sampleBackdropLuminance?(rect: {
     x: number;
     y: number;
