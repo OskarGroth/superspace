@@ -1,0 +1,891 @@
+import Foundation
+import CryptoKit
+import Darwin
+
+/// Strictly rejects cross-origin HTTP redirects so `x-superspace-key` is never leaked off-origin.
+private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let allowedOrigin: String
+    init(allowedOrigin: String) { self.allowedOrigin = allowedOrigin }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              let scheme = nextURL.scheme?.lowercased(),
+              let host = nextURL.host?.lowercased() else {
+            completionHandler(nil)
+            return
+        }
+        let nextOrigin = nextURL.port != nil ? "\(scheme)://\(host):\(nextURL.port!)" : "\(scheme)://\(host)"
+        completionHandler(nextOrigin == allowedOrigin ? request : nil)
+    }
+}
+
+/// Strictly local-first HTTP + SSE client for Superspace's host API.
+/// Enforces AGENTS.md hard limits:
+/// - Connects ONLY to `http://localhost:*`, `http://127.0.0.1:*`, or `https://*.ts.net`.
+/// - Rejects any cross-origin HTTP redirect via `SameOriginRedirectDelegate`.
+/// - Never reads Claude, Codex, or Google credentials.
+/// - Verifies local host ownership via `/api/pair/prove?nonce=...` HMAC-SHA256 before sending
+///   local pairing secrets; supports explicit 6-digit remote Tailscale pairing (`/api/pair/exchange`)
+///   saved with `0600` permissions in `~/Library/Application Support/SuperspaceMetal/hosts.json`.
+final class SuperspaceClient: @unchecked Sendable {
+    let baseURL: URL
+    let stateDir: String?
+    private weak var state: WorkspaceState?
+
+    private let stateLock = NSLock()
+    private var _verifiedSecret: String?
+    private var _streamedSessionId: String?
+
+    private var verifiedSecret: String? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _verifiedSecret
+        }
+        set {
+            stateLock.lock()
+            _verifiedSecret = newValue
+            stateLock.unlock()
+        }
+    }
+
+    private var eventsTask: Task<Void, Never>?
+    private var sessionStreamTask: Task<Void, Never>?
+    private var spacesTask: Task<Void, Never>?
+
+    private let session: URLSession
+    private let redirectDelegate: SameOriginRedirectDelegate
+
+    private static let pathSegmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+
+    private static func isRealTailnetHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        return h.count > 7 && h.hasSuffix(".ts.net") && !h.hasSuffix("..ts.net")
+    }
+
+    init(baseURL: URL, stateDir: String?, state: WorkspaceState) throws {
+        guard let host = baseURL.host?.lowercased(), let scheme = baseURL.scheme?.lowercased() else {
+            throw NSError(domain: "SuperspaceClient", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid host URL"])
+        }
+        let isLocal = scheme == "http" && (host == "localhost" || host == "127.0.0.1")
+        let isTailnet = scheme == "https" && Self.isRealTailnetHost(host)
+        guard isLocal || isTailnet else {
+            throw NSError(domain: "SuperspaceClient", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Superspace Metal only connects to localhost or Tailscale (.ts.net)"
+            ])
+        }
+
+        self.baseURL = baseURL
+        self.stateDir = stateDir
+        self.state = state
+
+        let origin = baseURL.port != nil ? "\(scheme)://\(host):\(baseURL.port!)" : "\(scheme)://\(host)"
+        let del = SameOriginRedirectDelegate(allowedOrigin: origin)
+        self.redirectDelegate = del
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 0
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieAcceptPolicy = .never
+        self.session = URLSession(configuration: cfg, delegate: del, delegateQueue: nil)
+    }
+
+    var originString: String {
+        let scheme = (baseURL.scheme ?? "http").lowercased()
+        let host = (baseURL.host ?? "localhost").lowercased()
+        if let port = baseURL.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    var isTailnetHost: Bool {
+        guard let host = baseURL.host, let scheme = baseURL.scheme?.lowercased() else { return false }
+        return scheme == "https" && Self.isRealTailnetHost(host)
+    }
+
+    func start(initialPairCode: String? = nil) {
+        eventsTask?.cancel()
+        spacesTask?.cancel()
+        eventsTask = Task { [weak self] in
+            guard let self else { return }
+            if let code = initialPairCode, !code.isEmpty {
+                _ = await self.pairWithCode(code)
+            } else {
+                await self.verifyPairingSecret()
+            }
+            async let ev: () = self.runEventsStreamLoop()
+            async let sp: () = self.runSpacesRefreshLoop()
+            _ = await (ev, sp)
+        }
+    }
+
+    func stop() {
+        eventsTask?.cancel()
+        sessionStreamTask?.cancel()
+        spacesTask?.cancel()
+        eventsTask = nil
+        sessionStreamTask = nil
+        spacesTask = nil
+        session.invalidateAndCancel()
+    }
+
+    /// Exchanges a 6-digit pairing code with `POST /api/pair/exchange` and stores the returned
+    /// key with `0600` permissions keyed strictly by `originString`.
+    @discardableResult
+    func pairWithCode(_ rawCode: String) async -> (ok: Bool, message: String) {
+        let digits = rawCode.filter(\.isNumber)
+        guard digits.count == 6 else {
+            return (false, "Enter a 6-digit pairing code")
+        }
+        guard let url = URL(string: "/api/pair/exchange", relativeTo: baseURL) else {
+            return (false, "Invalid host URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(originString, forHTTPHeaderField: "Origin")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["code": digits])
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(status), let key = obj?["key"] as? String, !key.isEmpty {
+                self.verifiedSecret = key
+                self.saveStoredKey(key, forOrigin: originString)
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.paired = true
+                    s.needsPairing = false
+                    s.composerStatusNote = "Paired with \(self?.baseURL.host ?? "host")"
+                    s.composerStatusExpiry = s.elapsedTime + 3.5
+                    s.markDirty()
+                }
+                await fetchSpaceSnapshot()
+                return (true, "Paired")
+            }
+            let err = obj?["error"] as? String ?? "HTTP \(status)"
+            return (false, err)
+        } catch {
+            return (false, "Host unreachable")
+        }
+    }
+
+    func selectSession(_ sessionId: String) {
+        stateLock.lock()
+        let unchanged = (_streamedSessionId == sessionId)
+        if !unchanged {
+            _streamedSessionId = sessionId
+        }
+        stateLock.unlock()
+        guard !unchanged else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self?.state else { return }
+            s.activeSessionId = sessionId
+            s.entries = []
+            s.livePartialText = nil
+            s.livePhase = "idle"
+            s.livePendingCount = 0
+            s.activeToolNames = []
+            s.inlineVisualHTML = nil
+            s.scrollSpring.snap(to: 0)
+            s.threadScrollY = 0
+            s.markDirty()
+        }
+        sessionStreamTask?.cancel()
+        sessionStreamTask = Task { [weak self] in
+            await self?.runConversationStreamLoop(sessionId: sessionId)
+        }
+    }
+
+    func sendMessage(text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let applyOptimistic: () -> String? = { [weak self] in
+            guard let s = self?.state else { return nil }
+            let sid = s.activeSessionId ?? s.sessions.first?.id
+            s.entries.append(ChatEntry(
+                id: "opt-\(UUID().uuidString)",
+                kind: "user",
+                text: trimmed,
+                toolName: nil,
+                isError: false
+            ))
+            s.scrollSpring.animate(to: 0)
+            s.composerText = ""
+            s.markedText = ""
+            s.markDirty()
+            return sid
+        }
+
+        let targetSessionId: String? = Thread.isMainThread
+            ? applyOptimistic()
+            : DispatchQueue.main.sync(execute: applyOptimistic)
+
+        guard let sid = targetSessionId, !sid.hasPrefix("offline-") else {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.entries.append(ChatEntry(
+                    id: "opt-reply-\(UUID().uuidString)",
+                    kind: "assistant",
+                    text: "Sent locally (offline demo mode). Connect to a live Superspace host on localhost or Tailscale to drive real runners.",
+                    toolName: nil,
+                    isError: false
+                ))
+                s.markDirty()
+            }
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let encodedId = sid.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed),
+                  let url = URL(string: "/api/sessions/\(encodedId)/messages", relativeTo: self.baseURL) else { return }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(self.originString, forHTTPHeaderField: "Origin")
+            if let key = self.verifiedSecret {
+                req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+            }
+
+            let body: [String: Any] = [
+                "text": trimmed,
+                "clientId": UUID().uuidString
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let note: String
+                if (200..<300).contains(status) {
+                    note = "Delivered to host"
+                } else {
+                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    note = "Host: \(errMsg)"
+                    if status == 401 {
+                        DispatchQueue.main.async {
+                            self.state?.needsPairing = true
+                            self.state?.markDirty()
+                        }
+                    }
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.composerStatusNote = note
+                    s.composerStatusExpiry = s.elapsedTime + 3.2
+                    s.markDirty()
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.composerStatusNote = "Send failed (host unreachable)"
+                    s.composerStatusExpiry = s.elapsedTime + 3.2
+                    s.markDirty()
+                }
+            }
+        }
+    }
+
+    // MARK: - Pairing Secret Storage (`0600`) & Verification
+
+    private static var hostsStoreURL: URL {
+        let dir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/SuperspaceMetal")
+        return URL(fileURLWithPath: dir).appendingPathComponent("hosts.json")
+    }
+
+    private func loadStoredKey(forOrigin origin: String) -> String? {
+        guard let data = try? Data(contentsOf: Self.hostsStoreURL),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+            return nil
+        }
+        return dict[origin]
+    }
+
+    private func saveStoredKey(_ key: String, forOrigin origin: String) {
+        let fm = FileManager.default
+        let url = Self.hostsStoreURL
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
+        var dict: [String: String] = [:]
+        if let data = try? Data(contentsOf: url),
+           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+            dict = existing
+        }
+        dict[origin] = key
+        guard let out = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) else {
+            return
+        }
+
+        // Write atomically via 0600 temp file + rename (zero TOCTOU permission window)
+        let tmpPath = dir.appendingPathComponent(".hosts.\(UUID().uuidString).tmp").path
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        let wroteAll: Bool = out.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return false }
+            var total = 0
+            while total < out.count {
+                let n = Darwin.write(fd, base.advanced(by: total), out.count - total)
+                if n <= 0 { return false }
+                total += n
+            }
+            return true
+        }
+        Darwin.close(fd)
+        if wroteAll {
+            if Darwin.rename(tmpPath, url.path) != 0 {
+                Darwin.unlink(tmpPath)
+            }
+        } else {
+            Darwin.unlink(tmpPath)
+        }
+    }
+
+    /// Reads the saved desktop target URL from `~/Library/Application Support/Superspace/desktop-target.json` if present.
+    static func readSavedDesktopTargetURL() -> String? {
+        let path = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Superspace/desktop-target.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let urlStr = obj["url"] as? String,
+              let u = URL(string: urlStr),
+              let host = u.host?.lowercased(),
+              let scheme = u.scheme?.lowercased() else { return nil }
+        let ok = (scheme == "http" && (host == "localhost" || host == "127.0.0.1")) ||
+                 (scheme == "https" && Self.isRealTailnetHost(host))
+        return ok ? urlStr : nil
+    }
+
+    private func verifyPairingSecret() async {
+        // 1. Check per-origin stored key from explicit pairing (`hosts.json`)
+        if let stored = loadStoredKey(forOrigin: originString) {
+            if await proveSecretMatchesHost(stored) {
+                verifiedSecret = stored
+                DispatchQueue.main.async { [weak self] in
+                    self?.state?.paired = true
+                    self?.state?.needsPairing = false
+                    self?.state?.markDirty()
+                }
+                return
+            }
+        }
+
+        // 2. For local loopback hosts, verify Superspace's local 0600 secret via HMAC-SHA256 challenge-response
+        if !isTailnetHost {
+            let port = baseURL.port ?? 4317
+            let candidateDir: String
+            if let explicit = stateDir, !explicit.isEmpty {
+                candidateDir = explicit
+            } else if port == 4317 {
+                candidateDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Superspace")
+            } else {
+                candidateDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Superspace Dev/port-\(port)")
+            }
+
+            let secretPath = (candidateDir as NSString).appendingPathComponent("secret")
+            if let rawSecret = try? String(contentsOfFile: secretPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               rawSecret.count == 64,
+               await proveSecretMatchesHost(rawSecret) {
+                verifiedSecret = rawSecret
+                DispatchQueue.main.async { [weak self] in
+                    self?.state?.paired = true
+                    self?.state?.needsPairing = false
+                    self?.state?.markDirty()
+                }
+                return
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.state?.needsPairing = true
+                self?.state?.markDirty()
+            }
+        }
+    }
+
+    private static func decodeHexBytes(_ hex: String) -> [UInt8]? {
+        let chars = Array(hex.utf8)
+        guard chars.count % 2 == 0 else { return nil }
+        var out = [UInt8]()
+        out.reserveCapacity(chars.count / 2)
+        func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48
+            case 65...70: return c - 55
+            case 97...102: return c - 87
+            default: return nil
+            }
+        }
+        var i = 0
+        while i < chars.count {
+            guard let hi = nibble(chars[i]), let lo = nibble(chars[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
+    }
+
+    private func proveSecretMatchesHost(_ candidateSecret: String) async -> Bool {
+        var nonceBytes = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes) == errSecSuccess else {
+            return false
+        }
+        let nonce = nonceBytes.map { String(format: "%02x", $0) }.joined()
+        guard let url = URL(string: "/api/pair/prove?nonce=\(nonce)", relativeTo: baseURL) else { return false }
+        do {
+            let (data, resp) = try await session.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let proof = obj["proof"] as? String,
+                  let proofBytes = Self.decodeHexBytes(proof),
+                  proofBytes.count == 32 else { return false }
+            let key = SymmetricKey(data: Data(candidateSecret.utf8))
+            return HMAC<SHA256>.isValidAuthenticationCode(
+                proofBytes,
+                authenticating: Data("superspace-host-proof:\(nonce)".utf8),
+                using: key
+            )
+        } catch {
+            return false
+        }
+    }
+
+    private func applyAuthHeaders(to req: inout URLRequest) {
+        if let key = verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+    }
+
+    // MARK: - Real Space Artifacts (`GET /api/spaces?space=main`)
+
+    private func runSpacesRefreshLoop() async {
+        while !Task.isCancelled {
+            await fetchSpaceSnapshot()
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+        }
+    }
+
+    func fetchSpaceSnapshot() async {
+        guard let url = URL(string: "/api/spaces?space=main", relativeTo: baseURL) else { return }
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawArts = obj["artifacts"] as? [[String: Any]] else { return }
+
+            let parsed: [SpaceArtifact] = rawArts.compactMap(parseSpaceArtifact)
+                .filter { ["surface", "document", "visual", "preview", "decision", "diff"].contains($0.kind) }
+                .sorted { $0.updatedAt > $1.updatedAt }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                if parsed.isEmpty {
+                    if s.spaceArtifacts.isEmpty {
+                        s.spaceArtifacts = [WorkspaceState.defaultNativeSurface]
+                        s.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                    }
+                } else {
+                    s.spaceArtifacts = parsed
+                    if s.selectedArtifactId == nil || !parsed.contains(where: { $0.id == s.selectedArtifactId }) {
+                        s.selectedArtifactId = parsed.first?.id
+                    }
+                }
+                s.markDirty()
+            }
+        } catch {
+            // Host offline or unpaired; fallback handled cleanly
+        }
+    }
+
+    private func parseSpaceArtifact(_ dict: [String: Any]) -> SpaceArtifact? {
+        guard let id = dict["id"] as? String,
+              let kind = dict["kind"] as? String else { return nil }
+        let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Artifact"
+        let content = (dict["content"] as? String) ?? ""
+        let sessionId = dict["sessionId"] as? String
+        let updatedAt = (dict["updatedAt"] as? Double) ?? 0
+        var surfacePayload: NativeSurfacePayload? = nil
+        if kind == "surface", let cData = content.data(using: .utf8) {
+            surfacePayload = parseSurfacePayload(cData)
+        }
+        return SpaceArtifact(
+            id: id,
+            kind: kind,
+            title: title,
+            content: content,
+            sessionId: sessionId,
+            updatedAt: updatedAt,
+            surfacePayload: surfacePayload
+        )
+    }
+
+    private func parseSurfacePayload(_ data: Data) -> NativeSurfacePayload? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawBlocks = obj["blocks"] as? [[String: Any]] else { return nil }
+        let subtitle = obj["subtitle"] as? String
+        var blocks: [NativeSurfaceBlock] = []
+        for b in rawBlocks {
+            guard let kind = b["kind"] as? String else { continue }
+            let title = b["title"] as? String
+            switch kind {
+            case "metrics":
+                let items = (b["items"] as? [[String: Any]] ?? []).compactMap { it -> NativeSurfaceMetric? in
+                    guard let label = it["label"] as? String, let val = it["value"] as? String else { return nil }
+                    return NativeSurfaceMetric(label: label, value: val, delta: it["delta"] as? String, tone: (it["tone"] as? String) ?? "neutral")
+                }
+                if !items.isEmpty { blocks.append(.metrics(title: title, items: items)) }
+            case "bars":
+                let items = (b["items"] as? [[String: Any]] ?? []).compactMap { it -> NativeSurfaceBar? in
+                    guard let label = it["label"] as? String else { return nil }
+                    let val = (it["value"] as? Double) ?? Double((it["value"] as? Int) ?? 0)
+                    let maxV = (it["max"] as? Double) ?? max(val, 100.0)
+                    let disp = (it["display"] as? String) ?? String(format: "%.1f", val)
+                    return NativeSurfaceBar(label: label, value: val, maxVal: max(maxV, 0.001), display: disp, tone: (it["tone"] as? String) ?? "accent")
+                }
+                if !items.isEmpty { blocks.append(.bars(title: title, items: items)) }
+            case "steps":
+                let items = (b["items"] as? [[String: Any]] ?? []).compactMap { it -> NativeSurfaceStep? in
+                    guard let t = it["title"] as? String else { return nil }
+                    return NativeSurfaceStep(title: t, detail: it["detail"] as? String, status: (it["status"] as? String) ?? "pending")
+                }
+                if !items.isEmpty { blocks.append(.steps(title: title, items: items)) }
+            case "kv":
+                let items = (b["items"] as? [[String: Any]] ?? []).compactMap { it -> NativeSurfaceKv? in
+                    guard let k = it["key"] as? String, let v = it["value"] as? String else { return nil }
+                    return NativeSurfaceKv(key: k, value: v, mono: (it["mono"] as? Bool) ?? false)
+                }
+                if !items.isEmpty { blocks.append(.kv(title: title, items: items)) }
+            case "compare":
+                let cols = b["columns"] as? [String] ?? []
+                let rows = (b["rows"] as? [[String: Any]] ?? []).compactMap { r -> NativeSurfaceCompareRow? in
+                    guard let lbl = r["label"] as? String, let cells = r["cells"] as? [String] else { return nil }
+                    return NativeSurfaceCompareRow(label: lbl, cells: cells)
+                }
+                if !rows.isEmpty { blocks.append(.compare(title: title, columns: cols, rows: rows)) }
+            case "callout":
+                if let body = b["body"] as? String {
+                    blocks.append(.callout(title: title, body: body, tone: (b["tone"] as? String) ?? "neutral"))
+                }
+            default:
+                break
+            }
+        }
+        return blocks.isEmpty ? nil : NativeSurfacePayload(subtitle: subtitle, blocks: blocks)
+    }
+
+    // MARK: - SSE Event Stream (`/api/events`)
+
+    private func runEventsStreamLoop() async {
+        var failCount = 0
+        while !Task.isCancelled {
+            guard let url = URL(string: "/api/events", relativeTo: baseURL) else { return }
+            var req = URLRequest(url: url)
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            applyAuthHeaders(to: &req)
+
+            do {
+                let (bytes, resp) = try await session.bytes(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 401 {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let s = self?.state else { return }
+                        s.connected = false
+                        s.needsPairing = true
+                        s.statusLabel = "Pairing required (⌘P)"
+                        s.populateOfflineFallbackIfEmpty()
+                    }
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    continue
+                }
+                guard status == 200 else {
+                    throw URLError(.badServerResponse)
+                }
+                failCount = 0
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let s = self.state else { return }
+                    s.connected = true
+                    s.needsPairing = false
+                    let portPart = self.baseURL.port.map { ":\($0)" } ?? ""
+                    s.statusLabel = "Live · \(self.baseURL.host ?? "localhost")\(portPart)"
+                    s.markDirty()
+                }
+
+                try await consumeSSE(bytes: bytes) { [weak self] eventName, payload in
+                    self?.handleListEvent(name: eventName, payload: payload)
+                }
+            } catch {
+                failCount += 1
+                let currentFails = failCount
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.connected = false
+                    s.statusLabel = "Demo Mode (offline)"
+                    if currentFails >= 1 {
+                        s.populateOfflineFallbackIfEmpty()
+                    }
+                }
+            }
+
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
+    private func handleListEvent(name: String, payload: String) {
+        guard let data = payload.data(using: .utf8) else { return }
+        if name == "sessions" {
+            guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+            let parsed = arr.compactMap(parseSessionSummary).sorted { $0.lastActivity > $1.lastActivity }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let s = self.state else { return }
+                s.sessions = parsed
+                if s.activeSessionId == nil || !parsed.contains(where: { $0.id == s.activeSessionId }) {
+                    let preferred = parsed.first(where: { $0.status == "working" })
+                        ?? parsed.first(where: { $0.status == "waiting" })
+                        ?? parsed.first
+                    if let pick = preferred {
+                        self.selectSession(pick.id)
+                    }
+                }
+                s.markDirty()
+            }
+        } else if name == "sessions-delta" {
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let upserts = (obj["upsert"] as? [[String: Any]] ?? []).compactMap(parseSessionSummary)
+            let removes = Set(obj["remove"] as? [String] ?? [])
+            let upsertIds = Set(upserts.map(\.id))
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                var next = s.sessions.filter { !removes.contains($0.id) && !upsertIds.contains($0.id) }
+                next.append(contentsOf: upserts)
+                next.sort { $0.lastActivity > $1.lastActivity }
+                s.sessions = next
+                s.markDirty()
+            }
+        } else if name == "space" || name == "spaces" {
+            Task { await self.fetchSpaceSnapshot() }
+        }
+    }
+
+    private func parseSessionSummary(_ dict: [String: Any]) -> SessionItem? {
+        guard let id = dict["id"] as? String else { return nil }
+        if dict["archived"] as? Bool == true { return nil }
+        let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Untitled Session"
+        let projectObj = dict["project"] as? [String: Any]
+        let projectName = (projectObj?["name"] as? String) ?? "workspace"
+        let backend = (dict["backend"] as? String) ?? "claude"
+        let status = (dict["status"] as? String) ?? "idle"
+        let attention = dict["attention"] as? String
+        let outcome = dict["outcome"] as? String
+        let glance = dict["glance"] as? String
+        let lastActivity = (dict["lastActivity"] as? Double) ?? 0
+        let pendingCount = (dict["pendingCount"] as? Int) ?? 0
+        return SessionItem(
+            id: id, title: title, projectName: projectName, backend: backend,
+            status: status, attention: attention, outcome: outcome, glance: glance,
+            lastActivity: lastActivity, pendingCount: pendingCount
+        )
+    }
+
+    // MARK: - Conversation SSE Stream (`/api/sessions/:id/stream`)
+
+    private func runConversationStreamLoop(sessionId: String) async {
+        while !Task.isCancelled {
+            guard let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed),
+                  let url = URL(string: "/api/sessions/\(encodedId)/stream", relativeTo: baseURL) else { return }
+
+            var req = URLRequest(url: url)
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            applyAuthHeaders(to: &req)
+
+            do {
+                let (bytes, resp) = try await session.bytes(for: req)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    throw URLError(.badServerResponse)
+                }
+
+                try await consumeSSE(bytes: bytes) { [weak self] eventName, payload in
+                    if eventName == "conversation" {
+                        self?.handleConversationEvent(sessionId: sessionId, payload: payload)
+                    }
+                }
+            } catch {
+                if Task.isCancelled { break }
+            }
+
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
+    private func handleConversationEvent(sessionId: String, payload: String) {
+        guard let data = payload.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = obj["type"] as? String else { return }
+
+        if type == "reset" {
+            let rawEntries = (obj["entries"] as? [[String: Any]] ?? [])
+            var inlineVis: (title: String, html: String)? = nil
+            let parsed = rawEntries.compactMap { raw -> ChatEntry? in
+                if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
+                    inlineVis = extracted
+                }
+                return parseEntry(raw)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                s.entries = Array(parsed.suffix(80))
+                if let vis = inlineVis {
+                    s.inlineVisualHTML = vis
+                    s.onWebContentChanged?()
+                }
+                s.markDirty()
+            }
+        } else if type == "append" {
+            let rawEntries = (obj["entries"] as? [[String: Any]] ?? [])
+            var inlineVis: (title: String, html: String)? = nil
+            let parsed = rawEntries.compactMap { raw -> ChatEntry? in
+                if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
+                    inlineVis = extracted
+                }
+                return parseEntry(raw)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                let existing = Set(s.entries.map(\.id))
+                let fresh = parsed.filter { !existing.contains($0.id) }
+                if !fresh.isEmpty {
+                    let freshUserTexts = Set(fresh.filter { $0.kind == "user" }.map(\.text))
+                    s.entries.removeAll { $0.id.hasPrefix("opt-") && freshUserTexts.contains($0.text) }
+                    s.entries.append(contentsOf: fresh)
+                    if s.entries.count > 120 {
+                        s.entries.removeFirst(s.entries.count - 120)
+                    }
+                    if let vis = inlineVis {
+                        s.inlineVisualHTML = vis
+                        s.onWebContentChanged?()
+                    }
+                    s.markDirty()
+                }
+            }
+        } else if type == "live" {
+            let live = obj["live"] as? [String: Any]
+            let phase = (live?["phase"] as? String) ?? "idle"
+            let partialObj = live?["partial"] as? [String: Any]
+            let partialText = (partialObj?["thinking"] as? Bool == true) ? nil : (partialObj?["text"] as? String)
+            let pendingCount = (live?["pending"] as? [[String: Any]])?.count ?? 0
+            let tools = (live?["activeTools"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                s.livePhase = phase
+                s.livePartialText = partialText
+                s.livePendingCount = pendingCount
+                s.activeToolNames = tools
+                s.markDirty()
+            }
+        }
+    }
+
+    private func parseEntry(_ dict: [String: Any]) -> ChatEntry? {
+        guard let id = dict["id"] as? String, let kind = dict["kind"] as? String else { return nil }
+        switch kind {
+        case "user":
+            let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            return ChatEntry(id: id, kind: "user", text: text, toolName: nil, isError: false)
+        case "assistant":
+            let raw = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return nil }
+            return ChatEntry(id: id, kind: "assistant", text: raw, toolName: nil, isError: false)
+        case "tool-use":
+            let name = dict["name"] as? String ?? "Tool"
+            let input = dict["input"] as? [String: Any]
+            let summary = (input?["description"] as? String)
+                ?? (input?["command"] as? String)
+                ?? (input?["file_path"] as? String).map { ($0 as NSString).lastPathComponent }
+                ?? (input?["pattern"] as? String)
+                ?? ""
+            let label = summary.isEmpty ? name : "\(name) · \(summary)"
+            return ChatEntry(id: id, kind: "tool", text: label, toolName: name, isError: false)
+        case "notice":
+            let text = dict["text"] as? String ?? ""
+            let isErr = (dict["tone"] as? String) == "error"
+            return ChatEntry(id: id, kind: "notice", text: text, toolName: nil, isError: isErr)
+        default:
+            return nil
+        }
+    }
+
+    /// Extracts fenced ` ```superspace-ui title="..." ... ``` ` HTML blocks so Chromium OSR renders them live.
+    private func extractInlineVisual(from text: String) -> (title: String, html: String)? {
+        guard let startRange = text.range(of: "```superspace-ui") else { return nil }
+        let afterFence = text[startRange.upperBound...]
+        guard let newlineIdx = afterFence.firstIndex(of: "\n") else { return nil }
+        let headerLine = String(afterFence[..<newlineIdx])
+        let bodyAfterHeader = afterFence[afterFence.index(after: newlineIdx)...]
+        guard let closeRange = bodyAfterHeader.range(of: "```") else { return nil }
+        let htmlBody = String(bodyAfterHeader[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !htmlBody.isEmpty else { return nil }
+
+        var title = "Live Visual Artifact"
+        if let tRange = headerLine.range(of: "title=\"") {
+            let rest = headerLine[tRange.upperBound...]
+            if let endQuote = rest.firstIndex(of: "\"") {
+                title = String(rest[..<endQuote])
+            }
+        }
+        return (title, htmlBody)
+    }
+
+    /// Byte-level SSE parser preserving empty-line event delimiters (`URLSession.AsyncBytes.lines` drops blank lines!).
+    private func consumeSSE(
+        bytes: URLSession.AsyncBytes,
+        onEvent: (String, String) -> Void
+    ) async throws {
+        var lineBuf: [UInt8] = []
+        lineBuf.reserveCapacity(4096)
+        var eventName = "message"
+        var dataLines: [String] = []
+
+        for try await byte in bytes {
+            if Task.isCancelled { break }
+            if byte == 0x0A {
+                if lineBuf.last == 0x0D { lineBuf.removeLast() }
+                let line = String(decoding: lineBuf, as: UTF8.self)
+                lineBuf.removeAll(keepingCapacity: true)
+                if line.isEmpty {
+                    if !dataLines.isEmpty {
+                        onEvent(eventName, dataLines.joined(separator: "\n"))
+                        dataLines.removeAll(keepingCapacity: true)
+                    }
+                    eventName = "message"
+                } else if line.hasPrefix("event:") {
+                    eventName = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                } else if line.hasPrefix("data:") {
+                    var d = String(line.dropFirst(5))
+                    if d.hasPrefix(" ") { d.removeFirst() }
+                    dataLines.append(d)
+                }
+            } else {
+                lineBuf.append(byte)
+            }
+        }
+    }
+}

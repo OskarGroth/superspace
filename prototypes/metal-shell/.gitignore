@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+*.xcuserstate
+.DS_Store
+dist/
+osr-helper/*.node
+

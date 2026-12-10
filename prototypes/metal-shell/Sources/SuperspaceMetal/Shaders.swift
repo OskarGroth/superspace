@@ -1,0 +1,884 @@
+import Foundation
+
+/// High-precision Metal Shading Language (MSL) pipeline source.
+/// Compiled via `MTLDevice.makeLibrary(source:options:)` and also validated offline with `xcrun metal`.
+///
+/// Pipeline passes:
+/// - Pass 0A: `contoursFragment` — Port of Superspace's 3D sculpted Contours atmosphere (dark & light parity, zero mouse parallax).
+/// - Pass 0B: `artifactSceneFragment` — 4 live 120Hz animated GPU stress scenes (Vivid Prism, Stark White Studio, Obsidian Void, Quad Split)
+///            rendered inside an exact Apple-continuous squircle SDF clipping rect (16pt -> 0pt morph).
+/// - Pass 1/2: `kawaseDownFragment` & `kawaseUpFragment` — Multi-pass Dual-Kawase blur pyramid sampling the ACTUAL rendered Pass 0 framebuffer.
+/// - Pass 3A: `blitSceneFragment` — Crisp full-resolution presentation of Pass 0 scene texture.
+/// - Pass 3B: `uiSurfaceFragment` — Unified SDF rounded-rect / squircle surface renderer supporting:
+///            (mode 0) Solid/translucent chrome & hairlines
+///            (mode 1) True Multi-Pass Sky Smoke & Liquid Glass (real blurred framebuffer sampling + adaptive luminance clamping + Fresnel specular rim + subtle refractive edge dispersion + micro-dither)
+///            (mode 2) Luminous Pearl Sky Orb (status-reactive volumetric sphere)
+/// - Pass 3C: `textFragment` — Subpixel-crisp Retina CoreText glyph atlas quad renderer.
+enum MetalShaderSource {
+    static let source: String = #"""
+#include <metal_stdlib>
+using namespace metal;
+
+// ============================================================================
+// Shared Structs
+// ============================================================================
+
+struct FullscreenOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct ContoursUniforms {
+    float2 resolution;
+    float time;
+    float lightMode;
+    float pulse;
+    float zoom;
+    float pad0;
+    float pad1;
+    float4 bg;
+    float4 primary;
+    float4 secondary;
+    float4 accent;
+};
+
+struct ArtifactUniforms {
+    float2 resolution;      // full framebuffer size in pixels
+    float2 rectOrigin;      // artifact top-left in pixels
+    float2 rectSize;        // artifact width/height in pixels
+    float cornerRadius;     // squircle corner radius in pixels (16pt*scale -> 0)
+    float time;
+    float sceneMode;        // 0 = Vivid Prism, 1 = Stark White, 2 = Obsidian Void, 3 = Quad Stress
+    float lightMode;
+    float expansion;        // 0 = split tile, 1 = full-bleed
+    float backingScale;
+    float2 texSize;         // external IOSurface/MTLTexture dimensions in pixels (0 if procedural)
+    float2 pad;
+};
+
+struct ArtifactVertexOut {
+    float4 position [[position]];
+    float2 pixelPos;        // pixel coordinates (top-left origin)
+    float2 localUV;         // [0..1] across artifact rect
+};
+
+struct BlurUniforms {
+    float2 texelSize;
+    float offset;
+    float pad;
+};
+
+// Per-instance UI primitive (aligned to 16-byte boundaries)
+struct UIInstance {
+    float4 rect;            // x, y, w, h (top-left origin, in pixels)
+    float4 clipRect;        // x, y, w, h (scissor/soft clip in pixels; w<=0 disables)
+    float4 fillColor;       // rgba (base tint or solid color)
+    float4 borderColor;     // rgba (rim/hairline color)
+    float4 params0;         // x: radius, y: borderWidth, z: mode (0=solid, 1=skyGlass, 2=pearlOrb, 3=shadow), w: opacity
+    float4 params1;         // x: lightMode, y: glassStrength (smoke/clamp intensity), z: time, w: orbState (0=calm, 1=working, 2=waiting)
+};
+
+struct UIVertexOut {
+    float4 position [[position]];
+    float2 localPos;        // pixel offset relative to rect center
+    float2 screenUV;        // [0..1] into framebuffer & blurTex
+    float2 pixelPos;        // pixel coordinates (top-left origin)
+    float4 rect;
+    float4 clipRect;
+    float4 fillColor;
+    float4 borderColor;
+    float4 params0;
+    float4 params1;
+};
+
+struct TextVertex {
+    float2 pos;             // pixel position (top-left origin)
+    float2 uv;              // atlas UV
+    float4 color;           // premultiplied or straight RGBA
+    float4 clipRect;        // x, y, w, h (w<=0 disables)
+};
+
+struct TextVertexOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 color;
+    float2 pixelPos;
+    float4 clipRect;
+};
+
+// ============================================================================
+// Common Math & SDF Helpers
+// ============================================================================
+
+inline float hash21(float2 p) {
+    p = fract(p * float2(234.34, 435.345));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
+inline float2 hash22(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+inline float valueNoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+inline float fbm(float2 p) {
+    const float2x2 rot = float2x2(float2(0.80, 0.60), float2(-0.60, 0.80));
+    float v = 0.0;
+    float amp = 0.52;
+    for (int i = 0; i < 3; i++) {
+        v += amp * valueNoise(p);
+        p = rot * p * 2.08 + float2(17.1, 31.7);
+        amp *= 0.48;
+    }
+    return v;
+}
+
+inline float terrainHeight(float2 p, float t) {
+    float2 w = float2(
+        fbm(p * 0.95 + float2(t * 0.08, -t * 0.05)),
+        fbm(p * 0.95 + float2(-t * 0.06 + 3.7, t * 0.07 + 1.4))
+    );
+    float2 q = p + (w - 0.5) * 0.72;
+    float ridge1 = sin(q.x * 2.25 + q.y * 1.45 + t * 0.24) * 0.36;
+    float ridge2 = cos(q.x * 1.35 - q.y * 2.15 - t * 0.19) * 0.28;
+    float swell = fbm(q * 1.65 + float2(-t * 0.05, t * 0.04)) * 0.52;
+    return ridge1 + ridge2 + swell;
+}
+
+inline float2 bokehPlane(
+    float2 p,
+    float scale,
+    float t,
+    float2 drift,
+    float density,
+    float minR,
+    float maxR,
+    float softness,
+    float ringStrength
+) {
+    float2 sp = p * scale + drift * t;
+    float2 cell = floor(sp);
+    float2 f = fract(sp);
+    float rnd = hash21(cell + scale * 13.7);
+    if (rnd < density) return float2(0.0);
+
+    float2 jitter = hash22(cell + float2(scale * 3.1, 19.4));
+    float2 center = 0.25 + 0.50 * jitter + 0.03 * float2(
+        sin(t * 0.42 + jitter.x * 6.2831),
+        cos(t * 0.36 + jitter.y * 6.2831)
+    );
+    float d = length(f - center);
+    float r = mix(minR, maxR, fract(rnd * 17.31));
+    float twinkle = 0.68 + 0.32 * sin(t * 1.05 + rnd * 29.0);
+    float disc = smoothstep(r, r * softness, d);
+    float rimDelta = (d - r * 0.84) / max(r * 0.19, 0.001);
+    float rim = exp(-(rimDelta * rimDelta)) * ringStrength * smoothstep(r * 1.18, r * 0.88, d);
+    float halo = exp(-(d * d) / max(r * r * 1.05, 0.0001)) * 0.42;
+    float intensity = (disc * 0.62 + rim + halo * 0.46) * twinkle * smoothstep(density, 1.0, rnd);
+    float warmMask = step(0.45, fract(rnd * 43.17));
+    return float2(intensity * (1.0 - warmMask), intensity * warmMask);
+}
+
+// Apple-style continuous squircle / superellipse rounded-rectangle SDF.
+// Smoothly degrades to a sharp rectangle as radius -> 0 with zero artifacts.
+inline float sdSquircle(float2 p, float2 halfSize, float radius) {
+    float r = clamp(radius, 0.0, min(halfSize.x, halfSize.y));
+    if (r < 0.25) {
+        float2 d = abs(p) - halfSize;
+        return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+    }
+    // Use continuous superellipse blend (p = 4.2 gives Apple-like G2 continuous corners)
+    float2 inner = max(halfSize - float2(r), float2(0.0));
+    float2 q = max(abs(p) - inner, float2(0.0));
+    // Superellipse norm for corners vs classic rounded rect for pill radii
+    float pillFactor = smoothstep(min(halfSize.x, halfSize.y) * 0.65, min(halfSize.x, halfSize.y) * 0.98, r);
+    float n = mix(3.6, 2.0, pillFactor);
+    float cornerDist = pow(pow(max(q.x, 1e-5), n) + pow(max(q.y, 1e-5), n), 1.0 / n);
+    // Keep exact interior distance when inside
+    float2 raw = abs(p) - halfSize;
+    float outside = cornerDist - r;
+    float inside = min(max(raw.x, raw.y), 0.0);
+    return (q.x > 0.0 && q.y > 0.0) ? outside : (length(max(raw, 0.0)) + inside);
+}
+
+inline float ignDither(float2 pixelPos) {
+    return fract(52.9829189 * fract(dot(pixelPos, float2(0.06711056, 0.00583715))));
+}
+
+// ============================================================================
+// Fullscreen Triangle Vertex Shader
+// ============================================================================
+
+vertex FullscreenOut fullscreenVertex(uint vid [[vertex_id]]) {
+    FullscreenOut out;
+    float2 pos = float2(
+        float((vid & 1) << 2) - 1.0,
+        float((vid & 2) << 1) - 1.0
+    );
+    out.position = float4(pos, 0.0, 1.0);
+    // Metal texture UV: (0,0) top-left, (1,1) bottom-right
+    out.uv = float2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+    return out;
+}
+
+// ============================================================================
+// Pass 0A — Superspace Native Contours Atmospheric Backdrop (Zero Mouse Parallax)
+// ============================================================================
+
+fragment float4 contoursFragment(
+    FullscreenOut in [[stage_in]],
+    constant ContoursUniforms &u [[buffer(0)]]
+) {
+    float2 frag = in.position.xy;
+    // Match WebGL Y-up uv convention from SpatialAtmosphere.tsx so lighting & horizon match 1:1
+    float2 uv = float2(in.uv.x, 1.0 - in.uv.y);
+    float aspect = u.resolution.x / max(u.resolution.y, 1.0);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0) * u.zoom;
+    float t = u.time;
+
+    float persp = mix(1.55, 0.78, smoothstep(0.0, 1.0, uv.y));
+    float2 p3d = float2(p.x * persp, (uv.y - 0.35) * persp * 1.35);
+
+    // Hardware screen-space derivatives with full perspective Jacobian chain rule
+    float hC = terrainHeight(p3d, t);
+    float dpx = dfdx(p3d.x);
+    float dpy = dfdy(p3d.y);
+    float dpx_dy = dfdy(p3d.x);
+    float dh_dpx = dfdx(hC) / (abs(dpx) > 1e-4 ? dpx : (dpx >= 0.0 ? 1e-4 : -1e-4));
+    float dh_dpy = (dfdy(hC) - dh_dpx * dpx_dy) / (abs(dpy) > 1e-4 ? dpy : (dpy >= 0.0 ? 1e-4 : -1e-4));
+    float3 normal = normalize(float3(-dh_dpx * 0.52, -dh_dpy * 0.52, 1.0));
+
+    float3 keyDir = normalize(float3(-0.48, 0.56, 0.68));
+    float3 rimDir = normalize(float3(0.62, -0.44, 0.42));
+    float3 viewDir = normalize(float3(-p.x * 0.22, -p.y * 0.22, 1.0));
+
+    float diffKey = max(dot(normal, keyDir), 0.0);
+    float diffRim = max(dot(normal, rimDir), 0.0);
+    float3 halfKey = normalize(keyDir + viewDir);
+    float3 halfRim = normalize(rimDir + viewDir);
+    float specKey = pow(max(dot(normal, halfKey), 0.0), 22.0);
+    float specRim = pow(max(dot(normal, halfRim), 0.0), 34.0);
+    float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 2.8);
+
+    // Anti-aliased 1px topographic contours via hardware derivatives (fwidth)
+    float contourFreq = 11.5;
+    float contourVal = hC * contourFreq;
+    float contourDist = abs(fract(contourVal - 0.5) - 0.5) / max(fwidth(contourVal), 0.001);
+    float fineContour = 1.0 - smoothstep(0.35, 1.45, contourDist);
+
+    float majorVal = hC * (contourFreq * 0.25);
+    float majorDist = abs(fract(majorVal - 0.5) - 0.5) / max(fwidth(majorVal), 0.001);
+    float majorContour = 1.0 - smoothstep(0.45, 1.85, majorDist);
+
+    float ribbonCoord = p3d.y * 3.8 + hC * 3.2 + sin(p3d.x * 1.6 + t * 0.22) * 0.65;
+    float ribbonLine = abs(fract(ribbonCoord - 0.5) - 0.5) / max(fwidth(ribbonCoord), 0.001);
+    float glassRibbon = (1.0 - smoothstep(0.6, 2.6, ribbonLine)) * (0.35 + 0.65 * fresnel);
+
+    float2 bokehFar = bokehPlane(p, 8.2, t, float2(0.015, -0.045), 0.56, 0.018, 0.042, 0.42, 0.0);
+    float2 bokehMid = bokehPlane(p, 3.9, t, float2(0.026, -0.075), 0.62, 0.045, 0.095, 0.28, 0.18);
+
+    float2 horizonCenter = float2(0.0, -0.36);
+    float horizonDist = length((uv - 0.5 - horizonCenter) * float2(aspect * 0.62, 1.08));
+    float breath = 1.0 + u.pulse * (0.12 * sin(t * 1.6) + 0.10);
+    float horizonGlow = exp(-horizonDist * horizonDist * 2.3) * breath;
+    float horizonBand = smoothstep(0.76, 0.0, uv.y);
+
+    float3 u_bg = u.bg.rgb;
+    float3 u_primary = u.primary.rgb;
+    float3 u_secondary = u.secondary.rgb;
+    float3 u_accent = u.accent.rgb;
+
+    // Dark mode Contours
+    float3 darkCol = mix(u_bg * 0.68, u_bg * 1.25, horizonBand * 0.58);
+    darkCol += u_primary * (0.30 + diffKey * 0.72 + fresnel * 0.34);
+    darkCol += u_secondary * (diffRim * 0.62 + horizonGlow * 0.28 + smoothstep(-0.25, 0.55, hC) * 0.24);
+    darkCol += u_accent * (specKey * 0.52 + specRim * 0.68 + horizonGlow * (0.20 + 0.08 * u.pulse));
+    float3 darkContourCol = mix(u_primary * 1.9 + float3(0.18, 0.22, 0.30), u_accent * 1.65 + float3(0.24, 0.22, 0.26), 0.52);
+    darkCol += darkContourCol * (fineContour * 0.22 + majorContour * 0.28 + glassRibbon * 0.24);
+    float3 darkCoolOrb = mix(u_primary * 2.3 + float3(0.24, 0.30, 0.42), float3(0.84, 0.92, 1.0), 0.52);
+    float3 darkWarmOrb = mix(u_accent * 2.0 + float3(0.28, 0.22, 0.16), float3(1.0, 0.88, 0.74), 0.50);
+    darkCol += darkCoolOrb * (bokehFar.x * 0.38 + bokehMid.x * 0.20);
+    darkCol += darkWarmOrb * (bokehFar.y * 0.38 + bokehMid.y * 0.20);
+
+    float vignette = 1.0 - smoothstep(0.54, 1.48, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
+    darkCol = mix(u_bg * 0.54, darkCol, 0.78 + 0.22 * vignette);
+
+    // Light mode Contours
+    float3 lightShadow = mix(u_primary, u_secondary, 0.42);
+    float3 lightHighlight = mix(u_accent, float3(1.0, 0.995, 0.99), 0.55);
+    float3 lightCol = mix(u_bg, lightShadow, clamp((1.0 - diffKey) * 0.62 + smoothstep(0.45, -0.35, hC) * 0.26, 0.0, 0.72));
+    lightCol = mix(lightCol, u_secondary, clamp(diffRim * 0.38 + fresnel * 0.24, 0.0, 0.52));
+    lightCol = mix(lightCol, lightHighlight, clamp(specKey * 0.58 + specRim * 0.52 + horizonGlow * 0.42 + horizonBand * 0.16, 0.0, 0.82));
+    float3 lightContourDark = mix(u_primary * 0.68, float3(0.32, 0.38, 0.48), 0.38);
+    lightCol = mix(lightCol, lightContourDark, clamp(fineContour * 0.22 + majorContour * 0.26, 0.0, 0.42));
+    lightCol = mix(lightCol, float3(1.0), clamp(glassRibbon * 0.34, 0.0, 0.40));
+    float lightDust = (bokehFar.x + bokehFar.y) * 0.22 + (bokehMid.x + bokehMid.y) * 0.16;
+    lightCol = mix(lightCol, float3(1.0, 0.995, 0.985), clamp(lightDust, 0.0, 0.34));
+
+    float3 col = mix(darkCol, lightCol, u.lightMode);
+    col += (ignDither(frag) - 0.5) * (1.4 / 255.0);
+    return float4(clamp(col, 0.0, 1.0), 1.0);
+}
+
+// ============================================================================
+// Pass 0B — Interactive Artifact Tile GPU Stress Scenes (Squircle-Clipped)
+// ============================================================================
+
+inline float3 renderVividScene(float2 p, float t) {
+    // Rich moving prismatic silk + saturated chromatic waves (zero stretching, isotropic `p`)
+    float2 q = p;
+    float w1 = sin(q.x * 3.1 + t * 1.15 + cos(q.y * 2.4 - t * 0.85)) * 0.5 + 0.5;
+    float w2 = cos(q.y * 2.8 - t * 0.95 + sin(q.x * 2.2 + t * 0.72)) * 0.5 + 0.5;
+    float w3 = sin((q.x + q.y) * 3.8 - t * 1.45) * 0.5 + 0.5;
+
+    float3 magenta = float3(0.96, 0.16, 0.56);
+    float3 cyan    = float3(0.05, 0.82, 0.94);
+    float3 gold    = float3(1.00, 0.68, 0.12);
+    float3 indigo  = float3(0.24, 0.14, 0.78);
+
+    float3 col = mix(indigo, magenta, smoothstep(0.15, 0.85, w1));
+    col = mix(col, cyan, smoothstep(0.22, 0.88, w2) * 0.78);
+    col = mix(col, gold, pow(w3, 2.2) * 0.68);
+
+    // High-contrast crisp geometric rings & moving optical bars to prove real blur motion
+    float r = length(p - float2(sin(t * 0.65) * 0.32, cos(t * 0.52) * 0.18));
+    float ring = 1.0 - smoothstep(0.008, 0.018, abs(fract(r * 3.2 - t * 0.35) - 0.5) * 0.32);
+    col = mix(col, float3(1.0, 0.98, 0.92), ring * 0.45);
+
+    // Subtle crisp architectural grid
+    float2 g = abs(fract(p * 4.0 + float2(t * 0.12, 0.0) - 0.5) - 0.5) / max(fwidth(p * 4.0), float2(0.001));
+    float gridLine = 1.0 - min(min(g.x, g.y), 1.0);
+    col += float3(1.0) * gridLine * 0.16;
+
+    // Bright moving specular bar crossing bottom center (directly behind the Sky capsule!)
+    float beam = exp(-pow((p.y + 0.34) - sin(p.x * 2.4 + t * 1.2) * 0.12, 2.0) * 65.0);
+    col = mix(col, float3(1.0, 0.95, 0.80), beam * 0.72);
+    return clamp(col, 0.0, 1.0);
+}
+
+inline float3 renderWhiteScene(float2 p, float t) {
+    // Stark pure white studio canvas (#FFFFFF) with crisp geometric editorial accents & moving strips
+    float3 col = float3(0.992, 0.994, 0.998);
+
+    // Soft paper grid
+    float2 g = abs(fract(p * 5.0 - 0.5) - 0.5) / max(fwidth(p * 5.0), float2(0.001));
+    float gridLine = 1.0 - min(min(g.x, g.y), 1.0);
+    col = mix(col, float3(0.86, 0.89, 0.94), gridLine * 0.55);
+
+    // Crisp editorial dark-ink and cobalt moving blocks across bottom & center
+    float2 c1 = float2(sin(t * 0.7) * 0.42, -0.26 + cos(t * 0.5) * 0.08);
+    float d1 = length(p - c1) - 0.16;
+    col = mix(col, float3(0.06, 0.08, 0.12), 1.0 - smoothstep(-0.004, 0.004, d1));
+
+    float2 c2 = float2(cos(t * 0.55) * 0.36, 0.16 + sin(t * 0.6) * 0.12);
+    float d2 = length(p - c2) - 0.13;
+    col = mix(col, float3(0.14, 0.46, 0.98), 1.0 - smoothstep(-0.004, 0.004, d2));
+
+    // Horizontal warm coral sweep across the lower Sky capsule zone to show blur over pure white
+    float sweepX = sin(t * 0.85) * 0.35;
+    float2 boxP = abs(p - float2(sweepX, -0.36)) - float2(0.24, 0.055);
+    float boxD = length(max(boxP, 0.0)) + min(max(boxP.x, boxP.y), 0.0);
+    col = mix(col, float3(0.96, 0.32, 0.24), (1.0 - smoothstep(-0.004, 0.004, boxD)) * 0.88);
+
+    // Pure #FFFFFF highlight band right behind center
+    float whiteBand = smoothstep(0.18, 0.02, abs(p.y + 0.18));
+    col = mix(col, float3(1.0, 1.0, 1.0), whiteBand * 0.55);
+    return col;
+}
+
+inline float3 renderDarkScene(float2 p, float t) {
+    // Pure obsidian void (#030408) with subtle moving warm amber & glacier-blue orbital beacons
+    float3 col = float3(0.012, 0.016, 0.028);
+
+    // Fine orbital rings
+    float r = length(p);
+    float rings = 1.0 - smoothstep(0.003, 0.009, abs(fract(r * 3.5) - 0.5) * 0.28);
+    col += float3(0.12, 0.18, 0.28) * rings * smoothstep(0.95, 0.15, r) * 0.55;
+
+    // Crosshair axes
+    float axis = 1.0 - smoothstep(0.001, 0.004, min(abs(p.x), abs(p.y)));
+    col += float3(0.14, 0.18, 0.26) * axis * 0.22;
+
+    // Moving glacier beacon
+    float2 b1 = float2(cos(t * 0.62) * 0.38, sin(t * 0.48) * 0.24);
+    col += float3(0.18, 0.56, 0.96) * exp(-dot(p - b1, p - b1) * 14.0) * 0.65;
+
+    // Moving warm amber beacon sweeping through the Sky overlay region
+    float2 b2 = float2(sin(t * 0.74) * 0.34, -0.32 + cos(t * 0.55) * 0.09);
+    col += float3(0.98, 0.62, 0.16) * exp(-dot(p - b2, p - b2) * 18.0) * 0.72;
+
+    // Crisp micro-dots
+    float2 cell = fract(p * 8.0) - 0.5;
+    float dotMask = 1.0 - smoothstep(0.03, 0.06, length(cell));
+    col += float3(0.25, 0.32, 0.45) * dotMask * 0.16;
+    return clamp(col, 0.0, 1.0);
+}
+
+inline float3 renderQuadStressScene(float2 p, float t) {
+    // Four simultaneous extremes straddling the Sky capsule center:
+    // Top-Left: Stark White | Top-Right: Vivid Prism
+    // Bottom-Left: Pure White with moving ink bars | Bottom-Right: Pure Black with neon rings
+    float splitX = sin(t * 0.45) * 0.08;
+    float splitY = -0.18;
+    if (p.y > splitY) {
+        return (p.x < splitX) ? renderWhiteScene(p + float2(0.25, -0.15), t)
+                              : renderVividScene(p - float2(0.25, 0.15), t);
+    } else {
+        if (p.x < splitX) {
+            // Pure stark white + sweeping cyan/magenta stripes directly under left half of Sky capsule
+            float stripe = smoothstep(0.35, 0.65, sin(p.x * 24.0 + t * 2.4) * 0.5 + 0.5);
+            return mix(float3(1.0, 1.0, 1.0), float3(0.92, 0.95, 1.0), stripe * 0.45);
+        } else {
+            return renderDarkScene(p - float2(0.22, -0.22), t);
+        }
+    }
+}
+
+// Tight 6-vertex quad covering ONLY the artifact rect (+2px AA margin) so split mode avoids
+// shading millions of discarded pixels outside the tile!
+vertex ArtifactVertexOut artifactVertex(
+    uint vid [[vertex_id]],
+    constant ArtifactUniforms &u [[buffer(0)]]
+) {
+    float2 corner;
+    switch (vid) {
+        case 0: corner = float2(0.0, 0.0); break;
+        case 1: corner = float2(1.0, 0.0); break;
+        case 2: corner = float2(0.0, 1.0); break;
+        case 3: corner = float2(1.0, 0.0); break;
+        case 4: corner = float2(1.0, 1.0); break;
+        default: corner = float2(0.0, 1.0); break;
+    }
+    float pad = 2.0;
+    float2 origin = u.rectOrigin - float2(pad);
+    float2 size = u.rectSize + float2(pad * 2.0);
+    float2 px = origin + corner * size;
+    float2 ndc = float2(
+        (px.x / max(u.resolution.x, 1.0)) * 2.0 - 1.0,
+        1.0 - (px.y / max(u.resolution.y, 1.0)) * 2.0
+    );
+    ArtifactVertexOut out;
+    out.position = float4(ndc, 0.0, 1.0);
+    out.pixelPos = px;
+    out.localUV = (px - u.rectOrigin) / max(u.rectSize, float2(1.0));
+    return out;
+}
+
+fragment float4 artifactSceneFragment(
+    ArtifactVertexOut in [[stage_in]],
+    constant ArtifactUniforms &u [[buffer(0)]]
+) {
+    float2 pixelPos = in.pixelPos;
+    float2 center = u.rectOrigin + u.rectSize * 0.5;
+    float2 halfSize = u.rectSize * 0.5;
+    float2 local = pixelPos - center;
+
+    // True continuous Apple squircle SDF clipping (morphs smoothly from 16pt -> 0pt)
+    float d = sdSquircle(local, halfSize, u.cornerRadius);
+    float aa = max(fwidth(d), 0.75);
+    float mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+    if (mask <= 0.001) {
+        discard_fragment();
+    }
+
+    // Zero-stretch isotropic coordinates anchored to the full window's short dimension
+    // so pinching from split tile -> fullscreen NEVER stretches or squashes geometry!
+    float refDim = max(min(u.resolution.x, u.resolution.y), 1.0);
+    float2 isoP = (pixelPos - center) / refDim;
+    isoP.y = -isoP.y; // Y-up for scene math
+
+    int mode = int(round(u.sceneMode));
+    float3 sceneCol;
+    if (mode == 1) {
+        sceneCol = renderWhiteScene(isoP, u.time);
+    } else if (mode == 2) {
+        sceneCol = renderDarkScene(isoP, u.time);
+    } else if (mode == 3) {
+        sceneCol = renderQuadStressScene(isoP, u.time);
+    } else {
+        sceneCol = renderVividScene(isoP, u.time);
+    }
+
+    // Subtle bounded-viewport crisp inner rim (fades out cleanly as expansion -> 1.0 full-bleed)
+    float rimFade = 1.0 - smoothstep(0.72, 0.98, u.expansion);
+    if (rimFade > 0.001) {
+        float rimWidth = 1.0 * u.backingScale;
+        float rimBand = (1.0 - smoothstep(0.0, rimWidth, abs(d))) * rimFade;
+        float3 rimColor = mix(float3(1.0, 1.0, 1.0), float3(0.08, 0.12, 0.20), u.lightMode);
+        sceneCol = mix(sceneCol, rimColor, rimBand * 0.18);
+    }
+
+    sceneCol += (ignDither(pixelPos) - 0.5) * (1.2 / 255.0);
+    return float4(sceneCol, mask);
+}
+
+// Pass 0C — Zero-Copy External IOSurface/MTLTexture Artifact Compositor (Chromium OSR Web Content)
+// Renders real live HTML/CSS/JS pixels directly into Pass 0 inside the Apple squircle SDF so
+// Pass 1/2 Kawase blur & Pass 3 Sky Smoke refract and luminance-clamp REAL web content!
+fragment float4 artifactTextureFragment(
+    ArtifactVertexOut in [[stage_in]],
+    texture2d<float> webTex [[texture(0)]],
+    constant ArtifactUniforms &u [[buffer(0)]]
+) {
+    float2 pixelPos = in.pixelPos;
+    float2 center = u.rectOrigin + u.rectSize * 0.5;
+    float2 halfSize = u.rectSize * 0.5;
+    float2 local = pixelPos - center;
+
+    float d = sdSquircle(local, halfSize, u.cornerRadius);
+    float aa = max(fwidth(d), 0.75);
+    float mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+    if (mask <= 0.001) {
+        discard_fragment();
+    }
+
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    // Aspect-preserving top-left pinned mapping during rapid pinch morphs (zero stretching, zero snap, never clips left edge!)
+    float2 sampleUV = in.localUV;
+    if (u.texSize.x > 1.0 && u.texSize.y > 1.0) {
+        float rectAspect = u.rectSize.x / max(u.rectSize.y, 1.0);
+        float texAspect = u.texSize.x / max(u.texSize.y, 1.0);
+        if (rectAspect > texAspect) {
+            float scaleY = texAspect / rectAspect;
+            sampleUV.y = in.localUV.y * scaleY;
+        } else {
+            float scaleX = rectAspect / texAspect;
+            sampleUV.x = in.localUV.x * scaleX;
+        }
+    }
+    float4 texSample = webTex.sample(s, clamp(sampleUV, float2(0.0), float2(1.0)));
+    float3 sceneCol = texSample.rgb;
+
+    // Subtle bounded-viewport crisp inner rim (fades out cleanly as expansion -> 1.0 full-bleed)
+    float rimFade = 1.0 - smoothstep(0.72, 0.98, u.expansion);
+    if (rimFade > 0.001) {
+        float rimWidth = 1.0 * u.backingScale;
+        float rimBand = (1.0 - smoothstep(0.0, rimWidth, abs(d))) * rimFade;
+        float3 rimColor = mix(float3(1.0, 1.0, 1.0), float3(0.08, 0.12, 0.20), u.lightMode);
+        sceneCol = mix(sceneCol, rimColor, rimBand * 0.20);
+    }
+
+    return float4(sceneCol, mask);
+}
+
+// ============================================================================
+// Pass 1 & 2 — Dual-Filter Kawase Blur Pyramid (Samples Actual Rendered Scene)
+// ============================================================================
+
+fragment float4 kawaseDownFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> srcTex [[texture(0)]],
+    constant BlurUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+    float2 hp = u.texelSize * u.offset;
+    float4 sum = srcTex.sample(s, uv) * 4.0;
+    sum += srcTex.sample(s, uv - hp);
+    sum += srcTex.sample(s, uv + hp);
+    sum += srcTex.sample(s, uv + float2(hp.x, -hp.y));
+    sum += srcTex.sample(s, uv - float2(hp.x, -hp.y));
+    return sum * 0.125;
+}
+
+fragment float4 kawaseUpFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> srcTex [[texture(0)]],
+    constant BlurUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+    float2 hp = u.texelSize * u.offset;
+    float4 sum = float4(0.0);
+    sum += srcTex.sample(s, uv + float2(-hp.x * 2.0, 0.0));
+    sum += srcTex.sample(s, uv + float2(-hp.x, hp.y)) * 2.0;
+    sum += srcTex.sample(s, uv + float2(0.0, hp.y * 2.0));
+    sum += srcTex.sample(s, uv + float2(hp.x, hp.y)) * 2.0;
+    sum += srcTex.sample(s, uv + float2(hp.x * 2.0, 0.0));
+    sum += srcTex.sample(s, uv + float2(hp.x, -hp.y)) * 2.0;
+    sum += srcTex.sample(s, uv + float2(0.0, -hp.y * 2.0));
+    sum += srcTex.sample(s, uv + float2(-hp.x, -hp.y)) * 2.0;
+    return sum / 12.0;
+}
+
+// ============================================================================
+// Pass 3A — Crisp Full-Res Scene Blit
+// ============================================================================
+
+fragment float4 blitSceneFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> sceneTex [[texture(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    return sceneTex.sample(s, in.uv);
+}
+
+// ============================================================================
+// Pass 3B — Unified UI Surface + True Sky Smoke & Liquid Glass Shader
+// ============================================================================
+
+vertex UIVertexOut uiSurfaceVertex(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    const device UIInstance *instances [[buffer(0)]],
+    constant float2 &resolution [[buffer(1)]]
+) {
+    UIInstance inst = instances[iid];
+    // Expand quad dynamically for soft Gaussian shadows (mode == 3) so falloff reaches zero well inside quad
+    float pad = (inst.params0.z > 2.5) ? max(inst.params0.y * 2.6, 36.0) : 2.0;
+    float2 corner;
+    switch (vid) {
+        case 0: corner = float2(0.0, 0.0); break;
+        case 1: corner = float2(1.0, 0.0); break;
+        case 2: corner = float2(0.0, 1.0); break;
+        case 3: corner = float2(1.0, 0.0); break;
+        case 4: corner = float2(1.0, 1.0); break;
+        default: corner = float2(0.0, 1.0); break;
+    }
+
+    float2 origin = inst.rect.xy - float2(pad);
+    float2 size = inst.rect.zw + float2(pad * 2.0);
+    float2 px = origin + corner * size;
+    float2 ndc = float2(
+        (px.x / max(resolution.x, 1.0)) * 2.0 - 1.0,
+        1.0 - (px.y / max(resolution.y, 1.0)) * 2.0
+    );
+
+    UIVertexOut out;
+    out.position = float4(ndc, 0.0, 1.0);
+    out.pixelPos = px;
+    out.screenUV = px / max(resolution, float2(1.0));
+    out.localPos = px - (inst.rect.xy + inst.rect.zw * 0.5);
+    out.rect = inst.rect;
+    out.clipRect = inst.clipRect;
+    out.fillColor = inst.fillColor;
+    out.borderColor = inst.borderColor;
+    out.params0 = inst.params0;
+    out.params1 = inst.params1;
+    return out;
+}
+
+fragment float4 uiSurfaceFragment(
+    UIVertexOut in [[stage_in]],
+    texture2d<float> blurTex [[texture(0)]]
+) {
+    if (in.clipRect.z > 0.0 && in.clipRect.w > 0.0) {
+        if (in.pixelPos.x < in.clipRect.x || in.pixelPos.x > in.clipRect.x + in.clipRect.z ||
+            in.pixelPos.y < in.clipRect.y || in.pixelPos.y > in.clipRect.y + in.clipRect.w) {
+            discard_fragment();
+        }
+    }
+
+    float2 halfSize = in.rect.zw * 0.5;
+    float radius = in.params0.x;
+    float borderW = in.params0.y;
+    int mode = int(round(in.params0.z));
+    float opacity = in.params0.w;
+
+    float d = sdSquircle(in.localPos, halfSize, radius);
+
+    // Mode 3: Soft Gaussian elevation shadow (reaches 0.0 smoothly well before quad boundary)
+    if (mode == 3) {
+        float spread = max(borderW, 14.0);
+        float dist = max(d, 0.0);
+        float t = dist / spread;
+        // Compactly supported smooth Gaussian-like kernel (exact 0 at dist >= 2.2 * spread)
+        float window = 1.0 - smoothstep(1.35, 2.25, t);
+        float shadowAlpha = exp(-t * t * 2.4) * window * in.fillColor.a * opacity;
+        shadowAlpha *= smoothstep(-1.5, 1.5, d);
+        return float4(in.fillColor.rgb, shadowAlpha);
+    }
+
+    float aa = max(fwidth(d), 0.75);
+    float shapeMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+    if (shapeMask <= 0.001) {
+        discard_fragment();
+    }
+
+    // Mode 2: Luminous Pearl Sky Orb
+    if (mode == 2) {
+        float r = max(min(halfSize.x, halfSize.y), 1.0);
+        float2 p = in.localPos / r;
+        float dist = length(p);
+        float orbMask = 1.0 - smoothstep(0.92, 1.02, dist);
+        float t = in.params1.z;
+        int orbState = int(round(in.params1.w));
+
+        float2 lightOff = p - float2(-0.32, -0.34);
+        float spec = exp(-dot(lightOff, lightOff) * 5.8);
+        float rim = pow(clamp(dist, 0.0, 1.0), 2.6);
+
+        float3 coreCol;
+        float3 rimCol;
+        if (orbState == 2) {
+            // Waiting / Needs approval — warm amber pearl
+            coreCol = float3(1.00, 0.94, 0.72);
+            rimCol  = float3(0.92, 0.52, 0.08);
+        } else if (orbState == 1) {
+            // Working — glacier blue pulsing pearl
+            float pulse = 0.85 + 0.15 * sin(t * 4.2);
+            coreCol = float3(0.88, 0.96, 1.00) * pulse;
+            rimCol  = float3(0.24, 0.56, 0.98);
+        } else {
+            // Calm — luminous silver-indigo pearl
+            coreCol = float3(0.96, 0.97, 1.00);
+            rimCol  = float3(0.46, 0.52, 0.76);
+        }
+
+        float3 col = mix(coreCol, rimCol, smoothstep(0.12, 0.96, dist));
+        col += float3(1.0) * spec * 0.65;
+        col += float3(0.95, 0.98, 1.0) * rim * 0.25;
+        return float4(clamp(col, 0.0, 1.0), orbMask * opacity);
+    }
+
+    // Mode 1: True Multi-Pass Sky Smoke & Liquid Glass Optical Shader
+    if (mode == 1) {
+        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        float lightMode = in.params1.x;
+        float glassStrength = clamp(in.params1.y, 0.0, 1.0);
+
+        // Subtle Liquid Glass edge refraction: bend UVs gently near the squircle perimeter
+        float edgeDist = clamp(-d / max(min(halfSize.x, halfSize.y), 1.0), 0.0, 1.0);
+        float edgeLens = pow(1.0 - smoothstep(0.0, 0.26, edgeDist), 2.0);
+        float2 normDir = in.localPos / max(length(in.localPos), 1e-4);
+        float2 refractOffset = normDir * edgeLens * 0.0085 * glassStrength;
+
+        // Subtle chromatic dispersion near the rim (visionOS optical glass cue)
+        float3 blurred;
+        blurred.r = blurTex.sample(s, in.screenUV + refractOffset * 1.12).r;
+        blurred.g = blurTex.sample(s, in.screenUV + refractOffset).g;
+        blurred.b = blurTex.sample(s, in.screenUV + refractOffset * 0.88).b;
+
+        // Multi-tap micro-softening to eliminate any remaining blockiness from extreme high-contrast edges
+        float2 micro = float2(0.0022, 0.0038);
+        float3 softAvg = (
+            blurred * 2.0 +
+            blurTex.sample(s, in.screenUV + float2(micro.x, micro.y)).rgb +
+            blurTex.sample(s, in.screenUV + float2(-micro.x, micro.y)).rgb +
+            blurTex.sample(s, in.screenUV + float2(micro.x, -micro.y)).rgb +
+            blurTex.sample(s, in.screenUV + float2(-micro.x, -micro.y)).rgb
+        ) / 6.0;
+
+        // Vibrancy saturation boost (controlled so neon scenes stay jewel-like, not garish)
+        // Compute photometrically accurate linear-light perceptual luminance (sRGB -> linear)
+        float3 linearAvg = pow(max(softAvg, float3(0.0)), float3(2.2));
+        float linLum = dot(linearAvg, float3(0.2126, 0.7152, 0.0722));
+        float rawLum = pow(max(linLum, 0.0), 1.0 / 2.2);
+        float3 saturated = mix(float3(rawLum), softAvg, 1.32);
+        saturated = clamp(saturated, 0.0, 1.0);
+
+        // === ADAPTIVE LUMINANCE CLAMPING (The core optical guarantee) ===
+        // Dark Sky Smoke:
+        //   - Over stark white (#FFF, rawLum ~ 1.0): smoothly clamps backdrop luminance down to ~0.19
+        //     and applies deep obsidian smoke so crisp white text maintains >9:1 contrast!
+        //   - Over vivid neon (rawLum ~ 0.45): preserves rich jewel color tint while keeping luminance <= 0.22
+        //   - Over pure black (#000, rawLum ~ 0.0): lifts the glass floor slightly (~0.065) so the capsule
+        //     still separates cleanly from the void with its top specular rim.
+        float darkMaxLum = 0.21;
+        float darkTargetLum = darkMaxLum * (1.0 - exp(-rawLum * 2.4)) + 0.045;
+        float lumScale = darkTargetLum / max(rawLum, 0.06);
+        float3 darkClamped = saturated * min(lumScale, 1.0);
+        // Blend obsidian smoke veil dynamically stronger over bright/white pixels
+        float whiteSuppression = smoothstep(0.32, 0.92, rawLum);
+        float3 darkGlassBase = mix(darkClamped, in.fillColor.rgb, mix(0.42, 0.74, whiteSuppression));
+        // Subtle floor lift over pure black so dark capsules remain tactile
+        float blackLift = (1.0 - smoothstep(0.0, 0.14, rawLum)) * 0.045;
+        darkGlassBase += float3(0.055, 0.068, 0.095) * (blackLift / 0.045);
+
+        // Light Sky Glass (for light-theme parity):
+        //   - Over pure black (#000): lifts smoothly to airy frosted alabaster (~0.84) so dark ink stays crisp
+        //   - Over stark white (#FFF): adds subtle cool porcelain tint + crisp rim so edges stay defined
+        float3 lightTint = float3(0.955, 0.968, 0.988);
+        float darkSuppression = 1.0 - smoothstep(0.05, 0.65, rawLum);
+        float3 lightGlassBase = mix(saturated * 0.35 + lightTint * 0.65, lightTint, mix(0.52, 0.82, darkSuppression));
+
+        float3 col = mix(darkGlassBase, lightGlassBase, lightMode);
+
+        // Liquid Glass Fresnel specular top highlight + crisp perimeter rim
+        float topSheen = smoothstep(halfSize.y * 0.45, -halfSize.y, in.localPos.y) * 0.085 * (1.0 - lightMode * 0.35);
+        col += float3(1.0) * topSheen * glassStrength;
+        col += float3(0.88, 0.93, 1.0) * edgeLens * (0.09 + (1.0 - smoothstep(0.0, 0.20, rawLum)) * 0.08) * (1.0 - lightMode * 0.6);
+
+        // Crisp 0.75px specular border rim (top-lit brighter than bottom)
+        if (borderW > 0.0) {
+            float borderMask = (1.0 - smoothstep(0.0, aa, abs(d + borderW * 0.5) - borderW * 0.5));
+            float topAccent = mix(0.65, 1.35, smoothstep(halfSize.y, -halfSize.y, in.localPos.y));
+            float3 rimCol = in.borderColor.rgb;
+            float rimAlpha = clamp(in.borderColor.a * topAccent, 0.0, 1.0);
+            col = mix(col, rimCol, borderMask * rimAlpha);
+        }
+
+        // Micro-dither eliminates 8-bit glass banding
+        col += (ignDither(in.pixelPos) - 0.5) * (1.3 / 255.0);
+        return float4(clamp(col, 0.0, 1.0), shapeMask * opacity);
+    }
+
+    // Mode 0: Clean Solid / Translucent Surface + Crisp Border
+    float4 col = in.fillColor;
+    if (borderW > 0.0) {
+        float borderMask = 1.0 - smoothstep(0.0, aa, abs(d + borderW * 0.5) - borderW * 0.5);
+        col.rgb = mix(col.rgb, in.borderColor.rgb, borderMask * in.borderColor.a);
+        col.a = max(col.a, borderMask * in.borderColor.a);
+    }
+    return float4(col.rgb, col.a * shapeMask * opacity);
+}
+
+// ============================================================================
+// Pass 3C — CoreText Glyph Atlas Text Shader
+// ============================================================================
+
+vertex TextVertexOut textVertex(
+    uint vid [[vertex_id]],
+    const device TextVertex *verts [[buffer(0)]],
+    constant float2 &resolution [[buffer(1)]]
+) {
+    TextVertex v = verts[vid];
+    float2 ndc = float2(
+        (v.pos.x / max(resolution.x, 1.0)) * 2.0 - 1.0,
+        1.0 - (v.pos.y / max(resolution.y, 1.0)) * 2.0
+    );
+    TextVertexOut out;
+    out.position = float4(ndc, 0.0, 1.0);
+    out.uv = v.uv;
+    out.color = v.color;
+    out.pixelPos = v.pos;
+    out.clipRect = v.clipRect;
+    return out;
+}
+
+fragment float4 textFragment(
+    TextVertexOut in [[stage_in]],
+    texture2d<float> atlasTex [[texture(0)]]
+) {
+    if (in.clipRect.z > 0.0 && in.clipRect.w > 0.0) {
+        if (in.pixelPos.x < in.clipRect.x || in.pixelPos.x > in.clipRect.x + in.clipRect.z ||
+            in.pixelPos.y < in.clipRect.y || in.pixelPos.y > in.clipRect.y + in.clipRect.w) {
+            discard_fragment();
+        }
+    }
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float4 sampleVal = atlasTex.sample(s, in.uv);
+    // Atlas stores RGBA premultiplied glyphs: monochrome glyphs are white with crisp alpha,
+    // color glyphs (Apple Color Emoji) carry full RGB!
+    float alpha = sampleVal.a * in.color.a;
+    if (alpha < 0.004) discard_fragment();
+    float3 rgb = sampleVal.rgb / max(sampleVal.a, 0.0001);
+    // Tint monochrome white glyphs by in.color.rgb; preserve colorful emoji pixels
+    float isColor = step(0.05, max(abs(rgb.r - rgb.g), abs(rgb.g - rgb.b)));
+    float3 finalRGB = mix(in.color.rgb, rgb, isColor);
+    return float4(finalRGB, alpha);
+}
+"""#
+}
