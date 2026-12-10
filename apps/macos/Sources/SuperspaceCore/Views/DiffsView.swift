@@ -38,6 +38,20 @@ public enum DiffsView {
         let innerW = max(120, aw - 28)
         let changes = state.sessionChanges ?? WorkspaceState.offlineSyntheticChanges
 
+        // ContentBlurLayer hugging actual diff header + hunk body (open space below short diffs stays 100% sharp!)
+        let selectedForEstimate = (state.selectedDiffFilePath ?? changes.files.first?.path).flatMap { sel in
+            changes.files.first(where: { $0.path == sel })
+        } ?? changes.files.first
+        let estLines = selectedForEstimate?.hunks.reduce(0) { $0 + 1 + $1.lines.count } ?? 0
+        let estBodyH = min(max(60, ah - topPad - 12), Float(estLines) * 18.0 + 116.0)
+        if !(isFullscreenSlot && expClamped > 0.55) {
+            ctx.addContentBlur(
+                x: innerX - 4, y: ay + topPad, w: innerW + 8, h: estBodyH,
+                radius: 14, falloff: 26, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0)),
+                clipPx: clipPx
+            )
+        }
+
         let totalAdded = changes.files.reduce(0) { $0 + $1.added }
         let totalRemoved = changes.files.reduce(0) { $0 + $1.removed }
         let branchStr = changes.branch ?? "working tree"

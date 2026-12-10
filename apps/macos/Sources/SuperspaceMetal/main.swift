@@ -29,7 +29,7 @@ struct LaunchConfig {
         while i < args.count {
             let a = args[i]
             switch a {
-            case "--url":
+            case "--url", "--host":
                 if i + 1 < args.count { cfg.urlString = args[i + 1]; i += 1 }
             case "--state-dir":
                 if i + 1 < args.count { cfg.stateDir = args[i + 1]; i += 1 }

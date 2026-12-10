@@ -732,6 +732,29 @@ fragment float4 uiSurfaceFragment(
 
     float d = sdSquircle(in.localPos, halfSize, radius);
 
+    // Mode 5: Pure Optical ContentBlurLayer (matches web/src/construct/ContentBlurLayer.tsx)
+    // Softly defocuses the live Contours backdrop strictly behind actual drawn content blocks
+    // (Sidebar rows, Chat turns, Diffs, Native Surfaces) with a smooth Gaussian feather so empty
+    // negative space stays 100% razor-sharp — zero card box, zero border, zero gray mud.
+    if (mode == 5) {
+        float feather = max(borderW, 20.0);
+        float dist = max(d, 0.0);
+        float t = dist / feather;
+        if (t >= 2.25) discard_fragment();
+        float window = 1.0 - smoothstep(1.15, 2.25, t);
+        float blurMask = exp(-t * t * 1.95) * window * opacity;
+        if (blurMask <= 0.002) discard_fragment();
+
+        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        float lightMode = in.params1.x;
+        float3 col = blurTex.sample(s, in.screenUV).rgb;
+        // Whisper-subtle optical contrast cushion (no visible box — purely calms peak bright ridges behind ink)
+        float3 cushion = mix(float3(0.024, 0.032, 0.056), float3(0.955, 0.968, 0.990), lightMode);
+        col = mix(col, cushion, mix(0.14, 0.16, lightMode));
+        col += (ignDither(in.pixelPos) - 0.5) * (1.2 / 255.0);
+        return float4(clamp(col, 0.0, 1.0), blurMask);
+    }
+
     // Mode 4: Borderless Feathered Optical Smoke Halo (ChatGPT Sky / visionOS atmospheric blur bloom)
     // Melts the true 4-pass Dual-Kawase blurred scene smoothly into crisp background content with
     // zero hard edge or border — glowing richly with the actual colors behind it while gently

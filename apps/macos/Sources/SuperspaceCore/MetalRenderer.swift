@@ -47,9 +47,10 @@ public final class MetalRenderer {
     private let initialMaxTextVertices = 98304 // 16384 * 6 (exact multiple of 6)
     private let hardMaxTextVertices = 524280   // 87380 * 6 (exact multiple of 6 for per-glyph quads)
 
-    // Offscreen render targets (Contours + Scissored Dual-Kawase Pyramid: Quarter -> Eighth -> Sixteenth -> Eighth -> Quarter)
+    // Offscreen render targets (Contours + 12Hz ContoursBlur for ContentBlurLayer + Scissored Dual-Kawase Pyramid for Sky Overlays)
     private let fallbackGlassTex: MTLTexture
     private var contoursHalfTex: MTLTexture?
+    private var contoursBlurTex: MTLTexture?
     private var blurQuarter: MTLTexture?
     private var blurEighth: MTLTexture?
     private var blurSixteenth: MTLTexture?
@@ -191,6 +192,7 @@ public final class MetalRenderer {
         }
 
         contoursHalfTex = makeTex(w / 4, h / 4)
+        contoursBlurTex = makeTex(w / 4, h / 4)
         blurQuarter = makeTex(w / 4, h / 4)
         blurEighth = makeTex(w / 8, h / 8)
         blurSixteenth = makeTex(w / 16, h / 16)
@@ -325,6 +327,30 @@ public final class MetalRenderer {
             lastContoursRenderTime = state.elapsedTime
             lastContoursLightMode = lightMode
             lastContoursSize = (cTex.width, cTex.height)
+
+            // Pre-blur Contours at 12Hz into `contoursBlurTex` for zero-cost `ContentBlurLayer` behind Sidebar/Chat/Diffs/Surface!
+            if let cBlur = contoursBlurTex, let b8 = blurEighth, let b16 = blurSixteenth {
+                func encodeFullKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) {
+                    let krp = MTLRenderPassDescriptor()
+                    krp.colorAttachments[0].texture = dst
+                    krp.colorAttachments[0].loadAction = .dontCare
+                    krp.colorAttachments[0].storeAction = .store
+                    guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: krp) else { return }
+                    var u = BlurUniformsGPU(
+                        texelSize: SIMD2<Float>(1.0 / Float(max(1, src.width)), 1.0 / Float(max(1, src.height))),
+                        offset: offset
+                    )
+                    enc.setRenderPipelineState(pipeline)
+                    enc.setFragmentTexture(src, index: 0)
+                    enc.setFragmentBytes(&u, length: MemoryLayout<BlurUniformsGPU>.stride, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    enc.endEncoding()
+                }
+                encodeFullKawase(pipeline: kawaseDownPipeline, src: cTex, dst: b8, offset: 1.8)
+                encodeFullKawase(pipeline: kawaseDownPipeline, src: b8, dst: b16, offset: 2.2)
+                encodeFullKawase(pipeline: kawaseUpPipeline, src: b16, dst: b8, offset: 2.2)
+                encodeFullKawase(pipeline: kawaseUpPipeline, src: b8, dst: cBlur, offset: 2.6)
+            }
         }
 
         // Shared Pass 0B backdrop encoder (Contours + Native Companion Slots + Web IOSurface + Shaders)
@@ -342,7 +368,7 @@ public final class MetalRenderer {
                 ranges: batchRanges,
                 slot: currentSlot,
                 res: &res,
-                blurTex: self.contoursHalfTex ?? self.fallbackGlassTex
+                blurTex: self.contoursBlurTex ?? self.contoursHalfTex ?? self.fallbackGlassTex
             )
 
             func drawArtifactQuad(_ slotGeo: Pass0SlotGeometry, sceneMode: Float, texture: MTLTexture?) {
@@ -411,7 +437,7 @@ public final class MetalRenderer {
                         ranges: batchRanges,
                         slot: currentSlot,
                         res: &res,
-                        blurTex: contoursHalfTex ?? fallbackGlassTex
+                        blurTex: contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex
                     )
                 }
                 enc.endEncoding()
@@ -452,10 +478,12 @@ public final class MetalRenderer {
         }
 
         // === PASS 3: Unified Full-Res Retina Composite ===
+        let baseContentBlurTex = contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex
         encodeUnifiedCompositePass(
             cmdBuf: cmdBuf,
             dstTex: targetTex,
-            blurTex: activeBlurTex,
+            baseBlurTex: baseContentBlurTex,
+            overlayBlurTex: activeBlurTex,
             pxW: Float(pxW),
             pxH: Float(pxH),
             lightMode: lightMode,
@@ -469,7 +497,8 @@ public final class MetalRenderer {
             encodeUnifiedCompositePass(
                 cmdBuf: cmdBuf,
                 dstTex: drawable.texture,
-                blurTex: activeBlurTex,
+                baseBlurTex: baseContentBlurTex,
+                overlayBlurTex: activeBlurTex,
                 pxW: Float(pxW),
                 pxH: Float(pxH),
                 lightMode: lightMode,
@@ -832,7 +861,8 @@ public final class MetalRenderer {
     private func encodeUnifiedCompositePass(
         cmdBuf: MTLCommandBuffer,
         dstTex: MTLTexture,
-        blurTex: MTLTexture,
+        baseBlurTex: MTLTexture,
+        overlayBlurTex: MTLTexture,
         pxW: Float,
         pxH: Float,
         lightMode: Float,
@@ -860,7 +890,7 @@ public final class MetalRenderer {
                 ranges: ranges,
                 slot: slot,
                 res: &res,
-                blurTex: blurTex
+                blurTex: layer == .base ? baseBlurTex : overlayBlurTex
             )
         }
 

@@ -23,6 +23,30 @@ public enum SidebarView {
 
         ctx.activeLayer = .base
 
+        // ContentBlurLayer hugging ONLY the actual drawn Sidebar content (empty bottom stays 100% sharp Contours!)
+        let maxSessionsHPreview = state.spaceArtifacts.isEmpty ? (windowH - 20) : min(windowH - 180, windowH * 0.62)
+        var simSessionY: Float = 92
+        var sessionCountDrawn = 0
+        for _ in state.sessions.prefix(8) {
+            if simSessionY + 44 > maxSessionsHPreview { break }
+            simSessionY += 48
+            sessionCountDrawn += 1
+        }
+        var contentBottomY = sessionCountDrawn > 0 ? (simSessionY - 4) : 88
+        if !state.spaceArtifacts.isEmpty && simSessionY + 60 < windowH {
+            let artTopY = simSessionY + 8
+            var simArtY = artTopY + 18
+            for _ in state.spaceArtifacts.prefix(6) {
+                if simArtY + 32 > windowH - 14 { break }
+                simArtY += 33
+            }
+            contentBottomY = max(contentBottomY, simArtY)
+        }
+        ctx.addContentBlur(
+            x: 10 + sideShift, y: 36, w: max(40, sW - 20), h: max(40, contentBottomY - 36),
+            radius: 14, falloff: 26, opacity: splitChromeAlpha, clipPx: sideClip
+        )
+
         // Whisper hairline separating Sidebar and Chat + interactive resize divider hit strip
         let divX = sW + sideShift
         ctx.addSolidRect(

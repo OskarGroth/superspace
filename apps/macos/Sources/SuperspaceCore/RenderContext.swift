@@ -236,6 +236,27 @@ public final class RenderContext {
         ))
     }
 
+    /// Emits a Mode 5 Pure Optical `ContentBlurLayer` halo hugging an actual drawn content block.
+    /// Samples the 12Hz-cached `contoursBlurTex` so open-canvas typography sits on softly defocused
+    /// Contours while empty negative space stays 100% sharp (zero Pass 1 overhead!).
+    public func addContentBlur(
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float = 16,
+        falloff: Float = 26,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        guard opacity > 0.01 && w > 4 && h > 4 else { return }
+        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            clipRect: clipPx,
+            fillColor: .zero,
+            borderColor: .zero,
+            params0: SIMD4<Float>(radius * scale, falloff * scale, 5, opacity),
+            params1: SIMD4<Float>(light, 1.0, 0, 0)
+        ))
+    }
+
     /// Emits a Mode 4 Borderless Feathered Optical Smoke Blur Halo (`feather` in points).
     /// Registers its full feathered extent in `glassRectsPx` so Pass 1/2 Dual-Kawase blurs the entire halo!
     public func addSmokeHalo(

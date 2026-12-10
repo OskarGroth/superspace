@@ -38,6 +38,15 @@ public enum NativeSurfaceView {
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? 56 : 12
 
+        // ContentBlurLayer hugging the Tier-1 Surface / Document content footprint (open margins stay 100% sharp!)
+        if !(isFullscreenSlot && expClamped > 0.55) {
+            ctx.addContentBlur(
+                x: leftX - 4, y: ay + topOffset, w: contentW + 8, h: max(80, ah - topOffset - 16),
+                radius: 16, falloff: 26, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0)),
+                clipPx: artClip
+            )
+        }
+
         var scrollVP = ScrollViewport(contentHeight: 0, viewportHeight: ah, scrollOffset: Float(state.artifactScrollY))
         var cursorY: Float = topOffset
 

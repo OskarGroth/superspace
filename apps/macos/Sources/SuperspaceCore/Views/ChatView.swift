@@ -36,6 +36,12 @@ public enum ChatView {
         let cx = chatX + driftX
         let cw = chatW
 
+        // ContentBlurLayer behind top Chat header bar (leaves open middle below sharp!)
+        ctx.addContentBlur(
+            x: cx + 14, y: 6 + driftY * 0.25, w: max(40, cw - 28), h: 34,
+            radius: 12, falloff: 22, opacity: splitChatAlpha
+        )
+
         // Interactive column splitter along the right edge of the Chat column
         if splitChatAlpha > 0.5 {
             state.hitRegions.append(HitRegion(
@@ -154,6 +160,18 @@ public enum ChatView {
             viewportBottomContentY: viewportBottomContentY,
             overscan: 60
         )
+
+        // ContentBlurLayer hugging ONLY the actual visible chat message blocks (empty chat space stays 100% sharp!)
+        if let firstBlk = visibleBlocks.first, let lastBlk = visibleBlocks.last {
+            let firstY = max(threadTop, startY + firstBlk.yOffset - ChatVirtualizer.topPaddingPt)
+            let lastBottom = min(threadBottom, startY + lastBlk.yOffset - ChatVirtualizer.topPaddingPt + lastBlk.height)
+            if lastBottom > firstY + 8 {
+                ctx.addContentBlur(
+                    x: cx + 16, y: firstY, w: max(40, cw - 32), h: lastBottom - firstY,
+                    radius: 16, falloff: 26, opacity: splitChatAlpha, clipPx: threadClipPx
+                )
+            }
+        }
 
         if state.loadingEarlier && splitChatAlpha > 0.3 {
             let loadStr = "Loading earlier messages…"
