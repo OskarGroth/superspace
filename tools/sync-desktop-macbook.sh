@@ -80,8 +80,12 @@ node -e '
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, Buffer.from(b64, "base64"));
   }
+  if (typeof data.iconIcns === "string" && data.iconIcns.length > 0) {
+    fs.writeFileSync(path.resolve(outDir, "..", "Superspace.icns"), Buffer.from(data.iconIcns, "base64"));
+  }
 ' "$TMP_JSON" "$APP_RES_DIR"
 
+touch "$APP_PATH"
 codesign --force --deep --sign - "$APP_PATH" >/dev/null
 open -a "$APP_PATH"
 echo "Updated and relaunched $APP_PATH -> $HOST_URL"

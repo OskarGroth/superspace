@@ -2298,7 +2298,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
             binaryFiles[`assets/${icon}`] = (await readFile(iconPath)).toString('base64');
           }
         }
-        return json(res, { commit: COMMIT, version: pkg.version ?? '0.1.0', files, binaryFiles });
+        const icnsPath = join(desktopDir, 'assets', 'icon.icns');
+        const iconIcns = existsSync(icnsPath) ? (await readFile(icnsPath)).toString('base64') : undefined;
+        return json(res, { commit: COMMIT, version: pkg.version ?? '0.1.0', files, binaryFiles, iconIcns });
       } catch {
         return json(res, { error: 'Desktop shell sources unavailable on this host' }, 404);
       }
