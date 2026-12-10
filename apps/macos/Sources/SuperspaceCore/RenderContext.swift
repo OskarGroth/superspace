@@ -236,6 +236,34 @@ public final class RenderContext {
         ))
     }
 
+    /// Emits a Mode 4 Borderless Feathered Optical Smoke Blur Halo (`feather` in points).
+    /// Registers its full feathered extent in `glassRectsPx` so Pass 1/2 Dual-Kawase blurs the entire halo!
+    public func addSmokeHalo(
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float,
+        feather: Float,
+        fill: SIMD4<Float>,
+        opacity: Float,
+        smokeIntensity: Float = 0.92
+    ) {
+        guard opacity > 0.01 && w > 0.5 && h > 0.5 else { return }
+        let pad = max(feather * 2.2, 36.0)
+        glassRectsPx.append(CGRect(
+            x: CGFloat((x - pad) * scale),
+            y: CGFloat((y - pad) * scale),
+            width: CGFloat((w + pad * 2.0) * scale),
+            height: CGFloat((h + pad * 2.0) * scale)
+        ))
+        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            clipRect: .zero,
+            fillColor: fill,
+            borderColor: .zero,
+            params0: SIMD4<Float>(radius * scale, feather * scale, 4, opacity),
+            params1: SIMD4<Float>(light, smokeIntensity, 0, 0)
+        ))
+    }
+
     public func addShadowRect(
         x: Float, y: Float, w: Float, h: Float,
         radius: Float,

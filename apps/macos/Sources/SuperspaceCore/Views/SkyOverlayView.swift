@@ -85,13 +85,18 @@ public enum SkyOverlayView {
             }
         }
 
-        // Layer `.skyFront`: Active Front Sky Turn Card
+        // Layer `.skyFront`: Borderless Feathered Atmospheric Smoke Halo + Active Front Sky Turn Card
         ctx.activeLayer = .skyFront
         let frontClip = SIMD4<Float>(cardX * scale, frontY * scale, cardW * scale, frontH * scale)
-        ctx.addShadowRect(x: cardX, y: frontY + 8, w: cardW, h: frontH, radius: 16, spread: 24, opacity: cardsReveal * 0.30)
+        // Soft atmospheric smoke blur blooming seamlessly behind the floating Sky stack into the live content!
+        ctx.addSmokeHalo(
+            x: cardX - 6, y: frontY - 4, w: cardW + 12, h: frontH + Float(capsuleRect.height) + 18,
+            radius: 26, feather: 46,
+            fill: pal.glassFill, opacity: cardsReveal * 0.95, smokeIntensity: 0.92
+        )
         ctx.addSkyGlassRect(
             x: cardX, y: frontY, w: cardW, h: frontH, radius: 16,
-            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.9,
+            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
             opacity: cardsReveal, glassStrength: 1.0
         )
 
@@ -339,14 +344,19 @@ public enum SkyOverlayView {
                 ? SIMD4<Float>(0.98, 0.46, 0.38, 0.72)
                 : (state.composerFocused ? SIMD4<Float>(1, 1, 1, 0.42) : pal.glassBorder)
 
-            ctx.addShadowRect(x: cx, y: cy + 6, w: cw, h: ch, radius: capsuleRadius, spread: 20, opacity: 0.28)
+            // Feathered atmospheric smoke bloom behind the floating Sky Capsule
+            ctx.addSmokeHalo(
+                x: cx - 4, y: cy - 2, w: cw + 8, h: ch + 4,
+                radius: capsuleRadius, feather: mixFloat(22, 38, expClamped),
+                fill: pal.glassFill, opacity: mixFloat(0.70, 0.96, expClamped), smokeIntensity: 0.88
+            )
             ctx.addSkyGlassRect(
                 x: cx, y: cy, w: cw, h: ch, radius: capsuleRadius,
                 fill: pal.glassFill,
                 border: capsuleBorder,
-                borderWidth: (state.composerFocused || state.voiceRecording) ? 1.15 : 0.85,
+                borderWidth: (state.composerFocused || state.voiceRecording) ? 1.15 : 0.75,
                 opacity: 1.0,
-                glassStrength: mixFloat(0.68, 1.0, expClamped)
+                glassStrength: mixFloat(0.75, 1.0, expClamped)
             )
 
             // Volumetric 3D Pearl Sky Orb (Mode 2): orbState == 3 when live voice recording!

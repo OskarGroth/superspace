@@ -732,6 +732,49 @@ fragment float4 uiSurfaceFragment(
 
     float d = sdSquircle(in.localPos, halfSize, radius);
 
+    // Mode 4: Borderless Feathered Optical Smoke Halo (ChatGPT Sky / visionOS atmospheric blur bloom)
+    // Melts the true 4-pass Dual-Kawase blurred scene smoothly into crisp background content with
+    // zero hard edge or border — glowing richly with the actual colors behind it while gently
+    // clamping stark white & lifting obsidian void so floating typography reads effortlessly.
+    if (mode == 4) {
+        float feather = max(borderW, 24.0);
+        float dist = max(d, 0.0);
+        float t = dist / feather;
+        if (t >= 2.25) discard_fragment();
+        float window = 1.0 - smoothstep(1.25, 2.25, t);
+        float smokeMask = exp(-t * t * 1.85) * window * opacity;
+        if (smokeMask <= 0.002) discard_fragment();
+
+        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        float lightMode = in.params1.x;
+        float smokeIntensity = clamp(in.params1.y, 0.0, 1.0);
+        float3 blurred = blurTex.sample(s, in.screenUV).rgb;
+
+        // Perceptual luminance + rich jewel vibrancy
+        float3 sq = blurred * blurred;
+        float rawLum = sqrt(max(dot(sq, float3(0.2126, 0.7152, 0.0722)), 0.0));
+        float3 vibrant = clamp(mix(float3(rawLum), blurred, 1.42), 0.0, 1.0);
+
+        // Dark Atmospheric Smoke: luminous backlit frosted mist that softly veils stark white
+        // without turning into an opaque black card, and gently lifts pure black void
+        float darkTargetLum = 0.28 * (1.0 - exp(-rawLum * 2.2)) + 0.065;
+        float lumScale = darkTargetLum / max(rawLum, 0.07);
+        float3 darkSmoked = vibrant * min(lumScale, 1.0);
+        float whiteVeil = smoothstep(0.38, 0.94, rawLum);
+        darkSmoked = mix(darkSmoked, in.fillColor.rgb, mix(0.14, 0.44, whiteVeil) * smokeIntensity);
+        float blackLift = (1.0 - smoothstep(0.0, 0.16, rawLum)) * 0.075;
+        darkSmoked += float3(0.12, 0.16, 0.24) * blackLift;
+
+        // Light Atmospheric Smoke: cool frosted alabaster mist over dark/vivid content
+        float3 lightTint = float3(0.955, 0.968, 0.990);
+        float darkVeil = 1.0 - smoothstep(0.08, 0.65, rawLum);
+        float3 lightSmoked = mix(vibrant * 0.55 + lightTint * 0.45, lightTint, mix(0.28, 0.62, darkVeil) * smokeIntensity);
+
+        float3 col = mix(darkSmoked, lightSmoked, lightMode);
+        col += (ignDither(in.pixelPos) - 0.5) * (1.4 / 255.0);
+        return float4(clamp(col, 0.0, 1.0), smokeMask);
+    }
+
     // Mode 3: Soft Gaussian elevation shadow (reaches 0.0 smoothly well before quad boundary)
     if (mode == 3) {
         float spread = max(borderW, 14.0);
@@ -856,30 +899,22 @@ fragment float4 uiSurfaceFragment(
         float3 saturated = mix(float3(rawLum), softAvg, 1.32);
         saturated = clamp(saturated, 0.0, 1.0);
 
-        // === ADAPTIVE LUMINANCE CLAMPING (The core optical guarantee) ===
-        // Dark Sky Smoke:
-        //   - Over stark white (#FFF, rawLum ~ 1.0): smoothly clamps backdrop luminance down to ~0.19
-        //     and applies deep obsidian smoke so crisp white text maintains >9:1 contrast!
-        //   - Over vivid neon (rawLum ~ 0.45): preserves rich jewel color tint while keeping luminance <= 0.22
-        //   - Over pure black (#000, rawLum ~ 0.0): lifts the glass floor slightly (~0.065) so the capsule
-        //     still separates cleanly from the void with its top specular rim.
-        float darkMaxLum = 0.21;
-        float darkTargetLum = darkMaxLum * (1.0 - exp(-rawLum * 2.4)) + 0.045;
+        // === ADAPTIVE LUMINANCE CLAMPING (Luminous Smoked Glass — lets real colors breathe through!) ===
+        float darkMaxLum = 0.26;
+        float darkTargetLum = darkMaxLum * (1.0 - exp(-rawLum * 2.3)) + 0.055;
         float lumScale = darkTargetLum / max(rawLum, 0.06);
         float3 darkClamped = saturated * min(lumScale, 1.0);
-        // Blend obsidian smoke veil dynamically stronger over bright/white pixels
-        float whiteSuppression = smoothstep(0.32, 0.92, rawLum);
-        float3 darkGlassBase = mix(darkClamped, in.fillColor.rgb, mix(0.42, 0.74, whiteSuppression));
+        // Keep smoke veil airy (18%..48%) so live vivid colors glow softly through instead of turning into a solid dark box
+        float whiteSuppression = smoothstep(0.34, 0.94, rawLum);
+        float3 darkGlassBase = mix(darkClamped, in.fillColor.rgb, mix(0.18, 0.48, whiteSuppression));
         // Subtle floor lift over pure black so dark capsules remain tactile
-        float blackLift = (1.0 - smoothstep(0.0, 0.14, rawLum)) * 0.045;
-        darkGlassBase += float3(0.055, 0.068, 0.095) * (blackLift / 0.045);
+        float blackLift = (1.0 - smoothstep(0.0, 0.15, rawLum)) * 0.055;
+        darkGlassBase += float3(0.07, 0.09, 0.13) * (blackLift / 0.055);
 
         // Light Sky Glass (for light-theme parity):
-        //   - Over pure black (#000): lifts smoothly to airy frosted alabaster (~0.84) so dark ink stays crisp
-        //   - Over stark white (#FFF): adds subtle cool porcelain tint + crisp rim so edges stay defined
         float3 lightTint = float3(0.955, 0.968, 0.988);
         float darkSuppression = 1.0 - smoothstep(0.05, 0.65, rawLum);
-        float3 lightGlassBase = mix(saturated * 0.35 + lightTint * 0.65, lightTint, mix(0.52, 0.82, darkSuppression));
+        float3 lightGlassBase = mix(saturated * 0.48 + lightTint * 0.52, lightTint, mix(0.34, 0.68, darkSuppression));
 
         float3 col = mix(darkGlassBase, lightGlassBase, lightMode);
 
