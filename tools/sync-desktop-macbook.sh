@@ -12,6 +12,7 @@
 #   Downloads Superspace-macOS.zip from your host over Tailscale and replaces /Applications/Superspace.app.
 
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 HOST_URL="${1:-}"
 MODE="${2:-auto}"
