@@ -13,9 +13,11 @@ import type {
   WorkspaceSlotKind,
   WorkspaceSpec,
 } from '../../../shared/types.ts';
+import { fromStore } from '../adapter.ts';
 import { post } from '../api.ts';
 import { Changes } from '../Changes.tsx';
 import { Conversation } from '../Conversation.tsx';
+import { immersiveStore, measureSlotRect, type ImmersiveRect } from '../state/immersive.ts';
 import {
   ArtifactGlyph,
   ArtifactSurface,
@@ -154,7 +156,7 @@ export interface DeclarativeStageProps {
   onMasterRatioChange?: (ratio: number, committed: boolean) => void;
   onTogglePin?: (slotId: string) => void;
   onPromoteSlot?: (slotId: string) => void;
-  onImmerseSlot?: (slot: WorkspaceSlot) => void;
+  onImmerseSlot?: (slot: WorkspaceSlot, rect?: ImmersiveRect) => void;
   onSelectSession: (sessionId: string) => void;
   /** Opens a companion session (e.g. a newly started Second Opinion) beside the active thread on desktop, or navigates on phone. */
   onOpenCompanionSession?: (sessionId: string) => void;
@@ -229,6 +231,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
   const [pinchSlotId, setPinchSlotId] = createSignal<string | undefined>(undefined);
   const [pinchProgress, setPinchProgress] = createSignal(0);
   const [restoringId, setRestoringId] = createSignal<string | undefined>(undefined);
+  const immersive = fromStore(immersiveStore);
   let stageEl: HTMLDivElement | undefined;
   let dividerEl: HTMLDivElement | undefined;
   let cancelDrag: (() => void) | undefined;
@@ -251,12 +254,13 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
   });
 
   // Trackpad pinch-out (ctrlKey + negative wheel deltaY on macOS) over any non-thread slot
-  // smoothly zooms it into full-canvas Immersive view without manual toolbar buttons.
+  // lifts the slot with smooth exponential rubber-banding, gently recedes siblings, and hands
+  // its exact live visual DOMRect to ImmersiveLayer for a zero-jump spring morph to fullscreen.
   onSettled(() => {
     const root = stageEl;
     if (!root) return;
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey || !props.onImmerseSlot) return;
+      if (!e.ctrlKey || !props.onImmerseSlot || immersiveStore.get().slot) return;
       const target = e.target as HTMLElement | null;
       const slotEl = target?.closest<HTMLElement>('.dstage-slot[data-slot-id]');
       if (!slotEl) return;
@@ -268,7 +272,8 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
       if (e.deltaY >= 0) {
         if (pinchSlotId() === sid) {
           pinchAccum = Math.max(0, pinchAccum - e.deltaY);
-          setPinchProgress(Math.min(1, pinchAccum / 42));
+          setPinchProgress(1 - Math.exp(-pinchAccum / 30));
+          if (pinchAccum <= 0.5) resetPinch();
         }
         return;
       }
@@ -276,14 +281,16 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
         pinchAccum = 0;
         setPinchSlotId(sid);
       }
-      pinchAccum = Math.min(60, pinchAccum + Math.abs(e.deltaY));
-      const progress = Math.min(1, pinchAccum / 42);
+      pinchAccum = Math.min(48, pinchAccum + Math.abs(e.deltaY));
+      const progress = 1 - Math.exp(-pinchAccum / 30);
       setPinchProgress(progress);
       if (pinchResetTimer !== undefined) clearTimeout(pinchResetTimer);
-      pinchResetTimer = setTimeout(resetPinch, 260);
-      if (pinchAccum >= 42) {
+      pinchResetTimer = setTimeout(resetPinch, 210);
+      if (pinchAccum >= 26) {
+        // Measure BEFORE clearing pinch transform so FLIP starts from the exact lifted visual rect.
+        const liveRect = measureSlotRect(sid);
+        props.onImmerseSlot(slot, liveRect);
         resetPinch();
-        props.onImmerseSlot(slot);
       }
     };
     root.addEventListener('wheel', onWheel, { passive: false });
@@ -686,6 +693,11 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
               );
             });
             const isPinchingThis = createMemo(() => pinchSlotId() === slot().id && pinchProgress() > 0);
+            const isSiblingReceding = createMemo(() => Boolean(pinchSlotId()) && pinchSlotId() !== slot().id && pinchProgress() > 0);
+            const isImmersedHost = createMemo(() => {
+              const im = immersive();
+              return Boolean(im.slot) && im.slot!.id === slot().id;
+            });
 
             return (
               <section
@@ -693,13 +705,23 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                   'dstage-slot',
                   `dstage-kind-${slot().kind}`,
                   `dstage-slot-${index()}`,
-                  { 'is-pinned': isPinned(), 'is-pinching-in': isPinchingThis() },
+                  {
+                    'is-pinned': isPinned(),
+                    'is-pinching-in': isPinchingThis(),
+                    'is-sibling-receding': isSiblingReceding(),
+                    'is-immersed-host': isImmersedHost(),
+                  },
                 ]}
                 style={{
                   '--vt-slot': vtName(),
                   ...(isPinchingThis()
-                    ? { transform: `scale(${(1 + pinchProgress() * 0.055).toFixed(4)})` }
-                    : {}),
+                    ? { transform: `scale(${(1 + pinchProgress() * 0.08).toFixed(4)})` }
+                    : isSiblingReceding()
+                      ? {
+                          transform: `scale(${(1 - pinchProgress() * 0.018).toFixed(4)})`,
+                          opacity: `${(1 - pinchProgress() * 0.42).toFixed(3)}`,
+                        }
+                      : {}),
                 }}
                 aria-label={heading()}
                 data-slot-id={slot().id}
@@ -711,7 +733,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                     class={['dstage-slot-head', { 'can-immerse': canImmerse() }]}
                     title={canImmerse() ? 'Double-click or pinch out to zoom into full view (⌘⇧F)' : undefined}
                     onDblClick={() => {
-                      if (canImmerse()) props.onImmerseSlot?.(slot());
+                      if (canImmerse()) props.onImmerseSlot?.(slot(), measureSlotRect(slot().id));
                     }}
                   >
                     <div class="dstage-slot-head-left">

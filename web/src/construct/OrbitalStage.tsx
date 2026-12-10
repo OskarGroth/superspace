@@ -235,7 +235,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
       setEphemeralSessionId(undefined);
       setQuickFile(undefined);
       clearTransientSlot();
-      exitImmersive();
+      exitImmersive(true);
       setMasterRatio(loadMasterRatio(sid));
       ensureSpaceExpandedLoaded(sid);
     },
@@ -1266,7 +1266,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
               onUpdateContent={(artId, content) => props.onUpdateContent(artId, content)}
               onTogglePin={handleTogglePin}
               onPromoteSlot={handlePromoteSlot}
-              onImmerseSlot={(slot) => enterImmersive(slot)}
+              onImmerseSlot={(slot, rect) => enterImmersive(slot, rect)}
               onDismissSlot={handleDismissSlot}
               onExitTakeover={() => props.onMutateWorkspace?.({ mode: 'focus', showRail: true, slots: [], title: null })}
               onSendIntent={props.onSendIntent}

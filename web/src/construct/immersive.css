@@ -16,25 +16,46 @@
   z-index: 60;
   display: flex;
   flex-direction: column;
-  background: var(--bg);
+  background: transparent;
   color: var(--text);
   overflow: hidden;
-  animation: immersive-enter 180ms ease-out;
+  /* Apple-style spring curves: slightly underdamped velvet enter + critically damped magnetic exit */
+  --ss-spring-enter: linear(
+    0,
+    0.009 1.6%,
+    0.036 3.3%,
+    0.144 7.1%,
+    0.464 15.8%,
+    0.728 24.4%,
+    0.882 32.8%,
+    0.961 41.2%,
+    0.996 50.2%,
+    1.007 60.5%,
+    1.004 73.5%,
+    1.001 86.5%,
+    1
+  );
+  --ss-spring-exit: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
-@keyframes immersive-enter {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
+.immersive-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: var(--bg);
+  pointer-events: none;
+  transition: opacity 320ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.immersive-scrim.is-pinching {
+  transition: none;
 }
 
 /* ── Layer 0: Full-Bleed Background Artifact ──────────────────────────────── */
 
 .immersive-canvas {
   position: relative;
+  z-index: 1;
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -43,12 +64,40 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 140ms ease;
+  transform-origin: 50% 50%;
+  background: var(--bg);
+  transition:
+    transform 420ms var(--ss-spring-enter),
+    clip-path 420ms var(--ss-spring-enter);
 }
 
+.immersive-canvas.is-pre-enter,
 .immersive-canvas.is-pinching-out {
   transition: none;
-  will-change: transform;
+  will-change: transform, clip-path;
+}
+
+.immersive-canvas.is-entering {
+  will-change: transform, clip-path;
+  transition:
+    transform 420ms var(--ss-spring-enter),
+    clip-path 420ms var(--ss-spring-enter);
+}
+
+.immersive-canvas.is-exiting {
+  will-change: transform, clip-path;
+  transition:
+    transform 310ms var(--ss-spring-exit),
+    clip-path 310ms var(--ss-spring-exit);
+  pointer-events: none;
+}
+
+.immersive-root.is-hud-morph-hidden .immersive-topbar,
+.immersive-root.is-hud-morph-hidden .sky-dock {
+  opacity: 0 !important;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition: opacity 150ms ease-out, transform 180ms ease-out;
 }
 
 .immersive-canvas > .preview-pane,

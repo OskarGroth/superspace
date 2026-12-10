@@ -230,12 +230,26 @@
   border: none;
   border-radius: 0;
   box-shadow: none;
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 240ms ease;
 }
 
 .dstage-slot.is-pinching-in {
+  z-index: 40;
   transition: none;
   will-change: transform;
+}
+
+.dstage-slot.is-sibling-receding {
+  transition: none;
+  will-change: transform, opacity;
+}
+
+.dstage-slot.is-immersed-host {
+  opacity: 0;
+  transition: opacity 80ms ease;
+  pointer-events: none;
 }
 
 .dstage-slot-head.can-immerse {

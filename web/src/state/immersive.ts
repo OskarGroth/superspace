@@ -8,6 +8,22 @@ import { Store } from './store.ts';
 
 export type ImmersiveHudState = 'collapsed' | 'card' | 'history';
 
+export interface ImmersiveRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface SpatialFlipGeometry {
+  tx: number;
+  ty: number;
+  scale: number;
+  cropX: number;
+  cropY: number;
+  radius: number;
+}
+
 export interface ImmersiveState {
   /** Currently promoted full-bleed slot, or undefined when in standard stage view. */
   slot: WorkspaceSlot | undefined;
@@ -15,6 +31,10 @@ export interface ImmersiveState {
   hud: ImmersiveHudState;
   /** True when user is actively interacting with the background artifact so floating chrome dims/recedes. */
   quiet: boolean;
+  /** Live screen rect of the originating stage slot for seamless shared-element FLIP zoom. */
+  sourceRect?: ImmersiveRect;
+  /** True while smoothly morphing back down into `sourceRect` before unmounting. */
+  exiting: boolean;
 }
 
 export interface SkyToolChip {
@@ -65,7 +85,61 @@ export const immersiveStore = new Store<ImmersiveState>({
   slot: undefined,
   hud: 'collapsed',
   quiet: false,
+  sourceRect: undefined,
+  exiting: false,
 });
+
+/** Measures a stage slot's current on-screen visual rect (including any active pinch transform). */
+export function measureSlotRect(slotId: string | undefined): ImmersiveRect | undefined {
+  if (!slotId || typeof document === 'undefined') return undefined;
+  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(slotId) : slotId;
+  const body = document.querySelector<HTMLElement>(`.dstage-slot[data-slot-id="${escaped}"] .dstage-slot-body`);
+  const el = body ?? document.querySelector<HTMLElement>(`.dstage-slot[data-slot-id="${escaped}"]`);
+  if (!el) return undefined;
+  const r = el.getBoundingClientRect();
+  if (r.width < 24 || r.height < 24) return undefined;
+  return { left: r.left, top: r.top, width: r.width, height: r.height };
+}
+
+/**
+ * Computes an aspect-preserving uniform scale + symmetric clip-path inset so the 100vw x 100vh
+ * Immersive surface aligns pixel-for-pixel with `rect` with zero text/shape squishing.
+ */
+export function computeSpatialFlip(
+  rect: ImmersiveRect,
+  vw: number,
+  vh: number,
+  visualRadius = 14,
+): SpatialFlipGeometry {
+  const safeVw = Math.max(1, vw);
+  const safeVh = Math.max(1, vh);
+  const scale = Math.max(0.18, Math.min(1, Math.max(rect.width / safeVw, rect.height / safeVh)));
+  const cx = rect.left + rect.width * 0.5;
+  const cy = rect.top + rect.height * 0.5;
+  const tx = cx - safeVw * 0.5;
+  const ty = cy - safeVh * 0.5;
+  const cropX = Math.max(0, (safeVw - rect.width / scale) * 0.5);
+  const cropY = Math.max(0, (safeVh - rect.height / scale) * 0.5);
+  const radius = Math.max(0, visualRadius / scale);
+  return { tx, ty, scale, cropX, cropY, radius };
+}
+
+export function formatSpatialFlipStyle(
+  geo: SpatialFlipGeometry,
+  factor: number,
+): { transform: string; 'clip-path': string } {
+  const f = Math.max(0, Math.min(1, factor));
+  const tx = geo.tx * f;
+  const ty = geo.ty * f;
+  const s = 1 + (geo.scale - 1) * f;
+  const cx = geo.cropX * f;
+  const cy = geo.cropY * f;
+  const r = geo.radius * f;
+  return {
+    transform: `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${s.toFixed(5)})`,
+    'clip-path': `inset(${cy.toFixed(2)}px ${cx.toFixed(2)}px ${cy.toFixed(2)}px ${cx.toFixed(2)}px round ${r.toFixed(2)}px)`,
+  };
+}
 
 /** True for surfaces that benefit from full-bleed background promotion (everything except chat threads). */
 export function isImmersibleSlot(slot: WorkspaceSlot | undefined): slot is WorkspaceSlot {
@@ -194,21 +268,48 @@ export function extractLatestSkyTurn(entries: readonly Entry[], live: LiveState 
   };
 }
 
-export function enterImmersive(slot: WorkspaceSlot): void {
+export function enterImmersive(slot: WorkspaceSlot, explicitRect?: ImmersiveRect): void {
   if (!isImmersibleSlot(slot)) return;
+  const sourceRect = explicitRect ?? measureSlotRect(slot.id);
   immersiveStore.set({
     slot: { ...slot },
     hud: 'collapsed',
     quiet: false,
+    sourceRect,
+    exiting: false,
   });
 }
 
-export function exitImmersive(): void {
+export function finalizeExitImmersive(): void {
   if (!immersiveStore.get().slot) return;
   immersiveStore.set({
     slot: undefined,
     hud: 'collapsed',
     quiet: false,
+    sourceRect: undefined,
+    exiting: false,
+  });
+}
+
+export function exitImmersive(immediate = false): void {
+  const cur = immersiveStore.get();
+  if (!cur.slot) return;
+  const reduced =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (immediate || reduced) {
+    finalizeExitImmersive();
+    return;
+  }
+  if (cur.exiting) return;
+  const liveRect = measureSlotRect(cur.slot.id) ?? cur.sourceRect;
+  immersiveStore.set({
+    ...cur,
+    hud: 'collapsed',
+    quiet: false,
+    sourceRect: liveRect,
+    exiting: true,
   });
 }
 

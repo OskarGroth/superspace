@@ -26,14 +26,19 @@ import { PendingCards } from '../Live.tsx';
 import { Markdown } from '../Markdown.tsx';
 import { getConversation } from '../state/conversation.ts';
 import {
+  computeSpatialFlip,
   exitImmersive,
   extractLatestSkyTurn,
+  finalizeExitImmersive,
+  formatSpatialFlipStyle,
   immersiveStore,
+  measureSlotRect,
   setImmersiveHud,
   setImmersiveQuiet,
   toggleImmersiveHud,
   type ImmersiveHudState,
   type SkyTurnCard,
+  type SpatialFlipGeometry,
 } from '../state/immersive.ts';
 import { unpaired } from '../state/key.ts';
 import { outboxFor } from '../state/outbox.ts';
@@ -766,17 +771,102 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
   const slot = createMemo(() => state().slot);
   const hud = createMemo(() => state().hud);
   const quiet = createMemo(() => state().quiet);
+  const exiting = createMemo(() => state().exiting);
 
   const [pointerInHud, setPointerInHud] = createSignal(false);
   const [draftActive, setDraftActive] = createSignal(false);
   const [hasPending, setHasPending] = createSignal(false);
   const [pinchOutProgress, setPinchOutProgress] = createSignal(0);
+  const [pinchOutGeo, setPinchOutGeo] = createSignal<SpatialFlipGeometry | undefined>(undefined);
+  const [morphPhase, setMorphPhase] = createSignal<'pre-enter' | 'entering' | 'open' | 'exiting'>('open');
+  const [morphGeo, setMorphGeo] = createSignal<SpatialFlipGeometry | undefined>(undefined);
   const [restoring, setRestoring] = createSignal(false);
 
   let pendingActive = false;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let pinchOutAccum = 0;
   let pinchOutTimer: ReturnType<typeof setTimeout> | undefined;
+  let morphTimer: ReturnType<typeof setTimeout> | undefined;
+  let morphRaf1 = 0;
+  let morphRaf2 = 0;
+
+  const clearMorphTimers = () => {
+    if (morphTimer !== undefined) {
+      clearTimeout(morphTimer);
+      morphTimer = undefined;
+    }
+    if (morphRaf1) {
+      cancelAnimationFrame(morphRaf1);
+      morphRaf1 = 0;
+    }
+    if (morphRaf2) {
+      cancelAnimationFrame(morphRaf2);
+      morphRaf2 = 0;
+    }
+  };
+
+  // Drive genuine shared-element FLIP enter & exit spring transitions.
+  createEffect(
+    () => ({
+      slotId: slot()?.id,
+      isExiting: exiting(),
+    }),
+    ({ slotId, isExiting }) => {
+      clearMorphTimers();
+      if (!slotId) {
+        setMorphPhase('open');
+        setMorphGeo(undefined);
+        return;
+      }
+      const reduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const rect = state().sourceRect ?? measureSlotRect(slotId);
+      const geo =
+        rect && typeof window !== 'undefined'
+          ? computeSpatialFlip(rect, window.innerWidth, window.innerHeight, 14)
+          : undefined;
+
+      if (isExiting) {
+        if (reduced || !geo) {
+          finalizeExitImmersive();
+          return;
+        }
+        setMorphGeo(geo);
+        setMorphPhase('exiting');
+        morphTimer = setTimeout(() => {
+          morphTimer = undefined;
+          finalizeExitImmersive();
+        }, 330);
+        return;
+      }
+
+      if (reduced || !geo) {
+        setMorphGeo(undefined);
+        setMorphPhase('open');
+        return;
+      }
+
+      // Frame 0: lock canvas pixel-for-pixel onto the originating slot rect, then spring to fullscreen.
+      setMorphGeo(geo);
+      setMorphPhase('pre-enter');
+      morphRaf1 = requestAnimationFrame(() => {
+        morphRaf1 = 0;
+        // Force style commit at the slot rect before transitioning to full viewport.
+        if (canvasEl) void canvasEl.offsetWidth;
+        morphRaf2 = requestAnimationFrame(() => {
+          morphRaf2 = 0;
+          setMorphPhase('entering');
+          morphTimer = setTimeout(() => {
+            morphTimer = undefined;
+            setMorphPhase('open');
+            setMorphGeo(undefined);
+          }, 440);
+        });
+      });
+    },
+  );
 
   const handlePendingChange = (pending: boolean) => {
     pendingActive = pending;
@@ -862,27 +952,45 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
       }
       pinchOutAccum = 0;
       setPinchOutProgress(0);
+      setPinchOutGeo(undefined);
     };
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey || !immersiveStore.get().slot) return;
+      const cur = immersiveStore.get();
+      if (!e.ctrlKey || !cur.slot || cur.exiting) return;
       e.preventDefault();
       if (e.deltaY <= 0) {
         pinchOutAccum = Math.max(0, pinchOutAccum + e.deltaY);
-        setPinchOutProgress(Math.min(1, pinchOutAccum / 42));
+        const p = 1 - Math.exp(-pinchOutAccum / 34);
+        setPinchOutProgress(p);
+        if (pinchOutAccum <= 0.5) resetPinchOut();
         return;
       }
-      pinchOutAccum = Math.min(60, pinchOutAccum + e.deltaY);
-      setPinchOutProgress(Math.min(1, pinchOutAccum / 42));
+      if (!pinchOutGeo()) {
+        const rect = measureSlotRect(cur.slot.id) ?? cur.sourceRect;
+        if (rect) {
+          setPinchOutGeo(computeSpatialFlip(rect, window.innerWidth, window.innerHeight, 14));
+        }
+      }
+      pinchOutAccum = Math.min(52, pinchOutAccum + e.deltaY);
+      const p = 1 - Math.exp(-pinchOutAccum / 34);
+      setPinchOutProgress(p);
       if (pinchOutTimer !== undefined) clearTimeout(pinchOutTimer);
-      pinchOutTimer = setTimeout(resetPinchOut, 260);
-      if (pinchOutAccum >= 42) {
-        resetPinchOut();
+      pinchOutTimer = setTimeout(resetPinchOut, 210);
+      if (pinchOutAccum >= 26) {
+        if (pinchOutTimer !== undefined) {
+          clearTimeout(pinchOutTimer);
+          pinchOutTimer = undefined;
+        }
+        pinchOutAccum = 0;
+        setPinchOutProgress(0);
+        setPinchOutGeo(undefined);
         exitImmersive();
       }
     };
     window.addEventListener('wheel', onWheel, { passive: false });
     return () => {
       clearIdleTimer();
+      clearMorphTimers();
       resetPinchOut();
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('pointermove', onPointerMove);
@@ -997,6 +1105,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
   const surfaceTone = createMemo<'dark' | 'light'>(() => probedTone() ?? defaultSurfaceTone());
 
   let rootEl: HTMLDivElement | undefined;
+  let canvasEl: HTMLDivElement | undefined;
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
   let probeSeq = 0;
 
@@ -1115,6 +1224,46 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     }
   };
 
+  const canvasStyle = createMemo<Record<string, string> | undefined>(() => {
+    const p = pinchOutProgress();
+    if (p > 0) {
+      const geo = pinchOutGeo();
+      if (geo) return formatSpatialFlipStyle(geo, p * 0.56);
+      return {
+        transform: `scale(${(1 - p * 0.08).toFixed(4)})`,
+        'clip-path': `inset(0px 0px 0px 0px round ${Math.round(p * 18)}px)`,
+      };
+    }
+    const phase = morphPhase();
+    const geo = morphGeo();
+    if (phase === 'pre-enter' && geo) {
+      return formatSpatialFlipStyle(geo, 1);
+    }
+    if (phase === 'entering') {
+      return {
+        transform: 'translate3d(0px, 0px, 0) scale(1)',
+        'clip-path': 'inset(0px 0px 0px 0px round 0px)',
+      };
+    }
+    if (phase === 'exiting' && geo) {
+      return formatSpatialFlipStyle(geo, 1);
+    }
+    return undefined;
+  });
+
+  const backdropOpacity = createMemo<number>(() => {
+    const p = pinchOutProgress();
+    if (p > 0) return Math.max(0.12, 1 - p * 0.72);
+    const phase = morphPhase();
+    if (phase === 'pre-enter' || phase === 'exiting') return 0;
+    return 1;
+  });
+
+  const hudMorphHidden = createMemo(() => {
+    const phase = morphPhase();
+    return phase === 'pre-enter' || phase === 'exiting' || pinchOutProgress() > 0.14;
+  });
+
   const handleCanvasInteract = () => {
     if (!hasPending()) {
       setImmersiveQuiet(true);
@@ -1135,23 +1284,36 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
               'is-flow': isFlowArtifact(),
               'is-hud-expanded': hud() !== 'collapsed',
               'is-surface-light': surfaceTone() === 'light',
+              'is-morph-pre-enter': morphPhase() === 'pre-enter',
+              'is-morph-entering': morphPhase() === 'entering',
+              'is-morph-exiting': morphPhase() === 'exiting',
+              'is-hud-morph-hidden': hudMorphHidden(),
             },
           ]}
           role="region"
           aria-label={`Immersive view: ${heading()}`}
           data-immersive-kind={activeSlot().kind}
         >
+          {/* Spatial backdrop scrim that fades cleanly to reveal the stage underneath during zoom */}
+          <div
+            class={['immersive-scrim', { 'is-pinching': pinchOutProgress() > 0 }]}
+            style={{ opacity: String(backdropOpacity()) }}
+            aria-hidden="true"
+          />
+
           {/* Layer 0: Full-Bleed Background Artifact */}
           <div
-            class={['immersive-canvas', { 'is-pinching-out': pinchOutProgress() > 0 }]}
-            style={
-              pinchOutProgress() > 0
-                ? {
-                    transform: `scale(${(1 - pinchOutProgress() * 0.06).toFixed(4)})`,
-                    'border-radius': `${Math.round(pinchOutProgress() * 18)}px`,
-                  }
-                : undefined
-            }
+            ref={(el) => (canvasEl = el)}
+            class={[
+              'immersive-canvas',
+              {
+                'is-pinching-out': pinchOutProgress() > 0,
+                'is-pre-enter': morphPhase() === 'pre-enter',
+                'is-entering': morphPhase() === 'entering',
+                'is-exiting': morphPhase() === 'exiting',
+              },
+            ]}
+            style={canvasStyle()}
             onPointerDown={handleCanvasInteract}
             onScroll={() => scheduleBackdropProbe(220)}
           >
@@ -1318,7 +1480,10 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                   disabled={restoring()}
                   title={`Undo last edit (v${art().revision} → previous)`}
                   aria-label={`Undo last edit on ${heading()}`}
-                  onClick={() => void undoImmersedArtifact()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void undoImmersedArtifact();
+                  }}
                 >
                   <UndoIcon size={12} />
                   <span>Undo v{art().revision}</span>
