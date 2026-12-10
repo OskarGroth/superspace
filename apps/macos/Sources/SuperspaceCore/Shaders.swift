@@ -14,8 +14,8 @@ import Foundation
 ///            (mode 1) True Multi-Pass Sky Smoke & Liquid Glass (real blurred framebuffer sampling + adaptive luminance clamping + Fresnel specular rim + subtle refractive edge dispersion + micro-dither)
 ///            (mode 2) Luminous Pearl Sky Orb (status-reactive volumetric sphere)
 /// - Pass 3C: `textFragment` — Subpixel-crisp Retina CoreText glyph atlas quad renderer.
-enum MetalShaderSource {
-    static let source: String = #"""
+public enum MetalShaderSource {
+    public static let source: String = #"""
 #include <metal_stdlib>
 using namespace metal;
 
@@ -75,7 +75,7 @@ struct UIInstance {
     float4 fillColor;       // rgba (base tint or solid color)
     float4 borderColor;     // rgba (rim/hairline color)
     float4 params0;         // x: radius, y: borderWidth, z: mode (0=solid, 1=skyGlass, 2=pearlOrb, 3=shadow), w: opacity
-    float4 params1;         // x: lightMode, y: glassStrength (smoke/clamp intensity), z: time, w: orbState (0=calm, 1=working, 2=waiting)
+    float4 params1;         // x: lightMode, y: glassStrength (mode 1) or audioLevel (mode 2), z: time, w: orbState (0=calm, 1=working, 2=waiting, 3=voiceRecording)
 };
 
 struct UIVertexOut {
@@ -761,6 +761,7 @@ fragment float4 uiSurfaceFragment(
 
         float t = in.params1.z;
         int orbState = int(round(in.params1.w));
+        float audioLevel = clamp(in.params1.y, 0.0, 1.0);
 
         // Reconstruct true unit-sphere surface normal for physical Fresnel & specular highlights
         float z = sqrt(max(0.0, 1.0 - dot(p, p)));
@@ -773,14 +774,20 @@ fragment float4 uiSurfaceFragment(
         float spec = pow(max(dot(n, halfVec), 0.0), 28.0);
         float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 2.6);
 
-        // Internal organic caustic wave (calm slow breath vs active working swirl vs warm needs-you pulse)
-        float swirlSpeed = (orbState == 1) ? 2.4 : ((orbState == 2) ? 1.5 : 0.65);
+        // Internal organic caustic wave (calm slow breath vs active working swirl vs warm needs-you pulse vs voice recording)
+        float swirlSpeed = (orbState == 3) ? (2.2 + audioLevel * 3.6) : ((orbState == 1) ? 2.4 : ((orbState == 2) ? 1.5 : 0.65));
         float caustic = 0.5 + 0.5 * sin(p.x * 3.8 + t * swirlSpeed + cos(p.y * 3.4 - t * swirlSpeed * 0.8));
 
         float3 coreCol;
         float3 midCol;
         float3 rimCol;
-        if (orbState == 2) {
+        if (orbState == 3) {
+            // Live Voice Recording — warm luminous coral-pearl reactive orb
+            float pulse = 0.88 + 0.12 * sin(t * 5.2) + audioLevel * 0.22;
+            coreCol = float3(1.00, 0.94, 0.90) * pulse;
+            midCol  = mix(float3(0.98, 0.44, 0.36), float3(1.00, 0.66, 0.48), clamp(caustic * 0.60 + audioLevel * 0.45, 0.0, 1.0));
+            rimCol  = float3(0.86, 0.24, 0.28);
+        } else if (orbState == 2) {
             // Waiting / Needs approval — luminous warm amber pearl
             float pulse = 0.88 + 0.12 * sin(t * 3.6);
             coreCol = float3(1.00, 0.96, 0.82) * pulse;
@@ -803,6 +810,13 @@ fragment float4 uiSurfaceFragment(
         col = mix(col, coreCol, smoothstep(0.45, 0.98, diff) * 0.82 + caustic * 0.14);
         col += float3(1.0, 0.99, 0.98) * spec * 0.78;
         col += mix(float3(0.88, 0.94, 1.0), coreCol, 0.4) * fresnel * 0.36;
+        if (orbState == 3) {
+            float ringRadius = 0.78 + audioLevel * 0.14 + 0.03 * sin(t * 6.4);
+            float ringWidth = 0.10 + audioLevel * 0.06;
+            float ringMask = exp(-pow((dist - ringRadius) / max(ringWidth, 0.02), 2.0));
+            float3 coralRing = mix(float3(1.00, 0.56, 0.44), float3(1.00, 0.90, 0.84), clamp(audioLevel * 0.8 + 0.2, 0.0, 1.0));
+            col += coralRing * ringMask * (0.34 + audioLevel * 0.56);
+        }
         return float4(clamp(col, 0.0, 1.0), orbMask * opacity);
     }
 

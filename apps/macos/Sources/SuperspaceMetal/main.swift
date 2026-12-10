@@ -2,6 +2,7 @@ import AppKit
 import Metal
 import Foundation
 import Darwin
+import SuperspaceCore
 
 // MARK: - CLI Configuration
 
@@ -15,11 +16,15 @@ struct LaunchConfig {
     var showHud: Bool = false
     var benchmarkMode: Bool = false
     var captureDir: String? = nil
+    var recordDemoDir: String? = nil
+    var scaleOverride: CGFloat? = nil
     var width: CGFloat = 1360
     var height: CGFloat = 860
 
     static func parse(_ args: [String]) -> LaunchConfig {
         var cfg = LaunchConfig()
+        var customWidth = false
+        var customHeight = false
         var i = 1
         while i < args.count {
             let a = args[i]
@@ -36,14 +41,34 @@ struct LaunchConfig {
                 cfg.benchmarkMode = true
             case "--capture-dir":
                 if i + 1 < args.count { cfg.captureDir = args[i + 1]; i += 1 }
+            case "--record-demo":
+                if i + 1 < args.count { cfg.recordDemoDir = args[i + 1]; i += 1 }
+            case "--scale":
+                if i + 1 < args.count, let v = Double(args[i + 1]), v >= 1.0 && v <= 3.0 {
+                    cfg.scaleOverride = CGFloat(v)
+                    i += 1
+                }
             case "--width":
-                if i + 1 < args.count, let v = Double(args[i + 1]) { cfg.width = CGFloat(v); i += 1 }
+                if i + 1 < args.count, let v = Double(args[i + 1]) {
+                    cfg.width = CGFloat(v)
+                    customWidth = true
+                    i += 1
+                }
             case "--height":
-                if i + 1 < args.count, let v = Double(args[i + 1]) { cfg.height = CGFloat(v); i += 1 }
+                if i + 1 < args.count, let v = Double(args[i + 1]) {
+                    cfg.height = CGFloat(v)
+                    customHeight = true
+                    i += 1
+                }
             default:
                 break
             }
             i += 1
+        }
+        // Default `--record-demo` to 1280×800 (16:10) unless caller specifies explicit dimensions
+        if cfg.recordDemoDir != nil {
+            if !customWidth { cfg.width = 1280 }
+            if !customHeight { cfg.height = 800 }
         }
         return cfg
     }
@@ -100,6 +125,11 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 self?.coldStartupMs = ms
             }
 
+            if let scaleOverride = config.scaleOverride {
+                mView.backingScaleOverride = scaleOverride
+                mView.metalLayer.contentsScale = scaleOverride
+            }
+
             if config.benchmarkMode {
                 mView.inHarnessMode = true
                 mView.suppressOverlayComposer = true
@@ -108,6 +138,11 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 mView.inHarnessMode = true
                 mView.suppressOverlayComposer = true
                 configureCaptureHarness(view: mView, state: wsState, captureDir: capDir)
+            } else if let demoDir = config.recordDemoDir {
+                mView.inHarnessMode = true
+                mView.suppressOverlayComposer = true
+                mView.isRecordingDemo = true
+                configureRecordDemoHarness(view: mView, state: wsState, framesDir: demoDir)
             }
 
             self.window = win
@@ -115,7 +150,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
 
             // Show window cleanly; orderFrontRegardless ensures real WindowServer presentation timing in harnesses
             win.makeKeyAndOrderFront(nil)
-            if !config.benchmarkMode && config.captureDir == nil {
+            if !config.benchmarkMode && config.captureDir == nil && config.recordDemoDir == nil {
                 NSApp.activate(ignoringOtherApps: true)
             } else {
                 win.orderFrontRegardless()
@@ -230,7 +265,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 let activePresented = state.recentPresentedIntervalsMs.sorted()
                 let activeGpus = state.recentGpuTimesMs.sorted()
                 let memAsleep = currentProcessMemoryMB()
-                let osrAsleepDuringPhase1 = !v.renderer.osrBridge.isRunning
+                let osrAsleepDuringPhase1 = !v.osrBridge.isRunning
 
                 // Transition cleanly into calm settled split state and enable real 0Hz idle suspension
                 state.companionSlots = [.diffs, .surface]
@@ -264,7 +299,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     let phase2Start = CFAbsoluteTimeGetCurrent()
                     func pollOSRWake() {
                         let elapsed = CFAbsoluteTimeGetCurrent() - phase2Start
-                        let osrFrames = v.renderer.osrBridge.frameCount
+                        let osrFrames = v.osrBridge.frameCount
                         if osrFrames > 0 || elapsed >= 4.0 {
                             // Toggle `.web` off and clean up
                             state.setPrimarySlot(.surface)
@@ -412,7 +447,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                             "\u{1B}[32m✓ Build complete (0 warnings · 120Hz Metal ready)\u{1B}[0m\r\n" +
                             "\r\n" +
                             "\u{1B}[1;36m❯\u{1B}[0m "
-                        v.renderer.terminalPTY.feedRemoteOutput(Data(sampleANSI.utf8))
+                        v.terminalPTY.feedRemoteOutput(Data(sampleANSI.utf8))
                         state.terminalFocused = true
                     }
                     readyFrame = frame
@@ -527,7 +562,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 state.skyCardsSpring.snap(to: 1.0)
                 state.deckFanSpring.snap(to: 0.0)
                 v.syncOSRLifecycle()
-                v.renderer.osrBridge.updateViewportSize(
+                v.osrBridge.updateViewportSize(
                     widthPt: Int(v.bounds.width.rounded()),
                     heightPt: Int(v.bounds.height.rounded()),
                     immediate: true
@@ -537,7 +572,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
 
             // Wait dynamically for live Chromium IOSurface frame before snapping shot 4 (up to 4s)
             if osrStartedForShot4 && shot4ReadyFrame < 0 {
-                if v.renderer.osrBridge.frameCount >= 2 || (rel > 52 && waited > 8.5) {
+                if v.osrBridge.frameCount >= 2 || (rel > 52 && waited > 8.5) {
                     shot4ReadyFrame = frame
                 }
                 return nil
@@ -606,7 +641,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
 
                 case 36:
                     v.renderer.commandPalette.close()
-                    print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.renderer.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount), cached_glyphs=\(v.renderer.atlas.cachedGlyphCount))")
+                    print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount), cached_glyphs=\(v.renderer.atlas.cachedGlyphCount))")
                     DispatchQueue.main.async {
                         NSApp.terminate(nil)
                     }
@@ -618,6 +653,283 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             }
 
             return nil
+        }
+    }
+
+    // MARK: - 60fps Real-Time Demo Recorder (`--record-demo <framesDir>`, 540 frames = 9.0s)
+
+    private func configureRecordDemoHarness(view: MetalWorkspaceView, state: WorkspaceState, framesDir: String) {
+        try? FileManager.default.createDirectory(atPath: framesDir, withIntermediateDirectories: true)
+        state.showHud = false
+        state.companionSlots = [.diffs, .terminal]
+        state.activeFullscreenSlotIndex = 0
+        state.sceneMode = .nativeSurface
+        state.setLightMode(false, immediate: true)
+        state.setFullscreen(false, immediate: true)
+
+        let totalDemoFrames = 540
+        let startWall = CFAbsoluteTimeGetCurrent()
+        var isReady = false
+        var terminalSeeded = false
+        var initialCleanSessionId: String? = nil
+
+        var demoFrame = 0
+        var osrWarmStarted = false
+        var osrWarmStartWall: CFAbsoluteTime = 0
+        var osrWarmed = false
+
+        var archiveSwitchStarted = false
+        var archiveSwitchStartWall: CFAbsoluteTime = 0
+        var archiveReady = false
+        var archiveTargetId: String? = nil
+
+        var cleanReturnStarted = false
+        var cleanReturnStartWall: CFAbsoluteTime = 0
+        var cleanReturnReady = false
+
+        var finished = false
+
+        view.onTick = { [weak self] v, _ in
+            guard let self, !finished else { return nil }
+            let nowWall = CFAbsoluteTimeGetCurrent()
+
+            // 0. Wait cleanly for live synthetic demo host data before Frame 0
+            if !isReady {
+                let waited = nowWall - startWall
+                let hasLiveData = (state.connected && !state.sessions.isEmpty && !state.entries.isEmpty) || waited > 2.8
+                if !hasLiveData { return nil }
+
+                if !state.connected || state.sessions.isEmpty {
+                    state.populateOfflineFallbackIfEmpty()
+                }
+                if state.sessionChanges == nil || (state.sessionChanges?.files.isEmpty ?? true) {
+                    state.sessionChanges = WorkspaceState.offlineSyntheticChanges
+                    state.selectedDiffFilePath = WorkspaceState.offlineSyntheticChanges.files.first?.path
+                }
+                initialCleanSessionId = state.activeSessionId
+                    ?? state.sessions.first(where: { $0.pendingCount == 0 && !$0.title.localizedCaseInsensitiveContains("Archive old orders") })?.id
+                    ?? state.sessions.first?.id
+
+                if !terminalSeeded {
+                    terminalSeeded = true
+                    let sampleANSI =
+                        "\u{1B}[38;2;130;178;236msuper@macbook\u{1B}[0m \u{1B}[38;2;132;214;170m~/superspace\u{1B}[0m \u{1B}[90m(feat/macos-native-flagship)\u{1B}[0m\r\n" +
+                        "\u{1B}[1;36m❯\u{1B}[0m git status -sb\r\n" +
+                        "\u{1B}[32m## feat/macos-native-flagship\u{1B}[0m\r\n" +
+                        " \u{1B}[33mM\u{1B}[0m apps/macos/Sources/SuperspaceMetal/AppWindow.swift\r\n" +
+                        " \u{1B}[32mA\u{1B}[0m apps/macos/Sources/SuperspaceCore/MetalRenderer.swift\r\n" +
+                        " \u{1B}[32mA\u{1B}[0m apps/macos/Sources/SuperspaceMetal/VoiceRecorder.swift\r\n" +
+                        "\r\n" +
+                        "\u{1B}[1;36m❯\u{1B}[0m ./apps/macos/build.sh\r\n" +
+                        "\u{1B}[90m[1/3]\u{1B}[0m Compiling SuperspaceCore + superspace-metal...\r\n" +
+                        "\u{1B}[90m[2/3]\u{1B}[0m Precompiling Shaders.metallib (120Hz MSL)...\r\n" +
+                        "\u{1B}[90m[3/3]\u{1B}[0m Building iosurface_sender.node...\r\n" +
+                        "\u{1B}[32m✓ Build complete (0 warnings · 120Hz Metal ready)\u{1B}[0m\r\n" +
+                        "\r\n" +
+                        "\u{1B}[1;36m❯\u{1B}[0m "
+                    v.terminalPTY.feedRemoteOutput(Data(sampleANSI.utf8))
+                }
+
+                state.companionSlots = [.diffs, .terminal]
+                state.activeFullscreenSlotIndex = 0
+                state.sceneMode = .nativeSurface
+                state.terminalFocused = true
+                state.setLightMode(false, immediate: true)
+                state.setFullscreen(false, immediate: true)
+                state.elapsedTime = 1.0
+                isReady = true
+            }
+
+            // Pause frame counter at boundary 85 until Chromium OSR delivers live GPU IOSurface frames
+            if demoFrame == 85 && !osrWarmed {
+                if !osrWarmStarted {
+                    osrWarmStarted = true
+                    osrWarmStartWall = nowWall
+                    state.terminalFocused = false
+                    state.companionSlots = [.diffs, .web]
+                    state.activeFullscreenSlotIndex = 1
+                    state.sceneMode = .webOSR
+                    v.syncOSRLifecycle()
+                    v.osrBridge.updateViewportSize(
+                        widthPt: Int(v.bounds.width.rounded()),
+                        heightPt: Int(v.bounds.height.rounded()),
+                        immediate: true
+                    )
+                    return nil
+                }
+                if v.osrBridge.frameCount >= 2 || (nowWall - osrWarmStartWall) >= 4.0 {
+                    osrWarmed = true
+                } else {
+                    return nil
+                }
+            }
+
+            // Pause briefly at boundary 335 so live `Archive old orders` session & approval card stream cleanly
+            if demoFrame == 335 && !archiveReady {
+                if !archiveSwitchStarted {
+                    archiveSwitchStarted = true
+                    archiveSwitchStartWall = nowWall
+                    v.renderer.commandPalette.close()
+                    state.companionSlots = [.diffs]
+                    state.activeFullscreenSlotIndex = 0
+                    state.sceneMode = .nativeSurface
+                    v.syncOSRLifecycle()
+                    let approvalSession = state.sessions.first(where: { $0.title.localizedCaseInsensitiveContains("Archive old orders") })
+                        ?? state.sessions.first(where: { $0.pendingCount > 0 || $0.status == "waiting" })
+                    archiveTargetId = approvalSession?.id
+                    if let sid = archiveTargetId {
+                        self.client?.selectSession(sid)
+                    }
+                    return nil
+                }
+                let switched = (archiveTargetId == nil || state.activeSessionId == archiveTargetId) && !state.pendingRequests.isEmpty
+                if switched || (nowWall - archiveSwitchStartWall) >= 0.45 {
+                    if state.pendingRequests.isEmpty {
+                        state.pendingRequests = [
+                            PendingRequestModel(
+                                requestId: "demo-req-archive",
+                                kind: "permission",
+                                toolName: "Bash",
+                                title: "Archive orders older than 2024",
+                                description: "Runs the database archival script with explicit review.",
+                                blockedPath: nil,
+                                decisionReason: "Shell execution requires explicit approval",
+                                defaultToNo: true,
+                                suppressAlwaysAllowRule: true,
+                                canCancelTurn: true,
+                                ended: false,
+                                revision: "demo-rev-1",
+                                plan: nil,
+                                sessionRule: nil,
+                                alwaysRule: nil,
+                                inputSummary: "node scripts/archive-orders.mjs --before 2024-01-01 --apply",
+                                questions: []
+                            )
+                        ]
+                        state.livePendingCount = 1
+                    }
+                    if state.sessionChanges == nil || (state.sessionChanges?.files.isEmpty ?? true) {
+                        state.sessionChanges = WorkspaceState.offlineSyntheticChanges
+                        state.selectedDiffFilePath = WorkspaceState.offlineSyntheticChanges.files.first?.path
+                    }
+                    archiveReady = true
+                } else {
+                    return nil
+                }
+            }
+
+            // Pause briefly at boundary 435 when returning to clean session + Tier-1 Native Surface
+            if demoFrame == 435 && !cleanReturnReady {
+                if !cleanReturnStarted {
+                    cleanReturnStarted = true
+                    cleanReturnStartWall = nowWall
+                    state.voiceRecording = false
+                    state.voiceAudioLevel = 0
+                    state.composerStatusNote = nil
+                    state.pendingRequests = []
+                    state.livePendingCount = 0
+                    if let cleanId = initialCleanSessionId {
+                        self.client?.selectSession(cleanId)
+                    }
+                    state.companionSlots = [.diffs, .surface]
+                    state.activeFullscreenSlotIndex = 0
+                    state.sceneMode = .nativeSurface
+                    if !state.spaceArtifacts.contains(where: { $0.id == WorkspaceState.defaultNativeSurface.id }) {
+                        state.spaceArtifacts.insert(WorkspaceState.defaultNativeSurface, at: 0)
+                    }
+                    state.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                    if state.sessionChanges == nil || (state.sessionChanges?.files.isEmpty ?? true) {
+                        state.sessionChanges = WorkspaceState.offlineSyntheticChanges
+                        state.selectedDiffFilePath = WorkspaceState.offlineSyntheticChanges.files.first?.path
+                    }
+                    return nil
+                }
+                let restored = (initialCleanSessionId == nil || state.activeSessionId == initialCleanSessionId)
+                if restored || (nowWall - cleanReturnStartWall) >= 0.35 {
+                    state.pendingRequests = []
+                    state.livePendingCount = 0
+                    cleanReturnReady = true
+                } else {
+                    return nil
+                }
+            }
+
+            // === Choreographed 9.0-second (540 frames @ 60fps) Metal Flagship Walkthrough ===
+            switch demoFrame {
+            // Segment 1 (0–84, 1.4s): Split multi-slot open-canvas stage + expandable tool pill drawer
+            case 35:
+                if let toolEntry = state.entries.last(where: { $0.kind == "tool" }) ?? state.entries.first(where: { $0.kind == "tool" }) {
+                    if (state.toolOutputsById[toolEntry.id] ?? "").isEmpty {
+                        state.toolOutputsById[toolEntry.id] =
+                            "✓ Checked 4 modified files across checkout flow\n" +
+                            "  - Added submission guard in CheckoutForm.tsx (line 48)\n" +
+                            "  - Verified idempotency key header on POST /api/orders\n" +
+                            "  - 12 / 12 unit tests passing (0 regressions)"
+                    }
+                    state.expandedToolIds.insert(toolEntry.id)
+                }
+
+            // Segment 2 (85–244, 2.7s): Live Chromium IOSurface Preview + spring pinch-to-fullscreen + Wallet Deck fan
+            case 95:
+                state.activeFullscreenSlotIndex = 1
+                state.skyCardsVisible = true
+                state.skyCardsSpring.animate(to: 1.0)
+                state.expansionSpring.animate(to: 1.0, impulseVelocity: 1.8)
+
+            case 175:
+                if !state.skyDeckFanned {
+                    state.toggleDeckFan()
+                }
+
+            // Segment 3 (245–334, 1.5s): Smooth spring pinch back to split + Liquid Glass `⌘K` Command Palette
+            case 245:
+                state.skyDeckFanned = false
+                state.deckFanSpring.animate(to: 0.0)
+                state.expansionSpring.animate(to: 0.0)
+
+            case 280:
+                v.renderer.commandPalette.open(state: state)
+
+            case 292:
+                v.renderer.commandPalette.updateQuery("d", state: state)
+            case 296:
+                v.renderer.commandPalette.updateQuery("di", state: state)
+            case 300:
+                v.renderer.commandPalette.updateQuery("dif", state: state)
+            case 304:
+                v.renderer.commandPalette.updateQuery("diff", state: state)
+            case 315:
+                v.renderer.commandPalette.moveSelection(delta: 1)
+            case 325:
+                v.renderer.commandPalette.moveSelection(delta: 1)
+
+            // Segment 4 (335–434, 1.7s): Floating Liquid Glass Approval Card + Live Voice Pearl Orb pulse
+            case 385...434:
+                state.voiceRecording = true
+                let t = Double(demoFrame - 385) / 60.0
+                let wave = 0.28 + 0.56 * abs(sin(t * 7.8)) * (0.68 + 0.32 * sin(t * 19.5))
+                state.voiceAudioLevel = Float(min(1.0, max(0.08, wave)))
+
+            // Segment 5 (435–539, 1.75s): Tier-1 Native Surface + smooth Dark Obsidian → Nordic Daylight morph
+            case 465:
+                state.setLightMode(true)
+
+            default:
+                break
+            }
+
+            if demoFrame >= totalDemoFrames {
+                finished = true
+                print("Recorded \(demoFrame) real-time 60fps demo frames to \(framesDir) (window=\(Int(v.bounds.width))x\(Int(v.bounds.height)), scale=\(v.backingScaleOverride ?? v.window?.backingScaleFactor ?? 2.0), osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount))")
+                DispatchQueue.main.async {
+                    NSApp.terminate(nil)
+                }
+                return nil
+            }
+
+            let outPath = String(format: "%@/frame_%04d.png", framesDir, demoFrame)
+            demoFrame += 1
+            return outPath
         }
     }
 }

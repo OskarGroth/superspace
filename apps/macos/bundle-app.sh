@@ -174,6 +174,8 @@ ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Superspace Metal uses your microphone for local-first voice dictation transcribed strictly on your own Superspace host.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>

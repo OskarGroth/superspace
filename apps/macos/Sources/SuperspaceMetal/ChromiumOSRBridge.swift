@@ -3,6 +3,7 @@ import Metal
 import IOSurface
 import Darwin
 import CMachIOSurface
+import SuperspaceCore
 
 /// Zero-copy Chromium GPU `IOSurface` -> Metal `MTLTexture` bridge.
 ///
@@ -12,7 +13,7 @@ import CMachIOSurface
 /// Mach port (`IOSurfaceCreateMachPort`) over a 128-bit authenticated Mach channel, and lets
 /// Metal bind it directly via `device.makeTexture(descriptor:iosurface:plane: 0)` with zero
 /// CPU pixel readback.
-final class ChromiumOSRBridge: @unchecked Sendable {
+final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
 

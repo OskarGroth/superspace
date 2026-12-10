@@ -1,6 +1,7 @@
 import Foundation
+import CoreGraphics
 
-enum ArtifactSceneMode: Int, CaseIterable {
+public enum ArtifactSceneMode: Int, CaseIterable, Sendable {
     case vivid = 0
     case white = 1
     case dark = 2
@@ -8,7 +9,7 @@ enum ArtifactSceneMode: Int, CaseIterable {
     case webOSR = 4
     case nativeSurface = 5
 
-    var label: String {
+    public var label: String {
         switch self {
         case .vivid: return "Vivid Prism"
         case .white: return "Stark White"
@@ -19,7 +20,7 @@ enum ArtifactSceneMode: Int, CaseIterable {
         }
     }
 
-    var shortLabel: String {
+    public var shortLabel: String {
         switch self {
         case .vivid: return "Vivid"
         case .white: return "White"
@@ -31,7 +32,7 @@ enum ArtifactSceneMode: Int, CaseIterable {
     }
 
     /// True if this mode continuously animates a procedural GPU shader every frame.
-    var isContinuouslyAnimatedShader: Bool {
+    public var isContinuouslyAnimatedShader: Bool {
         switch self {
         case .vivid, .white, .dark, .quad: return true
         case .webOSR, .nativeSurface: return false
@@ -41,14 +42,14 @@ enum ArtifactSceneMode: Int, CaseIterable {
 
 // MARK: - Multi-Slot Living Canvas
 
-enum CompanionSlotKind: String, CaseIterable, Equatable {
+public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     case diffs
     case terminal
     case surface
     case web
     case shader
 
-    var label: String {
+    public var label: String {
         switch self {
         case .diffs: return "Changes"
         case .terminal: return "Terminal"
@@ -58,7 +59,7 @@ enum CompanionSlotKind: String, CaseIterable, Equatable {
         }
     }
 
-    var shortLabel: String {
+    public var shortLabel: String {
         switch self {
         case .diffs: return "Changes"
         case .terminal: return "Terminal"
@@ -71,39 +72,51 @@ enum CompanionSlotKind: String, CaseIterable, Equatable {
 
 // MARK: - Pending Approval / Question / Plan Models (Matches shared/types.ts PendingRequest)
 
-struct PendingQuestionOption: Equatable {
-    let label: String
-    let description: String?
+public struct PendingQuestionOption: Equatable, Sendable {
+    public let label: String
+    public let description: String?
+
+    public init(label: String, description: String?) {
+        self.label = label
+        self.description = description
+    }
 }
 
-struct PendingQuestion: Equatable {
-    let question: String
-    let header: String?
-    let multiSelect: Bool
-    let options: [PendingQuestionOption]
+public struct PendingQuestion: Equatable, Sendable {
+    public let question: String
+    public let header: String?
+    public let multiSelect: Bool
+    public let options: [PendingQuestionOption]
+
+    public init(question: String, header: String?, multiSelect: Bool, options: [PendingQuestionOption]) {
+        self.question = question
+        self.header = header
+        self.multiSelect = multiSelect
+        self.options = options
+    }
 }
 
-struct PendingRequestModel: Identifiable, Equatable {
-    let id: String
-    let requestId: String
-    let kind: String // "permission", "question", "plan"
-    let toolName: String
-    let title: String?
-    let description: String?
-    let blockedPath: String?
-    let decisionReason: String?
-    let defaultToNo: Bool
-    let suppressAlwaysAllowRule: Bool
-    let canCancelTurn: Bool
-    let ended: Bool
-    let revision: String?
-    let plan: String?
-    let sessionRule: String?
-    let alwaysRule: String?
-    let inputSummary: String
-    let questions: [PendingQuestion]
+public struct PendingRequestModel: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let requestId: String
+    public let kind: String // "permission", "question", "plan"
+    public let toolName: String
+    public let title: String?
+    public let description: String?
+    public let blockedPath: String?
+    public let decisionReason: String?
+    public let defaultToNo: Bool
+    public let suppressAlwaysAllowRule: Bool
+    public let canCancelTurn: Bool
+    public let ended: Bool
+    public let revision: String?
+    public let plan: String?
+    public let sessionRule: String?
+    public let alwaysRule: String?
+    public let inputSummary: String
+    public let questions: [PendingQuestion]
 
-    init(
+    public init(
         id: String? = nil,
         requestId: String,
         kind: String,
@@ -146,95 +159,177 @@ struct PendingRequestModel: Identifiable, Equatable {
 
 // MARK: - Git Diff / Changes Models (Matches GET /api/sessions/:id/changes)
 
-struct DiffHunkModel: Equatable {
-    let oldStart: Int
-    let oldLines: Int
-    let newStart: Int
-    let newLines: Int
-    let lines: [String]
+public struct DiffHunkModel: Equatable, Sendable {
+    public let oldStart: Int
+    public let oldLines: Int
+    public let newStart: Int
+    public let newLines: Int
+    public let lines: [String]
+
+    public init(oldStart: Int, oldLines: Int, newStart: Int, newLines: Int, lines: [String]) {
+        self.oldStart = oldStart
+        self.oldLines = oldLines
+        self.newStart = newStart
+        self.newLines = newLines
+        self.lines = lines
+    }
 }
 
-struct ChangedFileModel: Identifiable, Equatable {
-    var id: String { path }
-    let path: String
-    let oldPath: String?
-    let status: String
-    let hunks: [DiffHunkModel]
-    let added: Int
-    let removed: Int
-    let binary: Bool
-    let tier: String?
+public struct ChangedFileModel: Identifiable, Equatable, Sendable {
+    public var id: String { path }
+    public let path: String
+    public let oldPath: String?
+    public let status: String
+    public let hunks: [DiffHunkModel]
+    public let added: Int
+    public let removed: Int
+    public let binary: Bool
+    public let tier: String?
+
+    public init(path: String, oldPath: String?, status: String, hunks: [DiffHunkModel], added: Int, removed: Int, binary: Bool, tier: String?) {
+        self.path = path
+        self.oldPath = oldPath
+        self.status = status
+        self.hunks = hunks
+        self.added = added
+        self.removed = removed
+        self.binary = binary
+        self.tier = tier
+    }
 }
 
-struct SessionChangesModel: Equatable {
-    let git: Bool
-    let branch: String?
-    let files: [ChangedFileModel]
-    let note: String?
+public struct SessionChangesModel: Equatable, Sendable {
+    public let git: Bool
+    public let branch: String?
+    public let files: [ChangedFileModel]
+    public let note: String?
+
+    public init(git: Bool, branch: String?, files: [ChangedFileModel], note: String?) {
+        self.git = git
+        self.branch = branch
+        self.files = files
+        self.note = note
+    }
 }
 
 // MARK: - Live Preview & Session Options Models
 
-struct DetectedPortModel: Identifiable, Equatable {
-    var id: Int { port }
-    let port: Int
-    let command: String
-    let sessionTitle: String?
+public struct DetectedPortModel: Identifiable, Equatable, Sendable {
+    public var id: Int { port }
+    public let port: Int
+    public let command: String
+    public let sessionTitle: String?
+
+    public init(port: Int, command: String, sessionTitle: String?) {
+        self.port = port
+        self.command = command
+        self.sessionTitle = sessionTitle
+    }
 }
 
-struct PreviewStatusModel: Equatable {
-    let enabled: Bool
-    let activePort: Int?
-    let origin: String?
-    let ports: [DetectedPortModel]
+public struct PreviewStatusModel: Equatable, Sendable {
+    public let enabled: Bool
+    public let activePort: Int?
+    public let origin: String?
+    public let ports: [DetectedPortModel]
+
+    public init(enabled: Bool, activePort: Int?, origin: String?, ports: [DetectedPortModel]) {
+        self.enabled = enabled
+        self.activePort = activePort
+        self.origin = origin
+        self.ports = ports
+    }
 }
 
-struct BackendOptionModel: Identifiable, Equatable {
-    let id: String
-    let ready: Bool
-    let reason: String?
+public struct BackendOptionModel: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let ready: Bool
+    public let reason: String?
+
+    public init(id: String, ready: Bool, reason: String?) {
+        self.id = id
+        self.ready = ready
+        self.reason = reason
+    }
 }
 
-struct StartOptionsModel: Equatable {
-    let folders: [String]
-    let backends: [BackendOptionModel]
+public struct StartOptionsModel: Equatable, Sendable {
+    public let folders: [String]
+    public let backends: [BackendOptionModel]
+
+    public init(folders: [String], backends: [BackendOptionModel]) {
+        self.folders = folders
+        self.backends = backends
+    }
 }
 
 // MARK: - Tier-1 Native Surface Artifact Schema (Matches shared/types.ts)
 
-struct NativeSurfaceMetric: Equatable {
-    let label: String
-    let value: String
-    let delta: String?
-    let tone: String
+public struct NativeSurfaceMetric: Equatable, Sendable {
+    public let label: String
+    public let value: String
+    public let delta: String?
+    public let tone: String
+
+    public init(label: String, value: String, delta: String?, tone: String) {
+        self.label = label
+        self.value = value
+        self.delta = delta
+        self.tone = tone
+    }
 }
 
-struct NativeSurfaceBar: Equatable {
-    let label: String
-    let value: Double
-    let maxVal: Double
-    let display: String
-    let tone: String
+public struct NativeSurfaceBar: Equatable, Sendable {
+    public let label: String
+    public let value: Double
+    public let maxVal: Double
+    public let display: String
+    public let tone: String
+
+    public init(label: String, value: Double, maxVal: Double, display: String, tone: String) {
+        self.label = label
+        self.value = value
+        self.maxVal = maxVal
+        self.display = display
+        self.tone = tone
+    }
 }
 
-struct NativeSurfaceStep: Equatable {
-    let title: String
-    let detail: String?
-    let status: String // done, active, pending, blocked
+public struct NativeSurfaceStep: Equatable, Sendable {
+    public let title: String
+    public let detail: String?
+    public let status: String // done, active, pending, blocked
+
+    public init(title: String, detail: String?, status: String) {
+        self.title = title
+        self.detail = detail
+        self.status = status
+    }
 }
 
-struct NativeSurfaceKv: Equatable {
-    let key: String
-    let value: String
-    let mono: Bool
+public struct NativeSurfaceKv: Equatable, Sendable {
+    public let key: String
+    public let value: String
+    public let mono: Bool
+
+    public init(key: String, value: String, mono: Bool) {
+        self.key = key
+        self.value = value
+        self.mono = mono
+    }
 }
 
-struct NativeSurfaceCompareRow: Equatable {
-    let label: String
-    let cells: [String]
+public struct NativeSurfaceCompareRow: Equatable, Sendable {
+    public let label: String
+    public let cells: [String]
+
+    public init(label: String, cells: [String]) {
+        self.label = label
+        self.cells = cells
+    }
 }
 
-enum NativeSurfaceBlock: Equatable {
+public enum NativeSurfaceBlock: Equatable, Sendable {
     case metrics(title: String?, items: [NativeSurfaceMetric])
     case bars(title: String?, items: [NativeSurfaceBar])
     case steps(title: String?, items: [NativeSurfaceStep])
@@ -244,7 +339,7 @@ enum NativeSurfaceBlock: Equatable {
     case code(title: String?, language: String, lines: [String])
     case actions(title: String?, items: [(label: String, action: String, tone: String)])
 
-    static func == (lhs: NativeSurfaceBlock, rhs: NativeSurfaceBlock) -> Bool {
+    public static func == (lhs: NativeSurfaceBlock, rhs: NativeSurfaceBlock) -> Bool {
         switch (lhs, rhs) {
         case let (.metrics(t1, i1), .metrics(t2, i2)):
             return t1 == t2 && i1 == i2
@@ -271,35 +366,50 @@ enum NativeSurfaceBlock: Equatable {
     }
 }
 
-struct NativeSurfacePayload: Equatable {
-    let subtitle: String?
-    let blocks: [NativeSurfaceBlock]
+public struct NativeSurfacePayload: Equatable, Sendable {
+    public let subtitle: String?
+    public let blocks: [NativeSurfaceBlock]
+
+    public init(subtitle: String?, blocks: [NativeSurfaceBlock]) {
+        self.subtitle = subtitle
+        self.blocks = blocks
+    }
 }
 
-struct SpaceArtifact: Identifiable, Equatable {
-    let id: String
-    let kind: String // "surface", "document", "visual", "preview", "decision", "diff"
-    let title: String
-    let content: String
-    let sessionId: String?
-    let updatedAt: Double
-    let surfacePayload: NativeSurfacePayload?
+public struct SpaceArtifact: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let kind: String // "surface", "document", "visual", "preview", "decision", "diff"
+    public let title: String
+    public let content: String
+    public let sessionId: String?
+    public let updatedAt: Double
+    public let surfacePayload: NativeSurfacePayload?
+
+    public init(id: String, kind: String, title: String, content: String, sessionId: String?, updatedAt: Double, surfacePayload: NativeSurfacePayload?) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.content = content
+        self.sessionId = sessionId
+        self.updatedAt = updatedAt
+        self.surfacePayload = surfacePayload
+    }
 }
 
-struct SessionItem: Identifiable, Equatable {
-    let id: String
-    let title: String
-    let projectName: String
-    let cwd: String
-    let backend: String      // "claude", "codex", "antigravity"
-    let status: String       // "working", "waiting", "idle", "not-running"
-    let attention: String?
-    let outcome: String?
-    let glance: String?
-    let lastActivity: Double
-    let pendingCount: Int
+public struct SessionItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let projectName: String
+    public let cwd: String
+    public let backend: String      // "claude", "codex", "antigravity"
+    public let status: String       // "working", "waiting", "idle", "not-running"
+    public let attention: String?
+    public let outcome: String?
+    public let glance: String?
+    public let lastActivity: Double
+    public let pendingCount: Int
 
-    init(
+    public init(
         id: String,
         title: String,
         projectName: String,
@@ -325,7 +435,7 @@ struct SessionItem: Identifiable, Equatable {
         self.pendingCount = pendingCount
     }
 
-    var backendBadge: String {
+    public var backendBadge: String {
         switch backend {
         case "codex": return "Codex"
         case "antigravity": return "Gemini"
@@ -334,24 +444,42 @@ struct SessionItem: Identifiable, Equatable {
     }
 }
 
-struct ChatEntry: Identifiable, Equatable {
-    let id: String
-    let kind: String // "user", "assistant", "tool", "thinking", "notice"
-    let text: String
-    let toolName: String?
-    let isError: Bool
+public struct ChatEntry: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let kind: String // "user", "assistant", "tool", "thinking", "notice"
+    public let text: String
+    public let toolName: String?
+    public let isError: Bool
+    public let toolUseId: String?
+
+    public init(id: String, kind: String, text: String, toolName: String?, isError: Bool, toolUseId: String? = nil) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+        self.toolName = toolName
+        self.isError = isError
+        self.toolUseId = toolUseId
+    }
 }
 
-struct SkyTurnCardModel: Equatable {
-    let id: String
-    let prompt: String
-    let reply: String
-    let tools: [String]
-    let streaming: Bool
+public struct SkyTurnCardModel: Equatable, Sendable {
+    public let id: String
+    public let prompt: String
+    public let reply: String
+    public let tools: [String]
+    public let streaming: Bool
+
+    public init(id: String, prompt: String, reply: String, tools: [String], streaming: Bool) {
+        self.id = id
+        self.prompt = prompt
+        self.reply = reply
+        self.tools = tools
+        self.streaming = streaming
+    }
 }
 
 /// Hit-testable interactive UI regions emitted by the Metal layout pass each frame.
-enum HitAction {
+public enum HitAction {
     case selectSession(String)
     case selectArtifact(String)
     case focusComposer
@@ -383,137 +511,159 @@ enum HitAction {
     case copyText(String)
     case openURL(String)
     case executePaletteItem(PaletteAction)
+
+    // Flagship UX hooks: Expandable tools, Voice Orb, Settings Sheet, OSR shutdown & Column Splitters
+    case toggleToolExpand(String)
+    case toggleVoice
+    case toggleSettings
+    case closeSettings
+    case shutdownOSR
+    case startResizeDivider(String)
 }
 
-struct HitRegion {
-    let rectPt: CGRect // top-left origin in points
-    let action: HitAction
+public struct HitRegion {
+    public let rectPt: CGRect // top-left origin in points
+    public let action: HitAction
+
+    public init(rectPt: CGRect, action: HitAction) {
+        self.rectPt = rectPt
+        self.action = action
+    }
 }
 
 /// Complete reactive state for the 120Hz native Metal workspace.
-final class WorkspaceState: @unchecked Sendable {
+public final class WorkspaceState: @unchecked Sendable {
     // Connection & data
-    var hostURL: URL
-    var connected: Bool = false
-    var paired: Bool = false
-    var statusLabel: String = "Connecting…"
-    var needsPairing: Bool = false
+    public var hostURL: URL
+    public var connected: Bool = false
+    public var paired: Bool = false
+    public var statusLabel: String = "Connecting…"
+    public var needsPairing: Bool = false
 
-    var sessions: [SessionItem] = []
-    var activeSessionId: String? = nil
-    var activeSessionCwd: String? = nil
-    var currentStreamId: String? = nil
-    var earlierCursor: String? = nil
-    var loadingEarlier: Bool = false
-    var entries: [ChatEntry] = []
-    var livePartialText: String? = nil
-    var livePhase: String = "idle"
-    var livePendingCount: Int = 0
-    var activeToolNames: [String] = []
+    public var sessions: [SessionItem] = []
+    public var activeSessionId: String? = nil
+    public var activeSessionCwd: String? = nil
+    public var currentStreamId: String? = nil
+    public var earlierCursor: String? = nil
+    public var loadingEarlier: Bool = false
+    public var entries: [ChatEntry] = []
+    public var livePartialText: String? = nil
+    public var livePhase: String = "idle"
+    public var livePendingCount: Int = 0
+    public var activeToolNames: [String] = []
+
+    // Voice, Settings, Expandable Tools & Column Split Ratios
+    public var voiceRecording: Bool = false
+    public var voiceAudioLevel: Float = 0
+    public var settingsOpen: Bool = false
+    public var expandedToolIds: Set<String> = []
+    public var sidebarWidthPt: Float = 228
+    public var chatSplitRatio: Float = 0.44
+    public var toolOutputsById: [String: String] = [:]
 
     // Live Pending Requests, Permission Mode, Diffs, Terminal, Options & Previews
-    var pendingRequests: [PendingRequestModel] = []
-    var questionDraftAnswers: [String: [String: String]] = [:] // requestId -> [question: selectedLabel]
-    var activePermissionMode: String = "default"
-    var sessionChanges: SessionChangesModel? = nil
-    var selectedDiffFilePath: String? = nil
-    var diffScrollY: Double = 0
-    var diffMaxScrollY: Double = 0
-    var diffScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
-    var terminalScrollLines: Int = 0
-    var terminalFocused: Bool = false
-    var previewStatus: PreviewStatusModel = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
-    var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [])
+    public var pendingRequests: [PendingRequestModel] = []
+    public var questionDraftAnswers: [String: [String: String]] = [:] // requestId -> [question: selectedLabel]
+    public var activePermissionMode: String = "default"
+    public var sessionChanges: SessionChangesModel? = nil
+    public var selectedDiffFilePath: String? = nil
+    public var diffScrollY: Double = 0
+    public var diffMaxScrollY: Double = 0
+    public var diffScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
+    public var terminalScrollLines: Int = 0
+    public var terminalFocused: Bool = false
+    public var previewStatus: PreviewStatusModel = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
+    public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [])
 
     // Multi-Slot Living Canvas state (1 or 2 simultaneous companion slots beside Chat)
-    var companionSlots: [CompanionSlotKind] = [.surface]
-    var activeFullscreenSlotIndex: Int = 0
-    var currentSlotRectsPt: [CGRect] = []
+    public var companionSlots: [CompanionSlotKind] = [.surface]
+    public var activeFullscreenSlotIndex: Int = 0
+    public var currentSlotRectsPt: [CGRect] = []
 
     // Real Space artifacts fetched from GET /api/spaces?space=main (+ inline superspace-ui visuals)
-    var spaceArtifacts: [SpaceArtifact] = []
-    var selectedArtifactId: String? = nil
-    var inlineVisualHTML: (title: String, html: String)? = nil
+    public var spaceArtifacts: [SpaceArtifact] = []
+    public var selectedArtifactId: String? = nil
+    public var inlineVisualHTML: (title: String, html: String)? = nil
 
     // Composer text input state (synced with native multi-line AppKit NSTextView overlay)
-    var composerText: String = ""
-    var markedText: String = ""
-    var composerFocused: Bool = false
-    var composerHeightPt: CGFloat = 44
-    var composerStatusNote: String? = nil
-    var composerStatusExpiry: Double = 0
-    var currentCapsuleRectPt: CGRect = .zero
-    var currentComposerInputRectPt: CGRect = .zero
+    public var composerText: String = ""
+    public var markedText: String = ""
+    public var composerFocused: Bool = false
+    public var composerHeightPt: CGFloat = 44
+    public var composerStatusNote: String? = nil
+    public var composerStatusExpiry: Double = 0
+    public var currentCapsuleRectPt: CGRect = .zero
+    public var currentComposerInputRectPt: CGRect = .zero
 
     // Visual & interaction state
-    var sceneMode: ArtifactSceneMode = .nativeSurface
-    var lightModeTarget: Bool = false
-    var skyCardsVisible: Bool = true
-    var skyDeckFanned: Bool = false
-    var showHud: Bool = false
+    public var sceneMode: ArtifactSceneMode = .nativeSurface
+    public var lightModeTarget: Bool = false
+    public var skyCardsVisible: Bool = true
+    public var skyDeckFanned: Bool = false
+    public var showHud: Bool = false
 
     // Scroll offsets (in points, 0 = pinned to bottom of thread)
-    var threadScrollY: Double = 0
-    var threadMaxScrollY: Double = 0
-    var artifactScrollY: Double = 0
-    var artifactMaxScrollY: Double = 0
+    public var threadScrollY: Double = 0
+    public var threadMaxScrollY: Double = 0
+    public var artifactScrollY: Double = 0
+    public var artifactMaxScrollY: Double = 0
 
     // === 120Hz Velocity-Preserving Spring Bank ===
     /// 0.0 = Split Workspace, 1.0 = Full-Bleed Artifact + Sky Overlay
-    var expansionSpring = Spring1D.apple(response: 0.38, dampingFraction: 0.84, initial: 0.0)
+    public var expansionSpring = Spring1D.apple(response: 0.38, dampingFraction: 0.84, initial: 0.0)
     /// 0.0 = Dark Obsidian, 1.0 = Light Nordic Daylight
-    var themeSpring = Spring1D.apple(response: 0.45, dampingFraction: 0.94, initial: 0.0)
+    public var themeSpring = Spring1D.apple(response: 0.45, dampingFraction: 0.94, initial: 0.0)
     /// 0.0 = Sky deck tucked (peeking back card), 1.0 = Fanned open
-    var deckFanSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.80, initial: 0.0)
+    public var deckFanSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.80, initial: 0.0)
     /// 0.0 = Sky cards collapsed to capsule, 1.0 = Cards expanded
-    var skyCardsSpring = Spring1D.apple(response: 0.32, dampingFraction: 0.84, initial: 1.0)
+    public var skyCardsSpring = Spring1D.apple(response: 0.32, dampingFraction: 0.84, initial: 1.0)
     /// Smoothly tracks chat thread scroll velocity / momentum
-    var scrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
+    public var scrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
     /// Smoothly tracks native artifact scroll momentum
-    var artifactScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
+    public var artifactScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
 
     // Latest hit regions rebuilt during layout
-    var hitRegions: [HitRegion] = []
-    var currentArtifactRectPt: CGRect = .zero
+    public var hitRegions: [HitRegion] = []
+    public var currentArtifactRectPt: CGRect = .zero
 
     // Monotonic clock & idle-suspension hooks
-    var elapsedTime: Double = 0
-    var lastActivityWallTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
-    var isDisplaySuspended: Bool = false
-    var idleSuspensionCount: Int = 0
-    var onNeedsDisplay: (() -> Void)?
-    var onWebContentChanged: (() -> Void)?
+    public var elapsedTime: Double = 0
+    public var lastActivityWallTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    public var isDisplaySuspended: Bool = false
+    public var idleSuspensionCount: Int = 0
+    public var onNeedsDisplay: (() -> Void)?
+    public var onWebContentChanged: (() -> Void)?
 
     // Chromium OSR status
-    var osrAvailable: Bool = false
-    var osrFramesReceived: UInt64 = 0
-    var osrStatusNote: String = ""
+    public var osrAvailable: Bool = false
+    public var osrFramesReceived: UInt64 = 0
+    public var osrStatusNote: String = ""
 
     // Frame telemetry (for live HUD & benchmark report)
-    var lastFrameIntervalMs: Double = 8.33
-    var lastPresentedIntervalMs: Double = 8.33
-    var lastGpuTimeMs: Double = 1.0
-    var recentFrameIntervalsMs: [Double] = []
-    var recentPresentedIntervalsMs: [Double] = []
-    var recentGpuTimesMs: [Double] = []
+    public var lastFrameIntervalMs: Double = 8.33
+    public var lastPresentedIntervalMs: Double = 8.33
+    public var lastGpuTimeMs: Double = 1.0
+    public var recentFrameIntervalsMs: [Double] = []
+    public var recentPresentedIntervalsMs: [Double] = []
+    public var recentGpuTimesMs: [Double] = []
 
-    init(hostURL: URL) {
+    public init(hostURL: URL) {
         self.hostURL = hostURL
         self.recentFrameIntervalsMs.reserveCapacity(1024)
         self.recentPresentedIntervalsMs.reserveCapacity(1024)
         self.recentGpuTimesMs.reserveCapacity(1024)
     }
 
-    func markDirty() {
+    public func markDirty() {
         lastActivityWallTime = CFAbsoluteTimeGetCurrent()
         onNeedsDisplay?()
     }
 
-    var hasWebSlotOpen: Bool {
+    public var hasWebSlotOpen: Bool {
         companionSlots.contains(.web)
     }
 
-    func toggleCompanionSlot(_ kind: CompanionSlotKind) {
+    public func toggleCompanionSlot(_ kind: CompanionSlotKind) {
         let hadWeb = hasWebSlotOpen
         if let idx = companionSlots.firstIndex(of: kind) {
             if companionSlots.count > 1 {
@@ -540,7 +690,7 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    func setPrimarySlot(_ kind: CompanionSlotKind) {
+    public func setPrimarySlot(_ kind: CompanionSlotKind) {
         let hadWeb = hasWebSlotOpen
         companionSlots = [kind]
         activeFullscreenSlotIndex = 0
@@ -564,7 +714,7 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    func selectQuestionOption(requestId: String, question: String, option: String) {
+    public func selectQuestionOption(requestId: String, question: String, option: String) {
         var draft = questionDraftAnswers[requestId] ?? [:]
         let isMulti = pendingRequests
             .first(where: { $0.requestId == requestId })?
@@ -589,7 +739,7 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    var allSpringsSettled: Bool {
+    public var allSpringsSettled: Bool {
         expansionSpring.isSettled &&
         themeSpring.isSettled &&
         deckFanSpring.isSettled &&
@@ -600,9 +750,10 @@ final class WorkspaceState: @unchecked Sendable {
     }
 
     /// Returns true if the compositor can safely enter true 0Hz idle suspension right now.
-    var canSuspendTo0Hz: Bool {
+    public var canSuspendTo0Hz: Bool {
         if !allSpringsSettled { return false }
         if livePhase == "working" { return false }
+        if voiceRecording { return false }
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
             return false
         }
@@ -615,25 +766,25 @@ final class WorkspaceState: @unchecked Sendable {
         return sinceActivity >= 1.2
     }
 
-    var activeSession: SessionItem? {
+    public var activeSession: SessionItem? {
         if let id = activeSessionId, let found = sessions.first(where: { $0.id == id }) {
             return found
         }
         return sessions.first
     }
 
-    var selectedArtifact: SpaceArtifact? {
+    public var selectedArtifact: SpaceArtifact? {
         if let id = selectedArtifactId, let found = spaceArtifacts.first(where: { $0.id == id }) {
             return found
         }
         return spaceArtifacts.first(where: { $0.kind == "surface" || $0.kind == "document" }) ?? spaceArtifacts.first
     }
 
-    var isFullscreenTarget: Bool {
+    public var isFullscreenTarget: Bool {
         expansionSpring.target > 0.5
     }
 
-    func toggleFullscreen() {
+    public func toggleFullscreen() {
         let next = expansionSpring.target < 0.5 ? 1.0 : 0.0
         expansionSpring.animate(to: next)
         if next > 0.5 {
@@ -646,7 +797,7 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    func setFullscreen(_ full: Bool, immediate: Bool = false) {
+    public func setFullscreen(_ full: Bool, immediate: Bool = false) {
         let target = full ? 1.0 : 0.0
         if immediate {
             expansionSpring.snap(to: target)
@@ -660,13 +811,13 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    func toggleTheme() {
+    public func toggleTheme() {
         lightModeTarget.toggle()
         themeSpring.animate(to: lightModeTarget ? 1.0 : 0.0)
         markDirty()
     }
 
-    func setLightMode(_ light: Bool, immediate: Bool = false) {
+    public func setLightMode(_ light: Bool, immediate: Bool = false) {
         lightModeTarget = light
         if immediate {
             themeSpring.snap(to: light ? 1.0 : 0.0)
@@ -676,13 +827,13 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    func toggleDeckFan() {
+    public func toggleDeckFan() {
         skyDeckFanned.toggle()
         deckFanSpring.animate(to: skyDeckFanned ? 1.0 : 0.0)
         markDirty()
     }
 
-    func toggleSkyCards() {
+    public func toggleSkyCards() {
         skyCardsVisible.toggle()
         skyCardsSpring.animate(to: skyCardsVisible ? 1.0 : 0.0)
         if !skyCardsVisible {
@@ -692,7 +843,7 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    func selectScene(_ mode: ArtifactSceneMode) {
+    public func selectScene(_ mode: ArtifactSceneMode) {
         let hadWeb = hasWebSlotOpen
         sceneMode = mode
         switch mode {
@@ -727,7 +878,7 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    func selectArtifact(_ id: String) {
+    public func selectArtifact(_ id: String) {
         let hadWeb = hasWebSlotOpen
         selectedArtifactId = id
         artifactScrollSpring.snap(to: 0)
@@ -760,7 +911,7 @@ final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    func stepSprings(dt: Double) {
+    public func stepSprings(dt: Double) {
         elapsedTime += dt
         expansionSpring.step(dt: dt)
         themeSpring.step(dt: dt)
@@ -775,7 +926,7 @@ final class WorkspaceState: @unchecked Sendable {
     }
 
     /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck.
-    func skyTurnCards() -> [SkyTurnCardModel] {
+    public func skyTurnCards() -> [SkyTurnCardModel] {
         var turns: [SkyTurnCardModel] = []
         var currentPrompt: String? = nil
         var currentReplyParts: [String] = []
@@ -854,7 +1005,7 @@ final class WorkspaceState: @unchecked Sendable {
         return Array(turns.suffix(2))
     }
 
-    func recordTelemetry(frameIntervalMs: Double, gpuMs: Double) {
+    public func recordTelemetry(frameIntervalMs: Double, gpuMs: Double) {
         lastFrameIntervalMs = frameIntervalMs
         recentFrameIntervalsMs.append(frameIntervalMs)
         if recentFrameIntervalsMs.count > 720 {
@@ -865,7 +1016,7 @@ final class WorkspaceState: @unchecked Sendable {
         }
     }
 
-    func recordPresentedInterval(_ ms: Double) {
+    public func recordPresentedInterval(_ ms: Double) {
         guard ms > 1.0 && ms < 200.0 else { return }
         lastPresentedIntervalMs = ms
         recentPresentedIntervalsMs.append(ms)
@@ -875,7 +1026,7 @@ final class WorkspaceState: @unchecked Sendable {
     }
 
     /// Built-in Tier-1 Native Surface payload displayed when the connected Space has no `surface` artifacts yet.
-    static let defaultNativeSurface = SpaceArtifact(
+    public static let defaultNativeSurface = SpaceArtifact(
         id: "builtin-surface",
         kind: "surface",
         title: "Superspace Metal Compositor · Live Telemetry",
@@ -922,7 +1073,7 @@ final class WorkspaceState: @unchecked Sendable {
         )
     )
 
-    static let offlineSyntheticChanges = SessionChangesModel(
+    public static let offlineSyntheticChanges = SessionChangesModel(
         git: true,
         branch: "feat/macos-native-flagship",
         files: [
@@ -987,7 +1138,7 @@ final class WorkspaceState: @unchecked Sendable {
         note: nil
     )
 
-    func populateOfflineFallbackIfEmpty() {
+    public func populateOfflineFallbackIfEmpty() {
         guard sessions.isEmpty else { return }
         let defaultCwd = FileManager.default.currentDirectoryPath
         sessions = [
@@ -1089,6 +1240,10 @@ final class WorkspaceState: @unchecked Sendable {
                 isError: false
             )
         ]
+        if toolOutputsById.isEmpty {
+            toolOutputsById["o2"] = "1. [done] Benchmark Claude SDK WAL commit latency\n2. [done] Benchmark Codex App-Server Seatbelt p50/p99\n3. [done] Verify Antigravity ACP host MCP bridge"
+            toolOutputsById["o5"] = "Mach port IOSurface bound (BGRA8Unorm zero-copy MTLTexture)\nFrame pacing: 120.0 Hz · GPU pass: 1.42 ms"
+        }
         if spaceArtifacts.isEmpty {
             spaceArtifacts = [Self.defaultNativeSurface]
             selectedArtifactId = Self.defaultNativeSurface.id

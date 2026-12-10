@@ -7,6 +7,7 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
+        .library(name: "SuperspaceCore", targets: ["SuperspaceCore"]),
         .executable(name: "superspace-metal", targets: ["SuperspaceMetal"])
     ],
     targets: [
@@ -18,12 +19,26 @@ let package = Package(
                 .linkedFramework("IOSurface")
             ]
         ),
+        .target(
+            name: "SuperspaceCore",
+            path: "Sources/SuperspaceCore",
+            linkerSettings: [
+                .linkedFramework("Metal"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CryptoKit"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("UniformTypeIdentifiers")
+            ]
+        ),
         .executableTarget(
             name: "SuperspaceMetal",
-            dependencies: ["CMachIOSurface"],
+            dependencies: ["SuperspaceCore", "CMachIOSurface"],
             path: "Sources/SuperspaceMetal",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("CoreText"),

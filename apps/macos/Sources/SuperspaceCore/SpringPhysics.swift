@@ -7,18 +7,18 @@ import Foundation
 /// - Sub-stepped integration (<= 2ms internal substep) keeps stiff springs unconditionally stable even on frame drops.
 /// - Supports direct 1:1 gesture tracking (`beginGesture` / `updateGesture` / `endGesture`) that measures
 ///   exponentially-smoothed gesture velocity and injects it seamlessly into the release spring.
-struct Spring1D {
-    var position: Double
-    var velocity: Double
-    var target: Double
-    var stiffness: Double
-    var damping: Double
+public struct Spring1D {
+    public var position: Double
+    public var velocity: Double
+    public var target: Double
+    public var stiffness: Double
+    public var damping: Double
 
     /// When true, a user gesture directly controls `position` and spring forces pause until release.
-    private(set) var isGestureDriven: Bool = false
+    public private(set) var isGestureDriven: Bool = false
     private var lastGestureTime: Double = 0
 
-    init(position: Double = 0, target: Double = 0, stiffness: Double = 280, damping: Double = 28) {
+    public init(position: Double = 0, target: Double = 0, stiffness: Double = 280, damping: Double = 28) {
         self.position = position
         self.velocity = 0
         self.target = target
@@ -27,7 +27,7 @@ struct Spring1D {
     }
 
     /// Creates a spring parameterized by intuitive perceptual `response` (seconds) and `dampingFraction` (zeta).
-    static func apple(response: Double = 0.36, dampingFraction: Double = 0.86, initial: Double = 0) -> Spring1D {
+    public static func apple(response: Double = 0.36, dampingFraction: Double = 0.86, initial: Double = 0) -> Spring1D {
         let omega = (2.0 * .pi) / max(response, 0.05)
         let k = omega * omega
         let c = 2.0 * dampingFraction * omega
@@ -35,7 +35,7 @@ struct Spring1D {
     }
 
     /// Interruptible retarget: keeps exact current position & velocity intact.
-    mutating func animate(to newTarget: Double, impulseVelocity: Double? = nil) {
+    public mutating func animate(to newTarget: Double, impulseVelocity: Double? = nil) {
         isGestureDriven = false
         target = newTarget
         if let v = impulseVelocity {
@@ -43,21 +43,21 @@ struct Spring1D {
         }
     }
 
-    mutating func snap(to value: Double) {
+    public mutating func snap(to value: Double) {
         isGestureDriven = false
         position = value
         target = value
         velocity = 0
     }
 
-    mutating func beginGesture(timestamp: Double) {
+    public mutating func beginGesture(timestamp: Double) {
         isGestureDriven = true
         lastGestureTime = timestamp
         // Preserve existing velocity if interrupting an active spring mid-flight!
     }
 
     /// Direct 1:1 gesture tracking with rubber-banding beyond `[minVal, maxVal]` and EMA velocity tracking.
-    mutating func trackGesture(delta: Double, timestamp: Double, minVal: Double = 0.0, maxVal: Double = 1.0) {
+    public mutating func trackGesture(delta: Double, timestamp: Double, minVal: Double = 0.0, maxVal: Double = 1.0) {
         if !isGestureDriven {
             beginGesture(timestamp: timestamp)
         }
@@ -80,7 +80,7 @@ struct Spring1D {
     }
 
     /// Releases the gesture and launches the spring toward the predicted target using preserved release velocity.
-    mutating func endGesture(snapTargets: (Double, Double) = (0.0, 1.0), velocityProjectionSec: Double = 0.14) -> Double {
+    public mutating func endGesture(snapTargets: (Double, Double) = (0.0, 1.0), velocityProjectionSec: Double = 0.14) -> Double {
         isGestureDriven = false
         let projected = position + velocity * velocityProjectionSec
         let mid = (snapTargets.0 + snapTargets.1) * 0.5
@@ -91,13 +91,13 @@ struct Spring1D {
         return chosen
     }
 
-    var isSettled: Bool {
+    public var isSettled: Bool {
         if isGestureDriven { return false }
         return abs(position - target) < 0.0004 && abs(velocity) < 0.0008
     }
 
     /// Advances the damped harmonic oscillator by `dt` seconds using sub-stepped semi-implicit Euler.
-    mutating func step(dt: Double) {
+    public mutating func step(dt: Double) {
         guard !isGestureDriven else { return }
         if isSettled {
             position = target

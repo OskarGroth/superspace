@@ -1,66 +1,99 @@
 import Foundation
 import CoreGraphics
 
-struct SelectableLineKey: Hashable, Equatable {
-    let surface: String
-    let blockId: String
-    let lineOrdinal: Int
+public struct SelectableLineKey: Hashable, Equatable {
+    public let surface: String
+    public let blockId: String
+    public let lineOrdinal: Int
+
+    public init(surface: String, blockId: String, lineOrdinal: Int) {
+        self.surface = surface
+        self.blockId = blockId
+        self.lineOrdinal = lineOrdinal
+    }
 }
 
-struct SelectableLine {
-    let id: Int
-    let surface: String
-    let blockId: String
-    let lineOrdinal: Int
-    let text: String
-    let rectPt: CGRect
-    let role: FontRole
-    let sizePt: CGFloat
+public struct SelectableLine {
+    public let id: Int
+    public let surface: String
+    public let blockId: String
+    public let lineOrdinal: Int
+    public let text: String
+    public let rectPt: CGRect
+    public let role: FontRole
+    public let sizePt: CGFloat
 
-    var key: SelectableLineKey {
+    public init(id: Int, surface: String, blockId: String, lineOrdinal: Int, text: String, rectPt: CGRect, role: FontRole, sizePt: CGFloat) {
+        self.id = id
+        self.surface = surface
+        self.blockId = blockId
+        self.lineOrdinal = lineOrdinal
+        self.text = text
+        self.rectPt = rectPt
+        self.role = role
+        self.sizePt = sizePt
+    }
+
+    public var key: SelectableLineKey {
         SelectableLineKey(surface: surface, blockId: blockId, lineOrdinal: lineOrdinal)
     }
 }
 
-struct SelectionAnchor: Equatable {
-    var surface: String
-    var blockId: String
-    var lineOrdinal: Int
-    var utf16Offset: Int
+public struct SelectionAnchor: Equatable {
+    public var surface: String
+    public var blockId: String
+    public var lineOrdinal: Int
+    public var utf16Offset: Int
 
-    var key: SelectableLineKey {
+    public init(surface: String, blockId: String, lineOrdinal: Int, utf16Offset: Int) {
+        self.surface = surface
+        self.blockId = blockId
+        self.lineOrdinal = lineOrdinal
+        self.utf16Offset = utf16Offset
+    }
+
+    public var key: SelectableLineKey {
         SelectableLineKey(surface: surface, blockId: blockId, lineOrdinal: lineOrdinal)
     }
 }
 
-struct SearchMatch: Equatable {
-    let lineIndex: Int
-    let utf16Start: Int
-    let utf16Length: Int
-    let rectPt: CGRect
+public struct SearchMatch: Equatable {
+    public let lineIndex: Int
+    public let utf16Start: Int
+    public let utf16Length: Int
+    public let rectPt: CGRect
+
+    public init(lineIndex: Int, utf16Start: Int, utf16Length: Int, rectPt: CGRect) {
+        self.lineIndex = lineIndex
+        self.utf16Start = utf16Start
+        self.utf16Length = utf16Length
+        self.rectPt = rectPt
+    }
 }
 
 /// Native cross-block text selection & ⌘F find-in-thread controller for Metal surfaces.
-final class NativeTextSelectionController {
-    var lines: [SelectableLine] = []
+public final class NativeTextSelectionController {
+    public var lines: [SelectableLine] = []
     private var keyToLineIndex: [SelectableLineKey: Int] = [:]
     private var nextOrdinalByBlock: [String: Int] = [:]
-    var anchor: SelectionAnchor?
-    var focus: SelectionAnchor?
-    var isDragging: Bool = false
-    var activeSurface: String?
+    public var anchor: SelectionAnchor?
+    public var focus: SelectionAnchor?
+    public var isDragging: Bool = false
+    public var activeSurface: String?
 
-    var searchOpen: Bool = false
-    var searchQuery: String = ""
-    var searchMatches: [SearchMatch] = []
-    var activeSearchMatchIndex: Int = 0
+    public var searchOpen: Bool = false
+    public var searchQuery: String = ""
+    public var searchMatches: [SearchMatch] = []
+    public var activeSearchMatchIndex: Int = 0
 
-    var hasSelection: Bool {
+    public init() {}
+
+    public var hasSelection: Bool {
         guard let a = anchor, let f = focus else { return false }
         return a != f
     }
 
-    var activeSearchMatch: SearchMatch? {
+    public var activeSearchMatch: SearchMatch? {
         guard !searchMatches.isEmpty,
               activeSearchMatchIndex >= 0,
               activeSearchMatchIndex < searchMatches.count else {
@@ -69,14 +102,14 @@ final class NativeTextSelectionController {
         return searchMatches[activeSearchMatchIndex]
     }
 
-    func beginFrame() {
+    public func beginFrame() {
         lines.removeAll(keepingCapacity: true)
         keyToLineIndex.removeAll(keepingCapacity: true)
         nextOrdinalByBlock.removeAll(keepingCapacity: true)
     }
 
     @discardableResult
-    func registerLine(
+    public func registerLine(
         surface: String,
         blockId: String,
         lineOrdinal: Int? = nil,
@@ -110,14 +143,14 @@ final class NativeTextSelectionController {
         return index
     }
 
-    func registerLine(_ line: SelectableLine) {
+    public func registerLine(_ line: SelectableLine) {
         let index = lines.count
         lines.append(line)
         keyToLineIndex[line.key] = index
     }
 
     /// Starts a selection at `pt`. Single-click sets caret/clears selection; double-click selects the word under cursor; triple-click selects the full line.
-    func beginSelection(at pt: CGPoint, clickCount: Int, atlas: CoreTextAtlas) -> Bool {
+    public func beginSelection(at pt: CGPoint, clickCount: Int, atlas: CoreTextAtlas) -> Bool {
         guard let lineIdx = hitTestLine(at: pt) else {
             clearSelection()
             return false
@@ -148,24 +181,24 @@ final class NativeTextSelectionController {
     }
 
     /// Smoothly updates drag selection across lines & blocks within the active surface.
-    func updateSelection(at pt: CGPoint, atlas: CoreTextAtlas) {
+    public func updateSelection(at pt: CGPoint, atlas: CoreTextAtlas) {
         guard isDragging, let surface = activeSurface, anchor != nil else { return }
         guard let target = hitTestOrNearestLine(at: pt, inSurface: surface, atlas: atlas) else { return }
         focus = target
     }
 
-    func endSelection() {
+    public func endSelection() {
         isDragging = false
     }
 
-    func clearSelection() {
+    public func clearSelection() {
         anchor = nil
         focus = nil
         isDragging = false
         activeSurface = nil
     }
 
-    func selectAll(inSurface surface: String) {
+    public func selectAll(inSurface surface: String) {
         var firstIdx: Int?
         var lastIdx: Int?
         for (idx, line) in lines.enumerated() where line.surface == surface {
@@ -186,7 +219,7 @@ final class NativeTextSelectionController {
     }
 
     /// Concatenates selected text slices across lines/blocks separated by `\n`.
-    func selectedText() -> String {
+    public func selectedText() -> String {
         guard let (startLine, startOff, endLine, endOff) = resolvedOrderedSelection(), !lines.isEmpty else { return "" }
         guard startLine <= endLine else { return "" }
 
@@ -208,7 +241,7 @@ final class NativeTextSelectionController {
     }
 
     /// Returns exact highlight rects in points for Metal to draw behind selected text.
-    func selectionRects(forSurface surface: String, atlas: CoreTextAtlas) -> [CGRect] {
+    public func selectionRects(forSurface surface: String, atlas: CoreTextAtlas) -> [CGRect] {
         guard let (startLine, startOff, endLine, endOff) = resolvedOrderedSelection(), !lines.isEmpty else { return [] }
         if let active = activeSurface, active != surface { return [] }
         guard startLine <= endLine else { return [] }
@@ -246,7 +279,7 @@ final class NativeTextSelectionController {
     }
 
     /// Runs case-insensitive search across all registered lines in `"chat"` and `"diff"` and computes exact highlight rects.
-    func recomputeSearchMatches(atlas: CoreTextAtlas) {
+    public func recomputeSearchMatches(atlas: CoreTextAtlas) {
         searchMatches.removeAll(keepingCapacity: true)
         guard !searchQuery.isEmpty else {
             activeSearchMatchIndex = 0
@@ -292,7 +325,7 @@ final class NativeTextSelectionController {
         }
     }
 
-    func nextSearchMatch() {
+    public func nextSearchMatch() {
         guard !searchMatches.isEmpty else {
             activeSearchMatchIndex = 0
             return
@@ -300,7 +333,7 @@ final class NativeTextSelectionController {
         activeSearchMatchIndex = (activeSearchMatchIndex + 1) % searchMatches.count
     }
 
-    func prevSearchMatch() {
+    public func prevSearchMatch() {
         guard !searchMatches.isEmpty else {
             activeSearchMatchIndex = 0
             return

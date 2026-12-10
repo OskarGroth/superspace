@@ -33,13 +33,13 @@ private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate
 /// - Verifies local host ownership via `/api/pair/prove?nonce=...` HMAC-SHA256 before sending
 ///   local pairing secrets; supports explicit 6-digit remote Tailscale pairing (`/api/pair/redeem`)
 ///   saved with `0600` permissions in `~/Library/Application Support/SuperspaceMetal/hosts.json`.
-final class SuperspaceClient: @unchecked Sendable {
-    let baseURL: URL
-    let stateDir: String?
+public final class SuperspaceClient: @unchecked Sendable {
+    public let baseURL: URL
+    public let stateDir: String?
     private weak var state: WorkspaceState?
 
     /// Optional hook called on the main queue when `activatePreview(port:)` returns a live preview origin.
-    var onPreviewOriginActivated: ((String) -> Void)?
+    public var onPreviewOriginActivated: ((String) -> Void)?
 
     private let stateLock = NSLock()
     private var _verifiedSecret: String?
@@ -79,7 +79,7 @@ final class SuperspaceClient: @unchecked Sendable {
         return h.count > 7 && h.hasSuffix(".ts.net") && !h.hasSuffix("..ts.net")
     }
 
-    init(baseURL: URL, stateDir: String?, state: WorkspaceState) throws {
+    public init(baseURL: URL, stateDir: String?, state: WorkspaceState) throws {
         guard let host = baseURL.host?.lowercased(), let scheme = baseURL.scheme?.lowercased() else {
             throw NSError(domain: "SuperspaceClient", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid host URL"])
         }
@@ -107,7 +107,7 @@ final class SuperspaceClient: @unchecked Sendable {
         self.session = URLSession(configuration: cfg, delegate: del, delegateQueue: nil)
     }
 
-    var originString: String {
+    public var originString: String {
         let scheme = (baseURL.scheme ?? "http").lowercased()
         let host = (baseURL.host ?? "localhost").lowercased()
         if let port = baseURL.port {
@@ -116,17 +116,17 @@ final class SuperspaceClient: @unchecked Sendable {
         return "\(scheme)://\(host)"
     }
 
-    var isTailnetHost: Bool {
+    public var isTailnetHost: Bool {
         guard let host = baseURL.host, let scheme = baseURL.scheme?.lowercased() else { return false }
         return scheme == "https" && Self.isRealTailnetHost(host)
     }
 
     /// Thread-safe read of the verified host pairing secret (used by `RemoteTerminalClient`).
-    func currentVerifiedSecret() -> String? {
+    public func currentVerifiedSecret() -> String? {
         verifiedSecret
     }
 
-    func start(initialPairCode: String? = nil) {
+    public func start(initialPairCode: String? = nil) {
         eventsTask?.cancel()
         spacesTask?.cancel()
         eventsTask = Task { [weak self] in
@@ -144,7 +144,7 @@ final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    func stop() {
+    public func stop() {
         eventsTask?.cancel()
         sessionStreamTask?.cancel()
         spacesTask?.cancel()
@@ -157,7 +157,7 @@ final class SuperspaceClient: @unchecked Sendable {
     /// Exchanges a 6-digit pairing code with `POST /api/pair/redeem` and stores the returned
     /// key with `0600` permissions keyed strictly by `originString`.
     @discardableResult
-    func pairWithCode(_ rawCode: String) async -> (ok: Bool, message: String) {
+    public func pairWithCode(_ rawCode: String) async -> (ok: Bool, message: String) {
         let digits = rawCode.filter(\.isNumber)
         guard digits.count == 6 else {
             return (false, "Enter a 6-digit pairing code")
@@ -199,7 +199,7 @@ final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    func selectSession(_ sessionId: String) {
+    public func selectSession(_ sessionId: String) {
         stateLock.lock()
         let unchanged = (_streamedSessionId == sessionId)
         if !unchanged {
@@ -216,6 +216,8 @@ final class SuperspaceClient: @unchecked Sendable {
             s.earlierCursor = nil
             s.loadingEarlier = false
             s.entries = []
+            s.toolOutputsById = [:]
+            s.expandedToolIds = []
             s.livePartialText = nil
             s.livePhase = "idle"
             s.livePendingCount = 0
@@ -243,7 +245,7 @@ final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    func sendMessage(text: String) {
+    public func sendMessage(text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -322,7 +324,7 @@ final class SuperspaceClient: @unchecked Sendable {
     /// Answers a pending permission, question, or plan request (`POST /api/sessions/:id/requests/:encodedReqId`).
     /// Strictly enforces render-time `expectedRevision` snapshot (never silently substituting a newer revision)
     /// and rejects `"allow"` / `"answer"` if the request is `ended == true`.
-    func answerRequest(
+    public func answerRequest(
         sessionId: String,
         requestId: String,
         behavior: String,
@@ -412,7 +414,7 @@ final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Fetches available folders and ready agent backends (`GET /api/options`).
-    func fetchStartOptions() {
+    public func fetchStartOptions() {
         Task { [weak self] in
             await self?.performFetchStartOptions()
         }
@@ -453,7 +455,7 @@ final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Starts a new session (`POST /api/sessions`) and automatically selects the returned session id.
-    func createSession(cwd: String, backend: String, prompt: String, permissionMode: String) {
+    public func createSession(cwd: String, backend: String, prompt: String, permissionMode: String) {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty, !cwd.isEmpty else { return }
         Task { [weak self] in
@@ -489,7 +491,7 @@ final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Updates a session's permission mode (`POST /api/sessions/:id/settings`).
-    func setPermissionMode(sessionId: String, mode: String) {
+    public func setPermissionMode(sessionId: String, mode: String) {
         guard !sessionId.hasPrefix("offline-") else {
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
@@ -534,7 +536,7 @@ final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Interrupts the active turn (`POST /api/sessions/:id/interrupt`).
-    func interruptSession(sessionId: String) {
+    public func interruptSession(sessionId: String) {
         guard !sessionId.hasPrefix("offline-") else {
             self.setStatusNote("Interrupted (demo)")
             return
@@ -565,7 +567,7 @@ final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Archives a session (`POST /api/sessions/:id/archive` with `["archived": true]`).
-    func archiveSession(sessionId: String) {
+    public func archiveSession(sessionId: String) {
         guard !sessionId.hasPrefix("offline-") else {
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
@@ -616,7 +618,7 @@ final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Fetches uncommitted git diffs for a session (`GET /api/sessions/:id/changes` or `?file=...`).
-    func fetchChanges(sessionId: String, file: String? = nil) {
+    public func fetchChanges(sessionId: String, file: String? = nil) {
         guard !sessionId.hasPrefix("offline-") else { return }
         Task { [weak self] in
             await self?.performFetchChanges(sessionId: sessionId, file: file)
@@ -670,7 +672,7 @@ final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Fetches detected local dev server ports & active preview status (`GET /api/previews`).
-    func fetchPreviews() {
+    public func fetchPreviews() {
         Task { [weak self] in
             await self?.performFetchPreviews()
         }
@@ -697,7 +699,7 @@ final class SuperspaceClient: @unchecked Sendable {
 
     /// Activates a detected local dev server port via Superspace's separate-origin preview proxy
     /// (`POST /api/previews/activate`) and triggers loading `status.origin` in Chromium OSR.
-    func activatePreview(port: Int) {
+    public func activatePreview(port: Int) {
         Task { [weak self] in
             guard let self else { return }
             if self.verifiedSecret == nil {
@@ -742,7 +744,7 @@ final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Sends a structured human-clicked Tier-1 Surface action as an explicit follow-up message to the active session.
-    func sendSurfaceIntent(action: String, label: String) {
+    public func sendSurfaceIntent(action: String, label: String) {
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanLabel.isEmpty || !cleanAction.isEmpty else { return }
@@ -759,7 +761,7 @@ final class SuperspaceClient: @unchecked Sendable {
 
     /// Lazily fetches an earlier page of conversation history (`GET /api/sessions/:id/earlier?stream=...&cursor=...`),
     /// prepending unique older entries without duplicating IDs while preserving the user's scroll position.
-    func loadEarlierEntries() {
+    public func loadEarlierEntries() {
         let params: (sessionId: String, streamId: String, cursor: String)? = {
             let fetch: () -> (String, String, String)? = { [weak self] in
                 guard let s = self?.state,
@@ -828,6 +830,12 @@ final class SuperspaceClient: @unchecked Sendable {
                 }
 
                 let rawEntries = obj["entries"] as? [[String: Any]] ?? []
+                var toolOutputs: [String: String] = [:]
+                for raw in rawEntries {
+                    if let (tid, outText) = self.parseToolResult(raw) {
+                        toolOutputs[tid] = outText
+                    }
+                }
                 let parsed = rawEntries.compactMap { self.parseEntry($0) }
                 let rawNextCursor = obj["cursor"] as? String
                 let nextCursor = (rawNextCursor?.isEmpty == false) ? rawNextCursor : nil
@@ -836,6 +844,9 @@ final class SuperspaceClient: @unchecked Sendable {
                     guard let s = self?.state,
                           s.activeSessionId == sessionId,
                           s.currentStreamId == streamId else { return }
+                    for (tid, outText) in toolOutputs {
+                        s.toolOutputsById[tid] = outText
+                    }
                     let existingIds = Set(s.entries.map(\.id))
                     var seenBatch = Set<String>()
                     let uniqueEarlier = parsed.filter { entry in
@@ -887,9 +898,15 @@ final class SuperspaceClient: @unchecked Sendable {
 
     // MARK: - Pairing Secret Storage (`0600`) & Verification
 
+    private static var appSupportBaseURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+    }
+
     private static var hostsStoreURL: URL {
-        let dir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/SuperspaceMetal")
-        return URL(fileURLWithPath: dir).appendingPathComponent("hosts.json")
+        appSupportBaseURL
+            .appendingPathComponent("SuperspaceMetal", isDirectory: true)
+            .appendingPathComponent("hosts.json")
     }
 
     private func loadStoredKey(forOrigin origin: String) -> String? {
@@ -941,10 +958,12 @@ final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    /// Reads the saved desktop target URL from `~/Library/Application Support/Superspace/desktop-target.json` if present.
-    static func readSavedDesktopTargetURL() -> String? {
-        let path = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Superspace/desktop-target.json")
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+    /// Reads the saved desktop target URL from `Application Support/Superspace/desktop-target.json` if present.
+    public static func readSavedDesktopTargetURL() -> String? {
+        let url = appSupportBaseURL
+            .appendingPathComponent("Superspace", isDirectory: true)
+            .appendingPathComponent("desktop-target.json")
+        guard let data = try? Data(contentsOf: url),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let urlStr = obj["url"] as? String,
               let u = URL(string: urlStr),
@@ -976,9 +995,11 @@ final class SuperspaceClient: @unchecked Sendable {
             if let explicit = stateDir, !explicit.isEmpty {
                 candidateDir = explicit
             } else if port == 4317 {
-                candidateDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Superspace")
+                candidateDir = Self.appSupportBaseURL.appendingPathComponent("Superspace", isDirectory: true).path
             } else {
-                candidateDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Superspace Dev/port-\(port)")
+                candidateDir = Self.appSupportBaseURL
+                    .appendingPathComponent("Superspace Dev", isDirectory: true)
+                    .appendingPathComponent("port-\(port)", isDirectory: true).path
             }
 
             let secretPath = (candidateDir as NSString).appendingPathComponent("secret")
@@ -1063,7 +1084,7 @@ final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    func fetchSpaceSnapshot() async {
+    public func fetchSpaceSnapshot() async {
         guard let url = URL(string: "/api/spaces?space=main", relativeTo: baseURL) else { return }
         var req = URLRequest(url: url)
         applyAuthHeaders(to: &req)
@@ -1495,7 +1516,11 @@ final class SuperspaceClient: @unchecked Sendable {
             let rawCursor = obj["cursor"] as? String
             let cursor = (rawCursor?.isEmpty == false) ? rawCursor : nil
             var inlineVis: (title: String, html: String)? = nil
+            var toolOutputs: [String: String] = [:]
             let parsed = rawEntries.compactMap { raw -> ChatEntry? in
+                if let (tid, outText) = parseToolResult(raw) {
+                    toolOutputs[tid] = outText
+                }
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
                     inlineVis = extracted
                 }
@@ -1507,6 +1532,7 @@ final class SuperspaceClient: @unchecked Sendable {
                 s.earlierCursor = cursor
                 s.loadingEarlier = false
                 s.entries = Array(parsed.suffix(2500))
+                s.toolOutputsById = toolOutputs
                 if let vis = inlineVis {
                     s.inlineVisualHTML = vis
                     s.onWebContentChanged?()
@@ -1516,7 +1542,11 @@ final class SuperspaceClient: @unchecked Sendable {
         } else if type == "append" {
             let rawEntries = (obj["entries"] as? [[String: Any]] ?? [])
             var inlineVis: (title: String, html: String)? = nil
+            var toolOutputs: [String: String] = [:]
             let parsed = rawEntries.compactMap { raw -> ChatEntry? in
+                if let (tid, outText) = parseToolResult(raw) {
+                    toolOutputs[tid] = outText
+                }
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
                     inlineVis = extracted
                 }
@@ -1524,6 +1554,13 @@ final class SuperspaceClient: @unchecked Sendable {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                var changed = false
+                if !toolOutputs.isEmpty {
+                    for (tid, outText) in toolOutputs {
+                        s.toolOutputsById[tid] = outText
+                    }
+                    changed = true
+                }
                 let existing = Set(s.entries.map(\.id))
                 let fresh = parsed.filter { !existing.contains($0.id) }
                 if !fresh.isEmpty {
@@ -1537,6 +1574,9 @@ final class SuperspaceClient: @unchecked Sendable {
                         s.inlineVisualHTML = vis
                         s.onWebContentChanged?()
                     }
+                    changed = true
+                }
+                if changed {
                     s.markDirty()
                 }
             }
@@ -1587,6 +1627,7 @@ final class SuperspaceClient: @unchecked Sendable {
             return ChatEntry(id: id, kind: "assistant", text: raw, toolName: nil, isError: false)
         case "tool-use":
             let name = dict["name"] as? String ?? "Tool"
+            let toolUseId = (dict["toolUseId"] as? String) ?? (dict["tool_use_id"] as? String) ?? id
             let input = dict["input"] as? [String: Any]
             let summary = (input?["description"] as? String)
                 ?? (input?["command"] as? String)
@@ -1594,7 +1635,7 @@ final class SuperspaceClient: @unchecked Sendable {
                 ?? (input?["pattern"] as? String)
                 ?? ""
             let label = summary.isEmpty ? name : "\(name) · \(summary)"
-            return ChatEntry(id: id, kind: "tool", text: label, toolName: name, isError: false)
+            return ChatEntry(id: id, kind: "tool", text: label, toolName: name, isError: false, toolUseId: toolUseId)
         case "notice":
             let text = dict["text"] as? String ?? ""
             let isErr = (dict["tone"] as? String) == "error"
@@ -1602,6 +1643,17 @@ final class SuperspaceClient: @unchecked Sendable {
         default:
             return nil
         }
+    }
+
+    private func parseToolResult(_ dict: [String: Any]) -> (toolUseId: String, text: String)? {
+        guard let kind = dict["kind"] as? String, kind == "tool-result" || kind == "tool_result" else { return nil }
+        guard let toolUseId = (dict["toolUseId"] as? String) ?? (dict["tool_use_id"] as? String), !toolUseId.isEmpty else {
+            return nil
+        }
+        let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let capped = text.count > 4000 ? String(text.prefix(4000)) + "\n…" : text
+        return (toolUseId, capped)
     }
 
     /// Extracts fenced ` ```superspace-ui title="..." ... ``` ` HTML blocks so Chromium OSR renders them live.

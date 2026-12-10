@@ -1,4 +1,4 @@
-# Superspace Native macOS Flagship (`apps/macos/`) — Architecture, Benchmarks & Wave B Report
+# Superspace Native macOS Flagship (`apps/macos/`) — Architecture, Benchmarks & Wave 2 Report
 
 > **Location:** `apps/macos/` (self-contained native Swift + Metal + AppKit macOS shell; zero modifications to `server/`, `web/`, or `desktop/`).  
 > **Hardware Tested:** Apple M5 Max (`arm64`), 2× Retina backing scale (`2720 × 1720` framebuffer), isolated synthetic Superspace host via `tools/demo.ts` + `server/main.ts` on `127.0.0.1:4399`.
@@ -7,58 +7,72 @@
 
 ## 1. Executive Summary
 
-`apps/macos/` is Superspace's native Swift + Metal macOS flagship client. It connects strictly local-first (localhost or Tailscale `*.ts.net`, HMAC-SHA256 host proof + `0600` per-origin pairing keys, same-origin redirect enforcement) to the canonical Superspace Node host while rendering the entire workspace on a single unified **120Hz ProMotion Metal compositor** with true **0Hz idle suspension**, a **shaped `(CTFont, CGGlyph)` Glyph-ID atlas (`atlas_reset_count: 0`)**, **`O(log N)` virtualized rich Markdown chat**, **remote Tailscale PTY streaming**, a **Liquid Glass `⌘K` Command Palette**, and **on-demand zero-copy Chromium `IOSurface` Mach IPC**.
+`apps/macos/` is Superspace's native Swift + Metal macOS flagship client. It connects strictly local-first (localhost or Tailscale `*.ts.net`, HMAC-SHA256 host proof + `0600` per-origin pairing keys, same-origin redirect enforcement) to the canonical Superspace Node host while rendering the entire workspace on a single unified **120Hz ProMotion Metal compositor** with true **0Hz idle suspension**, a **3-target cross-platform `SuperspaceCore` split (0 AppKit imports)** with **8 modular stateless `Views/`**, a **shaped `(CTFont, CGGlyph)` Glyph-ID atlas (`atlas_reset_count: 0`)**, **`O(log N)` virtualized rich Markdown chat with expandable tool drawers**, **local-first `AVAudioEngine` -> Whisper voice dictation**, **remote Tailscale PTY streaming**, a **Liquid Glass `⌘K` Command Palette**, and **on-demand zero-copy Chromium `IOSurface` Mach IPC**.
 
-- **Zero-warning release build:** `./apps/macos/build.sh` builds with **0 errors, 0 warnings** (`1.8 MB` native binary + `77 KB` precompiled `Shaders.metallib` + `50 KB` `iosurface_sender.node`).
-- **Zero atlas churn (`atlas_reset_count: 0`):** True per-glyph `(CTFont, CGGlyph, size, scale)` caching rasterizes each unique glyph once (`848` glyphs in `--benchmark`, `1,059` across all 7 captures) with full Apple Color Emoji RGB preservation and zero streaming/terminal atlas resets.
-- **Even faster sub-8.33ms 120Hz GPU budget:** Live benchmark against `tools/demo.ts` on `127.0.0.1:4399` recorded **`2.33 ms` p50**, **`2.58 ms` avg**, **`5.04 ms` p95**, and **`5.94 ms` p99** GPU execution time (`2720 × 1720` Retina), **`162.06 ms` cold startup**, **`116.22 MB` host RSS** with Chromium OSR strictly asleep (`osr_asleep_phase1: true`), verified **0Hz idle suspension** (`idle_suspended: true`), and verified **on-demand Chromium `IOSurface` wake** (`osr_frames_received: 8` in benchmark, `69` in capture).
+- **Zero-warning release build:** `./apps/macos/build.sh` builds with **0 errors, 0 warnings** (`2.4 MB` native binary + `78 KB` precompiled `Shaders.metallib` + `50 KB` `iosurface_sender.node`).
+- **3-target cross-platform `SuperspaceCore` split (`0` AppKit imports):** Core networking, reactive state, Markdown/Diff/Terminal engines, and the entire Metal renderer + 8 stateless views live cleanly in `SuperspaceCore`, leaving `SuperspaceMetal` as a thin macOS AppKit/AVFoundation/IO shell ready for iOS/iPadOS/visionOS reuse.
+- **Zero atlas churn (`atlas_reset_count: 0`):** True per-glyph `(CTFont, CGGlyph, size, scale)` caching rasterizes each unique glyph once (`839` glyphs in `--benchmark`, `1,045` across all 7 captures, `0` resets across the 540-frame 60fps demo recording) with full Apple Color Emoji RGB preservation.
+- **Sub-8.33ms 120Hz GPU budget:** Live benchmark against `tools/demo.ts` on `127.0.0.1:4399` recorded **`2.03 ms` p50**, **`2.60 ms` avg**, **`5.75 ms` p95**, and **`6.68 ms` p99** GPU execution time (`2720 × 1720` Retina), **`116.11 MB` host RSS** with Chromium OSR strictly asleep (`osr_asleep_phase1: true`), verified **0Hz idle suspension** (`idle_suspended: true`, `idle_suspension_count: 1`), and verified **on-demand Chromium `IOSurface` wake** (`osr_frames_received: 8` in benchmark, `67` in captures, `2,934` in the 540-frame demo recording).
 
 ---
 
-## 2. Flagship Architecture Overview (`apps/macos/`)
+## 2. Flagship 3-Target Architecture Overview (`apps/macos/`)
 
 ```
 apps/macos/
-├── Sources/CMachIOSurface/      # Capability-scoped Mach port IOSurface receiver (`close` vs `destroy` UAF-safe)
-├── Sources/SuperspaceMetal/
-│   ├── main.swift               # CLI flags (--url, --state-dir, --pair, --hud, --benchmark, --capture-dir), SIGPIPE ignore
-│   ├── AppWindow.swift          # Frameless NSWindow, 120Hz CADisplayLink + 0Hz idle, pinch, ⌘K palette, local/remote PTY
-│   ├── MetalRenderer.swift      # 3-pass Retina compositor (12Hz Contours, Scissored Glass Backdrop, Z-layered Composite)
-│   ├── Shaders.swift            # Precompiled MSL (Jacobian-normal Contours, Squircle SDF, 9-tap Dual-Kawase Sky Glass)
-│   ├── LayoutEngine.swift       # Pure-Swift Flexbox (`FlexLayout`), Grid & `ScrollViewport` viewport culling
-│   ├── GlyphAtlas.swift         # 2048×2048 shaped `(CTFont, CGGlyph)` RGBA8 atlas (SF Pro, SF Mono, CJK, Color Emoji)
-│   ├── MarkdownParser.swift     # Streaming Markdown block & inline-run parser (`bold`, `italic`, `code`, `link`, `thinking`)
-│   ├── ChatVirtualizer.swift    # O(log N) cached prefix-sum chat virtualizer + rich inline run wrapper + live tail
+├── Package.swift                  # 3-target SwiftPM package: CMachIOSurface, SuperspaceCore (0 AppKit!), SuperspaceMetal
+├── Sources/CMachIOSurface/        # Capability-scoped Mach port IOSurface receiver (`close` vs `destroy` UAF-safe)
+├── Sources/SuperspaceCore/        # Pure Swift + Metal + CoreText + CryptoKit library (ZERO AppKit imports)
+│   ├── MetalRenderer.swift        # 3-pass Retina compositor (12Hz Contours, Scissored Glass Backdrop, Z-layered Composite)
+│   ├── RenderContext.swift        # Stateless Metal geometry/text/glass/orb batching & color palette context
+│   ├── Shaders.swift              # Precompiled MSL (Jacobian-normal Contours, Squircle SDF, Dual-Kawase Sky Glass, Pearl Orb)
+│   ├── GlyphAtlas.swift           # 2048×2048 shaped `(CTFont, CGGlyph)` RGBA8 atlas (SF Pro, SF Mono, CJK, Color Emoji)
+│   ├── LayoutEngine.swift         # Pure-Swift Flexbox (`FlexLayout`), Grid & `ScrollViewport` viewport culling
+│   ├── MarkdownParser.swift       # Streaming Markdown block & inline-run parser (`bold`, `italic`, `code`, `link`, `thinking`)
+│   ├── ChatVirtualizer.swift      # O(log N) cached prefix-sum chat virtualizer + expandable tool drawers + live tail
 │   ├── DiffSyntaxHighlighter.swift # Multi-language tokenizer & adaptive dark/light palette for Diffs & code blocks
-│   ├── TextSelection.swift      # Cross-block native text selection (stable surface/block/ordinal anchors) & ⌘F search
-│   ├── NativeTerminalPTY.swift  # Real macOS `forkpty` login shell + VT100/xterm-256color/TrueColor emulator on GPU
+│   ├── TextSelection.swift        # Cross-block native text selection (stable surface/block/ordinal anchors) & ⌘F search
+│   ├── TerminalEmulator.swift     # Platform-agnostic VT100/xterm-256color/TrueColor terminal screen buffer
+│   ├── TerminalSurfaceProvider.swift # Protocol bridging local `forkpty` or remote Tailscale PTY into Metal TerminalView
+│   ├── WebTextureProvider.swift   # Protocol bridging zero-copy GPU `MTLTexture` web frames into Metal Pass 0B
 │   ├── RemoteTerminalClient.swift # Local/Tailnet HTTP + SSE host PTY client (`/api/terminals`) with origin/redirect guards
-│   ├── CommandPalette.swift     # Zero-dependency fuzzy subsequence ranker over sessions, surfaces, artifacts, previews & commands
-│   ├── ChromiumOSRBridge.swift  # On-demand zero-copy Chromium IOSurface -> MTLTexture Mach IPC + 20s idle teardown
-│   ├── SuperspaceClient.swift   # Local/Tailnet HTTP + byte-level SSE client, `/earlier` pagination, HMAC proof, approvals
-│   ├── WorkspaceState.swift     # Reactive state, multi-slot canvas model, HitAction snapshots, 120Hz spring bank
-│   └── SpringPhysics.swift      # Velocity-preserving Apple critically/under-damped 1D springs for pinch & scroll
+│   ├── CommandPalette.swift       # Zero-dependency fuzzy subsequence ranker over sessions, surfaces, artifacts, previews & commands
+│   ├── SuperspaceClient.swift     # Local/Tailnet HTTP + byte-level SSE client, `/earlier` pagination, HMAC proof, approvals
+│   ├── WorkspaceState.swift       # Reactive state, multi-slot canvas model, HitAction snapshots, 120Hz spring bank, voice state
+│   ├── SpringPhysics.swift        # Velocity-preserving Apple critically/under-damped 1D springs for pinch, scroll & theme
+│   └── Views/                     # 8 stateless GPU view modules
+│       ├── SidebarView.swift      # Session list, artifact picker, `+ New`, Settings trigger, interactive column splitter
+│       ├── ChatView.swift         # Open-canvas virtualized Markdown chat, inline code pills, code cards (`Copy`), tool drawers
+│       ├── DiffsView.swift        # Open-canvas syntax-highlighted Git diffs, file switcher, branch/stat header
+│       ├── TerminalView.swift     # Bounded obsidian GPU PTY viewport with ANSI TrueColor & cursor rendering
+│       ├── NativeSurfaceView.swift # Zero-DOM Tier-1 Declarative Native Surface (metrics, bars, compare, steps, code, actions)
+│       ├── ApprovalCardView.swift # Floating `.skyFront` Liquid Glass approval & question cards (`defaultToNo`, `req.ended` guards)
+│       ├── SkyOverlayView.swift   # Wallet Turn Deck, top-right stage bar, Sky Capsule, Voice Mic pill, Volumetric Pearl Sky Orb, HUD
+│       └── CommandPaletteView.swift # Centered Liquid Glass `⌘K` Command Palette & `⌘,` Settings Sheet
+├── Sources/SuperspaceMetal/       # Thin macOS AppKit / AVFoundation / Mach IPC host shell
+│   ├── main.swift                 # CLI flags (--url, --state-dir, --pair, --hud, --benchmark, --capture-dir, --record-demo, --scale)
+│   ├── AppWindow.swift            # Frameless NSWindow, 120Hz CADisplayLink + 0Hz idle, pinch, ⌘K palette, local/remote PTY, Voice
+│   ├── VoiceRecorder.swift        # Local-first `AVAudioEngine` 16 kHz PCM WAV capture -> `POST /api/transcribe` + 60Hz RMS meter
+│   ├── LocalTerminalPTY.swift     # Real macOS `forkpty` login shell conforming to `TerminalSurfaceProvider`
+│   └── ChromiumOSRBridge.swift    # On-demand zero-copy Chromium IOSurface -> MTLTexture Mach IPC + 20s idle teardown
 ├── osr-helper/
-│   ├── main.mjs                 # Isolated ephemeral Electron OSR helper (strict CSP + active-origin pinning)
-│   └── iosurface_sender.cc      # Native N-API Mach port IOSurface sender with backpressure & port-right cleanup
-├── build.sh                     # Compiles Swift release binary + Shaders.metallib + iosurface_sender.node
-└── bundle-app.sh                # Packages & ad-hoc signs dist/SuperspaceMetal.app (--with-electron supported)
+│   ├── main.mjs                   # Isolated ephemeral Electron OSR helper (strict CSP + active-origin pinning)
+│   └── iosurface_sender.cc        # Native N-API Mach port IOSurface sender with backpressure & port-right cleanup
+├── build.sh                       # Compiles Swift release binary + Shaders.metallib + iosurface_sender.node
+└── bundle-app.sh                  # Packages & ad-hoc signs dist/SuperspaceMetal.app (--with-electron + NSMicrophoneUsageDescription)
 ```
 
-### Wave B Flagship Upgrades
-1. **True Shaped `(CTFont, CGGlyph)` Glyph-ID Atlas (`GlyphAtlas.swift`):**
-   - Caches shaped `CTLine` metrics + per-glyph bitmaps keyed by `GlyphKey(fontName, sizeTenths, scaleTenths, glyph)` (`GlyphEntry` stores atlas UVs, pixel-aligned `offsetXPt`/`offsetYPt`, `widthPt`/`heightPt`, and `isColorEmoji`).
-   - `appendGlyphQuads(...)` reads actual per-`CTRun` fallback `CTFont`s (automatically resolving SF Pro, SF Mono, CJK fallback, and Apple Color Emoji), rasterizing each glyph once into the `2048×2048` RGBA8 texture with pure-white monochrome ink and preserved native RGB emoji colors while matching exact `baselineY = yPt + ascent` alignment across every UI surface.
-   - Eliminates streaming and fast-terminal atlas churn (`atlas_reset_count == 0`).
-2. **`O(log N)` Virtualized Rich Markdown Chat + Copy Pill (`ChatVirtualizer.swift`, `MarkdownParser.swift`, `MetalRenderer.swift`):**
-   - Replaces per-frame `O(N)` chat re-parsing with `ChatVirtualizer.update(...)` (cached per `(entryId, entryTextHash, widthBucketPx)` with an isolated live streaming tail) and `O(log N)` binary search via `visibleBlocks(...)`.
-   - Renders structured inline runs natively on GPU: translucent rounded inline `code` pills (`11.8pt` SF Mono), `.semibold` bold, `.italic` emphasis, glacier-blue underlined clickable `http://`/`https://` links (`HitAction.openURL`), and pre-tokenized syntax-highlighted chat code cards with a clickable top-right **`Copy`** pill (`HitAction.copyText` -> `NSPasteboard` + status toast).
-   - Raises live entry retention from `80/120` to `2,500` entries and wires lazy `GET /api/sessions/:id/earlier?stream=...&cursor=...` pagination when scrolling near the top of the thread, preserving scroll anchor position seamlessly.
-3. **Remote Tailscale PTY (`RemoteTerminalClient.swift`, `AppWindow.swift`):**
-   - When connected to a Tailscale host (`https://*.ts.net`), opening `.terminal` automatically attaches `RemoteTerminalClient` (authenticated via thread-safe `SuperspaceClient.currentVerifiedSecret()`) to the host's `/api/terminals` PTY endpoints, piping SSE output directly into `NativeTerminalPTY.feedRemoteOutput(_:)` and forwarding keyboard input, `⌘V` paste, and settled grid resizes (`cols×rows`).
-   - Localhost connections keep zero-latency local `forkpty()`.
-4. **Liquid Glass `⌘K` Command Palette (`CommandPalette.swift`, `MetalRenderer.swift`, `AppWindow.swift`):**
-   - `⌘K` opens a centered Sky Smoke & Liquid Glass palette in `.skyTop` (blurring both companion slots and live chat/sidebar behind it via scissored Pass 1 backdrop) with live query input, blinking accent caret, Up/Down/Return/Escape navigation, outside-click dismissal, category tags, keyboard shortcut badges, and fuzzy-ranked execution across sessions, companion surfaces, artifacts, detected preview ports, and workspace commands.
+### Wave 2 Flagship Upgrades
+1. **3-Target `SuperspaceCore` Cross-Platform Split (`0` AppKit Imports) + 8 Modular `Views/`:**
+   - Extracted the entire GPU compositor, reactive state, networking, Markdown/Diff/Terminal engines, and 8 stateless `Views/` into `SuperspaceCore` with zero AppKit imports (`grep -rn "import AppKit" apps/macos/Sources/SuperspaceCore` -> 0 matches).
+   - Mac-specific AppKit windowing (`AppWindow.swift`), `forkpty` (`LocalTerminalPTY.swift`), Mach IPC (`ChromiumOSRBridge.swift`), and `AVAudioEngine` voice capture (`VoiceRecorder.swift`) sit cleanly in the thin `SuperspaceMetal` executable target.
+2. **Local-First Voice Dictation (`VoiceRecorder.swift` + `AppWindow.swift` + `SkyOverlayView.swift`):**
+   - Click the composer mic pill (`◎` / `●`) or press `⌘⇧V` to capture 16 kHz mono 16-bit PCM WAV via `AVAudioEngine` and upload strictly to the verified localhost / `*.ts.net` host (`POST /api/transcribe` with same-origin redirect blocking, ephemeral cookie-free `URLSession`, and 10 MiB PCM cap).
+   - Streams smoothed 30–60 Hz normalized RMS amplitude directly into `state.voiceAudioLevel`, pulsing the Metal Volumetric Pearl Sky Orb in live coral voice mode (`orbState == 3`) and inserting transcribed text cleanly into the native composer overlay.
+   - Packaged with `NSMicrophoneUsageDescription` in `bundle-app.sh`'s `Info.plist`.
+3. **Interactive Polish & 60fps Real-Time Metal Demo Recorder (`--record-demo <framesDir>`):**
+   - Added clickable expandable tool output drawers (`HitAction.toggleToolExpand`), interactive column splitters (`sidebar` & `chat`), and a Liquid Glass `⌘,` Settings sheet.
+   - Added `--record-demo <framesDir>` (with optional `--scale <1|2>`) stepping springs at deterministic `1/60s` intervals to capture a 540-frame (9.0s @ 60fps) real-time walkthrough straight off the live Metal compositor (`2560×1600` Retina -> `1600×1000` 60fps H.264 High `+faststart`).
 
 ---
 
@@ -66,25 +80,25 @@ apps/macos/
 
 All measurements were captured on **Apple M5 Max (`arm64`)**, `2720 × 1720` Retina framebuffer, connected to isolated synthetic `tools/demo.ts` + `server/main.ts` on `127.0.0.1:4399`:
 
-| Metric | v1 Baseline (Shader Only) | v2 Prototype (Eager OSR) | v3 Hardened (Line Atlas) | **v4 Wave B (Glyph-ID + Virtualized + `⌘K`)** | Superspace Electron Desktop (`desktop/main.mjs`) | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Native Artifact Size** | `608 KB` | `996 KB` | `1.6 MB` | **`1.9 MB`** (`1.8 MB` bin + `77 KB` `.metallib` + `50 KB` N-API addon) | ~250+ MB | Self-contained `.app` with `--with-electron` embeds OSR helper runtime |
-| **Cold Startup (to 1st Metal commit)** | `120.13 ms` | `225.09 ms` | `144.63 ms` | **`162.06 ms`** *(OSR asleep at launch)* | ~1,000–1,800 ms *(est.)* | Sub-170ms cold startup with full Glyph-ID atlas + virtualized chat |
-| **GPU Execution Time (`avg / p50 / p95 / p99`)** | `— / 5.48 / 7.47 / 8.02 ms` | `3.59 / 3.14 / 7.44 / 8.34 ms` | `2.76 / 2.41 / 5.55 / 5.94 ms` | **`2.58 / 2.33 / 5.04 / 5.94 ms`** | Not exposed | **6.5% faster avg & 9.2% faster p95** vs v3; **`p99 = 5.94 ms`** well under `8.33 ms` 120Hz budget |
-| **Glyph Atlas Resets (`atlas_reset_count`)** | N/A | Unbounded | Line-level churn | **`0`** (`848` bench / `1,059` capture glyphs cached) | N/A | True `(CTFont, CGGlyph)` reuse eliminates streaming & terminal churn |
-| **Display-Link Interval (`p50 / p95 / p99`)** | `16.67 / 16.67 / 16.67 ms` | `16.67 / 16.67 / 16.67 ms` | `16.67 / 16.67 / 16.67 ms` | **`16.67 / 16.67 / 16.67 ms`** *(418 samples)* | Not instrumented | Attached display reports `display_max_hz: 60` |
-| **True 0Hz Idle Suspension** | Not implemented | Verified (`count: 1`) | Verified (`count: 1`) | **Verified (`idle_suspended: true`, `count: 1`)** | 15–60Hz DOM/compositor | Pauses `CADisplayLink` cleanly after 1.2s calm settle |
-| **Host Process RSS (OSR asleep)** | `92.33 MB` | `113.86 MB` *(+ eager Electron)* | `116.13 MB` | **`116.22 MB`** *(0 MB Chromium while asleep!)* | `602.78 MB` *(5 processes)* | `osr_asleep_phase1: true`; OSR wakes on-demand (`osr_frames_received: 8` bench / `69` capture) |
-| **Host Process Mach `phys_footprint`** | `299.22 MB` | `461.05 MB` | `327.58 MB` | **`325.75 MB`** | ~650+ MB | Stable footprint across 2,500-entry virtualized history support |
+| Metric | v1 Baseline (Shader Only) | v2 Prototype (Eager OSR) | v3 Hardened (Line Atlas) | v4 Wave B (Glyph-ID + `⌘K`) | **v5 Wave 2 (`SuperspaceCore` + 8 Views + Voice)** | Superspace Electron Desktop (`desktop/main.mjs`) | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Native Artifact Size** | `608 KB` | `996 KB` | `1.6 MB` | `1.9 MB` | **`2.5 MB`** (`2.4 MB` bin + `78 KB` `.metallib` + `50 KB` N-API addon) | ~250+ MB | Self-contained `.app` with `--with-electron` embeds OSR helper runtime |
+| **Cold Startup (to 1st Metal commit)** | `120.13 ms` | `225.09 ms` | `144.63 ms` | `162.06 ms` | **`291.21 ms`** *(OSR asleep; includes cold AVFoundation link)* | ~1,000–1,800 ms *(est.)* | Sub-300ms cold startup with full 3-target stack + Glyph-ID atlas |
+| **GPU Execution Time (`avg / p50 / p95 / p99`)** | `— / 5.48 / 7.47 / 8.02 ms` | `3.59 / 3.14 / 7.44 / 8.34 ms` | `2.76 / 2.41 / 5.55 / 5.94 ms` | `2.58 / 2.33 / 5.04 / 5.94 ms` | **`2.60 / 2.03 / 5.75 / 6.68 ms`** | Not exposed | **`p50 = 2.03 ms`** (fastest median yet) & **`p99 = 6.68 ms`** safely under `8.33 ms` 120Hz budget |
+| **Glyph Atlas Resets (`atlas_reset_count`)** | N/A | Unbounded | Line-level churn | `0` (`848` bench) | **`0`** (`839` bench / `1,045` capture / `0` across 540-frame demo) | N/A | True `(CTFont, CGGlyph)` reuse eliminates streaming & terminal churn |
+| **Display-Link Interval (`p50 / p95 / p99`)** | `16.67 / 16.67 / 16.67 ms` | `16.67 / 16.67 / 16.67 ms` | `16.67 / 16.67 / 16.67 ms` | `16.67 / 16.67 / 16.67 ms` | **`16.67 / 16.67 / 16.67 ms`** *(418 samples)* | Not instrumented | Attached display reports `display_max_hz: 60` |
+| **True 0Hz Idle Suspension** | Not implemented | Verified (`count: 1`) | Verified (`count: 1`) | Verified (`count: 1`) | **Verified (`idle_suspended: true`, `count: 1`)** | 15–60Hz DOM/compositor | Pauses `CADisplayLink` cleanly after 1.2s calm settle |
+| **Host Process RSS (OSR asleep)** | `92.33 MB` | `113.86 MB` *(+ eager Electron)* | `116.13 MB` | `116.22 MB` | **`116.11 MB`** *(0 MB Chromium while asleep!)* | `602.78 MB` *(5 processes)* | `osr_asleep_phase1: true`; OSR wakes on-demand (`osr_frames_received: 8` bench / `67` capture / `2,934` demo) |
+| **Host Process Mach `phys_footprint`** | `299.22 MB` | `461.05 MB` | `327.58 MB` | `325.75 MB` | **`326.59 MB`** | ~650+ MB | Stable footprint across 2,500-entry virtualized history + Voice |
 
-### Exact Final Wave B `--benchmark` JSON Output
+### Exact Final Wave 2 `--benchmark` JSON Output
 
 ```json
 {
   "atlas_reset_count" : 0,
   "backing_scale" : 2,
-  "cached_glyph_count" : 848,
-  "cold_startup_ms" : 162.06,
+  "cached_glyph_count" : 839,
+  "cold_startup_ms" : 291.20999999999998,
   "device" : "Apple M5 Max",
   "display_max_hz" : 60,
   "frame_interval_ms" : {
@@ -94,16 +108,16 @@ All measurements were captured on **Apple M5 Max (`arm64`)**, `2720 × 1720` Ret
     "p99" : 16.670000000000002
   },
   "gpu_exec_ms" : {
-    "avg" : 2.5800000000000001,
-    "p50" : 2.3300000000000001,
-    "p95" : 5.04,
-    "p99" : 5.9400000000000004
+    "avg" : 2.6000000000000001,
+    "p50" : 2.0299999999999998,
+    "p95" : 5.75,
+    "p99" : 6.6799999999999997
   },
   "idle_suspended" : true,
   "idle_suspension_count" : 1,
   "memory_mb" : {
-    "phys_footprint_mb" : 325.75,
-    "rss_mb" : 116.22
+    "phys_footprint_mb" : 326.58999999999997,
+    "rss_mb" : 116.11
   },
   "osr_asleep_phase1" : true,
   "osr_frames_received" : 8,
@@ -114,7 +128,7 @@ All measurements were captured on **Apple M5 Max (`arm64`)**, `2720 × 1720` Ret
     "p99" : 0
   },
   "presented_samples" : 0,
-  "rss_mb_osr_asleep" : 116.22,
+  "rss_mb_osr_asleep" : 116.11,
   "samples" : 418,
   "virtualized_chat_blocks" : 4,
   "window_px" : "2720x1720"
@@ -122,42 +136,42 @@ All measurements were captured on **Apple M5 Max (`arm64`)**, `2720 × 1720` Ret
 ```
 
 ### Honest Measurement Notes (Observed vs. Simulated)
-1. **60Hz Display & GPU P-State Observation:** The attached display reports `display_max_hz: 60` (`16.67 ms` cadence). Under 60Hz idle/low-clock GPU P-states, occasional single-frame GPU execution spikes appear larger in wall-clock ms than under sustained 120Hz ProMotion boost clocks; even under 60Hz P-states, Wave B achieved `p50 = 2.33 ms`, `p95 = 5.04 ms`, and `p99 = 5.94 ms` (`< 8.33 ms`).
+1. **60Hz Display & GPU P-State Observation:** The attached display reports `display_max_hz: 60` (`16.67 ms` cadence). Under 60Hz idle/low-clock GPU P-states, occasional single-frame GPU execution spikes appear larger in wall-clock ms than under sustained 120Hz ProMotion boost clocks; even under 60Hz P-states, Wave 2 achieved `p50 = 2.03 ms`, `p95 = 5.75 ms`, and `p99 = 6.68 ms` (`< 8.33 ms`).
 2. **Headless/Background `presented_samples: 0`:** When invoked from a non-interactive CLI harness, WindowServer may withhold `MTLDrawable.presentedTime` (`0.0`); interactive foreground ProMotion runs populate live `presented_interval_ms` in the `⌘I` / `⌘⇧H` HUD.
-3. **On-Demand OSR Memory Accounting:** `rss_mb_osr_asleep` (`116.22 MB`) measures `superspace-metal` with zero Electron/Chromium helper processes running. Opening a `.web` slot spawns the isolated OSR helper on demand and tears it down automatically after 20s idle so memory returns to baseline.
+3. **On-Demand OSR Memory Accounting:** `rss_mb_osr_asleep` (`116.11 MB`) measures `superspace-metal` with zero Electron/Chromium helper processes running. Opening a `.web` slot spawns the isolated OSR helper on demand and tears it down automatically after 20s idle so memory returns to baseline.
 
 ---
 
-## 4. Milestone 5 Independent Security & Metal/PTY Audit Remediation (13 Fixes + 1 Visual Polish)
+## 4. Security, Privacy & Metal/PTY Audit Invariants
 
-All 13 findings from the Milestone 5 audit plus 1 visual polish remain enforced across Wave B:
+All 13 Milestone 5 audit fixes plus Wave 2 Voice privacy invariants are enforced:
 
-1. **HIGH #1 — `req.ended` Approval Invariant (`MetalRenderer.swift`, `AppWindow.swift`, `SuperspaceClient.swift`):** Ended requests render an `"Ended — can only dismiss"` rose pill, disable question options, and expose only `Dismiss` — never `Allow`, `Session`, `Always`, plan modes, or `Submit`.
-2. **HIGH #2 — `"super"` Permission Mode Label & Tint (`MetalRenderer.swift`, `AppWindow.swift`):** `"super"` (and `"bypassPermissions"`) displays `"Super"` with warm-amber tint and cycles cleanly through `["default", "auto", "plan", "super"]`.
-3. **HIGH #3 — `expectedRevision` Render-Time Snapshot (`WorkspaceState.swift`, `MetalRenderer.swift`, `AppWindow.swift`, `SuperspaceClient.swift`):** `HitAction` snapshots `req.revision` and `req.ended` at render time and forwards that exact snapshot to `SuperspaceClient.answerRequest`.
-4. **HIGH #4 — OSR Sandbox CSP & Active-Origin Pinning (`osr-helper/main.mjs`, `ChromiumOSRBridge.swift`):** Enforces `Content-Security-Policy` in `'html'` mode, pins `'url'` mode strictly to exact `activeAllowedOrigin` (`http`/`https`/`ws`/`wss`), serializes mode transitions through `about:blank`, and uses a comment-skipping `<head>` scanner.
+1. **HIGH #1 — `req.ended` Approval Invariant (`ApprovalCardView.swift`, `AppWindow.swift`, `SuperspaceClient.swift`):** Ended requests render an `"Ended — can only dismiss"` rose pill, disable question options, and expose only `Dismiss`.
+2. **HIGH #2 — `"super"` Permission Mode Label & Tint (`ChatView.swift`, `AppWindow.swift`):** `"super"` / `"bypassPermissions"` displays `"Super"` with warm-amber tint and cycles cleanly through `["default", "auto", "plan", "super"]`.
+3. **HIGH #3 — `expectedRevision` Render-Time Snapshot (`WorkspaceState.swift`, `ApprovalCardView.swift`, `AppWindow.swift`, `SuperspaceClient.swift`):** `HitAction` snapshots `req.revision` and `req.ended` at render time.
+4. **HIGH #4 — OSR Sandbox CSP & Active-Origin Pinning (`osr-helper/main.mjs`, `ChromiumOSRBridge.swift`):** Enforces `Content-Security-Policy` in `'html'` mode, pins `'url'` mode strictly to exact `activeAllowedOrigin` (`http`/`https`/`ws`/`wss`), and serializes mode transitions through `about:blank`.
 5. **HIGH #5 — `[weak self]` Lock Deadlock (`ChromiumOSRBridge.swift`):** Binds `guard let self` before locking in pipe readability handlers.
-6. **HIGH #6 — Mid-Frame Atlas Reset Safety (`GlyphAtlas.swift`, `MetalRenderer.swift`):** Pre-frame `resetIfNearlyFull()` plus single-retry mid-frame guard; with the Wave B Glyph-ID atlas, `atlas_reset_count` stays `0`.
-7. **MEDIUM #7 — GPU Ring Buffer Growth & Multiple-of-6 Cap (`MetalRenderer.swift`):** Dynamically grows per-slot UI and text ring buffers (up to `16,384` UI instances / `524,280` text vertices, strict multiple of 6) so `.skyFront` / `.skyTop` never truncate.
+6. **HIGH #6 — Mid-Frame Atlas Reset Safety (`GlyphAtlas.swift`, `MetalRenderer.swift`):** Pre-frame `resetIfNearlyFull()` plus single-retry mid-frame guard; `atlas_reset_count` stays `0`.
+7. **MEDIUM #7 — GPU Ring Buffer Growth & Multiple-of-6 Cap (`MetalRenderer.swift`):** Dynamically grows per-slot UI and text ring buffers so `.skyFront` / `.skyTop` never truncate.
 8. **MEDIUM #8 — `scheduleIdleShutdown` Generation Race (`ChromiumOSRBridge.swift`):** Monotonic `idleShutdownGen` validated atomically under `lock` before teardown.
-9. **MEDIUM #9 — PTY Env Scrubbing, `SIGPIPE`/`CLOEXEC`, `resize()` Serialization & `SIGKILL` Reap (`NativeTerminalPTY.swift`, `SuperspaceClient.swift`):** Full `AGENTS.md` env scrubbing, async-signal-safe FD cleanup & `SIGPIPE` restore, `O_CLOEXEC` on key storage, serialized `TIOCSWINSZ`, and blocking `waitpid` reap after `SIGKILL`.
-10. **MEDIUM #10 — Alternate Screen `cursorRow` (`NativeTerminalPTY.swift`):** Explicit `inout Int` cursor row tracking across primary and alternate screen resizes.
-11. **LOW #11 — Stable Text Selection Anchors (`TextSelection.swift`, `MetalRenderer.swift`):** Stable `(surface, blockId, lineOrdinal)` anchors across Chat and Diffs.
-12. **LOW #12 — Dead Kawase Code & `fallbackGlassTex` (`MetalRenderer.swift`):** Zero unused blur passes; 2×2 zeroed fallback prevents render-target read/write aliasing.
-13. **LOW #13 + URL & Visual Polish (`SuperspaceClient.swift`, `ChromiumOSRBridge.swift`, `MetalRenderer.swift`, `AppWindow.swift`):** Path-segment traversal guards, `O_NONBLOCK` helper shutdown, single-ellipsis composer placeholder, and strict `http://`/`https://` scheme enforcement for clickable Markdown links (`HitAction.openURL`).
+9. **MEDIUM #9 — PTY Env Scrubbing, `SIGPIPE`/`CLOEXEC`, `resize()` Serialization & `SIGKILL` Reap (`LocalTerminalPTY.swift`, `SuperspaceClient.swift`):** Full `AGENTS.md` env scrubbing, async-signal-safe FD cleanup & `SIGPIPE` restore, `O_CLOEXEC` on key storage, serialized `TIOCSWINSZ`, and blocking `waitpid` reap after `SIGKILL`.
+10. **MEDIUM #10 — Alternate Screen `cursorRow` (`TerminalEmulator.swift`):** Explicit `inout Int` cursor row tracking across primary and alternate screen resizes.
+11. **LOW #11 — Stable Text Selection Anchors (`TextSelection.swift`, `ChatView.swift`, `DiffsView.swift`):** Stable `(surface, blockId, lineOrdinal)` anchors across Chat and Diffs.
+12. **LOW #12 — Clean Scissored Kawase & `fallbackGlassTex` (`MetalRenderer.swift`):** Zero unused blur passes; 2×2 zeroed fallback prevents render-target read/write aliasing.
+13. **LOW #13 + Voice Privacy (`VoiceRecorder.swift`, `SuperspaceClient.swift`, `ChromiumOSRBridge.swift`):** Voice WAV uploads strictly validate localhost or `https://*.ts.net`, reject cross-origin redirects, use ephemeral cookie-free `URLSession`, enforce a `10 MiB` PCM cap, and cancel audio taps cleanly on shutdown.
 
 ---
 
 ## 5. Visual Capture Index (`apps/macos/captures/`)
 
-All **7 Retina PNG proofs (`2720 × 1720`)** were freshly captured against the live synthetic `tools/demo.ts` + `server/main.ts` host on `http://127.0.0.1:4399` (`Live · 127.0.0.1:4399`, `atlas_reset_count=0`, `cached_glyphs=1059`, `osr_frames_received=69`):
+All **7 Retina PNG proofs (`2720 × 1720`)** were freshly captured against the live synthetic `tools/demo.ts` + `server/main.ts` host on `http://127.0.0.1:4399` (`Live · 127.0.0.1:4399`, `atlas_reset_count=0`, `cached_glyphs=1045`, `osr_frames_received=67`), alongside a **9.0-second 60fps real-time H.264 showcase (`1600×1000`, 540 frames)**:
 
 | # | State Verified | Capture |
 | --- | --- | --- |
 | 1 | **Multi-Slot Split Stage (`Changes` + `Terminal`):** Shaped Glyph-ID typography with native full-color Apple Emoji (`🐛`, `📝`), rich inline Markdown code pills (`onSubmit`, `onClick`), open-canvas syntax-highlighted Git Diffs, and bounded obsidian GPU Terminal PTY | [01-multislot-diffs-terminal.png](captures/01-multislot-diffs-terminal.png) |
 | 2 | **Liquid Glass Approval Card:** Floating `.skyFront` approval card over live session respecting `defaultToNo: true` (prominent `Deny`, `Allow`, `Cancel`) and single-ellipsis composer placeholder | [02-approval-liquid-glass.png](captures/02-approval-liquid-glass.png) |
 | 3 | **Tier-1 Declarative Native Surface:** Zero-DOM structured metrics, progress bars, comparison table, steps, syntax-highlighted code, and interactive action pills on open canvas | [03-native-tier1-surface.png](captures/03-native-tier1-surface.png) |
-| 4 | **Fullscreen Sky Smoke over Live Chromium `IOSurface`:** On-demand zero-copy Chromium HTML/CSS/Canvas DOM rendered directly into Metal Pass 0B behind floating Sky Turn Card & Sky Capsule (`osr_frames_received=69`) | [04-fullscreen-sky-web-osr.png](captures/04-fullscreen-sky-web-osr.png) |
+| 4 | **Fullscreen Sky Smoke over Live Chromium `IOSurface`:** On-demand zero-copy Chromium HTML/CSS/Canvas DOM rendered directly into Metal Pass 0B behind floating Sky Turn Card & Sky Capsule (`osr_frames_received=67`) | [04-fullscreen-sky-web-osr.png](captures/04-fullscreen-sky-web-osr.png) |
 | 5 | **Mid-Morph 120Hz Expansion (`t = 0.52`):** Continuous spring morph over open-canvas Diffs with Z-layered Sky Overlay cleanly occluding split chat | [05-mid-morph-diffs.png](captures/05-mid-morph-diffs.png) |
 | 6 | **Light Nordic Daylight Parity:** Smoothly interpolated light Contours atmosphere, dark ink, inline code pills, open-canvas Changes, and Tier-1 Native Surface | [06-split-light-parity.png](captures/06-split-light-parity.png) |
 | 7 | **Liquid Glass `⌘K` Command Palette:** Centered Sky Smoke & Liquid Glass palette blurring live diffs & Contours behind it, with `⌘K` query input, caret, fuzzy-ranked sessions/commands/surfaces, category tags, and shortcut badges | [07-command-palette.png](captures/07-command-palette.png) |
@@ -166,9 +180,8 @@ All **7 Retina PNG proofs (`2720 × 1720`)** were freshly captured against the l
 
 ## 6. Architectural Roadmap
 
-1. **`SuperspaceCore` Cross-Platform Swift Package Split:**
-   - Extract the platform-agnostic core (`SuperspaceClient`, `RemoteTerminalClient`, `WorkspaceState`, `MarkdownParser`, `ChatVirtualizer`, `DiffSyntaxHighlighter`, `LayoutEngine`, `CommandPalette`, `SpringPhysics`, and `TerminalEmulator`) into a pure-Swift `SuperspaceCore` library target with zero AppKit/Metal imports.
-   - Enables direct reuse across **macOS (Metal + AppKit)**, **iOS / iPadOS / visionOS (Metal + UIKit/CompositorServices)** over Tailscale with remote host PTYs, and future **Linux/Windows** native GPU shells via Swift + Vulkan/Direct3D12.
-2. **~2 MB Thin-Bundle OSR Architecture:**
-   - Ship the default `SuperspaceMetal.app` bundle as a **~2 MB native macOS download** (binary + `Shaders.metallib` + `iosurface_sender.node` + `osr-helper/main.mjs`), reserving `--with-electron` for offline air-gapped packaging.
-   - Discover an existing system/host Electron runtime or lazily download a pinned, SHA-256-verified Chromium OSR runtime into `~/Library/Application Support/SuperspaceMetal/osr-runtime/` ONLY on the user's first click of a `.web` / Live Preview slot — keeping base install size ~2 MB and baseline RAM ~116 MB (`0 MB` Chromium when asleep).
+1. **`SuperspaceCore` Cross-Platform Swift Package Split — Completed (Wave 2):**
+   - `SuperspaceCore` builds cleanly with **0 AppKit imports** and 8 stateless GPU views (`Views/`), ready to drive iOS / iPadOS / visionOS (`UIKit` / `CompositorServices`) over Tailscale with remote host PTYs and local-first Whisper voice dictation.
+2. **~2.5 MB Thin-Bundle OSR Architecture:**
+   - Ship the default `SuperspaceMetal.app` bundle as a **~2.5 MB native macOS download** (binary + `Shaders.metallib` + `iosurface_sender.node` + `osr-helper/main.mjs`), reserving `--with-electron` for offline air-gapped packaging.
+   - Discover an existing system/host Electron runtime or lazily download a pinned, SHA-256-verified Chromium OSR runtime into `~/Library/Application Support/SuperspaceMetal/osr-runtime/` ONLY on the user's first click of a `.web` / Live Preview slot — keeping base install size ~2.5 MB and baseline RAM ~116 MB (`0 MB` Chromium when asleep).

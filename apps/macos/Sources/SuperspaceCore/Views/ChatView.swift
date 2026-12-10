@@ -1,0 +1,461 @@
+import Foundation
+import CoreGraphics
+import simd
+
+/// Stateless open-canvas Markdown Chat Thread view backed by O(log N) `ChatVirtualizer`,
+/// rich inline Markdown, syntax-highlighted code cards with `Copy`, and clickable expandable tool pills.
+public enum ChatView {
+    /// Renders the split chat thread and returns its pixel clip rect for selection/search highlights.
+    public static func render(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        virtualizer: ChatVirtualizer,
+        chatRect: CGRect,
+        windowW: Float,
+        windowH: Float,
+        composerH: Float,
+        expClamped: Float,
+        splitChatAlpha: Float
+    ) -> SIMD4<Float> {
+        guard splitChatAlpha > 0.01 else { return .zero }
+
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let selection = ctx.selection
+        let scale = ctx.scale
+        let light = ctx.light
+
+        let chatX = Float(chatRect.minX)
+        let chatW = Float(chatRect.width)
+
+        ctx.activeLayer = .base
+
+        let targetCenterX = (windowW - 486) * 0.5
+        let driftX = (targetCenterX - chatX) * expClamped * 0.45
+        let driftY = 48.0 * expClamped
+        let cx = chatX + driftX
+        let cw = chatW
+
+        // Interactive column splitter along the right edge of the Chat column
+        if splitChatAlpha > 0.5 {
+            state.hitRegions.append(HitRegion(
+                rectPt: CGRect(x: CGFloat(chatX + chatW - 3), y: 46, width: 10, height: CGFloat(max(60, windowH - 60))),
+                action: .startResizeDivider("chat")
+            ))
+        }
+
+        // Chat header right-side controls: Archive, Stop (when working), Permission Mode pill
+        var headerRightX = cx + cw - 14
+        let headerY = 11 + driftY * 0.25
+
+        // Archive pill
+        let archW: Float = 54
+        let archRect = CGRect(x: CGFloat(headerRightX - archW), y: CGFloat(headerY), width: CGFloat(archW), height: 22)
+        ctx.addSolidRect(
+            x: Float(archRect.minX), y: Float(archRect.minY), w: archW, h: 22,
+            radius: 11, fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.65,
+            opacity: splitChatAlpha * 0.88
+        )
+        ctx.drawLine(
+            "Archive",
+            x: Float(archRect.minX) + 8, y: Float(archRect.minY) + 4.5,
+            role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: splitChatAlpha
+        )
+        if splitChatAlpha > 0.5 {
+            state.hitRegions.append(HitRegion(rectPt: archRect, action: .archiveActiveSession))
+        }
+        headerRightX -= (archW + 5)
+
+        // Stop pill when working
+        if state.livePhase == "working" {
+            let stopW: Float = 44
+            let stopRect = CGRect(x: CGFloat(headerRightX - stopW), y: CGFloat(headerY), width: CGFloat(stopW), height: 22)
+            ctx.addSolidRect(
+                x: Float(stopRect.minX), y: Float(stopRect.minY), w: stopW, h: 22,
+                radius: 11, fill: SIMD4<Float>(0.92, 0.30, 0.34, 0.22), border: SIMD4<Float>(0.94, 0.36, 0.40, 0.45), borderWidth: 0.75,
+                opacity: splitChatAlpha
+            )
+            ctx.drawLine(
+                "Stop",
+                x: Float(stopRect.minX) + 10, y: Float(stopRect.minY) + 4.5,
+                role: .semibold, sizePt: 10.5, color: pal.badRose, opacity: splitChatAlpha
+            )
+            if splitChatAlpha > 0.5 {
+                state.hitRegions.append(HitRegion(rectPt: stopRect, action: .interruptTurn))
+            }
+            headerRightX -= (stopW + 5)
+        }
+
+        // Permission Mode pill (`Ask / Auto / Plan / Super`)
+        let modeLabel = permissionModeLabel(state.activePermissionMode)
+        let modeW = Float(atlas.measureWidth(text: modeLabel, role: .medium, sizePt: 10.5)) + 16
+        let modeRect = CGRect(x: CGFloat(headerRightX - modeW), y: CGFloat(headerY), width: CGFloat(modeW), height: 22)
+        let isSuperMode = (state.activePermissionMode == "super" || state.activePermissionMode == "bypassPermissions")
+        let modeTint: SIMD4<Float> = isSuperMode
+            ? SIMD4<Float>(0.98, 0.64, 0.14, 0.20)
+            : (state.activePermissionMode == "auto" ? SIMD4<Float>(0.34, 0.66, 0.99, 0.16) : pal.activePillFill)
+        let modeBorder: SIMD4<Float> = isSuperMode
+            ? SIMD4<Float>(0.98, 0.64, 0.14, 0.48)
+            : pal.activePillBorder
+        let modeTextCol: SIMD4<Float> = isSuperMode ? pal.warnAmber : pal.textSecondary
+        ctx.addSolidRect(
+            x: Float(modeRect.minX), y: Float(modeRect.minY), w: modeW, h: 22,
+            radius: 11, fill: modeTint, border: modeBorder, borderWidth: 0.75,
+            opacity: splitChatAlpha
+        )
+        ctx.drawLine(
+            modeLabel,
+            x: Float(modeRect.minX) + 8, y: Float(modeRect.minY) + 4.5,
+            role: .medium, sizePt: 10.5, color: modeTextCol, opacity: splitChatAlpha
+        )
+        if splitChatAlpha > 0.5 {
+            state.hitRegions.append(HitRegion(rectPt: modeRect, action: .cyclePermissionMode))
+        }
+        headerRightX -= (modeW + 8)
+
+        // Active session title
+        let activeTitle = state.activeSession?.title ?? "Superspace Thread"
+        let titleMaxW = CGFloat(max(60, headerRightX - (cx + 20)))
+        ctx.drawLine(
+            atlas.truncateSingleLine(text: activeTitle, role: .semibold, sizePt: 14, maxWidthPt: titleMaxW),
+            x: cx + 20, y: 13 + driftY * 0.25,
+            role: .semibold, sizePt: 14,
+            color: pal.textPrimary, opacity: splitChatAlpha
+        )
+
+        ctx.addSolidRect(
+            x: cx + 18, y: 44 + driftY * 0.25, w: cw - 36, h: 0.75,
+            radius: 0, fill: pal.hairlineColor, opacity: splitChatAlpha
+        )
+
+        let threadTop: Float = 54
+        let threadBottom: Float = windowH - composerH - 34
+        let threadH: Float = max(80, threadBottom - threadTop)
+        let threadClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, threadH * scale)
+        let textMaxW = CGFloat(max(80, cw - 46))
+
+        // True O(log N) virtualized chat layout (cached per entry + width bucket; supports expandable tool drawers!)
+        virtualizer.update(
+            entries: state.entries,
+            livePartialText: state.livePartialText,
+            maxWidthPt: textMaxW,
+            atlas: atlas,
+            expandedToolIds: state.expandedToolIds,
+            toolOutputsById: state.toolOutputsById
+        )
+        let totalContentH = virtualizer.totalContentHeight
+        state.threadMaxScrollY = Double(max(0, totalContentH - threadH + 16))
+        let startY = threadTop + max(0, threadH - totalContentH) - Float(max(0, totalContentH - threadH)) + Float(state.threadScrollY) + driftY
+
+        let viewportTopContentY = (threadTop - startY) + ChatVirtualizer.topPaddingPt
+        let viewportBottomContentY = (threadBottom - startY) + ChatVirtualizer.topPaddingPt
+        let visibleBlocks = virtualizer.visibleBlocks(
+            viewportTopContentY: viewportTopContentY,
+            viewportBottomContentY: viewportBottomContentY,
+            overscan: 60
+        )
+
+        if state.loadingEarlier && splitChatAlpha > 0.3 {
+            let loadStr = "Loading earlier messages…"
+            let loadW = Float(atlas.measureWidth(text: loadStr, role: .medium, sizePt: 10.5))
+            ctx.drawLine(
+                loadStr,
+                x: cx + (cw - loadW) * 0.5, y: threadTop + 2,
+                role: .medium, sizePt: 10.5,
+                color: pal.textMuted, opacity: splitChatAlpha * 0.85,
+                clipPx: threadClipPx
+            )
+        }
+
+        let inlineCodePillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(0.08, 0.12, 0.22, 0.075), light)
+        let inlineCodeTextCol = mixColor(SIMD4<Float>(0.76, 0.89, 1.0, 0.96), SIMD4<Float>(0.10, 0.34, 0.72, 0.96), light)
+        let linkUnderlineCol = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.55)
+
+        func renderRichLines(
+            blockId: String,
+            lines: [WrappedRichLine],
+            baseX: Float,
+            startLineY: Float
+        ) {
+            var ly = startLineY
+            for (lineIdx, richLine) in lines.enumerated() {
+                if ly + ChatVirtualizer.bodyLineHeightPt >= threadTop - 24 && ly <= threadBottom + 24 {
+                    if splitChatAlpha > 0.5 && ly + ChatVirtualizer.bodyLineHeightPt >= threadTop && ly <= threadBottom {
+                        let lineW: CGFloat = richLine.segments.last.map { CGFloat($0.xOffsetPt + $0.widthPt) }
+                            ?? atlas.measureWidth(text: richLine.plainText, role: .regular, sizePt: ChatVirtualizer.bodyFontSizePt)
+                        selection.registerLine(
+                            surface: "chat",
+                            blockId: blockId,
+                            lineOrdinal: lineIdx,
+                            text: richLine.plainText,
+                            rectPt: CGRect(x: CGFloat(baseX), y: CGFloat(ly), width: max(12, lineW), height: 18),
+                            role: .regular,
+                            sizePt: ChatVirtualizer.bodyFontSizePt
+                        )
+                    }
+                    for seg in richLine.segments {
+                        let segX = baseX + seg.xOffsetPt
+                        switch seg.kind {
+                        case .code:
+                            ctx.addSolidRect(
+                                x: segX, y: ly - 1, w: seg.widthPt, h: 18,
+                                radius: 5, fill: inlineCodePillFill, border: pal.hairlineColor, borderWidth: 0.5,
+                                opacity: splitChatAlpha, clipPx: threadClipPx
+                            )
+                            ctx.drawLine(
+                                seg.text,
+                                x: segX + 5, y: ly + 1.2,
+                                role: .mono, sizePt: ChatVirtualizer.inlineCodeFontSizePt,
+                                color: inlineCodeTextCol, opacity: splitChatAlpha,
+                                clipPx: threadClipPx
+                            )
+                        case .bold:
+                            ctx.drawLine(
+                                seg.text,
+                                x: segX, y: ly,
+                                role: .semibold, sizePt: ChatVirtualizer.bodyFontSizePt,
+                                color: pal.textPrimary, opacity: splitChatAlpha * 0.98,
+                                clipPx: threadClipPx
+                            )
+                        case .italic:
+                            ctx.drawLine(
+                                seg.text,
+                                x: segX, y: ly,
+                                role: .italic, sizePt: ChatVirtualizer.bodyFontSizePt,
+                                color: pal.textPrimary, opacity: splitChatAlpha * 0.92,
+                                clipPx: threadClipPx
+                            )
+                        case .link(let url):
+                            ctx.drawLine(
+                                seg.text,
+                                x: segX, y: ly,
+                                role: .medium, sizePt: ChatVirtualizer.bodyFontSizePt,
+                                color: pal.accentBlue, opacity: splitChatAlpha * 0.96,
+                                clipPx: threadClipPx
+                            )
+                            ctx.addSolidRect(
+                                x: segX, y: ly + 15.5, w: seg.widthPt, h: 1.0,
+                                radius: 0, fill: linkUnderlineCol,
+                                opacity: splitChatAlpha, clipPx: threadClipPx
+                            )
+                            if splitChatAlpha > 0.5 && ly + 18 >= threadTop && ly <= threadBottom {
+                                state.hitRegions.append(HitRegion(
+                                    rectPt: CGRect(x: CGFloat(segX), y: CGFloat(ly), width: CGFloat(seg.widthPt), height: 18),
+                                    action: .openURL(url)
+                                ))
+                            }
+                        case .plain:
+                            ctx.drawLine(
+                                seg.text,
+                                x: segX, y: ly,
+                                role: .regular, sizePt: ChatVirtualizer.bodyFontSizePt,
+                                color: pal.textPrimary, opacity: splitChatAlpha * 0.94,
+                                clipPx: threadClipPx
+                            )
+                        }
+                    }
+                }
+                ly += ChatVirtualizer.bodyLineHeightPt
+            }
+        }
+
+        for blk in visibleBlocks {
+            let curY = startY + blk.yOffset - ChatVirtualizer.topPaddingPt
+            let h = blk.height
+
+            switch blk.kind {
+            case .user(let lines):
+                let pillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.065), SIMD4<Float>(0.08, 0.12, 0.22, 0.065), light)
+                ctx.addSolidRect(
+                    x: cx + 20, y: curY, w: cw - 40, h: h,
+                    radius: 12, fill: pillFill, border: pal.hairlineColor, borderWidth: 0.75,
+                    opacity: splitChatAlpha, clipPx: threadClipPx
+                )
+                var ly = curY + 9
+                for (lineIdx, line) in lines.enumerated() {
+                    if splitChatAlpha > 0.5 && ly + 19 >= threadTop && ly <= threadBottom {
+                        let lw = max(12, atlas.measureWidth(text: line, role: .medium, sizePt: ChatVirtualizer.userFontSizePt))
+                        selection.registerLine(
+                            surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
+                            rectPt: CGRect(x: CGFloat(cx + 30), y: CGFloat(ly), width: lw, height: 18),
+                            role: .medium, sizePt: ChatVirtualizer.userFontSizePt
+                        )
+                    }
+                    ctx.drawLine(line, x: cx + 30, y: ly, role: .medium, sizePt: ChatVirtualizer.userFontSizePt, color: pal.textPrimary, opacity: splitChatAlpha, clipPx: threadClipPx)
+                    ly += ChatVirtualizer.bodyLineHeightPt
+                }
+
+            case .tool(let lineText, _, let isExpanded, let outputLines):
+                let toolFill = isExpanded
+                    ? mixColor(SIMD4<Float>(0.34, 0.66, 0.99, 0.18), SIMD4<Float>(0.12, 0.40, 0.88, 0.15), light)
+                    : mixColor(SIMD4<Float>(0.34, 0.66, 0.99, 0.11), SIMD4<Float>(0.12, 0.40, 0.88, 0.10), light)
+                let toolBorder = isExpanded
+                    ? SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.45)
+                    : pal.hairlineColor
+                let chevron = isExpanded ? "▾" : "▸"
+                let tw = min(cw - 44, Float(atlas.measureWidth(text: lineText, role: .mono, sizePt: ChatVirtualizer.toolFontSizePt)) + 40)
+                let pillRect = CGRect(x: CGFloat(cx + 22), y: CGFloat(curY + 2), width: CGFloat(tw), height: 24)
+                ctx.addSolidRect(
+                    x: Float(pillRect.minX), y: Float(pillRect.minY), w: tw, h: 24,
+                    radius: 12, fill: toolFill, border: toolBorder, borderWidth: isExpanded ? 0.75 : 0.5,
+                    opacity: splitChatAlpha, clipPx: threadClipPx
+                )
+                ctx.addSolidRect(
+                    x: cx + 31, y: curY + 11, w: 6, h: 6,
+                    radius: 3, fill: pal.accentBlue,
+                    opacity: splitChatAlpha, clipPx: threadClipPx
+                )
+                ctx.drawLine(lineText, x: cx + 42, y: curY + 7, role: .mono, sizePt: ChatVirtualizer.toolFontSizePt, color: pal.textSecondary, opacity: splitChatAlpha, clipPx: threadClipPx)
+                ctx.drawLine(chevron, x: cx + 22 + tw - 14, y: curY + 7, role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: splitChatAlpha * 0.9, clipPx: threadClipPx)
+
+                if splitChatAlpha > 0.5 && curY + 26 >= threadTop && curY + 2 <= threadBottom {
+                    state.hitRegions.append(HitRegion(rectPt: pillRect, action: .toggleToolExpand(blk.entryId)))
+                }
+
+                // Expandable sleek monospace output drawer underneath the pill
+                if isExpanded && !outputLines.isEmpty {
+                    let drawerY = curY + 30
+                    let drawerH = max(24, h - 30)
+                    let drawerBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.68), SIMD4<Float>(0.07, 0.10, 0.18, 0.06), light)
+                    ctx.addSolidRect(
+                        x: cx + 24, y: drawerY, w: cw - 48, h: drawerH,
+                        radius: 9, fill: drawerBg, border: pal.hairlineColor, borderWidth: 0.6,
+                        opacity: splitChatAlpha, clipPx: threadClipPx
+                    )
+                    var ly = drawerY + 7
+                    for (lineIdx, outLine) in outputLines.enumerated() {
+                        if ly + 15 >= threadTop - 16 && ly <= threadBottom + 16 {
+                            if splitChatAlpha > 0.5 && ly + 15 >= threadTop && ly <= threadBottom {
+                                let lw = max(12, atlas.measureWidth(text: outLine, role: .mono, sizePt: 10.5))
+                                selection.registerLine(
+                                    surface: "chat", blockId: "\(blk.id)-out", lineOrdinal: lineIdx, text: outLine,
+                                    rectPt: CGRect(x: CGFloat(cx + 34), y: CGFloat(ly), width: lw, height: 14),
+                                    role: .mono, sizePt: 10.5
+                                )
+                            }
+                            ctx.drawLine(
+                                outLine, x: cx + 34, y: ly,
+                                role: .mono, sizePt: 10.5,
+                                color: pal.textSecondary, opacity: splitChatAlpha * 0.92,
+                                clipPx: threadClipPx
+                            )
+                        }
+                        ly += 15.0
+                    }
+                }
+
+            case .heading(let lvl, let lines):
+                let sz = ChatVirtualizer.headingFontSizePt(level: lvl)
+                let lh = Float(sz + 6)
+                var ly = curY + 4
+                for (lineIdx, line) in lines.enumerated() {
+                    if splitChatAlpha > 0.5 && ly + lh >= threadTop && ly <= threadBottom {
+                        let lw = max(12, atlas.measureWidth(text: line, role: .semibold, sizePt: sz))
+                        selection.registerLine(
+                            surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
+                            rectPt: CGRect(x: CGFloat(cx + 22), y: CGFloat(ly), width: lw, height: CGFloat(lh - 2)),
+                            role: .semibold, sizePt: sz
+                        )
+                    }
+                    ctx.drawLine(line, x: cx + 22, y: ly, role: .semibold, sizePt: sz, color: pal.textPrimary, opacity: splitChatAlpha, clipPx: threadClipPx)
+                    ly += lh
+                }
+
+            case .paragraph(let lines):
+                renderRichLines(blockId: blk.id, lines: lines, baseX: cx + 22, startLineY: curY + 2)
+
+            case .bullet(let marker, let lines):
+                ctx.drawLine(marker, x: cx + 24, y: curY + 1, role: .semibold, sizePt: ChatVirtualizer.bodyFontSizePt, color: pal.accentBlue, opacity: splitChatAlpha, clipPx: threadClipPx)
+                renderRichLines(blockId: blk.id, lines: lines, baseX: cx + 40, startLineY: curY + 1)
+
+            case .codeBlock(let lang, let lines, let highlighted):
+                let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.72), SIMD4<Float>(0.07, 0.10, 0.18, 0.065), light)
+                ctx.addSolidRect(
+                    x: cx + 20, y: curY, w: cw - 40, h: h,
+                    radius: 10, fill: codeBg, border: pal.hairlineColor, borderWidth: 0.75,
+                    opacity: splitChatAlpha, clipPx: threadClipPx
+                )
+                ctx.drawLine(lang.uppercased(), x: cx + 31, y: curY + 6, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: splitChatAlpha * 0.85, clipPx: threadClipPx)
+
+                let copyW: Float = 42
+                let copyH: Float = 17
+                let copyX = cx + cw - 20 - copyW - 8
+                let copyY = curY + 4
+                ctx.addSolidRect(
+                    x: copyX, y: copyY, w: copyW, h: copyH,
+                    radius: 8.5, fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.5,
+                    opacity: splitChatAlpha * 0.92, clipPx: threadClipPx
+                )
+                ctx.drawLine("Copy", x: copyX + 9, y: copyY + 2.5, role: .medium, sizePt: 9.5, color: pal.textSecondary, opacity: splitChatAlpha, clipPx: threadClipPx)
+                if splitChatAlpha > 0.5 && copyY + copyH >= threadTop && copyY <= threadBottom {
+                    state.hitRegions.append(HitRegion(
+                        rectPt: CGRect(x: CGFloat(copyX), y: CGFloat(copyY), width: CGFloat(copyW), height: CGFloat(copyH)),
+                        action: .copyText(lines.joined(separator: "\n"))
+                    ))
+                }
+
+                var ly = curY + 23
+                for (lineIdx, line) in lines.enumerated() {
+                    if ly + ChatVirtualizer.codeLineHeightPt >= threadTop - 20 && ly <= threadBottom + 20 {
+                        if splitChatAlpha > 0.5 && ly + ChatVirtualizer.codeLineHeightPt >= threadTop && ly <= threadBottom {
+                            let lw = max(12, atlas.measureWidth(text: line, role: .mono, sizePt: ChatVirtualizer.codeFontSizePt))
+                            selection.registerLine(
+                                surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
+                                rectPt: CGRect(x: CGFloat(cx + 31), y: CGFloat(ly), width: lw, height: 15),
+                                role: .mono, sizePt: ChatVirtualizer.codeFontSizePt
+                            )
+                        }
+                        let spans = lineIdx < highlighted.count ? highlighted[lineIdx] : DiffSyntaxHighlighter.tokenize(line: line, fileExtension: lang)
+                        var spanX = cx + 31
+                        for span in spans {
+                            let col = DiffSyntaxHighlighter.color(for: span.kind, lightMode: light)
+                            ctx.drawLine(
+                                span.text,
+                                x: spanX, y: ly,
+                                role: .mono, sizePt: ChatVirtualizer.codeFontSizePt,
+                                color: col, opacity: splitChatAlpha * 0.95,
+                                clipPx: threadClipPx
+                            )
+                            spanX += Float(atlas.measureWidth(text: span.text, role: .mono, sizePt: ChatVirtualizer.codeFontSizePt))
+                        }
+                    }
+                    ly += ChatVirtualizer.codeLineHeightPt
+                }
+
+            case .notice(let text, let isError):
+                let noticeBg = isError
+                    ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14)
+                    : mixColor(SIMD4<Float>(1, 1, 1, 0.045), SIMD4<Float>(0.08, 0.12, 0.22, 0.05), light)
+                let noticeBorder = isError
+                    ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.40)
+                    : pal.hairlineColor
+                ctx.addSolidRect(
+                    x: cx + 22, y: curY + 2, w: cw - 44, h: max(22, h - 4),
+                    radius: 9, fill: noticeBg, border: noticeBorder, borderWidth: 0.6,
+                    opacity: splitChatAlpha, clipPx: threadClipPx
+                )
+                let nLines = atlas.wrapLines(text: text, role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt, maxWidthPt: max(40, textMaxW - 24), maxLines: 6)
+                var ly = curY + 7
+                for (lineIdx, nLine) in nLines.enumerated() {
+                    if splitChatAlpha > 0.5 && ly + 16 >= threadTop && ly <= threadBottom {
+                        let lw = max(12, atlas.measureWidth(text: nLine, role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt))
+                        selection.registerLine(
+                            surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: nLine,
+                            rectPt: CGRect(x: CGFloat(cx + 32), y: CGFloat(ly), width: lw, height: 15),
+                            role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt
+                        )
+                    }
+                    ctx.drawLine(
+                        nLine, x: cx + 32, y: ly,
+                        role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt,
+                        color: isError ? pal.badRose : pal.textMuted,
+                        opacity: splitChatAlpha * 0.95, clipPx: threadClipPx
+                    )
+                    ly += 16.0
+                }
+            }
+        }
+
+        return threadClipPx
+    }
+}

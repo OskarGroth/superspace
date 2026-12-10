@@ -36,8 +36,8 @@ private final class RemoteTerminalRedirectDelegate: NSObject, URLSessionTaskDele
 /// - Sends `Origin` and `x-superspace-key` supplied dynamically by a thread-safe `keyProvider`.
 /// - Uses a byte-level SSE parser preserving empty-line delimiters.
 /// - Thread-safe via `NSLock`; tears down cleanly via `close()` and `stop()`.
-final class RemoteTerminalClient: @unchecked Sendable {
-    let baseURL: URL
+public final class RemoteTerminalClient: @unchecked Sendable {
+    public let baseURL: URL
 
     private let keyProvider: @Sendable () -> String?
     private let lock = NSLock()
@@ -82,7 +82,7 @@ final class RemoteTerminalClient: @unchecked Sendable {
         return !prefix.isEmpty && !prefix.contains("..")
     }
 
-    init(baseURL: URL, keyProvider: @escaping @Sendable () -> String?) throws {
+    public init(baseURL: URL, keyProvider: @escaping @Sendable () -> String?) throws {
         guard let host = baseURL.host?.lowercased(), let scheme = baseURL.scheme?.lowercased() else {
             throw NSError(
                 domain: "RemoteTerminalClient",
@@ -123,7 +123,7 @@ final class RemoteTerminalClient: @unchecked Sendable {
 
     // MARK: - Public Properties
 
-    var originString: String {
+    public var originString: String {
         let scheme = (baseURL.scheme ?? "http").lowercased()
         let host = (baseURL.host ?? "localhost").lowercased()
         if let port = baseURL.port {
@@ -132,26 +132,26 @@ final class RemoteTerminalClient: @unchecked Sendable {
         return "\(scheme)://\(host)"
     }
 
-    var isTailnetHost: Bool {
+    public var isTailnetHost: Bool {
         guard let host = baseURL.host, let scheme = baseURL.scheme?.lowercased() else { return false }
         return scheme == "https" && Self.isRealTailnetHost(host)
     }
 
-    var isConnected: Bool {
+    public var isConnected: Bool {
         lock.lock()
         defer { lock.unlock() }
         return _isConnected
     }
 
-    var activeTerminalId: String? {
+    public var activeTerminalId: String? {
         lock.lock()
         defer { lock.unlock() }
         return _activeTerminalId
     }
 
     /// Invoked directly on the SSE reader context with raw UTF-8 terminal bytes so
-    /// `NativeTerminalPTY.feedRemoteOutput(_:)` can feed the VT100 emulator without main-thread stalls.
-    var onOutput: ((Data) -> Void)? {
+    /// `LocalTerminalPTY.feedRemoteOutput(_:)` can feed the VT100 emulator without main-thread stalls.
+    public var onOutput: ((Data) -> Void)? {
         get {
             lock.lock()
             defer { lock.unlock() }
@@ -165,7 +165,7 @@ final class RemoteTerminalClient: @unchecked Sendable {
     }
 
     /// Invoked on the main queue whenever connection or PTY lifecycle state changes.
-    var onStateChange: ((String) -> Void)? {
+    public var onStateChange: ((String) -> Void)? {
         get {
             lock.lock()
             defer { lock.unlock() }
@@ -181,12 +181,12 @@ final class RemoteTerminalClient: @unchecked Sendable {
     // MARK: - Public Lifecycle & I/O API
 
     /// Opens (or attaches to) a host-owned PTY terminal for `sessionId` and starts streaming output.
-    func open(sessionId: String?, cols: Int, rows: Int) {
+    public func open(sessionId: String?, cols: Int, rows: Int) {
         open(sessionId: sessionId, cwd: nil, cols: cols, rows: rows)
     }
 
     /// Opens (or attaches to) a host-owned PTY terminal with an optional explicit workspace `cwd`.
-    func open(sessionId: String?, cwd: String?, cols: Int, rows: Int) {
+    public func open(sessionId: String?, cwd: String?, cols: Int, rows: Int) {
         let clampedCols = max(20, min(400, cols))
         let clampedRows = max(5, min(200, rows))
         let cleanSessionId: String? = {
@@ -250,7 +250,7 @@ final class RemoteTerminalClient: @unchecked Sendable {
 
     /// Queues raw terminal input bytes (UTF-8 encoded) and delivers them in strict FIFO order
     /// via `POST /api/terminals/:id/input`.
-    func sendInput(_ data: Data) {
+    public func sendInput(_ data: Data) {
         guard !data.isEmpty else { return }
         let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         guard !text.isEmpty else { return }
@@ -281,7 +281,7 @@ final class RemoteTerminalClient: @unchecked Sendable {
     }
 
     /// Resizes the active remote PTY via `POST /api/terminals/:id/resize`.
-    func resize(cols: Int, rows: Int) {
+    public func resize(cols: Int, rows: Int) {
         let clampedCols = max(20, min(400, cols))
         let clampedRows = max(5, min(200, rows))
 
@@ -317,7 +317,7 @@ final class RemoteTerminalClient: @unchecked Sendable {
 
     /// Closes the active remote PTY (`POST /api/terminals/:id/close`) and stops streaming,
     /// keeping the client reusable for subsequent `open(...)` calls.
-    func close() {
+    public func close() {
         lock.lock()
         _generation &+= 1
         let termId = _activeTerminalId
@@ -356,7 +356,7 @@ final class RemoteTerminalClient: @unchecked Sendable {
 
     /// Permanently tears down the client: cancels SSE & I/O tasks, issues `POST /api/terminals/:id/close`
     /// if a remote PTY is active, and calls `session.invalidateAndCancel()` to break delegate retention.
-    func stop() {
+    public func stop() {
         lock.lock()
         let alreadyStopped = _stopped
         _stopped = true

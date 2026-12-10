@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Command Palette Action & Item Models
 
 /// Semantic action executed when a user confirms an item in the Liquid Glass `⌘K` Command Palette.
-enum PaletteAction: Equatable {
+public enum PaletteAction: Equatable {
     case selectSession(String)
     case selectArtifact(String)
     case toggleSlot(CompanionSlotKind)
@@ -18,27 +18,38 @@ enum PaletteAction: Equatable {
     case archiveActiveSession
     case refreshDiffs
     case activatePreviewPort(Int)
+    case openSettings
+    case toggleVoice
 }
 
 /// Single displayable row in the `⌘K` Command Palette results list.
-struct PaletteItem: Identifiable, Equatable {
-    let id: String
-    let title: String
-    let subtitle: String
+public struct PaletteItem: Identifiable, Equatable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
     /// One of `"Session"`, `"Surface"`, `"Artifact"`, `"Preview"`, or `"Command"`.
-    let category: String
-    let shortcut: String?
-    let action: PaletteAction
+    public let category: String
+    public let shortcut: String?
+    public let action: PaletteAction
+
+    public init(id: String, title: String, subtitle: String, category: String, shortcut: String?, action: PaletteAction) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.category = category
+        self.shortcut = shortcut
+        self.action = action
+    }
 }
 
 // MARK: - Command Palette Controller & Fuzzy Search Engine
 
 /// Fast, zero-dependency fuzzy search and action registry for the Liquid Glass `⌘K` Command Palette.
-final class CommandPaletteController {
-    var isOpen: Bool = false
-    var query: String = ""
-    var selectedIndex: Int = 0
-    var results: [PaletteItem] = []
+public final class CommandPaletteController {
+    public var isOpen: Bool = false
+    public var query: String = ""
+    public var selectedIndex: Int = 0
+    public var results: [PaletteItem] = []
 
     /// Maximum visible items returned by `updateQuery(_:state:)`.
     private static let maxResults = 10
@@ -49,25 +60,25 @@ final class CommandPaletteController {
         let basePriority: Int
     }
 
-    init() {}
+    public init() {}
 
     // MARK: - Lifecycle
 
-    func open(state: WorkspaceState) {
+    public func open(state: WorkspaceState) {
         isOpen = true
         query = ""
         selectedIndex = 0
         updateQuery("", state: state)
     }
 
-    func close() {
+    public func close() {
         isOpen = false
         query = ""
         selectedIndex = 0
         results = []
     }
 
-    func toggle(state: WorkspaceState) {
+    public func toggle(state: WorkspaceState) {
         if isOpen {
             close()
         } else {
@@ -79,7 +90,7 @@ final class CommandPaletteController {
 
     /// Rebuilds the live candidate list from `WorkspaceState` and ranks matches using
     /// prefix- and word-boundary-boosted fuzzy subsequence scoring, capped to the top 10 results.
-    func updateQuery(_ q: String, state: WorkspaceState) {
+    public func updateQuery(_ q: String, state: WorkspaceState) {
         let queryChanged = (q != query)
         let previousSelectedId = selectedItem()?.id
         query = q
@@ -135,7 +146,7 @@ final class CommandPaletteController {
     }
 
     /// Moves `selectedIndex` by `delta`, wrapping cleanly around `results.count`.
-    func moveSelection(delta: Int) {
+    public func moveSelection(delta: Int) {
         guard !results.isEmpty else {
             selectedIndex = 0
             return
@@ -144,7 +155,7 @@ final class CommandPaletteController {
         selectedIndex = ((selectedIndex + delta) % count + count) % count
     }
 
-    func selectedItem() -> PaletteItem? {
+    public func selectedItem() -> PaletteItem? {
         guard selectedIndex >= 0 && selectedIndex < results.count else { return nil }
         return results[selectedIndex]
     }
@@ -340,6 +351,24 @@ final class CommandPaletteController {
                 55
             ),
             (
+                "cmd:open-settings",
+                "Open Settings",
+                "Configure host connection, theme, voice, and Chromium OSR",
+                "⌘,",
+                .openSettings,
+                "settings preferences config host theme osr voice",
+                82
+            ),
+            (
+                "cmd:toggle-voice",
+                state.voiceRecording ? "Stop Voice Dictation" : "Start Voice Dictation",
+                state.voiceRecording ? "Stop live microphone dictation" : "Dictate prompt directly into the Sky capsule",
+                "⌘⇧V",
+                .toggleVoice,
+                "voice mic microphone dictate speech record audio",
+                state.voiceRecording ? 94 : 78
+            ),
+            (
                 "cmd:archive-session",
                 "Archive Active Session",
                 "Archive and hide the currently selected session",
@@ -402,7 +431,7 @@ final class CommandPaletteController {
 
     /// Crisp fuzzy subsequence scorer boosting exact, prefix, contiguous, and word-boundary matches.
     /// Returns `nil` if `query` is not a case-insensitive subsequence of `target`.
-    static func fuzzyScore(query: String, target: String) -> Int? {
+    public static func fuzzyScore(query: String, target: String) -> Int? {
         let qChars = Array(query.lowercased())
         guard !qChars.isEmpty else { return 0 }
 

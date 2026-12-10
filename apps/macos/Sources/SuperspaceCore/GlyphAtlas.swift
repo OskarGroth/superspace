@@ -1,11 +1,10 @@
 import Foundation
 import CoreText
 import CoreGraphics
-import AppKit
 import Metal
 import simd
 
-enum FontRole: Hashable, Sendable {
+public enum FontRole: Hashable, Sendable {
     case regular
     case medium
     case semibold
@@ -15,50 +14,50 @@ enum FontRole: Hashable, Sendable {
     case monoMedium
 }
 
-struct TextKey: Hashable {
-    let text: String
-    let role: FontRole
-    let sizeTenths: Int
-    let scaleTenths: Int
+public struct TextKey: Hashable {
+    public let text: String
+    public let role: FontRole
+    public let sizeTenths: Int
+    public let scaleTenths: Int
 }
 
-struct AtlasEntry {
-    let u0: Float
-    let v0: Float
-    let u1: Float
-    let v1: Float
-    let widthPt: Float
-    let heightPt: Float
-    let baselinePt: Float
+public struct AtlasEntry {
+    public let u0: Float
+    public let v0: Float
+    public let u1: Float
+    public let v1: Float
+    public let widthPt: Float
+    public let heightPt: Float
+    public let baselinePt: Float
 }
 
-struct GlyphKey: Hashable {
-    let fontName: String
-    let sizeTenths: Int
-    let scaleTenths: Int
-    let glyph: CGGlyph
+public struct GlyphKey: Hashable {
+    public let fontName: String
+    public let sizeTenths: Int
+    public let scaleTenths: Int
+    public let glyph: CGGlyph
 }
 
-struct GlyphEntry {
-    let u0: Float
-    let v0: Float
-    let u1: Float
-    let v1: Float
-    let offsetXPt: Float
-    let offsetYPt: Float
-    let widthPt: Float
-    let heightPt: Float
-    let isColorEmoji: Bool
+public struct GlyphEntry {
+    public let u0: Float
+    public let v0: Float
+    public let u1: Float
+    public let v1: Float
+    public let offsetXPt: Float
+    public let offsetYPt: Float
+    public let widthPt: Float
+    public let heightPt: Float
+    public let isColorEmoji: Bool
 }
 
 /// Retina-crisp CoreText shaped `(CTFont, CGGlyph)` glyph-ID atlas backed by a single 2048x2048 RGBA8 Metal texture.
 /// Rasterizes each unique `(font, glyph, size, scale)` ONCE (SF Pro, SF Mono, Apple Color Emoji, CJK fallback)
 /// so 80 tok/s LLM streaming, 120Hz animations, and fast terminal output reuse glyphs with zero atlas churn.
-final class CoreTextAtlas {
-    let device: MTLDevice
-    private(set) var texture: MTLTexture
-    let atlasWidth: Int = 2048
-    let atlasHeight: Int = 2048
+public final class CoreTextAtlas {
+    public let device: MTLDevice
+    public private(set) var texture: MTLTexture
+    public let atlasWidth: Int = 2048
+    public let atlasHeight: Int = 2048
 
     private var entries: [TextKey: AtlasEntry] = [:]
     private var glyphEntries: [GlyphKey: GlyphEntry] = [:]
@@ -72,9 +71,9 @@ final class CoreTextAtlas {
     private var scratchBytes: [UInt8] = []
     private var glyphScratch: [CGGlyph] = []
     private var posScratch: [CGPoint] = []
-    private(set) var resetCount: UInt64 = 0
+    public private(set) var resetCount: UInt64 = 0
 
-    var cachedGlyphCount: Int { glyphEntries.count }
+    public var cachedGlyphCount: Int { glyphEntries.count }
 
     private struct CachedLine {
         let line: CTLine
@@ -129,12 +128,12 @@ final class CoreTextAtlas {
         return tex
     }
 
-    init(device: MTLDevice) {
+    public init(device: MTLDevice) {
         self.device = device
         self.texture = Self.makeZeroedTexture(device: device, width: atlasWidth, height: atlasHeight)
     }
 
-    func clearAtlas() {
+    public func clearAtlas() {
         entries.removeAll(keepingCapacity: true)
         glyphEntries.removeAll(keepingCapacity: true)
         cursorX = 2
@@ -147,40 +146,64 @@ final class CoreTextAtlas {
 
     /// Proactively resets the atlas before frame geometry starts if shelf packing is nearing capacity,
     /// avoiding mid-frame texture swaps and mixed-generation UVs.
-    func resetIfNearlyFull(threshold: Double = 0.80) {
+    public func resetIfNearlyFull(threshold: Double = 0.80) {
         if cursorY > Int(Double(atlasHeight) * threshold) {
             clearAtlas()
         }
     }
 
-    func font(role: FontRole, sizePt: CGFloat) -> CTFont {
+    public func font(role: FontRole, sizePt: CGFloat) -> CTFont {
         let key = FontCacheKey(role: role, sizeTenths: Int((sizePt * 10).rounded()))
         if let existing = fontCache[key] { return existing }
-        let nsFont: NSFont
+
+        let baseSystem = CTFontCreateUIFontForLanguage(.system, sizePt, nil)
+            ?? CTFontCreateWithName("HelveticaNeue" as CFString, sizePt, nil)
+
+        func withWeight(_ base: CTFont, weight: CGFloat) -> CTFont {
+            let traits: [CFString: Any] = [kCTFontWeightTrait: weight]
+            let attrs: [CFString: Any] = [kCTFontTraitsAttribute: traits]
+            let desc = CTFontDescriptorCreateWithAttributes(attrs as CFDictionary)
+            return CTFontCreateCopyWithAttributes(base, sizePt, nil, desc)
+        }
+
+        let ct: CTFont
         switch role {
         case .regular:
-            nsFont = NSFont.systemFont(ofSize: sizePt, weight: .regular)
+            ct = withWeight(baseSystem, weight: 0.0)
         case .medium:
-            nsFont = NSFont.systemFont(ofSize: sizePt, weight: .medium)
+            ct = withWeight(baseSystem, weight: 0.23)
         case .semibold:
-            nsFont = NSFont.systemFont(ofSize: sizePt, weight: .semibold)
+            ct = withWeight(baseSystem, weight: 0.30)
         case .bold:
-            nsFont = NSFont.systemFont(ofSize: sizePt, weight: .bold)
+            ct = withWeight(baseSystem, weight: 0.40)
         case .italic:
-            let base = NSFont.systemFont(ofSize: sizePt, weight: .regular)
-            nsFont = NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask)
+            ct = CTFontCreateCopyWithSymbolicTraits(baseSystem, sizePt, nil, .traitItalic, .traitItalic)
+                ?? baseSystem
         case .mono:
-            nsFont = NSFont.monospacedSystemFont(ofSize: sizePt, weight: .regular)
+            let sfMono = CTFontCreateWithName("SFMono-Regular" as CFString, sizePt, nil)
+            let psName = CTFontCopyPostScriptName(sfMono) as String
+            if psName.localizedCaseInsensitiveContains("SFMono") {
+                ct = sfMono
+            } else {
+                let fixed = CTFontCreateUIFontForLanguage(.userFixedPitch, sizePt, nil) ?? sfMono
+                ct = withWeight(fixed, weight: 0.0)
+            }
         case .monoMedium:
-            nsFont = NSFont.monospacedSystemFont(ofSize: sizePt, weight: .medium)
+            let sfMonoMed = CTFontCreateWithName("SFMono-Medium" as CFString, sizePt, nil)
+            let psName = CTFontCopyPostScriptName(sfMonoMed) as String
+            if psName.localizedCaseInsensitiveContains("SFMono") {
+                ct = sfMonoMed
+            } else {
+                let fixed = CTFontCreateUIFontForLanguage(.userFixedPitch, sizePt, nil) ?? sfMonoMed
+                ct = withWeight(fixed, weight: 0.23)
+            }
         }
-        let ct = nsFont as CTFont
         fontCache[key] = ct
         return ct
     }
 
     /// Wraps text cleanly into lines fitting `maxWidthPt`, respecting explicit newlines and word boundaries.
-    func wrapLines(
+    public func wrapLines(
         text: String,
         role: FontRole,
         sizePt: CGFloat,
@@ -241,7 +264,7 @@ final class CoreTextAtlas {
     }
 
     /// Truncates a single line with "…" to fit `maxWidthPt`.
-    func truncateSingleLine(text: String, role: FontRole, sizePt: CGFloat, maxWidthPt: CGFloat) -> String {
+    public func truncateSingleLine(text: String, role: FontRole, sizePt: CGFloat, maxWidthPt: CGFloat) -> String {
         let trimmed = text.replacingOccurrences(of: "\n", with: " ")
         if measureWidth(text: trimmed, role: role, sizePt: sizePt) <= maxWidthPt {
             return trimmed
@@ -262,7 +285,7 @@ final class CoreTextAtlas {
 
     /// Splits `text` at the longest cluster boundary fitting within `maxWidthPt`.
     /// Always consumes at least one composed character sequence when `text` is non-empty.
-    func splitPrefixToFit(
+    public func splitPrefixToFit(
         text: String,
         role: FontRole,
         sizePt: CGFloat,
@@ -319,13 +342,13 @@ final class CoreTextAtlas {
         cachedLine(text: text, role: role, sizePt: sizePt).line
     }
 
-    func measureWidth(text: String, role: FontRole, sizePt: CGFloat) -> CGFloat {
+    public func measureWidth(text: String, role: FontRole, sizePt: CGFloat) -> CGFloat {
         if text.isEmpty { return 0 }
         return cachedLine(text: text, role: role, sizePt: sizePt).width
     }
 
     /// Hit-tests a horizontal point offset (relative to the line's origin) and returns the closest UTF-16 code unit index.
-    func characterIndex(in text: String, atXPt xPt: CGFloat, role: FontRole, sizePt: CGFloat) -> Int {
+    public func characterIndex(in text: String, atXPt xPt: CGFloat, role: FontRole, sizePt: CGFloat) -> Int {
         let utf16Len = (text as NSString).length
         if utf16Len == 0 || xPt <= 0 { return 0 }
         let line = cachedCTLine(for: text, role: role, sizePt: sizePt)
@@ -338,7 +361,7 @@ final class CoreTextAtlas {
     }
 
     /// Returns the horizontal point offset from the line's origin for a given UTF-16 code unit index.
-    func xOffset(in text: String, atUTF16Index index: Int, role: FontRole, sizePt: CGFloat) -> CGFloat {
+    public func xOffset(in text: String, atUTF16Index index: Int, role: FontRole, sizePt: CGFloat) -> CGFloat {
         let utf16Len = (text as NSString).length
         if utf16Len == 0 || index <= 0 { return 0 }
         let clamped = max(0, min(utf16Len, index))
@@ -348,7 +371,7 @@ final class CoreTextAtlas {
     }
 
     /// Measures the exact cell advance width and line height in points for a monospaced terminal grid.
-    func measureMonospaceCell(sizePt: CGFloat) -> (widthPt: CGFloat, heightPt: CGFloat) {
+    public func measureMonospaceCell(sizePt: CGFloat) -> (widthPt: CGFloat, heightPt: CGFloat) {
         let ctFont = font(role: .mono, sizePt: sizePt)
         let line = cachedCTLine(for: "M", role: .mono, sizePt: sizePt)
         var lineAscent: CGFloat = 0
@@ -368,7 +391,7 @@ final class CoreTextAtlas {
     /// Each unique `(CTFont, CGGlyph, size, scale)` is rasterized ONCE into the 2048x2048 RGBA8 atlas
     /// (white foreground for monochrome outlines so the shader tints cleanly; full native RGB for Apple Color Emoji).
     /// Matches exact baseline alignment (`baselineY = yPt + ascent`) of the legacy line renderer.
-    func appendGlyphQuads(
+    public func appendGlyphQuads(
         text: String,
         xPt: Float,
         yPt: Float,
@@ -588,7 +611,7 @@ final class CoreTextAtlas {
     }
 
     /// Rasterizes (or fetches cached) CoreText line into the Metal RGBA8 atlas.
-    func entry(for text: String, role: FontRole, sizePt: CGFloat, backingScale: CGFloat) -> AtlasEntry? {
+    public func entry(for text: String, role: FontRole, sizePt: CGFloat, backingScale: CGFloat) -> AtlasEntry? {
         if text.isEmpty { return nil }
         let key = TextKey(
             text: text,

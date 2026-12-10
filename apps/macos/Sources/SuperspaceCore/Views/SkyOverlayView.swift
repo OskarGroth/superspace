@@ -1,0 +1,486 @@
+import Foundation
+import CoreGraphics
+import simd
+
+/// Stateless Sky Overlay view rendering:
+/// - Wallet Turn Deck (`.skyBack` + `.skyFront`)
+/// - Top-Right Multi-Slot Stage Bar (`Changes | Terminal | Surface | Preview | Shaders | Expand | Theme`)
+/// - Web Detected-Port Pills & Shader Sub-Mode Pills
+/// - Fullscreen Exit Pill & `⌘F` Search Bar
+/// - Morphing Sky Capsule + Mic Toggle Pill + Volumetric Pearl Sky Orb (with live `orbState == 3` voice amplitude!)
+/// - 120Hz Telemetry HUD
+public enum SkyOverlayView {
+    public static func renderTurnDeck(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        capsuleRect: CGRect,
+        approvalTopY: Float,
+        expClamped: Float
+    ) {
+        let cardsReveal = smoothstep(0.24, 0.84, expClamped) * Float(clamp01(state.skyCardsSpring.position))
+        guard cardsReveal > 0.01 && state.pendingRequests.isEmpty else { return }
+
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let scale = ctx.scale
+        let light = ctx.light
+
+        let turns = state.skyTurnCards()
+        guard let frontTurn = turns.last else { return }
+        let backTurn = turns.count > 1 ? turns[turns.count - 2] : nil
+
+        let cardW = Float(capsuleRect.width)
+        let cardX = Float(capsuleRect.minX)
+
+        let replyMaxW = CGFloat(max(80, cardW - 46))
+        let frontReplyLines = atlas.wrapLines(text: frontTurn.reply, role: .regular, sizePt: 13.0, maxWidthPt: replyMaxW, maxLines: 5)
+        let hasTools = !frontTurn.tools.isEmpty
+        let frontH: Float = 36 + (hasTools ? 28 : 0) + Float(max(1, frontReplyLines.count)) * 18.5 + 14
+
+        let morphLift = (1.0 - cardsReveal) * 28.0
+        let frontY = approvalTopY - 10 - frontH + morphLift
+
+        // Layer `.skyBack`: Peeking / Fanned Back Turn Card
+        if let back = backTurn {
+            ctx.activeLayer = .skyBack
+            let fanT = Float(clamp01(state.deckFanSpring.position))
+            let backReplyLines = atlas.wrapLines(text: back.reply, role: .regular, sizePt: 12.5, maxWidthPt: replyMaxW, maxLines: 3)
+            let backFullH: Float = 34 + Float(max(1, backReplyLines.count)) * 17.5 + 12
+            let backH = mixFloat(42, backFullH, fanT)
+            let backScale = mixFloat(0.945, 1.0, fanT)
+            let backW = cardW * backScale
+            let backX = cardX + (cardW - backW) * 0.5
+            let backY = frontY - mixFloat(28, backH + 10, fanT)
+            let backOpacity = cardsReveal * mixFloat(0.88, 1.0, fanT)
+            let backClip = SIMD4<Float>(backX * scale, backY * scale, backW * scale, backH * scale)
+
+            ctx.addShadowRect(x: backX, y: backY + 5, w: backW, h: backH, radius: 16, spread: 18, opacity: backOpacity * 0.24)
+            ctx.addSkyGlassRect(
+                x: backX, y: backY, w: backW, h: backH, radius: 16,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.8,
+                opacity: backOpacity, glassStrength: 1.0
+            )
+
+            let backPrompt = atlas.truncateSingleLine(text: back.prompt, role: .medium, sizePt: 12, maxWidthPt: CGFloat(max(40, backW - 56)))
+            ctx.drawLine(
+                "⌃  \(backPrompt)",
+                x: backX + 16, y: backY + 10,
+                role: .medium, sizePt: 12, color: pal.skyTextMuted,
+                opacity: backOpacity, clipPx: backClip
+            )
+
+            if fanT > 0.25 {
+                var by = backY + 32
+                for line in backReplyLines {
+                    ctx.drawLine(line, x: backX + 30, y: by, role: .regular, sizePt: 12.5, color: pal.skyTextPrimary, opacity: backOpacity * smoothstep(0.25, 0.8, fanT), clipPx: backClip)
+                    by += 17.5
+                }
+            }
+
+            if cardsReveal > 0.6 {
+                state.hitRegions.append(HitRegion(
+                    rectPt: CGRect(x: CGFloat(backX), y: CGFloat(backY), width: CGFloat(backW), height: CGFloat(max(26, backH))),
+                    action: .toggleDeckFan
+                ))
+            }
+        }
+
+        // Layer `.skyFront`: Active Front Sky Turn Card
+        ctx.activeLayer = .skyFront
+        let frontClip = SIMD4<Float>(cardX * scale, frontY * scale, cardW * scale, frontH * scale)
+        ctx.addShadowRect(x: cardX, y: frontY + 8, w: cardW, h: frontH, radius: 16, spread: 24, opacity: cardsReveal * 0.30)
+        ctx.addSkyGlassRect(
+            x: cardX, y: frontY, w: cardW, h: frontH, radius: 16,
+            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.9,
+            opacity: cardsReveal, glassStrength: 1.0
+        )
+
+        let statusMarkCol: SIMD4<Float> = state.livePendingCount > 0
+            ? pal.warnAmber
+            : (frontTurn.streaming ? pal.accentBlue : pal.skyTextMuted)
+        ctx.addSolidRect(
+            x: cardX + 16, y: frontY + 15, w: 8, h: 8,
+            radius: 2.5, fill: statusMarkCol, opacity: cardsReveal
+        )
+        let promptLine = atlas.truncateSingleLine(text: frontTurn.prompt, role: .medium, sizePt: 12.5, maxWidthPt: CGFloat(max(40, cardW - 48)))
+        ctx.drawLine(
+            promptLine,
+            x: cardX + 32, y: frontY + 11,
+            role: .medium, sizePt: 12.5, color: pal.skyTextMuted,
+            opacity: cardsReveal, clipPx: frontClip
+        )
+
+        var cy = frontY + 35
+        if hasTools {
+            var tx = cardX + 32
+            for tool in frontTurn.tools.prefix(4) {
+                let tw = Float(atlas.measureWidth(text: tool, role: .monoMedium, sizePt: 10.5)) + 20
+                if tx + tw > cardX + cardW - 14 { break }
+                let pillBg = mixColor(SIMD4<Float>(0, 0, 0, 0.28), SIMD4<Float>(0.08, 0.12, 0.22, 0.08), light)
+                ctx.addSolidRect(x: tx, y: cy, w: tw, h: 20, radius: 10, fill: pillBg, border: pal.hairlineColor, borderWidth: 0.5, opacity: cardsReveal)
+                ctx.addSolidRect(x: tx + 7, y: cy + 7.5, w: 5, h: 5, radius: 2.5, fill: pal.goodGreen, opacity: cardsReveal)
+                ctx.drawLine(tool, x: tx + 15, y: cy + 3.5, role: .monoMedium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: cardsReveal * 0.9, clipPx: frontClip)
+                tx += tw + 6
+            }
+            cy += 28
+        }
+
+        for line in frontReplyLines {
+            ctx.drawLine(line, x: cardX + 32, y: cy, role: .regular, sizePt: 13.0, color: pal.skyTextPrimary, opacity: cardsReveal, clipPx: frontClip)
+            cy += 18.5
+        }
+    }
+
+    public static func renderTopChromeAndCapsule(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        slots: [CompanionSlotKind],
+        fsIdx: Int,
+        webSlotRectPt: CGRect?,
+        webSlotOpacity: Float,
+        shaderSlotRectPt: CGRect?,
+        shaderSlotOpacity: Float,
+        webProvider: WebTextureProvider,
+        chatRect: CGRect,
+        capsuleRect: CGRect,
+        windowW: Float,
+        expClamped: Float,
+        splitChatAlpha: Float,
+        useNativeOverlayComposer: Bool
+    ) {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let selection = ctx.selection
+        let scale = ctx.scale
+        let light = ctx.light
+
+        ctx.activeLayer = .skyTop
+
+        // 5A. Compact Top-Right Multi-Slot Stage Bar: [Changes | Terminal | Surface | Preview | Shaders] + [Expand ⌘↵] + [Light/Dark]
+        do {
+            let slotKinds = CompanionSlotKind.allCases
+            let pillH: Float = 26
+            let gap: Float = 5
+            let expandLabel = expClamped > 0.5 ? "Split" : "Expand ⌘↵"
+            let themeLabel = state.lightModeTarget ? "Dark" : "Light"
+
+            let slotWidths: [Float] = slotKinds.map { Float(atlas.measureWidth(text: $0.shortLabel, role: .medium, sizePt: 11)) + 16 }
+            let expandW = Float(atlas.measureWidth(text: expandLabel, role: .medium, sizePt: 11)) + 16
+            let themeW = Float(atlas.measureWidth(text: themeLabel, role: .medium, sizePt: 11)) + 16
+
+            var totalW: Float = expandW + themeW + gap * 2
+            for w in slotWidths { totalW += w + gap }
+
+            let barX = max(12, windowW - totalW - 14)
+            let barY: Float = 10
+            var px = barX
+
+            for (idx, kind) in slotKinds.enumerated() {
+                let w = slotWidths[idx]
+                let isActive = slots.contains(kind)
+                let rect = CGRect(x: CGFloat(px), y: CGFloat(barY), width: CGFloat(w), height: CGFloat(pillH))
+                ctx.addSkyGlassRect(
+                    x: px, y: barY, w: w, h: pillH, radius: 13,
+                    fill: pal.glassFill,
+                    border: isActive ? SIMD4<Float>(0.42, 0.72, 1.0, 0.55) : pal.glassBorder,
+                    borderWidth: isActive ? 1.1 : 0.75,
+                    opacity: isActive ? 0.98 : 0.82,
+                    glassStrength: 0.90
+                )
+                ctx.drawLine(
+                    kind.shortLabel,
+                    x: px + 8, y: barY + 6,
+                    role: isActive ? .semibold : .medium, sizePt: 11,
+                    color: isActive ? pal.skyTextPrimary : pal.skyTextMuted,
+                    opacity: 1.0
+                )
+                state.hitRegions.append(HitRegion(rectPt: rect, action: .toggleSlot(kind)))
+                px += w + gap
+            }
+
+            let expRect = CGRect(x: CGFloat(px), y: CGFloat(barY), width: CGFloat(expandW), height: CGFloat(pillH))
+            ctx.addSkyGlassRect(
+                x: px, y: barY, w: expandW, h: pillH, radius: 13,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
+                opacity: 0.92, glassStrength: 0.90
+            )
+            ctx.drawLine(expandLabel, x: px + 8, y: barY + 6, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: 0.95)
+            state.hitRegions.append(HitRegion(rectPt: expRect, action: .toggleFullscreen))
+            px += expandW + gap
+
+            let thRect = CGRect(x: CGFloat(px), y: CGFloat(barY), width: CGFloat(themeW), height: CGFloat(pillH))
+            ctx.addSkyGlassRect(
+                x: px, y: barY, w: themeW, h: pillH, radius: 13,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
+                opacity: 0.92, glassStrength: 0.90
+            )
+            ctx.drawLine(themeLabel, x: px + 8, y: barY + 6, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: 0.95)
+            state.hitRegions.append(HitRegion(rectPt: thRect, action: .toggleTheme))
+        }
+
+        // 5B. Compact Detected-Port Pill Bar over `.web` slot when local dev servers are detected
+        if let wsRect = webSlotRectPt, webSlotOpacity > 0.3 {
+            if !state.previewStatus.ports.isEmpty {
+                let exitOffset: Float = expClamped > 0.5 ? 210 : 12
+                var px = Float(wsRect.minX) + exitOffset
+                let py = expClamped > 0.5 ? Float(10) : (Float(wsRect.minY) + 12)
+                for p in state.previewStatus.ports.prefix(3) {
+                    let isAct = state.previewStatus.activePort == p.port
+                    let lbl = ":\(p.port) \(p.command)"
+                    let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 10.5, maxWidthPt: 110)
+                    let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 10.5)) + 18
+                    if px + pw > Float(wsRect.maxX) - (expClamped > 0.5 ? 460 : 12) { break }
+                    let pRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pw), height: 24)
+                    ctx.addSkyGlassRect(
+                        x: px, y: py, w: pw, h: 24, radius: 12,
+                        fill: pal.glassFill,
+                        border: isAct ? pal.goodGreen : pal.glassBorder,
+                        borderWidth: isAct ? 1.1 : 0.75,
+                        opacity: 0.94 * webSlotOpacity, glassStrength: 0.95
+                    )
+                    ctx.drawLine(shortLbl, x: px + 9, y: py + 5.5, role: .monoMedium, sizePt: 10.5, color: isAct ? pal.goodGreen : pal.skyTextPrimary, opacity: webSlotOpacity)
+                    state.hitRegions.append(HitRegion(rectPt: pRect, action: .activatePreviewPort(p.port)))
+                    px += pw + 6
+                }
+            }
+
+            if webProvider.latestTexture == nil {
+                let msg = webProvider.isRunning ? "Booting Chromium GPU IOSurface…" : webProvider.statusNote
+                let mw = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 12.5))
+                let mx = Float(wsRect.midX) - mw * 0.5
+                let my = Float(wsRect.midY) - 8
+                ctx.drawLine(msg, x: mx, y: my, role: .medium, sizePt: 12.5, color: pal.textMuted, opacity: 0.85 * webSlotOpacity)
+            }
+        }
+
+        // 5C. Compact Shader Sub-Mode Pills (`Vivid / White / Dark / Quad`) inside `.shader` slot
+        if let ssRect = shaderSlotRectPt, shaderSlotOpacity > 0.3 {
+            let modes: [ArtifactSceneMode] = [.vivid, .white, .dark, .quad]
+            var px = Float(ssRect.minX) + 12
+            let py = Float(ssRect.minY) + (expClamped > 0.5 ? 48 : 12)
+            for mode in modes {
+                let isSel = (mode == state.sceneMode) || (!state.sceneMode.isContinuouslyAnimatedShader && mode == .vivid)
+                let w = Float(atlas.measureWidth(text: mode.shortLabel, role: .medium, sizePt: 10.5)) + 16
+                let mRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(w), height: 24)
+                ctx.addSkyGlassRect(
+                    x: px, y: py, w: w, h: 24, radius: 12,
+                    fill: pal.glassFill,
+                    border: isSel ? SIMD4<Float>(1, 1, 1, 0.45) : pal.glassBorder,
+                    borderWidth: isSel ? 1.1 : 0.75,
+                    opacity: (isSel ? 0.96 : 0.80) * shaderSlotOpacity,
+                    glassStrength: 0.92
+                )
+                ctx.drawLine(mode.shortLabel, x: px + 8, y: py + 5.5, role: isSel ? .semibold : .medium, sizePt: 10.5, color: isSel ? pal.skyTextPrimary : pal.skyTextMuted, opacity: shaderSlotOpacity)
+                state.hitRegions.append(HitRegion(rectPt: mRect, action: .selectScene(mode)))
+                px += w + 5
+            }
+        }
+
+        // 5D. Top-Left Fullscreen Exit Pill
+        let skyAlpha = smoothstep(0.32, 0.88, expClamped)
+        if skyAlpha > 0.01 {
+            let activeSlotKind = slots[fsIdx]
+            let exitTitle = "← Split · \(activeSlotKind.label)"
+            let exitW = Float(atlas.measureWidth(text: exitTitle, role: .medium, sizePt: 11.5)) + 24
+            let exitY: Float = 10 - (1.0 - skyAlpha) * 6
+            let exitRect = CGRect(x: 84, y: CGFloat(exitY), width: CGFloat(exitW), height: 26)
+            ctx.addShadowRect(x: 84, y: exitY + 3, w: exitW, h: 26, radius: 13, spread: 16, opacity: skyAlpha * 0.26)
+            ctx.addSkyGlassRect(
+                x: 84, y: exitY, w: exitW, h: 26, radius: 13,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.85,
+                opacity: skyAlpha, glassStrength: 1.0
+            )
+            ctx.drawLine(exitTitle, x: 96, y: exitY + 6.5, role: .medium, sizePt: 11.5, color: pal.skyTextPrimary, opacity: skyAlpha)
+            if skyAlpha > 0.5 {
+                state.hitRegions.append(HitRegion(rectPt: exitRect, action: .toggleFullscreen))
+            }
+        }
+
+        // 5E. Sleek Sky Glass `⌘F` Search Bar at top-right of Chat column
+        if selection.searchOpen && splitChatAlpha > 0.3 {
+            let chatX = Float(chatRect.minX)
+            let chatW = Float(chatRect.width)
+            let barW: Float = min(240, max(160, chatW - 36))
+            let barH: Float = 30
+            let bx = chatX + chatW - barW - 18
+            let by: Float = 52
+            ctx.addShadowRect(x: bx, y: by + 4, w: barW, h: barH, radius: 12, spread: 14, opacity: 0.24 * splitChatAlpha)
+            ctx.addSkyGlassRect(
+                x: bx, y: by, w: barW, h: barH, radius: 12,
+                fill: pal.glassFill, border: pal.accentBlue, borderWidth: 0.9,
+                opacity: splitChatAlpha, glassStrength: 0.95
+            )
+            let countStr = selection.searchMatches.isEmpty
+                ? "0 / 0"
+                : "\(selection.activeSearchMatchIndex + 1) / \(selection.searchMatches.count)"
+            let countW = Float(atlas.measureWidth(text: countStr, role: .monoMedium, sizePt: 10.5))
+            ctx.drawLine(countStr, x: bx + barW - countW - 10, y: by + 8.5, role: .monoMedium, sizePt: 10.5, color: pal.skyTextMuted, opacity: splitChatAlpha)
+
+            let queryMaxW = CGFloat(max(40, barW - countW - 34))
+            let displayQuery = selection.searchQuery.isEmpty ? "Find in thread…" : selection.searchQuery
+            ctx.drawLine(
+                "⌕  " + atlas.truncateSingleLine(text: displayQuery, role: .regular, sizePt: 12, maxWidthPt: queryMaxW),
+                x: bx + 10, y: by + 7.5,
+                role: .regular, sizePt: 12,
+                color: selection.searchQuery.isEmpty ? pal.skyTextMuted : pal.skyTextPrimary,
+                opacity: splitChatAlpha
+            )
+        }
+
+        // 5F. Morphing Sky Capsule / Composer Pill (Volumetric Pearl Sky Orb + Mic Toggle + Send/Badge)
+        do {
+            let cx = Float(capsuleRect.minX)
+            let cy = Float(capsuleRect.minY)
+            let cw = Float(capsuleRect.width)
+            let ch = Float(capsuleRect.height)
+            let capsuleRadius = min(22.0, ch * 0.5)
+
+            let capsuleBorder: SIMD4<Float> = state.voiceRecording
+                ? SIMD4<Float>(0.98, 0.46, 0.38, 0.72)
+                : (state.composerFocused ? SIMD4<Float>(1, 1, 1, 0.42) : pal.glassBorder)
+
+            ctx.addShadowRect(x: cx, y: cy + 6, w: cw, h: ch, radius: capsuleRadius, spread: 20, opacity: 0.28)
+            ctx.addSkyGlassRect(
+                x: cx, y: cy, w: cw, h: ch, radius: capsuleRadius,
+                fill: pal.glassFill,
+                border: capsuleBorder,
+                borderWidth: (state.composerFocused || state.voiceRecording) ? 1.15 : 0.85,
+                opacity: 1.0,
+                glassStrength: mixFloat(0.68, 1.0, expClamped)
+            )
+
+            // Volumetric 3D Pearl Sky Orb (Mode 2): orbState == 3 when live voice recording!
+            let orbState: Float = state.voiceRecording
+                ? 3
+                : ((state.livePendingCount > 0 || !state.pendingRequests.isEmpty) ? 2 : (state.livePhase == "working" ? 1 : 0))
+            let orbY = cy + ch - 32
+            let orbRect = CGRect(x: CGFloat(cx + 12), y: CGFloat(orbY), width: 20, height: 20)
+            ctx.addPearlOrb(
+                x: Float(orbRect.minX), y: Float(orbRect.minY), size: 20,
+                time: Float(state.elapsedTime),
+                orbState: orbState,
+                audioLevel: state.voiceRecording ? state.voiceAudioLevel : 0,
+                opacity: 1.0
+            )
+            if expClamped > 0.5 {
+                state.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
+            }
+
+            let hasDraft = !state.composerText.isEmpty || !state.markedText.isEmpty
+            var rightEdge = cx + cw - 10
+            let microBg = mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0.08, 0.12, 0.22, 0.08), light)
+
+            if hasDraft {
+                let sendRect = CGRect(x: CGFloat(rightEdge - 26), y: CGFloat(cy + ch - 35), width: 26, height: 26)
+                ctx.addSolidRect(
+                    x: Float(sendRect.minX), y: Float(sendRect.minY), w: 26, h: 26,
+                    radius: 13, fill: SIMD4<Float>(0.32, 0.60, 0.98, 0.88),
+                    border: SIMD4<Float>(1, 1, 1, 0.35), borderWidth: 0.75, opacity: 1.0
+                )
+                ctx.drawLine("↑", x: Float(sendRect.minX) + 9, y: Float(sendRect.minY) + 5, role: .semibold, sizePt: 13, color: SIMD4<Float>(1, 1, 1, 0.98), opacity: 1.0)
+                state.hitRegions.append(HitRegion(rectPt: sendRect, action: .sendPrompt))
+                rightEdge -= 32
+            } else {
+                let badge = state.activeSession?.backendBadge ?? "Claude"
+                let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 10.5)) + 16
+                let badgeRect = CGRect(x: CGFloat(rightEdge - badgeW), y: CGFloat(cy + ch - 33), width: CGFloat(badgeW), height: 22)
+                ctx.addSolidRect(
+                    x: Float(badgeRect.minX), y: Float(badgeRect.minY), w: badgeW, h: 22,
+                    radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92
+                )
+                ctx.drawLine(badge, x: Float(badgeRect.minX) + 8, y: Float(badgeRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9)
+                rightEdge -= (badgeW + 6)
+
+                if expClamped > 0.5 {
+                    let cardsLbl = state.skyCardsVisible ? (state.skyDeckFanned ? "Stack" : "Deck") : "Cards"
+                    let cW = Float(atlas.measureWidth(text: cardsLbl, role: .medium, sizePt: 10.5)) + 16
+                    let cRect = CGRect(x: CGFloat(rightEdge - cW), y: CGFloat(cy + ch - 33), width: CGFloat(cW), height: 22)
+                    ctx.addSolidRect(
+                        x: Float(cRect.minX), y: Float(cRect.minY), w: cW, h: 22,
+                        radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92
+                    )
+                    ctx.drawLine(cardsLbl, x: Float(cRect.minX) + 8, y: Float(cRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9)
+                    state.hitRegions.append(HitRegion(
+                        rectPt: cRect,
+                        action: state.skyCardsVisible ? .toggleDeckFan : .toggleSkyCards
+                    ))
+                    rightEdge -= (cW + 6)
+                }
+            }
+
+            // Compact Voice Mic toggle pill (`●` coral live indicator when recording, `◎` when calm)
+            let micW: Float = 24
+            let micRect = CGRect(x: CGFloat(rightEdge - micW), y: CGFloat(cy + ch - 33), width: CGFloat(micW), height: 22)
+            let micFill = state.voiceRecording
+                ? SIMD4<Float>(0.98, 0.36, 0.30, 0.28)
+                : microBg
+            let micBorder = state.voiceRecording
+                ? SIMD4<Float>(0.98, 0.48, 0.40, 0.72)
+                : pal.glassBorder
+            let micCol = state.voiceRecording
+                ? SIMD4<Float>(1.00, 0.56, 0.48, 1.0)
+                : pal.skyTextMuted
+            ctx.addSolidRect(
+                x: Float(micRect.minX), y: Float(micRect.minY), w: micW, h: 22,
+                radius: 11, fill: micFill, border: micBorder, borderWidth: state.voiceRecording ? 0.9 : 0.5, opacity: 0.95
+            )
+            ctx.drawLine(
+                state.voiceRecording ? "●" : "◎",
+                x: Float(micRect.minX) + 6.5, y: Float(micRect.minY) + 4.0,
+                role: .medium, sizePt: 11, color: micCol, opacity: 0.96
+            )
+            state.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))
+            rightEdge -= (micW + 6)
+
+            let inputLeft = cx + 42
+            let inputMaxW = max(60, rightEdge - inputLeft - 4)
+            let inputRectPt = CGRect(x: CGFloat(inputLeft), y: CGFloat(cy + 10), width: CGFloat(inputMaxW), height: CGFloat(ch - 18))
+            state.currentComposerInputRectPt = inputRectPt
+
+            let fullDraft = state.composerText + state.markedText
+            if fullDraft.isEmpty {
+                let placeholder: String
+                if state.voiceRecording {
+                    placeholder = "Listening… speak your prompt"
+                } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
+                    placeholder = note
+                } else {
+                    let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
+                    let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
+                    placeholder = (truncated == rawTitle && !truncated.hasSuffix("…")) ? "Ask \(truncated)…" : "Ask \(truncated)"
+                }
+                let inputClip = SIMD4<Float>(inputLeft * scale, cy * scale, inputMaxW * scale, ch * scale)
+                ctx.drawLine(
+                    placeholder, x: inputLeft, y: cy + 13,
+                    role: .regular, sizePt: 13.5,
+                    color: state.voiceRecording ? SIMD4<Float>(1.0, 0.72, 0.64, 0.94) : pal.skyTextMuted,
+                    opacity: state.voiceRecording ? 0.95 : 0.78, clipPx: inputClip
+                )
+            } else if !useNativeOverlayComposer {
+                let inputClip = SIMD4<Float>(inputLeft * scale, cy * scale, inputMaxW * scale, ch * scale)
+                ctx.drawLine(fullDraft, x: inputLeft, y: cy + 13, role: .regular, sizePt: 13.5, color: pal.skyTextPrimary, opacity: 1.0, clipPx: inputClip)
+            }
+
+            state.hitRegions.append(HitRegion(
+                rectPt: CGRect(x: CGFloat(inputLeft - 4), y: CGFloat(cy), width: CGFloat(inputMaxW + 8), height: CGFloat(ch)),
+                action: .focusComposer
+            ))
+        }
+
+        // 5G. Optional 120Hz Telemetry HUD (Toggle with Cmd+I / Cmd+Shift+H or --hud)
+        if state.showHud {
+            let hz = state.lastPresentedIntervalMs > 0.1 ? Int((1000.0 / state.lastPresentedIntervalMs).rounded()) : 120
+            let osrTag = state.osrFramesReceived > 0 ? " · OSR \(state.osrFramesReceived)f" : ""
+            let hudText = String(format: "%d Hz · Pres %.2f ms · GPU %.2f ms · Idle %d%@", hz, state.lastPresentedIntervalMs, state.lastGpuTimeMs, state.idleSuspensionCount, osrTag)
+            let hudW = Float(atlas.measureWidth(text: hudText, role: .mono, sizePt: 10.5)) + 20
+            let hudX = (windowW - hudW) * 0.5
+            let hudY: Float = 10
+            ctx.addSkyGlassRect(
+                x: hudX, y: hudY, w: hudW, h: 24, radius: 12,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
+                opacity: 0.92, glassStrength: 0.95
+            )
+            ctx.drawLine(hudText, x: hudX + 10, y: hudY + 5, role: .mono, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92)
+        }
+    }
+}

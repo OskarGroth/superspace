@@ -1,62 +1,69 @@
 import Foundation
 import CoreGraphics
 
-struct EdgeInsets: Equatable {
-    var top: Float
-    var right: Float
-    var bottom: Float
-    var left: Float
+public struct EdgeInsets: Equatable {
+    public var top: Float
+    public var right: Float
+    public var bottom: Float
+    public var left: Float
 
-    static let zero = EdgeInsets(top: 0, right: 0, bottom: 0, left: 0)
+    public init(top: Float, right: Float, bottom: Float, left: Float) {
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+        self.left = left
+    }
 
-    static func all(_ value: Float) -> EdgeInsets {
+    public static let zero = EdgeInsets(top: 0, right: 0, bottom: 0, left: 0)
+
+    public static func all(_ value: Float) -> EdgeInsets {
         EdgeInsets(top: value, right: value, bottom: value, left: value)
     }
 
-    static func xy(_ horizontal: Float, _ vertical: Float) -> EdgeInsets {
+    public static func xy(_ horizontal: Float, _ vertical: Float) -> EdgeInsets {
         EdgeInsets(top: vertical, right: horizontal, bottom: vertical, left: horizontal)
     }
 
-    var horizontal: Float { left + right }
-    var vertical: Float { top + bottom }
+    public var horizontal: Float { left + right }
+    public var vertical: Float { top + bottom }
 }
 
-enum Axis: Hashable {
+public enum Axis: Hashable {
     case horizontal
     case vertical
 }
 
-enum Align: Hashable {
+public enum Align: Hashable {
     case start
     case center
     case end
     case stretch
 }
 
-enum Justify: Hashable {
+public enum Justify: Hashable {
     case start
     case center
     case end
     case spaceBetween
 }
 
-struct LayoutBox {
-    var id: String?
-    var axis: Axis
-    var gap: Float
-    var padding: EdgeInsets
-    var align: Align
-    var justify: Justify
-    var width: Float?
-    var height: Float?
-    var minWidth: Float
-    var maxWidth: Float
-    var minHeight: Float
-    var flexGrow: Float
-    var flexShrink: Float
-    var children: [LayoutBox]
+public struct LayoutBox {
+    public var id: String?
+    public var axis: Axis
+    public var gap: Float
+    public var padding: EdgeInsets
+    public var align: Align
+    public var justify: Justify
+    public var width: Float?
+    public var height: Float?
+    public var minWidth: Float
+    public var maxWidth: Float
+    public var minHeight: Float
+    public var flexGrow: Float
+    public var flexShrink: Float
+    public var children: [LayoutBox]
 
-    init(
+    public init(
         id: String? = nil,
         axis: Axis = .vertical,
         gap: Float = 0,
@@ -89,12 +96,18 @@ struct LayoutBox {
     }
 }
 
-struct ResolvedRect {
-    let id: String?
-    let frame: CGRect
-    let children: [ResolvedRect]
+public struct ResolvedRect {
+    public let id: String?
+    public let frame: CGRect
+    public let children: [ResolvedRect]
 
-    func rect(for id: String) -> CGRect? {
+    public init(id: String?, frame: CGRect, children: [ResolvedRect]) {
+        self.id = id
+        self.frame = frame
+        self.children = children
+    }
+
+    public func rect(for id: String) -> CGRect? {
         if self.id == id { return frame }
         for child in children {
             if let found = child.rect(for: id) {
@@ -106,34 +119,34 @@ struct ResolvedRect {
 }
 
 /// Zero-dependency Flexbox / Stack / Grid layout engine for Metal UI surfaces.
-enum FlexLayout {
-    struct ScrollViewport: Equatable {
-        var contentHeight: Float
-        var viewportHeight: Float
-        var scrollOffset: Float
+public enum FlexLayout {
+    public struct ScrollViewport: Equatable {
+        public var contentHeight: Float
+        public var viewportHeight: Float
+        public var scrollOffset: Float
 
-        init(contentHeight: Float = 0, viewportHeight: Float = 0, scrollOffset: Float = 0) {
+        public init(contentHeight: Float = 0, viewportHeight: Float = 0, scrollOffset: Float = 0) {
             self.contentHeight = contentHeight
             self.viewportHeight = viewportHeight
             self.scrollOffset = scrollOffset
         }
 
-        var maxOffset: Float {
+        public var maxOffset: Float {
             max(0, contentHeight - viewportHeight)
         }
 
-        func isVisible(y: Float, height: Float, margin: Float = 40) -> Bool {
+        public func isVisible(y: Float, height: Float, margin: Float = 40) -> Bool {
             let viewTop = scrollOffset - margin
             let viewBottom = scrollOffset + viewportHeight + margin
             return (y + height) >= viewTop && y <= viewBottom
         }
 
-        mutating func clampOffset() {
+        public mutating func clampOffset() {
             scrollOffset = min(maxOffset, max(0, scrollOffset))
         }
     }
 
-    static func compute(_ root: LayoutBox, in bounds: CGRect) -> ResolvedRect {
+    public static func compute(_ root: LayoutBox, in bounds: CGRect) -> ResolvedRect {
         let clampedMaxW = max(root.minWidth, root.maxWidth)
         let rootW: Float = root.width.map { clamp($0, min: root.minWidth, max: clampedMaxW) }
             ?? clamp(Float(bounds.width), min: root.minWidth, max: clampedMaxW)
@@ -148,7 +161,7 @@ enum FlexLayout {
         return resolve(root, in: rootFrame)
     }
 
-    static func computeGrid(
+    public static func computeGrid(
         itemCount: Int,
         columns: Int,
         gapX: Float,
@@ -495,4 +508,4 @@ enum FlexLayout {
     }
 }
 
-typealias ScrollViewport = FlexLayout.ScrollViewport
+public typealias ScrollViewport = FlexLayout.ScrollViewport

@@ -11,7 +11,7 @@ TMP_AIR="$(mktemp /tmp/superspace-shaders.XXXXXX.air)"
 trap 'rm -f "$TMP_MSL" "$TMP_AIR"' EXIT
 
 python3 - <<'PY' > "$TMP_MSL"
-with open("Sources/SuperspaceMetal/Shaders.swift", "r", encoding="utf-8") as f:
+with open("Sources/SuperspaceCore/Shaders.swift", "r", encoding="utf-8") as f:
     src = f.read()
 start = src.index('#"""\n') + 5
 end = src.rindex('\n"""#')

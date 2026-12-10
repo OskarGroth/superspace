@@ -1,7 +1,7 @@
 import Foundation
 
 /// Structured Markdown blocks parsed natively for CoreText + Metal rendering.
-enum MarkdownBlock: Equatable {
+public enum MarkdownBlock: Equatable {
     case heading(level: Int, text: String)
     case paragraph(text: String, isBoldLead: Bool)
     case bullet(text: String, marker: String)
@@ -9,7 +9,7 @@ enum MarkdownBlock: Equatable {
 }
 
 /// Inline span semantic kind for rich Markdown rendering.
-enum InlineRunKind: Equatable, Hashable, Sendable {
+public enum InlineRunKind: Equatable, Hashable, Sendable {
     case plain
     case bold
     case italic
@@ -18,14 +18,19 @@ enum InlineRunKind: Equatable, Hashable, Sendable {
 }
 
 /// A contiguous inline text span with its semantic style.
-struct InlineRun: Equatable, Hashable, Sendable {
-    let text: String
-    let kind: InlineRunKind
+public struct InlineRun: Equatable, Hashable, Sendable {
+    public let text: String
+    public let kind: InlineRunKind
+
+    public init(text: String, kind: InlineRunKind) {
+        self.text = text
+        self.kind = kind
+    }
 }
 
 /// Rich Markdown block preserving structured inline runs (`bold`, `italic`, `code`, `link`)
 /// alongside plain-text fallbacks for selection and measurement.
-enum RichMarkdownBlock: Equatable, Sendable {
+public enum RichMarkdownBlock: Equatable, Sendable {
     case heading(level: Int, runs: [InlineRun], plainText: String)
     case paragraph(runs: [InlineRun], plainText: String)
     case bullet(marker: String, runs: [InlineRun], plainText: String)
@@ -33,10 +38,10 @@ enum RichMarkdownBlock: Equatable, Sendable {
     case thinking(summary: String, lines: [String])
 }
 
-enum MarkdownParser {
+public enum MarkdownParser {
     /// Parses assistant replies and `document` artifacts into clean semantic blocks
     /// (headings, bullets, fenced code blocks, paragraphs) with zero HTML/WebView overhead.
-    static func parse(_ source: String) -> [MarkdownBlock] {
+    public static func parse(_ source: String) -> [MarkdownBlock] {
         let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
         let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var blocks: [MarkdownBlock] = []
@@ -137,7 +142,7 @@ enum MarkdownParser {
 
     /// Parses Markdown into rich semantic blocks preserving structured inline runs
     /// (`bold`, `italic`, `code`, `link`) and `<thinking>` / `<think>` blocks.
-    static func parseRich(_ source: String) -> [RichMarkdownBlock] {
+    public static func parseRich(_ source: String) -> [RichMarkdownBlock] {
         let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
         let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var blocks: [RichMarkdownBlock] = []
@@ -294,7 +299,7 @@ enum MarkdownParser {
     }
 
     /// Concatenates the readable plain text of structured inline runs.
-    static func plainText(from runs: [InlineRun]) -> String {
+    public static func plainText(from runs: [InlineRun]) -> String {
         if runs.isEmpty { return "" }
         if runs.count == 1 { return runs[0].text }
         var out = ""
@@ -306,13 +311,7 @@ enum MarkdownParser {
     }
 
     /// Parses inline Markdown spans into ordered `InlineRun` tokens with zero regex overhead.
-    /// Precedence:
-    /// 1. Inline code spans (`` `code` `` / ```` ``code`` ````) — never parses formatting inside backticks.
-    /// 2. Markdown links (`[label](https://...)`, `[file.ts](file:///...)`).
-    /// 3. Bold (`**text**`, `__text__`, `***text***`).
-    /// 4. Italic (`*text*`, `_text_`) with word-boundary guards to avoid multiplication/bullet mismatches.
-    /// 5. Plain text (coalesced into contiguous runs).
-    static func parseInlineRuns(_ text: String) -> [InlineRun] {
+    public static func parseInlineRuns(_ text: String) -> [InlineRun] {
         guard !text.isEmpty else { return [] }
 
         var runs: [InlineRun] = []
@@ -339,8 +338,6 @@ enum MarkdownParser {
             }
         }
 
-        /// Emits a bold or italic span while preserving any nested `` `code` `` pills inside it
-        /// (common in LLM replies such as ``**Run `swift build` now**`` or ``**`Symbol`**``).
         func emitStyled(_ content: String, style: InlineRunKind) {
             guard content.contains("`") else {
                 emit(content, kind: style)
@@ -390,7 +387,6 @@ enum MarkdownParser {
         while i < end {
             let ch = text[i]
 
-            // Backslash escape for Markdown punctuation
             if ch == "\\" {
                 let next = text.index(after: i)
                 if next < end {
@@ -406,7 +402,6 @@ enum MarkdownParser {
                 continue
             }
 
-            // 1. Inline code span (`...` or ``...``) — highest precedence
             if ch == "`" {
                 var tickEnd = i
                 var tickCount = 0
@@ -417,7 +412,6 @@ enum MarkdownParser {
 
                 if let closeStart = findMatchingBackticks(in: text, from: tickEnd, count: tickCount) {
                     var codeStr = String(text[tickEnd..<closeStart])
-                    // CommonMark rule: strip one leading + one trailing space if both present and not all spaces
                     if codeStr.count >= 2 && codeStr.hasPrefix(" ") && codeStr.hasSuffix(" ") && !codeStr.allSatisfy({ $0 == " " }) {
                         codeStr.removeFirst()
                         codeStr.removeLast()
@@ -437,7 +431,6 @@ enum MarkdownParser {
                 }
             }
 
-            // 2. Markdown link: [label](url)
             if ch == "[" {
                 if let parsed = parseMarkdownLink(in: text, from: i) {
                     emit(parsed.label, kind: .link(url: parsed.url))
@@ -449,12 +442,10 @@ enum MarkdownParser {
                 continue
             }
 
-            // 3. Bold (***text*** or **text**) and Italic (*text*)
             if ch == "*" {
                 let i1 = text.index(after: i)
                 if i1 < end && text[i1] == "*" {
                     let i2 = text.index(after: i1)
-                    // Triple asterisk `***text***`
                     if i2 < end && text[i2] == "*" {
                         let bodyStart = text.index(after: i2)
                         if bodyStart < end && !text[bodyStart].isWhitespace && text[bodyStart] != "*",
@@ -468,7 +459,6 @@ enum MarkdownParser {
                         }
                     }
 
-                    // Double asterisk `**text**`
                     if i2 < end && !text[i2].isWhitespace && text[i2] != "*",
                        let closeStart = findClosingDelimiter("**", in: text, from: i2) {
                         let content = String(text[i2..<closeStart])
@@ -479,14 +469,11 @@ enum MarkdownParser {
                         }
                     }
 
-                    // Unmatched `**`: consume both asterisks as plain so second `*` doesn't open italic
                     plainBuf.append("**")
                     i = i2
                     continue
                 }
 
-                // Single asterisk italic `*text*`:
-                // Guard against multiplication (`2 * 3 * 4`, `2*3*4`) and bullets (`* item`).
                 let prevIsWord = (i > text.startIndex) && isWordChar(text[text.index(before: i)])
                 if !prevIsWord && i1 < end && !text[i1].isWhitespace && text[i1] != "*" {
                     if let closeIdx = findClosingSingleEmphasis("*", in: text, from: i1) {
@@ -504,7 +491,6 @@ enum MarkdownParser {
                 continue
             }
 
-            // 4. Underscore bold (`__text__`) and italic (`_text_`) with strict word-boundary checks
             if ch == "_" {
                 let prevIsWord = (i > text.startIndex) && isWordChar(text[text.index(before: i)])
                 let i1 = text.index(after: i)
@@ -550,16 +536,14 @@ enum MarkdownParser {
     }
 
     /// Strips raw Markdown inline delimiters (`**`, `__`, `` ` ``, `[label](url)`) cleanly for crisp typography.
-    static func cleanInlineMarkdown(_ text: String) -> String {
+    public static func cleanInlineMarkdown(_ text: String) -> String {
         var s = text
-        // Convert markdown links [label](url) -> label
         if let regex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\(([^\\)]+)\\)") {
             let range = NSRange(s.startIndex..<s.endIndex, in: s)
             s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "$1")
         }
         s = s.replacingOccurrences(of: "**", with: "")
         s = s.replacingOccurrences(of: "__", with: "")
-        // Keep backticked identifiers crisp by replacing `foo` with subtle guillemet-free clean monospace-style spacing
         s = s.replacingOccurrences(of: "`", with: "")
         return s
     }
@@ -682,7 +666,6 @@ enum MarkdownParser {
                 continue
             }
             if text[cur] == "`" {
-                // Skip inline code span so delimiters inside backticks don't prematurely close bold
                 var tickEnd = cur
                 var tickCount = 0
                 while tickEnd < end && text[tickEnd] == "`" {
@@ -739,7 +722,6 @@ enum MarkdownParser {
             }
             if ch == marker {
                 let next = text.index(after: cur)
-                // Skip doubled markers (`**` / `__`) when scanning for a single emphasis closer
                 if next < end && text[next] == marker {
                     cur = text.index(after: next)
                     continue

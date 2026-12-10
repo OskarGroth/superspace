@@ -5,25 +5,38 @@ import CoreGraphics
 /// For `.code` segments, `widthPt` includes `ChatVirtualizer.inlineCodeHorizontalPadPt`
 /// (`+10pt`, i.e. 5pt padding on each side) so translucent code pill badges never collide
 /// with adjacent prose.
-struct StyledSegment: Equatable, Sendable {
-    let text: String
-    let role: FontRole
-    let kind: InlineRunKind
-    let xOffsetPt: Float
-    let widthPt: Float
+public struct StyledSegment: Equatable, Sendable {
+    public let text: String
+    public let role: FontRole
+    public let kind: InlineRunKind
+    public let xOffsetPt: Float
+    public let widthPt: Float
+
+    public init(text: String, role: FontRole, kind: InlineRunKind, xOffsetPt: Float, widthPt: Float) {
+        self.text = text
+        self.role = role
+        self.kind = kind
+        self.xOffsetPt = xOffsetPt
+        self.widthPt = widthPt
+    }
 }
 
 /// One wrapped line of rich inline Markdown with both its concatenated plain text
 /// (for selection/copy/search) and pre-measured styled segments for GPU drawing.
-struct WrappedRichLine: Equatable, Sendable {
-    let plainText: String
-    let segments: [StyledSegment]
+public struct WrappedRichLine: Equatable, Sendable {
+    public let plainText: String
+    public let segments: [StyledSegment]
+
+    public init(plainText: String, segments: [StyledSegment]) {
+        self.plainText = plainText
+        self.segments = segments
+    }
 }
 
 /// Semantic visual representation of a virtualized chat block ready for Metal rendering.
-enum VirtualBlockKind: Equatable, Sendable {
+public enum VirtualBlockKind: Equatable, Sendable {
     case user(lines: [String])
-    case tool(label: String, toolName: String?)
+    case tool(label: String, toolName: String?, isExpanded: Bool, outputLines: [String])
     case heading(level: Int, lines: [String])
     case paragraph(lines: [WrappedRichLine])
     case bullet(marker: String, lines: [WrappedRichLine])
@@ -32,38 +45,42 @@ enum VirtualBlockKind: Equatable, Sendable {
 }
 
 /// A pre-measured, prefix-summed chat block positioned in content-space Y coordinates.
-struct MeasuredBlock: Equatable, Sendable {
-    let id: String
-    let entryId: String
-    let kind: VirtualBlockKind
-    let yOffset: Float
-    let height: Float
-    let bottomSpacing: Float
+public struct MeasuredBlock: Equatable, Sendable {
+    public let id: String
+    public let entryId: String
+    public let kind: VirtualBlockKind
+    public let yOffset: Float
+    public let height: Float
+    public let bottomSpacing: Float
+
+    public init(id: String, entryId: String, kind: VirtualBlockKind, yOffset: Float, height: Float, bottomSpacing: Float) {
+        self.id = id
+        self.entryId = entryId
+        self.kind = kind
+        self.yOffset = yOffset
+        self.height = height
+        self.bottomSpacing = bottomSpacing
+    }
 }
 
 /// True O(log N) cached prefix-sum chat virtualizer for 120Hz Metal rendering.
-///
-/// - Parses rich Markdown, tokenizes syntax-highlighted code blocks, and wraps CoreText lines
-///   **once per `(entryId, entryTextHash, widthBucketPx)`** instead of every frame.
-/// - Maintains a flat `blocks: [MeasuredBlock]` array sorted by monotonically increasing `yOffset`
-///   so `visibleBlocks(...)` locates the viewport window via O(log N) binary search.
-/// - Isolates live streaming `livePartialText` in a tiny tail slice after settled history so
-///   streaming tokens never invalidate or re-measure settled messages.
-final class ChatVirtualizer {
+public final class ChatVirtualizer {
     // MARK: - Shared Typography & Layout Metrics
 
-    static let topPaddingPt: Float = 12
-    static let bodyFontSizePt: CGFloat = 13.0
-    static let bodyLineHeightPt: Float = 19.0
-    static let userFontSizePt: CGFloat = 13.5
-    static let toolFontSizePt: CGFloat = 11.0
-    static let noticeFontSizePt: CGFloat = 11.5
-    static let codeFontSizePt: CGFloat = 11.2
-    static let codeLineHeightPt: Float = 16.0
-    static let inlineCodeFontSizePt: CGFloat = 11.8
-    static let inlineCodeHorizontalPadPt: Float = 10.0
+    public static let topPaddingPt: Float = 12
+    public static let bodyFontSizePt: CGFloat = 13.0
+    public static let bodyLineHeightPt: Float = 19.0
+    public static let userFontSizePt: CGFloat = 13.5
+    public static let toolFontSizePt: CGFloat = 11.0
+    public static let noticeFontSizePt: CGFloat = 11.5
+    public static let codeFontSizePt: CGFloat = 11.2
+    public static let codeLineHeightPt: Float = 16.0
+    public static let inlineCodeFontSizePt: CGFloat = 11.8
+    public static let inlineCodeHorizontalPadPt: Float = 10.0
 
-    static func headingFontSizePt(level: Int) -> CGFloat {
+    public init() {}
+
+    public static func headingFontSizePt(level: Int) -> CGFloat {
         switch level {
         case 1: return 15.5
         case 2: return 14.5
@@ -71,7 +88,7 @@ final class ChatVirtualizer {
         }
     }
 
-    static func fontRole(for kind: InlineRunKind) -> FontRole {
+    public static func fontRole(for kind: InlineRunKind) -> FontRole {
         switch kind {
         case .plain: return .regular
         case .bold: return .bold
@@ -81,7 +98,7 @@ final class ChatVirtualizer {
         }
     }
 
-    static func fontSizePt(for kind: InlineRunKind, baseSizePt: CGFloat = bodyFontSizePt) -> CGFloat {
+    public static func fontSizePt(for kind: InlineRunKind, baseSizePt: CGFloat = bodyFontSizePt) -> CGFloat {
         switch kind {
         case .code: return inlineCodeFontSizePt
         default: return baseSizePt
@@ -97,15 +114,19 @@ final class ChatVirtualizer {
         let textLength: Int
         let isError: Bool
         let widthBucketPx: Int
+        let isExpanded: Bool
+        let outputHash: UInt64
     }
 
-    private(set) var blocks: [MeasuredBlock] = []
-    private(set) var totalContentHeight: Float = ChatVirtualizer.topPaddingPt
+    public private(set) var blocks: [MeasuredBlock] = []
+    public private(set) var totalContentHeight: Float = ChatVirtualizer.topPaddingPt
 
     private var entryCache: [EntryCacheKey: [MeasuredBlock]] = [:]
     private var lastEntries: [ChatEntry] = []
     private var lastWidthBucket: Int = -1
     private var lastLivePartialText: String? = nil
+    private var lastExpandedToolIds: Set<String> = []
+    private var lastToolOutputsCount: Int = 0
     private var settledBlockCount: Int = 0
     private var settledEndY: Float = ChatVirtualizer.topPaddingPt
 
@@ -114,18 +135,14 @@ final class ChatVirtualizer {
     // MARK: - Public API
 
     /// Synchronizes the virtualized layout with the current thread `entries`, optional
-    /// `livePartialText`, and available text column `maxWidthPt`.
-    ///
-    /// - Steady 120Hz frames (unchanged entries, width bucket, and partial text): O(1).
-    /// - Live token streaming (only `livePartialText` changed): updates only the tail block(s).
-    /// - Append-only updates (new entry pushed at end): layouts only the newly appended entries.
-    /// - Earlier page prepended / session switch / resize: reuses cached per-entry layouts and
-    ///   rebuilds only the flat prefix-sum `yOffset` array.
-    func update(
+    /// `livePartialText`, expandable tool state, and available text column `maxWidthPt`.
+    public func update(
         entries: [ChatEntry],
         livePartialText: String?,
         maxWidthPt: CGFloat,
-        atlas: CoreTextAtlas
+        atlas: CoreTextAtlas,
+        expandedToolIds: Set<String> = [],
+        toolOutputsById: [String: String] = [:]
     ) {
         let clampedWidth = max(60, maxWidthPt)
         let widthBucket = max(1, Int(clampedWidth / 4))
@@ -135,9 +152,11 @@ final class ChatVirtualizer {
             return p
         }()
 
+        let toolsStateUnchanged = (expandedToolIds == lastExpandedToolIds && toolOutputsById.count == lastToolOutputsCount)
+
         // 1. O(1) fast path for steady 120Hz frames & streaming-only updates
         let settledUnchanged: Bool
-        if widthBucket == lastWidthBucket {
+        if widthBucket == lastWidthBucket && toolsStateUnchanged {
             if Self.sameArrayStorage(entries, lastEntries) || entries == lastEntries {
                 settledUnchanged = true
             } else {
@@ -158,6 +177,7 @@ final class ChatVirtualizer {
 
         // 2. Append-only fast path (new message appended without mutating prior history)
         if widthBucket == lastWidthBucket &&
+            toolsStateUnchanged &&
             entries.count > lastEntries.count &&
             !lastEntries.isEmpty &&
             entries.prefix(lastEntries.count).elementsEqual(lastEntries) {
@@ -171,7 +191,9 @@ final class ChatVirtualizer {
                     entry: entry,
                     widthBucket: widthBucket,
                     maxWidthPt: bucketWidthPt,
-                    atlas: atlas
+                    atlas: atlas,
+                    expandedToolIds: expandedToolIds,
+                    toolOutputsById: toolOutputsById
                 )
                 appendStampedBlocks(template, cursorY: &cursorY)
             }
@@ -184,7 +206,7 @@ final class ChatVirtualizer {
             return
         }
 
-        // 3. Full prefix-sum rebuild using per-entry layout cache (prepends, session switch, resize)
+        // 3. Full prefix-sum rebuild using per-entry layout cache (prepends, session switch, resize, tool expand)
         blocks.removeAll(keepingCapacity: true)
         var cursorY = Self.topPaddingPt
 
@@ -193,7 +215,9 @@ final class ChatVirtualizer {
                 entry: entry,
                 widthBucket: widthBucket,
                 maxWidthPt: bucketWidthPt,
-                atlas: atlas
+                atlas: atlas,
+                expandedToolIds: expandedToolIds,
+                toolOutputsById: toolOutputsById
             )
             appendStampedBlocks(template, cursorY: &cursorY)
         }
@@ -202,6 +226,8 @@ final class ChatVirtualizer {
         settledEndY = cursorY
         lastEntries = entries
         lastWidthBucket = widthBucket
+        lastExpandedToolIds = expandedToolIds
+        lastToolOutputsCount = toolOutputsById.count
 
         rebuildLiveTail(partial: normalizedPartial, maxWidthPt: bucketWidthPt, atlas: atlas)
         lastLivePartialText = normalizedPartial
@@ -209,9 +235,7 @@ final class ChatVirtualizer {
     }
 
     /// Returns the slice of `MeasuredBlock` intersecting `[viewportTopContentY - overscan, viewportBottomContentY + overscan]`.
-    /// Uses O(log N) binary search on monotonically increasing `yOffset + height`, then stops immediately
-    /// once `yOffset > viewportBottomContentY + overscan`.
-    func visibleBlocks(
+    public func visibleBlocks(
         viewportTopContentY: Float,
         viewportBottomContentY: Float,
         overscan: Float = 60
@@ -251,12 +275,14 @@ final class ChatVirtualizer {
     }
 
     /// Clears all cached per-entry layouts and flattened blocks.
-    func invalidateAll() {
+    public func invalidateAll() {
         entryCache.removeAll(keepingCapacity: true)
         blocks.removeAll(keepingCapacity: true)
         lastEntries.removeAll(keepingCapacity: false)
         lastWidthBucket = -1
         lastLivePartialText = nil
+        lastExpandedToolIds.removeAll(keepingCapacity: false)
+        lastToolOutputsCount = 0
         settledBlockCount = 0
         settledEndY = Self.topPaddingPt
         totalContentHeight = Self.topPaddingPt
@@ -279,7 +305,7 @@ final class ChatVirtualizer {
     ///   `StyledSegment` with re-measured kerning width to minimize CoreText atlas entries.
     /// - Adds `ChatVirtualizer.inlineCodeHorizontalPadPt` (`+10pt`) to `.code` segment widths so
     ///   translucent inline code pill badges never collide with neighboring prose.
-    static func wrapRichRuns(
+    public static func wrapRichRuns(
         _ runs: [InlineRun],
         maxWidthPt: CGFloat,
         atlas: CoreTextAtlas,
@@ -585,20 +611,35 @@ final class ChatVirtualizer {
         entry: ChatEntry,
         widthBucket: Int,
         maxWidthPt: CGFloat,
-        atlas: CoreTextAtlas
+        atlas: CoreTextAtlas,
+        expandedToolIds: Set<String>,
+        toolOutputsById: [String: String]
     ) -> [MeasuredBlock] {
+        let isExpanded = (entry.kind == "tool") && expandedToolIds.contains(entry.id)
+        let toolOutput: String? = (entry.kind == "tool")
+            ? (entry.toolUseId.flatMap { toolOutputsById[$0] } ?? toolOutputsById[entry.id])
+            : nil
+        let outputHash: UInt64 = (isExpanded && toolOutput != nil) ? Self.fnv1a64(toolOutput!, extra: nil) : 0
         let key = EntryCacheKey(
             entryId: entry.id,
             kind: entry.kind,
             entryTextHash: Self.fnv1a64(entry.text, extra: entry.toolName),
             textLength: entry.text.utf8.count,
             isError: entry.isError,
-            widthBucketPx: widthBucket
+            widthBucketPx: widthBucket,
+            isExpanded: isExpanded,
+            outputHash: outputHash
         )
         if let cached = entryCache[key] {
             return cached
         }
-        let built = buildEntryBlocks(entry: entry, maxWidthPt: maxWidthPt, atlas: atlas)
+        let built = buildEntryBlocks(
+            entry: entry,
+            maxWidthPt: maxWidthPt,
+            atlas: atlas,
+            isExpanded: isExpanded,
+            toolOutput: toolOutput
+        )
         entryCache[key] = built
         return built
     }
@@ -606,7 +647,9 @@ final class ChatVirtualizer {
     private func buildEntryBlocks(
         entry: ChatEntry,
         maxWidthPt: CGFloat,
-        atlas: CoreTextAtlas
+        atlas: CoreTextAtlas,
+        isExpanded: Bool,
+        toolOutput: String?
     ) -> [MeasuredBlock] {
         switch entry.kind {
         case "tool":
@@ -614,14 +657,29 @@ final class ChatVirtualizer {
                 text: entry.text,
                 role: .mono,
                 sizePt: Self.toolFontSizePt,
-                maxWidthPt: max(40, maxWidthPt - 22)
+                maxWidthPt: max(40, maxWidthPt - 34)
             )
+            var outputLines: [String] = []
+            var totalH: Float = 28
+            if isExpanded {
+                let rawOut = (toolOutput?.isEmpty == false) ? toolOutput! : "(No tool output captured)"
+                let wrapped = atlas.wrapLines(
+                    text: rawOut,
+                    role: .mono,
+                    sizePt: 10.5,
+                    maxWidthPt: max(48, maxWidthPt - 32),
+                    maxLines: 14
+                )
+                outputLines = wrapped.isEmpty ? [rawOut] : wrapped
+                let drawerH = Float(outputLines.count) * 15.0 + 14.0
+                totalH = 28 + 4 + drawerH
+            }
             return [MeasuredBlock(
                 id: entry.id,
                 entryId: entry.id,
-                kind: .tool(label: line, toolName: entry.toolName),
+                kind: .tool(label: line, toolName: entry.toolName, isExpanded: isExpanded, outputLines: outputLines),
                 yOffset: 0,
-                height: 28,
+                height: totalH,
                 bottomSpacing: 6
             )]
 

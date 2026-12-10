@@ -1,0 +1,447 @@
+import Foundation
+import CoreGraphics
+import simd
+
+// MARK: - GPU Primitive & Pass Uniform Structs (Must match Shaders.swift 1:1)
+
+public struct ContoursUniformsGPU {
+    public var resolution: SIMD2<Float>
+    public var time: Float
+    public var lightMode: Float
+    public var pulse: Float
+    public var zoom: Float
+    public var pad0: Float = 0
+    public var pad1: Float = 0
+    public var bg: SIMD4<Float>
+    public var primary: SIMD4<Float>
+    public var secondary: SIMD4<Float>
+    public var accent: SIMD4<Float>
+
+    public static func make(pxW: Float, pxH: Float, time: Float, lightMode: Float, pulse: Float) -> ContoursUniformsGPU {
+        let darkBg = SIMD3<Float>(0.024, 0.031, 0.052)
+        let darkPri = SIMD3<Float>(0.082, 0.128, 0.225)
+        let darkSec = SIMD3<Float>(0.118, 0.118, 0.205)
+        let darkAcc = SIMD3<Float>(0.188, 0.242, 0.348)
+        let lightBg = SIMD3<Float>(0.852, 0.894, 0.952)
+        let lightPri = SIMD3<Float>(0.595, 0.718, 0.878)
+        let lightSec = SIMD3<Float>(0.732, 0.802, 0.918)
+        let lightAcc = SIMD3<Float>(0.958, 0.975, 0.996)
+        func mix3(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ t: Float) -> SIMD4<Float> {
+            let v = a + (b - a) * t
+            return SIMD4<Float>(v.x, v.y, v.z, 1.0)
+        }
+        return ContoursUniformsGPU(
+            resolution: SIMD2<Float>(pxW, pxH), time: time, lightMode: lightMode, pulse: pulse, zoom: 0.86,
+            bg: mix3(darkBg, lightBg, lightMode), primary: mix3(darkPri, lightPri, lightMode),
+            secondary: mix3(darkSec, lightSec, lightMode), accent: mix3(darkAcc, lightAcc, lightMode)
+        )
+    }
+}
+
+public struct ArtifactUniformsGPU {
+    public var resolution: SIMD2<Float>
+    public var rectOrigin: SIMD2<Float>
+    public var rectSize: SIMD2<Float>
+    public var cornerRadius: Float
+    public var time: Float
+    public var sceneMode: Float
+    public var lightMode: Float
+    public var expansion: Float
+    public var backingScale: Float
+    public var texSize: SIMD2<Float> = .zero
+    public var pad: SIMD2<Float> = .zero
+}
+
+public struct UIInstanceGPU {
+    public var rect: SIMD4<Float>
+    public var clipRect: SIMD4<Float>
+    public var fillColor: SIMD4<Float>
+    public var borderColor: SIMD4<Float>
+    public var params0: SIMD4<Float>
+    public var params1: SIMD4<Float>
+
+    public init(
+        rect: SIMD4<Float>,
+        clipRect: SIMD4<Float>,
+        fillColor: SIMD4<Float>,
+        borderColor: SIMD4<Float>,
+        params0: SIMD4<Float>,
+        params1: SIMD4<Float>
+    ) {
+        self.rect = rect
+        self.clipRect = clipRect
+        self.fillColor = fillColor
+        self.borderColor = borderColor
+        self.params0 = params0
+        self.params1 = params1
+    }
+}
+
+public struct TextVertexGPU {
+    public var pos: SIMD2<Float>
+    public var uv: SIMD2<Float>
+    public var color: SIMD4<Float>
+    public var clipRect: SIMD4<Float>
+
+    public init(pos: SIMD2<Float>, uv: SIMD2<Float>, color: SIMD4<Float>, clipRect: SIMD4<Float>) {
+        self.pos = pos
+        self.uv = uv
+        self.color = color
+        self.clipRect = clipRect
+    }
+}
+
+/// Strict painter-order Z-layers drawn in Pass 0B (`nativeArtifact`) and Pass 3 (`base` -> `skyTop`)
+/// so floating Sky Glass cards cleanly occlude split chat text during 120Hz morphs with zero extra passes.
+public enum RenderLayer: Int, CaseIterable {
+    case nativeArtifact = 0 // Drawn inside Pass 0B so Sky Smoke blurs native surfaces, diffs & terminal!
+    case base = 1           // Sidebar + Markdown Chat Thread
+    case skyBack = 2        // Peeking/fanned Wallet back turn card
+    case skyFront = 3       // Active Wallet front turn card + Floating Liquid Glass Approval/Question/Plan card
+    case skyTop = 4         // Morphing Sky Capsule + Top Stage Pills + Search Bar + Exit Pill + HUD + Palette/Settings
+}
+
+// MARK: - Quiet Obsidian / Nordic Daylight Theme Palette
+
+public struct ThemePalette {
+    public let light: Float
+    public let textPrimary: SIMD4<Float>
+    public let textSecondary: SIMD4<Float>
+    public let textMuted: SIMD4<Float>
+    public let hairlineColor: SIMD4<Float>
+    public let activePillFill: SIMD4<Float>
+    public let activePillBorder: SIMD4<Float>
+    public let glassFill: SIMD4<Float>
+    public let glassBorder: SIMD4<Float>
+    public let skyTextPrimary: SIMD4<Float>
+    public let skyTextMuted: SIMD4<Float>
+    public let accentBlue: SIMD4<Float>
+    public let goodGreen: SIMD4<Float>
+    public let warnAmber: SIMD4<Float>
+    public let badRose: SIMD4<Float>
+
+    public static func make(light: Float) -> ThemePalette {
+        ThemePalette(
+            light: light,
+            textPrimary: mixColor(SIMD4<Float>(0.96, 0.97, 0.99, 0.95), SIMD4<Float>(0.07, 0.10, 0.16, 0.94), light),
+            textSecondary: mixColor(SIMD4<Float>(0.72, 0.77, 0.86, 0.78), SIMD4<Float>(0.24, 0.30, 0.40, 0.80), light),
+            textMuted: mixColor(SIMD4<Float>(0.56, 0.62, 0.72, 0.62), SIMD4<Float>(0.36, 0.42, 0.52, 0.68), light),
+            hairlineColor: mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(0.06, 0.10, 0.18, 0.11), light),
+            activePillFill: mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(1, 1, 1, 0.64), light),
+            activePillBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.16), SIMD4<Float>(0.08, 0.12, 0.22, 0.14), light),
+            glassFill: mixColor(SIMD4<Float>(0.055, 0.072, 0.108, 1.0), SIMD4<Float>(0.955, 0.968, 0.988, 1.0), light),
+            glassBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.24), SIMD4<Float>(0.08, 0.12, 0.22, 0.18), light),
+            skyTextPrimary: mixColor(SIMD4<Float>(0.97, 0.98, 1.00, 0.96), SIMD4<Float>(0.07, 0.10, 0.16, 0.95), light),
+            skyTextMuted: mixColor(SIMD4<Float>(0.84, 0.88, 0.94, 0.76), SIMD4<Float>(0.24, 0.30, 0.40, 0.76), light),
+            accentBlue: mixColor(SIMD4<Float>(0.36, 0.68, 0.99, 0.95), SIMD4<Float>(0.14, 0.45, 0.88, 0.95), light),
+            goodGreen: mixColor(SIMD4<Float>(0.24, 0.82, 0.56, 0.95), SIMD4<Float>(0.12, 0.56, 0.36, 0.95), light),
+            warnAmber: mixColor(SIMD4<Float>(0.98, 0.64, 0.14, 0.96), SIMD4<Float>(0.78, 0.46, 0.05, 0.96), light),
+            badRose: mixColor(SIMD4<Float>(0.94, 0.34, 0.38, 0.95), SIMD4<Float>(0.76, 0.18, 0.24, 0.95), light)
+        )
+    }
+}
+
+// MARK: - Shared Stateless View Drawing Context
+
+/// Per-frame GPU draw-list accumulator and typography/math helper shared across all stateless `Views/`.
+public final class RenderContext {
+    public let atlas: CoreTextAtlas
+    public let selection: NativeTextSelectionController
+
+    public var layerUI: [[UIInstanceGPU]]
+    public var layerText: [[TextVertexGPU]]
+    public var glassRectsPx: [CGRect]
+    public var activeLayer: RenderLayer = .base
+
+    public var scale: Float = 2.0
+    public var light: Float = 0.0
+    public var pal: ThemePalette = ThemePalette.make(light: 0.0)
+
+    public init(atlas: CoreTextAtlas, selection: NativeTextSelectionController) {
+        self.atlas = atlas
+        self.selection = selection
+        self.layerUI = Array(repeating: [], count: RenderLayer.allCases.count)
+        self.layerText = Array(repeating: [], count: RenderLayer.allCases.count)
+        self.glassRectsPx = []
+        for i in 0..<layerUI.count {
+            layerUI[i].reserveCapacity(512)
+            layerText[i].reserveCapacity(8192)
+        }
+        glassRectsPx.reserveCapacity(16)
+    }
+
+    public func clearFrameLists() {
+        for i in 0..<layerUI.count {
+            layerUI[i].removeAll(keepingCapacity: true)
+            layerText[i].removeAll(keepingCapacity: true)
+        }
+        glassRectsPx.removeAll(keepingCapacity: true)
+    }
+
+    public func beginFrame(scale: Float, light: Float) {
+        self.scale = scale
+        self.light = light
+        self.pal = ThemePalette.make(light: light)
+        self.activeLayer = .base
+        selection.beginFrame()
+    }
+
+    // MARK: - Primitive Builders (Write into Active Z-Layer)
+
+    public func addSolidRect(
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float,
+        fill: SIMD4<Float>,
+        border: SIMD4<Float> = .zero,
+        borderWidth: Float = 0,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            clipRect: clipPx,
+            fillColor: fill,
+            borderColor: border,
+            params0: SIMD4<Float>(radius * scale, borderWidth * scale, 0, opacity),
+            params1: .zero
+        ))
+    }
+
+    public func addSkyGlassRect(
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float,
+        fill: SIMD4<Float>,
+        border: SIMD4<Float>,
+        borderWidth: Float,
+        opacity: Float,
+        lightMode: Float? = nil,
+        glassStrength: Float
+    ) {
+        let lm = lightMode ?? light
+        if opacity > 0.01 && w > 0.5 && h > 0.5 {
+            glassRectsPx.append(CGRect(
+                x: CGFloat(x * scale),
+                y: CGFloat(y * scale),
+                width: CGFloat(w * scale),
+                height: CGFloat(h * scale)
+            ))
+        }
+        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            clipRect: .zero,
+            fillColor: fill,
+            borderColor: border,
+            params0: SIMD4<Float>(radius * scale, borderWidth * scale, 1, opacity),
+            params1: SIMD4<Float>(lm, glassStrength, 0, 0)
+        ))
+    }
+
+    public func addShadowRect(
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float,
+        spread: Float,
+        opacity: Float
+    ) {
+        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            clipRect: .zero,
+            fillColor: SIMD4<Float>(0, 0, 0, 1.0),
+            borderColor: .zero,
+            params0: SIMD4<Float>(radius * scale, spread * scale, 3, opacity),
+            params1: .zero
+        ))
+    }
+
+    /// Emits a Mode 2 Volumetric 3D Pearl Sky Orb (`orbState`: 0=calm, 1=working, 2=waiting, 3=voiceRecording).
+    public func addPearlOrb(
+        x: Float, y: Float, size: Float,
+        time: Float,
+        orbState: Float,
+        audioLevel: Float = 0,
+        opacity: Float = 1.0
+    ) {
+        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, size * scale, size * scale),
+            clipRect: .zero,
+            fillColor: .zero,
+            borderColor: .zero,
+            params0: SIMD4<Float>((size * 0.5) * scale, 0, 2, opacity),
+            params1: SIMD4<Float>(light, audioLevel, time, orbState)
+        ))
+    }
+
+    public func drawLine(
+        _ text: String,
+        x: Float, y: Float,
+        role: FontRole,
+        sizePt: CGFloat,
+        color: SIMD4<Float>,
+        opacity: Float,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        guard !text.isEmpty, opacity > 0.005 else { return }
+        let c = SIMD4<Float>(color.x, color.y, color.z, color.w * opacity)
+        let idx = activeLayer.rawValue
+        atlas.appendGlyphQuads(
+            text: text,
+            xPt: x,
+            yPt: y,
+            role: role,
+            sizePt: sizePt,
+            color: c,
+            clipPx: clipPx,
+            scale: scale,
+            into: &layerText[idx]
+        )
+    }
+
+    public func drawSyntaxHighlightedLine(
+        _ line: String,
+        fileExtension: String,
+        x: Float,
+        y: Float,
+        sizePt: CGFloat,
+        opacity: Float,
+        clipPx: SIMD4<Float>
+    ) {
+        let spans = DiffSyntaxHighlighter.tokenize(line: line, fileExtension: fileExtension)
+        if spans.isEmpty { return }
+        var curX = x
+        for span in spans {
+            let col = DiffSyntaxHighlighter.color(for: span.kind, lightMode: light)
+            drawLine(span.text, x: curX, y: y, role: .mono, sizePt: sizePt, color: col, opacity: opacity, clipPx: clipPx)
+            curX += Float(atlas.measureWidth(text: span.text, role: .mono, sizePt: sizePt))
+        }
+    }
+
+    /// Emits selection & `⌘F` search-match highlight quads over Chat and Diffs.
+    public func renderSelectionAndSearchHighlights(chatClipPx: SIMD4<Float>, diffSlotClipPx: SIMD4<Float>, splitChatAlpha: Float) {
+        if selection.searchOpen && !selection.searchQuery.isEmpty {
+            selection.recomputeSearchMatches(atlas: atlas)
+        } else if selection.searchQuery.isEmpty {
+            selection.searchMatches.removeAll(keepingCapacity: true)
+        }
+
+        let selFill = mixColor(SIMD4<Float>(0.34, 0.64, 0.98, 0.30), SIMD4<Float>(0.18, 0.48, 0.92, 0.22), light)
+        let matchFill = SIMD4<Float>(0.98, 0.72, 0.20, 0.28)
+        let activeMatchFill = SIMD4<Float>(0.98, 0.64, 0.14, 0.50)
+
+        func emitForSurface(_ surface: String, layer: RenderLayer, clipPx: SIMD4<Float>, alpha: Float) {
+            activeLayer = layer
+            for r in selection.selectionRects(forSurface: surface, atlas: atlas) {
+                addSolidRect(x: Float(r.minX), y: Float(r.minY), w: Float(r.width), h: Float(r.height), radius: 3, fill: selFill, opacity: alpha, clipPx: clipPx)
+            }
+            for (mi, m) in selection.searchMatches.enumerated() where m.lineIndex < selection.lines.count && selection.lines[m.lineIndex].surface == surface {
+                let isCurrent = (mi == selection.activeSearchMatchIndex)
+                addSolidRect(
+                    x: Float(m.rectPt.minX), y: Float(m.rectPt.minY), w: Float(m.rectPt.width), h: Float(m.rectPt.height),
+                    radius: 3, fill: isCurrent ? activeMatchFill : matchFill,
+                    border: isCurrent ? pal.warnAmber : .zero, borderWidth: isCurrent ? 1.0 : 0,
+                    opacity: alpha, clipPx: clipPx
+                )
+            }
+        }
+
+        if splitChatAlpha > 0.2 {
+            emitForSurface("chat", layer: .base, clipPx: chatClipPx, alpha: splitChatAlpha)
+        }
+        if diffSlotClipPx.z > 0 {
+            emitForSurface("diff", layer: .nativeArtifact, clipPx: diffSlotClipPx, alpha: 1.0)
+        }
+    }
+
+    /// Merges per-frame Sky Glass rects into up to 6 scissored bands for quarter-res blur pass (~80% pixel fill savings).
+    public func mergedGlassBands(pxW: Int, pxH: Int) -> [CGRect] {
+        guard !glassRectsPx.isEmpty else { return [] }
+        let fullBounds = CGRect(x: 0, y: 0, width: CGFloat(pxW), height: CGFloat(pxH))
+        let pad = CGFloat(48.0 * scale)
+        let mergeGapY = CGFloat(44.0 * scale)
+        let mergeGapX = CGFloat(72.0 * scale)
+
+        var bands: [CGRect] = []
+        bands.reserveCapacity(min(glassRectsPx.count, 12))
+        for raw in glassRectsPx {
+            let expanded = raw.insetBy(dx: -pad, dy: -pad).intersection(fullBounds)
+            if expanded.width >= 1 && expanded.height >= 1 { bands.append(expanded) }
+        }
+        guard !bands.isEmpty else { return [] }
+
+        var didMerge = true
+        while didMerge && bands.count > 1 {
+            didMerge = false
+            outer: for i in 0..<bands.count {
+                for j in (i + 1)..<bands.count {
+                    let a = bands[i], b = bands[j]
+                    let overlapY = min(a.maxY, b.maxY) - max(a.minY, b.minY)
+                    let overlapX = min(a.maxX, b.maxX) - max(a.minX, b.minX)
+                    let closeY = overlapY >= -mergeGapY
+                    let closeX = overlapX >= -mergeGapX
+                    if (overlapY > 0 && closeX) || (closeY && overlapX > 0) || (closeY && closeX) {
+                        bands[i] = a.union(b).intersection(fullBounds)
+                        bands.remove(at: j)
+                        didMerge = true
+                        break outer
+                    }
+                }
+            }
+        }
+
+        while bands.count > 6 {
+            var bestI = 0, bestJ = 1
+            var bestCost = CGFloat.greatestFiniteMagnitude
+            for i in 0..<bands.count {
+                for j in (i + 1)..<bands.count {
+                    let u = bands[i].union(bands[j])
+                    let waste = (u.width * u.height) - (bands[i].width * bands[i].height + bands[j].width * bands[j].height)
+                    if waste < bestCost { bestCost = waste; bestI = i; bestJ = j }
+                }
+            }
+            bands[bestI] = bands[bestI].union(bands[bestJ]).intersection(fullBounds)
+            bands.remove(at: bestJ)
+        }
+        return bands
+    }
+}
+
+// MARK: - Shared Math & Formatting Helpers
+
+@inline(__always)
+public func clamp01(_ v: Double) -> Double {
+    max(0.0, min(1.0, v))
+}
+
+@inline(__always)
+public func smoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+    let t = max(0.0, min(1.0, (x - edge0) / max(edge1 - edge0, 1e-5)))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+@inline(__always)
+public func mixFloat(_ a: Float, _ b: Float, _ t: Float) -> Float {
+    a + (b - a) * t
+}
+
+@inline(__always)
+public func mixColor(_ a: SIMD4<Float>, _ b: SIMD4<Float>, _ t: Float) -> SIMD4<Float> {
+    a + (b - a) * t
+}
+
+@inline(__always)
+public func lerpRect(_ a: CGRect, _ b: CGRect, t: CGFloat) -> CGRect {
+    CGRect(
+        x: a.origin.x + (b.origin.x - a.origin.x) * t,
+        y: a.origin.y + (b.origin.y - a.origin.y) * t,
+        width: a.size.width + (b.size.width - a.size.width) * t,
+        height: a.size.height + (b.size.height - a.size.height) * t
+    )
+}
+
+public func permissionModeLabel(_ mode: String) -> String {
+    switch mode {
+    case "acceptEdits": return "Edits"
+    case "auto": return "Auto"
+    case "super", "bypassPermissions": return "Super"
+    case "plan": return "Plan"
+    default: return "Ask"
+    }
+}

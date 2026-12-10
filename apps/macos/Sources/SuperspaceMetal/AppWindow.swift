@@ -2,6 +2,7 @@ import AppKit
 import Metal
 import QuartzCore
 import Darwin
+import SuperspaceCore
 
 /// Transparent multi-line AppKit `NSTextView` hosted inside Metal's 120Hz morphing Sky Capsule.
 /// Gives native macOS text input: IME / dead keys / Swedish `åäö`, selection, arrow keys,
@@ -82,6 +83,8 @@ final class SkyComposerTextView: NSTextView {
 /// - Native `NSAlert` sheets for 6-digit Tailscale pairing (`⌘P`) and New Session (`⌘N`)
 final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     let metalLayer = CAMetalLayer()
+    let osrBridge: ChromiumOSRBridge
+    let terminalPTY = LocalTerminalPTY()
     let renderer: MetalRenderer
     let state: WorkspaceState
     let client: SuperspaceClient
@@ -93,11 +96,13 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     private var pinchActive: Bool = false
     private var osrMouseDownActive: Bool = false
     private var textSelectionDragging: Bool = false
+    private var activeResizeDivider: String? = nil
     private var webSlotFocused: Bool = false
     private var trackingAreaRef: NSTrackingArea?
     private var windowCloseObserver: NSObjectProtocol?
     private var remoteTerminal: RemoteTerminalClient?
     private var remoteTerminalSessionId: String?
+    private let voiceRecorder = NativeVoiceRecorder()
 
     // Native transparent multi-line AppKit composer overlay
     private let composerScrollView = NSScrollView()
@@ -108,6 +113,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     // Harness & lifecycle flags
     var inHarnessMode: Bool = false
     var suppressOverlayComposer: Bool = false
+    var isRecordingDemo: Bool = false
+    var backingScaleOverride: CGFloat? = nil
     var launchStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     var firstFrameReported: Bool = false
     var onFirstFrame: ((Double) -> Void)?
@@ -115,7 +122,17 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     private var frameIndex: Int = 0
 
     init(frame: NSRect, device: MTLDevice, state: WorkspaceState, client: SuperspaceClient) throws {
-        self.renderer = try MetalRenderer(device: device)
+        guard let queue = device.makeCommandQueue() else {
+            throw NSError(domain: "MetalWorkspaceView", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create MTLCommandQueue"])
+        }
+        let osr = ChromiumOSRBridge(device: device, commandQueue: queue)
+        self.osrBridge = osr
+        self.renderer = try MetalRenderer(
+            device: device,
+            commandQueue: queue,
+            webProvider: osr,
+            terminalProvider: self.terminalPTY
+        )
         self.state = state
         self.client = client
         super.init(frame: frame)
@@ -145,18 +162,41 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         client.onPreviewOriginActivated = { [weak self] _ in
             self?.syncOSRLifecycle()
         }
-        renderer.osrBridge.onNewFrame = { [weak self] in
+        osrBridge.onNewFrame = { [weak self] in
             guard let self else { return }
             if self.state.hasWebSlotOpen {
                 self.requestRender()
             }
         }
-        renderer.terminalPTY.onOutput = { [weak self] in
+        terminalPTY.onOutput = { [weak self] in
             self?.requestRender()
         }
         renderer.onTerminalResize = { [weak self] cols, rows in
             guard let self, self.client.isTailnetHost else { return }
             self.remoteTerminal?.resize(cols: cols, rows: rows)
+        }
+        renderer.onWebViewportSizeChanged = { [weak self] widthPt, heightPt in
+            self?.osrBridge.updateViewportSize(widthPt: widthPt, heightPt: heightPt)
+        }
+        voiceRecorder.onAudioLevel = { [weak self] level in
+            guard let self else { return }
+            self.state.voiceAudioLevel = level
+            self.requestRender()
+        }
+        voiceRecorder.onStateChange = { [weak self] recording, note in
+            guard let self else { return }
+            self.state.voiceRecording = recording
+            if !recording {
+                self.state.voiceAudioLevel = 0
+            }
+            if let note, !note.isEmpty {
+                self.state.composerStatusNote = note
+                self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+            } else if !recording && self.state.composerStatusNote == "Listening…" {
+                self.state.composerStatusNote = nil
+            }
+            self.state.markDirty()
+            self.requestRender()
         }
     }
 
@@ -292,8 +332,23 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         state.markDirty()
     }
 
+    private func syncComposerTextToOverlay() {
+        if composerTextView.string != state.composerText {
+            composerTextView.string = state.composerText
+            composerTextView.setSelectedRange(NSRange(location: (state.composerText as NSString).length, length: 0))
+        }
+        if state.composerText.isEmpty && !composerTextView.hasMarkedText() {
+            state.composerHeightPt = 44
+        } else if let lm = composerTextView.layoutManager, let tc = composerTextView.textContainer {
+            lm.ensureLayout(for: tc)
+            let usedH = lm.usedRect(for: tc).height
+            state.composerHeightPt = max(44, min(112, ceil(usedH) + 24))
+        }
+        state.markDirty()
+    }
+
     private func syncComposerOverlayGeometry() {
-        let shouldShow = !inHarnessMode && !suppressOverlayComposer && !renderer.commandPalette.isOpen && state.currentComposerInputRectPt.width >= 24 && state.currentComposerInputRectPt.height >= 18
+        let shouldShow = !inHarnessMode && !suppressOverlayComposer && !renderer.commandPalette.isOpen && !state.settingsOpen && state.currentComposerInputRectPt.width >= 24 && state.currentComposerInputRectPt.height >= 18
         if composerScrollView.isHidden != !shouldShow {
             composerScrollView.isHidden = !shouldShow
         }
@@ -345,8 +400,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
 
         guard let win = window else {
             stopDisplayLink()
-            renderer.osrBridge.stop()
-            renderer.terminalPTY.stop()
+            voiceRecorder.cancel()
+            osrBridge.stop()
+            terminalPTY.stop()
             remoteTerminal?.stop()
             remoteTerminal = nil
             remoteTerminalSessionId = nil
@@ -407,8 +463,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             windowCloseObserver = nil
         }
         stopDisplayLink()
-        renderer.osrBridge.stop()
-        renderer.terminalPTY.stop()
+        voiceRecorder.cancel()
+        osrBridge.stop()
+        terminalPTY.stop()
         remoteTerminal?.stop()
         remoteTerminal = nil
         remoteTerminalSessionId = nil
@@ -422,11 +479,11 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             let rect = webSlotRectPt()
             let initW = max(320, Int((rect?.width ?? bounds.width * 0.50).rounded()))
             let initH = max(280, Int((rect?.height ?? (bounds.height - 60)).rounded()))
-            renderer.osrBridge.ensureStarted(widthPt: initW, heightPt: initH)
+            osrBridge.ensureStarted(widthPt: initW, heightPt: initH)
             syncWebContent()
         } else {
             webSlotFocused = false
-            renderer.osrBridge.scheduleIdleShutdown(afterSeconds: 20.0)
+            osrBridge.scheduleIdleShutdown(afterSeconds: 20.0)
         }
     }
 
@@ -435,8 +492,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     func syncTerminalLifecycle() {
         if state.companionSlots.contains(.terminal) {
             if client.isTailnetHost {
-                if renderer.terminalPTY.isRunning {
-                    renderer.terminalPTY.stop()
+                if terminalPTY.isRunning {
+                    terminalPTY.stop()
                 }
                 if remoteTerminal == nil {
                     let apiClient = self.client
@@ -445,7 +502,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                         keyProvider: { [weak apiClient] in apiClient?.currentVerifiedSecret() }
                     ) {
                         remote.onOutput = { [weak self] data in
-                            self?.renderer.terminalPTY.feedRemoteOutput(data)
+                            self?.terminalPTY.feedRemoteOutput(data)
                         }
                         remote.onStateChange = { [weak self] label in
                             guard let self else { return }
@@ -470,9 +527,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                     renderer.isRemoteTerminalConnected = false
                     renderer.remoteTerminalStatusLabel = nil
                 }
-                if !renderer.terminalPTY.isRunning {
+                if !terminalPTY.isRunning {
                     let cwd = state.activeSessionCwd ?? NSHomeDirectory()
-                    renderer.terminalPTY.start(cwd: cwd)
+                    terminalPTY.start(cwd: cwd)
                 }
             }
         } else {
@@ -487,26 +544,26 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     }
 
     func syncWebContent() {
-        guard renderer.osrBridge.isRunning else { return }
+        guard osrBridge.isRunning else { return }
         let light = state.lightModeTarget
         if let origin = state.previewStatus.origin, !origin.isEmpty, state.previewStatus.activePort != nil {
-            renderer.osrBridge.loadURL(origin, contentKey: "preview:\(origin)")
+            osrBridge.loadURL(origin, contentKey: "preview:\(origin)")
         } else if let art = state.selectedArtifact, art.kind == "visual" {
             let html = ChromiumOSRBridge.wrapVisualFragment(
                 title: art.title,
                 bodyHTML: art.content,
                 lightMode: light
             )
-            renderer.osrBridge.loadHTML(html, contentKey: "artifact:\(art.id):\(light ? 1 : 0)")
+            osrBridge.loadHTML(html, contentKey: "artifact:\(art.id):\(light ? 1 : 0)")
         } else if let vis = state.inlineVisualHTML {
             let html = ChromiumOSRBridge.wrapVisualFragment(
                 title: vis.title,
                 bodyHTML: vis.html,
                 lightMode: light
             )
-            renderer.osrBridge.loadHTML(html, contentKey: "inline:\(vis.title):\(vis.html.count):\(light ? 1 : 0)")
+            osrBridge.loadHTML(html, contentKey: "inline:\(vis.title):\(vis.html.count):\(light ? 1 : 0)")
         } else {
-            renderer.osrBridge.loadHTML(
+            osrBridge.loadHTML(
                 ChromiumOSRBridge.builtInInteractiveHTML,
                 contentKey: "builtin-live-web-stress"
             )
@@ -581,7 +638,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         let dt = lastFrameTimestamp > 0 ? (now - lastFrameTimestamp) : (1.0 / 120.0)
         lastFrameTimestamp = now
 
-        let clampedDt = max(0.001, min(0.05, dt))
+        let clampedDt = isRecordingDemo ? (1.0 / 60.0) : max(0.001, min(0.05, dt))
         if frameIndex > 2 && !justWokeFromIdle {
             state.recordTelemetry(frameIntervalMs: dt * 1000.0, gpuMs: state.lastGpuTimeMs)
         }
@@ -590,7 +647,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         state.stepSprings(dt: clampedDt)
 
         let capturePath = onTick?(self, frameIndex)
-        let scale = window?.backingScaleFactor ?? metalLayer.contentsScale
+        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
         let useOverlay = !inHarnessMode && !suppressOverlayComposer
 
         let presented = autoreleasepool {
@@ -678,13 +735,21 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         let pt = convert(event.locationInWindow, from: nil)
         requestRender()
 
+        if activeResizeDivider == nil {
+            if let hit = topHitRegion(at: pt), case .startResizeDivider = hit.action {
+                NSCursor.resizeLeftRight.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        }
+
         if let webRect = webSlotRectPt(), webRect.contains(pt) {
             if let hit = topHitRegion(at: pt) {
                 switch hit.action {
                 case .artifactArea, .focusSlot:
                     let relX = Double(pt.x - webRect.origin.x)
                     let relY = Double(pt.y - webRect.origin.y)
-                    renderer.osrBridge.sendMouseMove(xPt: relX, yPt: relY)
+                    osrBridge.sendMouseMove(xPt: relX, yPt: relY)
                 default:
                     break
                 }
@@ -695,6 +760,19 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     override func mouseDragged(with event: NSEvent) {
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        if let divider = activeResizeDivider {
+            NSCursor.resizeLeftRight.set()
+            let W = Float(max(400, bounds.width))
+            if divider == "sidebar" {
+                state.sidebarWidthPt = max(168, min(Float(pt.x), W * 0.28))
+            } else if divider == "chat" {
+                let sidebarW = max(168, min(state.sidebarWidthPt, W * 0.28))
+                let remainingW = max(520, W - sidebarW)
+                let desiredChatW = Float(pt.x) - sidebarW
+                state.chatSplitRatio = max(0.26, min(0.62, desiredChatW / remainingW))
+            }
+            return
+        }
         if textSelectionDragging {
             renderer.selection.updateSelection(at: pt, atlas: renderer.atlas)
             return
@@ -702,7 +780,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         if osrMouseDownActive, let webRect = webSlotRectPt(), webRect.contains(pt) {
             let relX = Double(pt.x - webRect.origin.x)
             let relY = Double(pt.y - webRect.origin.y)
-            renderer.osrBridge.sendMouseMove(xPt: relX, yPt: relY)
+            osrBridge.sendMouseMove(xPt: relX, yPt: relY)
         }
     }
 
@@ -725,6 +803,13 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                     renderer.commandPalette.close()
                     state.markDirty()
                 }
+                return
+            }
+
+            // While `⌘,` Settings Sheet is open, clicks outside dismiss it cleanly
+            if state.settingsOpen && !renderer.lastSettingsSheetRectPt.contains(pt) {
+                state.settingsOpen = false
+                state.markDirty()
                 return
             }
 
@@ -936,6 +1021,41 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 state.markDirty()
                 return
 
+            case .toggleToolExpand(let entryId):
+                if state.expandedToolIds.contains(entryId) {
+                    state.expandedToolIds.remove(entryId)
+                } else {
+                    state.expandedToolIds.insert(entryId)
+                }
+                state.markDirty()
+                return
+
+            case .toggleVoice:
+                toggleVoiceDictation()
+                return
+
+            case .toggleSettings:
+                toggleSettingsSheet()
+                return
+
+            case .closeSettings:
+                state.settingsOpen = false
+                state.markDirty()
+                return
+
+            case .shutdownOSR:
+                osrBridge.stop()
+                state.composerStatusNote = "Chromium OSR shut down (0 MB)"
+                state.composerStatusExpiry = state.elapsedTime + 3.0
+                state.markDirty()
+                return
+
+            case .startResizeDivider(let which):
+                blurComposer()
+                activeResizeDivider = which
+                NSCursor.resizeLeftRight.set()
+                return
+
             case .focusSlot(let idx):
                 if idx < state.companionSlots.count {
                     state.activeFullscreenSlotIndex = idx
@@ -952,7 +1072,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                         osrMouseDownActive = true
                         let relX = Double(pt.x - webRect.origin.x)
                         let relY = Double(pt.y - webRect.origin.y)
-                        renderer.osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
+                        osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
                         window?.makeFirstResponder(self)
                         return
                     }
@@ -995,7 +1115,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                         osrMouseDownActive = true
                         let relX = Double(pt.x - hitSlot.rect.origin.x)
                         let relY = Double(pt.y - hitSlot.rect.origin.y)
-                        renderer.osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
+                        osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
                         window?.makeFirstResponder(self)
                         return
                     }
@@ -1028,6 +1148,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             return
         }
 
+        if state.settingsOpen {
+            if !renderer.lastSettingsSheetRectPt.contains(pt) {
+                state.settingsOpen = false
+                state.markDirty()
+            }
+            return
+        }
+
         // Check native text selection in Chat / Diffs
         if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
             blurComposer()
@@ -1050,6 +1178,10 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     override func mouseUp(with event: NSEvent) {
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        if activeResizeDivider != nil {
+            activeResizeDivider = nil
+            NSCursor.arrow.set()
+        }
         if textSelectionDragging {
             renderer.selection.endSelection()
             textSelectionDragging = false
@@ -1058,7 +1190,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             osrMouseDownActive = false
             let relX = Double(pt.x - webRect.origin.x)
             let relY = Double(pt.y - webRect.origin.y)
-            renderer.osrBridge.sendMouseUp(xPt: relX, yPt: relY, clickCount: event.clickCount)
+            osrBridge.sendMouseUp(xPt: relX, yPt: relY, clickCount: event.clickCount)
         } else {
             osrMouseDownActive = false
         }
@@ -1089,7 +1221,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 let relX = Double(pt.x - hit.rect.origin.x)
                 let relY = Double(pt.y - hit.rect.origin.y)
                 let mult = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
-                renderer.osrBridge.sendMouseWheel(
+                osrBridge.sendMouseWheel(
                     xPt: relX,
                     yPt: relY,
                     deltaX: Double(event.scrollingDeltaX) * mult,
@@ -1112,7 +1244,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             case .terminal:
                 let linesDelta = Int((event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.25 : 2.0)).rounded())
                 if linesDelta != 0 {
-                    let maxScroll = renderer.terminalPTY.snapshot().scrollbackCount
+                    let maxScroll = terminalPTY.snapshot().scrollbackCount
                     state.terminalScrollLines = max(0, min(maxScroll, state.terminalScrollLines + linesDelta))
                 }
                 return
@@ -1148,7 +1280,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         case "\r":
             state.toggleFullscreen()
             return true
+        case ",":
+            toggleSettingsSheet()
+            return true
+        case "v" where flags.contains(.shift):
+            toggleVoiceDictation()
+            return true
         case "k":
+            state.settingsOpen = false
             renderer.commandPalette.toggle(state: state)
             if renderer.commandPalette.isOpen {
                 blurComposer()
@@ -1222,6 +1361,62 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
     }
 
+    private func toggleSettingsSheet() {
+        state.settingsOpen.toggle()
+        if state.settingsOpen {
+            renderer.commandPalette.close()
+            renderer.selection.searchOpen = false
+            blurComposer()
+            state.terminalFocused = false
+            webSlotFocused = false
+            window?.makeFirstResponder(self)
+        }
+        state.markDirty()
+    }
+
+    private func toggleVoiceDictation() {
+        let apiClient = self.client
+        let hint = state.activeSession?.title
+        voiceRecorder.toggleRecording(
+            baseURL: apiClient.baseURL,
+            keyProvider: { [weak apiClient] in apiClient?.currentVerifiedSecret() },
+            hint: hint
+        ) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let text):
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else {
+                        self.state.composerStatusNote = "No speech detected"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                        self.state.markDirty()
+                        return
+                    }
+                    let existing = self.state.composerText
+                    if existing.isEmpty {
+                        self.state.composerText = trimmed
+                    } else if existing.hasSuffix(" ") || existing.hasSuffix("\n") {
+                        self.state.composerText = existing + trimmed
+                    } else {
+                        self.state.composerText = existing + " " + trimmed
+                    }
+                    self.syncComposerTextToOverlay()
+                    self.focusComposer()
+                    self.state.composerStatusNote = "Transcribed voice"
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
+                    self.state.markDirty()
+
+                case .failure(let err):
+                    let msg = err.localizedDescription.isEmpty ? "Voice dictation unavailable" : err.localizedDescription
+                    self.state.composerStatusNote = msg
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.5
+                    self.state.markDirty()
+                }
+            }
+        }
+    }
+
     private func executePaletteAction(_ action: PaletteAction) {
         let activeSid = state.activeSessionId ?? state.sessions.first?.id ?? "offline-1"
         switch action {
@@ -1283,6 +1478,12 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             client.fetchChanges(sessionId: activeSid)
         case .activatePreviewPort(let port):
             client.activatePreview(port: port)
+        case .openSettings:
+            if !state.settingsOpen {
+                toggleSettingsSheet()
+            }
+        case .toggleVoice:
+            toggleVoiceDictation()
         }
         state.markDirty()
     }
@@ -1290,6 +1491,11 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     private func handleEscapeAction() {
         if renderer.commandPalette.isOpen {
             renderer.commandPalette.close()
+            state.markDirty()
+            return
+        }
+        if state.settingsOpen {
+            state.settingsOpen = false
             state.markDirty()
             return
         }
@@ -1456,9 +1662,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 if renderer.selection.hasSelection {
                     toCopy = renderer.selection.selectedText()
                 } else if state.terminalFocused {
-                    let snap = renderer.terminalPTY.snapshot()
+                    let snap = terminalPTY.snapshot()
                     let startR = max(0, snap.lines.count - snap.rows)
-                    toCopy = renderer.terminalPTY.plainText(startRow: startR, endRow: max(startR, snap.lines.count - 1))
+                    toCopy = terminalPTY.plainText(startRow: startR, endRow: max(startR, snap.lines.count - 1))
                 } else {
                     toCopy = state.composerText.isEmpty ? (state.entries.last?.text ?? "") : state.composerText
                 }
@@ -1485,15 +1691,15 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                                 remoteTerminal?.sendInput(data)
                             }
                         } else {
-                            renderer.terminalPTY.write(pasteStr)
+                            terminalPTY.write(pasteStr)
                         }
                         state.terminalScrollLines = 0
                     }
                     return
                 }
-                if webSlotFocused && renderer.osrBridge.isRunning {
+                if webSlotFocused && osrBridge.isRunning {
                     if !pasteStr.isEmpty {
-                        renderer.osrBridge.sendPaste(pasteStr)
+                        osrBridge.sendPaste(pasteStr)
                     }
                     return
                 }
@@ -1590,7 +1796,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
 
         // 2. Native / Remote Tailscale Terminal PTY focused keyboard forwarding (including Escape, arrows, Ctrl+C/D/Z!)
         if state.terminalFocused && state.companionSlots.contains(.terminal) {
-            if let data = NativeTerminalPTY.encodeKeyEvent(
+            if let data = LocalTerminalPTY.encodeKeyEvent(
                 keyCode: event.keyCode,
                 characters: event.characters,
                 modifiers: event.modifierFlags
@@ -1599,14 +1805,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 if client.isTailnetHost {
                     remoteTerminal?.sendInput(data)
                 } else {
-                    renderer.terminalPTY.writeBytes(data)
+                    terminalPTY.writeBytes(data)
                 }
             }
             return
         }
 
         // 3. Chromium OSR `.web` slot focused keyboard forwarding
-        if webSlotFocused && state.hasWebSlotOpen && renderer.osrBridge.isRunning {
+        if webSlotFocused && state.hasWebSlotOpen && osrBridge.isRunning {
             if event.keyCode == 53 {
                 webSlotFocused = false
                 handleEscapeAction()
@@ -1657,13 +1863,13 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
         guard !keyCodeStr.isEmpty else { return }
 
-        renderer.osrBridge.sendKeyEvent(type: "keyDown", keyCode: keyCodeStr, modifiers: mods)
+        osrBridge.sendKeyEvent(type: "keyDown", keyCode: keyCodeStr, modifiers: mods)
         if let chars = event.characters, !chars.isEmpty,
            chars.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }),
            !flags.contains(.control) && !flags.contains(.command) {
-            renderer.osrBridge.sendKeyEvent(type: "char", keyCode: chars, modifiers: mods)
+            osrBridge.sendKeyEvent(type: "char", keyCode: chars, modifiers: mods)
         }
-        renderer.osrBridge.sendKeyEvent(type: "keyUp", keyCode: keyCodeStr, modifiers: mods)
+        osrBridge.sendKeyEvent(type: "keyUp", keyCode: keyCodeStr, modifiers: mods)
     }
 }
 

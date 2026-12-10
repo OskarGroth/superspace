@@ -2,7 +2,7 @@ import Foundation
 import simd
 
 /// Semantic token categories for GPU diff and code-block rendering.
-enum SyntaxTokenKind: Equatable, Hashable, Sendable {
+public enum SyntaxTokenKind: Equatable, Hashable, Sendable {
     case plain
     case keyword
     case typeName
@@ -13,14 +13,19 @@ enum SyntaxTokenKind: Equatable, Hashable, Sendable {
 }
 
 /// Contiguous slice of a single source line tagged with a `SyntaxTokenKind`.
-struct SyntaxSpan: Equatable, Sendable {
-    let text: String
-    let kind: SyntaxTokenKind
+public struct SyntaxSpan: Equatable, Sendable {
+    public let text: String
+    public let kind: SyntaxTokenKind
+
+    public init(text: String, kind: SyntaxTokenKind) {
+        self.text = text
+        self.kind = kind
+    }
 }
 
 /// Fast, zero-regex native syntax tokenizer and quiet obsidian / Nordic palette
 /// for the Metal GPU Diff Viewer and Markdown code blocks.
-enum DiffSyntaxHighlighter {
+public enum DiffSyntaxHighlighter {
 
     private enum Language {
         case swift
@@ -36,7 +41,7 @@ enum DiffSyntaxHighlighter {
     // MARK: - Public API
 
     /// Tokenizes a single line of code for `fileExtension` (accepts `.swift`, `swift`, `tsx`, `metal`, `bash`, etc.).
-    static func tokenize(line: String, fileExtension: String) -> [SyntaxSpan] {
+    public static func tokenize(line: String, fileExtension: String) -> [SyntaxSpan] {
         guard !line.isEmpty else { return [] }
         let lang = resolveLanguage(fileExtension)
 
@@ -168,7 +173,7 @@ enum DiffSyntaxHighlighter {
                 }
             }
 
-            // 7. Numeric literals (decimal, hex 0x, binary 0b, octal 0o, floats, scientific notation)
+            // 7. Numeric literals
             if ch.isASCII && ch.isNumber {
                 let numEnd = scanNumber(line, from: i)
                 emit(line[i..<numEnd], .number)
@@ -177,13 +182,12 @@ enum DiffSyntaxHighlighter {
                 continue
             }
 
-            // 8. Identifiers (keywords, types, properties, macros)
+            // 8. Identifiers
             if isIdentStart(ch) {
                 var cur = next
                 while cur < end && isIdentContinue(line[cur]) {
                     cur = line.index(after: cur)
                 }
-                // Rust macros like `println!`, `vec!`
                 if lang == .rust && cur < end && line[cur] == "!" {
                     cur = line.index(after: cur)
                     emit(line[i..<cur], .keyword)
@@ -224,34 +228,33 @@ enum DiffSyntaxHighlighter {
     }
 
     /// Quiet obsidian (dark, `lightMode = 0`) to calm Nordic daylight (`lightMode = 1`) palette.
-    /// Smoothly interpolates during dark/light theme transitions with zero garish neon.
-    static func color(for kind: SyntaxTokenKind, lightMode: Float) -> SIMD4<Float> {
+    public static func color(for kind: SyntaxTokenKind, lightMode: Float) -> SIMD4<Float> {
         let t = min(max(lightMode, 0.0), 1.0)
         let dark: SIMD4<Float>
         let light: SIMD4<Float>
 
         switch kind {
         case .plain:
-            dark  = SIMD4<Float>(0.86, 0.88, 0.91, 1.0) // Cool alabaster silver
-            light = SIMD4<Float>(0.14, 0.16, 0.20, 1.0) // Deep obsidian ink
+            dark  = SIMD4<Float>(0.86, 0.88, 0.91, 1.0)
+            light = SIMD4<Float>(0.14, 0.16, 0.20, 1.0)
         case .keyword:
-            dark  = SIMD4<Float>(0.54, 0.72, 0.92, 1.0) // Subtle glacier blue
-            light = SIMD4<Float>(0.16, 0.38, 0.62, 1.0) // Calm fjord blue
+            dark  = SIMD4<Float>(0.54, 0.72, 0.92, 1.0)
+            light = SIMD4<Float>(0.16, 0.38, 0.62, 1.0)
         case .typeName:
-            dark  = SIMD4<Float>(0.65, 0.80, 0.86, 1.0) // Misty frost cyan-slate
-            light = SIMD4<Float>(0.18, 0.44, 0.50, 1.0) // Arctic teal-slate
+            dark  = SIMD4<Float>(0.65, 0.80, 0.86, 1.0)
+            light = SIMD4<Float>(0.18, 0.44, 0.50, 1.0)
         case .string:
-            dark  = SIMD4<Float>(0.55, 0.78, 0.67, 1.0) // Muted Nordic emerald
-            light = SIMD4<Float>(0.17, 0.46, 0.34, 1.0) // Muted pine emerald
+            dark  = SIMD4<Float>(0.55, 0.78, 0.67, 1.0)
+            light = SIMD4<Float>(0.17, 0.46, 0.34, 1.0)
         case .number:
-            dark  = SIMD4<Float>(0.86, 0.75, 0.56, 1.0) // Warm desert sand
-            light = SIMD4<Float>(0.58, 0.41, 0.16, 1.0) // Warm ochre sand
+            dark  = SIMD4<Float>(0.86, 0.75, 0.56, 1.0)
+            light = SIMD4<Float>(0.58, 0.41, 0.16, 1.0)
         case .comment:
-            dark  = SIMD4<Float>(0.48, 0.52, 0.58, 1.0) // Soft graphite slate
-            light = SIMD4<Float>(0.46, 0.50, 0.56, 1.0) // Cool stone slate
+            dark  = SIMD4<Float>(0.48, 0.52, 0.58, 1.0)
+            light = SIMD4<Float>(0.46, 0.50, 0.56, 1.0)
         case .property:
-            dark  = SIMD4<Float>(0.75, 0.74, 0.85, 1.0) // Quiet lavender-pearl
-            light = SIMD4<Float>(0.36, 0.34, 0.52, 1.0) // Muted slate violet
+            dark  = SIMD4<Float>(0.75, 0.74, 0.85, 1.0)
+            light = SIMD4<Float>(0.36, 0.34, 0.52, 1.0)
         }
 
         return dark * (1.0 - t) + light * t
@@ -280,13 +283,11 @@ enum DiffSyntaxHighlighter {
             let ch = line[i]
             let next = line.index(after: i)
 
-            // Support JSONC `//` comments gracefully
             if ch == "/" && next < end && line[next] == "/" {
                 emit(line[i..<end], .comment)
                 break
             }
 
-            // Quoted string: distinguish `"key":` (.property) vs `"value"` (.string)
             if ch == "\"" {
                 let strEnd = scanQuotedString(line, from: i, quote: "\"")
                 var probe = strEnd
@@ -299,7 +300,6 @@ enum DiffSyntaxHighlighter {
                 continue
             }
 
-            // Numbers (including leading `-` before a digit)
             if (ch.isASCII && ch.isNumber) || (ch == "-" && next < end && line[next].isASCII && line[next].isNumber) {
                 let numStart = i
                 let scanStart = (ch == "-") ? next : i
@@ -309,7 +309,6 @@ enum DiffSyntaxHighlighter {
                 continue
             }
 
-            // JSON literals: true, false, null
             if isIdentStart(ch) {
                 var cur = next
                 while cur < end && isIdentContinue(line[cur]) {
@@ -337,7 +336,7 @@ enum DiffSyntaxHighlighter {
     private static func isIdentStart(_ ch: Character) -> Bool {
         guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
         let v = s.value
-        return (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 95 // A-Z, a-z, _
+        return (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 95
     }
 
     private static func isIdentContinue(_ ch: Character) -> Bool {
@@ -356,7 +355,6 @@ enum DiffSyntaxHighlighter {
         guard word.count >= 2, let first = word.first, first.isASCII, first.isUppercase else {
             return false
         }
-        // Require at least one lowercase letter so ALL_CAPS constants stay `.plain`
         return word.contains { $0.isASCII && $0.isLowercase }
     }
 
@@ -407,7 +405,6 @@ enum DiffSyntaxHighlighter {
         let end = line.endIndex
         var cur = start
 
-        // Hex / Binary / Octal prefix (`0x`, `0b`, `0o`)
         if line[cur] == "0" {
             let next = line.index(after: cur)
             if next < end {
@@ -428,7 +425,6 @@ enum DiffSyntaxHighlighter {
             }
         }
 
-        // Integer & fractional part
         var seenDot = false
         while cur < end {
             let ch = line[cur]
@@ -447,7 +443,6 @@ enum DiffSyntaxHighlighter {
             }
         }
 
-        // Exponent (`e+5`, `E-3`)
         if cur < end && (line[cur] == "e" || line[cur] == "E") {
             let afterExp = line.index(after: cur)
             if afterExp < end {
@@ -470,7 +465,6 @@ enum DiffSyntaxHighlighter {
     private static func scanNumericSuffix(_ line: String, from start: String.Index) -> String.Index {
         let end = line.endIndex
         var cur = start
-        // Consume standard numeric suffixes like `f`, `u`, `ul`, `u32`, `i64`, `usize`, `f32`
         while cur < end && isIdentContinue(line[cur]) {
             cur = line.index(after: cur)
         }
@@ -507,43 +501,27 @@ enum DiffSyntaxHighlighter {
 
     private static func keywordSet(for lang: Language) -> Set<String> {
         switch lang {
-        case .swift:
-            return swiftKeywords
-        case .tsJs:
-            return tsJsKeywords
-        case .cCppMetal:
-            return cCppMetalKeywords
-        case .json:
-            return ["true", "false", "null"]
-        case .python:
-            return pythonKeywords
-        case .bash:
-            return bashKeywords
-        case .rust:
-            return rustKeywords
-        case .generic:
-            return genericKeywords
+        case .swift: return swiftKeywords
+        case .tsJs: return tsJsKeywords
+        case .cCppMetal: return cCppMetalKeywords
+        case .json: return ["true", "false", "null"]
+        case .python: return pythonKeywords
+        case .bash: return bashKeywords
+        case .rust: return rustKeywords
+        case .generic: return genericKeywords
         }
     }
 
     private static func typeSet(for lang: Language) -> Set<String> {
         switch lang {
-        case .swift:
-            return swiftTypes
-        case .tsJs:
-            return tsJsTypes
-        case .cCppMetal:
-            return cCppMetalTypes
-        case .json:
-            return []
-        case .python:
-            return pythonTypes
-        case .bash:
-            return []
-        case .rust:
-            return rustTypes
-        case .generic:
-            return []
+        case .swift: return swiftTypes
+        case .tsJs: return tsJsTypes
+        case .cCppMetal: return cCppMetalTypes
+        case .json: return []
+        case .python: return pythonTypes
+        case .bash: return []
+        case .rust: return rustTypes
+        case .generic: return []
         }
     }
 
