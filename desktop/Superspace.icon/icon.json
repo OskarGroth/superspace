@@ -1,22 +1,61 @@
 {
-  "fill" : {
-    "linear-gradient" : [
-      "extended-srgb:0.06800,0.07800,0.11200,1.00000",
-      "extended-srgb:0.02800,0.03200,0.04800,1.00000"
-    ]
-  },
+  "fill-specializations" : [
+    {
+      "value" : {
+        "linear-gradient" : [
+          "extended-srgb:0.98500,0.98800,0.99600,1.00000",
+          "extended-srgb:0.91500,0.92800,0.95500,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "extended-srgb:0.06800,0.07800,0.11200,1.00000",
+          "extended-srgb:0.02800,0.03200,0.04800,1.00000"
+        ]
+      }
+    }
+  ],
   "groups" : [
     {
       "layers" : [
         {
           "glass" : true,
+          "hidden-specializations" : [
+            {
+              "appearance" : "dark",
+              "value" : true
+            },
+            {
+              "appearance" : "tinted",
+              "value" : true
+            }
+          ],
+          "image-name" : "monocle-light.png",
+          "name" : "monocle-light"
+        },
+        {
+          "glass" : true,
+          "hidden" : true,
+          "hidden-specializations" : [
+            {
+              "appearance" : "dark",
+              "value" : false
+            },
+            {
+              "appearance" : "tinted",
+              "value" : false
+            }
+          ],
           "image-name" : "monocle.png",
-          "name" : "monocle"
+          "name" : "monocle-dark"
         }
       ],
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.45
+        "opacity" : 0.42
       },
       "specular" : true,
       "translucency" : {
