@@ -1865,10 +1865,11 @@
   opacity: 0.72;
 }
 
-/* Single-plane workspace column beside the borderless left rail (zero overlap) */
+/* Single-plane workspace column beside the borderless left rail (zero overlap).
+   Keep z-index: auto so an immersed live slot surface (position: fixed; z-index: 60)
+   paints cleanly above the sidebar without ever remounting or reloading iframes. */
 .orbital-workspace {
   position: relative;
-  z-index: 1;
   flex: 1;
   min-width: 0;
   height: 100%;

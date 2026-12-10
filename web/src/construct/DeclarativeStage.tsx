@@ -17,7 +17,17 @@ import { fromStore } from '../adapter.ts';
 import { post } from '../api.ts';
 import { Changes } from '../Changes.tsx';
 import { Conversation } from '../Conversation.tsx';
-import { immersiveStore, measureSlotRect, type ImmersiveRect } from '../state/immersive.ts';
+import {
+  APPLE_SPRING_ENTER,
+  APPLE_SPRING_EXIT,
+  exitImmersive,
+  immersiveStore,
+  measureSlotRect,
+  setImmersivePinchProgress,
+  setImmersiveQuiet,
+  takePendingFlipRect,
+  type ImmersiveRect,
+} from '../state/immersive.ts';
 import {
   ArtifactGlyph,
   ArtifactSurface,
@@ -230,13 +240,109 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
   const [dragRatio, setDragRatio] = createSignal<number | undefined>(undefined);
   const [pinchSlotId, setPinchSlotId] = createSignal<string | undefined>(undefined);
   const [pinchProgress, setPinchProgress] = createSignal(0);
+  const [returningSlotId, setReturningSlotId] = createSignal<string | undefined>(undefined);
   const [restoringId, setRestoringId] = createSignal<string | undefined>(undefined);
   const immersive = fromStore(immersiveStore);
   let stageEl: HTMLDivElement | undefined;
   let dividerEl: HTMLDivElement | undefined;
   let cancelDrag: (() => void) | undefined;
+  const surfaceEls = new Map<string, HTMLDivElement>();
+  const slotEls = new Map<string, HTMLElement>();
   let pinchAccum = 0;
   let pinchResetTimer: ReturnType<typeof setTimeout> | undefined;
+  let pinchOutAccum = 0;
+  let pinchOutTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const runGpuFlip = (
+    el: HTMLDivElement | undefined,
+    before: ImmersiveRect | undefined,
+    dir: 'enter' | 'exit',
+    onDone?: () => void,
+  ) => {
+    if (!el || !before || typeof el.animate !== 'function') {
+      onDone?.();
+      return;
+    }
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) {
+      onDone?.();
+      return;
+    }
+    const after = el.getBoundingClientRect();
+    if (after.width < 24 || after.height < 24) {
+      onDone?.();
+      return;
+    }
+    const dx = before.left + before.width * 0.5 - (after.left + after.width * 0.5);
+    const dy = before.top + before.height * 0.5 - (after.top + after.height * 0.5);
+    const sx = Math.max(0.12, before.width / after.width);
+    const sy = Math.max(0.12, before.height / after.height);
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < 0.005 && Math.abs(sy - 1) < 0.005) {
+      onDone?.();
+      return;
+    }
+    for (const prev of el.getAnimations()) prev.cancel();
+    const anim = el.animate(
+      [
+        {
+          transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${sx.toFixed(5)}, ${sy.toFixed(5)})`,
+        },
+        {
+          transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
+        },
+      ],
+      {
+        duration: dir === 'enter' ? 400 : 340,
+        easing: dir === 'enter' ? APPLE_SPRING_ENTER : APPLE_SPRING_EXIT,
+        fill: 'none',
+      },
+    );
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      onDone?.();
+    };
+    anim.onfinish = finish;
+    anim.oncancel = finish;
+  };
+
+  // Run zero-remount, 120fps Viz GPU FLIP on the live `.dstage-slot-surface` element itself
+  // whenever a slot enters or exits Immersive fullscreen (zero iframe reload, zero end flash).
+  let prevImmersedId: string | undefined;
+  createEffect(
+    () => immersive().slot?.id,
+    (nextId) => {
+      const prevId = prevImmersedId;
+      prevImmersedId = nextId;
+      if (nextId === prevId) return;
+      const before = takePendingFlipRect();
+      if (nextId) {
+        setReturningSlotId(undefined);
+        const el = surfaceEls.get(nextId);
+        if (el) {
+          el.style.transform = '';
+          el.style.borderRadius = '';
+          runGpuFlip(el, before, 'enter');
+        }
+      } else if (prevId) {
+        const el = surfaceEls.get(prevId);
+        if (el && before) {
+          el.style.transform = '';
+          el.style.borderRadius = '';
+          setReturningSlotId(prevId);
+          runGpuFlip(el, before, 'exit', () => {
+            setReturningSlotId((cur) => (cur === prevId ? undefined : cur));
+          });
+        } else {
+          setReturningSlotId(undefined);
+        }
+      }
+    },
+  );
 
   const resetPinch = () => {
     if (pinchResetTimer !== undefined) {
@@ -248,21 +354,80 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
     setPinchProgress(0);
   };
 
+  const snapBackImmersedPinch = () => {
+    if (pinchOutTimer !== undefined) {
+      clearTimeout(pinchOutTimer);
+      pinchOutTimer = undefined;
+    }
+    const sid = immersiveStore.get().slot?.id;
+    const el = sid ? surfaceEls.get(sid) : undefined;
+    if (el && pinchOutAccum > 0) {
+      const liveRect = el.getBoundingClientRect();
+      el.style.transform = '';
+      el.style.borderRadius = '';
+      runGpuFlip(el, liveRect, 'enter');
+    }
+    pinchOutAccum = 0;
+    setImmersivePinchProgress(0);
+  };
+
   onSettled(() => () => {
     cancelDrag?.();
     resetPinch();
+    if (pinchOutTimer !== undefined) clearTimeout(pinchOutTimer);
   });
 
-  // Trackpad pinch-out (ctrlKey + negative wheel deltaY on macOS) over any non-thread slot
-  // lifts the slot with smooth exponential rubber-banding, gently recedes siblings, and hands
-  // its exact live visual DOMRect to ImmersiveLayer for a zero-jump spring morph to fullscreen.
+  // Bidirectional 1:1 trackpad pinch gestures (ctrlKey + wheel deltaY on macOS):
+  // - Pinch OUT on a stage slot lifts it smoothly and launches the GPU spring FLIP into fullscreen.
+  // - Pinch IN while immersed scrubs the live fullscreen surface directly toward its home slot
+  //   underneath and springs smoothly back into place with zero reload or flash.
   onSettled(() => {
-    const root = stageEl;
-    if (!root) return;
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey || !props.onImmerseSlot || immersiveStore.get().slot) return;
+      if (!e.ctrlKey) return;
+      const activeImmersed = immersiveStore.get().slot;
+      if (activeImmersed) {
+        const el = surfaceEls.get(activeImmersed.id);
+        if (!el) return;
+        e.preventDefault();
+        if (e.deltaY <= 0) {
+          pinchOutAccum = Math.max(0, pinchOutAccum + e.deltaY);
+          if (pinchOutAccum <= 0.5) {
+            snapBackImmersedPinch();
+            return;
+          }
+        } else {
+          pinchOutAccum = Math.min(44, pinchOutAccum + e.deltaY);
+        }
+        const p = 1 - Math.exp(-pinchOutAccum / 26);
+        const homeRect = slotEls.get(activeImmersed.id)?.getBoundingClientRect();
+        const dx = homeRect ? homeRect.left + homeRect.width * 0.5 - window.innerWidth * 0.5 : 0;
+        const dy = homeRect ? homeRect.top + homeRect.height * 0.5 - window.innerHeight * 0.5 : 0;
+        for (const anim of el.getAnimations()) anim.cancel();
+        el.style.transform = `translate3d(${(dx * p * 0.44).toFixed(2)}px, ${(dy * p * 0.44).toFixed(2)}px, 0) scale(${(1 - p * 0.16).toFixed(4)})`;
+        el.style.borderRadius = `${Math.round(p * 18)}px`;
+        setImmersivePinchProgress(p);
+
+        if (pinchOutTimer !== undefined) clearTimeout(pinchOutTimer);
+        pinchOutTimer = setTimeout(snapBackImmersedPinch, 190);
+
+        if (pinchOutAccum >= 20) {
+          if (pinchOutTimer !== undefined) {
+            clearTimeout(pinchOutTimer);
+            pinchOutTimer = undefined;
+          }
+          const liveRect = el.getBoundingClientRect();
+          el.style.transform = '';
+          el.style.borderRadius = '';
+          pinchOutAccum = 0;
+          exitImmersive(false, liveRect);
+        }
+        return;
+      }
+
+      if (!props.onImmerseSlot || !stageEl) return;
       const target = e.target as HTMLElement | null;
-      const slotEl = target?.closest<HTMLElement>('.dstage-slot[data-slot-id]');
+      if (!target || !stageEl.contains(target)) return;
+      const slotEl = target.closest<HTMLElement>('.dstage-slot[data-slot-id]');
       if (!slotEl) return;
       const sid = slotEl.dataset.slotId;
       if (!sid) return;
@@ -272,7 +437,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
       if (e.deltaY >= 0) {
         if (pinchSlotId() === sid) {
           pinchAccum = Math.max(0, pinchAccum - e.deltaY);
-          setPinchProgress(1 - Math.exp(-pinchAccum / 30));
+          setPinchProgress(1 - Math.exp(-pinchAccum / 26));
           if (pinchAccum <= 0.5) resetPinch();
         }
         return;
@@ -281,20 +446,20 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
         pinchAccum = 0;
         setPinchSlotId(sid);
       }
-      pinchAccum = Math.min(48, pinchAccum + Math.abs(e.deltaY));
-      const progress = 1 - Math.exp(-pinchAccum / 30);
+      pinchAccum = Math.min(44, pinchAccum + Math.abs(e.deltaY));
+      const progress = 1 - Math.exp(-pinchAccum / 26);
       setPinchProgress(progress);
       if (pinchResetTimer !== undefined) clearTimeout(pinchResetTimer);
-      pinchResetTimer = setTimeout(resetPinch, 210);
-      if (pinchAccum >= 26) {
-        // Measure BEFORE clearing pinch transform so FLIP starts from the exact lifted visual rect.
-        const liveRect = measureSlotRect(sid);
-        props.onImmerseSlot(slot, liveRect);
+      pinchResetTimer = setTimeout(resetPinch, 190);
+      if (pinchAccum >= 20) {
+        const surfaceEl = surfaceEls.get(sid);
+        const liveRect = surfaceEl ? surfaceEl.getBoundingClientRect() : measureSlotRect(sid);
         resetPinch();
+        props.onImmerseSlot(slot, liveRect);
       }
     };
-    root.addEventListener('wheel', onWheel, { passive: false });
-    return () => root.removeEventListener('wheel', onWheel);
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => window.removeEventListener('wheel', onWheel);
   });
 
   const undoArtifactRevision = async (artifactId: string) => {
@@ -698,9 +863,23 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
               const im = immersive();
               return Boolean(im.slot) && im.slot!.id === slot().id;
             });
+            const isReturningHost = createMemo(() => returningSlotId() === slot().id);
+            const isFlowImmersed = createMemo(() => {
+              const s = slot();
+              if (s.kind === 'changes' || s.kind === 'mission') return true;
+              const art = surfaceArtifact();
+              return Boolean(art && (art.kind === 'document' || art.kind === 'surface' || art.kind === 'file' || art.kind === 'decision'));
+            });
 
             return (
               <section
+                ref={(el) => {
+                  const id = slot().id;
+                  slotEls.set(id, el);
+                  onSettled(() => () => {
+                    if (slotEls.get(id) === el) slotEls.delete(id);
+                  });
+                }}
                 class={[
                   'dstage-slot',
                   `dstage-kind-${slot().kind}`,
@@ -710,25 +889,52 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                     'is-pinching-in': isPinchingThis(),
                     'is-sibling-receding': isSiblingReceding(),
                     'is-immersed-host': isImmersedHost(),
+                    'is-returning-host': isReturningHost(),
                   },
                 ]}
                 style={{
                   '--vt-slot': vtName(),
-                  ...(isPinchingThis()
-                    ? { transform: `scale(${(1 + pinchProgress() * 0.08).toFixed(4)})` }
-                    : isSiblingReceding()
-                      ? {
-                          transform: `scale(${(1 - pinchProgress() * 0.018).toFixed(4)})`,
-                          opacity: `${(1 - pinchProgress() * 0.42).toFixed(3)}`,
-                        }
-                      : {}),
+                  ...(isSiblingReceding()
+                    ? {
+                        transform: `scale(${(1 - pinchProgress() * 0.018).toFixed(4)})`,
+                        opacity: `${(1 - pinchProgress() * 0.42).toFixed(3)}`,
+                      }
+                    : {}),
                 }}
                 aria-label={heading()}
                 data-slot-id={slot().id}
                 data-slot-index={index()}
                 data-vt-slot={vtName()}
               >
-                <Show when={showHeader()}>
+                <div
+                  ref={(el) => {
+                    const id = slot().id;
+                    surfaceEls.set(id, el);
+                    onSettled(() => () => {
+                      if (surfaceEls.get(id) === el) surfaceEls.delete(id);
+                    });
+                  }}
+                  class={[
+                    'dstage-slot-surface',
+                    {
+                      'is-immersed': isImmersedHost(),
+                      'is-immersed-flow': isImmersedHost() && isFlowImmersed(),
+                      'is-returning': isReturningHost(),
+                      'is-pinching-in': isPinchingThis(),
+                    },
+                  ]}
+                  style={
+                    isPinchingThis()
+                      ? { transform: `scale(${(1 + pinchProgress() * 0.08).toFixed(4)})` }
+                      : undefined
+                  }
+                  onPointerDown={() => {
+                    if (isImmersedHost()) {
+                      setImmersiveQuiet(true);
+                    }
+                  }}
+                >
+                <Show when={showHeader() && !isImmersedHost()}>
                   <header
                     class={['dstage-slot-head', { 'can-immerse': canImmerse() }]}
                     title={canImmerse() ? 'Double-click or pinch out to zoom into full view (⌘⇧F)' : undefined}
@@ -1003,6 +1209,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                       </Show>
                     </Match>
                   </Switch>
+                </div>
                 </div>
               </section>
             );
