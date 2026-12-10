@@ -44,13 +44,21 @@ final class CoreTextAtlas {
     private var entries: [TextKey: AtlasEntry] = [:]
     private var fontCache: [FontCacheKey: CTFont] = [:]
     private var wrapCache: [WrapCacheKey: [String]] = [:]
+    private var lineCache: [LineCacheKey: CTLine] = [:]
 
     private var cursorX: Int = 2
     private var cursorY: Int = 2
     private var shelfHeight: Int = 0
     private var scratchBytes: [UInt8] = []
+    private(set) var resetCount: UInt64 = 0
 
     struct FontCacheKey: Hashable {
+        let role: FontRole
+        let sizeTenths: Int
+    }
+
+    struct LineCacheKey: Hashable {
+        let text: String
         let role: FontRole
         let sizeTenths: Int
     }
@@ -101,8 +109,17 @@ final class CoreTextAtlas {
         cursorX = 2
         cursorY = 2
         shelfHeight = 0
+        resetCount &+= 1
         // Allocate a fresh MTLTexture so in-flight GPU frames still reading the previous atlas never race
         self.texture = Self.makeZeroedTexture(device: device, width: atlasWidth, height: atlasHeight)
+    }
+
+    /// Proactively resets the atlas before frame geometry starts if shelf packing is nearing capacity,
+    /// avoiding mid-frame texture swaps and mixed-generation UVs.
+    func resetIfNearlyFull(threshold: Double = 0.80) {
+        if cursorY > Int(Double(atlasHeight) * threshold) {
+            clearAtlas()
+        }
     }
 
     func font(role: FontRole, sizePt: CGFloat) -> CTFont {
@@ -212,15 +229,66 @@ final class CoreTextAtlas {
         return sub.trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    func measureWidth(text: String, role: FontRole, sizePt: CGFloat) -> CGFloat {
-        if text.isEmpty { return 0 }
+    private func cachedCTLine(for text: String, role: FontRole, sizePt: CGFloat) -> CTLine {
+        let key = LineCacheKey(
+            text: text,
+            role: role,
+            sizeTenths: Int((sizePt * 10).rounded())
+        )
+        if let cached = lineCache[key] { return cached }
+        if lineCache.count > 2048 { lineCache.removeAll(keepingCapacity: true) }
         let ctFont = font(role: role, sizePt: sizePt)
         let attr = NSAttributedString(
             string: text,
             attributes: [NSAttributedString.Key(kCTFontAttributeName as String): ctFont]
         )
         let line = CTLineCreateWithAttributedString(attr)
+        lineCache[key] = line
+        return line
+    }
+
+    func measureWidth(text: String, role: FontRole, sizePt: CGFloat) -> CGFloat {
+        if text.isEmpty { return 0 }
+        let line = cachedCTLine(for: text, role: role, sizePt: sizePt)
         return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
+
+    /// Hit-tests a horizontal point offset (relative to the line's origin) and returns the closest UTF-16 code unit index.
+    func characterIndex(in text: String, atXPt xPt: CGFloat, role: FontRole, sizePt: CGFloat) -> Int {
+        let utf16Len = (text as NSString).length
+        if utf16Len == 0 || xPt <= 0 { return 0 }
+        let line = cachedCTLine(for: text, role: role, sizePt: sizePt)
+        let rawIndex = CTLineGetStringIndexForPosition(line, CGPoint(x: xPt, y: 0))
+        if rawIndex == kCFNotFound {
+            let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            return xPt >= lineWidth ? utf16Len : 0
+        }
+        return max(0, min(utf16Len, rawIndex))
+    }
+
+    /// Returns the horizontal point offset from the line's origin for a given UTF-16 code unit index.
+    func xOffset(in text: String, atUTF16Index index: Int, role: FontRole, sizePt: CGFloat) -> CGFloat {
+        let utf16Len = (text as NSString).length
+        if utf16Len == 0 || index <= 0 { return 0 }
+        let clamped = max(0, min(utf16Len, index))
+        let line = cachedCTLine(for: text, role: role, sizePt: sizePt)
+        let offset = CTLineGetOffsetForStringIndex(line, clamped, nil)
+        return max(0, offset)
+    }
+
+    /// Measures the exact cell advance width and line height in points for a monospaced terminal grid.
+    func measureMonospaceCell(sizePt: CGFloat) -> (widthPt: CGFloat, heightPt: CGFloat) {
+        let ctFont = font(role: .mono, sizePt: sizePt)
+        let line = cachedCTLine(for: "M", role: .mono, sizePt: sizePt)
+        var lineAscent: CGFloat = 0
+        var lineDescent: CGFloat = 0
+        var lineLeading: CGFloat = 0
+        let advanceWidth = CGFloat(CTLineGetTypographicBounds(line, &lineAscent, &lineDescent, &lineLeading))
+        let fontHeight = CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont)
+        let lineHeight = lineAscent + lineDescent + lineLeading
+        let widthPt = max(1, advanceWidth)
+        let heightPt = max(sizePt, ceil(max(fontHeight, lineHeight)))
+        return (widthPt: widthPt, heightPt: heightPt)
     }
 
     /// Rasterizes (or fetches cached) CoreText line into the Metal RGBA8 atlas.

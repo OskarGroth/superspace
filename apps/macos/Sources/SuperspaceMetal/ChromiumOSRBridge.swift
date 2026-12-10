@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import IOSurface
+import Darwin
 import CMachIOSurface
 
 /// Zero-copy Chromium GPU `IOSurface` -> Metal `MTLTexture` bridge.
@@ -23,6 +24,8 @@ final class ChromiumOSRBridge: @unchecked Sendable {
     private var stdinPipe: Pipe?
     private var recvThread: Thread?
     private var running: Bool = false
+    private var idleShutdownWorkItem: DispatchWorkItem?
+    private var idleShutdownGen: UInt64 = 0
 
     // Latest GPU-copied private texture (reusable 3-slot ring so zero per-frame MTLTexture churn)
     private var _latestTexture: MTLTexture?
@@ -36,9 +39,15 @@ final class ChromiumOSRBridge: @unchecked Sendable {
     private var _lastRequestedSizePt: (Int, Int) = (0, 0)
     private var _lastResizeSentAt: CFAbsoluteTime = 0
     private var _isAvailable: Bool = false
-    private var _statusNote: String = "Initializing Chromium OSR…"
+    private var _statusNote: String = "Chromium OSR idle (on-demand · 0 MB)"
 
     var onNewFrame: (() -> Void)?
+
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
 
     var latestTexture: MTLTexture? {
         lock.lock()
@@ -107,6 +116,7 @@ final class ChromiumOSRBridge: @unchecked Sendable {
         for root in searchRoots {
             let candidates = [
                 root.appendingPathComponent("osr-helper/main.mjs").path,
+                root.appendingPathComponent("apps/macos/osr-helper/main.mjs").path,
                 root.appendingPathComponent("prototypes/metal-shell/osr-helper/main.mjs").path
             ]
             for c in candidates {
@@ -149,8 +159,51 @@ final class ChromiumOSRBridge: @unchecked Sendable {
         return (e, h)
     }
 
+    /// Lazily starts the isolated Electron OSR helper only when a `.web` slot is opened.
+    /// Does nothing (except updating viewport size) if the helper is already running.
+    func ensureStarted(widthPt: Int, heightPt: Int) {
+        cancelIdleShutdown()
+        if isRunning {
+            updateViewportSize(widthPt: widthPt, heightPt: heightPt)
+            return
+        }
+        start(initialWidthPt: widthPt, initialHeightPt: heightPt)
+    }
+
+    /// Schedules automatic subprocess teardown when no `.web` slot is visible so RAM returns to 0 MB.
+    func scheduleIdleShutdown(afterSeconds: TimeInterval = 20.0) {
+        lock.lock()
+        idleShutdownGen &+= 1
+        let myGen = idleShutdownGen
+        idleShutdownWorkItem?.cancel()
+        guard running else {
+            idleShutdownWorkItem = nil
+            lock.unlock()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            self?.stop(ifIdleGen: myGen)
+        }
+        idleShutdownWorkItem = item
+        lock.unlock()
+        // Dispatch on global utility queue (never `ioQueue`, because `stop()` calls `ioQueue.sync`).
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.5, afterSeconds), execute: item)
+    }
+
+    /// Cancels any pending idle teardown (e.g., when the user re-opens a `.web` slot).
+    func cancelIdleShutdown() {
+        lock.lock()
+        idleShutdownGen &+= 1
+        idleShutdownWorkItem?.cancel()
+        idleShutdownWorkItem = nil
+        lock.unlock()
+    }
+
     func start(initialWidthPt: Int = 820, initialHeightPt: Int = 760) {
         lock.lock()
+        idleShutdownGen &+= 1
+        idleShutdownWorkItem?.cancel()
+        idleShutdownWorkItem = nil
         if running {
             lock.unlock()
             return
@@ -208,6 +261,10 @@ final class ChromiumOSRBridge: @unchecked Sendable {
         // Line-buffered async stdout reader for helper ready/error lines
         var stdoutBuffer = Data()
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self else {
+                handle.readabilityHandler = nil
+                return
+            }
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
@@ -221,16 +278,18 @@ final class ChromiumOSRBridge: @unchecked Sendable {
                       let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                       let type = obj["type"] as? String else { continue }
                 if type == "ready" {
-                    self?.lock.lock()
-                    let needsDefault = self?._lastContentKey.isEmpty ?? false
-                    self?.lock.unlock()
+                    let needsDefault: Bool = {
+                        self.lock.lock()
+                        defer { self.lock.unlock() }
+                        return self._lastContentKey.isEmpty
+                    }()
                     if needsDefault {
-                        self?.loadDefaultInteractiveArtifact()
+                        self.loadDefaultInteractiveArtifact()
                     }
                 } else if type == "error", let msg = obj["message"] as? String {
-                    self?.lock.lock()
-                    self?._statusNote = "OSR error: \(msg)"
-                    self?.lock.unlock()
+                    self.lock.lock()
+                    defer { self.lock.unlock() }
+                    self._statusNote = "OSR error: \(msg)"
                 }
             }
         }
@@ -271,10 +330,22 @@ final class ChromiumOSRBridge: @unchecked Sendable {
     }
 
     func stop() {
+        stop(ifIdleGen: nil)
+    }
+
+    private func stop(ifIdleGen expectedGen: UInt64?) {
         lock.lock()
+        if let expectedGen, idleShutdownGen != expectedGen {
+            lock.unlock()
+            return
+        }
+        idleShutdownGen &+= 1
+        idleShutdownWorkItem?.cancel()
+        idleShutdownWorkItem = nil
         let wasRunning = running
         running = false
         _isAvailable = false
+        _statusNote = "Chromium OSR idle (on-demand · 0 MB)"
         let proc = process
         process = nil
         let pipe = stdinPipe
@@ -284,6 +355,7 @@ final class ChromiumOSRBridge: @unchecked Sendable {
         recvThread = nil
         _latestTexture = nil
         _latestGeneration = 0
+        _lastContentKey = ""
         lock.unlock()
 
         if wasRunning {
@@ -291,11 +363,19 @@ final class ChromiumOSRBridge: @unchecked Sendable {
             if let recv {
                 superspace_mach_receiver_close(recv)
             }
-            // 2. Serialize quit + pipe close on ioQueue so no concurrent write races with close
+            // 2. Serialize non-blocking quit + pipe close on ioQueue so a wedged child can never hang shutdown
             if let pipe {
                 ioQueue.sync {
-                    if let d = "{\"type\":\"quit\"}\n".data(using: .utf8) {
-                        try? pipe.fileHandleForWriting.write(contentsOf: d)
+                    let fd = pipe.fileHandleForWriting.fileDescriptor
+                    if fd >= 0 {
+                        let flags = fcntl(fd, F_GETFL)
+                        if flags >= 0 {
+                            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                        }
+                        let quitCmd = "{\"type\":\"quit\"}\n"
+                        quitCmd.withCString { ptr in
+                            _ = Darwin.write(fd, ptr, strlen(ptr))
+                        }
                     }
                     try? pipe.fileHandleForWriting.close()
                 }
@@ -387,8 +467,80 @@ final class ChromiumOSRBridge: @unchecked Sendable {
         sendCommand(["type": "mouseWheel", "x": xPt, "y": yPt, "deltaX": deltaX, "deltaY": deltaY])
     }
 
+    /// Forwards a keyboard event (`"keyDown"`, `"char"`, or `"keyUp"`) to the focused offscreen Chromium page.
+    func sendKeyEvent(type: String, keyCode: String, modifiers: [String] = []) {
+        guard type == "keyDown" || type == "char" || type == "keyUp", !keyCode.isEmpty else { return }
+        sendCommand([
+            "type": "keyEvent",
+            "eventType": type,
+            "keyCode": keyCode,
+            "modifiers": modifiers
+        ])
+    }
+
+    /// Inserts clipboard text directly into the focused input in the offscreen Chromium page.
+    func sendPaste(_ text: String) {
+        guard !text.isEmpty else { return }
+        sendCommand(["type": "paste", "text": text])
+    }
+
     func loadDefaultInteractiveArtifact() {
         loadHTML(Self.builtInInteractiveHTML, contentKey: "builtin-live-web-stress")
+    }
+
+    /// Inserts a CSP `<meta>` cleanly into a full HTML document without ever matching tags inside `<!-- ... -->` comments.
+    private static func insertCSPMeta(_ cspMeta: String, intoFullDocument html: String) -> String {
+        var idx = html.startIndex
+        let end = html.endIndex
+        var afterDoctype: String.Index? = nil
+        var afterHtmlOpen: String.Index? = nil
+
+        while idx < end {
+            // Skip ASCII whitespace
+            while idx < end && (html[idx] == " " || html[idx] == "\t" || html[idx] == "\r" || html[idx] == "\n") {
+                idx = html.index(after: idx)
+            }
+            guard idx < end, html[idx] == "<" else { break }
+
+            // Skip HTML comments (`<!-- ... -->`) verbatim
+            if html[idx...].hasPrefix("<!--") {
+                if let closeComment = html.range(of: "-->", range: html.index(idx, offsetBy: 4, limitedBy: end).map { $0..<end } ?? idx..<end) {
+                    idx = closeComment.upperBound
+                    continue
+                } else {
+                    break
+                }
+            }
+
+            // Find end of tag `>`
+            guard let tagEnd = html[idx..<end].firstIndex(of: ">") else { break }
+            let afterTag = html.index(after: tagEnd)
+            let tagContent = html[html.index(after: idx)..<tagEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerTag = tagContent.lowercased()
+
+            if lowerTag.hasPrefix("!doctype") {
+                afterDoctype = afterTag
+                idx = afterTag
+                continue
+            }
+            if lowerTag == "html" || lowerTag.hasPrefix("html ") || lowerTag.hasPrefix("html\t") || lowerTag.hasPrefix("html\n") {
+                afterHtmlOpen = afterTag
+                idx = afterTag
+                continue
+            }
+            if lowerTag == "head" || lowerTag.hasPrefix("head ") || lowerTag.hasPrefix("head\t") || lowerTag.hasPrefix("head\n") {
+                var out = html
+                out.insert(contentsOf: cspMeta, at: afterTag)
+                return out
+            }
+            // Any other tag (e.g. <body>, <script>, <style>) — insert before it (after <html...> or <!doctype...> if seen)
+            break
+        }
+
+        let insertPos = afterHtmlOpen ?? afterDoctype ?? html.startIndex
+        var out = html
+        out.insert(contentsOf: cspMeta, at: insertPos)
+        return out
     }
 
     /// Wraps a raw agent `superspace-ui` / `visual` HTML fragment in Superspace's quiet obsidian visual shell.
@@ -396,12 +548,7 @@ final class ChromiumOSRBridge: @unchecked Sendable {
         let cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;\">"
         let trimmed = bodyHTML.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.lowercased().hasPrefix("<!doctype") || trimmed.lowercased().hasPrefix("<html") {
-            if let headRange = trimmed.range(of: "<head>", options: .caseInsensitive) {
-                var injected = trimmed
-                injected.insert(contentsOf: cspMeta, at: headRange.upperBound)
-                return injected
-            }
-            return cspMeta + trimmed
+            return insertCSPMeta(cspMeta, intoFullDocument: trimmed)
         }
         let bg = lightMode ? "#f5f7fb" : "#0a0d16"
         let fg = lightMode ? "#111827" : "#f1f5f9"

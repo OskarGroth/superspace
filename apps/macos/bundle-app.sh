@@ -17,7 +17,7 @@ for arg in "$@"; do
             ;;
         -h|--help)
             echo "Usage: $(basename "$0") [--no-build] [--with-electron]"
-            echo "Packages prototypes/metal-shell into dist/SuperspaceMetal.app."
+            echo "Packages apps/macos into dist/SuperspaceMetal.app."
             exit 0
             ;;
         *)

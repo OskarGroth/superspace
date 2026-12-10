@@ -145,10 +145,18 @@ inline float fbm(float2 p) {
     return v;
 }
 
+inline float fbm2(float2 p) {
+    const float2x2 rot = float2x2(float2(0.80, 0.60), float2(-0.60, 0.80));
+    float v = 0.54 * valueNoise(p);
+    p = rot * p * 2.08 + float2(17.1, 31.7);
+    v += 0.26 * valueNoise(p);
+    return v;
+}
+
 inline float terrainHeight(float2 p, float t) {
     float2 w = float2(
-        fbm(p * 0.95 + float2(t * 0.08, -t * 0.05)),
-        fbm(p * 0.95 + float2(-t * 0.06 + 3.7, t * 0.07 + 1.4))
+        fbm2(p * 0.95 + float2(t * 0.08, -t * 0.05)),
+        fbm2(p * 0.95 + float2(-t * 0.06 + 3.7, t * 0.07 + 1.4))
     );
     float2 q = p + (w - 0.5) * 0.72;
     float ridge1 = sin(q.x * 2.25 + q.y * 1.45 + t * 0.24) * 0.36;
@@ -300,34 +308,61 @@ fragment float4 contoursFragment(
     float3 u_secondary = u.secondary.rgb;
     float3 u_accent = u.accent.rgb;
 
-    // Dark mode Contours
-    float3 darkCol = mix(u_bg * 0.68, u_bg * 1.25, horizonBand * 0.58);
-    darkCol += u_primary * (0.30 + diffKey * 0.72 + fresnel * 0.34);
-    darkCol += u_secondary * (diffRim * 0.62 + horizonGlow * 0.28 + smoothstep(-0.25, 0.55, hC) * 0.24);
-    darkCol += u_accent * (specKey * 0.52 + specRim * 0.68 + horizonGlow * (0.20 + 0.08 * u.pulse));
-    float3 darkContourCol = mix(u_primary * 1.9 + float3(0.18, 0.22, 0.30), u_accent * 1.65 + float3(0.24, 0.22, 0.26), 0.52);
-    darkCol += darkContourCol * (fineContour * 0.22 + majorContour * 0.28 + glassRibbon * 0.24);
-    float3 darkCoolOrb = mix(u_primary * 2.3 + float3(0.24, 0.30, 0.42), float3(0.84, 0.92, 1.0), 0.52);
-    float3 darkWarmOrb = mix(u_accent * 2.0 + float3(0.28, 0.22, 0.16), float3(1.0, 0.88, 0.74), 0.50);
-    darkCol += darkCoolOrb * (bokehFar.x * 0.38 + bokehMid.x * 0.20);
-    darkCol += darkWarmOrb * (bokehFar.y * 0.38 + bokehMid.y * 0.20);
+    float3 col;
+    if (u.lightMode <= 0.001) {
+        // Dark mode Contours only
+        float3 darkCol = mix(u_bg * 0.68, u_bg * 1.25, horizonBand * 0.58);
+        darkCol += u_primary * (0.30 + diffKey * 0.72 + fresnel * 0.34);
+        darkCol += u_secondary * (diffRim * 0.62 + horizonGlow * 0.28 + smoothstep(-0.25, 0.55, hC) * 0.24);
+        darkCol += u_accent * (specKey * 0.52 + specRim * 0.68 + horizonGlow * (0.20 + 0.08 * u.pulse));
+        float3 darkContourCol = mix(u_primary * 1.9 + float3(0.18, 0.22, 0.30), u_accent * 1.65 + float3(0.24, 0.22, 0.26), 0.52);
+        darkCol += darkContourCol * (fineContour * 0.22 + majorContour * 0.28 + glassRibbon * 0.24);
+        float3 darkCoolOrb = mix(u_primary * 2.3 + float3(0.24, 0.30, 0.42), float3(0.84, 0.92, 1.0), 0.52);
+        float3 darkWarmOrb = mix(u_accent * 2.0 + float3(0.28, 0.22, 0.16), float3(1.0, 0.88, 0.74), 0.50);
+        darkCol += darkCoolOrb * (bokehFar.x * 0.38 + bokehMid.x * 0.20);
+        darkCol += darkWarmOrb * (bokehFar.y * 0.38 + bokehMid.y * 0.20);
+        float vignette = 1.0 - smoothstep(0.54, 1.48, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
+        col = mix(u_bg * 0.54, darkCol, 0.78 + 0.22 * vignette);
+    } else if (u.lightMode >= 0.999) {
+        // Light mode Contours only
+        float3 lightShadow = mix(u_primary, u_secondary, 0.42);
+        float3 lightHighlight = mix(u_accent, float3(1.0, 0.995, 0.99), 0.55);
+        float3 lightCol = mix(u_bg, lightShadow, clamp((1.0 - diffKey) * 0.62 + smoothstep(0.45, -0.35, hC) * 0.26, 0.0, 0.72));
+        lightCol = mix(lightCol, u_secondary, clamp(diffRim * 0.38 + fresnel * 0.24, 0.0, 0.52));
+        lightCol = mix(lightCol, lightHighlight, clamp(specKey * 0.58 + specRim * 0.52 + horizonGlow * 0.42 + horizonBand * 0.16, 0.0, 0.82));
+        float3 lightContourDark = mix(u_primary * 0.68, float3(0.32, 0.38, 0.48), 0.38);
+        lightCol = mix(lightCol, lightContourDark, clamp(fineContour * 0.22 + majorContour * 0.26, 0.0, 0.42));
+        lightCol = mix(lightCol, float3(1.0), clamp(glassRibbon * 0.34, 0.0, 0.40));
+        float lightDust = (bokehFar.x + bokehFar.y) * 0.22 + (bokehMid.x + bokehMid.y) * 0.16;
+        col = mix(lightCol, float3(1.0, 0.995, 0.985), clamp(lightDust, 0.0, 0.34));
+    } else {
+        // Theme transition blend
+        float3 darkCol = mix(u_bg * 0.68, u_bg * 1.25, horizonBand * 0.58);
+        darkCol += u_primary * (0.30 + diffKey * 0.72 + fresnel * 0.34);
+        darkCol += u_secondary * (diffRim * 0.62 + horizonGlow * 0.28 + smoothstep(-0.25, 0.55, hC) * 0.24);
+        darkCol += u_accent * (specKey * 0.52 + specRim * 0.68 + horizonGlow * (0.20 + 0.08 * u.pulse));
+        float3 darkContourCol = mix(u_primary * 1.9 + float3(0.18, 0.22, 0.30), u_accent * 1.65 + float3(0.24, 0.22, 0.26), 0.52);
+        darkCol += darkContourCol * (fineContour * 0.22 + majorContour * 0.28 + glassRibbon * 0.24);
+        float3 darkCoolOrb = mix(u_primary * 2.3 + float3(0.24, 0.30, 0.42), float3(0.84, 0.92, 1.0), 0.52);
+        float3 darkWarmOrb = mix(u_accent * 2.0 + float3(0.28, 0.22, 0.16), float3(1.0, 0.88, 0.74), 0.50);
+        darkCol += darkCoolOrb * (bokehFar.x * 0.38 + bokehMid.x * 0.20);
+        darkCol += darkWarmOrb * (bokehFar.y * 0.38 + bokehMid.y * 0.20);
+        float vignette = 1.0 - smoothstep(0.54, 1.48, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
+        darkCol = mix(u_bg * 0.54, darkCol, 0.78 + 0.22 * vignette);
 
-    float vignette = 1.0 - smoothstep(0.54, 1.48, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
-    darkCol = mix(u_bg * 0.54, darkCol, 0.78 + 0.22 * vignette);
+        float3 lightShadow = mix(u_primary, u_secondary, 0.42);
+        float3 lightHighlight = mix(u_accent, float3(1.0, 0.995, 0.99), 0.55);
+        float3 lightCol = mix(u_bg, lightShadow, clamp((1.0 - diffKey) * 0.62 + smoothstep(0.45, -0.35, hC) * 0.26, 0.0, 0.72));
+        lightCol = mix(lightCol, u_secondary, clamp(diffRim * 0.38 + fresnel * 0.24, 0.0, 0.52));
+        lightCol = mix(lightCol, lightHighlight, clamp(specKey * 0.58 + specRim * 0.52 + horizonGlow * 0.42 + horizonBand * 0.16, 0.0, 0.82));
+        float3 lightContourDark = mix(u_primary * 0.68, float3(0.32, 0.38, 0.48), 0.38);
+        lightCol = mix(lightCol, lightContourDark, clamp(fineContour * 0.22 + majorContour * 0.26, 0.0, 0.42));
+        lightCol = mix(lightCol, float3(1.0), clamp(glassRibbon * 0.34, 0.0, 0.40));
+        float lightDust = (bokehFar.x + bokehFar.y) * 0.22 + (bokehMid.x + bokehMid.y) * 0.16;
+        lightCol = mix(lightCol, float3(1.0, 0.995, 0.985), clamp(lightDust, 0.0, 0.34));
 
-    // Light mode Contours
-    float3 lightShadow = mix(u_primary, u_secondary, 0.42);
-    float3 lightHighlight = mix(u_accent, float3(1.0, 0.995, 0.99), 0.55);
-    float3 lightCol = mix(u_bg, lightShadow, clamp((1.0 - diffKey) * 0.62 + smoothstep(0.45, -0.35, hC) * 0.26, 0.0, 0.72));
-    lightCol = mix(lightCol, u_secondary, clamp(diffRim * 0.38 + fresnel * 0.24, 0.0, 0.52));
-    lightCol = mix(lightCol, lightHighlight, clamp(specKey * 0.58 + specRim * 0.52 + horizonGlow * 0.42 + horizonBand * 0.16, 0.0, 0.82));
-    float3 lightContourDark = mix(u_primary * 0.68, float3(0.32, 0.38, 0.48), 0.38);
-    lightCol = mix(lightCol, lightContourDark, clamp(fineContour * 0.22 + majorContour * 0.26, 0.0, 0.42));
-    lightCol = mix(lightCol, float3(1.0), clamp(glassRibbon * 0.34, 0.0, 0.40));
-    float lightDust = (bokehFar.x + bokehFar.y) * 0.22 + (bokehMid.x + bokehMid.y) * 0.16;
-    lightCol = mix(lightCol, float3(1.0, 0.995, 0.985), clamp(lightDust, 0.0, 0.34));
-
-    float3 col = mix(darkCol, lightCol, u.lightMode);
+        col = mix(darkCol, lightCol, u.lightMode);
+    }
     col += (ignDither(frag) - 0.5) * (1.4 / 255.0);
     return float4(clamp(col, 0.0, 1.0), 1.0);
 }
@@ -687,6 +722,14 @@ fragment float4 uiSurfaceFragment(
     int mode = int(round(in.params0.z));
     float opacity = in.params0.w;
 
+    // Fast path for unrounded borderless solid quads (diff tints, terminal backgrounds, washes, hairlines)
+    if (mode == 0 && radius < 0.25 && borderW <= 0.0) {
+        if (abs(in.localPos.x) > halfSize.x || abs(in.localPos.y) > halfSize.y) {
+            discard_fragment();
+        }
+        return float4(in.fillColor.rgb, in.fillColor.a * opacity);
+    }
+
     float d = sdSquircle(in.localPos, halfSize, radius);
 
     // Mode 3: Soft Gaussian elevation shadow (reaches 0.0 smoothly well before quad boundary)
@@ -707,39 +750,59 @@ fragment float4 uiSurfaceFragment(
         discard_fragment();
     }
 
-    // Mode 2: Luminous Pearl Sky Orb
+    // Mode 2: Volumetric 3D Pearl Sky Orb (status-reactive spherical shading + internal caustic swirl)
     if (mode == 2) {
         float r = max(min(halfSize.x, halfSize.y), 1.0);
         float2 p = in.localPos / r;
         float dist = length(p);
-        float orbMask = 1.0 - smoothstep(0.92, 1.02, dist);
+        float orbAA = max(fwidth(dist), 0.04);
+        float orbMask = 1.0 - smoothstep(1.0 - orbAA, 1.0 + orbAA * 0.5, dist);
+        if (orbMask <= 0.001) discard_fragment();
+
         float t = in.params1.z;
         int orbState = int(round(in.params1.w));
 
-        float2 lightOff = p - float2(-0.32, -0.34);
-        float spec = exp(-dot(lightOff, lightOff) * 5.8);
-        float rim = pow(clamp(dist, 0.0, 1.0), 2.6);
+        // Reconstruct true unit-sphere surface normal for physical Fresnel & specular highlights
+        float z = sqrt(max(0.0, 1.0 - dot(p, p)));
+        float3 n = normalize(float3(p.x, -p.y, z));
+        float3 lightDir = normalize(float3(-0.42, 0.52, 0.74));
+        float3 viewDir = float3(0.0, 0.0, 1.0);
+        float3 halfVec = normalize(lightDir + viewDir);
+
+        float diff = max(dot(n, lightDir), 0.0);
+        float spec = pow(max(dot(n, halfVec), 0.0), 28.0);
+        float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 2.6);
+
+        // Internal organic caustic wave (calm slow breath vs active working swirl vs warm needs-you pulse)
+        float swirlSpeed = (orbState == 1) ? 2.4 : ((orbState == 2) ? 1.5 : 0.65);
+        float caustic = 0.5 + 0.5 * sin(p.x * 3.8 + t * swirlSpeed + cos(p.y * 3.4 - t * swirlSpeed * 0.8));
 
         float3 coreCol;
+        float3 midCol;
         float3 rimCol;
         if (orbState == 2) {
-            // Waiting / Needs approval — warm amber pearl
-            coreCol = float3(1.00, 0.94, 0.72);
-            rimCol  = float3(0.92, 0.52, 0.08);
+            // Waiting / Needs approval — luminous warm amber pearl
+            float pulse = 0.88 + 0.12 * sin(t * 3.6);
+            coreCol = float3(1.00, 0.96, 0.82) * pulse;
+            midCol  = float3(0.98, 0.72, 0.26);
+            rimCol  = float3(0.88, 0.44, 0.08);
         } else if (orbState == 1) {
-            // Working — glacier blue pulsing pearl
-            float pulse = 0.85 + 0.15 * sin(t * 4.2);
-            coreCol = float3(0.88, 0.96, 1.00) * pulse;
-            rimCol  = float3(0.24, 0.56, 0.98);
+            // Working — glacier-cyan volumetric pearl with active internal swirl
+            float pulse = 0.90 + 0.10 * sin(t * 4.4);
+            coreCol = float3(0.92, 0.98, 1.00) * pulse;
+            midCol  = mix(float3(0.38, 0.74, 1.00), float3(0.56, 0.52, 0.98), caustic * 0.65);
+            rimCol  = float3(0.18, 0.48, 0.94);
         } else {
-            // Calm — luminous silver-indigo pearl
-            coreCol = float3(0.96, 0.97, 1.00);
-            rimCol  = float3(0.46, 0.52, 0.76);
+            // Calm — sculptural silver-indigo pearl
+            coreCol = float3(0.97, 0.98, 1.00);
+            midCol  = mix(float3(0.74, 0.80, 0.94), float3(0.62, 0.68, 0.88), caustic * 0.45);
+            rimCol  = float3(0.40, 0.46, 0.68);
         }
 
-        float3 col = mix(coreCol, rimCol, smoothstep(0.12, 0.96, dist));
-        col += float3(1.0) * spec * 0.65;
-        col += float3(0.95, 0.98, 1.0) * rim * 0.25;
+        float3 col = mix(rimCol, midCol, smoothstep(0.05, 0.82, diff));
+        col = mix(col, coreCol, smoothstep(0.45, 0.98, diff) * 0.82 + caustic * 0.14);
+        col += float3(1.0, 0.99, 0.98) * spec * 0.78;
+        col += mix(float3(0.88, 0.94, 1.0), coreCol, 0.4) * fresnel * 0.36;
         return float4(clamp(col, 0.0, 1.0), orbMask * opacity);
     }
 
@@ -755,27 +818,31 @@ fragment float4 uiSurfaceFragment(
         float2 normDir = in.localPos / max(length(in.localPos), 1e-4);
         float2 refractOffset = normDir * edgeLens * 0.0085 * glassStrength;
 
-        // Subtle chromatic dispersion near the rim (visionOS optical glass cue)
-        float3 blurred;
-        blurred.r = blurTex.sample(s, in.screenUV + refractOffset * 1.12).r;
-        blurred.g = blurTex.sample(s, in.screenUV + refractOffset).g;
-        blurred.b = blurTex.sample(s, in.screenUV + refractOffset * 0.88).b;
+        // In-shader 9-tap Dual-Kawase-Up filter over quarter-res backdrop (silky 36px frosted blur
+        // with zero extra TBDR render pass barriers!) + subtle chromatic rim dispersion
+        float2 texel = float2(1.0 / max(float(blurTex.get_width()), 1.0), 1.0 / max(float(blurTex.get_height()), 1.0));
+        float2 uv0 = in.screenUV + refractOffset;
+        float2 hp = texel * 2.35;
+        float3 kSum = float3(0.0);
+        kSum += blurTex.sample(s, uv0 + float2(-hp.x * 2.0, 0.0)).rgb;
+        kSum += blurTex.sample(s, uv0 + float2(-hp.x,  hp.y)).rgb * 2.0;
+        kSum += blurTex.sample(s, uv0 + float2( 0.0,   hp.y * 2.0)).rgb;
+        kSum += blurTex.sample(s, uv0 + float2( hp.x,  hp.y)).rgb * 2.0;
+        kSum += blurTex.sample(s, uv0 + float2( hp.x * 2.0, 0.0)).rgb;
+        kSum += blurTex.sample(s, uv0 + float2( hp.x, -hp.y)).rgb * 2.0;
+        kSum += blurTex.sample(s, uv0 + float2( 0.0,  -hp.y * 2.0)).rgb;
+        kSum += blurTex.sample(s, uv0 + float2(-hp.x, -hp.y)).rgb * 2.0;
+        float3 softAvg = kSum / 12.0;
+        // Subtle chromatic dispersion near glass edges
+        if (edgeLens > 0.05) {
+            softAvg.r = mix(softAvg.r, blurTex.sample(s, in.screenUV + refractOffset * 1.18).r, edgeLens * 0.5);
+            softAvg.b = mix(softAvg.b, blurTex.sample(s, in.screenUV + refractOffset * 0.82).b, edgeLens * 0.5);
+        }
 
-        // Multi-tap micro-softening to eliminate any remaining blockiness from extreme high-contrast edges
-        float2 micro = float2(0.0022, 0.0038);
-        float3 softAvg = (
-            blurred * 2.0 +
-            blurTex.sample(s, in.screenUV + float2(micro.x, micro.y)).rgb +
-            blurTex.sample(s, in.screenUV + float2(-micro.x, micro.y)).rgb +
-            blurTex.sample(s, in.screenUV + float2(micro.x, -micro.y)).rgb +
-            blurTex.sample(s, in.screenUV + float2(-micro.x, -micro.y)).rgb
-        ) / 6.0;
-
-        // Vibrancy saturation boost (controlled so neon scenes stay jewel-like, not garish)
-        // Compute photometrically accurate linear-light perceptual luminance (sRGB -> linear)
-        float3 linearAvg = pow(max(softAvg, float3(0.0)), float3(2.2));
-        float linLum = dot(linearAvg, float3(0.2126, 0.7152, 0.0722));
-        float rawLum = pow(max(linLum, 0.0), 1.0 / 2.2);
+        // Fast linear-light perceptual luminance approximation (avoids 4 pow() calls per pixel!)
+        float3 sqAvg = softAvg * softAvg;
+        float linLum = dot(sqAvg, float3(0.2126, 0.7152, 0.0722));
+        float rawLum = sqrt(max(linLum, 0.0));
         float3 saturated = mix(float3(rawLum), softAvg, 1.32);
         saturated = clamp(saturated, 0.0, 1.0);
 

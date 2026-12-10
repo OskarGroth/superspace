@@ -29,29 +29,76 @@ function parseArgs(argv) {
 
 const cfg = parseArgs(process.argv);
 
+const HTML_SANDBOX_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:";
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (h === 'localhost' || h === '127.0.0.1') return true;
+  // RFC 6761 single-label loopback subdomain (used by Superspace's separate-origin preview proxy: p<token>.localhost)
+  return /^[a-z0-9-]+\.localhost$/.test(h);
+}
+
 function isRealTailnetHost(hostname) {
   const h = String(hostname || '').toLowerCase();
   return h.length > 7 && h.endsWith('.ts.net') && h[h.length - 8] !== '.';
 }
 
-function isAllowedURL(raw) {
+function effectivePort(u) {
+  if (u.port) return u.port;
+  return u.protocol === 'https:' || u.protocol === 'wss:' ? '443' : '80';
+}
+
+/** Validates an explicit preview target URL and returns its exact origin, or null if disallowed. */
+function allowedPreviewOriginFor(raw) {
   try {
     const u = new URL(raw);
-    if (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) return true;
-    if (u.protocol === 'https:' && isRealTailnetHost(u.hostname)) return true;
-    return false;
+    if (u.origin === 'null') return null;
+    if (u.protocol === 'http:' && isLoopbackHost(u.hostname)) return u.origin;
+    if (u.protocol === 'https:' && isRealTailnetHost(u.hostname)) return u.origin;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Strictly pins navigations in 'url' mode to the exact activeAllowedOrigin. */
+function isAllowedURL(raw, activeAllowedOrigin) {
+  if (!activeAllowedOrigin) return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    return u.origin === activeAllowedOrigin;
   } catch {
     return false;
   }
 }
 
-function isAllowedRequestURL(raw, mode) {
+/**
+ * Mode-gated + active-origin-pinned request filter:
+ * - 'html' mode: ONLY `data:`, `blob:`, and internal `about:blank` unload.
+ * - 'url' mode: ONLY `data:`, `blob:`, `about:blank`, and `http:`/`https:`/`ws:`/`wss:`
+ *   matching the exact `activeAllowedOrigin` host+port (never arbitrary other localhost ports or *.ts.net hosts).
+ */
+function isAllowedRequestURL(raw, mode, activeAllowedOrigin) {
+  if (raw === 'about:blank') return true;
   try {
     const u = new URL(raw);
     if (u.protocol === 'data:' || u.protocol === 'blob:') return true;
     if (mode === 'html') return false;
-    if (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) return true;
-    if (u.protocol === 'https:' && isRealTailnetHost(u.hostname)) return true;
+    if (!activeAllowedOrigin) return false;
+    const allowed = new URL(activeAllowedOrigin);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return u.origin === activeAllowedOrigin;
+    }
+    if (u.protocol === 'ws:' || u.protocol === 'wss:') {
+      const expectedWsProto = allowed.protocol === 'https:' ? 'wss:' : 'ws:';
+      return (
+        u.protocol === expectedWsProto &&
+        u.hostname === allowed.hostname &&
+        effectivePort(u) === effectivePort(allowed)
+      );
+    }
     return false;
   } catch {
     return false;
@@ -72,7 +119,11 @@ app.dock?.hide();
 app.whenReady().then(() => {
   let authenticated = false;
   let currentMode = 'html';
+  let activeAllowedOrigin = '';
   let expectedDataUrl = '';
+  let transitioningToBlank = false;
+  let loadSeq = 0;
+  let loadChain = Promise.resolve();
 
   const win = new BrowserWindow({
     width: cfg.width,
@@ -95,29 +146,48 @@ app.whenReady().then(() => {
   const sess = win.webContents.session;
   sess.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   sess.webRequest.onBeforeRequest((details, cb) => {
-    const ok = isAllowedRequestURL(details.url, currentMode);
+    const ok = isAllowedRequestURL(details.url, currentMode, activeAllowedOrigin);
     cb({ cancel: !ok });
+  });
+  sess.webRequest.onHeadersReceived((details, cb) => {
+    if (currentMode === 'html') {
+      const headers = { ...(details.responseHeaders || {}) };
+      for (const k of Object.keys(headers)) {
+        const lower = k.toLowerCase();
+        if (lower === 'content-security-policy' || lower === 'content-security-policy-report-only') {
+          delete headers[k];
+        }
+      }
+      headers['Content-Security-Policy'] = [HTML_SANDBOX_CSP];
+      cb({ responseHeaders: headers });
+    } else {
+      cb({ responseHeaders: details.responseHeaders });
+    }
   });
 
   win.webContents.setFrameRate(cfg.fps);
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e, url) => {
-    if (currentMode === 'html' || !isAllowedURL(url)) {
+    if (transitioningToBlank && url === 'about:blank') return;
+    if (currentMode === 'html' || !isAllowedURL(url, activeAllowedOrigin)) {
       e.preventDefault();
     }
   });
   win.webContents.on('will-redirect', (e, url) => {
-    if (currentMode === 'html' || !isAllowedURL(url)) {
+    if (currentMode === 'html' || !isAllowedURL(url, activeAllowedOrigin)) {
       e.preventDefault();
     }
   });
   win.webContents.on('will-frame-navigate', (details) => {
     const url = details?.url || '';
+    if (transitioningToBlank && details.isMainFrame && url === 'about:blank') {
+      return;
+    }
     if (currentMode === 'html') {
       if (!details.isMainFrame || url !== expectedDataUrl) {
         details.preventDefault();
       }
-    } else if (!isAllowedURL(url)) {
+    } else if (!isAllowedURL(url, activeAllowedOrigin)) {
       details.preventDefault();
     }
   });
@@ -200,18 +270,47 @@ app.whenReady().then(() => {
         break;
       }
       case 'loadHTML': {
-        currentMode = 'html';
+        const seq = ++loadSeq;
         const html = typeof cmd.html === 'string' ? cmd.html : '';
         const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
-        expectedDataUrl = dataUrl;
-        win.loadURL(dataUrl).catch(() => {});
+        loadChain = loadChain.then(async () => {
+          if (seq !== loadSeq) return;
+          const wasUrlMode = currentMode !== 'html';
+          currentMode = 'html';
+          activeAllowedOrigin = '';
+          if (wasUrlMode) {
+            transitioningToBlank = true;
+            expectedDataUrl = 'about:blank';
+            try { await win.loadURL('about:blank'); } catch {}
+            transitioningToBlank = false;
+            if (seq !== loadSeq) return;
+          }
+          expectedDataUrl = dataUrl;
+          try { await win.loadURL(dataUrl); } catch {}
+        });
         break;
       }
       case 'loadURL': {
-        if (typeof cmd.url === 'string' && isAllowedURL(cmd.url)) {
-          currentMode = 'url';
-          expectedDataUrl = '';
-          win.loadURL(cmd.url).catch(() => {});
+        const targetOrigin = typeof cmd.url === 'string' ? allowedPreviewOriginFor(cmd.url) : null;
+        if (targetOrigin) {
+          const seq = ++loadSeq;
+          const targetUrl = cmd.url;
+          loadChain = loadChain.then(async () => {
+            if (seq !== loadSeq) return;
+            // Unload previous document cleanly into about:blank while locked in 'html' mode
+            // so an untrusted HTML artifact can NEVER race into 'url' permissions!
+            currentMode = 'html';
+            activeAllowedOrigin = '';
+            transitioningToBlank = true;
+            expectedDataUrl = 'about:blank';
+            try { await win.loadURL('about:blank'); } catch {}
+            transitioningToBlank = false;
+            if (seq !== loadSeq) return;
+            currentMode = 'url';
+            activeAllowedOrigin = targetOrigin;
+            expectedDataUrl = '';
+            try { await win.loadURL(targetUrl); } catch {}
+          });
         }
         break;
       }
@@ -231,6 +330,7 @@ app.whenReady().then(() => {
         break;
       }
       case 'mouseDown': {
+        win.webContents.focus();
         win.webContents.sendInputEvent({
           type: 'mouseDown',
           x: Math.round(Number(cmd.x) || 0),
@@ -259,6 +359,32 @@ app.whenReady().then(() => {
           deltaY: Math.round(Number(cmd.deltaY) || 0),
           canScroll: true,
         });
+        break;
+      }
+      case 'keyEvent': {
+        const eventType = cmd.eventType;
+        if (eventType !== 'keyDown' && eventType !== 'char' && eventType !== 'keyUp') break;
+        const keyCode = typeof cmd.keyCode === 'string' ? cmd.keyCode : '';
+        if (!keyCode) break;
+        const allowedMods = new Set([
+          'shift', 'control', 'ctrl', 'alt', 'meta', 'command', 'cmd',
+          'isKeypad', 'isAutoRepeat', 'leftButtonDown', 'middleButtonDown', 'rightButtonDown',
+          'capsLock', 'numLock', 'left', 'right',
+        ]);
+        const modifiers = Array.isArray(cmd.modifiers)
+          ? cmd.modifiers.filter((m) => typeof m === 'string' && allowedMods.has(m))
+          : [];
+        win.webContents.sendInputEvent({
+          type: eventType,
+          keyCode,
+          modifiers,
+        });
+        break;
+      }
+      case 'paste': {
+        if (typeof cmd.text === 'string' && cmd.text.length > 0) {
+          Promise.resolve(win.webContents.insertText(cmd.text)).catch(() => {});
+        }
         break;
       }
     }

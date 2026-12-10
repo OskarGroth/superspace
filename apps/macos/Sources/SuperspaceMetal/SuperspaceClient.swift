@@ -31,12 +31,15 @@ private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate
 /// - Rejects any cross-origin HTTP redirect via `SameOriginRedirectDelegate`.
 /// - Never reads Claude, Codex, or Google credentials.
 /// - Verifies local host ownership via `/api/pair/prove?nonce=...` HMAC-SHA256 before sending
-///   local pairing secrets; supports explicit 6-digit remote Tailscale pairing (`/api/pair/exchange`)
+///   local pairing secrets; supports explicit 6-digit remote Tailscale pairing (`/api/pair/redeem`)
 ///   saved with `0600` permissions in `~/Library/Application Support/SuperspaceMetal/hosts.json`.
 final class SuperspaceClient: @unchecked Sendable {
     let baseURL: URL
     let stateDir: String?
     private weak var state: WorkspaceState?
+
+    /// Optional hook called on the main queue when `activatePreview(port:)` returns a live preview origin.
+    var onPreviewOriginActivated: ((String) -> Void)?
 
     private let stateLock = NSLock()
     private var _verifiedSecret: String?
@@ -62,7 +65,14 @@ final class SuperspaceClient: @unchecked Sendable {
     private let session: URLSession
     private let redirectDelegate: SameOriginRedirectDelegate
 
-    private static let pathSegmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+    /// Strictly escapes `/`, `:`, `?`, `#`, `%`, `&` when embedding sessionIds or requestIds in URL paths,
+    /// and rejects empty or dot-segment traversal strings (`.` / `..`).
+    private static let pathSegmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/:?#%&"))
+
+    private static func encodePathSegment(_ raw: String) -> String? {
+        guard !raw.isEmpty, raw != ".", raw != ".." else { return nil }
+        return raw.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed)
+    }
 
     private static func isRealTailnetHost(_ host: String) -> Bool {
         let h = host.lowercased()
@@ -121,9 +131,11 @@ final class SuperspaceClient: @unchecked Sendable {
             } else {
                 await self.verifyPairingSecret()
             }
+            async let opts: () = self.performFetchStartOptions()
+            async let prevs: () = self.performFetchPreviews()
             async let ev: () = self.runEventsStreamLoop()
             async let sp: () = self.runSpacesRefreshLoop()
-            _ = await (ev, sp)
+            _ = await (opts, prevs, ev, sp)
         }
     }
 
@@ -137,7 +149,7 @@ final class SuperspaceClient: @unchecked Sendable {
         session.invalidateAndCancel()
     }
 
-    /// Exchanges a 6-digit pairing code with `POST /api/pair/exchange` and stores the returned
+    /// Exchanges a 6-digit pairing code with `POST /api/pair/redeem` and stores the returned
     /// key with `0600` permissions keyed strictly by `originString`.
     @discardableResult
     func pairWithCode(_ rawCode: String) async -> (ok: Bool, message: String) {
@@ -145,7 +157,7 @@ final class SuperspaceClient: @unchecked Sendable {
         guard digits.count == 6 else {
             return (false, "Enter a 6-digit pairing code")
         }
-        guard let url = URL(string: "/api/pair/exchange", relativeTo: baseURL) else {
+        guard let url = URL(string: "/api/pair/redeem", relativeTo: baseURL) else {
             return (false, "Invalid host URL")
         }
         var req = URLRequest(url: url)
@@ -169,7 +181,10 @@ final class SuperspaceClient: @unchecked Sendable {
                     s.composerStatusExpiry = s.elapsedTime + 3.5
                     s.markDirty()
                 }
-                await fetchSpaceSnapshot()
+                async let sp: () = fetchSpaceSnapshot()
+                async let op: () = performFetchStartOptions()
+                async let pr: () = performFetchPreviews()
+                _ = await (sp, op, pr)
                 return (true, "Paired")
             }
             let err = obj?["error"] as? String ?? "HTTP \(status)"
@@ -190,19 +205,33 @@ final class SuperspaceClient: @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in
             guard let s = self?.state else { return }
             s.activeSessionId = sessionId
+            let matchedCwd = s.sessions.first(where: { $0.id == sessionId })?.cwd
+            s.activeSessionCwd = (matchedCwd?.isEmpty == false) ? matchedCwd : nil
             s.entries = []
             s.livePartialText = nil
             s.livePhase = "idle"
             s.livePendingCount = 0
             s.activeToolNames = []
+            s.pendingRequests = []
+            s.questionDraftAnswers = [:]
+            s.activePermissionMode = "default"
+            if !sessionId.hasPrefix("offline-") {
+                s.sessionChanges = nil
+                s.selectedDiffFilePath = nil
+                s.diffScrollSpring.snap(to: 0)
+                s.diffScrollY = 0
+            }
             s.inlineVisualHTML = nil
             s.scrollSpring.snap(to: 0)
             s.threadScrollY = 0
             s.markDirty()
         }
         sessionStreamTask?.cancel()
-        sessionStreamTask = Task { [weak self] in
-            await self?.runConversationStreamLoop(sessionId: sessionId)
+        if !sessionId.hasPrefix("offline-") {
+            fetchChanges(sessionId: sessionId)
+            sessionStreamTask = Task { [weak self] in
+                await self?.runConversationStreamLoop(sessionId: sessionId)
+            }
         }
     }
 
@@ -251,22 +280,13 @@ final class SuperspaceClient: @unchecked Sendable {
             if self.verifiedSecret == nil {
                 await self.verifyPairingSecret()
             }
-            guard let encodedId = sid.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed),
+            guard let encodedId = Self.encodePathSegment(sid),
                   let url = URL(string: "/api/sessions/\(encodedId)/messages", relativeTo: self.baseURL) else { return }
 
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue(self.originString, forHTTPHeaderField: "Origin")
-            if let key = self.verifiedSecret {
-                req.setValue(key, forHTTPHeaderField: "x-superspace-key")
-            }
-
-            let body: [String: Any] = [
+            let req = self.makeAuthenticatedPost(url: url, body: [
                 "text": trimmed,
                 "clientId": UUID().uuidString
-            ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            ])
 
             do {
                 let (data, resp) = try await self.session.data(for: req)
@@ -279,26 +299,481 @@ final class SuperspaceClient: @unchecked Sendable {
                     let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
                     note = "Host: \(errMsg)"
                     if status == 401 {
-                        DispatchQueue.main.async {
-                            self.state?.needsPairing = true
-                            self.state?.markDirty()
-                        }
+                        self.markNeedsPairing()
                     }
                 }
-                DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state else { return }
-                    s.composerStatusNote = note
-                    s.composerStatusExpiry = s.elapsedTime + 3.2
-                    s.markDirty()
+                self.setStatusNote(note)
+            } catch {
+                self.setStatusNote("Send failed (host unreachable)")
+            }
+        }
+    }
+
+    // MARK: - Approvals, Questions, Plans, Session Lifecycle, Diffs, Previews & Intents
+
+    /// Answers a pending permission, question, or plan request (`POST /api/sessions/:id/requests/:encodedReqId`).
+    /// Strictly enforces render-time `expectedRevision` snapshot (never silently substituting a newer revision)
+    /// and rejects `"allow"` / `"answer"` if the request is `ended == true`.
+    func answerRequest(
+        sessionId: String,
+        requestId: String,
+        behavior: String,
+        remember: String? = nil,
+        mode: String? = nil,
+        answers: [String: String]? = nil,
+        cancel: Bool = false,
+        expectedRevision: String? = nil,
+        ended: Bool? = nil
+    ) {
+        let liveEnded: Bool = {
+            let lookup: () -> Bool = { [weak self] in
+                self?.state?.pendingRequests.first(where: { $0.requestId == requestId })?.ended ?? false
+            }
+            return Thread.isMainThread ? lookup() : DispatchQueue.main.sync(execute: lookup)
+        }()
+        if (ended == true || liveEnded) && (behavior == "allow" || behavior == "answer") {
+            self.setStatusNote("Request ended — can only dismiss")
+            return
+        }
+
+        guard !sessionId.hasPrefix("offline-") else {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.pendingRequests.removeAll { $0.requestId == requestId }
+                s.questionDraftAnswers.removeValue(forKey: requestId)
+                s.livePendingCount = s.pendingRequests.count
+                s.composerStatusNote = behavior == "deny" ? "Declined (demo)" : "Approved (demo)"
+                s.composerStatusExpiry = s.elapsedTime + 2.5
+                s.markDirty()
+            }
+            return
+        }
+
+        // Use ONLY the exact render-time snapshot `expectedRevision` passed by the caller.
+        let resolvedRevision = expectedRevision
+
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let encodedSid = Self.encodePathSegment(sessionId),
+                  let encodedReqId = Self.encodePathSegment(requestId),
+                  let url = URL(string: "/api/sessions/\(encodedSid)/requests/\(encodedReqId)", relativeTo: self.baseURL) else {
+                return
+            }
+
+            var answerObj: [String: Any] = ["behavior": behavior]
+            if behavior == "allow" {
+                if let remember, !remember.isEmpty { answerObj["remember"] = remember }
+                if let mode, !mode.isEmpty { answerObj["mode"] = mode }
+            } else if behavior == "deny" {
+                if cancel { answerObj["cancel"] = true }
+            } else if behavior == "answer" {
+                answerObj["answers"] = answers ?? [:]
+            }
+
+            var payload: [String: Any] = ["answer": answerObj]
+            if let rev = resolvedRevision, !rev.isEmpty {
+                payload["expectedRevision"] = rev
+            }
+
+            let req = self.makeAuthenticatedPost(url: url, body: payload)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(status) {
+                    let label = behavior == "deny" ? (cancel ? "Declined & canceled" : "Declined") : (behavior == "answer" ? "Answers submitted" : "Approved")
+                    DispatchQueue.main.async { [weak self] in
+                        guard let s = self?.state else { return }
+                        s.questionDraftAnswers.removeValue(forKey: requestId)
+                        s.composerStatusNote = label
+                        s.composerStatusExpiry = s.elapsedTime + 2.8
+                        s.markDirty()
+                    }
+                } else {
+                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    if status == 401 { self.markNeedsPairing() }
+                    self.setStatusNote("Host: \(errMsg)")
                 }
             } catch {
-                DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state else { return }
-                    s.composerStatusNote = "Send failed (host unreachable)"
-                    s.composerStatusExpiry = s.elapsedTime + 3.2
-                    s.markDirty()
-                }
+                self.setStatusNote("Request failed (host unreachable)")
             }
+        }
+    }
+
+    /// Fetches available folders and ready agent backends (`GET /api/options`).
+    func fetchStartOptions() {
+        Task { [weak self] in
+            await self?.performFetchStartOptions()
+        }
+    }
+
+    private func performFetchStartOptions() async {
+        guard let url = URL(string: "/api/options", relativeTo: baseURL) else { return }
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+
+            var folders: [String] = []
+            if let rawFolderObjs = obj["folders"] as? [[String: Any]] {
+                folders = rawFolderObjs.compactMap { $0["path"] as? String }
+            } else if let rawFolderStrings = obj["folders"] as? [String] {
+                folders = rawFolderStrings
+            }
+
+            let backends: [BackendOptionModel] = (obj["backends"] as? [[String: Any]] ?? []).compactMap { b in
+                guard let id = b["id"] as? String else { return nil }
+                let ready = (b["ready"] as? Bool) ?? false
+                let reason = b["reason"] as? String
+                return BackendOptionModel(id: id, ready: ready, reason: reason)
+            }
+
+            let model = StartOptionsModel(folders: folders, backends: backends)
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.startOptions = model
+                s.markDirty()
+            }
+        } catch {
+            // Host offline or unpaired
+        }
+    }
+
+    /// Starts a new session (`POST /api/sessions`) and automatically selects the returned session id.
+    func createSession(cwd: String, backend: String, prompt: String, permissionMode: String) {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty, !cwd.isEmpty else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let url = URL(string: "/api/sessions", relativeTo: self.baseURL) else { return }
+            let body: [String: Any] = [
+                "cwd": cwd,
+                "backend": backend,
+                "prompt": trimmedPrompt,
+                "permissionMode": permissionMode,
+                "clientId": UUID().uuidString
+            ]
+            let req = self.makeAuthenticatedPost(url: url, body: body)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if (200..<300).contains(status), let newId = obj?["id"] as? String, !newId.isEmpty {
+                    self.setStatusNote("Started \(backend) session")
+                    self.selectSession(newId)
+                } else {
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    if status == 401 { self.markNeedsPairing() }
+                    self.setStatusNote("Host: \(errMsg)")
+                }
+            } catch {
+                self.setStatusNote("Create session failed")
+            }
+        }
+    }
+
+    /// Updates a session's permission mode (`POST /api/sessions/:id/settings`).
+    func setPermissionMode(sessionId: String, mode: String) {
+        guard !sessionId.hasPrefix("offline-") else {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.activePermissionMode = mode
+                s.composerStatusNote = "Mode: \(mode)"
+                s.composerStatusExpiry = s.elapsedTime + 2.5
+                s.markDirty()
+            }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let encodedSid = Self.encodePathSegment(sessionId),
+                  let url = URL(string: "/api/sessions/\(encodedSid)/settings", relativeTo: self.baseURL) else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: ["permissionMode": mode])
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(status) {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let s = self?.state else { return }
+                        if s.activeSessionId == sessionId {
+                            s.activePermissionMode = mode
+                        }
+                        s.composerStatusNote = "Mode: \(mode)"
+                        s.composerStatusExpiry = s.elapsedTime + 2.5
+                        s.markDirty()
+                    }
+                } else {
+                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    if status == 401 { self.markNeedsPairing() }
+                    self.setStatusNote("Host: \(errMsg)")
+                }
+            } catch {
+                self.setStatusNote("Mode update failed")
+            }
+        }
+    }
+
+    /// Interrupts the active turn (`POST /api/sessions/:id/interrupt`).
+    func interruptSession(sessionId: String) {
+        guard !sessionId.hasPrefix("offline-") else {
+            self.setStatusNote("Interrupted (demo)")
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let encodedSid = Self.encodePathSegment(sessionId),
+                  let url = URL(string: "/api/sessions/\(encodedSid)/interrupt", relativeTo: self.baseURL) else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: [:])
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(status) {
+                    self.setStatusNote("Interrupt sent")
+                } else {
+                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    if status == 401 { self.markNeedsPairing() }
+                    self.setStatusNote("Host: \(errMsg)")
+                }
+            } catch {
+                self.setStatusNote("Interrupt failed")
+            }
+        }
+    }
+
+    /// Archives a session (`POST /api/sessions/:id/archive` with `["archived": true]`).
+    func archiveSession(sessionId: String) {
+        guard !sessionId.hasPrefix("offline-") else {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.sessions.removeAll { $0.id == sessionId }
+                if s.activeSessionId == sessionId {
+                    s.activeSessionId = s.sessions.first?.id
+                    s.activeSessionCwd = s.sessions.first?.cwd
+                }
+                s.composerStatusNote = "Archived (demo)"
+                s.composerStatusExpiry = s.elapsedTime + 2.5
+                s.markDirty()
+            }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let encodedSid = Self.encodePathSegment(sessionId),
+                  let url = URL(string: "/api/sessions/\(encodedSid)/archive", relativeTo: self.baseURL) else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: ["archived": true])
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(status) {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, let s = self.state else { return }
+                        s.sessions.removeAll { $0.id == sessionId }
+                        s.composerStatusNote = "Session archived"
+                        s.composerStatusExpiry = s.elapsedTime + 2.8
+                        if s.activeSessionId == sessionId, let next = s.sessions.first {
+                            self.selectSession(next.id)
+                        } else {
+                            s.markDirty()
+                        }
+                    }
+                } else {
+                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    if status == 401 { self.markNeedsPairing() }
+                    self.setStatusNote("Host: \(errMsg)")
+                }
+            } catch {
+                self.setStatusNote("Archive failed")
+            }
+        }
+    }
+
+    /// Fetches uncommitted git diffs for a session (`GET /api/sessions/:id/changes` or `?file=...`).
+    func fetchChanges(sessionId: String, file: String? = nil) {
+        guard !sessionId.hasPrefix("offline-") else { return }
+        Task { [weak self] in
+            await self?.performFetchChanges(sessionId: sessionId, file: file)
+        }
+    }
+
+    private func performFetchChanges(sessionId: String, file: String?) async {
+        guard let encodedSid = Self.encodePathSegment(sessionId),
+              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return }
+        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/changes"
+        if let file, !file.isEmpty {
+            comps.queryItems = [URLQueryItem(name: "file", value: file)]
+        }
+        guard let url = comps.url else { return }
+
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let parsed = parseSessionChanges(obj)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                if let targetFile = file, let existing = s.sessionChanges,
+                   let loaded = parsed.files.first(where: { $0.path == targetFile }) {
+                    // Merge on-demand file hunks into existing file list
+                    let mergedFiles = existing.files.map { $0.path == targetFile ? loaded : $0 }
+                    s.sessionChanges = SessionChangesModel(
+                        git: parsed.git,
+                        branch: parsed.branch ?? existing.branch,
+                        files: mergedFiles,
+                        note: parsed.note ?? existing.note
+                    )
+                } else {
+                    s.sessionChanges = parsed
+                }
+                let validFiles = s.sessionChanges?.files ?? []
+                if s.selectedDiffFilePath == nil || !validFiles.contains(where: { $0.path == s.selectedDiffFilePath }) {
+                    s.selectedDiffFilePath = validFiles.first?.path
+                    s.diffScrollSpring.snap(to: 0)
+                    s.diffScrollY = 0
+                }
+                s.markDirty()
+            }
+        } catch {
+            // Host offline or session folder has no git repo
+        }
+    }
+
+    /// Fetches detected local dev server ports & active preview status (`GET /api/previews`).
+    func fetchPreviews() {
+        Task { [weak self] in
+            await self?.performFetchPreviews()
+        }
+    }
+
+    private func performFetchPreviews() async {
+        guard let url = URL(string: "/api/previews", relativeTo: baseURL) else { return }
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let parsed = parsePreviewStatus(obj)
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.previewStatus = parsed
+                s.markDirty()
+            }
+        } catch {
+            // Host offline or preview proxy disabled
+        }
+    }
+
+    /// Activates a detected local dev server port via Superspace's separate-origin preview proxy
+    /// (`POST /api/previews/activate`) and triggers loading `status.origin` in Chromium OSR.
+    func activatePreview(port: Int) {
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let url = URL(string: "/api/previews/activate", relativeTo: self.baseURL) else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: ["port": port])
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if (200..<300).contains(status), let obj {
+                    let parsed = self.parsePreviewStatus(obj)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, let s = self.state else { return }
+                        s.previewStatus = parsed
+                        if !s.companionSlots.contains(.web) {
+                            if s.companionSlots.count < 2 {
+                                s.companionSlots.append(.web)
+                            } else {
+                                s.companionSlots[1] = .web
+                            }
+                        }
+                        s.sceneMode = .webOSR
+                        s.composerStatusNote = "Previewing :\(port)"
+                        s.composerStatusExpiry = s.elapsedTime + 3.0
+                        s.onWebContentChanged?()
+                        if let origin = parsed.origin, !origin.isEmpty {
+                            self.onPreviewOriginActivated?(origin)
+                        }
+                        s.markDirty()
+                    }
+                } else {
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    if status == 401 { self.markNeedsPairing() }
+                    self.setStatusNote("Preview: \(errMsg)")
+                }
+            } catch {
+                self.setStatusNote("Preview activation failed")
+            }
+        }
+    }
+
+    /// Sends a structured human-clicked Tier-1 Surface action as an explicit follow-up message to the active session.
+    func sendSurfaceIntent(action: String, label: String) {
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanLabel.isEmpty || !cleanAction.isEmpty else { return }
+        let msg: String
+        if cleanAction.isEmpty || cleanAction == cleanLabel {
+            msg = "[Surface Action] \(cleanLabel)"
+        } else if cleanLabel.isEmpty {
+            msg = "[Surface Action] \(cleanAction)"
+        } else {
+            msg = "[Surface Action: \(cleanLabel)] \(cleanAction)"
+        }
+        sendMessage(text: msg)
+    }
+
+    // MARK: - Authenticated Request & Status Helpers
+
+    private func makeAuthenticatedPost(url: URL, body: [String: Any]) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(originString, forHTTPHeaderField: "Origin")
+        applyAuthHeaders(to: &req)
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return req
+    }
+
+    private func markNeedsPairing() {
+        DispatchQueue.main.async { [weak self] in
+            self?.state?.needsPairing = true
+            self?.state?.markDirty()
+        }
+    }
+
+    private func setStatusNote(_ note: String, duration: Double = 3.2) {
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self?.state else { return }
+            s.composerStatusNote = note
+            s.composerStatusExpiry = s.elapsedTime + duration
+            s.markDirty()
         }
     }
 
@@ -336,7 +811,7 @@ final class SuperspaceClient: @unchecked Sendable {
 
         // Write atomically via 0600 temp file + rename (zero TOCTOU permission window)
         let tmpPath = dir.appendingPathComponent(".hosts.\(UUID().uuidString).tmp").path
-        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return }
         let wroteAll: Bool = out.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return false }
@@ -583,11 +1058,162 @@ final class SuperspaceClient: @unchecked Sendable {
                 if let body = b["body"] as? String {
                     blocks.append(.callout(title: title, body: body, tone: (b["tone"] as? String) ?? "neutral"))
                 }
+            case "code":
+                let lang = (b["language"] as? String) ?? "text"
+                let lines: [String]
+                if let rawLines = b["lines"] as? [String] {
+                    lines = rawLines
+                } else if let codeStr = b["code"] as? String {
+                    lines = codeStr.components(separatedBy: "\n")
+                } else {
+                    lines = []
+                }
+                if !lines.isEmpty {
+                    blocks.append(.code(title: title, language: lang, lines: lines))
+                }
+            case "actions":
+                let items: [(label: String, action: String, tone: String)] = (b["items"] as? [[String: Any]] ?? []).compactMap { it in
+                    guard let label = it["label"] as? String else { return nil }
+                    let action = (it["action"] as? String) ?? label
+                    let tone = (it["tone"] as? String) ?? "neutral"
+                    return (label: label, action: action, tone: tone)
+                }
+                if !items.isEmpty {
+                    blocks.append(.actions(title: title, items: items))
+                }
             default:
                 break
             }
         }
         return blocks.isEmpty ? nil : NativeSurfacePayload(subtitle: subtitle, blocks: blocks)
+    }
+
+    // MARK: - JSON Parsers for Pending Requests, Diffs & Previews
+
+    private func parsePendingRequest(_ dict: [String: Any]) -> PendingRequestModel? {
+        guard let requestId = dict["requestId"] as? String, !requestId.isEmpty else { return nil }
+        let kind = (dict["kind"] as? String) ?? "permission"
+        let toolName = (dict["toolName"] as? String) ?? "Tool"
+        let title = dict["title"] as? String
+        let description = dict["description"] as? String
+        let blockedPath = dict["blockedPath"] as? String
+        let decisionReason = dict["decisionReason"] as? String
+        let defaultToNo = (dict["defaultToNo"] as? Bool) ?? false
+        let suppressAlwaysAllowRule = (dict["suppressAlwaysAllowRule"] as? Bool) ?? false
+        let canCancelTurn = (dict["canCancelTurn"] as? Bool) ?? false
+        let ended = (dict["ended"] as? Bool) ?? false
+        let revision = dict["revision"] as? String
+        let plan = dict["plan"] as? String
+        let sessionRule = dict["session"] as? String
+        let alwaysRule = dict["always"] as? String
+
+        let inputSummary = summarizeRequestInput(dict["input"] as? [String: Any])
+
+        let questions: [PendingQuestion] = (dict["questions"] as? [[String: Any]] ?? []).compactMap { q in
+            guard let qText = q["question"] as? String else { return nil }
+            let header = q["header"] as? String
+            let multiSelect = (q["multiSelect"] as? Bool) ?? false
+            let options: [PendingQuestionOption] = (q["options"] as? [[String: Any]] ?? []).compactMap { o in
+                guard let lbl = o["label"] as? String else { return nil }
+                return PendingQuestionOption(label: lbl, description: o["description"] as? String)
+            }
+            return PendingQuestion(question: qText, header: header, multiSelect: multiSelect, options: options)
+        }
+
+        return PendingRequestModel(
+            id: requestId,
+            requestId: requestId,
+            kind: kind,
+            toolName: toolName,
+            title: title,
+            description: description,
+            blockedPath: blockedPath,
+            decisionReason: decisionReason,
+            defaultToNo: defaultToNo,
+            suppressAlwaysAllowRule: suppressAlwaysAllowRule,
+            canCancelTurn: canCancelTurn,
+            ended: ended,
+            revision: revision,
+            plan: plan,
+            sessionRule: sessionRule,
+            alwaysRule: alwaysRule,
+            inputSummary: inputSummary,
+            questions: questions
+        )
+    }
+
+    private func summarizeRequestInput(_ input: [String: Any]?) -> String {
+        guard let input, !input.isEmpty else { return "" }
+        let priorityKeys = ["command", "cmd", "file_path", "path", "pattern", "url", "description", "query", "prompt"]
+        for k in priorityKeys {
+            if let s = input[k] as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed.count > 260 ? String(trimmed.prefix(259)) + "…" : trimmed
+                }
+            }
+        }
+        let pairs = input.keys.sorted().prefix(4).compactMap { k -> String? in
+            guard let v = input[k] else { return nil }
+            if let s = v as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : "\(k): \(t.prefix(80))"
+            }
+            if let n = v as? NSNumber {
+                return "\(k): \(n)"
+            }
+            return nil
+        }
+        let joined = pairs.joined(separator: " · ")
+        return joined.count > 260 ? String(joined.prefix(259)) + "…" : joined
+    }
+
+    private func parseSessionChanges(_ obj: [String: Any]) -> SessionChangesModel {
+        let git = (obj["git"] as? Bool) ?? false
+        let branch = obj["branch"] as? String
+        let note = obj["note"] as? String
+        let files: [ChangedFileModel] = (obj["files"] as? [[String: Any]] ?? []).compactMap { f in
+            guard let path = f["path"] as? String else { return nil }
+            let oldPath = f["oldPath"] as? String
+            let status = (f["status"] as? String) ?? "modified"
+            let added = (f["added"] as? Int) ?? 0
+            let removed = (f["removed"] as? Int) ?? 0
+            let binary = (f["binary"] as? Bool) ?? false
+            let tier = f["tier"] as? String
+            let hunks: [DiffHunkModel] = (f["hunks"] as? [[String: Any]] ?? []).map { h in
+                DiffHunkModel(
+                    oldStart: (h["oldStart"] as? Int) ?? 0,
+                    oldLines: (h["oldLines"] as? Int) ?? 0,
+                    newStart: (h["newStart"] as? Int) ?? 0,
+                    newLines: (h["newLines"] as? Int) ?? 0,
+                    lines: (h["lines"] as? [String]) ?? []
+                )
+            }
+            return ChangedFileModel(
+                path: path,
+                oldPath: oldPath,
+                status: status,
+                hunks: hunks,
+                added: added,
+                removed: removed,
+                binary: binary,
+                tier: tier
+            )
+        }
+        return SessionChangesModel(git: git, branch: branch, files: files, note: note)
+    }
+
+    private func parsePreviewStatus(_ obj: [String: Any]) -> PreviewStatusModel {
+        let enabled = (obj["enabled"] as? Bool) ?? false
+        let activePort = obj["activePort"] as? Int
+        let origin = obj["origin"] as? String
+        let ports: [DetectedPortModel] = (obj["ports"] as? [[String: Any]] ?? []).compactMap { p in
+            guard let port = p["port"] as? Int else { return nil }
+            let command = (p["command"] as? String) ?? "server"
+            let sessionTitle = p["sessionTitle"] as? String
+            return DetectedPortModel(port: port, command: command, sessionTitle: sessionTitle)
+        }
+        return PreviewStatusModel(enabled: enabled, activePort: activePort, origin: origin, ports: ports)
     }
 
     // MARK: - SSE Event Stream (`/api/events`)
@@ -627,6 +1253,10 @@ final class SuperspaceClient: @unchecked Sendable {
                     s.statusLabel = "Live · \(self.baseURL.host ?? "localhost")\(portPart)"
                     s.markDirty()
                 }
+                Task { [weak self] in
+                    await self?.performFetchStartOptions()
+                    await self?.performFetchPreviews()
+                }
 
                 try await consumeSSE(bytes: bytes) { [weak self] eventName, payload in
                     self?.handleListEvent(name: eventName, payload: payload)
@@ -656,6 +1286,11 @@ final class SuperspaceClient: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state else { return }
                 s.sessions = parsed
+                if let activeId = s.activeSessionId, let matched = parsed.first(where: { $0.id == activeId }) {
+                    if !matched.cwd.isEmpty {
+                        s.activeSessionCwd = matched.cwd
+                    }
+                }
                 if s.activeSessionId == nil || !parsed.contains(where: { $0.id == s.activeSessionId }) {
                     let preferred = parsed.first(where: { $0.status == "working" })
                         ?? parsed.first(where: { $0.status == "waiting" })
@@ -677,10 +1312,15 @@ final class SuperspaceClient: @unchecked Sendable {
                 next.append(contentsOf: upserts)
                 next.sort { $0.lastActivity > $1.lastActivity }
                 s.sessions = next
+                if let activeId = s.activeSessionId, let matched = next.first(where: { $0.id == activeId }), !matched.cwd.isEmpty {
+                    s.activeSessionCwd = matched.cwd
+                }
                 s.markDirty()
             }
         } else if name == "space" || name == "spaces" {
             Task { await self.fetchSpaceSnapshot() }
+        } else if name == "preview" {
+            fetchPreviews()
         }
     }
 
@@ -690,6 +1330,7 @@ final class SuperspaceClient: @unchecked Sendable {
         let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Untitled Session"
         let projectObj = dict["project"] as? [String: Any]
         let projectName = (projectObj?["name"] as? String) ?? "workspace"
+        let cwd = (dict["cwd"] as? String) ?? (projectObj?["path"] as? String) ?? ""
         let backend = (dict["backend"] as? String) ?? "claude"
         let status = (dict["status"] as? String) ?? "idle"
         let attention = dict["attention"] as? String
@@ -698,7 +1339,7 @@ final class SuperspaceClient: @unchecked Sendable {
         let lastActivity = (dict["lastActivity"] as? Double) ?? 0
         let pendingCount = (dict["pendingCount"] as? Int) ?? 0
         return SessionItem(
-            id: id, title: title, projectName: projectName, backend: backend,
+            id: id, title: title, projectName: projectName, cwd: cwd, backend: backend,
             status: status, attention: attention, outcome: outcome, glance: glance,
             lastActivity: lastActivity, pendingCount: pendingCount
         )
@@ -708,7 +1349,7 @@ final class SuperspaceClient: @unchecked Sendable {
 
     private func runConversationStreamLoop(sessionId: String) async {
         while !Task.isCancelled {
-            guard let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed),
+            guard let encodedId = Self.encodePathSegment(sessionId),
                   let url = URL(string: "/api/sessions/\(encodedId)/stream", relativeTo: baseURL) else { return }
 
             var req = URLRequest(url: url)
@@ -790,15 +1431,31 @@ final class SuperspaceClient: @unchecked Sendable {
             let phase = (live?["phase"] as? String) ?? "idle"
             let partialObj = live?["partial"] as? [String: Any]
             let partialText = (partialObj?["thinking"] as? Bool == true) ? nil : (partialObj?["text"] as? String)
-            let pendingCount = (live?["pending"] as? [[String: Any]])?.count ?? 0
+            let rawPending = live?["pending"] as? [[String: Any]] ?? []
+            let pendingModels = rawPending.compactMap(parsePendingRequest)
             let tools = (live?["activeTools"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+            let settingsObj = live?["settings"] as? [String: Any]
+            let permissionMode = (live?["permissionMode"] as? String) ?? (settingsObj?["permissionMode"] as? String)
+
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
+                let wasWorking = (s.livePhase == "working")
                 s.livePhase = phase
                 s.livePartialText = partialText
-                s.livePendingCount = pendingCount
+                s.pendingRequests = pendingModels
+                s.livePendingCount = pendingModels.count
                 s.activeToolNames = tools
+                if let pm = permissionMode, !pm.isEmpty {
+                    s.activePermissionMode = pm
+                }
+                // Prune draft answers for resolved requests
+                let activeReqIds = Set(pendingModels.map(\.requestId))
+                s.questionDraftAnswers = s.questionDraftAnswers.filter { activeReqIds.contains($0.key) }
                 s.markDirty()
+
+                if wasWorking && phase != "working" {
+                    self.fetchChanges(sessionId: sessionId)
+                }
             }
         }
     }

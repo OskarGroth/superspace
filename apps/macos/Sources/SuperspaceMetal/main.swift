@@ -1,0 +1,617 @@
+import AppKit
+import Metal
+import Foundation
+import Darwin
+
+// MARK: - CLI Configuration
+
+struct LaunchConfig {
+    var urlString: String =
+        ProcessInfo.processInfo.environment["SUPERSPACE_URL"]
+        ?? SuperspaceClient.readSavedDesktopTargetURL()
+        ?? "http://localhost:4317"
+    var stateDir: String? = ProcessInfo.processInfo.environment["SUPERSPACE_STATE_DIR"]
+    var pairCode: String? = nil
+    var showHud: Bool = false
+    var benchmarkMode: Bool = false
+    var captureDir: String? = nil
+    var width: CGFloat = 1360
+    var height: CGFloat = 860
+
+    static func parse(_ args: [String]) -> LaunchConfig {
+        var cfg = LaunchConfig()
+        var i = 1
+        while i < args.count {
+            let a = args[i]
+            switch a {
+            case "--url":
+                if i + 1 < args.count { cfg.urlString = args[i + 1]; i += 1 }
+            case "--state-dir":
+                if i + 1 < args.count { cfg.stateDir = args[i + 1]; i += 1 }
+            case "--pair":
+                if i + 1 < args.count { cfg.pairCode = args[i + 1]; i += 1 }
+            case "--hud":
+                cfg.showHud = true
+            case "--benchmark":
+                cfg.benchmarkMode = true
+            case "--capture-dir":
+                if i + 1 < args.count { cfg.captureDir = args[i + 1]; i += 1 }
+            case "--width":
+                if i + 1 < args.count, let v = Double(args[i + 1]) { cfg.width = CGFloat(v); i += 1 }
+            case "--height":
+                if i + 1 < args.count, let v = Double(args[i + 1]) { cfg.height = CGFloat(v); i += 1 }
+            default:
+                break
+            }
+            i += 1
+        }
+        return cfg
+    }
+}
+
+// MARK: - Application Delegate
+
+final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
+    let config: LaunchConfig
+    let launchStartTime: CFAbsoluteTime
+
+    var window: FramelessSuperspaceWindow?
+    var metalView: MetalWorkspaceView?
+    var state: WorkspaceState?
+    var client: SuperspaceClient?
+    var coldStartupMs: Double = 0
+
+    init(config: LaunchConfig, launchStartTime: CFAbsoluteTime) {
+        self.config = config
+        self.launchStartTime = launchStartTime
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMinimalMenu()
+
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            fputs("Error: No Metal GPU device available.\n", stderr)
+            NSApp.terminate(nil)
+            return
+        }
+
+        guard let hostURL = URL(string: config.urlString) else {
+            fputs("Error: Invalid URL \(config.urlString)\n", stderr)
+            NSApp.terminate(nil)
+            return
+        }
+
+        let wsState = WorkspaceState(hostURL: hostURL)
+        wsState.showHud = config.showHud
+        self.state = wsState
+
+        do {
+            let apiClient = try SuperspaceClient(baseURL: hostURL, stateDir: config.stateDir, state: wsState)
+            self.client = apiClient
+            apiClient.start(initialPairCode: config.pairCode)
+
+            let win = FramelessSuperspaceWindow(contentRect: NSRect(x: 0, y: 0, width: config.width, height: config.height))
+            let mView = try MetalWorkspaceView(frame: win.contentLayoutRect, device: device, state: wsState, client: apiClient)
+            mView.launchStartTime = launchStartTime
+            mView.autoresizingMask = [.width, .height]
+            win.contentView = mView
+
+            mView.onFirstFrame = { [weak self] ms in
+                self?.coldStartupMs = ms
+            }
+
+            if config.benchmarkMode {
+                mView.inHarnessMode = true
+                mView.suppressOverlayComposer = true
+                configureBenchmarkHarness(view: mView, state: wsState)
+            } else if let capDir = config.captureDir {
+                mView.inHarnessMode = true
+                mView.suppressOverlayComposer = true
+                configureCaptureHarness(view: mView, state: wsState, captureDir: capDir)
+            }
+
+            self.window = win
+            self.metalView = mView
+
+            // Show window cleanly; orderFrontRegardless ensures real WindowServer presentation timing in harnesses
+            win.makeKeyAndOrderFront(nil)
+            if !config.benchmarkMode && config.captureDir == nil {
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                win.orderFrontRegardless()
+            }
+        } catch {
+            fputs("Initialization error: \(error.localizedDescription)\n", stderr)
+            NSApp.terminate(nil)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        metalView?.shutdown()
+        client?.stop()
+    }
+
+    private func setupMinimalMenu() {
+        let mainMenu = NSMenu()
+
+        // App menu
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "Quit Superspace Metal", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appItem.submenu = appMenu
+
+        // Standard Edit menu so AppKit routes ⌘Z / ⇧⌘Z / ⌘X / ⌘C / ⌘V / ⌘A natively into SkyComposerTextView
+        let editItem = NSMenuItem()
+        mainMenu.addItem(editItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // MARK: - Automated 120Hz Stress Benchmark (Phase 1 OSR-Asleep + 0Hz Idle + Phase 2 On-Demand OSR Wake)
+
+    private func configureBenchmarkHarness(view: MetalWorkspaceView, state: WorkspaceState) {
+        state.showHud = false
+        // Phase 1: Strictly OSR-asleep multi-slot native stage ([.diffs, .surface])
+        state.companionSlots = [.diffs, .surface]
+        state.activeFullscreenSlotIndex = 0
+        state.sceneMode = .nativeSurface
+        if state.sessionChanges == nil {
+            state.sessionChanges = WorkspaceState.offlineSyntheticChanges
+            state.selectedDiffFilePath = WorkspaceState.offlineSyntheticChanges.files.first?.path
+        }
+
+        let totalFrames = 420
+        var finishedMotionPhase = false
+
+        view.onTick = { [weak self] v, frame in
+            guard let self, !finishedMotionPhase else { return nil }
+            let now = CACurrentMediaTime()
+
+            // Phase 1 scripted 120Hz stress sequence (OSR strictly asleep!):
+            // 0..40: multi-slot [.diffs, .surface] + thread & diff scroll
+            // 40..120: continuous pinch-out gesture -> velocity release into fullscreen over Diffs + Sky Smoke
+            // 120..200: deck fan + switch fullscreen slot to Tier-1 Surface
+            // 200..280: pinch-in back to split + scroll momentum + light/dark morph
+            // 280..420: rapid interruptible pinch reversals exercising scissored Dual-Kawase blur
+            switch frame {
+            case 20:
+                state.scrollSpring.animate(to: min(state.threadMaxScrollY, 140))
+                state.diffScrollSpring.animate(to: min(state.diffMaxScrollY, 80))
+            case 40:
+                state.expansionSpring.beginGesture(timestamp: now)
+            case 41...95:
+                state.expansionSpring.trackGesture(delta: 0.014, timestamp: now)
+            case 96:
+                _ = state.expansionSpring.endGesture()
+            case 145:
+                state.toggleDeckFan()
+            case 170:
+                state.activeFullscreenSlotIndex = 1 // Tier-1 Native Surface fullscreen
+            case 205:
+                state.setLightMode(true)
+            case 235:
+                state.setLightMode(false)
+            case 260:
+                state.expansionSpring.beginGesture(timestamp: now)
+            case 261...310:
+                state.expansionSpring.trackGesture(delta: -0.015, timestamp: now)
+            case 311:
+                _ = state.expansionSpring.endGesture()
+            case 345:
+                state.expansionSpring.animate(to: 1.0, impulseVelocity: 3.5)
+            case 362:
+                state.expansionSpring.animate(to: 0.0)
+            case 380:
+                state.expansionSpring.animate(to: 1.0)
+            default:
+                break
+            }
+
+            if frame >= totalFrames {
+                finishedMotionPhase = true
+                // Snapshot Phase 1 active-motion telemetry while Chromium OSR is strictly asleep!
+                let activeFrames = state.recentFrameIntervalsMs.sorted()
+                let activePresented = state.recentPresentedIntervalsMs.sorted()
+                let activeGpus = state.recentGpuTimesMs.sorted()
+                let memAsleep = currentProcessMemoryMB()
+                let osrAsleepDuringPhase1 = !v.renderer.osrBridge.isRunning
+
+                // Transition cleanly into calm settled split state and enable real 0Hz idle suspension
+                state.companionSlots = [.diffs, .surface]
+                state.activeFullscreenSlotIndex = 0
+                state.sceneMode = .nativeSurface
+                state.setFullscreen(false, immediate: true)
+                state.setLightMode(false, immediate: true)
+                state.skyCardsVisible = true
+                state.skyCardsSpring.snap(to: 1.0)
+                state.deckFanSpring.snap(to: 0.0)
+                state.scrollSpring.snap(to: 0.0)
+                state.artifactScrollSpring.snap(to: 0.0)
+                state.diffScrollSpring.snap(to: 0.0)
+                state.livePhase = "idle"
+                state.composerStatusNote = nil
+                state.lastActivityWallTime = CFAbsoluteTimeGetCurrent()
+                v.inHarnessMode = false
+
+                // 1.8s calm settle verification -> confirm true 0Hz idle suspension
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                    guard let self else { return }
+                    let idleSuspended = state.isDisplaySuspended && state.idleSuspensionCount > 0
+                    let idleCount = state.idleSuspensionCount
+
+                    // Phase 2: On-demand Chromium OSR wake verification (toggle `.web` on, wait up to 4s for IOSurface frames)
+                    v.inHarnessMode = true
+                    state.toggleCompanionSlot(.web)
+                    v.syncOSRLifecycle()
+                    v.requestRender()
+
+                    let phase2Start = CFAbsoluteTimeGetCurrent()
+                    func pollOSRWake() {
+                        let elapsed = CFAbsoluteTimeGetCurrent() - phase2Start
+                        let osrFrames = v.renderer.osrBridge.frameCount
+                        if osrFrames > 0 || elapsed >= 4.0 {
+                            // Toggle `.web` off and clean up
+                            state.setPrimarySlot(.surface)
+                            v.syncOSRLifecycle()
+                            self.printBenchmarkSummaryAndExit(
+                                state: state,
+                                frames: activeFrames,
+                                presented: activePresented,
+                                gpus: activeGpus,
+                                memAsleep: memAsleep,
+                                osrAsleepDuringPhase1: osrAsleepDuringPhase1,
+                                idleSuspended: idleSuspended,
+                                idleCount: idleCount,
+                                osrFramesReceived: osrFrames
+                            )
+                        } else {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                                pollOSRWake()
+                            }
+                        }
+                    }
+                    pollOSRWake()
+                }
+            }
+            return nil
+        }
+    }
+
+    private func printBenchmarkSummaryAndExit(
+        state: WorkspaceState,
+        frames: [Double],
+        presented: [Double],
+        gpus: [Double],
+        memAsleep: MemoryStatsMB,
+        osrAsleepDuringPhase1: Bool,
+        idleSuspended: Bool,
+        idleCount: Int,
+        osrFramesReceived: UInt64
+    ) {
+        func pct(_ arr: [Double], _ p: Double) -> Double {
+            guard !arr.isEmpty else { return 0 }
+            let idx = min(arr.count - 1, max(0, Int(Double(arr.count - 1) * p)))
+            return arr[idx]
+        }
+        func r2(_ v: Double) -> Double { round(v * 100) / 100 }
+
+        let avgFrame = frames.isEmpty ? 0 : frames.reduce(0, +) / Double(frames.count)
+        let avgPresented = presented.isEmpty ? 0 : presented.reduce(0, +) / Double(presented.count)
+        let avgGpu = gpus.isEmpty ? 0 : gpus.reduce(0, +) / Double(gpus.count)
+        let displayMaxHz = NSScreen.main?.maximumFramesPerSecond ?? 60
+
+        let report: [String: Any] = [
+            "device": metalView?.renderer.device.name ?? "Apple GPU",
+            "display_max_hz": displayMaxHz,
+            "backing_scale": window?.backingScaleFactor ?? 2.0,
+            "window_px": "\(Int(config.width * (window?.backingScaleFactor ?? 2.0)))x\(Int(config.height * (window?.backingScaleFactor ?? 2.0)))",
+            "samples": frames.count,
+            "presented_samples": presented.count,
+            "cold_startup_ms": r2(coldStartupMs),
+            "osr_asleep_phase1": osrAsleepDuringPhase1,
+            "osr_frames_received": osrFramesReceived,
+            "idle_suspended": idleSuspended,
+            "idle_suspension_count": idleCount,
+            "rss_mb_osr_asleep": r2(memAsleep.rssMB),
+            "frame_interval_ms": [
+                "p50": r2(pct(frames, 0.50)),
+                "p95": r2(pct(frames, 0.95)),
+                "p99": r2(pct(frames, 0.99)),
+                "avg": r2(avgFrame)
+            ],
+            "presented_interval_ms": [
+                "p50": r2(pct(presented, 0.50)),
+                "p95": r2(pct(presented, 0.95)),
+                "p99": r2(pct(presented, 0.99)),
+                "avg": r2(avgPresented)
+            ],
+            "gpu_exec_ms": [
+                "p50": r2(pct(gpus, 0.50)),
+                "p95": r2(pct(gpus, 0.95)),
+                "p99": r2(pct(gpus, 0.99)),
+                "avg": r2(avgGpu)
+            ],
+            "memory_mb": [
+                "rss_mb": r2(memAsleep.rssMB),
+                "phys_footprint_mb": r2(memAsleep.physFootprintMB)
+            ]
+        ]
+
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            print(str)
+        }
+        DispatchQueue.main.async {
+            NSApp.terminate(nil)
+        }
+    }
+
+    // MARK: - Deterministic Synthetic Retina Screenshot Capture Harness (6 Visual Proofs)
+
+    private func configureCaptureHarness(view: MetalWorkspaceView, state: WorkspaceState, captureDir: String) {
+        state.showHud = false
+        state.companionSlots = [.diffs, .terminal]
+        state.activeFullscreenSlotIndex = 0
+        state.sceneMode = .nativeSurface
+        let startWall = CFAbsoluteTimeGetCurrent()
+        var readyFrame = -1
+        var capturedCount = 0
+        var terminalSeeded = false
+        var osrStartedForShot4 = false
+        var shot4ReadyFrame = -1
+
+        view.onTick = { [weak self] v, frame in
+            guard let self else { return nil }
+            let waited = CFAbsoluteTimeGetCurrent() - startWall
+
+            // Wait cleanly for live synthetic demo data (up to 2.8s)
+            if readyFrame < 0 {
+                let hasLiveData = (state.connected && !state.sessions.isEmpty && !state.entries.isEmpty) || waited > 2.8
+                if hasLiveData {
+                    if !state.connected || state.sessions.isEmpty {
+                        state.populateOfflineFallbackIfEmpty()
+                    }
+                    if state.sessionChanges == nil || (state.sessionChanges?.files.isEmpty ?? true) {
+                        state.sessionChanges = WorkspaceState.offlineSyntheticChanges
+                        state.selectedDiffFilePath = WorkspaceState.offlineSyntheticChanges.files.first?.path
+                    }
+                    if !terminalSeeded {
+                        terminalSeeded = true
+                        // Seed crisp ANSI terminal session output so shot 1 displays an authentic interactive shell
+                        let sampleANSI =
+                            "\u{1B}[38;2;130;178;236msuper@macbook\u{1B}[0m \u{1B}[38;2;132;214;170m~/superspace\u{1B}[0m \u{1B}[90m(feat/macos-native-flagship)\u{1B}[0m\r\n" +
+                            "\u{1B}[1;36m❯\u{1B}[0m git status -sb\r\n" +
+                            "\u{1B}[32m## feat/macos-native-flagship\u{1B}[0m\r\n" +
+                            " \u{1B}[33mM\u{1B}[0m apps/macos/Sources/SuperspaceMetal/MetalRenderer.swift\r\n" +
+                            " \u{1B}[33mM\u{1B}[0m apps/macos/Sources/SuperspaceMetal/AppWindow.swift\r\n" +
+                            " \u{1B}[32mA\u{1B}[0m apps/macos/Sources/SuperspaceMetal/NativeTerminalPTY.swift\r\n" +
+                            "\r\n" +
+                            "\u{1B}[1;36m❯\u{1B}[0m ./apps/macos/build.sh\r\n" +
+                            "\u{1B}[90m[1/3]\u{1B}[0m Compiling Swift release binary...\r\n" +
+                            "\u{1B}[90m[2/3]\u{1B}[0m Precompiling Shaders.metallib via xcrun metal...\r\n" +
+                            "\u{1B}[90m[3/3]\u{1B}[0m Building iosurface_sender.node...\r\n" +
+                            "\u{1B}[32m✓ Build complete (0 warnings · 120Hz Metal ready)\u{1B}[0m\r\n" +
+                            "\r\n" +
+                            "\u{1B}[1;36m❯\u{1B}[0m "
+                        v.renderer.terminalPTY.feedRemoteOutput(Data(sampleANSI.utf8))
+                        state.terminalFocused = true
+                    }
+                    readyFrame = frame
+                }
+                return nil
+            }
+
+            let rel = frame - readyFrame
+
+            // 1. Split multi-slot: Markdown Chat + Syntax-Highlighted Diffs + Native GPU Terminal PTY
+            if rel == 8 {
+                state.setLightMode(false, immediate: true)
+                state.setFullscreen(false, immediate: true)
+                state.companionSlots = [.diffs, .terminal]
+                state.activeFullscreenSlotIndex = 0
+                state.terminalFocused = true
+                state.elapsedTime = 4.2
+                capturedCount += 1
+                return "\(captureDir)/01-multislot-diffs-terminal.png"
+            }
+
+            // Prepare shot 2: Select live `Archive old orders` `needs-you` demo session!
+            if rel == 12 {
+                state.terminalFocused = false
+                state.companionSlots = [.diffs]
+                state.activeFullscreenSlotIndex = 0
+                let approvalSession = state.sessions.first(where: { $0.title.localizedCaseInsensitiveContains("Archive old orders") })
+                    ?? state.sessions.first(where: { $0.pendingCount > 0 || $0.status == "waiting" })
+                if let approvalSession {
+                    self.client?.selectSession(approvalSession.id)
+                }
+                return nil
+            }
+
+            // 2. Floating Liquid Glass Approval Card over live `Archive old orders` demo session
+            if rel == 30 {
+                // Ensure a realistic pending approval card is visible if demo host session hasn't streamed it yet
+                if state.pendingRequests.isEmpty {
+                    state.pendingRequests = [
+                        PendingRequestModel(
+                            requestId: "capture-req-archive",
+                            kind: "permission",
+                            toolName: "Bash",
+                            title: "Archive orders older than 2024",
+                            description: "Runs the database archival script with explicit review.",
+                            blockedPath: nil,
+                            decisionReason: "Shell execution requires explicit approval",
+                            defaultToNo: true,
+                            suppressAlwaysAllowRule: true,
+                            canCancelTurn: true,
+                            ended: false,
+                            revision: "cap-rev-1",
+                            plan: nil,
+                            sessionRule: nil,
+                            alwaysRule: nil,
+                            inputSummary: "node scripts/archive-orders.mjs --before 2024-01-01 --apply",
+                            questions: []
+                        )
+                    ]
+                    state.livePendingCount = 1
+                }
+                if state.sessionChanges == nil || (state.sessionChanges?.files.isEmpty ?? true) {
+                    state.sessionChanges = WorkspaceState.offlineSyntheticChanges
+                    state.selectedDiffFilePath = WorkspaceState.offlineSyntheticChanges.files.first?.path
+                }
+                state.setLightMode(false, immediate: true)
+                state.setFullscreen(false, immediate: true)
+                state.elapsedTime = 4.8
+                capturedCount += 1
+                return "\(captureDir)/02-approval-liquid-glass.png"
+            }
+
+            // Prepare shot 3: Switch back to a clean session + Tier-1 Native Surface with all blocks
+            if rel == 34 {
+                state.pendingRequests = []
+                state.livePendingCount = 0
+                if let cleanSession = state.sessions.first(where: { $0.pendingCount == 0 && !$0.title.localizedCaseInsensitiveContains("Archive old orders") }) {
+                    self.client?.selectSession(cleanSession.id)
+                }
+                state.companionSlots = [.surface]
+                state.activeFullscreenSlotIndex = 0
+                state.sceneMode = .nativeSurface
+                state.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                if !state.spaceArtifacts.contains(where: { $0.id == WorkspaceState.defaultNativeSurface.id }) {
+                    state.spaceArtifacts.insert(WorkspaceState.defaultNativeSurface, at: 0)
+                }
+                return nil
+            }
+
+            // 3. Tier-1 Declarative Native Surface (metrics, bars, compare, steps, code, actions)
+            if rel == 48 {
+                state.setLightMode(false, immediate: true)
+                state.setFullscreen(false, immediate: true)
+                state.companionSlots = [.surface]
+                state.activeFullscreenSlotIndex = 0
+                state.sceneMode = .nativeSurface
+                state.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                state.elapsedTime = 5.4
+                capturedCount += 1
+                return "\(captureDir)/03-native-tier1-surface.png"
+            }
+
+            // Prepare shot 4: On-demand Chromium OSR live web artifact in fullscreen under Sky Smoke glass!
+            if rel == 52 && !osrStartedForShot4 {
+                osrStartedForShot4 = true
+                state.companionSlots = [.web]
+                state.activeFullscreenSlotIndex = 0
+                state.sceneMode = .webOSR
+                state.setLightMode(false, immediate: true)
+                state.setFullscreen(true, immediate: true)
+                state.skyCardsVisible = true
+                state.skyCardsSpring.snap(to: 1.0)
+                state.deckFanSpring.snap(to: 0.0)
+                v.syncOSRLifecycle()
+                v.renderer.osrBridge.updateViewportSize(
+                    widthPt: Int(v.bounds.width.rounded()),
+                    heightPt: Int(v.bounds.height.rounded()),
+                    immediate: true
+                )
+                return nil
+            }
+
+            // Wait dynamically for live Chromium IOSurface frame before snapping shot 4 (up to 4s)
+            if osrStartedForShot4 && shot4ReadyFrame < 0 {
+                if v.renderer.osrBridge.frameCount >= 2 || (rel > 52 && waited > 8.5) {
+                    shot4ReadyFrame = frame
+                }
+                return nil
+            }
+
+            if shot4ReadyFrame > 0 {
+                let post = frame - shot4ReadyFrame
+                switch post {
+                case 8:
+                    // 4. Fullscreen Live Chromium IOSurface Web Artifact under Sky Smoke glass
+                    state.setLightMode(false, immediate: true)
+                    state.setFullscreen(true, immediate: true)
+                    state.skyCardsVisible = true
+                    state.skyCardsSpring.snap(to: 1.0)
+                    state.deckFanSpring.snap(to: 0.0)
+                    state.companionSlots = [.web]
+                    state.activeFullscreenSlotIndex = 0
+                    state.sceneMode = .webOSR
+                    state.elapsedTime = 6.2
+                    capturedCount += 1
+                    return "\(captureDir)/04-fullscreen-sky-web-osr.png"
+
+                case 16:
+                    // 5. 120Hz Mid-Morph Expansion (t = 0.52) over Diffs with Z-layered Sky Overlay
+                    if state.sessionChanges == nil || (state.sessionChanges?.files.isEmpty ?? true) {
+                        state.sessionChanges = WorkspaceState.offlineSyntheticChanges
+                        state.selectedDiffFilePath = WorkspaceState.offlineSyntheticChanges.files.first?.path
+                    }
+                    state.setLightMode(false, immediate: true)
+                    state.companionSlots = [.diffs]
+                    state.activeFullscreenSlotIndex = 0
+                    state.sceneMode = .nativeSurface
+                    state.expansionSpring.snap(to: 0.52)
+                    state.skyCardsVisible = true
+                    state.skyCardsSpring.snap(to: 1.0)
+                    state.deckFanSpring.snap(to: 0.0)
+                    state.elapsedTime = 6.8
+                    v.syncOSRLifecycle()
+                    capturedCount += 1
+                    return "\(captureDir)/05-mid-morph-diffs.png"
+
+                case 24:
+                    // 6. Light Nordic Daylight Parity (Split Chat + Tier-1 Native Surface)
+                    state.setLightMode(true, immediate: true)
+                    state.setFullscreen(false, immediate: true)
+                    state.companionSlots = [.diffs, .surface]
+                    state.activeFullscreenSlotIndex = 0
+                    state.sceneMode = .nativeSurface
+                    state.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                    state.elapsedTime = 7.4
+                    capturedCount += 1
+                    return "\(captureDir)/06-split-light-parity.png"
+
+                case 30:
+                    print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.renderer.osrBridge.frameCount))")
+                    DispatchQueue.main.async {
+                        NSApp.terminate(nil)
+                    }
+                    return nil
+
+                default:
+                    return nil
+                }
+            }
+
+            return nil
+        }
+    }
+}
+
+// MARK: - Process Entry
+
+signal(SIGPIPE, SIG_IGN)
+let launchStart = CFAbsoluteTimeGetCurrent()
+let config = LaunchConfig.parse(CommandLine.arguments)
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+let delegate = SuperspaceMetalAppDelegate(config: config, launchStartTime: launchStart)
+app.delegate = delegate
+app.run()
