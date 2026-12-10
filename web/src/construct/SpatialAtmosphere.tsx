@@ -1,7 +1,7 @@
 // visionOS Living Spatial Atmosphere Backdrop (WebGL2 + Canvas2D fallback).
 // Renders a dreamlike, Apple-quiet volumetric silk-aurora behind floating frosted glass windows.
 // Runs at 0.5x CSS resolution (DPR capped at 1.5) for ultra-low GPU overhead, smoothly lerps
-// mood palettes, Space parallax, depth zoom, recessed dimming, and subtle pointer drift, and
+// mood palettes, Space parallax, depth zoom, and recessed dimming, and
 // honors prefers-reduced-motion + document visibility cleanly.
 
 import { createEffect, onSettled, untrack } from 'solid-js';
@@ -264,7 +264,6 @@ uniform vec3 u_secondary;
 uniform vec3 u_accent;
 uniform float u_spaceOffset;
 uniform float u_zoom;
-uniform vec2 u_pointer;
 uniform float u_recessed;
 uniform float u_lightMode;
 uniform float u_pulse;
@@ -364,10 +363,9 @@ void main() {
   vec2 uv = frag / max(u_resolution, vec2(1.0));
   float aspect = u_resolution.x / max(u_resolution.y, 1.0);
 
-  // Centered, aspect-aware spatial coordinate with depth zoom, Space parallax & subtle gaze drift
+  // Centered, aspect-aware spatial coordinate with depth zoom & Space parallax
   vec2 p = (uv - 0.5) * vec2(aspect, 1.0) * u_zoom;
   p.x += u_spaceOffset * 0.22;
-  p += u_pointer * 0.032;
 
   float t = u_time;
 
@@ -383,8 +381,8 @@ void main() {
   vec3 normal = normalize(vec3((hC - hX) / eps * 0.58, (hC - hY) / eps * 0.58, 1.0));
 
   // Dual cinematic 3D lights: cool zenith key + warm grazing rim light
-  vec3 keyDir = normalize(vec3(-0.48 + u_pointer.x * 0.22, 0.56 + u_pointer.y * 0.15, 0.68));
-  vec3 rimDir = normalize(vec3(0.62 - u_pointer.x * 0.18, -0.44, 0.42));
+  vec3 keyDir = normalize(vec3(-0.48, 0.56, 0.68));
+  vec3 rimDir = normalize(vec3(0.62, -0.44, 0.42));
   vec3 viewDir = normalize(vec3(-p.x * 0.22, -p.y * 0.22, 1.0));
 
   float diffKey = max(dot(normal, keyDir), 0.0);
@@ -413,13 +411,13 @@ void main() {
   float glassRibbon = (1.0 - smoothstep(0.6, 2.6, ribbonLine)) * (0.35 + 0.65 * fresnel);
 
   // Crisp 3-plane Z-depth micro-starlight & bokeh specks (far sharp points + mid soft orbs)
-  vec2 pFar = p + u_pointer * 0.024 + vec2(u_spaceOffset * 0.08, 0.0);
-  vec2 pMid = p + u_pointer * 0.072 + vec2(u_spaceOffset * 0.20, 0.0);
+  vec2 pFar = p + vec2(u_spaceOffset * 0.08, 0.0);
+  vec2 pMid = p + vec2(u_spaceOffset * 0.20, 0.0);
   vec2 bokehFar = bokehPlane(pFar, 8.2, t, vec2(0.015, -0.045), 0.56, 0.018, 0.042, 0.42, 0.0);
   vec2 bokehMid = bokehPlane(pMid, 3.9, t, vec2(0.026, -0.075), 0.62, 0.045, 0.095, 0.28, 0.18);
 
   // Horizon & zenith atmospheric depth gradients
-  vec2 horizonCenter = vec2(u_pointer.x * 0.08, -0.36 + u_pointer.y * 0.04);
+  vec2 horizonCenter = vec2(0.0, -0.36);
   float horizonDist = length((uv - 0.5 - horizonCenter) * vec2(aspect * 0.62, 1.08));
   float breath = 1.0 + u_pulse * (0.12 * sin(t * 1.6) + 0.10);
   float horizonGlow = exp(-horizonDist * horizonDist * 2.3) * breath;
@@ -444,7 +442,7 @@ void main() {
   float silk3 = exp(-pow(abs(qSilk.y - (sin(qSilk.x * 2.65 + t * 0.46 + warpA.x * 2.1) * 0.16 - 0.17)), 2.0) * 9.5) * smoothstep(0.24, 0.88, warpA.y);
 
   // Dedicated 3D perspective volumetric light shafts (fanning down from upper-left zenith source)
-  vec2 shaftSrc = vec2(0.16 + u_pointer.x * 0.07 - u_spaceOffset * 0.04, 1.34 + u_pointer.y * 0.04);
+  vec2 shaftSrc = vec2(0.16 - u_spaceOffset * 0.04, 1.34);
   vec2 toFrag = (uv - shaftSrc) * vec2(aspect, 1.0);
   float rayLen = length(toFrag);
   float rayAngle = atan(toFrag.x, -toFrag.y);
@@ -457,7 +455,7 @@ void main() {
   float rayMist = 0.62 + 0.38 * fbm(vec2(rayAngle * 4.2 + t * 0.04, rayLen * 1.4 - t * 0.08));
   float shaftPrimary = (rayBroad * 0.68 + rayFine * 0.52) * fanMask * depthAtten * rayMist;
   // Secondary counter-shaft grazing from upper-right for true architectural 3D volume
-  vec2 shaftSrc2 = vec2(0.88 - u_pointer.x * 0.05, 1.28);
+  vec2 shaftSrc2 = vec2(0.88, 1.28);
   vec2 toFrag2 = (uv - shaftSrc2) * vec2(aspect, 1.0);
   float rayAngle2 = atan(toFrag2.x, -toFrag2.y);
   float fanArg2 = (rayAngle2 + 0.34) * 1.9;
@@ -467,16 +465,16 @@ void main() {
     * smoothstep(0.0, 0.9, uv.y + 0.15);
 
   // Dedicated 4-plane Z-depth optical f/1.4 bokeh planes for Depth style (clearly distinct & crisp!)
-  vec2 pDepthMid = p + u_pointer * 0.085 + vec2(u_spaceOffset * 0.24, 0.0);
-  vec2 pDepthNear = p + u_pointer * 0.145 + vec2(u_spaceOffset * 0.38, 0.0);
-  vec2 pDepthHero = p + u_pointer * 0.21 + vec2(u_spaceOffset * 0.52, 0.0);
+  vec2 pDepthMid = p + vec2(u_spaceOffset * 0.24, 0.0);
+  vec2 pDepthNear = p + vec2(u_spaceOffset * 0.38, 0.0);
+  vec2 pDepthHero = p + vec2(u_spaceOffset * 0.52, 0.0);
   vec2 depthBokehMid  = bokehPlane(pDepthMid,  4.4, t, vec2(0.022, -0.062), 0.44, 0.055, 0.115, 0.58, 0.42);
   vec2 depthBokehNear = bokehPlane(pDepthNear, 2.35, t, vec2(0.036, -0.095), 0.52, 0.095, 0.175, 0.42, 0.48);
   vec2 depthBokehHero = bokehPlane(pDepthHero, 1.25, t, vec2(0.048, -0.120), 0.62, 0.140, 0.215, 0.22, 0.34);
   // Bokeh orbs catch extra specular luminosity as they drift through the volumetric light shafts
   float shaftBoost = 1.0 + (shaftPrimary * 0.85 + shaftSecondary * 0.45);
 
-  float zenithDist = length((uv - vec2(0.28 - u_pointer.x * 0.05, 0.92)) * vec2(aspect * 0.55, 1.12));
+  float zenithDist = length((uv - vec2(0.28, 0.92)) * vec2(aspect * 0.55, 1.12));
   float zenithGlow = exp(-zenithDist * zenithDist * 2.1);
 
   // Dark mode composition
@@ -572,7 +570,6 @@ interface GlResources {
   uAccent: WebGLUniformLocation | null;
   uSpaceOffset: WebGLUniformLocation | null;
   uZoom: WebGLUniformLocation | null;
-  uPointer: WebGLUniformLocation | null;
   uRecessed: WebGLUniformLocation | null;
   uLightMode: WebGLUniformLocation | null;
   uPulse: WebGLUniformLocation | null;
@@ -587,8 +584,6 @@ interface SmoothedState {
   speed: number;
   spaceOffset: number;
   zoom: number;
-  pointerX: number;
-  pointerY: number;
   recessed: number;
   lightMode: number;
   pulse: number;
@@ -677,7 +672,6 @@ function initWebGL2(canvas: HTMLCanvasElement): GlResources | null {
     uAccent: gl.getUniformLocation(program, 'u_accent'),
     uSpaceOffset: gl.getUniformLocation(program, 'u_spaceOffset'),
     uZoom: gl.getUniformLocation(program, 'u_zoom'),
-    uPointer: gl.getUniformLocation(program, 'u_pointer'),
     uRecessed: gl.getUniformLocation(program, 'u_recessed'),
     uLightMode: gl.getUniformLocation(program, 'u_lightMode'),
     uPulse: gl.getUniformLocation(program, 'u_pulse'),
@@ -721,8 +715,7 @@ function drawCanvas2DFallback(
   ctx.fillStyle = toCssRgba(state.bg, 1);
   ctx.fillRect(0, 0, w, h);
 
-  const shiftX = (state.spaceOffset * 0.04 + state.pointerX * 0.025) * w;
-  const shiftY = state.pointerY * 0.025 * h;
+  const shiftX = state.spaceOffset * 0.04 * w;
   const zoomScale = 1 / Math.max(state.zoom, 0.5);
   const dim = 1 - state.recessed * 0.3;
   const breath = 1 + state.pulse * (0.12 * Math.sin(phase * 1.6) + 0.08);
@@ -730,7 +723,7 @@ function drawCanvas2DFallback(
 
   // Primary atmospheric veil
   const x1 = w * (0.34 + 0.06 * Math.sin(phase * 0.32)) - shiftX;
-  const y1 = h * (0.36 + 0.05 * Math.cos(phase * 0.25)) - shiftY;
+  const y1 = h * (0.36 + 0.05 * Math.cos(phase * 0.25));
   const g1 = ctx.createRadialGradient(x1, y1, 0, x1, y1, baseR);
   g1.addColorStop(0, toCssRgba(state.primary, 0.44 * dim));
   g1.addColorStop(1, toCssRgba(state.primary, 0));
@@ -739,7 +732,7 @@ function drawCanvas2DFallback(
 
   // Secondary sweeping silk ribbon glow
   const x2 = w * (0.68 + 0.07 * Math.cos(phase * 0.28)) - shiftX * 1.25;
-  const y2 = h * (0.58 + 0.05 * Math.sin(phase * 0.34)) - shiftY * 1.1;
+  const y2 = h * (0.58 + 0.05 * Math.sin(phase * 0.34));
   const g2 = ctx.createRadialGradient(x2, y2, 0, x2, y2, baseR * 0.88);
   g2.addColorStop(0, toCssRgba(state.secondary, 0.38 * dim));
   g2.addColorStop(1, toCssRgba(state.secondary, 0));
@@ -748,7 +741,7 @@ function drawCanvas2DFallback(
 
   // Horizon luminosity halo & accent sheen
   const x3 = w * 0.5 - shiftX * 0.75;
-  const y3 = h * 0.82 - shiftY * 0.6;
+  const y3 = h * 0.82;
   const g3 = ctx.createRadialGradient(x3, y3, 0, x3, y3, baseR * 0.72 * breath);
   g3.addColorStop(0, toCssRgba(state.accent, (0.24 + 0.1 * state.pulse) * dim));
   g3.addColorStop(1, toCssRgba(state.accent, 0));
@@ -781,7 +774,7 @@ function drawCanvas2DFallback(
     for (let i = 0; i < bokehSeeds.length; i++) {
       const [sx, sy, sr] = bokehSeeds[i]!;
       const ox = w * sx + Math.sin(phase * 0.4 + i * 1.7) * 14 - shiftX * (0.6 + (i % 3) * 0.35);
-      const oy = h * sy + Math.cos(phase * 0.32 + i * 2.1) * 10 - shiftY;
+      const oy = h * sy + Math.cos(phase * 0.32 + i * 2.1) * 10;
       const r = sr * (Math.min(w, h) / 720);
       const bg = ctx.createRadialGradient(ox, oy, r * 0.2, ox, oy, r);
       const ba = (state.lightMode > 0.5 ? 0.38 : 0.28) * depthAmt * dim;
@@ -810,8 +803,6 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
     speed: initialPalette.speed,
     spaceOffset: 0,
     zoom: DEPTH_ZOOM.workbench,
-    pointerX: 0,
-    pointerY: 0,
     recessed: 0,
     lightMode: 0,
     pulse: 0,
@@ -907,8 +898,6 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
       speed: target.speed,
       spaceOffset: target.spaceOffset,
       zoom: target.zoom,
-      pointerX: 0,
-      pointerY: 0,
       recessed: target.recessed,
       lightMode: target.lightMode,
       pulse: target.pulse,
@@ -983,7 +972,6 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
         gl.uniform3f(glRes.uAccent, current.accent[0], current.accent[1], current.accent[2]);
         gl.uniform1f(glRes.uSpaceOffset, current.spaceOffset);
         gl.uniform1f(glRes.uZoom, current.zoom);
-        gl.uniform2f(glRes.uPointer, current.pointerX, current.pointerY);
         gl.uniform1f(glRes.uRecessed, current.recessed);
         gl.uniform1f(glRes.uLightMode, current.lightMode);
         gl.uniform1f(glRes.uPulse, current.pulse);
@@ -1031,8 +1019,6 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
       current.recessed = lerpNum(current.recessed, target.recessed, paletteAlpha);
       current.zoom = lerpNum(current.zoom, target.zoom, spatialAlpha);
       current.spaceOffset = lerpNum(current.spaceOffset, target.spaceOffset, spatialAlpha);
-      current.pointerX = lerpNum(current.pointerX, target.pointerX, spatialAlpha);
-      current.pointerY = lerpNum(current.pointerY, target.pointerY, spatialAlpha);
 
       phase += dt * current.speed;
       renderFrame();
@@ -1123,14 +1109,7 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
         ? window.matchMedia('(prefers-color-scheme: light)')
         : null;
 
-    const onPointerMove = (e: PointerEvent) => {
-      if (activeStyle === 'solid' || reducedMotion || window.innerWidth <= 0 || window.innerHeight <= 0) return;
-      target.pointerX = (e.clientX / window.innerWidth - 0.5) * 2;
-      target.pointerY = (0.5 - e.clientY / window.innerHeight) * 2;
-    };
-
     window.addEventListener('resize', onResize, { passive: true });
-    window.addEventListener('pointermove', onPointerMove, { passive: true });
     document.addEventListener('visibilitychange', onVisibilityChange);
     reducedMq?.addEventListener('change', onReducedMotionChange);
     colorSchemeMq?.addEventListener('change', syncDocumentTheme);
@@ -1144,7 +1123,6 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
       triggerStaticRedraw = undefined;
       stopLoop();
       window.removeEventListener('resize', onResize);
-      window.removeEventListener('pointermove', onPointerMove);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       reducedMq?.removeEventListener('change', onReducedMotionChange);
       colorSchemeMq?.removeEventListener('change', syncDocumentTheme);

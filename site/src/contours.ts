@@ -16,7 +16,6 @@ precision mediump float;
 varying vec2 vUv;
 uniform float uTime;
 uniform vec2 uRes;
-uniform vec2 uPointer;
 
 vec2 hash2(vec2 p) {
   p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
@@ -55,7 +54,7 @@ float heightAt(vec2 p, float t) {
 
 void main() {
   vec2 aspect = vec2(uRes.x / max(uRes.y, 1.0), 1.0);
-  vec2 p = (vUv - 0.5) * aspect * 2.1 + uPointer * 0.09;
+  vec2 p = (vUv - 0.5) * aspect * 2.1;
   float t = uTime;
 
   float h = heightAt(p, t);
@@ -125,15 +124,10 @@ export function mountContoursHero(canvas: HTMLCanvasElement): () => void {
   const aPos = gl.getAttribLocation(prog, 'aPos');
   const uTime = gl.getUniformLocation(prog, 'uTime');
   const uRes = gl.getUniformLocation(prog, 'uRes');
-  const uPointer = gl.getUniformLocation(prog, 'uPointer');
 
   const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
   let raf = 0;
   let visible = true;
-  let pointerX = 0;
-  let pointerY = 0;
-  let targetX = 0;
-  let targetY = 0;
   const start = performance.now();
 
   const resize = () => {
@@ -150,15 +144,12 @@ export function mountContoursHero(canvas: HTMLCanvasElement): () => void {
 
   const draw = (now: number) => {
     resize();
-    pointerX += (targetX - pointerX) * 0.04;
-    pointerY += (targetY - pointerY) * 0.04;
     gl.useProgram(prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.enableVertexAttribArray(aPos);
     gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
     gl.uniform1f(uTime, reduced ? 4.2 : (now - start) * 0.001);
     gl.uniform2f(uRes, canvas.width, canvas.height);
-    gl.uniform2f(uPointer, pointerX, pointerY);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
@@ -169,11 +160,6 @@ export function mountContoursHero(canvas: HTMLCanvasElement): () => void {
     }
     draw(now);
     if (!reduced) raf = requestAnimationFrame(loop);
-  };
-
-  const onPointer = (e: PointerEvent) => {
-    targetX = (e.clientX / Math.max(window.innerWidth, 1) - 0.5) * 2;
-    targetY = -(e.clientY / Math.max(window.innerHeight, 1) - 0.5) * 2;
   };
 
   const io = new IntersectionObserver(
@@ -189,7 +175,6 @@ export function mountContoursHero(canvas: HTMLCanvasElement): () => void {
     if (!document.hidden && visible && !raf && !reduced) raf = requestAnimationFrame(loop);
   };
 
-  window.addEventListener('pointermove', onPointer, { passive: true });
   window.addEventListener('resize', resize, { passive: true });
   document.addEventListener('visibilitychange', onVis);
 
@@ -199,7 +184,6 @@ export function mountContoursHero(canvas: HTMLCanvasElement): () => void {
   return () => {
     if (raf) cancelAnimationFrame(raf);
     io.disconnect();
-    window.removeEventListener('pointermove', onPointer);
     window.removeEventListener('resize', resize);
     document.removeEventListener('visibilitychange', onVis);
   };
