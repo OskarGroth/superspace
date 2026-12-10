@@ -1043,7 +1043,6 @@ export function OrbitalStage(props: OrbitalStageProps) {
       <Show when={railVisible()}>
         <aside class="orbital-rail" aria-label="Sidebar">
           <div class="orbital-rail-head">
-            <span class="orbital-rail-space-name">Superspace</span>
             <div class="orbital-rail-head-actions">
               <button
                 type="button"
