@@ -55,6 +55,11 @@ export interface SkyTurnSummary {
 
 const MAX_TOOL_CHIPS = 3;
 const IGNORED_META_TOOLS = new Set(['TodoWrite', 'update_steps', 'update_focus']);
+const IMMERSIVE_CTX_PREFIX_RE = /^\[Viewing [^\n]+\]\n\n/;
+
+export function stripImmersiveContextPrefix(text: string): string {
+  return text.replace(IMMERSIVE_CTX_PREFIX_RE, '').trim();
+}
 
 export const immersiveStore = new Store<ImmersiveState>({
   slot: undefined,
@@ -122,7 +127,7 @@ export function extractLatestSkyTurn(entries: readonly Entry[], live: LiveState 
 
     for (const e of turn) {
       if (e.kind === 'user' && e.text.trim()) {
-        promptText = e.text.trim();
+        promptText = stripImmersiveContextPrefix(e.text.trim());
       } else if (e.kind === 'assistant' && e.text.trim()) {
         lastAssistant = e.text.trim();
       } else if (e.kind === 'tool-use' && !IGNORED_META_TOOLS.has(e.name)) {

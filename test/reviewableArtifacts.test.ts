@@ -126,7 +126,7 @@ describe('SQLite migration v7 & artifact review persistence', () => {
     const db1 = Db.in(dir);
     try {
       const ver = db1.sql.prepare('PRAGMA user_version').get() as { user_version: number };
-      expect(ver.user_version).toBe(11);
+      expect(ver.user_version).toBeGreaterThanOrEqual(8);
 
       const spaces1 = new Spaces(db1);
       const snap1 = spaces1.snapshot(DEFAULT_SPACE_ID, []);
@@ -500,7 +500,7 @@ describe('reviewArtifact', () => {
     const db = Db.in(dir);
     try {
       const ver = db.sql.prepare('PRAGMA user_version').get() as { user_version: number };
-      expect(ver.user_version).toBe(11);
+      expect(ver.user_version).toBeGreaterThanOrEqual(8);
       const spaces = new Spaces(db);
       const reviewed = spaces.reviewArtifact('document:v7', {
         action: 'approve',

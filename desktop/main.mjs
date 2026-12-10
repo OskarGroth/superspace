@@ -919,6 +919,30 @@ ipcMain.handle('superspace:sample-backdrop-luminance', async (event, rect) => {
   }
 });
 
+// On-demand viewport snapshot for Immersive Mode visual feedback ("See view" opt-in pill).
+// Strictly gated to the trusted main frame and downscaled to a compact JPEG for multimodal model input.
+ipcMain.handle('superspace:capture-viewport-image', async (event) => {
+  if (!isTrustedMainFrame(event) || !mainWindow || mainWindow.isDestroyed()) return null;
+  try {
+    const img = await mainWindow.webContents.capturePage();
+    if (img.isEmpty()) return null;
+    const size = img.getSize();
+    const scaled =
+      size.width > 1280
+        ? img.resize({ width: 1280, quality: 'good' })
+        : img;
+    const jpeg = scaled.toJPEG(82);
+    if (!jpeg || jpeg.length === 0) return null;
+    return {
+      name: 'immersive-view.jpg',
+      type: 'image/jpeg',
+      data: jpeg.toString('base64'),
+    };
+  } catch {
+    return null;
+  }
+});
+
 app.on('second-instance', () => {
   showAndFocusWindow();
 });

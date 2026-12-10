@@ -1139,4 +1139,89 @@ describe('Messaging + WorkspaceStore — 1-call stage materialization, pin prote
       db.close();
     }
   });
+
+  it('supports list_artifacts, read_artifact, surgical cross-session patch_artifact, and non-destructive revision restore', async () => {
+    const db = Db.in(makeTempDir('superspace-patch-'));
+    const spaces = new Spaces(db);
+    const driver = new FakeDriver();
+    driver.addSession('sess-creator');
+    driver.addSession('sess-editor');
+    const messaging = new Messaging(driver as unknown as Driver, {
+      db,
+      presentArtifact: (caller, key, opts) => spaces.presentFromAgent(caller, key, opts),
+      listArtifacts: (space) => spaces.listSpaceArtifacts(space),
+      readArtifact: (artifactId, opts) => spaces.readArtifactById(artifactId, opts),
+      patchArtifact: (caller, key, opts) => spaces.patchFromAgent(caller, key, opts),
+    });
+    await messaging.load();
+    messaging.start();
+    try {
+      // Creator makes a visual artifact.
+      const created = await driver.invokeTool('sess-creator', 'art-create-1', 'present_artifact', {
+        kind: 'visual',
+        title: 'Demo Card',
+        content: '<div class="card"><h1>Hello</h1><p>Alpha</p><p>Alpha</p></div>',
+        interactive: true,
+      });
+      assert.equal(created.error, undefined);
+      const idMatch = created.text.match(/\((visual:[^,)]+)/);
+      assert.ok(idMatch?.[1]);
+      const artId = idMatch[1];
+
+      // Another session lists & reads it cleanly.
+      const listed = await driver.invokeTool('sess-editor', 'art-list-1', 'list_artifacts', {});
+      assert.equal(listed.error, undefined);
+      const listJson = JSON.parse(listed.text) as { artifacts: Array<{ id: string; title: string; revision: number }> };
+      assert.ok(listJson.artifacts.some((a) => a.id === artId && a.title === 'Demo Card' && a.revision === 1));
+
+      const readRes = await driver.invokeTool('sess-editor', 'art-read-1', 'read_artifact', { id: artId });
+      assert.equal(readRes.error, undefined);
+      const readJson = JSON.parse(readRes.text) as { id: string; content: string; revision: number };
+      assert.equal(readJson.id, artId);
+      assert.match(readJson.content, /<h1>Hello<\/h1>/);
+
+      // Ambiguous edit without replaceAll fails cleanly without mutating.
+      const ambiguous = await driver.invokeTool('sess-editor', 'art-patch-ambig', 'patch_artifact', {
+        id: artId,
+        edits: [{ old: '<p>Alpha</p>', new: '<p>Beta</p>' }],
+      });
+      assert.equal(ambiguous.error, true);
+      assert.match(ambiguous.text, /matched multiple places/i);
+
+      // Surgical cross-session patch succeeds and snapshots rev 1.
+      const patched = await driver.invokeTool('sess-editor', 'art-patch-1', 'patch_artifact', {
+        id: artId,
+        edits: [
+          { old: '<h1>Hello</h1>', new: '<h1>Updated</h1>' },
+          { old: '<p>Alpha</p>', new: '<p>Beta</p>', replaceAll: true },
+        ],
+      });
+      assert.equal(patched.error, undefined);
+      assert.match(patched.text, /rev 2/);
+
+      // Replay with same callKey is a no-op and does not bump revision.
+      const replayed = await driver.invokeTool('sess-editor', 'art-patch-1', 'patch_artifact', {
+        id: artId,
+        edits: [{ old: '<h1>Hello</h1>', new: '<h1>Updated</h1>' }],
+      });
+      assert.equal(replayed.error, undefined);
+      const afterPatch = spaces.readArtifactById(artId);
+      assert.equal(afterPatch.revision, 2);
+      assert.equal(afterPatch.content, '<div class="card"><h1>Updated</h1><p>Beta</p><p>Beta</p></div>');
+      assert.deepEqual(afterPatch.previousRevisions, [1]);
+
+      // Restoring rev 1 restores original HTML and snapshots rev 2 so Undo is itself reversible.
+      const restored = spaces.restoreArtifactRevision(DEFAULT_SPACE_ID, artId, 1);
+      assert.equal(restored.artifact.revision, 3);
+      assert.equal(restored.artifact.content, '<div class="card"><h1>Hello</h1><p>Alpha</p><p>Alpha</p></div>');
+      const revs = spaces.listArtifactRevisions(DEFAULT_SPACE_ID, artId);
+      assert.deepEqual(
+        revs.map((r) => r.revision),
+        [2, 1],
+      );
+    } finally {
+      messaging.close();
+      db.close();
+    }
+  });
 });

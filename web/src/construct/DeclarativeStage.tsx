@@ -13,6 +13,7 @@ import type {
   WorkspaceSlotKind,
   WorkspaceSpec,
 } from '../../../shared/types.ts';
+import { post } from '../api.ts';
 import { Changes } from '../Changes.tsx';
 import { Conversation } from '../Conversation.tsx';
 import {
@@ -28,10 +29,9 @@ import {
   GlobeIcon,
   LayersIcon,
   ListIcon,
-  MaximizeIcon,
   MinimizeIcon,
-  PinIcon,
   SparklesIcon,
+  UndoIcon,
   XIcon,
 } from './icons.tsx';
 import { MissionBoard } from './MissionBoard.tsx';
@@ -226,11 +226,91 @@ function SlotEmpty(props: { title: string; detail: string }) {
 export function DeclarativeStage(props: DeclarativeStageProps) {
   const [dragging, setDragging] = createSignal(false);
   const [dragRatio, setDragRatio] = createSignal<number | undefined>(undefined);
+  const [pinchSlotId, setPinchSlotId] = createSignal<string | undefined>(undefined);
+  const [pinchProgress, setPinchProgress] = createSignal(0);
+  const [restoringId, setRestoringId] = createSignal<string | undefined>(undefined);
   let stageEl: HTMLDivElement | undefined;
   let dividerEl: HTMLDivElement | undefined;
   let cancelDrag: (() => void) | undefined;
+  let pinchAccum = 0;
+  let pinchResetTimer: ReturnType<typeof setTimeout> | undefined;
 
-  onSettled(() => () => cancelDrag?.());
+  const resetPinch = () => {
+    if (pinchResetTimer !== undefined) {
+      clearTimeout(pinchResetTimer);
+      pinchResetTimer = undefined;
+    }
+    pinchAccum = 0;
+    setPinchSlotId(undefined);
+    setPinchProgress(0);
+  };
+
+  onSettled(() => () => {
+    cancelDrag?.();
+    resetPinch();
+  });
+
+  // Trackpad pinch-out (ctrlKey + negative wheel deltaY on macOS) over any non-thread slot
+  // smoothly zooms it into full-canvas Immersive view without manual toolbar buttons.
+  onSettled(() => {
+    const root = stageEl;
+    if (!root) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey || !props.onImmerseSlot) return;
+      const target = e.target as HTMLElement | null;
+      const slotEl = target?.closest<HTMLElement>('.dstage-slot[data-slot-id]');
+      if (!slotEl) return;
+      const sid = slotEl.dataset.slotId;
+      if (!sid) return;
+      const slot = visibleSlots().find((s) => s.id === sid);
+      if (!slot || slot.kind === 'thread') return;
+      e.preventDefault();
+      if (e.deltaY >= 0) {
+        if (pinchSlotId() === sid) {
+          pinchAccum = Math.max(0, pinchAccum - e.deltaY);
+          setPinchProgress(Math.min(1, pinchAccum / 42));
+        }
+        return;
+      }
+      if (pinchSlotId() !== sid) {
+        pinchAccum = 0;
+        setPinchSlotId(sid);
+      }
+      pinchAccum = Math.min(60, pinchAccum + Math.abs(e.deltaY));
+      const progress = Math.min(1, pinchAccum / 42);
+      setPinchProgress(progress);
+      if (pinchResetTimer !== undefined) clearTimeout(pinchResetTimer);
+      pinchResetTimer = setTimeout(resetPinch, 260);
+      if (pinchAccum >= 42) {
+        resetPinch();
+        props.onImmerseSlot(slot);
+      }
+    };
+    root.addEventListener('wheel', onWheel, { passive: false });
+    return () => root.removeEventListener('wheel', onWheel);
+  });
+
+  const undoArtifactRevision = async (artifactId: string) => {
+    if (restoringId()) return;
+    const spaceId = props.spec.spaceId || 'main';
+    setRestoringId(artifactId);
+    try {
+      const resp = await fetch(
+        `/api/spaces/${encodeURIComponent(spaceId)}/artifacts/${encodeURIComponent(artifactId)}/revisions`,
+      );
+      if (!resp.ok) return;
+      const res = (await resp.json()) as { revisions?: Array<{ revision: number }> };
+      const prevRev = res.revisions?.[0]?.revision;
+      if (!prevRev) return;
+      await post(`/api/spaces/${encodeURIComponent(spaceId)}/artifacts/${encodeURIComponent(artifactId)}/restore`, {
+        revision: prevRev,
+      });
+    } catch {
+      // Ignore transient restore error.
+    } finally {
+      setRestoringId(undefined);
+    }
+  };
 
   const visibleSlots = createMemo<WorkspaceSlot[]>(() => {
     if (props.visibleSlots) return props.visibleSlots;
@@ -594,9 +674,18 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
               return SLOT_KIND_LABELS[s.kind];
             });
 
-            const isSecondary = createMemo(() => index() > 0);
             const isPinned = createMemo(() => slot().pinned === true);
             const vtName = createMemo(() => slotVtNames()[index()] ?? `ss-slot-${index()}`);
+            const canImmerse = createMemo(() => slot().kind !== 'thread' && Boolean(props.onImmerseSlot));
+            const canUndoContent = createMemo(() => {
+              const art = surfaceArtifact();
+              return (
+                Boolean(art) &&
+                art!.revision > 1 &&
+                (art!.kind === 'visual' || art!.kind === 'document' || art!.kind === 'surface')
+              );
+            });
+            const isPinchingThis = createMemo(() => pinchSlotId() === slot().id && pinchProgress() > 0);
 
             return (
               <section
@@ -604,16 +693,27 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                   'dstage-slot',
                   `dstage-kind-${slot().kind}`,
                   `dstage-slot-${index()}`,
-                  { 'is-pinned': isPinned() },
+                  { 'is-pinned': isPinned(), 'is-pinching-in': isPinchingThis() },
                 ]}
-                style={{ '--vt-slot': vtName() }}
+                style={{
+                  '--vt-slot': vtName(),
+                  ...(isPinchingThis()
+                    ? { transform: `scale(${(1 + pinchProgress() * 0.055).toFixed(4)})` }
+                    : {}),
+                }}
                 aria-label={heading()}
                 data-slot-id={slot().id}
                 data-slot-index={index()}
                 data-vt-slot={vtName()}
               >
                 <Show when={showHeader()}>
-                  <header class="dstage-slot-head">
+                  <header
+                    class={['dstage-slot-head', { 'can-immerse': canImmerse() }]}
+                    title={canImmerse() ? 'Double-click or pinch out to zoom into full view (⌘⇧F)' : undefined}
+                    onDblClick={() => {
+                      if (canImmerse()) props.onImmerseSlot?.(slot());
+                    }}
+                  >
                     <div class="dstage-slot-head-left">
                       <span class="dstage-slot-glyph" aria-hidden="true">
                         <Show
@@ -647,47 +747,20 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                     </div>
 
                     <div class="dstage-slot-actions">
-                      <Show when={slot().kind !== 'thread' && props.onImmerseSlot}>
-                        <button
-                          type="button"
-                          class="dstage-slot-action dstage-slot-immerse"
-                          title="Immerse — full-bleed background with floating HUD (⌘⇧F)"
-                          aria-label={`Immerse ${heading()}`}
-                          onClick={() => props.onImmerseSlot?.(slot())}
-                        >
-                          <MaximizeIcon size={11} />
-                          <span>Immerse</span>
-                        </button>
-                      </Show>
-
-                      <Show when={isSecondary() && props.onTogglePin && slot().id !== 'quick-file'}>
-                        <button
-                          type="button"
-                          class={['dstage-slot-pin', { 'is-pinned': isPinned() }]}
-                          aria-pressed={isPinned() ? 'true' : 'false'}
-                          title={
-                            isPinned()
-                              ? 'Pinned — protected from competing tools'
-                              : "Pin slot so competing tools don't close it"
-                          }
-                          aria-label={isPinned() ? `Unpin ${heading()}` : `Pin ${heading()}`}
-                          onClick={() => props.onTogglePin?.(slot().id)}
-                        >
-                          <PinIcon size={11} />
-                          <span>{isPinned() ? 'Pinned' : 'Pin'}</span>
-                        </button>
-                      </Show>
-
-                      <Show when={isSecondary() && props.onPromoteSlot && slot().id !== 'quick-file'}>
-                        <button
-                          type="button"
-                          class="dstage-slot-action"
-                          title="Move to primary focus"
-                          aria-label={`Move ${heading()} to primary focus`}
-                          onClick={() => props.onPromoteSlot?.(slot().id)}
-                        >
-                          Focus
-                        </button>
+                      <Show when={canUndoContent() ? surfaceArtifact() : undefined}>
+                        {(art) => (
+                          <button
+                            type="button"
+                            class="dstage-slot-action"
+                            disabled={restoringId() === art().id}
+                            title={`Undo last edit (v${art().revision} → previous)`}
+                            aria-label={`Undo last edit on ${heading()}`}
+                            onClick={() => void undoArtifactRevision(art().id)}
+                          >
+                            <UndoIcon size={11} />
+                            <span>v{art().revision}</span>
+                          </button>
+                        )}
                       </Show>
 
                       <Show when={props.onDismissSlot && !(layout() === 'takeover' && props.onExitTakeover)}>

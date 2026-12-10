@@ -292,6 +292,17 @@ const messaging = new Messaging(driver, {
     }
     return res;
   },
+  listArtifacts: (space) => spaces.listSpaceArtifacts(space),
+  readArtifact: (artifactId, opts) => spaces.readArtifactById(artifactId, opts),
+  patchArtifact: (caller, callKey, { id, edits, title, interactive, space }) => {
+    const res = spaces.patchFromAgent(caller, callKey, { id, edits, title, interactive, space });
+    if (!res.replayed) {
+      for (const sid of res.spaceIds) {
+        scheduleSpaceBroadcast(sid, { artifactId: res.id, sessionId: caller, kind: res.kind, fromAgent: true });
+      }
+    }
+    return res;
+  },
 });
 /** A session's live state, with anything its agent's requests to other sessions need Oskar for. */
 function liveOf(id: string): LiveState | null {
@@ -1823,6 +1834,20 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       for (const sid of spaceIds) scheduleSpaceBroadcast(sid, { artifactId: artifact.id, kind: artifact.kind });
       return json(res, { artifact });
     }
+    if (parts[3] === 'artifacts' && parts.length === 6 && parts[5] === 'restore') {
+      let artifactId = '';
+      try {
+        artifactId = decodeURIComponent(parts[4] ?? '');
+      } catch {
+        throw new DriveError(400, 'Invalid artifact id');
+      }
+      if (!SAFE_ID.test(artifactId)) throw new DriveError(404, 'Not found');
+      const targetRev = typeof body.revision === 'number' && Number.isInteger(body.revision) ? body.revision : 0;
+      if (targetRev < 1) throw new DriveError(400, 'Provide a valid positive revision number');
+      const { artifact, spaceIds } = spaces.restoreArtifactRevision(spaceId, artifactId, targetRev);
+      for (const sid of spaceIds) scheduleSpaceBroadcast(sid, { artifactId: artifact.id, kind: artifact.kind });
+      return json(res, { artifact });
+    }
     if (parts[3] === 'placements' && parts.length === 5 && SAFE_ID.test(parts[4])) {
       const placement = spaces.updatePlacement(spaceId, parts[4], {
         x: typeof body.x === 'number' ? body.x : undefined,
@@ -2530,6 +2555,23 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     await quotaTracker.refreshAgy(() => readAgyUsageCached(false, 60_000).then((r) => r.quota)).catch(() => {});
     return json(res, quotaTracker.snapshot());
+  }
+  if (parts[1] === 'spaces' && parts.length === 6 && parts[3] === 'artifacts' && parts[5] === 'revisions') {
+    const spaceId = parts[2] ?? '';
+    if (!/^[\w-]{1,40}$/.test(spaceId)) return notFound(res);
+    let artifactId = '';
+    try {
+      artifactId = decodeURIComponent(parts[4] ?? '');
+    } catch {
+      return json(res, { error: 'Invalid artifact id' }, 400);
+    }
+    if (!/^[\w:-]{1,64}$/.test(artifactId)) return notFound(res);
+    try {
+      return json(res, { revisions: spaces.listArtifactRevisions(spaceId, artifactId) });
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
   }
   if (parts[1] === 'spaces' && parts.length === 2) {
     await refreshList();

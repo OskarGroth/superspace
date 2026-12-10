@@ -329,6 +329,20 @@ const DATA_MIGRATIONS: string[] = [
       created_at INTEGER NOT NULL
     );
   `,
+  `
+    CREATE TABLE IF NOT EXISTS artifact_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      artifact_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      content TEXT,
+      interactive INTEGER NOT NULL DEFAULT 0,
+      edited_by TEXT,
+      created_at INTEGER NOT NULL,
+      UNIQUE (artifact_id, revision)
+    );
+    CREATE INDEX IF NOT EXISTS artifact_revisions_art ON artifact_revisions (artifact_id, revision DESC);
+  `,
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

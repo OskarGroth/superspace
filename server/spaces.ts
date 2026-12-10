@@ -1017,6 +1017,7 @@ export class Spaces {
               : Boolean(existing.interactive)
             : false;
         const nextRevision = existing.revision + 1;
+        this.snapshotRevision(existing, caller, now);
         const contentChanged = serializedContent !== existing.content;
         const wantsReview = existing.kind === 'document' && opts.requestFeedback === true;
         const invalidateReview =
@@ -1276,6 +1277,310 @@ export class Spaces {
     return this.readArtifacts([id])[0];
   }
 
+  private snapshotRevision(existing: Artifact, editedBy: string | undefined, at: number): void {
+    if (existing.kind !== 'visual' && existing.kind !== 'document' && existing.kind !== 'surface') return;
+    this.db.sql
+      .prepare(
+        'INSERT OR IGNORE INTO artifact_revisions (artifact_id, revision, title, content, interactive, edited_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        existing.id,
+        existing.revision,
+        existing.title,
+        existing.content ?? null,
+        existing.interactive ? 1 : 0,
+        editedBy ?? null,
+        existing.updatedAt || at,
+      );
+    this.db.sql
+      .prepare(
+        `DELETE FROM artifact_revisions
+         WHERE artifact_id = ?
+           AND revision NOT IN (
+             SELECT revision FROM artifact_revisions WHERE artifact_id = ? ORDER BY revision DESC LIMIT 20
+           )`,
+      )
+      .run(existing.id, existing.id);
+  }
+
+  /** Lists non-thread artifacts placed in a Space (default `main`) for agent inspection. */
+  listSpaceArtifacts(spaceId?: string): Array<{
+    id: string;
+    kind: ArtifactKind;
+    title: string;
+    revision: number;
+    interactive?: boolean;
+    sessionId?: string;
+    bytes: number;
+    updatedAt: number;
+  }> {
+    const space = this.needSpace(spaceId ?? DEFAULT_SPACE_ID);
+    const placements = this.readPlacements(space.id);
+    const ids = placements.map((p) => p.artifactId).filter((id) => !id.startsWith('thread:'));
+    const artifacts = this.readArtifacts(ids);
+    return artifacts
+      .filter((a) => a.kind !== 'thread')
+      .map((a) => ({
+        id: a.id,
+        kind: a.kind,
+        title: a.title,
+        revision: a.revision,
+        ...(a.interactive ? { interactive: true } : {}),
+        ...(a.sessionId ? { sessionId: a.sessionId } : {}),
+        bytes: Buffer.byteLength(a.content ?? '', 'utf8'),
+        updatedAt: a.updatedAt,
+      }));
+  }
+
+  /** Reads an artifact's metadata and content by id (read-only, capped cleanly for agent context). */
+  readArtifactById(
+    artifactId: string,
+    opts?: { maxChars?: number },
+  ): {
+    id: string;
+    kind: ArtifactKind;
+    title: string;
+    revision: number;
+    interactive?: boolean;
+    sessionId?: string;
+    content: string;
+    truncated: boolean;
+    totalChars: number;
+    previousRevisions: number[];
+    updatedAt: number;
+  } {
+    const cleanId = (artifactId || '').trim();
+    if (!cleanId) throw new DriveError(400, 'Provide an artifact id.');
+    const existing = this.readArtifacts([cleanId])[0];
+    if (!existing) throw new DriveError(404, `Artifact "${cleanId}" not found.`);
+    const full = existing.content ?? '';
+    const cap = Math.max(1024, Math.min(256 * 1024, Math.floor(opts?.maxChars ?? 65536)));
+    const truncated = full.length > cap;
+    const revRows = this.db.sql
+      .prepare('SELECT revision FROM artifact_revisions WHERE artifact_id = ? ORDER BY revision DESC LIMIT 20')
+      .all(existing.id) as { revision: number }[];
+    return {
+      id: existing.id,
+      kind: existing.kind,
+      title: existing.title,
+      revision: existing.revision,
+      ...(existing.interactive ? { interactive: true } : {}),
+      ...(existing.sessionId ? { sessionId: existing.sessionId } : {}),
+      content: truncated ? full.slice(0, cap) : full,
+      truncated,
+      totalChars: full.length,
+      previousRevisions: revRows.map((r) => r.revision),
+      updatedAt: existing.updatedAt,
+    };
+  }
+
+  /**
+   * Surgically patches an existing visual, document, or surface artifact via ordered search/replace edits.
+   * Replay-safe by callKey, quota-checked, and always snapshots the previous revision so the user can step back in 1 click.
+   */
+  patchFromAgent(
+    caller: string,
+    callKey: string,
+    opts: {
+      id: string;
+      edits: Array<{ old: string; new: string; replaceAll?: boolean }>;
+      title?: string;
+      interactive?: boolean;
+      space?: string;
+    },
+  ): { id: string; title: string; kind: ArtifactKind; spaceIds: string[]; revision: number; applied: number; replayed: boolean } {
+    const cleanId = (opts.id || '').trim();
+    if (!cleanId) throw new DriveError(400, 'Provide an artifact id to patch.');
+    if (!Array.isArray(opts.edits) || opts.edits.length === 0) {
+      throw new DriveError(400, 'Provide at least one { old, new } edit.');
+    }
+    if (opts.edits.length > 12) {
+      throw new DriveError(400, 'At most 12 edits per patch_artifact call.');
+    }
+    const now = Date.now();
+    this.db.sql.exec('BEGIN IMMEDIATE');
+    try {
+      const prior = this.db.sql
+        .prepare('SELECT artifact_id, space_id FROM artifact_calls WHERE call_key = ?')
+        .get(callKey) as { artifact_id: string; space_id: string } | undefined;
+      if (prior) {
+        const art = this.readArtifacts([prior.artifact_id])[0];
+        this.db.sql.exec('COMMIT');
+        return {
+          id: prior.artifact_id,
+          title: art?.title ?? cleanId,
+          kind: art?.kind ?? 'visual',
+          spaceIds: [prior.space_id],
+          revision: art?.revision ?? 1,
+          applied: 0,
+          replayed: true,
+        };
+      }
+
+      const existing = this.readArtifacts([cleanId])[0];
+      if (!existing) throw new DriveError(404, `Artifact "${cleanId}" not found.`);
+      if (existing.kind !== 'visual' && existing.kind !== 'document' && existing.kind !== 'surface') {
+        throw new DriveError(400, `Cannot patch ${existing.kind} artifacts; only visual, document, and surface artifacts support patching.`);
+      }
+
+      let nextContent = existing.content ?? '';
+      for (let i = 0; i < opts.edits.length; i++) {
+        const edit = opts.edits[i]!;
+        if (typeof edit.old !== 'string' || !edit.old.length) {
+          throw new DriveError(400, `Edit #${i + 1}: "old" must be a non-empty string.`);
+        }
+        if (typeof edit.new !== 'string') {
+          throw new DriveError(400, `Edit #${i + 1}: "new" must be a string.`);
+        }
+        const firstIdx = nextContent.indexOf(edit.old);
+        if (firstIdx === -1) {
+          throw new DriveError(400, `Edit #${i + 1}: target text not found in artifact "${existing.id}". Call read_artifact first to inspect exact content.`);
+        }
+        if (edit.replaceAll) {
+          nextContent = nextContent.split(edit.old).join(edit.new);
+        } else {
+          const secondIdx = nextContent.indexOf(edit.old, firstIdx + edit.old.length);
+          if (secondIdx !== -1) {
+            throw new DriveError(
+              400,
+              `Edit #${i + 1}: target text matched multiple places in "${existing.id}". Include more surrounding context or pass replaceAll: true.`,
+            );
+          }
+          nextContent = nextContent.slice(0, firstIdx) + edit.new + nextContent.slice(firstIdx + edit.old.length);
+        }
+      }
+
+      if (existing.kind === 'surface') {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(nextContent);
+        } catch {
+          throw new DriveError(400, 'Patched surface content is not valid JSON.');
+        }
+        nextContent = JSON.stringify(validateSurfacePayload(parsed));
+      }
+
+      const bytes = assertArtifactBytes(nextContent);
+      const callerStats = this.db.sql
+        .prepare('SELECT COALESCE(SUM(bytes), 0) AS totalBytes FROM artifact_calls WHERE caller = ?')
+        .get(caller) as { totalBytes: number };
+      if (callerStats.totalBytes + bytes > MAX_AGENT_BYTES_PER_SESSION) {
+        throw new DriveError(429, `This session reached its ${Math.round(MAX_AGENT_BYTES_PER_SESSION / (1024 * 1024))} MiB artifact quota.`);
+      }
+
+      const nextTitle =
+        typeof opts.title === 'string' && opts.title.trim()
+          ? opts.title.replace(/\s+/g, ' ').trim().slice(0, 120)
+          : existing.title;
+      const nextInteractive =
+        existing.kind === 'visual'
+          ? opts.interactive !== undefined
+            ? opts.interactive === true
+            : Boolean(existing.interactive)
+          : false;
+
+      this.snapshotRevision(existing, caller, now);
+
+      const contentChanged = nextContent !== (existing.content ?? '');
+      const invalidateReview =
+        existing.kind === 'document' &&
+        contentChanged &&
+        (existing.reviewState === 'approved' || existing.reviewState === 'changes_requested');
+      if (invalidateReview) {
+        const resetState: ArtifactReviewState = existing.requestFeedback ? 'review' : 'draft';
+        this.db.sql
+          .prepare(
+            'UPDATE artifacts SET title = ?, content = ?, interactive = ?, review_state = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
+          )
+          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, resetState, now, existing.id);
+      } else {
+        this.db.sql
+          .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, now, existing.id);
+      }
+
+      const spaceRows = this.db.sql
+        .prepare('SELECT DISTINCT space_id FROM placements WHERE artifact_id = ?')
+        .all(existing.id) as { space_id: string }[];
+      const spaceIds = spaceRows.length > 0 ? spaceRows.map((r) => r.space_id) : [opts.space ?? DEFAULT_SPACE_ID];
+
+      this.db.sql
+        .prepare('INSERT INTO artifact_calls (call_key, caller, space_id, artifact_id, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(callKey, caller, spaceIds[0]!, existing.id, bytes, now);
+
+      this.db.sql.exec('COMMIT');
+      return {
+        id: existing.id,
+        title: nextTitle,
+        kind: existing.kind,
+        spaceIds,
+        revision: existing.revision + 1,
+        applied: opts.edits.length,
+        replayed: false,
+      };
+    } catch (err) {
+      this.db.sql.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Lists stored prior revisions for an artifact (newest first). */
+  listArtifactRevisions(
+    spaceId: string,
+    artifactId: string,
+  ): Array<{ revision: number; title: string; editedBy?: string; createdAt: number }> {
+    const space = this.needSpace(spaceId);
+    const member = this.db.sql
+      .prepare('SELECT 1 FROM placements WHERE space_id = ? AND artifact_id = ?')
+      .get(space.id, artifactId);
+    if (!member) throw new DriveError(404, 'Artifact not found in this space');
+    const rows = this.db.sql
+      .prepare('SELECT revision, title, edited_by, created_at FROM artifact_revisions WHERE artifact_id = ? ORDER BY revision DESC LIMIT 20')
+      .all(artifactId) as Array<{ revision: number; title: string; edited_by: string | null; created_at: number }>;
+    return rows.map((r) => ({
+      revision: r.revision,
+      title: r.title,
+      ...(r.edited_by ? { editedBy: r.edited_by } : {}),
+      createdAt: r.created_at,
+    }));
+  }
+
+  /** Restores an artifact to a previous revision snapshot (snapshotting current state first so undo is non-destructive). */
+  restoreArtifactRevision(
+    spaceId: string,
+    artifactId: string,
+    targetRevision: number,
+  ): { artifact: Artifact; spaceIds: string[] } {
+    const space = this.needSpace(spaceId);
+    const member = this.db.sql
+      .prepare('SELECT 1 FROM placements WHERE space_id = ? AND artifact_id = ?')
+      .get(space.id, artifactId);
+    if (!member) throw new DriveError(404, 'Artifact not found in this space');
+    const existing = this.readArtifacts([artifactId])[0];
+    if (!existing) throw new DriveError(404, 'Artifact not found');
+    const snap = this.db.sql
+      .prepare('SELECT title, content, interactive FROM artifact_revisions WHERE artifact_id = ? AND revision = ?')
+      .get(artifactId, targetRevision) as { title: string; content: string | null; interactive: number } | undefined;
+    if (!snap) throw new DriveError(404, `Revision ${targetRevision} not found for artifact "${artifactId}".`);
+    const now = Date.now();
+    this.db.sql.exec('BEGIN IMMEDIATE');
+    try {
+      this.snapshotRevision(existing, 'restore', now);
+      this.db.sql
+        .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+        .run(snap.title, snap.content, snap.interactive, now, artifactId);
+      this.db.sql.exec('COMMIT');
+    } catch (err) {
+      this.db.sql.exec('ROLLBACK');
+      throw err;
+    }
+    const updated = this.readArtifacts([artifactId])[0]!;
+    const rows = this.db.sql
+      .prepare('SELECT DISTINCT space_id FROM placements WHERE artifact_id = ?')
+      .all(artifactId) as { space_id: string }[];
+    return { artifact: updated, spaceIds: rows.map((r) => r.space_id) };
+  }
+
   /** Updates an artifact's title or content after verifying membership in `spaceId`, returning all affected Space IDs. */
   updateArtifact(spaceId: string, artifactId: string, patch: { title?: string; content?: string }): { artifact: Artifact; spaceIds: string[] } {
     const space = this.needSpace(spaceId);
@@ -1315,6 +1620,7 @@ export class Spaces {
     }
     const contentChanged = typeof patch.content === 'string' && patch.content !== existing.content;
     const now = Date.now();
+    this.snapshotRevision(existing, 'user', now);
     // Editing reviewed content invalidates any prior Approved / Changes requested sign-off.
     if (contentChanged && (existing.reviewState === 'approved' || existing.reviewState === 'changes_requested')) {
       const resetState: ArtifactReviewState = existing.requestFeedback ? 'review' : 'draft';

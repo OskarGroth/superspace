@@ -51,6 +51,7 @@ if (isApprovedOfflineDoc) {
     getAppIconMode: () => ipcRenderer.invoke('superspace:get-app-icon'),
     setAppIconMode: (mode) =>
       ipcRenderer.invoke('superspace:set-app-icon', typeof mode === 'string' ? mode : 'system'),
+    captureViewportImage: () => ipcRenderer.invoke('superspace:capture-viewport-image'),
     sampleBackdropLuminance: (rect) => {
       if (!rect || typeof rect !== 'object') return Promise.resolve(null);
       return ipcRenderer.invoke('superspace:sample-backdrop-luminance', {

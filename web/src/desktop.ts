@@ -21,6 +21,7 @@ export interface SuperspaceDesktopBridge {
   getLocalPairingKey(): Promise<string | null>;
   getAppIconMode?(): Promise<AppIconMode>;
   setAppIconMode?(mode: AppIconMode): Promise<AppIconMode>;
+  captureViewportImage?(): Promise<{ name: string; type: string; data: string } | null>;
   sampleBackdropLuminance?(rect: {
     x: number;
     y: number;

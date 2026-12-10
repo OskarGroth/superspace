@@ -13,9 +13,11 @@ import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Sw
 import type {
   Artifact,
   ArtifactIntent,
+  Attachment,
   SessionSummary,
 } from '../../../shared/types.ts';
 import { fromStore } from '../adapter.ts';
+import { post } from '../api.ts';
 import { Changes } from '../Changes.tsx';
 import { Conversation } from '../Conversation.tsx';
 import { desktopBridge } from '../desktop.ts';
@@ -46,6 +48,7 @@ import {
 import {
   MinimizeIcon,
   PlusIcon,
+  UndoIcon,
 } from './icons.tsx';
 import { MissionBoard } from './MissionBoard.tsx';
 import { TerminalPane } from './TerminalPane.tsx';
@@ -160,10 +163,30 @@ function CheckTinyIcon() {
   );
 }
 
+function EyeTinyIcon() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
+
 function ImmersiveSessionHud(props: {
   session: SessionSummary;
   hud: ImmersiveHudState;
   quiet: boolean;
+  viewContext?: string;
   onWake: () => void;
   onPointerInsideChange: (inside: boolean) => void;
   onDraftActiveChange: (active: boolean) => void;
@@ -177,9 +200,11 @@ function ImmersiveSessionHud(props: {
   const isUnpaired = fromStore(unpaired);
 
   const [draft, setDraft] = createSignal('');
+  const [attachView, setAttachView] = createSignal(false);
   const [voiceErr, setVoiceErr] = createSignal<string | undefined>(undefined);
   const [inputFocused, setInputFocused] = createSignal(false);
   const [deckFanned, setDeckFanned] = createSignal(false);
+  const canCaptureView = Boolean(desktopBridge()?.captureViewportImage);
   const [optimisticTurn, setOptimisticTurn] = createSignal<{ id: string; text: string; baseCount: number } | undefined>(
     undefined,
   );
@@ -308,9 +333,11 @@ function ImmersiveSessionHud(props: {
     props.onDraftActiveChange(false);
   });
 
-  const submitPrompt = () => {
+  const submitPrompt = async () => {
     const text = draft().trim();
     if (!text || isReadOnly()) return;
+    const includeView = attachView();
+    setAttachView(false);
     setVoiceErr(undefined);
     setDeckFanned(false);
     setOptimisticTurn({
@@ -318,13 +345,24 @@ function ImmersiveSessionHud(props: {
       text,
       baseCount: rawTurnSummary().turnCount,
     });
-    outboxFor(props.session.id).send(text);
     setDraft('');
     if (textareaEl) {
       textareaEl.style.height = 'auto';
       textareaEl.blur();
     }
     setImmersiveHud('card');
+
+    const attachments: Attachment[] = [];
+    if (includeView) {
+      try {
+        const snap = await desktopBridge()?.captureViewportImage?.();
+        if (snap) attachments.push(snap);
+      } catch {
+        // Proceed cleanly without snapshot if capture fails.
+      }
+    }
+    const payloadText = props.viewContext ? `${props.viewContext}\n\n${text}` : text;
+    outboxFor(props.session.id).send(payloadText, attachments);
   };
 
   const handleTranscript = (text: string) => {
@@ -569,7 +607,7 @@ function ImmersiveSessionHud(props: {
                 class="sky-ribbon-form"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  submitPrompt();
+                  void submitPrompt();
                 }}
               >
                 <textarea
@@ -591,7 +629,7 @@ function ImmersiveSessionHud(props: {
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                       e.preventDefault();
-                      submitPrompt();
+                      void submitPrompt();
                       return;
                     }
                     if (e.key === 'Escape') {
@@ -606,6 +644,19 @@ function ImmersiveSessionHud(props: {
                     }
                   }}
                 />
+                <Show when={canCaptureView && isTypingMode()}>
+                  <button
+                    type="button"
+                    class={['sky-action-pill', 'sky-view-chip', { 'is-active': attachView() }]}
+                    title={attachView() ? 'Will attach live view snapshot (click to remove)' : 'Attach live view snapshot'}
+                    aria-pressed={attachView() ? 'true' : 'false'}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setAttachView((v) => !v)}
+                  >
+                    <EyeTinyIcon />
+                    <span>{attachView() ? 'View on' : 'See view'}</span>
+                  </button>
+                </Show>
                 <Show when={draft().trim().length > 0}>
                   <button type="submit" class="sky-ribbon-send" title="Send (Enter)" aria-label="Send message">
                     <SendArrowIcon />
@@ -625,6 +676,24 @@ function ImmersiveSessionHud(props: {
                     onError={(msg) => setVoiceErr(msg)}
                   />
                 </div>
+              </Show>
+
+              <Show when={!isReadOnly() && canCaptureView}>
+                <button
+                  type="button"
+                  class={['sky-action-pill', { 'is-active': attachView() }]}
+                  title={attachView() ? 'Live view snapshot will attach to your next message' : 'Attach a live snapshot of this view to your next message'}
+                  aria-pressed={attachView() ? 'true' : 'false'}
+                  onClick={() => {
+                    setAttachView((v) => !v);
+                    setInputFocused(true);
+                    props.onWake();
+                    queueMicrotask(() => textareaEl?.focus());
+                  }}
+                >
+                  <EyeTinyIcon />
+                  <span>{attachView() ? 'View on' : 'See view'}</span>
+                </button>
               </Show>
 
               <button
@@ -701,9 +770,13 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
   const [pointerInHud, setPointerInHud] = createSignal(false);
   const [draftActive, setDraftActive] = createSignal(false);
   const [hasPending, setHasPending] = createSignal(false);
+  const [pinchOutProgress, setPinchOutProgress] = createSignal(0);
+  const [restoring, setRestoring] = createSignal(false);
 
   let pendingActive = false;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let pinchOutAccum = 0;
+  let pinchOutTimer: ReturnType<typeof setTimeout> | undefined;
 
   const handlePendingChange = (pending: boolean) => {
     pendingActive = pending;
@@ -782,10 +855,38 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
 
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('pointermove', onPointerMove, { passive: true });
+    const resetPinchOut = () => {
+      if (pinchOutTimer !== undefined) {
+        clearTimeout(pinchOutTimer);
+        pinchOutTimer = undefined;
+      }
+      pinchOutAccum = 0;
+      setPinchOutProgress(0);
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey || !immersiveStore.get().slot) return;
+      e.preventDefault();
+      if (e.deltaY <= 0) {
+        pinchOutAccum = Math.max(0, pinchOutAccum + e.deltaY);
+        setPinchOutProgress(Math.min(1, pinchOutAccum / 42));
+        return;
+      }
+      pinchOutAccum = Math.min(60, pinchOutAccum + e.deltaY);
+      setPinchOutProgress(Math.min(1, pinchOutAccum / 42));
+      if (pinchOutTimer !== undefined) clearTimeout(pinchOutTimer);
+      pinchOutTimer = setTimeout(resetPinchOut, 260);
+      if (pinchOutAccum >= 42) {
+        resetPinchOut();
+        exitImmersive();
+      }
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
     return () => {
       clearIdleTimer();
+      resetPinchOut();
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('wheel', onWheel);
     };
   });
 
@@ -968,6 +1069,52 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     };
   });
 
+  const activeViewContext = createMemo<string | undefined>(() => {
+    const s = slot();
+    if (!s) return undefined;
+    const art = resolvedArtifact();
+    if (art) {
+      const canPatch = art.kind === 'visual' || art.kind === 'document' || art.kind === 'surface';
+      const hint = canPatch
+        ? 'call read_artifact to inspect or patch_artifact to edit in place'
+        : 'call read_artifact to inspect metadata';
+      return `[Viewing "${art.title}" (id: ${art.id}, kind: ${art.kind}, rev: ${art.revision}) — ${hint}]`;
+    }
+    return `[Viewing "${heading()}" (${s.kind})]`;
+  });
+
+  const canUndoArtifact = createMemo(() => {
+    const art = resolvedArtifact();
+    return (
+      Boolean(art) &&
+      art!.revision > 1 &&
+      (art!.kind === 'visual' || art!.kind === 'document' || art!.kind === 'surface')
+    );
+  });
+
+  const undoImmersedArtifact = async () => {
+    const art = resolvedArtifact();
+    if (!art || restoring()) return;
+    const spaceId = props.missionCtx?.spaceId || 'main';
+    setRestoring(true);
+    try {
+      const resp = await fetch(
+        `/api/spaces/${encodeURIComponent(spaceId)}/artifacts/${encodeURIComponent(art.id)}/revisions`,
+      );
+      if (!resp.ok) return;
+      const res = (await resp.json()) as { revisions?: Array<{ revision: number }> };
+      const prevRev = res.revisions?.[0]?.revision;
+      if (!prevRev) return;
+      await post(`/api/spaces/${encodeURIComponent(spaceId)}/artifacts/${encodeURIComponent(art.id)}/restore`, {
+        revision: prevRev,
+      });
+    } catch {
+      // Ignore transient restore error.
+    } finally {
+      setRestoring(false);
+    }
+  };
+
   const handleCanvasInteract = () => {
     if (!hasPending()) {
       setImmersiveQuiet(true);
@@ -996,7 +1143,15 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
         >
           {/* Layer 0: Full-Bleed Background Artifact */}
           <div
-            class="immersive-canvas"
+            class={['immersive-canvas', { 'is-pinching-out': pinchOutProgress() > 0 }]}
+            style={
+              pinchOutProgress() > 0
+                ? {
+                    transform: `scale(${(1 - pinchOutProgress() * 0.06).toFixed(4)})`,
+                    'border-radius': `${Math.round(pinchOutProgress() * 18)}px`,
+                  }
+                : undefined
+            }
             onPointerDown={handleCanvasInteract}
             onScroll={() => scheduleBackdropProbe(220)}
           >
@@ -1130,7 +1285,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
             <button
               type="button"
               class="immersive-exit-pill"
-              title="Exit Immersive Mode (Esc or ⌘⇧F)"
+              title="Zoom out to workspace (Pinch in, Esc, or ⌘⇧F)"
               aria-label={`Exit immersive view of ${heading()}`}
               onClick={() => exitImmersive()}
             >
@@ -1155,6 +1310,21 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                 </span>
               </Show>
             </button>
+            <Show when={canUndoArtifact() ? resolvedArtifact() : undefined}>
+              {(art) => (
+                <button
+                  type="button"
+                  class="immersive-exit-pill immersive-undo-pill"
+                  disabled={restoring()}
+                  title={`Undo last edit (v${art().revision} → previous)`}
+                  aria-label={`Undo last edit on ${heading()}`}
+                  onClick={() => void undoImmersedArtifact()}
+                >
+                  <UndoIcon size={12} />
+                  <span>Undo v{art().revision}</span>
+                </button>
+              )}
+            </Show>
           </div>
 
           {/* Layer 2 & 3: Sky Fluid Card Deck + Borderless Glowing Bar */}
@@ -1192,6 +1362,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
                     session={sess()}
                     hud={hud()}
                     quiet={quiet()}
+                    viewContext={activeViewContext()}
                     onWake={wakeHud}
                     onPointerInsideChange={setPointerInHud}
                     onDraftActiveChange={setDraftActive}

@@ -33,6 +33,9 @@ export const TOOLS = [
   'get_workspace',
   'mutate_workspace',
   'goal',
+  'list_artifacts',
+  'read_artifact',
+  'patch_artifact',
 ] as const;
 export type ToolName = (typeof TOOLS)[number];
 /** The names Claude Code knows them by; they are allowed without asking (they never approve anything). */
@@ -58,7 +61,8 @@ Living Generative Surface Guide:
 - Tier-1 (kind="surface", stage="side"): instant native calm surfaces from structured blocks (compare, steps, callout, kv, metrics, bars) — use only the 1-2 blocks that genuinely clarify the moment.
 - Tier-2 (kind="visual", interactive=true, stage="side"): bespoke interactive HTML/SVG/JS artifacts in a zero-network sandbox inheriting Superspace's Quiet Obsidian Design Kit (ss-stack, ss-grid, ss-panel, ss-label, ss-value, ss-pill, ss-btn, ss-table, ss-kv, ss-mono, and --ss-bg, --ss-text, --ss-muted, --ss-hairline, --ss-amber CSS vars).
 - Two-way artifact intents & safe DOM: inside real click handlers, call window.superspaceEmit(action, detail?) to show the user a 1-click host confirmation pill to send their choice to the active thread (requires user activation; never auto-sends). Build dynamic DOM with document.createElement / textContent rather than innerHTML under Trusted Types.
-- Live-patch your own existing surface, visual, or document in place by passing id instead of spawning duplicates.
+- Inspect existing Space artifacts with list_artifacts / read_artifact before editing them, and prefer surgical patch_artifact ({ old, new } edits) over rewriting an entire artifact. Every patch snapshots the prior revision so the user can step back at any time.
+- Live-patch your own existing surface, visual, or document in place by passing id to present_artifact (or use patch_artifact for targeted edits to any Space visual, document, or surface).
 - Use get_workspace / mutate_workspace for multi-slot stage choreography or propose_widget for reusable scoped widgets.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
@@ -336,6 +340,63 @@ export const TOOL_SPECS: ToolSpec[] = [
         question: { type: 'string', description: 'For blocked: one concise question needed from the user' },
       },
       required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_artifacts',
+    description: 'List non-thread artifacts (visuals, documents, surfaces, previews, files, decisions) in the user’s Space: id, kind, title, revision, size, and owner session. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        space: { type: 'string', description: 'Optional Space id (defaults to main)' },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: 'read_artifact',
+    description: 'Read an existing Space artifact’s metadata, revision history numbers, and full content/source (HTML, Markdown, surface JSON, preview target, or file target) by id. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Artifact id (from list_artifacts, get_workspace, or the user’s active view)' },
+        maxChars: { type: 'integer', minimum: 1024, maximum: 262144, description: 'Optional character cap (default 65536)' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: 'patch_artifact',
+    description: 'Surgically edit an existing visual, document, or surface artifact in place using ordered exact search/replace edits (avoiding full rewrites). Automatically snapshots the previous revision so the user can undo/restore at any time. Always call read_artifact first if you do not have the exact current text.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Artifact id to patch' },
+        edits: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 12,
+          description: '1 to 12 ordered exact search/replace edits applied sequentially',
+          items: {
+            type: 'object',
+            properties: {
+              old: { type: 'string', description: 'Exact existing text to replace (include surrounding lines to make it unique)' },
+              new: { type: 'string', description: 'Replacement text (may be empty string to delete)' },
+              replaceAll: { type: 'boolean', description: 'Replace every occurrence instead of requiring a unique match (default false)' },
+            },
+            required: ['old', 'new'],
+            additionalProperties: false,
+          },
+        },
+        title: { type: 'string', description: 'Optional new title for the artifact' },
+        interactive: { type: 'boolean', description: 'Optional interactive sandbox flag for visual artifacts' },
+        space: { type: 'string', description: 'Optional Space id (defaults to main)' },
+      },
+      required: ['id', 'edits'],
       additionalProperties: false,
     },
   },
@@ -626,6 +687,47 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
           question: z.string().optional().describe('For blocked: one concise question needed from the user'),
         },
         async (args, extra) => run('goal', args, extra),
+      ),
+      tool(
+        'list_artifacts',
+        TOOL_SPECS.find((t) => t.name === 'list_artifacts')!.description,
+        {
+          space: z.string().optional().describe('Optional Space id (defaults to main)'),
+        },
+        async (args, extra) => run('list_artifacts', args, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'read_artifact',
+        TOOL_SPECS.find((t) => t.name === 'read_artifact')!.description,
+        {
+          id: z.string().describe('Artifact id (from list_artifacts, get_workspace, or the user’s active view)'),
+          maxChars: z.number().int().min(1024).max(262144).optional().describe('Optional character cap (default 65536)'),
+        },
+        async (args, extra) => run('read_artifact', args, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'patch_artifact',
+        TOOL_SPECS.find((t) => t.name === 'patch_artifact')!.description,
+        {
+          id: z.string().describe('Artifact id to patch'),
+          edits: z
+            .array(
+              z.object({
+                old: z.string().describe('Exact existing text to replace'),
+                new: z.string().describe('Replacement text'),
+                replaceAll: z.boolean().optional().describe('Replace every occurrence instead of requiring a unique match'),
+              }),
+            )
+            .min(1)
+            .max(12)
+            .describe('Ordered exact search/replace edits'),
+          title: z.string().optional().describe('Optional new title'),
+          interactive: z.boolean().optional().describe('Optional interactive sandbox flag for visual artifacts'),
+          space: z.string().optional().describe('Optional Space id (defaults to main)'),
+        },
+        async (args, extra) => run('patch_artifact', args, extra),
       ),
     ],
   });

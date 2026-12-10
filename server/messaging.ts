@@ -122,6 +122,46 @@ export interface MessagingOptions {
       surface?: unknown;
     },
   ) => { id: string; title: string; space: string; revision?: number; updated?: boolean; replayed?: boolean };
+  /** Optional host handler for listing Space artifacts (`list_artifacts`, read-only). */
+  listArtifacts?: (space?: string) => Array<{
+    id: string;
+    kind: string;
+    title: string;
+    revision: number;
+    interactive?: boolean;
+    sessionId?: string;
+    bytes: number;
+    updatedAt: number;
+  }>;
+  /** Optional host handler for reading a Space artifact's full content (`read_artifact`, read-only). */
+  readArtifact?: (
+    artifactId: string,
+    opts?: { maxChars?: number },
+  ) => {
+    id: string;
+    kind: string;
+    title: string;
+    revision: number;
+    interactive?: boolean;
+    sessionId?: string;
+    content: string;
+    truncated: boolean;
+    totalChars: number;
+    previousRevisions: number[];
+    updatedAt: number;
+  };
+  /** Optional host handler for surgical artifact edits (`patch_artifact`, replay-safe + revisioned). */
+  patchArtifact?: (
+    caller: string,
+    callKey: string,
+    args: {
+      id: string;
+      edits: Array<{ old: string; new: string; replaceAll?: boolean }>;
+      title?: string;
+      interactive?: boolean;
+      space?: string;
+    },
+  ) => { id: string; title: string; kind: string; spaceIds: string[]; revision: number; applied: number; replayed: boolean };
   /** Optional host-owned Mission Reliability Engine (tasks, cohort settlement, tool-loop guard). */
   missions?: MissionEngine;
   /** Optional hook called when an agent updates mission tasks or cohorts (for SSE broadcast). */
@@ -155,6 +195,9 @@ export class Messaging extends EventEmitter {
   private limits: Limits;
   private hidden: (id: string) => boolean;
   private presentArtifact?: MessagingOptions['presentArtifact'];
+  private listArtifacts?: MessagingOptions['listArtifacts'];
+  private readArtifact?: MessagingOptions['readArtifact'];
+  private patchArtifact?: MessagingOptions['patchArtifact'];
   private missions?: MissionEngine;
   private onMissionChange?: (spaceId?: string) => void;
   private widgets?: WidgetRegistry;
@@ -186,6 +229,9 @@ export class Messaging extends EventEmitter {
     this.limits = { ...LIMITS, ...opts.limits };
     this.hidden = opts.hidden ?? (() => false);
     this.presentArtifact = opts.presentArtifact;
+    this.listArtifacts = opts.listArtifacts;
+    this.readArtifact = opts.readArtifact;
+    this.patchArtifact = opts.patchArtifact;
     this.missions = opts.missions;
     this.onMissionChange = opts.onMissionChange;
     this.widgets = opts.widgets;
@@ -585,6 +631,52 @@ export class Messaging extends EventEmitter {
       case 'goal':
         if (!this.handleGoalTool) return { text: 'Goals are not enabled on this host.', error: true };
         return this.handleGoalTool(caller, args);
+      case 'list_artifacts': {
+        if (!this.listArtifacts) return { text: 'Spaces are not enabled on this host.', error: true };
+        try {
+          const space = typeof args.space === 'string' && /^[\w-]{1,64}$/.test(args.space) ? args.space : undefined;
+          const items = this.listArtifacts(space);
+          return { text: JSON.stringify({ space: space ?? 'main', artifacts: items }, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'read_artifact': {
+        if (!this.readArtifact) return { text: 'Spaces are not enabled on this host.', error: true };
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) return { text: 'Provide an artifact id to read.', error: true };
+        const maxChars = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : undefined;
+        try {
+          const doc = this.readArtifact(id, { maxChars });
+          return { text: JSON.stringify(doc, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'patch_artifact': {
+        if (!this.patchArtifact) return { text: 'Spaces are not enabled on this host.', error: true };
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) return { text: 'Provide an artifact id to patch.', error: true };
+        if (!Array.isArray(args.edits) || args.edits.length === 0) {
+          return { text: 'Provide at least one { old, new } edit.', error: true };
+        }
+        const edits = args.edits.map((raw) => ({
+          old: typeof (raw as Record<string, unknown>)?.old === 'string' ? ((raw as Record<string, unknown>).old as string) : '',
+          new: typeof (raw as Record<string, unknown>)?.new === 'string' ? ((raw as Record<string, unknown>).new as string) : '',
+          replaceAll: (raw as Record<string, unknown>)?.replaceAll === true,
+        }));
+        const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
+        const interactive = typeof args.interactive === 'boolean' ? args.interactive : undefined;
+        const space = typeof args.space === 'string' && /^[\w-]{1,64}$/.test(args.space) ? args.space : undefined;
+        try {
+          const res = this.patchArtifact(caller, key, { id, edits, title, interactive, space });
+          return {
+            text: `Patched ${res.kind} “${res.title}” (${res.id}, rev ${res.revision}, ${res.applied} edit${res.applied === 1 ? '' : 's'} applied). Prior revision saved for 1-click Undo.`,
+          };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
       default:
         return { text: `Superspace has no tool called ${call.tool}.`, error: true };
     }
