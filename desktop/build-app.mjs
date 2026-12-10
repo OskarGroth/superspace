@@ -12,6 +12,7 @@ const ELECTRON_APP = join(__dirname, 'node_modules', 'electron', 'dist', 'Electr
 const OUT_DIR = join(__dirname, 'dist');
 const TARGET_APP = join(OUT_DIR, 'Superspace.app');
 const ICON_PATH = join(__dirname, 'assets', 'icon.icns');
+const ASSETS_CAR_PATH = join(__dirname, 'assets', 'Assets.car');
 
 if (!existsSync(ELECTRON_APP)) {
   throw new Error('Missing Electron.app — run `node desktop/node_modules/electron/install.js` first.');
@@ -33,10 +34,13 @@ const resourcesDir = join(contentsDir, 'Resources');
 const appDir = join(resourcesDir, 'app');
 const plistPath = join(contentsDir, 'Info.plist');
 
-// Replace default Electron placeholder app & icon.
+// Replace default Electron placeholder app & icon (+ Liquid Glass Assets.car when compiled).
 rmSync(join(resourcesDir, 'default_app.asar'), { force: true });
 rmSync(join(resourcesDir, 'electron.icns'), { force: true });
 copyFileSync(ICON_PATH, join(resourcesDir, 'Superspace.icns'));
+if (existsSync(ASSETS_CAR_PATH)) {
+  copyFileSync(ASSETS_CAR_PATH, join(resourcesDir, 'Assets.car'));
+}
 
 // Copy only runtime desktop app files into Resources/app/.
 mkdirSync(join(appDir, 'assets'), { recursive: true });
@@ -78,6 +82,9 @@ plistSet('CFBundleDisplayName', 'Superspace');
 plistSet('CFBundleExecutable', 'Superspace');
 plistSet('CFBundleIdentifier', 'dev.superspace.desktop');
 plistSet('CFBundleIconFile', 'Superspace.icns');
+if (existsSync(ASSETS_CAR_PATH)) {
+  plistSet('CFBundleIconName', 'Superspace');
+}
 plistSet('CFBundleShortVersionString', pkg.version);
 plistSet('CFBundleVersion', pkg.version);
 plistSet('LSApplicationCategoryType', 'public.app-category.developer-tools');
@@ -95,13 +102,21 @@ const ZIP_PATH = join(OUT_DIR, 'Superspace-macOS.zip');
 rmSync(ZIP_PATH, { force: true });
 execFileSync('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', TARGET_APP, ZIP_PATH], { stdio: 'inherit' });
 
-// Mirror archive into Superspace's state dir so the background LaunchAgent release worktree can serve it directly.
+// Mirror archive & generated icons into Superspace's state dir so the background LaunchAgent release worktree can serve them directly.
 const stateDesktopDir = join(
   process.env.SUPERSPACE_STATE_DIR?.trim() || join(homedir(), 'Library', 'Application Support', 'Superspace'),
   'desktop',
 );
 mkdirSync(stateDesktopDir, { recursive: true, mode: 0o700 });
 copyFileSync(ZIP_PATH, join(stateDesktopDir, 'Superspace-macOS.zip'));
+copyFileSync(ICON_PATH, join(stateDesktopDir, 'icon.icns'));
+if (existsSync(ASSETS_CAR_PATH)) {
+  copyFileSync(ASSETS_CAR_PATH, join(stateDesktopDir, 'Assets.car'));
+}
+for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png']) {
+  const src = join(__dirname, 'assets', icon);
+  if (existsSync(src)) copyFileSync(src, join(stateDesktopDir, icon));
+}
 
 console.log(`Built macOS app bundle: ${TARGET_APP}`);
 console.log(`Built macOS archive:    ${ZIP_PATH}`);

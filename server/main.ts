@@ -2292,15 +2292,24 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
           'offline.html': await readFile(join(desktopDir, 'offline.html'), 'utf8'),
         };
         const binaryFiles: Record<string, string> = {};
+        const stateDesktopDir = join(STATE_DIR, 'desktop');
         for (const icon of ['trayTemplate.png', 'trayTemplate@2x.png']) {
-          const iconPath = join(desktopDir, 'assets', icon);
+          const statePath = join(stateDesktopDir, icon);
+          const repoPath = join(desktopDir, 'assets', icon);
+          const iconPath = existsSync(statePath) ? statePath : repoPath;
           if (existsSync(iconPath)) {
             binaryFiles[`assets/${icon}`] = (await readFile(iconPath)).toString('base64');
           }
         }
-        const icnsPath = join(desktopDir, 'assets', 'icon.icns');
+        const stateIcns = join(stateDesktopDir, 'icon.icns');
+        const repoIcns = join(desktopDir, 'assets', 'icon.icns');
+        const icnsPath = existsSync(stateIcns) ? stateIcns : repoIcns;
         const iconIcns = existsSync(icnsPath) ? (await readFile(icnsPath)).toString('base64') : undefined;
-        return json(res, { commit: COMMIT, version: pkg.version ?? '0.1.0', files, binaryFiles, iconIcns });
+        const stateCar = join(stateDesktopDir, 'Assets.car');
+        const repoCar = join(desktopDir, 'assets', 'Assets.car');
+        const carPath = existsSync(stateCar) ? stateCar : repoCar;
+        const assetsCar = existsSync(carPath) ? (await readFile(carPath)).toString('base64') : undefined;
+        return json(res, { commit: COMMIT, version: pkg.version ?? '0.1.0', files, binaryFiles, iconIcns, assetsCar });
       } catch {
         return json(res, { error: 'Desktop shell sources unavailable on this host' }, 404);
       }

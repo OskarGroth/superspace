@@ -83,7 +83,15 @@ node -e '
   if (typeof data.iconIcns === "string" && data.iconIcns.length > 0) {
     fs.writeFileSync(path.resolve(outDir, "..", "Superspace.icns"), Buffer.from(data.iconIcns, "base64"));
   }
+  if (typeof data.assetsCar === "string" && data.assetsCar.length > 0) {
+    fs.writeFileSync(path.resolve(outDir, "..", "Assets.car"), Buffer.from(data.assetsCar, "base64"));
+  }
 ' "$TMP_JSON" "$APP_RES_DIR"
+
+if [[ -f "$APP_PATH/Contents/Resources/Assets.car" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIconName Superspace" "$APP_PATH/Contents/Info.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleIconName string Superspace" "$APP_PATH/Contents/Info.plist"
+fi
 
 touch "$APP_PATH"
 codesign --force --deep --sign - "$APP_PATH" >/dev/null
