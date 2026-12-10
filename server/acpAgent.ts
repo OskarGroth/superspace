@@ -490,6 +490,27 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
         );
         return;
       }
+      // Host-owned Superspace MCP tools (`ServerName === SERVER` and `ToolName` in `TOOLS`) match
+      // Claude Code's `ALLOWED` and Codex's `dynamicTools`: they never bypass approvals, never run
+      // shell commands, and enforce all host quotas/guards. Auto-allow their `allow_once` prompt so
+      // Antigravity can orchestrate and read/patch artifacts without stalling on every tool call.
+      if (!o.review && activeTurn && !activeTurn.cancelling) {
+        const tc = params?.toolCall;
+        const rawArgs = tc?.rawInput ?? tc?.args;
+        const isSuperspaceMcp =
+          tc?.name === 'call_mcp_tool' &&
+          rawArgs?.ServerName === SERVER &&
+          typeof rawArgs?.ToolName === 'string' &&
+          (TOOLS as readonly string[]).includes(rawArgs.ToolName);
+        if (isSuperspaceMcp) {
+          const cls = classifyAcpPermission(params);
+          if (cls.kind === 'executable_permission' && cls.allowOnceOptionId) {
+            ackTurnIfNeeded();
+            rpcRespond(rawId, { outcome: { outcome: 'selected', optionId: cls.allowOnceOptionId } });
+            return;
+          }
+        }
+      }
       // Super mode: auto-select ONLY an explicit, unambiguous `allow_once` option on a verified
       // executable permission request during an active turn (never questions, never `allow_always`,
       // and strictly AFTER review + guarded-path auto-deny checks above).

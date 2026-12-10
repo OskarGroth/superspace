@@ -2244,8 +2244,15 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       for (const [q, v] of Object.entries(a.answers)) if (typeof v === 'string') answers[q] = v.slice(0, 4000);
       answer = { behavior: 'answer', answers };
     } else throw new DriveError(400, 'Invalid answer');
+    let requestId: string;
+    try {
+      requestId = decodeURIComponent(parts[4] ?? '');
+    } catch {
+      throw new DriveError(400, 'Invalid request id');
+    }
+    if (!requestId) throw new DriveError(400, 'Invalid request id');
     const expectedRevision = typeof body.expectedRevision === 'string' && body.expectedRevision.trim() ? body.expectedRevision.trim() : undefined;
-    const outcome = await driver.answer(id, parts[4], answer, by, { expectedRevision });
+    const outcome = await driver.answer(id, requestId, answer, by, { expectedRevision });
     return json(res, { ok: true, confirmed: outcome.confirmed }, outcome.confirmed ? 200 : 202);
   }
   throw new DriveError(404, 'Not found');

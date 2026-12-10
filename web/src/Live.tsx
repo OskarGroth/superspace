@@ -231,7 +231,10 @@ function PermissionCard(props: PendingCardProps) {
   const armed = createMemo(() => props.armed !== false);
   const description = createMemo(() => {
     const d = props.request.description;
-    return d ? ` to ${d.charAt(0).toLowerCase()}${d.slice(1)}` : '';
+    if (!d) return '';
+    // Preserve acronyms like "MCP Tool ..." instead of turning them into "mCP Tool ...".
+    const normalized = /^[A-Z]{2,}/.test(d) ? d : `${d.charAt(0).toLowerCase()}${d.slice(1)}`;
+    return ` to ${normalized}`;
   });
   const defaultToNo = createMemo(() => props.request.defaultToNo === true);
   const inputTruncated = createMemo(() => props.request.inputTruncated === true);
