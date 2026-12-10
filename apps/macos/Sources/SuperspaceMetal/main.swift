@@ -324,6 +324,9 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             "samples": frames.count,
             "presented_samples": presented.count,
             "cold_startup_ms": r2(coldStartupMs),
+            "atlas_reset_count": metalView?.renderer.atlas.resetCount ?? 0,
+            "cached_glyph_count": metalView?.renderer.atlas.cachedGlyphCount ?? 0,
+            "virtualized_chat_blocks": metalView?.renderer.chatVirtualizer.blocks.count ?? 0,
             "osr_asleep_phase1": osrAsleepDuringPhase1,
             "osr_frames_received": osrFramesReceived,
             "idle_suspended": idleSuspended,
@@ -589,7 +592,21 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     return "\(captureDir)/06-split-light-parity.png"
 
                 case 30:
-                    print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.renderer.osrBridge.frameCount))")
+                    // 7. Liquid Glass `⌘K` Command Palette over Multi-Slot Obsidian Stage
+                    state.setLightMode(false, immediate: true)
+                    state.setFullscreen(false, immediate: true)
+                    state.companionSlots = [.diffs, .terminal]
+                    state.activeFullscreenSlotIndex = 0
+                    state.terminalFocused = false
+                    v.renderer.commandPalette.open(state: state)
+                    v.renderer.commandPalette.moveSelection(delta: 1)
+                    state.elapsedTime = 8.0
+                    capturedCount += 1
+                    return "\(captureDir)/07-command-palette.png"
+
+                case 36:
+                    v.renderer.commandPalette.close()
+                    print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.renderer.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount), cached_glyphs=\(v.renderer.atlas.cachedGlyphCount))")
                     DispatchQueue.main.async {
                         NSApp.terminate(nil)
                     }

@@ -121,6 +121,11 @@ final class SuperspaceClient: @unchecked Sendable {
         return scheme == "https" && Self.isRealTailnetHost(host)
     }
 
+    /// Thread-safe read of the verified host pairing secret (used by `RemoteTerminalClient`).
+    func currentVerifiedSecret() -> String? {
+        verifiedSecret
+    }
+
     func start(initialPairCode: String? = nil) {
         eventsTask?.cancel()
         spacesTask?.cancel()
@@ -207,6 +212,9 @@ final class SuperspaceClient: @unchecked Sendable {
             s.activeSessionId = sessionId
             let matchedCwd = s.sessions.first(where: { $0.id == sessionId })?.cwd
             s.activeSessionCwd = (matchedCwd?.isEmpty == false) ? matchedCwd : nil
+            s.currentStreamId = nil
+            s.earlierCursor = nil
+            s.loadingEarlier = false
             s.entries = []
             s.livePartialText = nil
             s.livePhase = "idle"
@@ -747,6 +755,106 @@ final class SuperspaceClient: @unchecked Sendable {
             msg = "[Surface Action: \(cleanLabel)] \(cleanAction)"
         }
         sendMessage(text: msg)
+    }
+
+    /// Lazily fetches an earlier page of conversation history (`GET /api/sessions/:id/earlier?stream=...&cursor=...`),
+    /// prepending unique older entries without duplicating IDs while preserving the user's scroll position.
+    func loadEarlierEntries() {
+        let params: (sessionId: String, streamId: String, cursor: String)? = {
+            let fetch: () -> (String, String, String)? = { [weak self] in
+                guard let s = self?.state,
+                      !s.loadingEarlier,
+                      let sid = s.activeSessionId, !sid.hasPrefix("offline-"),
+                      let streamId = s.currentStreamId, !streamId.isEmpty,
+                      let cursor = s.earlierCursor, !cursor.isEmpty else {
+                    return nil
+                }
+                s.loadingEarlier = true
+                s.markDirty()
+                return (sid, streamId, cursor)
+            }
+            return Thread.isMainThread ? fetch() : DispatchQueue.main.sync(execute: fetch)
+        }()
+
+        guard let (sessionId, streamId, cursor) = params else { return }
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                    if s.loadingEarlier {
+                        s.loadingEarlier = false
+                        s.markDirty()
+                    }
+                }
+            }
+
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let encodedSid = Self.encodePathSegment(sessionId),
+                  var comps = URLComponents(url: self.baseURL, resolvingAgainstBaseURL: false) else {
+                return
+            }
+            comps.percentEncodedPath = "/api/sessions/\(encodedSid)/earlier"
+            comps.queryItems = [
+                URLQueryItem(name: "stream", value: streamId),
+                URLQueryItem(name: "cursor", value: cursor)
+            ]
+            guard let url = comps.url else { return }
+
+            var req = URLRequest(url: url)
+            self.applyAuthHeaders(to: &req)
+
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 401 {
+                    self.markNeedsPairing()
+                    return
+                }
+                guard status == 200,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    if status == 404 {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                            s.earlierCursor = nil
+                            s.loadingEarlier = false
+                            s.markDirty()
+                        }
+                    }
+                    return
+                }
+
+                let rawEntries = obj["entries"] as? [[String: Any]] ?? []
+                let parsed = rawEntries.compactMap { self.parseEntry($0) }
+                let rawNextCursor = obj["cursor"] as? String
+                let nextCursor = (rawNextCursor?.isEmpty == false) ? rawNextCursor : nil
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state,
+                          s.activeSessionId == sessionId,
+                          s.currentStreamId == streamId else { return }
+                    let existingIds = Set(s.entries.map(\.id))
+                    var seenBatch = Set<String>()
+                    let uniqueEarlier = parsed.filter { entry in
+                        !existingIds.contains(entry.id) && seenBatch.insert(entry.id).inserted
+                    }
+                    if !uniqueEarlier.isEmpty {
+                        // Because `threadScrollY` is anchored from the bottom (`0 = bottom`),
+                        // prepending older blocks above preserves the user's visual scroll position cleanly.
+                        s.entries.insert(contentsOf: uniqueEarlier, at: 0)
+                    }
+                    // Stop pagination once history is exhausted or cap reached
+                    s.earlierCursor = (s.entries.count >= 2500) ? nil : nextCursor
+                    s.loadingEarlier = false
+                    s.markDirty()
+                }
+            } catch {
+                // Network hiccup; defer clears loadingEarlier so user can retry on next scroll
+            }
+        }
     }
 
     // MARK: - Authenticated Request & Status Helpers
@@ -1383,6 +1491,9 @@ final class SuperspaceClient: @unchecked Sendable {
 
         if type == "reset" {
             let rawEntries = (obj["entries"] as? [[String: Any]] ?? [])
+            let streamId = obj["stream"] as? String
+            let rawCursor = obj["cursor"] as? String
+            let cursor = (rawCursor?.isEmpty == false) ? rawCursor : nil
             var inlineVis: (title: String, html: String)? = nil
             let parsed = rawEntries.compactMap { raw -> ChatEntry? in
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
@@ -1392,7 +1503,10 @@ final class SuperspaceClient: @unchecked Sendable {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state, s.activeSessionId == sessionId else { return }
-                s.entries = Array(parsed.suffix(80))
+                s.currentStreamId = streamId
+                s.earlierCursor = cursor
+                s.loadingEarlier = false
+                s.entries = Array(parsed.suffix(2500))
                 if let vis = inlineVis {
                     s.inlineVisualHTML = vis
                     s.onWebContentChanged?()
@@ -1416,8 +1530,8 @@ final class SuperspaceClient: @unchecked Sendable {
                     let freshUserTexts = Set(fresh.filter { $0.kind == "user" }.map(\.text))
                     s.entries.removeAll { $0.id.hasPrefix("opt-") && freshUserTexts.contains($0.text) }
                     s.entries.append(contentsOf: fresh)
-                    if s.entries.count > 120 {
-                        s.entries.removeFirst(s.entries.count - 120)
+                    if s.entries.count > 2500 {
+                        s.entries.removeFirst(s.entries.count - 2500)
                     }
                     if let vis = inlineVis {
                         s.inlineVisualHTML = vis

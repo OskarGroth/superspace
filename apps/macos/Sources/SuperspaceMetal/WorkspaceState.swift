@@ -380,6 +380,9 @@ enum HitAction {
     case activatePreviewPort(Int)
     case triggerSurfaceAction(action: String, label: String)
     case focusTerminal
+    case copyText(String)
+    case openURL(String)
+    case executePaletteItem(PaletteAction)
 }
 
 struct HitRegion {
@@ -399,6 +402,9 @@ final class WorkspaceState: @unchecked Sendable {
     var sessions: [SessionItem] = []
     var activeSessionId: String? = nil
     var activeSessionCwd: String? = nil
+    var currentStreamId: String? = nil
+    var earlierCursor: String? = nil
+    var loadingEarlier: Bool = false
     var entries: [ChatEntry] = []
     var livePartialText: String? = nil
     var livePhase: String = "idle"

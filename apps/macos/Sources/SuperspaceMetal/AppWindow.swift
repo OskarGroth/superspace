@@ -96,6 +96,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     private var webSlotFocused: Bool = false
     private var trackingAreaRef: NSTrackingArea?
     private var windowCloseObserver: NSObjectProtocol?
+    private var remoteTerminal: RemoteTerminalClient?
+    private var remoteTerminalSessionId: String?
 
     // Native transparent multi-line AppKit composer overlay
     private let composerScrollView = NSScrollView()
@@ -151,6 +153,10 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
         renderer.terminalPTY.onOutput = { [weak self] in
             self?.requestRender()
+        }
+        renderer.onTerminalResize = { [weak self] cols, rows in
+            guard let self, self.client.isTailnetHost else { return }
+            self.remoteTerminal?.resize(cols: cols, rows: rows)
         }
     }
 
@@ -287,7 +293,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     }
 
     private func syncComposerOverlayGeometry() {
-        let shouldShow = !inHarnessMode && !suppressOverlayComposer && state.currentComposerInputRectPt.width >= 24 && state.currentComposerInputRectPt.height >= 18
+        let shouldShow = !inHarnessMode && !suppressOverlayComposer && !renderer.commandPalette.isOpen && state.currentComposerInputRectPt.width >= 24 && state.currentComposerInputRectPt.height >= 18
         if composerScrollView.isHidden != !shouldShow {
             composerScrollView.isHidden = !shouldShow
         }
@@ -341,6 +347,11 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             stopDisplayLink()
             renderer.osrBridge.stop()
             renderer.terminalPTY.stop()
+            remoteTerminal?.stop()
+            remoteTerminal = nil
+            remoteTerminalSessionId = nil
+            renderer.isRemoteTerminalConnected = false
+            renderer.remoteTerminalStatusLabel = nil
             return
         }
 
@@ -398,6 +409,11 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         stopDisplayLink()
         renderer.osrBridge.stop()
         renderer.terminalPTY.stop()
+        remoteTerminal?.stop()
+        remoteTerminal = nil
+        remoteTerminalSessionId = nil
+        renderer.isRemoteTerminalConnected = false
+        renderer.remoteTerminalStatusLabel = nil
     }
 
     /// Starts Chromium OSR lazily ONLY when a `.web` companion slot is open; schedules 20s idle teardown otherwise.
@@ -414,15 +430,59 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
     }
 
-    /// Starts the native local `forkpty` shell lazily ONLY when a `.terminal` slot is open.
+    /// Starts either the zero-latency local `forkpty` shell (localhost) or a host-owned remote
+    /// Tailscale PTY (`RemoteTerminalClient` over `https://*.ts.net`) lazily ONLY when `.terminal` is open.
     func syncTerminalLifecycle() {
         if state.companionSlots.contains(.terminal) {
-            if !renderer.terminalPTY.isRunning {
-                let cwd = state.activeSessionCwd ?? NSHomeDirectory()
-                renderer.terminalPTY.start(cwd: cwd)
+            if client.isTailnetHost {
+                if renderer.terminalPTY.isRunning {
+                    renderer.terminalPTY.stop()
+                }
+                if remoteTerminal == nil {
+                    let apiClient = self.client
+                    if let remote = try? RemoteTerminalClient(
+                        baseURL: apiClient.baseURL,
+                        keyProvider: { [weak apiClient] in apiClient?.currentVerifiedSecret() }
+                    ) {
+                        remote.onOutput = { [weak self] data in
+                            self?.renderer.terminalPTY.feedRemoteOutput(data)
+                        }
+                        remote.onStateChange = { [weak self] label in
+                            guard let self else { return }
+                            self.renderer.isRemoteTerminalConnected = self.remoteTerminal?.isConnected ?? false
+                            self.renderer.remoteTerminalStatusLabel = label
+                            self.state.markDirty()
+                        }
+                        self.remoteTerminal = remote
+                    }
+                }
+                let desiredSid = state.activeSessionId
+                if remoteTerminalSessionId != desiredSid || remoteTerminal?.activeTerminalId == nil {
+                    let grid = renderer.currentTerminalGridSize
+                    remoteTerminalSessionId = desiredSid
+                    remoteTerminal?.open(sessionId: desiredSid, cols: grid.cols, rows: grid.rows)
+                }
+            } else {
+                if let remote = remoteTerminal {
+                    remote.stop()
+                    remoteTerminal = nil
+                    remoteTerminalSessionId = nil
+                    renderer.isRemoteTerminalConnected = false
+                    renderer.remoteTerminalStatusLabel = nil
+                }
+                if !renderer.terminalPTY.isRunning {
+                    let cwd = state.activeSessionCwd ?? NSHomeDirectory()
+                    renderer.terminalPTY.start(cwd: cwd)
+                }
             }
         } else {
             state.terminalFocused = false
+            if let remote = remoteTerminal {
+                remote.close()
+                remoteTerminalSessionId = nil
+                renderer.isRemoteTerminalConnected = false
+                renderer.remoteTerminalStatusLabel = nil
+            }
         }
     }
 
@@ -653,6 +713,21 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
 
         // Hit test in reverse painter order (topmost interactive controls first)
         if let region = topHitRegion(at: pt) {
+            // While `⌘K` Command Palette is open, only allow executing a palette item or clicking inside the card
+            if renderer.commandPalette.isOpen {
+                if case .executePaletteItem(let action) = region.action {
+                    renderer.commandPalette.close()
+                    executePaletteAction(action)
+                    state.markDirty()
+                    return
+                }
+                if !renderer.lastCommandPaletteRectPt.contains(pt) {
+                    renderer.commandPalette.close()
+                    state.markDirty()
+                }
+                return
+            }
+
             switch region.action {
             case .selectSession(let sid):
                 blurComposer()
@@ -660,6 +735,11 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 webSlotFocused = false
                 renderer.selection.clearSelection()
                 client.selectSession(sid)
+                if client.isTailnetHost && state.companionSlots.contains(.terminal) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.syncTerminalLifecycle()
+                    }
+                }
                 return
 
             case .selectArtifact(let aid):
@@ -830,6 +910,32 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 state.markDirty()
                 return
 
+            case .copyText(let str):
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(str, forType: .string)
+                state.composerStatusNote = "Copied to clipboard"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+                state.markDirty()
+                return
+
+            case .openURL(let urlStr):
+                if let url = URL(string: urlStr),
+                   let scheme = url.scheme?.lowercased(),
+                   (scheme == "http" || scheme == "https") {
+                    NSWorkspace.shared.open(url)
+                } else {
+                    state.composerStatusNote = "Blocked non-HTTP URL"
+                    state.composerStatusExpiry = state.elapsedTime + 2.5
+                    state.markDirty()
+                }
+                return
+
+            case .executePaletteItem(let action):
+                renderer.commandPalette.close()
+                executePaletteAction(action)
+                state.markDirty()
+                return
+
             case .focusSlot(let idx):
                 if idx < state.companionSlots.count {
                     state.activeFullscreenSlotIndex = idx
@@ -912,6 +1018,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 }
                 return
             }
+        }
+
+        if renderer.commandPalette.isOpen {
+            if !renderer.lastCommandPaletteRectPt.contains(pt) {
+                renderer.commandPalette.close()
+                state.markDirty()
+            }
+            return
         }
 
         // Check native text selection in Chat / Diffs
@@ -1008,11 +1122,17 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             }
         }
 
-        // Smooth spring-damped chat thread scroll
+        // Smooth spring-damped chat thread scroll + lazy `/api/sessions/:id/earlier` pagination
         if state.expansionSpring.position < 0.5 {
             let delta = Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 14.0)
             let nextTarget = max(0, min(state.threadMaxScrollY, state.scrollSpring.target + delta))
             state.scrollSpring.animate(to: nextTarget)
+            if state.threadMaxScrollY > 0 &&
+                state.scrollSpring.target >= state.threadMaxScrollY - 120 &&
+                state.earlierCursor != nil &&
+                !state.loadingEarlier {
+                client.loadEarlierEntries()
+            }
         }
     }
 
@@ -1028,7 +1148,19 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         case "\r":
             state.toggleFullscreen()
             return true
+        case "k":
+            renderer.commandPalette.toggle(state: state)
+            if renderer.commandPalette.isOpen {
+                blurComposer()
+                state.terminalFocused = false
+                webSlotFocused = false
+                renderer.selection.searchOpen = false
+                window?.makeFirstResponder(self)
+            }
+            state.markDirty()
+            return true
         case "f":
+            renderer.commandPalette.close()
             renderer.selection.searchOpen.toggle()
             if renderer.selection.searchOpen {
                 blurComposer()
@@ -1042,8 +1174,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             state.markDirty()
             return true
         case "n":
+            renderer.commandPalette.close()
             blurComposer()
             presentNewSessionAlert()
+            return true
+        case "r":
+            if let sid = state.activeSessionId ?? state.sessions.first?.id {
+                client.fetchChanges(sessionId: sid)
+            }
             return true
         case "t":
             state.toggleCompanionSlot(.terminal)
@@ -1067,11 +1205,12 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 syncWebContent()
             }
             return true
-        case "i":
+        case "h" where flags.contains(.shift), "i":
             state.showHud.toggle()
             state.markDirty()
             return true
         case "p":
+            renderer.commandPalette.close()
             blurComposer()
             presentPairingAlert()
             return true
@@ -1083,7 +1222,77 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
     }
 
+    private func executePaletteAction(_ action: PaletteAction) {
+        let activeSid = state.activeSessionId ?? state.sessions.first?.id ?? "offline-1"
+        switch action {
+        case .selectSession(let sid):
+            blurComposer()
+            state.terminalFocused = false
+            webSlotFocused = false
+            renderer.selection.clearSelection()
+            client.selectSession(sid)
+            if client.isTailnetHost && state.companionSlots.contains(.terminal) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncTerminalLifecycle()
+                }
+            }
+        case .selectArtifact(let aid):
+            blurComposer()
+            state.terminalFocused = false
+            state.selectArtifact(aid)
+            syncOSRLifecycle()
+        case .toggleSlot(let kind):
+            blurComposer()
+            state.toggleCompanionSlot(kind)
+            if kind == .diffs {
+                client.fetchChanges(sessionId: activeSid)
+            }
+            syncOSRLifecycle()
+            syncTerminalLifecycle()
+        case .newSession:
+            blurComposer()
+            presentNewSessionAlert()
+        case .toggleFullscreen:
+            state.toggleFullscreen()
+        case .toggleTheme:
+            state.toggleTheme()
+            if state.hasWebSlotOpen {
+                syncWebContent()
+            }
+        case .toggleHud:
+            state.showHud.toggle()
+        case .openSearch:
+            renderer.selection.searchOpen = true
+            blurComposer()
+            state.terminalFocused = false
+            webSlotFocused = false
+            window?.makeFirstResponder(self)
+        case .promptPairing:
+            blurComposer()
+            presentPairingAlert()
+        case .cyclePermissionMode:
+            let order = ["default", "auto", "plan", "super"]
+            let normalized = state.activePermissionMode == "bypassPermissions" ? "super" : state.activePermissionMode
+            let nextIdx = ((order.firstIndex(of: normalized) ?? -1) + 1) % order.count
+            client.setPermissionMode(sessionId: activeSid, mode: order[nextIdx])
+        case .interruptTurn:
+            client.interruptSession(sessionId: activeSid)
+        case .archiveActiveSession:
+            client.archiveSession(sessionId: activeSid)
+        case .refreshDiffs:
+            client.fetchChanges(sessionId: activeSid)
+        case .activatePreviewPort(let port):
+            client.activatePreview(port: port)
+        }
+        state.markDirty()
+    }
+
     private func handleEscapeAction() {
+        if renderer.commandPalette.isOpen {
+            renderer.commandPalette.close()
+            state.markDirty()
+            return
+        }
         if renderer.selection.searchOpen {
             renderer.selection.searchOpen = false
             renderer.selection.searchQuery = ""
@@ -1261,9 +1470,23 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             }
             if lower == "v" {
                 let pasteStr = NSPasteboard.general.string(forType: .string) ?? ""
+                if renderer.commandPalette.isOpen {
+                    if !pasteStr.isEmpty {
+                        let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
+                        renderer.commandPalette.updateQuery(renderer.commandPalette.query + singleLine, state: state)
+                        state.markDirty()
+                    }
+                    return
+                }
                 if state.terminalFocused {
                     if !pasteStr.isEmpty {
-                        renderer.terminalPTY.write(pasteStr)
+                        if client.isTailnetHost {
+                            if let data = pasteStr.data(using: .utf8) {
+                                remoteTerminal?.sendInput(data)
+                            }
+                        } else {
+                            renderer.terminalPTY.write(pasteStr)
+                        }
                         state.terminalScrollLines = 0
                     }
                     return
@@ -1285,6 +1508,52 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 state.markDirty()
                 return
             }
+        }
+
+        // 0. Active Liquid Glass `⌘K` Command Palette typing & navigation
+        if renderer.commandPalette.isOpen {
+            if event.keyCode == 53 { // Escape
+                renderer.commandPalette.close()
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 126 { // Up Arrow
+                renderer.commandPalette.moveSelection(delta: -1)
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 125 { // Down Arrow
+                renderer.commandPalette.moveSelection(delta: 1)
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+                if let item = renderer.commandPalette.selectedItem() {
+                    renderer.commandPalette.close()
+                    executePaletteAction(item.action)
+                } else {
+                    renderer.commandPalette.close()
+                }
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                var q = renderer.commandPalette.query
+                if !q.isEmpty {
+                    q.removeLast()
+                    renderer.commandPalette.updateQuery(q, state: state)
+                    state.markDirty()
+                }
+                return
+            }
+            if !flags.contains(.command) && !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                renderer.commandPalette.updateQuery(renderer.commandPalette.query + typed, state: state)
+                state.markDirty()
+                return
+            }
+            return
         }
 
         // 1. Active `⌘F` Find-in-Thread search bar typing
@@ -1319,7 +1588,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             return
         }
 
-        // 2. Native Terminal PTY focused keyboard forwarding (including Escape, arrows, Ctrl+C/D/Z!)
+        // 2. Native / Remote Tailscale Terminal PTY focused keyboard forwarding (including Escape, arrows, Ctrl+C/D/Z!)
         if state.terminalFocused && state.companionSlots.contains(.terminal) {
             if let data = NativeTerminalPTY.encodeKeyEvent(
                 keyCode: event.keyCode,
@@ -1327,7 +1596,11 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 modifiers: event.modifierFlags
             ) {
                 state.terminalScrollLines = 0
-                renderer.terminalPTY.writeBytes(data)
+                if client.isTailnetHost {
+                    remoteTerminal?.sendInput(data)
+                } else {
+                    renderer.terminalPTY.writeBytes(data)
+                }
             }
             return
         }

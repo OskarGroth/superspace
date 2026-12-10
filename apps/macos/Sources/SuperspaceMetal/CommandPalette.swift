@@ -1,0 +1,488 @@
+import Foundation
+
+// MARK: - Command Palette Action & Item Models
+
+/// Semantic action executed when a user confirms an item in the Liquid Glass `⌘K` Command Palette.
+enum PaletteAction: Equatable {
+    case selectSession(String)
+    case selectArtifact(String)
+    case toggleSlot(CompanionSlotKind)
+    case newSession
+    case toggleFullscreen
+    case toggleTheme
+    case toggleHud
+    case openSearch
+    case promptPairing
+    case cyclePermissionMode
+    case interruptTurn
+    case archiveActiveSession
+    case refreshDiffs
+    case activatePreviewPort(Int)
+}
+
+/// Single displayable row in the `⌘K` Command Palette results list.
+struct PaletteItem: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+    /// One of `"Session"`, `"Surface"`, `"Artifact"`, `"Preview"`, or `"Command"`.
+    let category: String
+    let shortcut: String?
+    let action: PaletteAction
+}
+
+// MARK: - Command Palette Controller & Fuzzy Search Engine
+
+/// Fast, zero-dependency fuzzy search and action registry for the Liquid Glass `⌘K` Command Palette.
+final class CommandPaletteController {
+    var isOpen: Bool = false
+    var query: String = ""
+    var selectedIndex: Int = 0
+    var results: [PaletteItem] = []
+
+    /// Maximum visible items returned by `updateQuery(_:state:)`.
+    private static let maxResults = 10
+
+    private struct Candidate {
+        let item: PaletteItem
+        let keywords: String
+        let basePriority: Int
+    }
+
+    init() {}
+
+    // MARK: - Lifecycle
+
+    func open(state: WorkspaceState) {
+        isOpen = true
+        query = ""
+        selectedIndex = 0
+        updateQuery("", state: state)
+    }
+
+    func close() {
+        isOpen = false
+        query = ""
+        selectedIndex = 0
+        results = []
+    }
+
+    func toggle(state: WorkspaceState) {
+        if isOpen {
+            close()
+        } else {
+            open(state: state)
+        }
+    }
+
+    // MARK: - Query & Selection
+
+    /// Rebuilds the live candidate list from `WorkspaceState` and ranks matches using
+    /// prefix- and word-boundary-boosted fuzzy subsequence scoring, capped to the top 10 results.
+    func updateQuery(_ q: String, state: WorkspaceState) {
+        let queryChanged = (q != query)
+        let previousSelectedId = selectedItem()?.id
+        query = q
+
+        let candidates = buildCandidates(state: state)
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.isEmpty {
+            let sorted = candidates.sorted { lhs, rhs in
+                if lhs.basePriority != rhs.basePriority {
+                    return lhs.basePriority > rhs.basePriority
+                }
+                return lhs.item.title.localizedCaseInsensitiveCompare(rhs.item.title) == .orderedAscending
+            }
+            results = Array(sorted.prefix(Self.maxResults).map(\.item))
+        } else {
+            let tokens = trimmed
+                .split(whereSeparator: { $0.isWhitespace })
+                .map { String($0) }
+
+            var scored: [(item: PaletteItem, score: Int, priority: Int)] = []
+            scored.reserveCapacity(candidates.count)
+
+            for cand in candidates {
+                if let totalScore = scoreCandidate(cand, fullQuery: trimmed, tokens: tokens) {
+                    scored.append((cand.item, totalScore, cand.basePriority))
+                }
+            }
+
+            scored.sort { lhs, rhs in
+                if lhs.score != rhs.score {
+                    return lhs.score > rhs.score
+                }
+                if lhs.priority != rhs.priority {
+                    return lhs.priority > rhs.priority
+                }
+                return lhs.item.title.localizedCaseInsensitiveCompare(rhs.item.title) == .orderedAscending
+            }
+
+            results = Array(scored.prefix(Self.maxResults).map(\.item))
+        }
+
+        if results.isEmpty {
+            selectedIndex = 0
+        } else if queryChanged {
+            selectedIndex = 0
+        } else if let prevId = previousSelectedId,
+                  let preservedIdx = results.firstIndex(where: { $0.id == prevId }) {
+            selectedIndex = preservedIdx
+        } else {
+            selectedIndex = max(0, min(selectedIndex, results.count - 1))
+        }
+    }
+
+    /// Moves `selectedIndex` by `delta`, wrapping cleanly around `results.count`.
+    func moveSelection(delta: Int) {
+        guard !results.isEmpty else {
+            selectedIndex = 0
+            return
+        }
+        let count = results.count
+        selectedIndex = ((selectedIndex + delta) % count + count) % count
+    }
+
+    func selectedItem() -> PaletteItem? {
+        guard selectedIndex >= 0 && selectedIndex < results.count else { return nil }
+        return results[selectedIndex]
+    }
+
+    // MARK: - Candidate Registry
+
+    private func buildCandidates(state: WorkspaceState) -> [Candidate] {
+        var list: [Candidate] = []
+        list.reserveCapacity(
+            state.sessions.count +
+            CompanionSlotKind.allCases.count +
+            state.spaceArtifacts.count +
+            state.previewStatus.ports.count +
+            10
+        )
+
+        // 1. Live Sessions
+        for (idx, session) in state.sessions.enumerated() {
+            let isActive = (session.id == state.activeSessionId)
+            var parts: [String] = [session.backendBadge, session.projectName]
+            if isActive {
+                parts.append("Active")
+            } else if session.pendingCount > 0 {
+                parts.append("\(session.pendingCount) pending")
+            } else if session.status == "working" {
+                parts.append("Working")
+            } else if session.status == "waiting" {
+                parts.append("Waiting")
+            }
+            let item = PaletteItem(
+                id: "session:\(session.id)",
+                title: session.title.isEmpty ? "Untitled Session" : session.title,
+                subtitle: parts.joined(separator: " · "),
+                category: "Session",
+                shortcut: nil,
+                action: .selectSession(session.id)
+            )
+            // Boost active / working / recent sessions when query is empty
+            let recencyBonus = max(0, 20 - idx * 3)
+            let stateBonus = session.pendingCount > 0 ? 15 : (session.status == "working" ? 10 : (isActive ? 8 : 0))
+            let keywords = "\(session.backend) \(session.backendBadge) \(session.projectName) \(session.status) \(session.cwd)"
+            list.append(Candidate(item: item, keywords: keywords, basePriority: 80 + recencyBonus + stateBonus))
+        }
+
+        // 2. Companion Canvas Surfaces (`CompanionSlotKind`)
+        for (idx, slot) in CompanionSlotKind.allCases.enumerated() {
+            let isVisible = state.companionSlots.contains(slot)
+            let subtitle = isVisible
+                ? "Visible on canvas · toggle off"
+                : "Open \(slot.label.lowercased()) surface beside chat"
+            let item = PaletteItem(
+                id: "surface:\(slot.rawValue)",
+                title: "Toggle \(slot.label)",
+                subtitle: subtitle,
+                category: "Surface",
+                shortcut: nil,
+                action: .toggleSlot(slot)
+            )
+            list.append(Candidate(
+                item: item,
+                keywords: keywordsForSlot(slot),
+                basePriority: 70 - idx
+            ))
+        }
+
+        // 3. Space Artifacts
+        for (idx, artifact) in state.spaceArtifacts.enumerated() {
+            let isSelected = (artifact.id == state.selectedArtifactId)
+            let kindLabel = artifact.kind.prefix(1).uppercased() + artifact.kind.dropFirst()
+            let subtitle = isSelected ? "\(kindLabel) · Active" : kindLabel
+            let item = PaletteItem(
+                id: "artifact:\(artifact.id)",
+                title: artifact.title.isEmpty ? "Artifact" : artifact.title,
+                subtitle: subtitle,
+                category: "Artifact",
+                shortcut: nil,
+                action: .selectArtifact(artifact.id)
+            )
+            list.append(Candidate(
+                item: item,
+                keywords: "\(artifact.kind) artifact space",
+                basePriority: 52 - min(idx, 12)
+            ))
+        }
+
+        // 4. Detected Preview Ports
+        for (idx, detected) in state.previewStatus.ports.enumerated() {
+            let isActive = (state.previewStatus.activePort == detected.port)
+            var parts: [String] = [detected.command]
+            if let title = detected.sessionTitle, !title.isEmpty {
+                parts.append(title)
+            }
+            if isActive {
+                parts.append("Active")
+            }
+            let item = PaletteItem(
+                id: "preview:\(detected.port)",
+                title: "Preview localhost:\(detected.port)",
+                subtitle: parts.joined(separator: " · "),
+                category: "Preview",
+                shortcut: nil,
+                action: .activatePreviewPort(detected.port)
+            )
+            let keywords = "\(detected.port) \(detected.command) \(detected.sessionTitle ?? "") port dev server web"
+            list.append(Candidate(
+                item: item,
+                keywords: keywords,
+                basePriority: (isActive ? 74 : 62) - min(idx, 10)
+            ))
+        }
+
+        // 5. Core Workspace Commands
+        let commands: [(id: String, title: String, subtitle: String, shortcut: String?, action: PaletteAction, keywords: String, priority: Int)] = [
+            (
+                "cmd:new-session",
+                "New Session",
+                "Start a new agent session on localhost or Tailscale",
+                "⌘N",
+                .newSession,
+                "create start agent claude codex gemini prompt",
+                95
+            ),
+            (
+                "cmd:toggle-fullscreen",
+                state.isFullscreenTarget ? "Exit Fullscreen Sky" : "Toggle Fullscreen Sky",
+                "Morph smoothly between split workspace and fullscreen Sky",
+                "⌘↵",
+                .toggleFullscreen,
+                "fullscreen expand zoom sky stage focus",
+                88
+            ),
+            (
+                "cmd:open-search",
+                "Find in Thread",
+                "Search messages, tool calls, and code blocks",
+                "⌘F",
+                .openSearch,
+                "find search filter grep thread chat",
+                84
+            ),
+            (
+                "cmd:refresh-diffs",
+                "Refresh Git Changes",
+                "Reload uncommitted git diffs for the active session",
+                "⌘R",
+                .refreshDiffs,
+                "git diff changes reload status hunks",
+                76
+            ),
+            (
+                "cmd:cycle-permission",
+                "Cycle Permission Mode",
+                "Current mode: \(state.activePermissionMode)",
+                "⇧⇥",
+                .cyclePermissionMode,
+                "permission approval mode plan default acceptEdits",
+                73
+            ),
+            (
+                "cmd:toggle-theme",
+                state.lightModeTarget ? "Switch to Obsidian Dark" : "Switch to Nordic Daylight",
+                "Animate workspace theme between obsidian dark and daylight",
+                "⌘⇧L",
+                .toggleTheme,
+                "theme dark light appearance color mode",
+                68
+            ),
+            (
+                "cmd:interrupt-turn",
+                "Interrupt Active Turn",
+                state.livePhase == "working" ? "Stop the running agent turn immediately" : "Send interrupt signal to active session",
+                "⎋",
+                .interruptTurn,
+                "stop cancel abort interrupt halt turn",
+                state.livePhase == "working" ? 92 : 60
+            ),
+            (
+                "cmd:prompt-pairing",
+                "Pair Host",
+                state.paired ? "Connected · enter a 6-digit code to re-pair" : "Enter 6-digit Tailscale host pairing code",
+                "⌘P",
+                .promptPairing,
+                "pair tailscale connect host key auth",
+                state.needsPairing ? 96 : 58
+            ),
+            (
+                "cmd:toggle-hud",
+                state.showHud ? "Hide Performance HUD" : "Show Performance HUD",
+                "Toggle 120Hz frame pacing and GPU telemetry overlay",
+                "⌘⇧H",
+                .toggleHud,
+                "hud fps performance telemetry metal gpu debug",
+                55
+            ),
+            (
+                "cmd:archive-session",
+                "Archive Active Session",
+                "Archive and hide the currently selected session",
+                nil,
+                .archiveActiveSession,
+                "archive remove hide close session",
+                48
+            )
+        ]
+
+        for cmd in commands {
+            let item = PaletteItem(
+                id: cmd.id,
+                title: cmd.title,
+                subtitle: cmd.subtitle,
+                category: "Command",
+                shortcut: cmd.shortcut,
+                action: cmd.action
+            )
+            list.append(Candidate(item: item, keywords: cmd.keywords, basePriority: cmd.priority))
+        }
+
+        return list
+    }
+
+    private func keywordsForSlot(_ slot: CompanionSlotKind) -> String {
+        switch slot {
+        case .diffs: return "git diff changes review hunks patch"
+        case .terminal: return "pty shell zsh bash console cli"
+        case .surface: return "native surface artifact tier1 blocks"
+        case .web: return "preview browser web chromium live iframe"
+        case .shader: return "shader metal gpu vivid prism stress"
+        }
+    }
+
+    // MARK: - Fuzzy Subsequence Matcher
+
+    private func scoreCandidate(_ cand: Candidate, fullQuery: String, tokens: [String]) -> Int? {
+        var total = 0
+
+        for token in tokens {
+            let titleScore = Self.fuzzyScore(query: token, target: cand.item.title).map { $0 * 3 + 120 }
+            let subtitleScore = Self.fuzzyScore(query: token, target: cand.item.subtitle).map { $0 * 2 + 40 }
+            let categoryScore = Self.fuzzyScore(query: token, target: cand.item.category).map { $0 * 2 + 20 }
+            let keywordScore = Self.fuzzyScore(query: token, target: cand.keywords)
+
+            guard let best = [titleScore, subtitleScore, categoryScore, keywordScore].compactMap({ $0 }).max() else {
+                return nil
+            }
+            total += best
+        }
+
+        // Extra boost when the entire query matches the title directly (strongest user signal).
+        if let directTitle = Self.fuzzyScore(query: fullQuery, target: cand.item.title) {
+            total += directTitle * 2 + 160
+        }
+
+        return total
+    }
+
+    /// Crisp fuzzy subsequence scorer boosting exact, prefix, contiguous, and word-boundary matches.
+    /// Returns `nil` if `query` is not a case-insensitive subsequence of `target`.
+    static func fuzzyScore(query: String, target: String) -> Int? {
+        let qChars = Array(query.lowercased())
+        guard !qChars.isEmpty else { return 0 }
+
+        let origChars = Array(target)
+        let tChars = origChars.map { $0.lowercased().first ?? $0 }
+        guard qChars.count <= tChars.count else { return nil }
+
+        // Fast exact / prefix checks
+        if qChars == tChars {
+            return 600 + qChars.count * 20
+        }
+
+        var qi = 0
+        var score = 0
+        var consecutive = 0
+        var prevMatchIndex = -1
+        var firstMatchIndex = -1
+
+        for ti in 0..<tChars.count {
+            guard qi < qChars.count else { break }
+            if tChars[ti] == qChars[qi] {
+                if firstMatchIndex < 0 {
+                    firstMatchIndex = ti
+                }
+
+                // Base character match
+                score += 18
+
+                // Consecutive streak bonus
+                if prevMatchIndex >= 0 && ti == prevMatchIndex + 1 {
+                    consecutive += 1
+                    score += 22 + min(consecutive * 4, 24)
+                } else {
+                    consecutive = 0
+                    if prevMatchIndex >= 0 {
+                        let gap = ti - prevMatchIndex - 1
+                        score -= min(gap * 2, 18)
+                    }
+                }
+
+                // Word-boundary & camelCase transition boost
+                if ti == 0 {
+                    score += 42
+                } else {
+                    let prevOrig = origChars[ti - 1]
+                    let currOrig = origChars[ti]
+                    if isBoundarySeparator(prevOrig) {
+                        score += 34
+                    } else if prevOrig.isLowercase && currOrig.isUppercase {
+                        score += 28
+                    }
+                }
+
+                prevMatchIndex = ti
+                qi += 1
+            }
+        }
+
+        guard qi == qChars.count else { return nil }
+
+        // Prefix match boost
+        if firstMatchIndex == 0 && prevMatchIndex == qChars.count - 1 {
+            score += 220
+        } else if firstMatchIndex == 0 {
+            score += 75
+        }
+
+        // Contiguous substring match boost (anywhere in target)
+        if prevMatchIndex - firstMatchIndex + 1 == qChars.count {
+            score += 90
+        }
+
+        // Prefer earlier matches and tighter titles on near-ties
+        score -= min(firstMatchIndex * 2, 30)
+        score -= min(tChars.count - qChars.count, 40)
+
+        return score
+    }
+
+    private static func isBoundarySeparator(_ ch: Character) -> Bool {
+        ch == " " || ch == "-" || ch == "_" || ch == "/" || ch == "." || ch == ":" || ch == "·"
+    }
+}
