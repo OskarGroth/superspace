@@ -32,19 +32,40 @@ public enum SceneBuilder {
         ctx.beginFrame(scale: scale, light: light)
 
         let slots: [CompanionSlotKind] = state.companionSlots.isEmpty ? [.surface] : Array(state.companionSlots.prefix(2))
-        let slotCount = slots.count
-        let fsIdx = max(0, min(state.activeFullscreenSlotIndex, slotCount - 1))
+        let fsIdx = max(0, min(state.activeFullscreenSlotIndex, slots.count - 1))
+        let activeFSKind = slots[fsIdx]
+
+        // Include active + smoothly exiting companion slots for 120Hz Apple spring space transitions
+        var displaySlots: [CompanionSlotKind] = state.slotTransitionOrder.filter { kind in
+            slots.contains(kind) || state.slotPresence(kind) > 0.01
+        }
+        for kind in slots where !displaySlots.contains(kind) {
+            displaySlots.append(kind)
+        }
+        if displaySlots.isEmpty {
+            displaySlots = slots
+        }
+        let displayCount = displaySlots.count
+        let displayFSIdx = displaySlots.firstIndex(of: activeFSKind) ?? 0
+        let totalPresence = displaySlots.reduce(Float(0)) { $0 + state.slotPresence($1) }
+        let effectiveSlotReserve: Float = 260 + min(1.0, max(0.0, totalPresence - 1.0)) * 220
 
         // Responsive FlexLayout honoring interactive column splitter widths (`sidebarWidthPt` & `chatSplitRatio`)
         let sidebarW = max(168, min(state.sidebarWidthPt, W * 0.28))
         let remainingW = max(520, W - sidebarW)
         let ratio = max(0.26, min(0.62, state.chatSplitRatio))
-        let chatTargetW = max(290, min(remainingW - (slotCount == 1 ? 260 : 480), remainingW * ratio))
+        let chatTargetW = max(290, min(remainingW - effectiveSlotReserve, remainingW * ratio))
 
         var companionBoxes: [LayoutBox] = []
-        companionBoxes.reserveCapacity(slotCount)
-        for i in 0..<slotCount {
-            companionBoxes.append(LayoutBox(id: "slot-\(i)", minWidth: 230, flexGrow: 1.0, flexShrink: 1.0))
+        companionBoxes.reserveCapacity(displayCount)
+        for i in 0..<displayCount {
+            let p = state.slotPresence(displaySlots[i])
+            companionBoxes.append(LayoutBox(
+                id: "slot-\(i)",
+                minWidth: max(0, 210 * p),
+                flexGrow: max(0.001, p),
+                flexShrink: 1.0
+            ))
         }
 
         let rootBox = LayoutBox(
@@ -82,25 +103,44 @@ public enum SceneBuilder {
         let splitChromeAlpha = 1.0 - smoothstep(0.04, 0.48, expClamped)
         let splitChatAlpha = 1.0 - smoothstep(0.08, 0.56, expClamped)
 
-        // Compute morphed rects for each companion slot
-        var slotRectsPt: [CGRect] = []
-        slotRectsPt.reserveCapacity(slotCount)
+        // Compute morphed + 120Hz spring-transitioned rects for each displayed companion slot
+        var displaySlotRectsPt: [CGRect] = []
+        displaySlotRectsPt.reserveCapacity(displayCount)
         let fullWindowRect = CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H))
-        for i in 0..<slotCount {
+        for i in 0..<displayCount {
+            let kind = displaySlots[i]
+            let p = state.slotPresence(kind)
             let baseSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: chatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
-            if i == fsIdx {
+            if i == displayFSIdx {
                 let morphed = lerpRect(baseSlotRect, fullWindowRect, t: CGFloat(expRaw))
-                slotRectsPt.append(CGRect(
-                    x: max(0, morphed.origin.x),
+                let slideX = CGFloat((1.0 - p) * 20.0 * (1.0 - expClamped))
+                displaySlotRectsPt.append(CGRect(
+                    x: max(0, morphed.origin.x + slideX),
                     y: max(0, morphed.origin.y),
-                    width: min(CGFloat(W), max(120, morphed.width)),
+                    width: min(CGFloat(W), max(60, morphed.width)),
                     height: min(CGFloat(H), max(120, morphed.height))
                 ))
             } else {
-                slotRectsPt.append(baseSlotRect)
+                let slideX = CGFloat((1.0 - p) * 20.0)
+                displaySlotRectsPt.append(CGRect(
+                    x: baseSlotRect.origin.x + slideX,
+                    y: baseSlotRect.origin.y,
+                    width: max(40, baseSlotRect.width),
+                    height: baseSlotRect.height
+                ))
             }
         }
-        let activeArtifactRectPt = slotRectsPt[fsIdx]
+        // Map active `state.companionSlots` order into `slotRectsPt` so slot indices stay 100% stable
+        var slotRectsPt: [CGRect] = []
+        slotRectsPt.reserveCapacity(slots.count)
+        for kind in slots {
+            if let dIdx = displaySlots.firstIndex(of: kind) {
+                slotRectsPt.append(displaySlotRectsPt[dIdx])
+            } else {
+                slotRectsPt.append(CGRect(x: chatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60)))
+            }
+        }
+        let activeArtifactRectPt = displaySlotRectsPt[displayFSIdx]
 
         let fsRadiusPt = max(0, 14.0 * (1.0 - smoothstep(0.0, 0.96, expClamped)))
         var webSlotGeo: Pass0SlotGeometry? = nil
@@ -117,18 +157,20 @@ public enum SceneBuilder {
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
         var clampedTerminalScrollLines: Int? = nil
 
-        // 0. Companion Slots (Pass 0B: Diffs / Terminal / Surface / Web / Shader)
+        // 0. Companion Slots (Pass 0B: Diffs / Terminal / Surface / Web / Shader / Settings)
         ctx.activeLayer = .nativeArtifact
         var drawOrder: [Int] = []
-        for i in 0..<slotCount where i != fsIdx { drawOrder.append(i) }
-        drawOrder.append(fsIdx)
+        for i in 0..<displayCount where i != displayFSIdx { drawOrder.append(i) }
+        drawOrder.append(displayFSIdx)
 
         for idx in drawOrder {
-            let kind = slots[idx]
-            let rectPt = slotRectsPt[idx]
-            let isFS = (idx == fsIdx)
-            let slotAlpha: Float = isFS ? 1.0 : splitChromeAlpha
-            if slotAlpha <= 0.01 { continue }
+            let kind = displaySlots[idx]
+            let rectPt = displaySlotRectsPt[idx]
+            let isFS = (idx == displayFSIdx)
+            let presence = state.slotPresence(kind)
+            let presenceAlpha = smoothstep(0.0, 0.72, presence)
+            let slotAlpha: Float = (isFS ? 1.0 : splitChromeAlpha) * presenceAlpha
+            if slotAlpha <= 0.01 || rectPt.width < 48 { continue }
 
             let slotRadiusPt: Float = isFS ? fsRadiusPt : 14.0
             let slotRectPx = SIMD4<Float>(
@@ -138,8 +180,10 @@ public enum SceneBuilder {
                 Float(rectPt.height) * scale
             )
 
-            ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusSlot(idx)))
-            if isFS {
+            if let activeIdx = slots.firstIndex(of: kind), presence > 0.45 {
+                ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusSlot(activeIdx)))
+            }
+            if isFS && presence > 0.45 {
                 ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .artifactArea))
             }
 
@@ -280,7 +324,7 @@ public enum SceneBuilder {
         )
 
         // 5. Top Chrome, Stage Bar, Port/Shader Pills, Search Bar, Morphing Sky Capsule & HUD (`.skyTop`)
-        let composerInputRectPt = SkyOverlayView.renderTopChromeAndCapsule(
+        let composerOut = SkyOverlayView.renderTopChromeAndCapsule(
             ctx: ctx,
             state: state,
             slots: slots,
@@ -370,7 +414,11 @@ public enum SceneBuilder {
 
         return RenderScene(
             hitRegions: ctx.hitRegions,
-            composerRectPt: composerInputRectPt,
+            composerRectPt: composerOut.inputRectPt,
+            composerCaretRectPt: composerOut.caretRectPt,
+            composerDesiredHeightPt: composerOut.desiredHeightPt,
+            composerClampedScrollY: composerOut.clampedScrollY,
+            composerLayout: composerOut.layout,
             capsuleRectPt: capsuleRect,
             modalPromptRectPt: modalPromptRectPt,
             commandPaletteRectPt: commandPaletteRectPt,

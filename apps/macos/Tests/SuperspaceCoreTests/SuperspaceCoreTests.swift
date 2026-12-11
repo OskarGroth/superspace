@@ -1224,4 +1224,100 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(state.settingsOpen)
         XCTAssertFalse(state.companionSlots.isEmpty)
     }
+
+    // MARK: - Pure-Metal TextEditor & Space Surface Spring Animations
+
+    func testTextEditorUTF16EmojiSwedishWordSelectionAndUndoRedo() {
+        var editor = TextEditorState()
+        editor.insertText("Hej åäö 🚀 world")
+        XCTAssertEqual(editor.text, "Hej åäö 🚀 world")
+        XCTAssertFalse(editor.hasSelection)
+
+        // Word-left & Shift+word-left select whole words cleanly across emoji and Swedish letters
+        editor.apply(.moveWordLeftAndModifySelection)
+        XCTAssertEqual(editor.selectedText, "world")
+
+        // Cut & paste round-trip
+        let cut = editor.cutSelectedText()
+        XCTAssertEqual(cut, "world")
+        XCTAssertEqual(editor.text, "Hej åäö 🚀 ")
+
+        editor.paste("Metal")
+        XCTAssertEqual(editor.text, "Hej åäö 🚀 Metal")
+
+        // Undo / redo restore exact text and selection cleanly
+        editor.apply(.undo)
+        XCTAssertEqual(editor.text, "Hej åäö 🚀 ")
+        editor.apply(.undo)
+        XCTAssertEqual(editor.text, "Hej åäö 🚀 world")
+        editor.apply(.redo)
+        XCTAssertEqual(editor.text, "Hej åäö 🚀 ")
+
+        // Snapping into the middle of a surrogate pair (🚀 is 2 UTF-16 code units at offset 8..10) never splits the emoji
+        let snapped = editor.snappedUTF16(9)
+        XCTAssertEqual(snapped, 8)
+    }
+
+    func testTextEditorIMEMarkedTextCompositionCommitAndUnmark() {
+        var editor = TextEditorState(text: "Hello ")
+        editor.setMarkedText("ni", selectedRangeUTF16: NSRange(location: 2, length: 0))
+        XCTAssertTrue(editor.hasMarkedText)
+        XCTAssertEqual(editor.text, "Hello ni")
+        XCTAssertEqual(editor.markedTextString, "ni")
+        XCTAssertEqual(editor.markedNSRange, NSRange(location: 6, length: 2))
+
+        // Update preedit text in-place
+        editor.setMarkedText("nihao", selectedRangeUTF16: NSRange(location: 5, length: 0))
+        XCTAssertEqual(editor.text, "Hello nihao")
+        XCTAssertEqual(editor.markedNSRange, NSRange(location: 6, length: 5))
+
+        // Commit IME candidate replaces active marked range and clears marked state
+        editor.insertText("你好")
+        XCTAssertFalse(editor.hasMarkedText)
+        XCTAssertEqual(editor.markedNSRange.location, NSNotFound)
+        XCTAssertEqual(editor.text, "Hello 你好")
+
+        // Unmark cancels preedit marker cleanly while keeping text intact
+        editor.setMarkedText("´", selectedRangeUTF16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(editor.hasMarkedText)
+        editor.unmarkText()
+        XCTAssertFalse(editor.hasMarkedText)
+        XCTAssertEqual(editor.text, "Hello 你好´")
+    }
+
+    func testSpaceSurfaceSpringTransitionsAndLivingBackdropIdlePolicy() {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+
+        // Living Contours backdrop stays smoothly alive in foreground (does NOT freeze when pointer stops)
+        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 1.0)
+        XCTAssertFalse(state.canSuspendTo0Hz)
+
+        // Switching to static Void suspends cleanly to 0Hz once springs settle
+        state.backdropConfig.style = .void
+        XCTAssertTrue(state.canSuspendTo0Hz)
+
+        // Opening Settings triggers a 120Hz spring transition (`0 -> 1`) rather than snapping
+        state.toggleCompanionSlot(.settings)
+        XCTAssertTrue(state.companionSlots.contains(.settings))
+        XCTAssertLessThan(state.slotPresence(.settings), 0.1)
+        XCTAssertFalse(state.allSpringsSettled)
+
+        // Stepping 60 frames at 120Hz (0.5s) brings Settings smoothly to ~1.0
+        for _ in 0..<60 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertGreaterThan(state.slotPresence(.settings), 0.90)
+
+        // Closing Settings keeps `.settings` in `slotTransitionOrder` while gliding out (`1 -> 0`), then prunes it cleanly
+        state.toggleCompanionSlot(.settings)
+        XCTAssertFalse(state.companionSlots.contains(.settings))
+        XCTAssertTrue(state.slotTransitionOrder.contains(.settings))
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertFalse(state.slotTransitionOrder.contains(.settings))
+        XCTAssertEqual(state.slotPresence(.settings), 0.0, accuracy: 0.02)
+    }
 }

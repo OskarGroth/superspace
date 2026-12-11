@@ -269,6 +269,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
 
                 // Transition cleanly into calm settled split state and enable real 0Hz idle suspension
                 state.companionSlots = [.diffs, .surface]
+                state.snapSpaceSlotTransitions()
                 state.activeFullscreenSlotIndex = 0
                 state.sceneMode = .nativeSurface
                 state.setFullscreen(false, immediate: true)
@@ -281,6 +282,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 state.diffScrollSpring.snap(to: 0.0)
                 state.livePhase = "idle"
                 state.composerStatusNote = nil
+                state.allowLivingBackdropIdleSuspend = true
                 state.lastActivityWallTime = CFAbsoluteTimeGetCurrent()
                 v.inHarnessMode = false
 
@@ -462,6 +464,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 state.setLightMode(false, immediate: true)
                 state.setFullscreen(false, immediate: true)
                 state.companionSlots = [.diffs, .terminal]
+                state.snapSpaceSlotTransitions()
                 state.activeFullscreenSlotIndex = 0
                 state.terminalFocused = true
                 state.elapsedTime = 4.2
@@ -473,6 +476,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             if rel == 12 {
                 state.terminalFocused = false
                 state.companionSlots = [.diffs]
+                state.snapSpaceSlotTransitions()
                 state.activeFullscreenSlotIndex = 0
                 let approvalSession = state.sessions.first(where: { $0.title.localizedCaseInsensitiveContains("Archive old orders") })
                     ?? state.sessions.first(where: { $0.pendingCount > 0 || $0.status == "waiting" })
@@ -528,6 +532,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     self.client?.selectSession(cleanSession.id)
                 }
                 state.companionSlots = [.surface]
+                state.snapSpaceSlotTransitions()
                 state.activeFullscreenSlotIndex = 0
                 state.sceneMode = .nativeSurface
                 state.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
@@ -542,6 +547,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 state.setLightMode(false, immediate: true)
                 state.setFullscreen(false, immediate: true)
                 state.companionSlots = [.surface]
+                state.snapSpaceSlotTransitions()
                 state.activeFullscreenSlotIndex = 0
                 state.sceneMode = .nativeSurface
                 state.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
@@ -554,6 +560,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             if rel == 52 && !osrStartedForShot4 {
                 osrStartedForShot4 = true
                 state.companionSlots = [.web]
+                state.snapSpaceSlotTransitions()
                 state.activeFullscreenSlotIndex = 0
                 state.sceneMode = .webOSR
                 state.setLightMode(false, immediate: true)
@@ -589,6 +596,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     state.skyCardsSpring.snap(to: 1.0)
                     state.deckFanSpring.snap(to: 0.0)
                     state.companionSlots = [.web]
+                state.snapSpaceSlotTransitions()
                     state.activeFullscreenSlotIndex = 0
                     state.sceneMode = .webOSR
                     state.elapsedTime = 6.2
@@ -603,6 +611,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     }
                     state.setLightMode(false, immediate: true)
                     state.companionSlots = [.diffs]
+                state.snapSpaceSlotTransitions()
                     state.activeFullscreenSlotIndex = 0
                     state.sceneMode = .nativeSurface
                     state.expansionSpring.snap(to: 0.52)
@@ -619,6 +628,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     state.setLightMode(true, immediate: true)
                     state.setFullscreen(false, immediate: true)
                     state.companionSlots = [.diffs, .surface]
+                    state.snapSpaceSlotTransitions()
                     state.activeFullscreenSlotIndex = 0
                     state.sceneMode = .nativeSurface
                     state.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
@@ -631,6 +641,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     state.setLightMode(false, immediate: true)
                     state.setFullscreen(false, immediate: true)
                     state.companionSlots = [.diffs, .terminal]
+                state.snapSpaceSlotTransitions()
                     state.activeFullscreenSlotIndex = 0
                     state.terminalFocused = false
                     v.renderer.commandPalette.open(state: state)
@@ -645,6 +656,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     state.setLightMode(false, immediate: true)
                     state.setFullscreen(false, immediate: true)
                     state.companionSlots = [.settings]
+                    state.snapSpaceSlotTransitions()
                     state.activeFullscreenSlotIndex = 0
                     state.settingsScrollSpring.snap(to: 0)
                     state.elapsedTime = 8.4
@@ -654,6 +666,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 case 42:
                     // 9. De-Slopped New Session Liquid Glass Sheet (Super / Auto / Ask / Plan)
                     state.companionSlots = [.diffs]
+                state.snapSpaceSlotTransitions()
                     state.newSessionSheet.isOpen = true
                     state.newSessionSheet.folders = ["/Users/demo/acme-app", "/Users/demo/field-notes", "/Users/demo/superspace"]
                     state.newSessionSheet.selectedFolderIndex = 0
@@ -755,6 +768,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                 }
 
                 state.companionSlots = [.diffs, .terminal]
+                state.snapSpaceSlotTransitions()
                 state.activeFullscreenSlotIndex = 0
                 state.sceneMode = .nativeSurface
                 state.terminalFocused = true
@@ -795,6 +809,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     archiveSwitchStartWall = nowWall
                     v.renderer.commandPalette.close()
                     state.companionSlots = [.diffs]
+                state.snapSpaceSlotTransitions()
                     state.activeFullscreenSlotIndex = 0
                     state.sceneMode = .nativeSurface
                     v.syncOSRLifecycle()
@@ -856,6 +871,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                         self.client?.selectSession(cleanId)
                     }
                     state.companionSlots = [.diffs, .surface]
+                    state.snapSpaceSlotTransitions()
                     state.activeFullscreenSlotIndex = 0
                     state.sceneMode = .nativeSurface
                     if !state.spaceArtifacts.contains(where: { $0.id == WorkspaceState.defaultNativeSurface.id }) {

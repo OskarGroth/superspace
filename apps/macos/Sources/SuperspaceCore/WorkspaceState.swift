@@ -600,6 +600,10 @@ public struct Pass0SlotGeometry: Equatable, Sendable {
 public struct RenderScene {
     public let hitRegions: [HitRegion]
     public let composerRectPt: CGRect
+    public let composerCaretRectPt: CGRect
+    public let composerDesiredHeightPt: CGFloat
+    public let composerClampedScrollY: Float
+    public let composerLayout: TextEditorLayout?
     public let capsuleRectPt: CGRect
     public let modalPromptRectPt: CGRect?
     public let commandPaletteRectPt: CGRect
@@ -637,6 +641,10 @@ public struct RenderScene {
     public init(
         hitRegions: [HitRegion],
         composerRectPt: CGRect,
+        composerCaretRectPt: CGRect = .zero,
+        composerDesiredHeightPt: CGFloat = 44,
+        composerClampedScrollY: Float = 0,
+        composerLayout: TextEditorLayout? = nil,
         capsuleRectPt: CGRect,
         modalPromptRectPt: CGRect?,
         commandPaletteRectPt: CGRect = .zero,
@@ -673,6 +681,10 @@ public struct RenderScene {
     ) {
         self.hitRegions = hitRegions
         self.composerRectPt = composerRectPt
+        self.composerCaretRectPt = composerCaretRectPt
+        self.composerDesiredHeightPt = composerDesiredHeightPt
+        self.composerClampedScrollY = composerClampedScrollY
+        self.composerLayout = composerLayout
         self.capsuleRectPt = capsuleRectPt
         self.modalPromptRectPt = modalPromptRectPt
         self.commandPaletteRectPt = commandPaletteRectPt
@@ -811,18 +823,53 @@ public final class WorkspaceState: @unchecked Sendable {
     public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [])
 
     // Multi-Slot Living Canvas state (1 or 2 simultaneous companion slots beside Chat)
-    public var companionSlots: [CompanionSlotKind] = [.surface]
+    public var companionSlots: [CompanionSlotKind] = [.surface] {
+        didSet {
+            if oldValue != companionSlots {
+                syncSpaceSlotTransitions(previous: oldValue)
+            }
+        }
+    }
     public var activeFullscreenSlotIndex: Int = 0
     public var currentSlotRectsPt: [CGRect] = []
+    /// Ordered active + exiting companion slots currently animating on the Space.
+    public private(set) var slotTransitionOrder: [CompanionSlotKind] = [.surface]
+    /// 120Hz Apple spring presence (`0.0` hidden -> `1.0` settled) per companion surface kind.
+    public var slotPresenceSprings: [CompanionSlotKind: Spring1D] = {
+        var map: [CompanionSlotKind: Spring1D] = [:]
+        for kind in CompanionSlotKind.allCases {
+            map[kind] = Spring1D.apple(response: 0.34, dampingFraction: 0.85, initial: kind == .surface ? 1.0 : 0.0)
+        }
+        return map
+    }()
 
     // Real Space artifacts fetched from GET /api/spaces?space=main (+ inline superspace-ui visuals)
     public var spaceArtifacts: [SpaceArtifact] = []
     public var selectedArtifactId: String? = nil
     public var inlineVisualHTML: (title: String, html: String)? = nil
 
-    // Composer text input state (synced with native multi-line AppKit NSTextView overlay)
-    public var composerText: String = ""
-    public var markedText: String = ""
+    // Pure-Metal composer text editor state (driven by NSTextInputClient — zero NSTextView!)
+    public var composerEditor = TextEditorState()
+    public var caretBlinkVisible: Bool = true
+    public var composerText: String {
+        get { composerEditor.text }
+        set {
+            if composerEditor.text != newValue {
+                composerEditor.setText(newValue, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
+    public var markedText: String {
+        get { composerEditor.markedTextString }
+        set {
+            if newValue.isEmpty {
+                composerEditor.unmarkText()
+            } else {
+                let len = newValue.utf16.count
+                composerEditor.setMarkedText(newValue, selectedRangeUTF16: NSRange(location: len, length: 0))
+            }
+        }
+    }
     public var composerFocused: Bool {
         get { focusTarget == .composer }
         set {
@@ -885,6 +932,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public var lastActivityWallTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     public var isDisplaySuspended: Bool = false
     public var idleSuspensionCount: Int = 0
+    /// When false (interactive default), living `Contours`/`Aurora` backdrops drift smoothly even when the pointer stops.
+    /// Benchmarks and explicit power-save modes can set this true to test/force 0Hz idle suspension.
+    public var allowLivingBackdropIdleSuspend: Bool = false
     public var onNeedsDisplay: (() -> Void)?
     public var onWebContentChanged: (() -> Void)?
 
@@ -931,6 +981,52 @@ public final class WorkspaceState: @unchecked Sendable {
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll
         }
+        composerHeightPt = scene.composerDesiredHeightPt
+        composerEditor.scrollY = scene.composerClampedScrollY
+    }
+
+    // MARK: - 120Hz Space Surface Spring Transitions
+
+    public func slotPresence(_ kind: CompanionSlotKind) -> Float {
+        let raw = slotPresenceSprings[kind]?.position ?? (companionSlots.contains(kind) ? 1.0 : 0.0)
+        return Float(max(0.0, min(1.0, raw)))
+    }
+
+    private func syncSpaceSlotTransitions(previous: [CompanionSlotKind]) {
+        // Build combined display order preserving exiting slots in their former positions
+        var combined: [CompanionSlotKind] = []
+        let prevOrder = slotTransitionOrder.isEmpty ? previous : slotTransitionOrder
+        for kind in prevOrder {
+            if !combined.contains(kind) {
+                combined.append(kind)
+            }
+        }
+        for kind in companionSlots where !combined.contains(kind) {
+            combined.append(kind)
+        }
+        slotTransitionOrder = combined
+
+        for kind in CompanionSlotKind.allCases {
+            var sp = slotPresenceSprings[kind] ?? Spring1D.apple(response: 0.34, dampingFraction: 0.85, initial: 0.0)
+            let wantActive = companionSlots.contains(kind)
+            if wantActive {
+                sp.animate(to: 1.0)
+            } else {
+                sp.animate(to: 0.0)
+            }
+            slotPresenceSprings[kind] = sp
+        }
+        markDirty()
+    }
+
+    /// Snaps all companion slot presence springs immediately (used for deterministic captures & benchmarks).
+    public func snapSpaceSlotTransitions() {
+        for kind in CompanionSlotKind.allCases {
+            var sp = slotPresenceSprings[kind] ?? Spring1D.apple(response: 0.34, dampingFraction: 0.85, initial: 0.0)
+            sp.snap(to: companionSlots.contains(kind) ? 1.0 : 0.0)
+            slotPresenceSprings[kind] = sp
+        }
+        slotTransitionOrder = companionSlots
     }
 
     public func recordGpuTime(_ gpuMs: Double) {
@@ -1029,7 +1125,8 @@ public final class WorkspaceState: @unchecked Sendable {
     }
 
     public var allSpringsSettled: Bool {
-        expansionSpring.isSettled &&
+        let slotsSettled = slotPresenceSprings.values.allSatisfy { $0.isSettled }
+        return expansionSpring.isSettled &&
         themeSpring.isSettled &&
         deckFanSpring.isSettled &&
         skyCardsSpring.isSettled &&
@@ -1040,7 +1137,8 @@ public final class WorkspaceState: @unchecked Sendable {
         sidebarHandleYSpring.isSettled &&
         chatHandleYSpring.isSettled &&
         sidebarHandleFocusSpring.isSettled &&
-        chatHandleFocusSpring.isSettled
+        chatHandleFocusSpring.isSettled &&
+        slotsSettled
     }
 
     /// Returns true if the compositor can safely enter true 0Hz idle suspension right now.
@@ -1052,7 +1150,11 @@ public final class WorkspaceState: @unchecked Sendable {
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
             return false
         }
-        // Keep animating only when a continuous GPU shader slot is actually visible
+        // Keep living animated backdrops (`Contours` / `Aurora`) drifting smoothly in foreground unless explicitly suspended
+        if !allowLivingBackdropIdleSuspend && backdropConfig.style != .void && backdropConfig.speed > 0.001 {
+            return false
+        }
+        // Keep animating when a continuous GPU shader slot is actually visible
         if companionSlots.contains(.shader) && sceneMode.isContinuouslyAnimatedShader {
             return false
         }
@@ -1220,6 +1322,23 @@ public final class WorkspaceState: @unchecked Sendable {
         chatHandleYSpring.step(dt: dt)
         sidebarHandleFocusSpring.step(dt: dt)
         chatHandleFocusSpring.step(dt: dt)
+        for kind in CompanionSlotKind.allCases {
+            if var sp = slotPresenceSprings[kind] {
+                sp.step(dt: dt)
+                slotPresenceSprings[kind] = sp
+            }
+        }
+        // Prune fully exited companion slots once their spring has settled near 0
+        if slotTransitionOrder.count != companionSlots.count || slotTransitionOrder != companionSlots {
+            slotTransitionOrder.removeAll { kind in
+                if companionSlots.contains(kind) { return false }
+                let sp = slotPresenceSprings[kind]
+                return (sp?.position ?? 0) < 0.015 && (sp?.isSettled ?? true)
+            }
+            if slotTransitionOrder.isEmpty && !companionSlots.isEmpty {
+                slotTransitionOrder = companionSlots
+            }
+        }
         threadScrollY = max(0, min(threadMaxScrollY, scrollSpring.position))
         artifactScrollY = max(0, min(artifactMaxScrollY, artifactScrollSpring.position))
         diffScrollY = max(0, min(diffMaxScrollY, diffScrollSpring.position))

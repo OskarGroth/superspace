@@ -152,6 +152,14 @@ public enum SkyOverlayView {
         }
     }
 
+    public struct ComposerRenderOutput {
+        public let inputRectPt: CGRect
+        public let caretRectPt: CGRect
+        public let desiredHeightPt: CGFloat
+        public let clampedScrollY: Float
+        public let layout: TextEditorLayout?
+    }
+
     @discardableResult
     public static func renderTopChromeAndCapsule(
         ctx: RenderContext,
@@ -170,7 +178,7 @@ public enum SkyOverlayView {
         splitChatAlpha: Float,
         useNativeOverlayComposer: Bool,
         imageCache: ChatImageTextureCache? = nil
-    ) -> CGRect {
+    ) -> ComposerRenderOutput {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let selection = ctx.selection
@@ -557,8 +565,12 @@ public enum SkyOverlayView {
             }
         }
 
-        // 5F. Morphing Sky Capsule / Composer Pill (Volumetric Pearl Sky Orb + Mic Toggle + Send/Badge)
+        // 5F. Morphing Sky Capsule / Composer Pill (Volumetric Pearl Sky Orb + Pure-Metal TextEditor + Mic + Send)
         var computedComposerInputRectPt: CGRect = .zero
+        var computedCaretRectPt: CGRect = .zero
+        var computedDesiredHeightPt: CGFloat = 44
+        var computedClampedScrollY: Float = 0
+        var computedComposerLayout: TextEditorLayout? = nil
         do {
             let cx = Float(capsuleRect.minX)
             let cy = Float(capsuleRect.minY)
@@ -680,32 +692,39 @@ public enum SkyOverlayView {
 
             let inputLeft = cx + 42
             let inputMaxW = max(60, rightEdge - inputLeft - 4)
-            let inputRectPt = CGRect(x: CGFloat(inputLeft), y: CGFloat(cy + 10), width: CGFloat(inputMaxW), height: CGFloat(ch - 18))
+            let inputRectPt = CGRect(x: CGFloat(inputLeft), y: CGFloat(cy + 12), width: CGFloat(inputMaxW), height: CGFloat(max(20, ch - 22)))
             computedComposerInputRectPt = inputRectPt
 
-            let fullDraft = state.composerText + state.markedText
-            if fullDraft.isEmpty {
-                let placeholder: String
-                if state.voiceRecording {
-                    placeholder = "Listening… speak your prompt"
-                } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
-                    placeholder = note
-                } else {
-                    let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
-                    let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
-                    placeholder = (truncated == rawTitle && !truncated.hasSuffix("…")) ? "Ask \(truncated)…" : "Ask \(truncated)"
-                }
-                let inputClip = SIMD4<Float>(inputLeft * scale, cy * scale, inputMaxW * scale, ch * scale)
-                ctx.drawLine(
-                    placeholder, x: inputLeft, y: cy + 13,
-                    role: .regular, sizePt: 13.5,
-                    color: state.voiceRecording ? SIMD4<Float>(1.0, 0.72, 0.64, 0.94) : pal.skyTextMuted,
-                    opacity: state.voiceRecording ? 0.95 : 0.78, clipPx: inputClip
-                )
-            } else if !useNativeOverlayComposer {
-                let inputClip = SIMD4<Float>(inputLeft * scale, cy * scale, inputMaxW * scale, ch * scale)
-                ctx.drawLine(fullDraft, x: inputLeft, y: cy + 13, role: .regular, sizePt: 13.5, color: pal.skyTextPrimary, opacity: 1.0, clipPx: inputClip)
+            let placeholder: String
+            if state.voiceRecording {
+                placeholder = "Listening… speak your prompt"
+            } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
+                placeholder = note
+            } else {
+                let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
+                let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
+                placeholder = (truncated == rawTitle && !truncated.hasSuffix("…")) ? "Ask \(truncated)…" : "Ask \(truncated)"
             }
+
+            let editorResult = TextEditorRenderer.render(
+                ctx: ctx,
+                editor: state.composerEditor,
+                viewportRectPt: inputRectPt,
+                placeholder: placeholder,
+                placeholderColor: state.voiceRecording ? SIMD4<Float>(1.0, 0.72, 0.64, 0.94) : pal.skyTextMuted,
+                placeholderOpacity: state.voiceRecording ? 0.95 : 0.78,
+                focused: state.composerFocused,
+                caretBlinkVisible: state.caretBlinkVisible,
+                role: .regular,
+                fontSizePt: 13.5,
+                lineHeightPt: 18.5
+            )
+            computedCaretRectPt = editorResult.caretRectPt
+            computedClampedScrollY = editorResult.clampedScrollY
+            computedComposerLayout = editorResult.layout
+            computedDesiredHeightPt = state.composerEditor.isEmpty
+                ? 44
+                : min(124, max(44, CGFloat(editorResult.layout.totalHeightPt) + 25.5))
 
             ctx.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(inputLeft - 4), y: CGFloat(cy), width: CGFloat(inputMaxW + 8), height: CGFloat(ch)),
@@ -729,6 +748,12 @@ public enum SkyOverlayView {
             ctx.drawLine(hudText, x: hudX + 10, y: hudY + 5, role: .mono, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92)
         }
 
-        return computedComposerInputRectPt
+        return ComposerRenderOutput(
+            inputRectPt: computedComposerInputRectPt,
+            caretRectPt: computedCaretRectPt,
+            desiredHeightPt: computedDesiredHeightPt,
+            clampedScrollY: computedClampedScrollY,
+            layout: computedComposerLayout
+        )
     }
 }

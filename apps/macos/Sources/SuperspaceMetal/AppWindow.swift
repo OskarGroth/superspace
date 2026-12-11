@@ -4,84 +4,6 @@ import QuartzCore
 import Darwin
 import SuperspaceCore
 
-/// Transparent multi-line AppKit `NSTextView` hosted inside Metal's 120Hz morphing Sky Capsule.
-/// Gives native macOS text input: IME / dead keys / Swedish `åäö`, selection, arrow keys,
-/// `Shift+Return` newline, `Return` send, `⌘Z` Undo, and `⌘A/C/X/V`.
-final class SkyComposerTextView: NSTextView {
-    var onSubmit: (() -> Void)?
-    var onEscape: (() -> Void)?
-    var onGlobalKeyShortcut: ((NSEvent) -> Bool)?
-    var onFocusChanged: ((Bool) -> Void)?
-    var onActivity: (() -> Void)?
-    var onMarkedTextChanged: (() -> Void)?
-    var onTryPasteAttachment: (() -> Bool)?
-
-    override func paste(_ sender: Any?) {
-        onActivity?()
-        if onTryPasteAttachment?() == true {
-            return
-        }
-        super.paste(sender)
-    }
-
-    override func becomeFirstResponder() -> Bool {
-        let ok = super.becomeFirstResponder()
-        if ok { onFocusChanged?(true) }
-        return ok
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let ok = super.resignFirstResponder()
-        if ok { onFocusChanged?(false) }
-        return ok
-    }
-
-    override func keyDown(with event: NSEvent) {
-        onActivity?()
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-        if flags.contains(.command) {
-            let chars = (event.charactersIgnoringModifiers ?? "").lowercased()
-            // Preserve standard AppKit text editing shortcuts inside the composer
-            let standardEdit = ["a", "c", "x", "v", "z"].contains(chars)
-            if !standardEdit, onGlobalKeyShortcut?(event) == true {
-                return
-            }
-        }
-
-        if !hasMarkedText() {
-            // Return / Numpad Enter: Shift+Return or Option+Return inserts newline; plain Return submits
-            if event.keyCode == 36 || event.keyCode == 76 {
-                if flags.contains(.shift) || flags.contains(.option) {
-                    insertNewlineIgnoringFieldEditor(nil)
-                    return
-                }
-                if !flags.contains(.command) {
-                    onSubmit?()
-                    return
-                }
-            }
-            // Escape blurs composer or exits fullscreen
-            if event.keyCode == 53 {
-                onEscape?()
-                return
-            }
-        }
-
-        super.keyDown(with: event)
-    }
-
-    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-        onMarkedTextChanged?()
-    }
-
-    override func unmarkText() {
-        super.unmarkText()
-        onMarkedTextChanged?()
-    }
-}
-
 /// Breaks `CADisplayLink`'s strong target retention so `MetalWorkspaceView.deinit` always runs cleanly.
 private final class WeakDisplayLinkProxy: NSObject {
     weak var target: MetalWorkspaceView?
@@ -107,9 +29,9 @@ private final class WeakDisplayLinkProxy: NSObject {
 /// - Strictly on-demand Native `forkpty` Terminal PTY with full VT100 keyboard & paste forwarding
 /// - Native cross-block text selection & full-document `⌘F` find-in-thread across Chat and Diffs
 /// - `NSMagnificationGestureRecognizer` continuous 1:1 trackpad pinch-to-fullscreen
-/// - Native transparent multi-line AppKit `NSTextView` overlay tracking the 120Hz Sky Capsule
+/// - Pure-Metal multi-line `TextEditor` driven directly via `NSTextInputClient` (zero `NSTextView` / AppKit child views)
 /// - Floating Liquid Glass modal sheets for 6-digit Tailscale pairing (`⌘P`) and New Session (`⌘N`)
-final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegate {
+final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate {
     let metalLayer = CAMetalLayer()
     let osrBridge: ChromiumOSRBridge
     let terminalPTY = LocalTerminalPTY()
@@ -125,20 +47,18 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
     private var pinchActive: Bool = false
     private var osrMouseDownActive: Bool = false
     private var textSelectionDragging: Bool = false
+    private var composerSelectionDragging: Bool = false
     private var activeResizeDivider: String? = nil
     private var trackingAreaRef: NSTrackingArea?
     private var windowCloseObserver: NSObjectProtocol?
+    private var windowOcclusionObserver: NSObjectProtocol?
+    private var caretBlinkTimer: Timer?
+    private var isWindowOccluded: Bool = false
     private var remoteTerminal: RemoteTerminalClient?
     private var remoteTerminalSessionId: String?
     private var userRequestedPreviewPort: Bool = false
     private let voiceRecorder = NativeVoiceRecorder()
     private let attentionNotifier = AttentionNotifier()
-
-    // Native transparent multi-line AppKit composer overlay
-    private let composerScrollView = NSScrollView()
-    private let composerTextView = SkyComposerTextView()
-    private var lastAppliedComposerFrame: CGRect = .zero
-    private var lastAppliedLightTone: CGFloat = -1
 
     // Harness & lifecycle flags
     var inHarnessMode: Bool = false {
@@ -194,8 +114,6 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         addGestureRecognizer(pinch)
 
         registerForDraggedTypes(AttachmentDropHelper.supportedDragTypes)
-
-        setupComposerOverlay()
 
         // Wire macOS Dock badge & privacy-safe local approval notifications
         attentionNotifier.suppressNotifications = inHarnessMode
@@ -299,97 +217,47 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
 
-    // MARK: - Native Transparent Multi-Line AppKit Composer Setup
+    // MARK: - Pure-Metal Caret Blink & WorkspaceHostDelegate Platform Hooks
 
-    private func setupComposerOverlay() {
-        composerScrollView.drawsBackground = false
-        composerScrollView.borderType = .noBorder
-        composerScrollView.hasVerticalScroller = false
-        composerScrollView.hasHorizontalScroller = false
-        composerScrollView.autohidesScrollers = true
-        composerScrollView.isHidden = true
-
-        composerTextView.delegate = self
-        composerTextView.drawsBackground = false
-        composerTextView.backgroundColor = .clear
-        composerTextView.isRichText = false
-        composerTextView.importsGraphics = false
-        composerTextView.allowsUndo = true
-        composerTextView.isEditable = true
-        composerTextView.isSelectable = true
-        composerTextView.isAutomaticQuoteSubstitutionEnabled = false
-        composerTextView.isAutomaticDashSubstitutionEnabled = false
-        composerTextView.isAutomaticTextReplacementEnabled = false
-        composerTextView.isVerticallyResizable = true
-        composerTextView.isHorizontallyResizable = false
-        composerTextView.minSize = NSSize(width: 40, height: 22)
-        composerTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        composerTextView.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
-        composerTextView.selectedTextAttributes = [
-            .backgroundColor: NSColor(white: 1.0, alpha: 0.20)
-        ]
-        composerTextView.textContainerInset = NSSize(width: 0, height: 2)
-        composerTextView.textContainer?.lineFragmentPadding = 0
-        composerTextView.textContainer?.widthTracksTextView = true
-        composerTextView.textContainer?.containerSize = NSSize(width: 360, height: CGFloat.greatestFiniteMagnitude)
-
-        composerTextView.onSubmit = { [weak self] in
-            self?.submitComposer()
-        }
-        composerTextView.onEscape = { [weak self] in
-            self?.handleEscapeAction()
-        }
-        composerTextView.onGlobalKeyShortcut = { [weak self] event in
-            self?.handleGlobalCommandShortcut(event) ?? false
-        }
-        composerTextView.onFocusChanged = { [weak self] focused in
+    private func resetCaretBlinkTimer() {
+        caretBlinkTimer?.invalidate()
+        caretBlinkTimer = nil
+        state.caretBlinkVisible = true
+        guard state.composerFocused, !inHarnessMode else { return }
+        caretBlinkTimer = Timer.scheduledTimer(withTimeInterval: 0.56, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if focused {
-                if self.state.focusTarget != .composer {
-                    self.controller.setFocus(.composer)
-                }
-            } else {
-                // Only clear focus if composer is still the active focus target (never clobber a new target).
-                self.state.composerFocused = false
-                self.state.markDirty()
+            guard self.state.composerFocused, !self.isWindowOccluded else {
+                self.caretBlinkTimer?.invalidate()
+                self.caretBlinkTimer = nil
+                self.state.caretBlinkVisible = true
+                return
             }
+            if CFAbsoluteTimeGetCurrent() - self.state.composerEditor.lastEditWallTime < 0.50 {
+                if !self.state.caretBlinkVisible {
+                    self.state.caretBlinkVisible = true
+                    self.requestRender()
+                }
+                return
+            }
+            self.state.caretBlinkVisible.toggle()
+            self.requestRender()
         }
-        composerTextView.onActivity = { [weak self] in
-            self?.state.markDirty()
-        }
-        composerTextView.onMarkedTextChanged = { [weak self] in
-            self?.syncComposerStateFromTextView()
-        }
-        composerTextView.onTryPasteAttachment = { [weak self] in
-            self?.tryPasteAttachmentsFromGeneralPasteboard() ?? false
-        }
-
-        composerScrollView.documentView = composerTextView
-        addSubview(composerScrollView)
     }
 
-    // MARK: - WorkspaceHostDelegate Platform Hooks
-
     func focusComposer() {
-        guard !inHarnessMode && !suppressOverlayComposer else {
-            state.composerFocused = true
-            state.markDirty()
-            return
-        }
-        if composerScrollView.isHidden, let sceneRect = renderer.lastScene?.composerRectPt, sceneRect.width >= 20 {
-            syncComposerOverlayGeometry(composerRectPt: sceneRect)
-        }
-        if window?.firstResponder !== composerTextView {
-            window?.makeFirstResponder(composerTextView)
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
         }
         state.composerFocused = true
+        resetCaretBlinkTimer()
         state.markDirty()
     }
 
     func blurComposer() {
-        if window?.firstResponder === composerTextView {
-            window?.makeFirstResponder(self)
-        }
+        caretBlinkTimer?.invalidate()
+        caretBlinkTimer = nil
+        state.caretBlinkVisible = true
+        state.composerEditor.unmarkText()
         if state.focusTarget == .composer {
             state.focusTarget = .none
         }
@@ -397,41 +265,28 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
     }
 
     func submitComposer() {
-        let payload = composerTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        state.composerEditor.unmarkText()
+        let payload = state.composerEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = state.pendingAttachments
         guard !payload.isEmpty || !attachments.isEmpty else { return }
         guard client.sendMessage(text: payload, attachments: attachments) else {
-            // Durable enqueue failed or host has no active session — keep native draft, undo stack, and attachments intact.
+            // Durable enqueue failed or host has no active session — keep draft, undo stack, and attachments intact.
             state.markDirty()
             return
         }
         for att in attachments {
             renderer.imageCache.remove(forKey: "pending/\(att.id)")
         }
-        composerTextView.string = ""
-        state.composerText = ""
-        state.markedText = ""
+        state.composerEditor.clear()
         state.composerHeightPt = 44
-        composerTextView.undoManager?.removeAllActions()
+        resetCaretBlinkTimer()
         state.markDirty()
     }
 
     func prefillComposer(_ text: String) {
-        state.composerText = text
-        composerTextView.string = text
-        let endLoc = (text as NSString).length
-        composerTextView.setSelectedRange(NSRange(location: endLoc, length: 0))
-        syncComposerStateFromTextView()
+        state.composerEditor.setText(text, selectEnd: true, recordUndo: true)
         controller.setFocus(.composer)
-        if !inHarnessMode && !suppressOverlayComposer {
-            if composerScrollView.isHidden, let sceneRect = renderer.lastScene?.composerRectPt, sceneRect.width >= 20 {
-                syncComposerOverlayGeometry(composerRectPt: sceneRect)
-            }
-            if window?.firstResponder !== composerTextView {
-                window?.makeFirstResponder(composerTextView)
-            }
-            composerTextView.setSelectedRange(NSRange(location: endLoc, length: 0))
-        }
+        resetCaretBlinkTimer()
         state.markDirty()
     }
 
@@ -574,95 +429,6 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         return !res.added.isEmpty
     }
 
-    private func syncComposerStateFromTextView() {
-        let text = composerTextView.string
-        state.composerText = text
-        if composerTextView.hasMarkedText() {
-            let mr = composerTextView.markedRange()
-            let ns = text as NSString
-            if mr.location != NSNotFound && mr.location + mr.length <= ns.length {
-                state.markedText = ns.substring(with: mr)
-            } else {
-                state.markedText = " "
-            }
-        } else {
-            state.markedText = ""
-        }
-
-        if text.isEmpty && !composerTextView.hasMarkedText() {
-            state.composerHeightPt = 44
-        } else if let lm = composerTextView.layoutManager, let tc = composerTextView.textContainer {
-            lm.ensureLayout(for: tc)
-            let usedH = lm.usedRect(for: tc).height
-            state.composerHeightPt = max(44, min(112, ceil(usedH) + 24))
-        }
-        state.markDirty()
-    }
-
-    private func syncComposerTextToOverlay() {
-        if composerTextView.string != state.composerText {
-            composerTextView.string = state.composerText
-            composerTextView.setSelectedRange(NSRange(location: (state.composerText as NSString).length, length: 0))
-        }
-        if state.composerText.isEmpty && !composerTextView.hasMarkedText() {
-            state.composerHeightPt = 44
-        } else if let lm = composerTextView.layoutManager, let tc = composerTextView.textContainer {
-            lm.ensureLayout(for: tc)
-            let usedH = lm.usedRect(for: tc).height
-            state.composerHeightPt = max(44, min(112, ceil(usedH) + 24))
-        }
-        state.markDirty()
-    }
-
-    private func syncComposerOverlayGeometry(composerRectPt targetRect: CGRect) {
-        let modalOpen = state.newSessionSheet.isOpen || state.pairHostSheet.isOpen
-        let shouldShow = !inHarnessMode && !suppressOverlayComposer && !renderer.commandPalette.isOpen && !state.settingsOpen && !modalOpen && targetRect.width >= 24 && targetRect.height >= 18
-        if composerScrollView.isHidden != !shouldShow {
-            composerScrollView.isHidden = !shouldShow
-        }
-        guard shouldShow else { return }
-
-        let frameMoved =
-            abs(targetRect.origin.x - lastAppliedComposerFrame.origin.x) > 0.1 ||
-            abs(targetRect.origin.y - lastAppliedComposerFrame.origin.y) > 0.1 ||
-            abs(targetRect.size.width - lastAppliedComposerFrame.size.width) > 0.1 ||
-            abs(targetRect.size.height - lastAppliedComposerFrame.size.height) > 0.1
-
-        if frameMoved {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            composerScrollView.frame = targetRect
-            if abs(composerTextView.frame.width - targetRect.width) > 0.25 {
-                composerTextView.frame = NSRect(x: 0, y: 0, width: targetRect.width, height: max(targetRect.height, composerTextView.frame.height))
-                composerTextView.textContainer?.containerSize = NSSize(width: targetRect.width, height: CGFloat.greatestFiniteMagnitude)
-            }
-            CATransaction.commit()
-            lastAppliedComposerFrame = targetRect
-        }
-
-        let light = CGFloat(max(0.0, min(1.0, state.themeSpring.position)))
-        if abs(light - lastAppliedLightTone) > 0.02 {
-            let r = 0.97 + (0.07 - 0.97) * light
-            let g = 0.98 + (0.10 - 0.98) * light
-            let b = 1.00 + (0.16 - 1.00) * light
-            let col = NSColor(calibratedRed: r, green: g, blue: b, alpha: 0.96)
-            composerTextView.textColor = col
-            composerTextView.insertionPointColor = col
-            let selR = 1.0 + (0.10 - 1.0) * light
-            let selG = 1.0 + (0.18 - 1.0) * light
-            let selB = 1.0 + (0.34 - 1.0) * light
-            let selA = 0.20 + (0.14 - 0.20) * light
-            composerTextView.selectedTextAttributes = [
-                .backgroundColor: NSColor(calibratedRed: selR, green: selG, blue: selB, alpha: selA)
-            ]
-            lastAppliedLightTone = light
-        }
-    }
-
-    func textDidChange(_ notification: Notification) {
-        syncComposerStateFromTextView()
-    }
-
     // MARK: - View Lifecycle & Strictly On-Demand OSR / Terminal PTY
 
     override func viewDidMoveToWindow() {
@@ -671,8 +437,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             NotificationCenter.default.removeObserver(obs)
             windowCloseObserver = nil
         }
+        if let occ = windowOcclusionObserver {
+            NotificationCenter.default.removeObserver(occ)
+            windowOcclusionObserver = nil
+        }
 
         guard let win = window else {
+            caretBlinkTimer?.invalidate()
+            caretBlinkTimer = nil
             stopDisplayLink()
             voiceRecorder.cancel()
             osrBridge.stop()
@@ -687,6 +459,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
 
         metalLayer.contentsScale = win.backingScaleFactor
         win.makeFirstResponder(self)
+        isWindowOccluded = !win.occlusionState.contains(.visible)
 
         // Strictly on-demand: do NOT eagerly boot Chromium OSR or PTY unless those slots are open!
         syncOSRLifecycle()
@@ -698,6 +471,22 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             queue: .main
         ) { [weak self] _ in
             self?.shutdown()
+        }
+
+        windowOcclusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, let w = self.window else { return }
+            let occluded = !w.occlusionState.contains(.visible)
+            self.isWindowOccluded = occluded
+            if occluded && !self.inHarnessMode {
+                self.displayLink?.isPaused = true
+                self.state.isDisplaySuspended = true
+            } else {
+                self.requestRender()
+            }
         }
 
         startDisplayLink()
@@ -736,6 +525,12 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             NotificationCenter.default.removeObserver(obs)
             windowCloseObserver = nil
         }
+        if let occ = windowOcclusionObserver {
+            NotificationCenter.default.removeObserver(occ)
+            windowOcclusionObserver = nil
+        }
+        caretBlinkTimer?.invalidate()
+        caretBlinkTimer = nil
         stopDisplayLink()
         attentionNotifier.clearBadge()
         voiceRecorder.cancel()
@@ -980,7 +775,6 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
 
         let capturePath = onTick?(self, frameIndex)
         let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
-        let useOverlay = !inHarnessMode && !suppressOverlayComposer
 
         // Update web provider status snapshot on state BEFORE pure `prepareScene`
         state.osrAvailable = osrBridge.isAvailable
@@ -994,18 +788,17 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             metalLayer.drawableSize = CGSize(width: pxW, height: pxH)
         }
 
-        // Phase 1: Pure CPU scene preparation
+        // Phase 1: Pure CPU scene preparation (100% pure-Metal composer — zero AppKit overlay!)
         let scene = renderer.prepareScene(
             state: state,
             windowW: Float(sizePt.width),
             windowH: Float(sizePt.height),
             scale: Float(scale),
-            useNativeOverlayComposer: useOverlay
+            useNativeOverlayComposer: false
         )
 
-        // Sync layout-derived scroll bounds & floating NSTextView composer frame BEFORE GPU encode (0-frame lag!)
+        // Sync layout-derived scroll bounds & pure-Metal composer metrics BEFORE GPU encode
         state.applyScrollMetrics(from: scene)
-        syncComposerOverlayGeometry(composerRectPt: scene.composerRectPt)
 
         // Dispatch debounced OSR / PTY resize notifications cleanly outside GPU encoding
         controller.notifySceneLayoutIfNeeded(
@@ -1180,6 +973,19 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             updateFloatingResizeHandles(at: pt, dragging: divider)
             return
         }
+        if composerSelectionDragging {
+            if let scene = renderer.lastScene, let layout = scene.composerLayout {
+                state.composerEditor.handlePointerDrag(
+                    to: pt,
+                    in: scene.composerRectPt,
+                    layout: layout,
+                    atlas: renderer.atlas
+                )
+                resetCaretBlinkTimer()
+                state.markDirty()
+            }
+            return
+        }
         if textSelectionDragging {
             renderer.selection.updateSelection(at: pt, atlas: renderer.atlas)
             return
@@ -1230,6 +1036,23 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
 
             // Platform-specific pointer interactions (OSR forwarding, drag-selection, frameless window drag)
             switch region.action {
+            case .focusComposer:
+                controller.setFocus(.composer)
+                if let scene = renderer.lastScene, let layout = scene.composerLayout {
+                    let shiftHeld = event.modifierFlags.contains(.shift)
+                    state.composerEditor.handlePointerDown(
+                        at: pt,
+                        in: scene.composerRectPt,
+                        clickCount: event.clickCount,
+                        shiftHeld: shiftHeld,
+                        layout: layout,
+                        atlas: renderer.atlas
+                    )
+                    composerSelectionDragging = (event.clickCount == 1)
+                    resetCaretBlinkTimer()
+                    state.markDirty()
+                }
+                return
             case .focusSlot(let idx):
                 handleSlotPointerDown(slotIndex: idx, pt: pt, event: event)
                 return
@@ -1352,6 +1175,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             NSCursor.arrow.set()
             updateFloatingResizeHandles(at: pt, dragging: nil)
         }
+        if composerSelectionDragging {
+            composerSelectionDragging = false
+        }
         if textSelectionDragging {
             renderer.selection.endSelection()
             textSelectionDragging = false
@@ -1381,6 +1207,18 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             if event.phase == .ended || event.phase == .cancelled || event.phase == [] {
                 _ = state.expansionSpring.endGesture()
             }
+            return
+        }
+
+        // Scroll multi-line pure-Metal composer when hovering inside capsule
+        if let scene = renderer.lastScene,
+           scene.capsuleRectPt.contains(pt),
+           let layout = scene.composerLayout,
+           layout.totalHeightPt > Float(scene.composerRectPt.height) + 1 {
+            let delta = -Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 14.0)
+            let maxScroll = max(0, layout.totalHeightPt - Float(scene.composerRectPt.height))
+            state.composerEditor.scrollY = max(0, min(maxScroll, state.composerEditor.scrollY + delta))
+            state.markDirty()
             return
         }
 
@@ -1529,14 +1367,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
                     }
                     let existing = self.state.composerText
                     if existing.isEmpty {
-                        self.state.composerText = trimmed
+                        self.state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
                     } else if existing.hasSuffix(" ") || existing.hasSuffix("\n") {
-                        self.state.composerText = existing + trimmed
+                        self.state.composerEditor.setText(existing + trimmed, selectEnd: true, recordUndo: true)
                     } else {
-                        self.state.composerText = existing + " " + trimmed
+                        self.state.composerEditor.setText(existing + " " + trimmed, selectEnd: true, recordUndo: true)
                     }
-                    self.syncComposerTextToOverlay()
                     self.controller.setFocus(.composer)
+                    self.resetCaretBlinkTimer()
                     self.state.composerStatusNote = "Transcribed voice"
                     self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
                     self.state.markDirty()
@@ -1558,9 +1396,15 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             return
         }
         if state.composerFocused {
-            if !composerTextView.string.isEmpty {
-                composerTextView.string = ""
-                syncComposerStateFromTextView()
+            if state.composerEditor.hasMarkedText {
+                state.composerEditor.unmarkText()
+                resetCaretBlinkTimer()
+                state.markDirty()
+            } else if !state.composerEditor.isEmpty {
+                state.composerEditor.clear()
+                state.composerHeightPt = 44
+                resetCaretBlinkTimer()
+                state.markDirty()
             } else {
                 controller.setFocus(.none)
             }
@@ -1693,83 +1537,27 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             }
             let lower = chars.lowercased()
             if lower == "c" {
-                let toCopy: String
-                if renderer.selection.hasSelection {
-                    toCopy = renderer.selection.selectedText()
-                } else if state.terminalFocused {
-                    let snap = terminalPTY.snapshot()
-                    let startR = max(0, snap.lines.count - snap.rows)
-                    toCopy = terminalPTY.plainText(startRow: startR, endRow: max(startR, snap.lines.count - 1))
-                } else {
-                    toCopy = state.composerText.isEmpty ? (state.entries.last?.text ?? "") : state.composerText
-                }
-                if !toCopy.isEmpty {
-                    copyToClipboard(toCopy)
-                }
+                copy(nil)
+                return
+            }
+            if lower == "x" {
+                cut(nil)
                 return
             }
             if lower == "v" {
-                let pasteStr = NSPasteboard.general.string(forType: .string) ?? ""
-                if state.newSessionSheet.isOpen {
-                    if !pasteStr.isEmpty {
-                        state.newSessionSheet.appendPromptText(pasteStr)
-                        state.markDirty()
-                    }
-                    return
-                }
-                if state.pairHostSheet.isOpen {
-                    if !pasteStr.isEmpty {
-                        state.pairHostSheet.handleInput(pasteStr)
-                        state.markDirty()
-                    }
-                    return
-                }
-                if renderer.commandPalette.isOpen {
-                    if !pasteStr.isEmpty {
-                        let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
-                        renderer.commandPalette.updateQuery(renderer.commandPalette.query + singleLine, state: state)
-                        state.markDirty()
-                    }
-                    return
-                }
-                if renderer.selection.searchOpen && !state.composerFocused {
-                    if !pasteStr.isEmpty {
-                        let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
-                        controller.updateFindQuery(renderer.selection.searchQuery + singleLine)
-                    }
-                    return
-                }
-                if state.terminalFocused {
-                    if !pasteStr.isEmpty {
-                        if client.isTailnetHost {
-                            if let data = pasteStr.data(using: .utf8) {
-                                remoteTerminal?.sendInput(data)
-                            }
-                        } else {
-                            terminalPTY.write(pasteStr)
-                        }
-                        state.terminalScrollLines = 0
-                    }
-                    return
-                }
-                if state.webSlotFocused && osrBridge.isRunning {
-                    if !pasteStr.isEmpty {
-                        osrBridge.sendPaste(pasteStr)
-                    }
-                    return
-                }
-                if tryPasteAttachmentsFromGeneralPasteboard() {
-                    return
-                }
-                controller.setFocus(.composer)
-                composerTextView.paste(nil)
-                syncComposerStateFromTextView()
+                paste(nil)
                 return
             }
-            if lower == "a" && !state.composerFocused && !state.terminalFocused && !renderer.selection.searchOpen {
-                let surface = renderer.selection.activeSurface ?? "chat"
-                renderer.selection.selectAll(inSurface: surface)
-                state.markDirty()
+            if lower == "a" {
+                selectAll(nil)
+                return
+            }
+            if lower == "z" {
+                if flags.contains(.shift) {
+                    redo(nil)
+                } else {
+                    undo(nil)
+                }
                 return
             }
         }
@@ -1933,17 +1721,311 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             return
         }
 
-        // 4. Escape exits fullscreen or clears selection/composer
+        // 4. Pure-Metal Composer active or printable typing auto-focuses composer via `NSTextInputClient`
+        if !flags.contains(.command) {
+            if !state.composerFocused {
+                if event.keyCode == 53 {
+                    handleEscapeAction()
+                    return
+                }
+                guard !flags.contains(.control) else { return }
+                controller.setFocus(.composer)
+            }
+            // Return / Enter submits unless Shift/Option held (newline) or IME composition is active
+            if !state.composerEditor.hasMarkedText && (event.keyCode == 36 || event.keyCode == 76) {
+                if flags.contains(.shift) || flags.contains(.option) {
+                    state.composerEditor.apply(.insertNewline, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
+                    resetCaretBlinkTimer()
+                    state.markDirty()
+                    return
+                }
+                submitComposer()
+                return
+            }
+            if !state.composerEditor.hasMarkedText && event.keyCode == 53 {
+                handleEscapeAction()
+                return
+            }
+            // Route through macOS Text Input System (`NSTextInputClient`): full IME, dead keys, Swedish `åäö`, emoji picker, Emacs bindings!
+            interpretKeyEvents([event])
+            resetCaretBlinkTimer()
+            state.markDirty()
+            return
+        }
+
         if event.keyCode == 53 {
             handleEscapeAction()
             return
         }
+    }
 
-        // 5. Safety: never allow stray keypresses to auto-approve a pending request (explicit clicks only!)
-        // Printable typing focuses the native AppKit multi-line composer seamlessly
-        if !flags.contains(.command) && !flags.contains(.control) {
+    // MARK: - Standard macOS Edit Menu Actions (Zero NSTextView!)
+
+    @objc func copy(_ sender: Any?) {
+        let toCopy: String
+        if state.composerFocused && state.composerEditor.hasSelection {
+            toCopy = state.composerEditor.selectedText
+        } else if renderer.selection.hasSelection {
+            toCopy = renderer.selection.selectedText()
+        } else if state.terminalFocused {
+            let snap = terminalPTY.snapshot()
+            let startR = max(0, snap.lines.count - snap.rows)
+            toCopy = terminalPTY.plainText(startRow: startR, endRow: max(startR, snap.lines.count - 1))
+        } else {
+            toCopy = state.composerText.isEmpty ? (state.entries.last?.text ?? "") : state.composerText
+        }
+        if !toCopy.isEmpty {
+            copyToClipboard(toCopy)
+        }
+    }
+
+    @objc func cut(_ sender: Any?) {
+        guard state.composerFocused else { return }
+        if let cut = state.composerEditor.cutSelectedText(), !cut.isEmpty {
+            copyToClipboard(cut)
+            resetCaretBlinkTimer()
+            state.markDirty()
+        }
+    }
+
+    @objc func paste(_ sender: Any?) {
+        let pasteStr = NSPasteboard.general.string(forType: .string) ?? ""
+        if state.newSessionSheet.isOpen {
+            if !pasteStr.isEmpty {
+                state.newSessionSheet.appendPromptText(pasteStr)
+                state.markDirty()
+            }
+            return
+        }
+        if state.pairHostSheet.isOpen {
+            if !pasteStr.isEmpty {
+                state.pairHostSheet.handleInput(pasteStr)
+                state.markDirty()
+            }
+            return
+        }
+        if renderer.commandPalette.isOpen {
+            if !pasteStr.isEmpty {
+                let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
+                renderer.commandPalette.updateQuery(renderer.commandPalette.query + singleLine, state: state)
+                state.markDirty()
+            }
+            return
+        }
+        if renderer.selection.searchOpen && !state.composerFocused {
+            if !pasteStr.isEmpty {
+                let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
+                controller.updateFindQuery(renderer.selection.searchQuery + singleLine)
+            }
+            return
+        }
+        if state.terminalFocused {
+            if !pasteStr.isEmpty {
+                if client.isTailnetHost {
+                    if let data = pasteStr.data(using: .utf8) {
+                        remoteTerminal?.sendInput(data)
+                    }
+                } else {
+                    terminalPTY.write(pasteStr)
+                }
+                state.terminalScrollLines = 0
+            }
+            return
+        }
+        if state.webSlotFocused && osrBridge.isRunning {
+            if !pasteStr.isEmpty {
+                osrBridge.sendPaste(pasteStr)
+            }
+            return
+        }
+        if tryPasteAttachmentsFromGeneralPasteboard() {
+            return
+        }
+        if !pasteStr.isEmpty {
             controller.setFocus(.composer)
-            composerTextView.keyDown(with: event)
+            state.composerEditor.paste(pasteStr)
+            resetCaretBlinkTimer()
+            state.markDirty()
+        }
+    }
+
+    @objc override func selectAll(_ sender: Any?) {
+        if state.composerFocused {
+            state.composerEditor.apply(.selectAll, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
+            resetCaretBlinkTimer()
+            state.markDirty()
+            return
+        }
+        if !state.terminalFocused && !renderer.selection.searchOpen {
+            let surface = renderer.selection.activeSurface ?? "chat"
+            renderer.selection.selectAll(inSurface: surface)
+            state.markDirty()
+        }
+    }
+
+    @objc func undo(_ sender: Any?) {
+        guard state.composerFocused else { return }
+        state.composerEditor.apply(.undo, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
+        resetCaretBlinkTimer()
+        state.markDirty()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        guard state.composerFocused else { return }
+        state.composerEditor.apply(.redo, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
+        resetCaretBlinkTimer()
+        state.markDirty()
+    }
+
+    // MARK: - NSTextInputClient (Native macOS IME, Dead Keys, Accents, Emoji Picker & Dictation in Pure Metal)
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let plain: String
+        if let s = string as? String {
+            plain = s
+        } else if let attr = string as? NSAttributedString {
+            plain = attr.string
+        } else {
+            return
+        }
+        guard !plain.isEmpty else { return }
+        if !state.composerFocused {
+            controller.setFocus(.composer)
+        }
+        let rr: NSRange? = (replacementRange.location == NSNotFound) ? nil : replacementRange
+        state.composerEditor.insertText(plain, replacementRangeUTF16: rr)
+        resetCaretBlinkTimer()
+        state.markDirty()
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let plain: String
+        if let s = string as? String {
+            plain = s
+        } else if let attr = string as? NSAttributedString {
+            plain = attr.string
+        } else {
+            plain = ""
+        }
+        if !state.composerFocused {
+            controller.setFocus(.composer)
+        }
+        let rr: NSRange? = (replacementRange.location == NSNotFound) ? nil : replacementRange
+        state.composerEditor.setMarkedText(plain, selectedRangeUTF16: selectedRange, replacementRangeUTF16: rr)
+        resetCaretBlinkTimer()
+        state.markDirty()
+    }
+
+    func unmarkText() {
+        state.composerEditor.unmarkText()
+        resetCaretBlinkTimer()
+        state.markDirty()
+    }
+
+    func selectedRange() -> NSRange {
+        state.composerEditor.selectedNSRange
+    }
+
+    func markedRange() -> NSRange {
+        state.composerEditor.markedNSRange
+    }
+
+    func hasMarkedText() -> Bool {
+        state.composerEditor.hasMarkedText
+    }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        guard range.location != NSNotFound else { return nil }
+        let len = state.composerEditor.utf16Length
+        let lo = max(0, min(len, range.location))
+        let hi = max(lo, min(len, range.location + max(0, range.length)))
+        let clamped = NSRange(location: lo, length: hi - lo)
+        actualRange?.pointee = clamped
+        guard let sub = state.composerEditor.substring(forUTF16Range: clamped) else { return nil }
+        return NSAttributedString(string: sub)
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        []
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        actualRange?.pointee = range
+        guard let win = window, let scene = renderer.lastScene else { return .zero }
+        let caretRectPt: CGRect
+        if let layout = scene.composerLayout, range.location != NSNotFound {
+            caretRectPt = layout.caretRectPt(
+                forUTF16: range.location,
+                in: scene.composerRectPt,
+                scrollY: state.composerEditor.scrollY,
+                atlas: renderer.atlas
+            )
+        } else {
+            caretRectPt = scene.composerCaretRectPt
+        }
+        let inWindow = convert(caretRectPt, to: nil)
+        return win.convertToScreen(inWindow)
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        guard let win = window, let scene = renderer.lastScene, let layout = scene.composerLayout else { return NSNotFound }
+        let inWindow = win.convertPoint(fromScreen: point)
+        let inView = convert(inWindow, from: nil)
+        return layout.utf16Offset(
+            at: inView,
+            in: scene.composerRectPt,
+            scrollY: state.composerEditor.scrollY,
+            atlas: renderer.atlas
+        )
+    }
+
+    override func doCommand(by selector: Selector) {
+        let layout = renderer.lastScene?.composerLayout
+        let atlas = renderer.atlas
+        let cmd: TextEditorCommand?
+        switch selector {
+        case #selector(NSResponder.moveLeft(_:)): cmd = .moveLeft
+        case #selector(NSResponder.moveRight(_:)): cmd = .moveRight
+        case #selector(NSResponder.moveUp(_:)): cmd = .moveUp
+        case #selector(NSResponder.moveDown(_:)): cmd = .moveDown
+        case #selector(NSResponder.moveLeftAndModifySelection(_:)): cmd = .moveLeftAndModifySelection
+        case #selector(NSResponder.moveRightAndModifySelection(_:)): cmd = .moveRightAndModifySelection
+        case #selector(NSResponder.moveUpAndModifySelection(_:)): cmd = .moveUpAndModifySelection
+        case #selector(NSResponder.moveDownAndModifySelection(_:)): cmd = .moveDownAndModifySelection
+        case #selector(NSResponder.moveWordLeft(_:)), #selector(NSResponder.moveWordBackward(_:)): cmd = .moveWordLeft
+        case #selector(NSResponder.moveWordRight(_:)), #selector(NSResponder.moveWordForward(_:)): cmd = .moveWordRight
+        case #selector(NSResponder.moveWordLeftAndModifySelection(_:)), #selector(NSResponder.moveWordBackwardAndModifySelection(_:)): cmd = .moveWordLeftAndModifySelection
+        case #selector(NSResponder.moveWordRightAndModifySelection(_:)), #selector(NSResponder.moveWordForwardAndModifySelection(_:)): cmd = .moveWordRightAndModifySelection
+        case #selector(NSResponder.moveToBeginningOfLine(_:)), #selector(NSResponder.moveToLeftEndOfLine(_:)): cmd = .moveToBeginningOfLine
+        case #selector(NSResponder.moveToEndOfLine(_:)), #selector(NSResponder.moveToRightEndOfLine(_:)): cmd = .moveToEndOfLine
+        case #selector(NSResponder.moveToBeginningOfLineAndModifySelection(_:)), #selector(NSResponder.moveToLeftEndOfLineAndModifySelection(_:)): cmd = .moveToBeginningOfLineAndModifySelection
+        case #selector(NSResponder.moveToEndOfLineAndModifySelection(_:)), #selector(NSResponder.moveToRightEndOfLineAndModifySelection(_:)): cmd = .moveToEndOfLineAndModifySelection
+        case #selector(NSResponder.moveToBeginningOfParagraph(_:)): cmd = .moveToBeginningOfParagraph
+        case #selector(NSResponder.moveToEndOfParagraph(_:)): cmd = .moveToEndOfParagraph
+        case #selector(NSResponder.moveToBeginningOfParagraphAndModifySelection(_:)): cmd = .moveToBeginningOfParagraphAndModifySelection
+        case #selector(NSResponder.moveToEndOfParagraphAndModifySelection(_:)): cmd = .moveToEndOfParagraphAndModifySelection
+        case #selector(NSResponder.moveToBeginningOfDocument(_:)): cmd = .moveToBeginningOfDocument
+        case #selector(NSResponder.moveToEndOfDocument(_:)): cmd = .moveToEndOfDocument
+        case #selector(NSResponder.moveToBeginningOfDocumentAndModifySelection(_:)): cmd = .moveToBeginningOfDocumentAndModifySelection
+        case #selector(NSResponder.moveToEndOfDocumentAndModifySelection(_:)): cmd = .moveToEndOfDocumentAndModifySelection
+        case #selector(NSResponder.deleteBackward(_:)), #selector(NSResponder.deleteBackwardByDecomposingPreviousCharacter(_:)): cmd = .deleteBackward
+        case #selector(NSResponder.deleteForward(_:)): cmd = .deleteForward
+        case #selector(NSResponder.deleteWordBackward(_:)): cmd = .deleteWordBackward
+        case #selector(NSResponder.deleteWordForward(_:)): cmd = .deleteWordForward
+        case #selector(NSResponder.deleteToBeginningOfLine(_:)), #selector(NSResponder.deleteToBeginningOfParagraph(_:)): cmd = .deleteToBeginningOfLine
+        case #selector(NSResponder.deleteToEndOfLine(_:)), #selector(NSResponder.deleteToEndOfParagraph(_:)): cmd = .deleteToEndOfLine
+        case #selector(NSResponder.selectAll(_:)): cmd = .selectAll
+        case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)): cmd = .insertNewline
+        case #selector(NSResponder.cancelOperation(_:)):
+            handleEscapeAction()
+            return
+        default:
+            cmd = nil
+        }
+        if let cmd {
+            state.composerEditor.apply(cmd, layout: layout, atlas: atlas)
+            resetCaretBlinkTimer()
+            state.markDirty()
         }
     }
 
