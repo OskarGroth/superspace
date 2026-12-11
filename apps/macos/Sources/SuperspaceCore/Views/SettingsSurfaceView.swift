@@ -256,9 +256,13 @@ public enum SettingsSurfaceView {
                 let presenceCaption: String
                 if state.presentationMode == .osPlane {
                     let backend = state.isSkyLightSpaceActive ? "SkyLight" : "Overlay"
-                    presenceCaption = "\(backend) · ⌥Space or 5-finger pinch/spread swaps Space"
+                    presenceCaption = state.fiveFingerSpaceGesture
+                        ? "\(backend) · 5-finger swaps Space (pauses Show Desktop while active)"
+                        : "\(backend) · ⌥Space swaps Space from any app"
                 } else {
-                    presenceCaption = "⌥Space or 5-finger pinch summons OS Space from any app"
+                    presenceCaption = state.fiveFingerSpaceGesture
+                        ? "⌥Space or 5-finger pinch swaps OS Space (pauses Show Desktop)"
+                        : "⌥Space summons OS Space from any app"
                 }
                 ctx.drawLine(
                     atlas.truncateSingleLine(text: presenceCaption, role: .regular, sizePt: 11.0, maxWidthPt: CGFloat(contentW)),

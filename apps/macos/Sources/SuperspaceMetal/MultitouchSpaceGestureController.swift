@@ -39,16 +39,32 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     private typealias MTDeviceStartFn = @convention(c) (MTDeviceRef, Int32) -> Void
     private typealias MTDeviceStopFn = @convention(c) (MTDeviceRef) -> Void
 
+    private typealias CoreDockCopyPreferencesFn = @convention(c) (
+        CFArray,
+        UnsafeMutablePointer<Unmanaged<CFDictionary>?>
+    ) -> Int32
+    private typealias CoreDockSetPreferencesFn = @convention(c) (CFDictionary) -> Int32
+
+    private static let dockGestureKeys: [String] = [
+        "showDesktopGestureEnabled",
+        "showSpotlightGestureEnabled",
+        "showLaunchpadGestureEnabled"
+    ]
+    private static let claimedDockDefaultsKey = "dev.superspace.claimedDockGestures"
+    private static let trackpadDidChangeNotification = Notification.Name("com.apple.IOTrackpadPropertyDidChangeNotification")
+
     private static let stateLock = NSLock()
     private static weak var sharedActiveInstance: MultitouchSpaceGestureController?
 
     private let lock = NSLock()
     private var dlHandle: UnsafeMutableRawPointer?
+    private var appServicesHandle: UnsafeMutableRawPointer?
     private var devices: [MTDeviceRef] = []
     private var isStarted: Bool = false
     private var recognizer = FiveFingerGestureRecognizer()
     private var currentSummonPosition: Float = 1.0
     private var enabled: Bool = true
+    private var manageSystemDockGestures: Bool = false
     private var wakeObserver: NSObjectProtocol?
 
     private var fnCreateList: MTDeviceCreateListFn?
@@ -56,6 +72,8 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     private var fnUnregister: MTUnregisterCallbackFn?
     private var fnStart: MTDeviceStartFn?
     private var fnStop: MTDeviceStopFn?
+    private var fnCoreDockCopyPrefs: CoreDockCopyPreferencesFn?
+    private var fnCoreDockSetPrefs: CoreDockSetPreferencesFn?
 
     /// Invoked strictly on the main queue whenever a 5-finger Exposé gesture updates or commits.
     var onGestureEvent: ((FiveFingerGestureEvent) -> Void)?
@@ -71,16 +89,21 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        stop(restoreSystemGestures: manageSystemDockGestures)
         if let h = dlHandle {
             dlclose(h)
             dlHandle = nil
         }
+        if let h = appServicesHandle {
+            dlclose(h)
+            appServicesHandle = nil
+        }
     }
 
-    func setEnabled(_ isEnabled: Bool) {
+    func setEnabled(_ isEnabled: Bool, manageSystemGestures: Bool = true) {
         lock.lock()
         enabled = isEnabled
+        manageSystemDockGestures = manageSystemGestures
         if !isEnabled {
             recognizer.reset()
         }
@@ -88,8 +111,11 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
 
         if isEnabled {
             start()
+            if manageSystemGestures {
+                claimConflictingDockGestures()
+            }
         } else {
-            stop()
+            stop(restoreSystemGestures: manageSystemGestures)
         }
     }
 
@@ -130,7 +156,7 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         }
     }
 
-    func stop() {
+    func stop(restoreSystemGestures: Bool = false) {
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
@@ -155,11 +181,16 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
             unregister?(dev, Self.mtContactCallback)
             stopDev?(dev)
         }
+
+        if restoreSystemGestures {
+            restoreClaimedDockGestures()
+        }
     }
 
     private func reattachAfterWake() {
         lock.lock()
         let shouldRun = isStarted && enabled
+        let shouldManageDock = manageSystemDockGestures
         let oldDevices = devices
         devices.removeAll()
         let createList = fnCreateList
@@ -176,6 +207,9 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         }
         if shouldRun, let createList, let register, let startDev {
             attachDevices(createList: createList, register: register, startDev: startDev)
+            if shouldManageDock {
+                claimConflictingDockGestures()
+            }
         }
     }
 
@@ -232,6 +266,79 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         }
         if let sym = dlsym(handle, "MTDeviceStop") {
             fnStop = unsafeBitCast(sym, to: MTDeviceStopFn.self)
+        }
+
+        let appServicesPath = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        if let asHandle = dlopen(appServicesPath, RTLD_LAZY) {
+            appServicesHandle = asHandle
+            if let sym = dlsym(asHandle, "CoreDockCopyPreferences") {
+                fnCoreDockCopyPrefs = unsafeBitCast(sym, to: CoreDockCopyPreferencesFn.self)
+            }
+            if let sym = dlsym(asHandle, "CoreDockSetPreferences") {
+                fnCoreDockSetPrefs = unsafeBitCast(sym, to: CoreDockSetPreferencesFn.self)
+            }
+        }
+    }
+
+    // MARK: - Live macOS Dock Show Desktop / Spotlight Handoff (CoreDockSetPreferences)
+
+    /// Temporarily yields macOS's built-in 5-finger Show Desktop / Spotlight Dock gestures
+    /// via the same live `CoreDockSetPreferences` Mach IPC used by System Settings -> Trackpad
+    /// (zero Dock restart, zero Accessibility prompt), remembering which keys were originally ON
+    /// in `UserDefaults` so they are restored cleanly when 5-finger Exposé is turned off or
+    /// Superspace quits (even across an unexpected crash).
+    private func claimConflictingDockGestures() {
+        guard let copyPrefs = fnCoreDockCopyPrefs,
+              let setPrefs = fnCoreDockSetPrefs else { return }
+
+        var rawOut: Unmanaged<CFDictionary>? = nil
+        let rc = copyPrefs(Self.dockGestureKeys as CFArray, &rawOut)
+        guard rc == 0, let dict = rawOut?.takeRetainedValue() as? [String: Any] else { return }
+
+        var currentlyEnabled: [String] = []
+        for key in Self.dockGestureKeys {
+            guard let val = dict[key] else { continue }
+            if let b = val as? Bool, b {
+                currentlyEnabled.append(key)
+            } else if let n = val as? NSNumber, n.boolValue {
+                currentlyEnabled.append(key)
+            }
+        }
+        guard !currentlyEnabled.isEmpty else { return }
+
+        var persisted = Set(UserDefaults.standard.stringArray(forKey: Self.claimedDockDefaultsKey) ?? [])
+        for key in currentlyEnabled {
+            persisted.insert(key)
+        }
+        UserDefaults.standard.set(Array(persisted).sorted(), forKey: Self.claimedDockDefaultsKey)
+
+        var updates: [String: CFBoolean] = [:]
+        for key in currentlyEnabled {
+            updates[key] = kCFBooleanFalse
+        }
+        if setPrefs(updates as CFDictionary) == 0 {
+            DistributedNotificationCenter.default().post(
+                name: Self.trackpadDidChangeNotification,
+                object: nil
+            )
+        }
+    }
+
+    private func restoreClaimedDockGestures() {
+        guard let setPrefs = fnCoreDockSetPrefs else { return }
+        let claimed = UserDefaults.standard.stringArray(forKey: Self.claimedDockDefaultsKey) ?? []
+        guard !claimed.isEmpty else { return }
+
+        var updates: [String: CFBoolean] = [:]
+        for key in claimed {
+            updates[key] = kCFBooleanTrue
+        }
+        if setPrefs(updates as CFDictionary) == 0 {
+            UserDefaults.standard.removeObject(forKey: Self.claimedDockDefaultsKey)
+            DistributedNotificationCenter.default().post(
+                name: Self.trackpadDidChangeNotification,
+                object: nil
+            )
         }
     }
 

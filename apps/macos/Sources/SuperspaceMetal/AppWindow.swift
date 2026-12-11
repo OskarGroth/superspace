@@ -962,7 +962,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func shutdown() {
-        multitouchGesture.stop()
+        multitouchGesture.stop(restoreSystemGestures: !inHarnessMode)
         if let obs = windowCloseObserver {
             NotificationCenter.default.removeObserver(obs)
             windowCloseObserver = nil
@@ -2260,14 +2260,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     private func syncFiveFingerGestureController() {
         guard !inHarnessMode else {
-            multitouchGesture.stop()
+            multitouchGesture.stop(restoreSystemGestures: false)
             return
         }
         let summonPos: Float = (state.presentationMode == .osPlane)
             ? Float(state.spaceSummonSpring.position)
             : 0.0
         multitouchGesture.updateSummonPosition(summonPos)
-        multitouchGesture.setEnabled(state.fiveFingerSpaceGesture)
+        multitouchGesture.setEnabled(state.fiveFingerSpaceGesture, manageSystemGestures: true)
     }
 
     private func handleFiveFingerGesture(_ event: FiveFingerGestureEvent) {
