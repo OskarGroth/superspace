@@ -207,7 +207,84 @@ app.whenReady().then(() => {
   });
 
   const pendingTextures = new Map();
-  const MAX_INFLIGHT_TEXTURES = 3;
+  const MAX_INFLIGHT_TEXTURES = 4;
+
+  // Coalesced resize pipeline state (drains queued resize lines in a single stdin chunk
+  // and emits `resizeAck` once Chromium paints the resized surface or when size is unchanged).
+  let appliedWidth = cfg.width;
+  let appliedHeight = cfg.height;
+  let pendingResize = null;
+  let resizeScheduled = false;
+  let pendingResizeAckSeq = 0;
+  let resizeFallbackTimer = null;
+
+  const ALLOWED_INPUT_MODIFIERS = new Set([
+    'shift', 'control', 'ctrl', 'alt', 'meta', 'command', 'cmd',
+    'isKeypad', 'isAutoRepeat', 'leftButtonDown', 'middleButtonDown', 'rightButtonDown',
+    'capsLock', 'numLock', 'left', 'right',
+  ]);
+
+  function sanitizeModifiers(raw) {
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    return raw.filter((m) => typeof m === 'string' && ALLOWED_INPUT_MODIFIERS.has(m));
+  }
+
+  function sanitizeButton(raw) {
+    return raw === 'right' || raw === 'middle' ? raw : 'left';
+  }
+
+  function clearResizeTimers() {
+    if (resizeFallbackTimer) {
+      clearTimeout(resizeFallbackTimer);
+      resizeFallbackTimer = null;
+    }
+  }
+
+  function flushPendingResize() {
+    resizeScheduled = false;
+    const req = pendingResize;
+    pendingResize = null;
+    if (!req || win.isDestroyed()) return;
+
+    const { width: w, height: h, seq, forceInvalidate } = req;
+    if (w === appliedWidth && h === appliedHeight && !forceInvalidate) {
+      // Already at the exact target dimensions — ack immediately to unblock Swift's in-flight gate.
+      if (seq > 0) {
+        emit({ type: 'resizeAck', seq, width: w, height: h });
+      }
+      return;
+    }
+
+    const sizeChanged = w !== appliedWidth || h !== appliedHeight;
+    appliedWidth = w;
+    appliedHeight = h;
+    if (seq > 0) {
+      pendingResizeAckSeq = seq;
+    }
+
+    if (sizeChanged) {
+      // On frameless offscreen windows (`frame: false`), `setSize(w, h, false)` avoids AppKit
+      // content-rect frame conversion and disables macOS resize animation overhead while directly
+      // notifying Chromium's RenderWidgetHostViewOSR to reflow & composite at the new size.
+      win.setSize(w, h, false);
+    }
+
+    // Never call synchronous `invalidate()` right after `setSize()` (which causes a redundant
+    // double-paint at the old/intermediate layout). Only invalidate if explicitly requested
+    // (e.g. backing scale change) or as a 45ms safety fallback if a static document didn't repaint.
+    clearResizeTimers();
+    if (forceInvalidate && !sizeChanged) {
+      try { win.webContents.invalidate(); } catch {}
+    } else {
+      const expectedSeq = seq;
+      resizeFallbackTimer = setTimeout(() => {
+        resizeFallbackTimer = null;
+        if (!win.isDestroyed() && expectedSeq > 0 && pendingResizeAckSeq === expectedSeq) {
+          try { win.webContents.invalidate(); } catch {}
+        }
+      }, 45);
+    }
+  }
 
   function stopActiveLoad() {
     try {
@@ -328,6 +405,12 @@ app.whenReady().then(() => {
     const ok = sender.sendSurface(tex.textureInfo.handle.ioSurface, w, h, gen);
     if (ok) {
       pendingTextures.set(gen, tex);
+      if (pendingResizeAckSeq > 0) {
+        const ackSeq = pendingResizeAckSeq;
+        pendingResizeAckSeq = 0;
+        clearResizeTimers();
+        emit({ type: 'resizeAck', seq: ackSeq, width: w, height: h });
+      }
     } else {
       try { tex.release(); } catch {}
     }
@@ -360,6 +443,7 @@ app.whenReady().then(() => {
     }
 
     if (cmd.type === 'quit') {
+      clearResizeTimers();
       for (const t of pendingTextures.values()) { try { t.release(); } catch {} }
       pendingTextures.clear();
       app.quit();
@@ -550,48 +634,72 @@ app.whenReady().then(() => {
       case 'resize': {
         const w = Math.max(120, Math.min(3840, Math.round(Number(cmd.width) || 820)));
         const h = Math.max(120, Math.min(2400, Math.round(Number(cmd.height) || 760)));
-        win.setContentSize(w, h);
-        win.webContents.invalidate();
+        const seq = Number(cmd.seq) || 0;
+        const forceInvalidate = Boolean(cmd.forceInvalidate);
+        // Drain/coalesce any multiple resize commands arriving in the same stdin read chunk
+        // so Electron only applies the single latest { width, height, seq }.
+        pendingResize = {
+          width: w,
+          height: h,
+          seq,
+          forceInvalidate: forceInvalidate || Boolean(pendingResize?.forceInvalidate),
+        };
+        if (!resizeScheduled) {
+          resizeScheduled = true;
+          setImmediate(flushPendingResize);
+        }
         break;
       }
       case 'mouseMove': {
-        win.webContents.sendInputEvent({
-          type: 'mouseMove',
-          x: Math.round(Number(cmd.x) || 0),
-          y: Math.round(Number(cmd.y) || 0),
-        });
+        const x = Math.round(Number(cmd.x) || 0);
+        const y = Math.round(Number(cmd.y) || 0);
+        const modifiers = sanitizeModifiers(cmd.modifiers);
+        const evt = { type: 'mouseMove', x, y };
+        if (modifiers.length > 0) evt.modifiers = modifiers;
+        if (cmd.movementX !== undefined && Number.isFinite(Number(cmd.movementX))) {
+          evt.movementX = Math.round(Number(cmd.movementX));
+        }
+        if (cmd.movementY !== undefined && Number.isFinite(Number(cmd.movementY))) {
+          evt.movementY = Math.round(Number(cmd.movementY));
+        }
+        win.webContents.sendInputEvent(evt);
         break;
       }
       case 'mouseDown': {
         win.webContents.focus();
-        win.webContents.sendInputEvent({
-          type: 'mouseDown',
-          x: Math.round(Number(cmd.x) || 0),
-          y: Math.round(Number(cmd.y) || 0),
-          button: 'left',
-          clickCount: Number(cmd.clickCount) || 1,
-        });
+        const x = Math.round(Number(cmd.x) || 0);
+        const y = Math.round(Number(cmd.y) || 0);
+        const button = sanitizeButton(cmd.button);
+        const clickCount = Math.max(1, Math.round(Number(cmd.clickCount) || 1));
+        const modifiers = sanitizeModifiers(cmd.modifiers);
+        const evt = { type: 'mouseDown', x, y, button, clickCount };
+        if (modifiers.length > 0) evt.modifiers = modifiers;
+        win.webContents.sendInputEvent(evt);
         break;
       }
       case 'mouseUp': {
-        win.webContents.sendInputEvent({
-          type: 'mouseUp',
-          x: Math.round(Number(cmd.x) || 0),
-          y: Math.round(Number(cmd.y) || 0),
-          button: 'left',
-          clickCount: Number(cmd.clickCount) || 1,
-        });
+        const x = Math.round(Number(cmd.x) || 0);
+        const y = Math.round(Number(cmd.y) || 0);
+        const button = sanitizeButton(cmd.button);
+        const clickCount = Math.max(1, Math.round(Number(cmd.clickCount) || 1));
+        const modifiers = sanitizeModifiers(cmd.modifiers);
+        const evt = { type: 'mouseUp', x, y, button, clickCount };
+        if (modifiers.length > 0) evt.modifiers = modifiers;
+        win.webContents.sendInputEvent(evt);
         break;
       }
       case 'mouseWheel': {
-        win.webContents.sendInputEvent({
+        const modifiers = sanitizeModifiers(cmd.modifiers);
+        const evt = {
           type: 'mouseWheel',
           x: Math.round(Number(cmd.x) || 0),
           y: Math.round(Number(cmd.y) || 0),
           deltaX: Math.round(Number(cmd.deltaX) || 0),
           deltaY: Math.round(Number(cmd.deltaY) || 0),
           canScroll: true,
-        });
+        };
+        if (modifiers.length > 0) evt.modifiers = modifiers;
+        win.webContents.sendInputEvent(evt);
         break;
       }
       case 'keyEvent': {
@@ -599,14 +707,7 @@ app.whenReady().then(() => {
         if (eventType !== 'keyDown' && eventType !== 'char' && eventType !== 'keyUp') break;
         const keyCode = typeof cmd.keyCode === 'string' ? cmd.keyCode : '';
         if (!keyCode) break;
-        const allowedMods = new Set([
-          'shift', 'control', 'ctrl', 'alt', 'meta', 'command', 'cmd',
-          'isKeypad', 'isAutoRepeat', 'leftButtonDown', 'middleButtonDown', 'rightButtonDown',
-          'capsLock', 'numLock', 'left', 'right',
-        ]);
-        const modifiers = Array.isArray(cmd.modifiers)
-          ? cmd.modifiers.filter((m) => typeof m === 'string' && allowedMods.has(m))
-          : [];
+        const modifiers = sanitizeModifiers(cmd.modifiers);
         win.webContents.sendInputEvent({
           type: eventType,
           keyCode,
@@ -624,6 +725,7 @@ app.whenReady().then(() => {
   });
 
   rl.on('close', () => {
+    clearResizeTimers();
     for (const t of pendingTextures.values()) { try { t.release(); } catch {} }
     pendingTextures.clear();
     app.quit();

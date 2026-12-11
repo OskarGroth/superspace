@@ -496,6 +496,100 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum ToolCategory: String, Equatable, Hashable, Sendable {
+    case command
+    case read
+    case edit
+    case search
+    case mcp
+    case subagent
+    case other
+}
+
+public struct AgentSourceModel: Equatable, Hashable, Sendable {
+    public let session: String
+    public let title: String?
+    public let notice: String?
+
+    public init(session: String, title: String? = nil, notice: String? = nil) {
+        self.session = session
+        self.title = title
+        self.notice = notice
+    }
+}
+
+public struct ToolPatchStats: Equatable, Hashable, Sendable {
+    public let added: Int
+    public let removed: Int
+
+    public init(added: Int, removed: Int) {
+        self.added = added
+        self.removed = removed
+    }
+}
+
+public struct ChecklistItemModel: Equatable, Hashable, Sendable {
+    public let text: String
+    public let state: String // "todo" | "doing" | "done"
+
+    public init(text: String, state: String) {
+        self.text = text
+        self.state = state
+    }
+}
+
+public struct LiveActiveToolModel: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let summary: String?
+    public let startedAt: Double
+
+    public init(id: String, name: String, summary: String? = nil, startedAt: Double = 0) {
+        self.id = id
+        self.name = name
+        self.summary = summary
+        self.startedAt = startedAt
+    }
+}
+
+public struct TurnCheckpointModel: Identifiable, Equatable, Hashable, Sendable {
+    public var id: Int { turn }
+    public let turn: Int
+    public let ref: String
+    public let oid: String
+    public let headOid: String
+    public let branch: String?
+    public let reason: String // "turn" | "pre-revert" | "manual"
+    public let createdAt: Double
+    public let filesChanged: Int
+    public let added: Int
+    public let removed: Int
+
+    public init(
+        turn: Int,
+        ref: String,
+        oid: String,
+        headOid: String,
+        branch: String? = nil,
+        reason: String = "turn",
+        createdAt: Double = 0,
+        filesChanged: Int = 0,
+        added: Int = 0,
+        removed: Int = 0
+    ) {
+        self.turn = turn
+        self.ref = ref
+        self.oid = oid
+        self.headOid = headOid
+        self.branch = branch
+        self.reason = reason
+        self.createdAt = createdAt
+        self.filesChanged = filesChanged
+        self.added = added
+        self.removed = removed
+    }
+}
+
 public struct SessionItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let title: String
@@ -508,6 +602,7 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
     public let glance: String?
     public let lastActivity: Double
     public let pendingCount: Int
+    public let checklist: [ChecklistItemModel]
 
     public init(
         id: String,
@@ -520,7 +615,8 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
         outcome: String?,
         glance: String?,
         lastActivity: Double,
-        pendingCount: Int
+        pendingCount: Int,
+        checklist: [ChecklistItemModel] = []
     ) {
         self.id = id
         self.title = title
@@ -533,6 +629,7 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
         self.glance = glance
         self.lastActivity = lastActivity
         self.pendingCount = pendingCount
+        self.checklist = checklist
     }
 
     public var backendBadge: String {
@@ -552,6 +649,13 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
     public let isError: Bool
     public let toolUseId: String?
     public let imageKeys: [String]
+    public let ts: String?
+    public let fromAgent: AgentSourceModel?
+    public let command: String?
+    public let files: [String]
+    public let toolVerb: String?
+    public let toolTarget: String?
+    public let toolCategory: ToolCategory
 
     public init(
         id: String,
@@ -560,7 +664,14 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
         toolName: String?,
         isError: Bool,
         toolUseId: String? = nil,
-        imageKeys: [String] = []
+        imageKeys: [String] = [],
+        ts: String? = nil,
+        fromAgent: AgentSourceModel? = nil,
+        command: String? = nil,
+        files: [String] = [],
+        toolVerb: String? = nil,
+        toolTarget: String? = nil,
+        toolCategory: ToolCategory = .other
     ) {
         self.id = id
         self.kind = kind
@@ -569,6 +680,13 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
         self.isError = isError
         self.toolUseId = toolUseId
         self.imageKeys = imageKeys
+        self.ts = ts
+        self.fromAgent = fromAgent
+        self.command = command
+        self.files = files
+        self.toolVerb = toolVerb
+        self.toolTarget = toolTarget
+        self.toolCategory = toolCategory
     }
 }
 
@@ -622,8 +740,12 @@ public enum HitAction {
     case openURL(String)
     case executePaletteItem(PaletteAction)
 
-    // Flagship UX hooks: Expandable tools, Voice Orb, Settings Sheet, OSR shutdown & Column Splitters
+    // Flagship UX hooks: Expandable tools, Activity groups, Live status, Steps, Checkpoints, Voice Orb, Settings Sheet, OSR shutdown & Column Splitters
     case toggleToolExpand(String)
+    case toggleActivityGroup(String)
+    case toggleLiveThoughtPreview
+    case toggleChecklistExpanded
+    case revertCheckpoint(Int)
     case toggleVoice
     case toggleSettings
     case closeSettings
@@ -864,6 +986,17 @@ public final class WorkspaceState: @unchecked Sendable {
     public var livePhase: String = "idle"
     public var livePendingCount: Int = 0
     public var activeToolNames: [String] = []
+    public var liveFocus: String? = nil
+    public var liveThoughtPreview: String? = nil
+    public var liveThinking: Bool = false
+    public var liveTurnStartedAt: Double? = nil
+    public var livePhaseStartedAt: Double? = nil
+    public var liveActiveTools: [LiveActiveToolModel] = []
+    public var liveQueuedMessages: [String] = []
+    public var liveAgentNote: String? = nil
+    public var liveThoughtExpanded: Bool = false
+    public var checklistExpanded: Bool = false
+    public var turnCheckpoints: [TurnCheckpointModel] = []
 
     // Voice, Settings, Expandable Tools, Modal Sheets, Attachments & Column Split Ratios
     public var voiceRecording: Bool = false
@@ -876,9 +1009,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var hoverResizeDivider: String? = nil
     public var modalPromptRectPt: CGRect? = nil
     public var expandedToolIds: Set<String> = []
+    public var expandedActivityGroupIds: Set<String> = []
     public var sidebarWidthPt: Float = 228
     public var chatSplitRatio: Float = 0.44
     public var toolOutputsById: [String: String] = [:]
+    public var toolErrorsById: Set<String> = []
+    public var toolPatchStatsById: [String: ToolPatchStats] = [:]
+    public var toolAgentIdsById: [String: String] = [:]
 
     // Live Pending Requests, Permission Mode, Diffs, Terminal, Options & Previews
     public var pendingRequests: [PendingRequestModel] = []
@@ -1068,6 +1205,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var allowLivingBackdropIdleSuspend: Bool = false
     public var onNeedsDisplay: (() -> Void)?
     public var onWebContentChanged: (() -> Void)?
+    public var onArtifactPresented: ((SpaceArtifact) -> Void)?
 
     // Chromium OSR status
     public var osrAvailable: Bool = false
@@ -1315,6 +1453,120 @@ public final class WorkspaceState: @unchecked Sendable {
             return found
         }
         return sessions.first
+    }
+
+    public var activeChecklist: [ChecklistItemModel] {
+        activeSession?.checklist ?? []
+    }
+
+    /// Applies a refreshed Space artifact snapshot and, when `autoPresentArtifactId` is supplied
+    /// (from an agent-initiated `present_artifact` `event: space`), immediately presents the artifact
+    /// on the right stage (ignoring Backdrop config artifacts).
+    public func applySpaceSnapshot(
+        _ parsed: [SpaceArtifact],
+        autoPresentArtifactId: String? = nil,
+        sourceSessionId: String? = nil
+    ) {
+        let parsedBackdrop = parsed.compactMap(BackdropConfig.parse(fromArtifact:)).first
+        if let backdrop = parsedBackdrop {
+            if backdropConfig != backdrop {
+                backdropConfig = backdrop
+            }
+        } else if backdropConfig.sourceArtifactId != nil {
+            backdropConfig.sourceArtifactId = nil
+        }
+
+        if parsed.isEmpty {
+            if demoMode {
+                if spaceArtifacts.isEmpty {
+                    spaceArtifacts = [WorkspaceState.defaultNativeSurface]
+                    selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                }
+            } else {
+                spaceArtifacts = []
+                selectedArtifactId = nil
+            }
+            markDirty()
+            return
+        }
+
+        let prevSelected = selectedArtifact
+        spaceArtifacts = parsed
+
+        let sessionMatches = (sourceSessionId == nil || sourceSessionId!.isEmpty || sourceSessionId == activeSessionId)
+        if sessionMatches,
+           let targetId = autoPresentArtifactId, !targetId.isEmpty,
+           let art = parsed.first(where: { $0.id == targetId }),
+           BackdropConfig.parse(fromArtifact: art) == nil {
+            selectedArtifactId = art.id
+            artifactScrollSpring.snap(to: 0)
+            artifactScrollY = 0
+
+            if art.kind == "visual" || art.kind == "preview" {
+                let isShowingScratchpad = (
+                    prevSelected == nil ||
+                    prevSelected?.id == Self.defaultNativeSurface.id ||
+                    prevSelected?.title.lowercased().contains("scratchpad") == true
+                )
+                if !companionSlots.contains(.web) {
+                    if companionSlots.isEmpty || (companionSlots == [.surface] && isShowingScratchpad) {
+                        companionSlots = [.web]
+                        activeFullscreenSlotIndex = 0
+                    } else if let surfIdx = companionSlots.firstIndex(of: .surface), isShowingScratchpad {
+                        companionSlots[surfIdx] = .web
+                        activeFullscreenSlotIndex = surfIdx
+                    } else if companionSlots.count < 2 {
+                        companionSlots.append(.web)
+                        activeFullscreenSlotIndex = companionSlots.count - 1
+                    } else {
+                        companionSlots[0] = .web
+                        activeFullscreenSlotIndex = 0
+                    }
+                } else if let webIdx = companionSlots.firstIndex(of: .web) {
+                    activeFullscreenSlotIndex = webIdx
+                }
+                sceneMode = .webOSR
+                onWebContentChanged?()
+                onArtifactPresented?(art)
+                markDirty()
+                return
+            } else if art.kind == "surface" || art.kind == "document" || art.kind == "decision" {
+                if !companionSlots.contains(.surface) {
+                    if companionSlots.isEmpty {
+                        companionSlots = [.surface]
+                        activeFullscreenSlotIndex = 0
+                    } else if companionSlots.count < 2 {
+                        companionSlots.append(.surface)
+                        activeFullscreenSlotIndex = companionSlots.count - 1
+                    } else {
+                        companionSlots[0] = .surface
+                        activeFullscreenSlotIndex = 0
+                    }
+                } else if let surfIdx = companionSlots.firstIndex(of: .surface) {
+                    activeFullscreenSlotIndex = surfIdx
+                }
+                sceneMode = .nativeSurface
+                onArtifactPresented?(art)
+                markDirty()
+                return
+            }
+        }
+
+        if selectedArtifactId == nil || !parsed.contains(where: { $0.id == selectedArtifactId }) {
+            let preferredNative = parsed.first(where: {
+                ($0.kind == "surface" || $0.kind == "document" || $0.kind == "decision") &&
+                BackdropConfig.parse(fromArtifact: $0) == nil
+            })
+            selectedArtifactId = preferredNative?.id ?? parsed.first(where: { BackdropConfig.parse(fromArtifact: $0) == nil })?.id ?? parsed.first?.id
+        }
+        let nextSelected = selectedArtifact
+        if hasWebSlotOpen,
+           let next = nextSelected,
+           (next.kind == "visual" || next.kind == "preview"),
+           (prevSelected?.id != next.id || prevSelected?.updatedAt != next.updatedAt || prevSelected?.content != next.content) {
+            onWebContentChanged?()
+        }
+        markDirty()
     }
 
     public var selectedArtifact: SpaceArtifact? {

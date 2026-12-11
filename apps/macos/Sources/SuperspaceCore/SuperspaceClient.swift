@@ -598,11 +598,26 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.loadingEarlier = false
             s.entries = []
             s.toolOutputsById = [:]
+            s.toolErrorsById = []
+            s.toolPatchStatsById = [:]
+            s.toolAgentIdsById = [:]
             s.expandedToolIds = []
+            s.expandedActivityGroupIds = []
             s.livePartialText = nil
             s.livePhase = "idle"
             s.livePendingCount = 0
             s.activeToolNames = []
+            s.liveFocus = nil
+            s.liveThoughtPreview = nil
+            s.liveThinking = false
+            s.liveTurnStartedAt = nil
+            s.livePhaseStartedAt = nil
+            s.liveActiveTools = []
+            s.liveQueuedMessages = []
+            s.liveAgentNote = nil
+            s.liveThoughtExpanded = false
+            s.checklistExpanded = false
+            s.turnCheckpoints = []
             s.pendingRequests = []
             s.questionDraftAnswers = [:]
             s.activePermissionMode = "default"
@@ -899,6 +914,7 @@ public final class SuperspaceClient: @unchecked Sendable {
 
         if !sessionId.hasPrefix("offline-") {
             fetchChanges(sessionId: sessionId)
+            fetchCheckpoints(for: sessionId)
             let newTask = Task<Void, Never> { [weak self] in
                 guard let self else { return }
                 await self.runConversationStreamLoop(sessionId: sessionId, generation: myGen)
@@ -929,11 +945,26 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.loadingEarlier = false
         s.entries = self.outboxChatEntries(for: sessionId)
         s.toolOutputsById = [:]
+        s.toolErrorsById = []
+        s.toolPatchStatsById = [:]
+        s.toolAgentIdsById = [:]
         s.expandedToolIds = []
+        s.expandedActivityGroupIds = []
         s.livePartialText = nil
         s.livePhase = "idle"
         s.livePendingCount = 0
         s.activeToolNames = []
+        s.liveFocus = nil
+        s.liveThoughtPreview = nil
+        s.liveThinking = false
+        s.liveTurnStartedAt = nil
+        s.livePhaseStartedAt = nil
+        s.liveActiveTools = []
+        s.liveQueuedMessages = []
+        s.liveAgentNote = nil
+        s.liveThoughtExpanded = false
+        s.checklistExpanded = false
+        s.turnCheckpoints = []
         s.pendingRequests = []
         s.questionDraftAnswers = [:]
         s.activePermissionMode = "default"
@@ -1788,6 +1819,86 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Fetches per-turn hidden-ref git checkpoints for a session (`GET /api/sessions/:id/checkpoints`).
+    public func fetchCheckpoints(for sessionId: String) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        Task { [weak self] in
+            await self?.performFetchCheckpoints(sessionId: sessionId)
+        }
+    }
+
+    private func performFetchCheckpoints(sessionId: String) async {
+        guard let encodedSid = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encodedSid)/checkpoints", relativeTo: baseURL) else { return }
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let rawList = obj["checkpoints"] as? [[String: Any]] ?? []
+            let parsed: [TurnCheckpointModel] = rawList.compactMap { c in
+                guard let turn = c["turn"] as? Int,
+                      let ref = c["ref"] as? String,
+                      let oid = c["oid"] as? String else { return nil }
+                return TurnCheckpointModel(
+                    turn: turn,
+                    ref: ref,
+                    oid: oid,
+                    headOid: (c["headOid"] as? String) ?? "",
+                    branch: c["branch"] as? String,
+                    reason: (c["reason"] as? String) ?? "turn",
+                    createdAt: (c["createdAt"] as? Double) ?? 0,
+                    filesChanged: (c["filesChanged"] as? Int) ?? 0,
+                    added: (c["added"] as? Int) ?? 0,
+                    removed: (c["removed"] as? Int) ?? 0
+                )
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                if s.turnCheckpoints != parsed {
+                    s.turnCheckpoints = parsed
+                    s.markDirty()
+                }
+            }
+        } catch {
+            // Host offline or session folder has no git repo
+        }
+    }
+
+    /// Reverts the workspace to a prior per-turn checkpoint (`POST /api/sessions/:id/checkpoints/:turn/revert`).
+    public func revertCheckpoint(sessionId: String, turn: Int) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), turn > 0 else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let encodedSid = Self.encodePathSegment(sessionId),
+                  let url = URL(string: "/api/sessions/\(encodedSid)/checkpoints/\(turn)/revert", relativeTo: self.baseURL) else {
+                return
+            }
+            let req = self.makeAuthenticatedPost(url: url, body: [:])
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(status) {
+                    self.setStatusNote("Reverted to turn \(turn)")
+                    self.fetchCheckpoints(for: sessionId)
+                    self.fetchChanges(sessionId: sessionId)
+                } else {
+                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    if status == 401 { self.markNeedsPairing() }
+                    self.setStatusNote("Revert failed: \(errMsg)")
+                }
+            } catch {
+                self.setStatusNote("Revert failed (host unreachable)")
+            }
+        }
+    }
+
     /// Fetches detected local dev server ports & active preview status (`GET /api/previews`).
     public func fetchPreviews() {
         Task { [weak self] in
@@ -1967,9 +2078,15 @@ public final class SuperspaceClient: @unchecked Sendable {
 
             let rawEntries = obj["entries"] as? [[String: Any]] ?? []
             var toolOutputs: [String: String] = [:]
+            var toolErrors: Set<String> = []
+            var toolPatchStats: [String: ToolPatchStats] = [:]
+            var toolAgentIds: [String: String] = [:]
             for raw in rawEntries {
-                if let (tid, outText) = self.parseToolResult(raw) {
-                    toolOutputs[tid] = outText
+                if let res = self.parseToolResult(raw) {
+                    if let outText = res.text { toolOutputs[res.toolUseId] = outText }
+                    if res.isError { toolErrors.insert(res.toolUseId) }
+                    if let stats = res.patchStats { toolPatchStats[res.toolUseId] = stats }
+                    if let aid = res.agentId { toolAgentIds[res.toolUseId] = aid }
                 }
             }
             let parsed = rawEntries.compactMap { self.parseEntry($0) }
@@ -1991,6 +2108,13 @@ public final class SuperspaceClient: @unchecked Sendable {
                       s.currentStreamId == streamId else { return }
                 for (tid, outText) in toolOutputs {
                     s.toolOutputsById[tid] = outText
+                }
+                s.toolErrorsById.formUnion(toolErrors)
+                for (tid, stats) in toolPatchStats {
+                    s.toolPatchStatsById[tid] = stats
+                }
+                for (tid, aid) in toolAgentIds {
+                    s.toolAgentIdsById[tid] = aid
                 }
                 let existingIds = Set(s.entries.map(\.id))
                 var seenBatch = Set<String>()
@@ -2503,7 +2627,42 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    public func fetchSpaceSnapshot() async {
+    public struct SpaceEventPayload: Equatable, Sendable {
+        public let spaceId: String
+        public let artifactId: String?
+        public let sessionId: String?
+        public let kind: String?
+        public let fromAgent: Bool
+
+        public init(spaceId: String, artifactId: String?, sessionId: String?, kind: String?, fromAgent: Bool) {
+            self.spaceId = spaceId
+            self.artifactId = artifactId
+            self.sessionId = sessionId
+            self.kind = kind
+            self.fromAgent = fromAgent
+        }
+    }
+
+    public static func parseSpaceEvent(_ data: Data) -> SpaceEventPayload? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let spaceId = (obj["spaceId"] as? String) ?? "main"
+        let artifactId = (obj["artifactId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sessionId = (obj["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = (obj["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fromAgent = (obj["fromAgent"] as? Bool) ?? false
+        return SpaceEventPayload(
+            spaceId: spaceId,
+            artifactId: (artifactId?.isEmpty == false) ? artifactId : nil,
+            sessionId: (sessionId?.isEmpty == false) ? sessionId : nil,
+            kind: (kind?.isEmpty == false) ? kind : nil,
+            fromAgent: fromAgent
+        )
+    }
+
+    public func fetchSpaceSnapshot(
+        autoPresentArtifactId: String? = nil,
+        sourceSessionId: String? = nil
+    ) async {
         guard let url = URL(string: "/api/spaces?space=main", relativeTo: baseURL) else { return }
         var req = URLRequest(url: url)
         applyAuthHeaders(to: &req)
@@ -2517,45 +2676,13 @@ public final class SuperspaceClient: @unchecked Sendable {
                 .filter { ["surface", "document", "visual", "preview", "decision", "diff"].contains($0.kind) }
                 .sorted { $0.updatedAt > $1.updatedAt }
 
-            let parsedBackdrop = parsed.compactMap(BackdropConfig.parse(fromArtifact:)).first
-
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
-                if let backdrop = parsedBackdrop {
-                    if s.backdropConfig != backdrop {
-                        s.backdropConfig = backdrop
-                    }
-                } else if s.backdropConfig.sourceArtifactId != nil {
-                    s.backdropConfig.sourceArtifactId = nil
-                }
-                if parsed.isEmpty {
-                    if s.demoMode {
-                        if s.spaceArtifacts.isEmpty {
-                            s.spaceArtifacts = [WorkspaceState.defaultNativeSurface]
-                            s.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
-                        }
-                    } else {
-                        s.spaceArtifacts = []
-                        s.selectedArtifactId = nil
-                    }
-                } else {
-                    let prevSelected = s.selectedArtifact
-                    s.spaceArtifacts = parsed
-                    if s.selectedArtifactId == nil || !parsed.contains(where: { $0.id == s.selectedArtifactId }) {
-                        let preferredNative = parsed.first(where: {
-                            $0.kind == "surface" || $0.kind == "document" || $0.kind == "decision"
-                        })
-                        s.selectedArtifactId = preferredNative?.id ?? parsed.first?.id
-                    }
-                    let nextSelected = s.selectedArtifact
-                    if s.hasWebSlotOpen,
-                       let next = nextSelected,
-                       (next.kind == "visual" || next.kind == "preview"),
-                       (prevSelected?.id != next.id || prevSelected?.updatedAt != next.updatedAt || prevSelected?.content != next.content) {
-                        s.onWebContentChanged?()
-                    }
-                }
-                s.markDirty()
+                s.applySpaceSnapshot(
+                    parsed,
+                    autoPresentArtifactId: autoPresentArtifactId,
+                    sourceSessionId: sourceSessionId
+                )
             }
         } catch {
             // Host offline or unpaired; fallback handled cleanly
@@ -3124,7 +3251,18 @@ public final class SuperspaceClient: @unchecked Sendable {
                 self.onAttentionChanged?()
             }
         } else if name == "space" || name == "spaces" {
-            Task { await self.fetchSpaceSnapshot() }
+            let spaceEv = Self.parseSpaceEvent(data)
+            let autoPresentId: String?
+            let sourceSid: String?
+            if let ev = spaceEv, ev.fromAgent, let aid = ev.artifactId,
+               (ev.sessionId == nil || ev.sessionId == currentActiveSessionId) {
+                autoPresentId = aid
+                sourceSid = ev.sessionId
+            } else {
+                autoPresentId = nil
+                sourceSid = nil
+            }
+            Task { await self.fetchSpaceSnapshot(autoPresentArtifactId: autoPresentId, sourceSessionId: sourceSid) }
         } else if name == "workspace" {
             Task { await self.fetchWorkspaceEnvironment() }
         } else if name == "preview" {
@@ -3146,10 +3284,16 @@ public final class SuperspaceClient: @unchecked Sendable {
         let glance = dict["glance"] as? String
         let lastActivity = (dict["lastActivity"] as? Double) ?? 0
         let pendingCount = (dict["pendingCount"] as? Int) ?? 0
+        let checklist: [ChecklistItemModel] = (dict["checklist"] as? [[String: Any]] ?? []).compactMap { item in
+            guard let text = (item["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
+            let st = (item["state"] as? String) ?? "todo"
+            return ChecklistItemModel(text: text, state: st)
+        }
         return SessionItem(
             id: id, title: title, projectName: projectName, cwd: cwd, backend: backend,
             status: status, attention: attention, outcome: outcome, glance: glance,
-            lastActivity: lastActivity, pendingCount: pendingCount
+            lastActivity: lastActivity, pendingCount: pendingCount, checklist: checklist
         )
     }
 
@@ -3203,9 +3347,15 @@ public final class SuperspaceClient: @unchecked Sendable {
             let cursor = (rawCursor?.isEmpty == false) ? rawCursor : nil
             var inlineVis: (title: String, html: String)? = nil
             var toolOutputs: [String: String] = [:]
+            var toolErrors: Set<String> = []
+            var toolPatchStats: [String: ToolPatchStats] = [:]
+            var toolAgentIds: [String: String] = [:]
             let parsedItems = rawEntries.compactMap { raw -> ParsedServerEntry? in
-                if let (tid, outText) = parseToolResult(raw) {
-                    toolOutputs[tid] = outText
+                if let res = parseToolResult(raw) {
+                    if let outText = res.text { toolOutputs[res.toolUseId] = outText }
+                    if res.isError { toolErrors.insert(res.toolUseId) }
+                    if let stats = res.patchStats { toolPatchStats[res.toolUseId] = stats }
+                    if let aid = res.agentId { toolAgentIds[res.toolUseId] = aid }
                 }
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
                     inlineVis = extracted
@@ -3221,6 +3371,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                     cursor: cursor,
                     parsedItems: parsedItems,
                     toolOutputs: toolOutputs,
+                    toolErrors: toolErrors,
+                    toolPatchStats: toolPatchStats,
+                    toolAgentIds: toolAgentIds,
                     inlineVis: inlineVis
                 )
             }
@@ -3228,9 +3381,15 @@ public final class SuperspaceClient: @unchecked Sendable {
             let rawEntries = (obj["entries"] as? [[String: Any]] ?? [])
             var inlineVis: (title: String, html: String)? = nil
             var toolOutputs: [String: String] = [:]
+            var toolErrors: Set<String> = []
+            var toolPatchStats: [String: ToolPatchStats] = [:]
+            var toolAgentIds: [String: String] = [:]
             let parsedItems = rawEntries.compactMap { raw -> ParsedServerEntry? in
-                if let (tid, outText) = parseToolResult(raw) {
-                    toolOutputs[tid] = outText
+                if let res = parseToolResult(raw) {
+                    if let outText = res.text { toolOutputs[res.toolUseId] = outText }
+                    if res.isError { toolErrors.insert(res.toolUseId) }
+                    if let stats = res.patchStats { toolPatchStats[res.toolUseId] = stats }
+                    if let aid = res.agentId { toolAgentIds[res.toolUseId] = aid }
                 }
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
                     inlineVis = extracted
@@ -3244,6 +3403,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                     sessionId: sessionId,
                     parsedItems: parsedItems,
                     toolOutputs: toolOutputs,
+                    toolErrors: toolErrors,
+                    toolPatchStats: toolPatchStats,
+                    toolAgentIds: toolAgentIds,
                     inlineVis: inlineVis
                 )
             }
@@ -3251,10 +3413,32 @@ public final class SuperspaceClient: @unchecked Sendable {
             let live = obj["live"] as? [String: Any]
             let phase = (live?["phase"] as? String) ?? "idle"
             let partialObj = live?["partial"] as? [String: Any]
-            let partialText = (partialObj?["thinking"] as? Bool == true) ? nil : (partialObj?["text"] as? String)
+            let isThinking = (partialObj?["thinking"] as? Bool) ?? false
+            let partialText = isThinking ? nil : (partialObj?["text"] as? String)
             let rawPending = live?["pending"] as? [[String: Any]] ?? []
             let pendingModels = rawPending.compactMap(parsePendingRequest)
-            let tools = (live?["activeTools"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+            let rawActiveTools = live?["activeTools"] as? [[String: Any]] ?? []
+            let activeToolModels: [LiveActiveToolModel] = rawActiveTools.compactMap { t in
+                guard let tid = t["id"] as? String, let tname = t["name"] as? String else { return nil }
+                let summary = (t["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let startedAt = (t["startedAt"] as? Double) ?? 0
+                return LiveActiveToolModel(
+                    id: tid,
+                    name: tname,
+                    summary: (summary?.isEmpty == false) ? summary : nil,
+                    startedAt: startedAt
+                )
+            }
+            let tools = activeToolModels.map(\.name)
+            let focus = (live?["focus"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let thoughtPreview = (live?["thoughtPreview"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let turnStartedAt = live?["turnStartedAt"] as? Double
+            let phaseStartedAt = live?["phaseStartedAt"] as? Double
+            let queued: [String] = (live?["queued"] as? [[String: Any]] ?? []).compactMap { q in
+                let t = (q["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return t.isEmpty ? nil : t
+            }
+            let agentNote = (live?["agentNote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let settingsObj = live?["settings"] as? [String: Any]
             let permissionMode = (live?["permissionMode"] as? String) ?? (settingsObj?["permissionMode"] as? String)
 
@@ -3269,6 +3453,17 @@ public final class SuperspaceClient: @unchecked Sendable {
                 let wasWorking = (s.livePhase == "working")
                 s.livePhase = phase
                 s.livePartialText = partialText
+                s.liveThinking = isThinking
+                s.liveFocus = (focus?.isEmpty == false) ? focus : nil
+                s.liveThoughtPreview = (thoughtPreview?.isEmpty == false) ? thoughtPreview : nil
+                s.liveTurnStartedAt = turnStartedAt
+                s.livePhaseStartedAt = phaseStartedAt
+                s.liveActiveTools = activeToolModels
+                s.liveQueuedMessages = queued
+                s.liveAgentNote = (agentNote?.isEmpty == false) ? agentNote : nil
+                if phase != "working" {
+                    s.liveThoughtExpanded = false
+                }
                 s.pendingRequests = pendingModels
                 s.livePendingCount = pendingModels.count
                 s.activeToolNames = tools
@@ -3283,6 +3478,7 @@ public final class SuperspaceClient: @unchecked Sendable {
 
                 if wasWorking && phase != "working" {
                     self.fetchChanges(sessionId: sessionId)
+                    self.fetchCheckpoints(for: sessionId)
                 }
             }
         }
@@ -3423,6 +3619,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         cursor: String?,
         parsedItems: [ParsedServerEntry],
         toolOutputs: [String: String],
+        toolErrors: Set<String>,
+        toolPatchStats: [String: ToolPatchStats],
+        toolAgentIds: [String: String],
         inlineVis: (title: String, html: String)?
     ) {
         let remainingOutbox = reconcileOutbox(sessionId: sessionId, parsedItems: parsedItems, isSnapshot: true)
@@ -3437,6 +3636,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
         s.entries = nextEntries
         s.toolOutputsById = toolOutputs
+        s.toolErrorsById = toolErrors
+        s.toolPatchStatsById = toolPatchStats
+        s.toolAgentIdsById = toolAgentIds
         if let vis = inlineVis {
             s.inlineVisualHTML = vis
             s.onWebContentChanged?()
@@ -3448,6 +3650,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         sessionId: String,
         parsedItems: [ParsedServerEntry],
         toolOutputs: [String: String],
+        toolErrors: Set<String>,
+        toolPatchStats: [String: ToolPatchStats],
+        toolAgentIds: [String: String],
         inlineVis: (title: String, html: String)?
     ) {
         let remainingOutbox = reconcileOutbox(sessionId: sessionId, parsedItems: parsedItems, isSnapshot: false)
@@ -3457,6 +3662,22 @@ public final class SuperspaceClient: @unchecked Sendable {
         if !toolOutputs.isEmpty {
             for (tid, outText) in toolOutputs {
                 s.toolOutputsById[tid] = outText
+            }
+            changed = true
+        }
+        if !toolErrors.isEmpty {
+            s.toolErrorsById.formUnion(toolErrors)
+            changed = true
+        }
+        if !toolPatchStats.isEmpty {
+            for (tid, stats) in toolPatchStats {
+                s.toolPatchStatsById[tid] = stats
+            }
+            changed = true
+        }
+        if !toolAgentIds.isEmpty {
+            for (tid, aid) in toolAgentIds {
+                s.toolAgentIdsById[tid] = aid
             }
             changed = true
         }
@@ -3486,51 +3707,305 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    public struct ToolSummaryResult: Equatable, Sendable {
+        public let verb: String
+        public let target: String
+        public let category: ToolCategory
+        public let displayText: String
+
+        public init(verb: String, target: String, category: ToolCategory, displayText: String) {
+            self.verb = verb
+            self.target = target
+            self.category = category
+            self.displayText = displayText
+        }
+    }
+
+    /// Multi-backend human-readable tool summarization across Claude Code, Antigravity (`agy acp`),
+    /// and Codex tool schemas. Produces clean verb + target phrasing (never raw `run_command` pills).
+    public static func summarizeToolUse(name: String, input: [String: Any]?) -> ToolSummaryResult {
+        func cleanLine(_ raw: Any?, maxLen: Int = 84) -> String? {
+            guard let str = raw as? String else { return nil }
+            let collapsed = str
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\t", with: " ")
+                .split(whereSeparator: { $0 == " " })
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !collapsed.isEmpty else { return nil }
+            return collapsed.count > maxLen ? String(collapsed.prefix(maxLen - 1)) + "…" : collapsed
+        }
+
+        func firstString(_ keys: [String], maxLen: Int = 84) -> String? {
+            guard let input else { return nil }
+            for k in keys {
+                if let s = cleanLine(input[k], maxLen: maxLen) {
+                    return s
+                }
+            }
+            return nil
+        }
+
+        func intVal(_ keys: [String]) -> Int? {
+            guard let input else { return nil }
+            for k in keys {
+                if let i = input[k] as? Int { return i }
+                if let n = input[k] as? NSNumber { return n.intValue }
+            }
+            return nil
+        }
+
+        func basename(_ path: String) -> String {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            let base = (trimmed as NSString).lastPathComponent
+            return (base.isEmpty || base == "/") ? trimmed : base
+        }
+
+        func formatPathWithLines(_ path: String) -> String {
+            let base = basename(path)
+            let startLine = intVal(["StartLine", "startLine", "start_line", "offset"])
+            let endLine = intVal(["EndLine", "endLine", "end_line"])
+            if let s = startLine, s > 0, let e = endLine, e >= s {
+                return "\(base) #L\(s)-\(e)"
+            }
+            if let s = startLine, s > 0 {
+                return "\(base) #L\(s)"
+            }
+            return base
+        }
+
+        func summarizeChanges() -> String? {
+            guard let changes = input?["changes"] as? [[String: Any]], !changes.isEmpty else { return nil }
+            let first = changes[0]
+            if let rawPath = (first["path"] as? String) ?? (first["filePath"] as? String) ?? (first["file_path"] as? String),
+               !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let base = basename(rawPath)
+                return changes.count > 1 ? "\(base) (+\(changes.count - 1))" : base
+            }
+            return changes.count == 1 ? "1 file" : "\(changes.count) files"
+        }
+
+        func cleanToolDisplayName(_ rawName: String) -> String {
+            var n = rawName
+            if n.hasPrefix("mcp__") {
+                let parts = n.split(separator: "_", omittingEmptySubsequences: true)
+                if let last = parts.last {
+                    n = String(last)
+                }
+            }
+            return n.replacingOccurrences(of: "_", with: " ")
+        }
+
+        let lower = name.lowercased()
+        let mcpToolName = (input?["ToolName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mcpLower = mcpToolName?.lowercased() ?? ""
+
+        let verb: String
+        let target: String
+        let category: ToolCategory
+
+        if lower == "present_artifact" || lower.hasSuffix("__present_artifact") || mcpLower == "present_artifact" {
+            verb = "Presented"
+            category = .mcp
+            let args = input?["Arguments"] as? [String: Any]
+            target = cleanLine(args?["title"])
+                ?? firstString(["title", "toolSummary", "description", "kind"])
+                ?? "artifact"
+        } else if ["run_command", "bash", "shell", "exec", "exec_command", "run_shell_command", "shell_command", "terminal"].contains(lower) {
+            verb = "Ran"
+            category = .command
+            target = firstString(["toolSummary", "description"], maxLen: 84)
+                ?? firstString(["CommandLine", "command", "cmd"], maxLen: 72)
+                ?? ""
+        } else if ["read_file", "read", "view_file", "view_file_outline", "view_code_item", "open_file"].contains(lower) {
+            verb = "Analyzed"
+            category = .read
+            if let rawPath = firstString(["Path", "AbsolutePath", "file_path", "path", "TargetFile"], maxLen: 260) {
+                target = formatPathWithLines(rawPath)
+            } else {
+                target = firstString(["toolSummary", "description"], maxLen: 84) ?? ""
+            }
+        } else if ["edit_file", "write_file", "edit", "write", "multiedit", "multi_edit", "apply_patch", "replace_file_content", "multi_replace_file_content", "write_to_file", "notebookedit", "notebook_edit"].contains(lower) {
+            verb = "Edited"
+            category = .edit
+            if let rawPath = firstString(["Path", "TargetFile", "file_path", "path"], maxLen: 260) {
+                target = basename(rawPath)
+            } else if let ch = summarizeChanges() {
+                target = ch
+            } else {
+                target = firstString(["toolSummary", "description"], maxLen: 84) ?? ""
+            }
+        } else if ["search_web", "websearch", "web_search", "grep", "glob", "find_by_name", "grep_search", "list_dir", "list_directory", "webfetch", "web_fetch", "read_url_content"].contains(lower) {
+            verb = "Searched"
+            category = .search
+            target = firstString(["Query", "query", "pattern", "Pattern", "url", "Url", "SearchPath", "SearchDirectory", "path", "description", "toolSummary"], maxLen: 84) ?? ""
+        } else if ["invoke_subagent", "agent", "task", "spawn_agent", "delegate"].contains(lower) {
+            verb = "Delegated"
+            category = .subagent
+            target = firstString(["Role", "role", "description", "toolSummary", "title", "prompt", "TypeName"], maxLen: 84) ?? ""
+        } else if lower == "call_mcp_tool" || lower.hasPrefix("mcp__") {
+            verb = "Ran"
+            category = .mcp
+            let cleanMcp = cleanToolDisplayName(mcpToolName ?? name)
+            let summary = firstString(["toolSummary", "description", "title", "focus", "query", "Query"], maxLen: 72)
+            if let summary, summary.lowercased() != cleanMcp.lowercased() {
+                target = "\(cleanMcp) · \(summary)"
+            } else {
+                target = cleanMcp
+            }
+        } else if ["update_focus", "update_steps", "todowrite", "todo_write"].contains(lower) {
+            verb = "Updated"
+            category = .other
+            target = firstString(["focus", "toolSummary", "description", "title"], maxLen: 84) ?? cleanToolDisplayName(name)
+        } else {
+            verb = "Ran"
+            category = .other
+            if let summary = firstString(["toolSummary", "description", "focus", "title", "CommandLine", "command", "cmd", "Query", "query", "pattern", "url", "prompt"], maxLen: 84) {
+                target = summary
+            } else if let rawPath = firstString(["Path", "file_path", "path", "SearchPath"], maxLen: 260) {
+                target = basename(rawPath)
+            } else if let ch = summarizeChanges() {
+                target = ch
+            } else {
+                target = cleanToolDisplayName(name)
+            }
+        }
+
+        let finalTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayText = finalTarget.isEmpty ? "\(verb) \(cleanToolDisplayName(name))" : "\(verb) \(finalTarget)"
+        return ToolSummaryResult(verb: verb, target: finalTarget, category: category, displayText: displayText)
+    }
+
     private func parseEntry(_ dict: [String: Any]) -> ChatEntry? {
         guard let id = dict["id"] as? String, let kind = dict["kind"] as? String else { return nil }
+        let ts = dict["ts"] as? String
         switch kind {
         case "user":
             let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let imageKeys = (dict["imageKeys"] as? [String] ?? []).filter { !$0.isEmpty }
-            guard !text.isEmpty || !imageKeys.isEmpty else { return nil }
-            return ChatEntry(id: id, kind: "user", text: text, toolName: nil, isError: false, imageKeys: imageKeys)
+            let command = (dict["command"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let files = (dict["files"] as? [String] ?? []).filter { !$0.isEmpty }
+            var fromAgent: AgentSourceModel? = nil
+            if let fromDict = dict["from"] as? [String: Any],
+               let sess = fromDict["session"] as? String, !sess.isEmpty {
+                fromAgent = AgentSourceModel(
+                    session: sess,
+                    title: fromDict["title"] as? String,
+                    notice: fromDict["notice"] as? String
+                )
+            }
+            guard !text.isEmpty || !imageKeys.isEmpty || !files.isEmpty || (command?.isEmpty == false) else { return nil }
+            return ChatEntry(
+                id: id,
+                kind: "user",
+                text: text,
+                toolName: nil,
+                isError: false,
+                imageKeys: imageKeys,
+                ts: ts,
+                fromAgent: fromAgent,
+                command: (command?.isEmpty == false) ? command : nil,
+                files: files
+            )
         case "assistant":
             let raw = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !raw.isEmpty else { return nil }
-            return ChatEntry(id: id, kind: "assistant", text: raw, toolName: nil, isError: false)
+            return ChatEntry(id: id, kind: "assistant", text: raw, toolName: nil, isError: false, ts: ts)
+        case "thinking":
+            let raw = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return nil }
+            return ChatEntry(id: id, kind: "thinking", text: raw, toolName: nil, isError: false, ts: ts)
+        case "compact-summary":
+            let raw = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let body: String
+            if raw.isEmpty {
+                body = "Conversation compacted"
+            } else {
+                let compact = raw.replacingOccurrences(of: "\n", with: " ")
+                let clipped = compact.count > 180 ? String(compact.prefix(179)) + "…" : compact
+                body = "Conversation compacted · \(clipped)"
+            }
+            return ChatEntry(id: id, kind: "notice", text: body, toolName: nil, isError: false, ts: ts)
         case "tool-use":
             let name = dict["name"] as? String ?? "Tool"
             let toolUseId = (dict["toolUseId"] as? String) ?? (dict["tool_use_id"] as? String) ?? id
             let input = dict["input"] as? [String: Any]
-            let summary = (input?["description"] as? String)
-                ?? (input?["command"] as? String)
-                ?? (input?["file_path"] as? String).map { ($0 as NSString).lastPathComponent }
-                ?? (input?["pattern"] as? String)
-                ?? ""
-            let label = summary.isEmpty ? name : "\(name) · \(summary)"
-            return ChatEntry(id: id, kind: "tool", text: label, toolName: name, isError: false, toolUseId: toolUseId)
+            let summarized = Self.summarizeToolUse(name: name, input: input)
+            return ChatEntry(
+                id: id,
+                kind: "tool",
+                text: summarized.displayText,
+                toolName: name,
+                isError: false,
+                toolUseId: toolUseId,
+                ts: ts,
+                toolVerb: summarized.verb,
+                toolTarget: summarized.target,
+                toolCategory: summarized.category
+            )
         case "tool-result", "tool_result":
             let imageKeys = (dict["imageKeys"] as? [String] ?? []).filter { !$0.isEmpty }
             guard !imageKeys.isEmpty else { return nil }
-            return ChatEntry(id: id, kind: "assistant", text: "", toolName: nil, isError: false, imageKeys: imageKeys)
+            return ChatEntry(id: id, kind: "assistant", text: "", toolName: nil, isError: false, imageKeys: imageKeys, ts: ts)
         case "notice":
             let text = dict["text"] as? String ?? ""
             let isErr = (dict["tone"] as? String) == "error"
-            return ChatEntry(id: id, kind: "notice", text: text, toolName: nil, isError: isErr)
+            return ChatEntry(id: id, kind: "notice", text: text, toolName: nil, isError: isErr, ts: ts)
         default:
             return nil
         }
     }
 
-    private func parseToolResult(_ dict: [String: Any]) -> (toolUseId: String, text: String)? {
+    private struct ParsedToolResult {
+        let toolUseId: String
+        let text: String?
+        let isError: Bool
+        let patchStats: ToolPatchStats?
+        let agentId: String?
+    }
+
+    private func parseToolResult(_ dict: [String: Any]) -> ParsedToolResult? {
         guard let kind = dict["kind"] as? String, kind == "tool-result" || kind == "tool_result" else { return nil }
         guard let toolUseId = (dict["toolUseId"] as? String) ?? (dict["tool_use_id"] as? String), !toolUseId.isEmpty else {
             return nil
         }
-        let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        let capped = text.count > 4000 ? String(text.prefix(4000)) + "\n…" : text
-        return (toolUseId, capped)
+        let rawText = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cappedText: String? = rawText.isEmpty ? nil : (rawText.count > 4000 ? String(rawText.prefix(4000)) + "\n…" : rawText)
+        let isError = (dict["isError"] as? Bool) ?? false
+        let agentId = (dict["agentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var patchStats: ToolPatchStats? = nil
+        if let hunks = dict["patch"] as? [[String: Any]], !hunks.isEmpty {
+            var added = 0
+            var removed = 0
+            for hunk in hunks {
+                if let lines = hunk["lines"] as? [String] {
+                    for line in lines {
+                        if line.hasPrefix("+") && !line.hasPrefix("+++") {
+                            added += 1
+                        } else if line.hasPrefix("-") && !line.hasPrefix("---") {
+                            removed += 1
+                        }
+                    }
+                }
+            }
+            if added > 0 || removed > 0 {
+                patchStats = ToolPatchStats(added: added, removed: removed)
+            }
+        }
+
+        guard cappedText != nil || isError || patchStats != nil || (agentId?.isEmpty == false) else {
+            return nil
+        }
+        return ParsedToolResult(
+            toolUseId: toolUseId,
+            text: cappedText,
+            isError: isError,
+            patchStats: patchStats,
+            agentId: (agentId?.isEmpty == false) ? agentId : nil
+        )
     }
 
     /// Extracts fenced ` ```superspace-ui title="..." ... ``` ` HTML blocks so Chromium OSR renders them live.

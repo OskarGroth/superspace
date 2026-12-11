@@ -2,9 +2,8 @@ import Foundation
 import CoreGraphics
 
 /// A single pre-measured styled text segment within a wrapped rich Markdown line.
-/// For `.code` segments, `widthPt` includes `ChatVirtualizer.inlineCodeHorizontalPadPt`
-/// (`+10pt`, i.e. 5pt padding on each side) so translucent code pill badges never collide
-/// with adjacent prose.
+/// For `.code` and local file-chip `.link` segments, `widthPt` includes horizontal chip padding
+/// so translucent badges never collide with adjacent prose.
 public struct StyledSegment: Equatable, Sendable {
     public let text: String
     public let role: FontRole
@@ -33,16 +32,81 @@ public struct WrappedRichLine: Equatable, Sendable {
     }
 }
 
+/// One item inside a collapsible semantic `.activityGroup` block (a tool call or thinking step).
+public struct ActivityGroupItem: Equatable, Sendable {
+    public let id: String
+    public let entryKind: String // "tool" | "thinking"
+    public let verb: String
+    public let target: String
+    public let category: ToolCategory
+    public let isError: Bool
+    public let patchStats: ToolPatchStats?
+    public let isExpanded: Bool
+    public let outputLines: [String]
+    public let hasOutput: Bool
+
+    public init(
+        id: String,
+        entryKind: String,
+        verb: String,
+        target: String,
+        category: ToolCategory,
+        isError: Bool,
+        patchStats: ToolPatchStats? = nil,
+        isExpanded: Bool = false,
+        outputLines: [String] = [],
+        hasOutput: Bool = false
+    ) {
+        self.id = id
+        self.entryKind = entryKind
+        self.verb = verb
+        self.target = target
+        self.category = category
+        self.isError = isError
+        self.patchStats = patchStats
+        self.isExpanded = isExpanded
+        self.outputLines = outputLines
+        self.hasOutput = hasOutput
+    }
+}
+
 /// Semantic visual representation of a virtualized chat block ready for Metal rendering.
 public enum VirtualBlockKind: Equatable, Sendable {
-    case user(lines: [String])
+    case user(
+        lines: [String],
+        maxLineWidthPt: Float,
+        fromAgent: AgentSourceModel?,
+        command: String?,
+        files: [String],
+        isError: Bool
+    )
+    case activityGroup(
+        groupId: String,
+        summaryTitle: String,
+        items: [ActivityGroupItem],
+        isExpanded: Bool,
+        hasError: Bool
+    )
     case tool(label: String, toolName: String?, isExpanded: Bool, outputLines: [String])
     case heading(level: Int, lines: [String])
     case paragraph(lines: [WrappedRichLine])
-    case bullet(marker: String, lines: [WrappedRichLine])
+    case bullet(marker: String, indentLevel: Int, lines: [WrappedRichLine])
     case codeBlock(language: String, lines: [String], fullCode: String, highlighted: [[SyntaxSpan]])
     case notice(text: String, isError: Bool)
     case image(sessionId: String, imageKey: String)
+    case turnFooter(
+        turnId: String,
+        fullMarkdown: String,
+        relativeTime: String?,
+        checkpoint: TurnCheckpointModel?
+    )
+    case liveStatus(
+        label: String,
+        turnStartedAt: Double?,
+        thoughtLines: [String],
+        isThoughtExpanded: Bool,
+        hasThoughtPreview: Bool
+    )
 }
 
 /// A pre-measured, prefix-summed chat block positioned in content-space Y coordinates.
@@ -66,22 +130,26 @@ public struct MeasuredBlock: Equatable, Sendable {
 
 /// True lazy O(visible + log N) Fenwick-tree chat virtualizer for 120Hz Metal rendering.
 ///
-/// Resizing a 200-turn / 650-entry thread updates off-screen heights in O(N) arithmetic
-/// (~5 microseconds) with zero CoreText/Markdown work and materializes ONLY the ~4–10
-/// entries intersecting the active viewport.
+/// Collapses contiguous tool + thinking entries into semantic `.activityGroup` slots while
+/// preserving O(N) pure-arithmetic resize updates (~5 microseconds for 650 entries) and
+/// materializing ONLY the ~4–10 slots intersecting the active viewport.
 public final class ChatVirtualizer {
     // MARK: - Shared Typography & Layout Metrics
 
     public static let topPaddingPt: Float = 12
     public static let bodyFontSizePt: CGFloat = 13.0
-    public static let bodyLineHeightPt: Float = 19.0
-    public static let userFontSizePt: CGFloat = 13.5
-    public static let toolFontSizePt: CGFloat = 11.0
+    public static let bodyLineHeightPt: Float = 19.5
+    public static let userFontSizePt: CGFloat = 13.2
+    public static let toolFontSizePt: CGFloat = 11.5
     public static let noticeFontSizePt: CGFloat = 11.5
     public static let codeFontSizePt: CGFloat = 11.2
     public static let codeLineHeightPt: Float = 16.0
     public static let inlineCodeFontSizePt: CGFloat = 11.8
     public static let inlineCodeHorizontalPadPt: Float = 10.0
+    public static let localLinkChipHorizontalPadPt: Float = 9.0
+    public static let activityHeaderHeightPt: Float = 24.0
+    public static let activityItemRowHeightPt: Float = 22.0
+    public static let activityOutputLineHeightPt: Float = 15.0
 
     public init() {}
 
@@ -93,26 +161,188 @@ public final class ChatVirtualizer {
         }
     }
 
+    /// Returns true when a Markdown link target refers to a local workspace file/path
+    /// (styled as a quiet borderless file chip rather than an underlined web URL).
+    public static func isLocalPathURL(_ url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("file://") { return true }
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:") {
+            return false
+        }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("./") || trimmed.hasPrefix("../") || trimmed.hasPrefix("~/") {
+            return true
+        }
+        if !trimmed.contains("://") && (trimmed.contains("/") || trimmed.contains(".")) {
+            return true
+        }
+        return false
+    }
+
     public static func fontRole(for kind: InlineRunKind) -> FontRole {
         switch kind {
         case .plain: return .regular
         case .bold: return .bold
         case .italic: return .italic
         case .code: return .mono
-        case .link: return .medium
+        case .link(let url):
+            return isLocalPathURL(url) ? .mono : .medium
         }
     }
 
     public static func fontSizePt(for kind: InlineRunKind, baseSizePt: CGFloat = bodyFontSizePt) -> CGFloat {
         switch kind {
         case .code: return inlineCodeFontSizePt
+        case .link(let url):
+            return isLocalPathURL(url) ? inlineCodeFontSizePt : baseSizePt
         default: return baseSizePt
         }
     }
 
-    // MARK: - Internal Caches & Lazy Entry Table
+    /// Generates a crisp plain-English summary header for a contiguous run of tool and thinking entries.
+    public static func summarizeActivityGroup(_ entries: [ChatEntry]) -> String {
+        guard !entries.isEmpty else { return "Activity" }
+        if entries.count == 1 {
+            let single = entries[0]
+            if single.kind == "thinking" {
+                let firstLine = single.text
+                    .split(whereSeparator: \.isNewline)
+                    .first
+                    .map { MarkdownParser.cleanInlineMarkdown(String($0)).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                if firstLine.isEmpty { return "Thought" }
+                let clipped = firstLine.count > 56 ? String(firstLine.prefix(55)) + "…" : firstLine
+                return "Thought · \(clipped)"
+            }
+            if let verb = single.toolVerb, let target = single.toolTarget, !target.isEmpty {
+                return "\(verb) \(target)"
+            }
+            return single.text
+        }
 
-    /// Width-independent key identifying an entry's parsed markdown & syntax tokens.
+        var thoughtCount = 0
+        var readCount = 0
+        var editCount = 0
+        var cmdCount = 0
+        var searchCount = 0
+        var subagentCount = 0
+        var mcpCount = 0
+        var otherCount = 0
+
+        for e in entries {
+            if e.kind == "thinking" {
+                thoughtCount += 1
+                continue
+            }
+            switch e.toolCategory {
+            case .read: readCount += 1
+            case .edit: editCount += 1
+            case .command: cmdCount += 1
+            case .search: searchCount += 1
+            case .subagent: subagentCount += 1
+            case .mcp: mcpCount += 1
+            case .other:
+                // Fallback classification for synthetic/demo entries without explicit toolCategory
+                let lower = (e.toolName ?? "").lowercased()
+                if ["read", "read_file", "view_file"].contains(lower) {
+                    readCount += 1
+                } else if ["edit", "write", "edit_file", "write_file", "apply_patch"].contains(lower) {
+                    editCount += 1
+                } else if ["bash", "run_command", "shell", "exec"].contains(lower) {
+                    cmdCount += 1
+                } else if ["grep", "glob", "search_web", "grep_search", "find_by_name"].contains(lower) {
+                    searchCount += 1
+                } else {
+                    otherCount += 1
+                }
+            }
+        }
+
+        var parts: [String] = []
+        if readCount > 0 { parts.append(readCount == 1 ? "explored 1 file" : "explored \(readCount) files") }
+        if searchCount > 0 { parts.append(searchCount == 1 ? "ran 1 search" : "ran \(searchCount) searches") }
+        if editCount > 0 { parts.append(editCount == 1 ? "edited 1 file" : "edited \(editCount) files") }
+        if cmdCount > 0 { parts.append(cmdCount == 1 ? "ran 1 command" : "ran \(cmdCount) commands") }
+        if subagentCount > 0 { parts.append(subagentCount == 1 ? "delegated 1 task" : "delegated \(subagentCount) tasks") }
+        if mcpCount > 0 { parts.append(mcpCount == 1 ? "used 1 tool" : "used \(mcpCount) tools") }
+        if otherCount > 0 { parts.append(otherCount == 1 ? "ran 1 action" : "ran \(otherCount) actions") }
+
+        if parts.isEmpty {
+            return thoughtCount == 1 ? "Thought" : "Thought (\(thoughtCount) steps)"
+        }
+
+        var joined = parts.joined(separator: ", ")
+        if let first = joined.first {
+            joined = first.uppercased() + joined.dropFirst()
+        }
+        if thoughtCount > 0 {
+            return "Thought · \(joined)"
+        }
+        return joined
+    }
+
+    private static let isoFormatterWithFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoFormatterBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let shortDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    /// Formats an ISO-8601 entry timestamp into a quiet compact relative string (`just now`, `4m ago`, `2h ago`, `Mar 12`).
+    public static func formatRelativeTimestamp(_ iso: String?, now: Date = Date()) -> String? {
+        guard let iso, !iso.isEmpty else { return nil }
+        guard let date = isoFormatterWithFractional.date(from: iso) ?? isoFormatterBasic.date(from: iso) else {
+            return nil
+        }
+        let delta = max(0, now.timeIntervalSince(date))
+        if delta < 45 { return "just now" }
+        if delta < 3600 { return "\(Int(delta / 60))m ago" }
+        if delta < 86400 { return "\(Int(delta / 3600))h ago" }
+        return shortDateFormatter.string(from: date)
+    }
+
+    // MARK: - Internal Caches & Lazy Virtualized Slot Table
+
+    private struct TurnFooterMeta: Equatable, Hashable {
+        let turnId: String
+        let fullMarkdown: String
+        let relativeTime: String?
+        let checkpoint: TurnCheckpointModel?
+    }
+
+    private enum VirtualRow: Equatable {
+        case single(
+            entry: ChatEntry,
+            topGapPt: Float,
+            footer: TurnFooterMeta?
+        )
+        case activityGroup(
+            groupId: String,
+            entries: [ChatEntry],
+            bottomGapPt: Float
+        )
+
+        var slotId: String {
+            switch self {
+            case .single(let entry, _, _): return entry.id
+            case .activityGroup(let groupId, _, _): return groupId
+            }
+        }
+    }
+
+    /// Width-independent key identifying a single entry's parsed markdown & syntax tokens.
     private struct ParsedEntryKey: Hashable {
         let sessionId: String
         let entryId: String
@@ -120,30 +350,29 @@ public final class ChatVirtualizer {
         let entryTextHash: UInt64
         let textLength: Int
         let isError: Bool
-        let isExpanded: Bool
-        let outputHash: UInt64
         let imageKeysHash: UInt64
+        let fromAgentKey: String
     }
 
-    /// Width-specific key identifying an entry's wrapped blocks at a given `widthBucketPx`.
+    /// Width-specific key identifying a single entry's wrapped blocks at a given `widthBucketPx`.
     private struct EntryCacheKey: Hashable {
         let parsedKey: ParsedEntryKey
         let widthBucketPx: Int
+        let topGapBucket: Int
+        let footerHash: UInt64
     }
 
     private enum ParsedAssistantItem {
         case heading(level: Int, plainText: String)
         case paragraph(runs: [InlineRun])
-        case bullet(marker: String, runs: [InlineRun])
+        case bullet(marker: String, indentLevel: Int, runs: [InlineRun])
         case codeBlock(language: String, lines: [String], fullCode: String, highlighted: [[SyntaxSpan]])
         case thinking(cleanText: String)
     }
 
     private enum ParsedEntryBody {
-        case tool(rawText: String, toolName: String?, isExpanded: Bool, rawOutput: String?)
-        case user(text: String, skipText: Bool)
+        case user(text: String, skipText: Bool, fromAgent: AgentSourceModel?, command: String?, files: [String], isError: Bool)
         case notice(cleanText: String, isError: Bool)
-        case thinking(cleanText: String)
         case assistant(items: [ParsedAssistantItem])
     }
 
@@ -154,14 +383,14 @@ public final class ChatVirtualizer {
     }
 
     private struct CachedEntryLayout {
-        let blocks: [MeasuredBlock] // yOffset is 0-based relative to entry start
+        let blocks: [MeasuredBlock] // yOffset is 0-based relative to slot start
         let totalHeight: Float
         let fixedHeight: Float
         let wrappingArea: Float
     }
 
     private struct EntrySlot {
-        let entry: ChatEntry
+        let row: VirtualRow
         var measuredWidthBucket: Int
         var height: Float
         var blocks: [MeasuredBlock] // 0-based relative yOffset; empty until materialized
@@ -212,8 +441,17 @@ public final class ChatVirtualizer {
     private var lastBucketWidthPt: CGFloat = 320
     private var lastLivePartialText: String? = nil
     private var lastExpandedToolIds: Set<String> = []
+    private var lastExpandedActivityGroupIds: Set<String> = []
     private var lastToolOutputsById: [String: String] = [:]
     private var lastToolOutputsCount: Int = 0
+    private var lastToolErrorsById: Set<String> = []
+    private var lastToolPatchStatsById: [String: ToolPatchStats] = [:]
+    private var lastTurnCheckpoints: [TurnCheckpointModel] = []
+    private var lastIsWorking: Bool = false
+    private var lastLiveStatusLabel: String? = nil
+    private var lastLiveTurnStartedAt: Double? = nil
+    private var lastLiveThoughtPreview: String? = nil
+    private var lastLiveThoughtExpanded: Bool = false
     private var activeAtlas: CoreTextAtlas? = nil
 
     private var savedAnchor: ViewportAnchor? = nil
@@ -237,7 +475,7 @@ public final class ChatVirtualizer {
         entrySlots.count
     }
 
-    /// Number of entries currently materialized at the active width bucket (useful for telemetry & tests).
+    /// Number of virtualized slots currently materialized at the active width bucket (useful for telemetry & tests).
     public var materializedEntryCount: Int {
         guard lastWidthBucket >= 0 else { return 0 }
         var count = 0
@@ -247,7 +485,7 @@ public final class ChatVirtualizer {
         return count
     }
 
-    /// Full flattened block list (materializes any remaining unmeasured entries on demand).
+    /// Full flattened block list (materializes any remaining unmeasured slots on demand).
     /// `ChatView` uses `resolveVisibleBlocks(...)` instead and never forces full materialization.
     public var blocks: [MeasuredBlock] {
         materializeAllEntries()
@@ -259,12 +497,13 @@ public final class ChatVirtualizer {
 
     // MARK: - Public API
 
-    /// Synchronizes the virtualized entry table with `entries`, optional `livePartialText`,
-    /// expandable tool state, and available text column `maxWidthPt`.
+    /// Synchronizes the virtualized slot table with `entries`, optional `livePartialText`,
+    /// activity group expansion state, expandable tool outputs, checkpoints, live mid-turn status,
+    /// and available text column `maxWidthPt`.
     ///
     /// Strictly lazy: width changes and session switches run in O(N) pure arithmetic (~0.01–0.05ms
     /// for 650 entries) with ZERO CoreText or Markdown work until `resolveVisibleBlocks(...)`
-    /// materializes only the entries intersecting the viewport.
+    /// materializes only the slots intersecting the viewport.
     public func update(
         entries: [ChatEntry],
         livePartialText: String?,
@@ -272,7 +511,16 @@ public final class ChatVirtualizer {
         atlas: CoreTextAtlas,
         expandedToolIds: Set<String> = [],
         toolOutputsById: [String: String] = [:],
-        sessionId: String = ""
+        sessionId: String = "",
+        expandedActivityGroupIds: Set<String> = [],
+        toolErrorsById: Set<String> = [],
+        toolPatchStatsById: [String: ToolPatchStats] = [:],
+        turnCheckpoints: [TurnCheckpointModel] = [],
+        isWorking: Bool = false,
+        liveStatusLabel: String? = nil,
+        liveTurnStartedAt: Double? = nil,
+        liveThoughtPreview: String? = nil,
+        liveThoughtExpanded: Bool = false
     ) {
         let clampedWidth = max(60, maxWidthPt)
         let widthBucket = max(1, Int(clampedWidth / 4))
@@ -281,10 +529,23 @@ public final class ChatVirtualizer {
             guard let p = livePartialText, !p.isEmpty else { return nil }
             return p
         }()
+        let effectiveLiveLabel: String? = isWorking
+            ? ((liveStatusLabel?.isEmpty == false) ? liveStatusLabel! : "Thinking…")
+            : nil
+        let effectiveThought: String? = isWorking ? liveThoughtPreview : nil
+        let effectiveThoughtExpanded = isWorking && liveThoughtExpanded
 
         activeAtlas = atlas
 
-        let toolsStateUnchanged = (expandedToolIds == lastExpandedToolIds && toolOutputsById.count == lastToolOutputsCount)
+        let toolsStateUnchanged = (
+            expandedToolIds == lastExpandedToolIds &&
+            expandedActivityGroupIds == lastExpandedActivityGroupIds &&
+            toolOutputsById.count == lastToolOutputsCount &&
+            toolErrorsById == lastToolErrorsById &&
+            toolPatchStatsById == lastToolPatchStatsById &&
+            turnCheckpoints == lastTurnCheckpoints &&
+            isWorking == lastIsWorking
+        )
         let sessionUnchanged = (sessionId == lastSessionId)
         let entriesUnchanged: Bool
         if sessionUnchanged && toolsStateUnchanged {
@@ -293,13 +554,33 @@ public final class ChatVirtualizer {
             entriesUnchanged = false
         }
 
+        let liveTailUnchanged = (
+            normalizedPartial == lastLivePartialText &&
+            effectiveLiveLabel == lastLiveStatusLabel &&
+            liveTurnStartedAt == lastLiveTurnStartedAt &&
+            effectiveThought == lastLiveThoughtPreview &&
+            effectiveThoughtExpanded == lastLiveThoughtExpanded
+        )
+
         // 1. O(1) fast path for steady 120Hz scroll frames & streaming-only updates
         if widthBucket == lastWidthBucket && entriesUnchanged {
-            if normalizedPartial == lastLivePartialText {
+            if liveTailUnchanged {
                 return
             }
-            rebuildLiveTail(partial: normalizedPartial, maxWidthPt: bucketWidthPt, atlas: atlas)
+            rebuildLiveTail(
+                partial: normalizedPartial,
+                liveStatusLabel: effectiveLiveLabel,
+                liveTurnStartedAt: liveTurnStartedAt,
+                liveThoughtPreview: effectiveThought,
+                liveThoughtExpanded: effectiveThoughtExpanded,
+                maxWidthPt: bucketWidthPt,
+                atlas: atlas
+            )
             lastLivePartialText = normalizedPartial
+            lastLiveStatusLabel = effectiveLiveLabel
+            lastLiveTurnStartedAt = liveTurnStartedAt
+            lastLiveThoughtPreview = effectiveThought
+            lastLiveThoughtExpanded = effectiveThoughtExpanded
             flattenedBlocksDirty = true
             return
         }
@@ -328,46 +609,26 @@ public final class ChatVirtualizer {
             }
             settledTotalHeight = sum
             bitRebuild()
-            rebuildLiveTail(partial: normalizedPartial, maxWidthPt: bucketWidthPt, atlas: atlas)
+            rebuildLiveTail(
+                partial: normalizedPartial,
+                liveStatusLabel: effectiveLiveLabel,
+                liveTurnStartedAt: liveTurnStartedAt,
+                liveThoughtPreview: effectiveThought,
+                liveThoughtExpanded: effectiveThoughtExpanded,
+                maxWidthPt: bucketWidthPt,
+                atlas: atlas
+            )
             lastLivePartialText = normalizedPartial
+            lastLiveStatusLabel = effectiveLiveLabel
+            lastLiveTurnStartedAt = liveTurnStartedAt
+            lastLiveThoughtPreview = effectiveThought
+            lastLiveThoughtExpanded = effectiveThoughtExpanded
             flattenedBlocksDirty = true
             pruneCacheIfNeeded(activeWidthBucket: widthBucket)
             return
         }
 
-        // 3. Append-only fast path (new message appended without mutating prior history)
-        if widthBucket == lastWidthBucket &&
-            toolsStateUnchanged &&
-            sessionUnchanged &&
-            entries.count > lastEntries.count &&
-            !lastEntries.isEmpty &&
-            entries.prefix(lastEntries.count).elementsEqual(lastEntries) {
-            let oldCount = entrySlots.count
-            entrySlots.reserveCapacity(entries.count)
-            let wF = Float(bucketWidthPt)
-            for idx in oldCount..<entries.count {
-                let entry = entries[idx]
-                let slot = makeInitialSlot(
-                    entry: entry,
-                    widthPt: wF,
-                    expandedToolIds: expandedToolIds,
-                    toolOutputsById: toolOutputsById
-                )
-                entrySlots.append(slot)
-                entryIndexById[entry.id] = idx
-                settledTotalHeight += slot.height
-            }
-            bitRebuild()
-            lastEntries = entries
-            lastToolOutputsById = toolOutputsById
-            rebuildLiveTail(partial: normalizedPartial, maxWidthPt: bucketWidthPt, atlas: atlas)
-            lastLivePartialText = normalizedPartial
-            flattenedBlocksDirty = true
-            pruneCacheIfNeeded(activeWidthBucket: widthBucket)
-            return
-        }
-
-        // 4. General rebuild of lightweight entry slots (session switch, prepend, tool expand toggle)
+        // 3. General rebuild of lightweight virtualized slots (groups contiguous tool+thinking entries)
         // Still strictly O(N) pure arithmetic — zero eager CoreText/Markdown layout!
         let widthChanged = (lastWidthBucket >= 0 && widthBucket != lastWidthBucket)
         if !sessionUnchanged {
@@ -378,25 +639,58 @@ public final class ChatVirtualizer {
         } else if widthChanged && savedAnchor != nil {
             pendingResizeAnchorRestore = true
         }
+
+        let rows = Self.buildVirtualRows(
+            from: entries,
+            turnCheckpoints: turnCheckpoints,
+            isWorking: isWorking
+        )
+
         let prevSlotsById: [String: EntrySlot] = sessionUnchanged
-            ? Dictionary(uniqueKeysWithValues: entrySlots.map { ($0.entry.id, $0) })
+            ? Dictionary(uniqueKeysWithValues: entrySlots.map { ($0.row.slotId, $0) })
             : [:]
 
         entrySlots.removeAll(keepingCapacity: true)
-        entrySlots.reserveCapacity(entries.count)
+        entrySlots.reserveCapacity(rows.count)
         entryIndexById.removeAll(keepingCapacity: true)
-        entryIndexById.reserveCapacity(entries.count)
+        entryIndexById.reserveCapacity(entries.count + rows.count)
 
         let wF = Float(bucketWidthPt)
         let invW: Float = 1.0 / wF
         var sum: Float = 0
 
-        for (idx, entry) in entries.enumerated() {
+        let toolMetadataUnchanged = (
+            toolOutputsById.count == lastToolOutputsCount &&
+            toolErrorsById == lastToolErrorsById &&
+            toolPatchStatsById == lastToolPatchStatsById
+        )
+
+        for (idx, row) in rows.enumerated() {
+            let slotId = row.slotId
             let slot: EntrySlot
-            if let prev = prevSlotsById[entry.id],
-               prev.entry == entry,
-               expandedToolIds.contains(entry.id) == lastExpandedToolIds.contains(entry.id),
-               (entry.kind != "tool" || toolOutputsById.count == lastToolOutputsCount) {
+
+            let canReusePrev: Bool = {
+                guard let prev = prevSlotsById[slotId], prev.row == row else { return false }
+                switch row {
+                case .single:
+                    return true
+                case .activityGroup(let gid, let groupEntries, _):
+                    guard toolMetadataUnchanged else { return false }
+                    if expandedActivityGroupIds.contains(gid) != lastExpandedActivityGroupIds.contains(gid) {
+                        return false
+                    }
+                    if expandedActivityGroupIds.contains(gid) {
+                        for ge in groupEntries {
+                            if expandedToolIds.contains(ge.id) != lastExpandedToolIds.contains(ge.id) {
+                                return false
+                            }
+                        }
+                    }
+                    return true
+                }
+            }()
+
+            if canReusePrev, let prev = prevSlotsById[slotId] {
                 if prev.measuredWidthBucket == widthBucket {
                     slot = prev
                 } else {
@@ -404,7 +698,7 @@ public final class ChatVirtualizer {
                         ? 0
                         : max(24.0, prev.fixedHeightHint + prev.wrappingAreaHint * invW)
                     slot = EntrySlot(
-                        entry: entry,
+                        row: row,
                         measuredWidthBucket: -1,
                         height: estH,
                         blocks: [],
@@ -415,14 +709,21 @@ public final class ChatVirtualizer {
                 }
             } else {
                 slot = makeInitialSlot(
-                    entry: entry,
+                    row: row,
                     widthPt: wF,
+                    expandedActivityGroupIds: expandedActivityGroupIds,
                     expandedToolIds: expandedToolIds,
                     toolOutputsById: toolOutputsById
                 )
             }
+
             entrySlots.append(slot)
-            entryIndexById[entry.id] = idx
+            entryIndexById[slotId] = idx
+            if case .activityGroup(_, let members, _) = row {
+                for m in members {
+                    entryIndexById[m.id] = idx
+                }
+            }
             sum += slot.height
         }
 
@@ -434,21 +735,124 @@ public final class ChatVirtualizer {
         lastWidthBucket = widthBucket
         lastBucketWidthPt = bucketWidthPt
         lastExpandedToolIds = expandedToolIds
+        lastExpandedActivityGroupIds = expandedActivityGroupIds
         lastToolOutputsById = toolOutputsById
         lastToolOutputsCount = toolOutputsById.count
+        lastToolErrorsById = toolErrorsById
+        lastToolPatchStatsById = toolPatchStatsById
+        lastTurnCheckpoints = turnCheckpoints
+        lastIsWorking = isWorking
 
-        rebuildLiveTail(partial: normalizedPartial, maxWidthPt: bucketWidthPt, atlas: atlas)
+        rebuildLiveTail(
+            partial: normalizedPartial,
+            liveStatusLabel: effectiveLiveLabel,
+            liveTurnStartedAt: liveTurnStartedAt,
+            liveThoughtPreview: effectiveThought,
+            liveThoughtExpanded: effectiveThoughtExpanded,
+            maxWidthPt: bucketWidthPt,
+            atlas: atlas
+        )
         lastLivePartialText = normalizedPartial
+        lastLiveStatusLabel = effectiveLiveLabel
+        lastLiveTurnStartedAt = liveTurnStartedAt
+        lastLiveThoughtPreview = effectiveThought
+        lastLiveThoughtExpanded = effectiveThoughtExpanded
         flattenedBlocksDirty = true
         pruneCacheIfNeeded(activeWidthBucket: widthBucket)
     }
 
+    /// Groups contiguous `tool` and `thinking` entries into `.activityGroup` rows, computes
+    /// generous vertical spacing (`18pt` before user turns, `10pt` between activity group and assistant reply),
+    /// and attaches quiet per-turn micro-footers to the final assistant entry of each completed turn.
+    private static func buildVirtualRows(
+        from entries: [ChatEntry],
+        turnCheckpoints: [TurnCheckpointModel],
+        isWorking: Bool
+    ) -> [VirtualRow] {
+        guard !entries.isEmpty else { return [] }
+
+        // Index turn checkpoints by turn number for O(1) lookup
+        var checkpointsByTurn: [Int: TurnCheckpointModel] = [:]
+        for cp in turnCheckpoints where cp.reason == "turn" {
+            checkpointsByTurn[cp.turn] = cp
+        }
+
+        // First pass: find the final assistant entry index for each user turn and aggregate turn markdown
+        var footerByEntryIndex: [Int: TurnFooterMeta] = [:]
+        var userTurnNumber = 0
+        var turnAssistantIndices: [Int] = []
+        var turnMarkdownParts: [String] = []
+        var turnAnchorId: String = "turn-0"
+
+        func flushTurnFooter(isFinalTurn: Bool) {
+            guard !turnAssistantIndices.isEmpty else { return }
+            if isFinalTurn && isWorking {
+                turnAssistantIndices.removeAll(keepingCapacity: true)
+                turnMarkdownParts.removeAll(keepingCapacity: true)
+                return
+            }
+            if let lastAsstIdx = turnAssistantIndices.last {
+                let lastEntry = entries[lastAsstIdx]
+                let fullMd = turnMarkdownParts.joined(separator: "\n\n")
+                if !fullMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let cp = userTurnNumber > 0 ? checkpointsByTurn[userTurnNumber] : nil
+                    let validCp = (cp != nil && cp!.filesChanged > 0) ? cp : nil
+                    footerByEntryIndex[lastAsstIdx] = TurnFooterMeta(
+                        turnId: turnAnchorId,
+                        fullMarkdown: fullMd,
+                        relativeTime: formatRelativeTimestamp(lastEntry.ts),
+                        checkpoint: validCp
+                    )
+                }
+            }
+            turnAssistantIndices.removeAll(keepingCapacity: true)
+            turnMarkdownParts.removeAll(keepingCapacity: true)
+        }
+
+        for (idx, e) in entries.enumerated() {
+            if e.kind == "user" {
+                flushTurnFooter(isFinalTurn: false)
+                userTurnNumber += 1
+                turnAnchorId = e.id
+            } else if e.kind == "assistant" {
+                let trimmed = e.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    turnAssistantIndices.append(idx)
+                    turnMarkdownParts.append(trimmed)
+                }
+            }
+        }
+        flushTurnFooter(isFinalTurn: true)
+
+        // Second pass: collapse contiguous tool + thinking runs into `.activityGroup`
+        var rows: [VirtualRow] = []
+        rows.reserveCapacity(entries.count)
+        var i = 0
+        while i < entries.count {
+            let e = entries[i]
+            if e.kind == "tool" || e.kind == "thinking" {
+                let start = i
+                var grouped: [ChatEntry] = []
+                while i < entries.count && (entries[i].kind == "tool" || entries[i].kind == "thinking") {
+                    grouped.append(entries[i])
+                    i += 1
+                }
+                let nextIsAssistant = (i < entries.count && entries[i].kind == "assistant")
+                let bottomGap: Float = nextIsAssistant ? 10.0 : 8.0
+                let groupId = "group-\(entries[start].id)"
+                rows.append(.activityGroup(groupId: groupId, entries: grouped, bottomGapPt: bottomGap))
+                continue
+            }
+
+            let topGap: Float = (e.kind == "user" && !rows.isEmpty) ? 18.0 : 0.0
+            rows.append(.single(entry: e, topGapPt: topGap, footer: footerByEntryIndex[i]))
+            i += 1
+        }
+
+        return rows
+    }
+
     /// Viewport-driven lazy resolution for bottom-anchored chat threads with exact scroll-anchor preservation.
-    ///
-    /// Materializes ONLY the entries intersecting the visible viewport (+ `overscan`), converges
-    /// `totalContentHeight`, and — whenever width or viewport height changes while scrolled up —
-    /// locks the exact anchored block & line fraction to the same screen Y so reading position
-    /// never jumps during window or splitter resizes.
     public func resolveVisibleBlocks(
         viewportHeight: Float,
         scrollYFromBottom: Float,
@@ -472,7 +876,6 @@ public final class ChatVirtualizer {
             pendingResizeAnchorRestore = false
         }
 
-        // Helper: compute exact `scrollYFromBottom` that locks `anchor` at `anchor.offsetFromViewportTop`
         func computeScrollY(for anchor: ViewportAnchor, entryIdx: Int) -> Float? {
             guard entryIdx >= 0, entryIdx < entrySlots.count else { return nil }
             materializeEntry(at: entryIdx)
@@ -529,7 +932,6 @@ public final class ChatVirtualizer {
             let visible = collectStampedBlocksInRange(minBottom: minBottom, maxTop: maxTop)
 
             lastResolvedScrollY = effectiveScrollY
-            // Keep `savedAnchor` locked across continuous resize drags (zero cumulative rounding drift)
             return ResolvedVisibleLayout(
                 blocks: visible,
                 totalContentHeight: finalTotalH,
@@ -539,8 +941,7 @@ public final class ChatVirtualizer {
 
         pendingResizeAnchorRestore = false
 
-        // Path B: Steady geometry (scrolling or idle) — materialize viewport and absorb any
-        // below-viewport lazy estimate delta so downward scrolling after jumps stays rock-solid.
+        // Path B: Steady geometry (scrolling or idle)
         var effectiveScrollY = scrollYFromBottom
         var didAdjustBelowDelta = false
 
@@ -588,15 +989,14 @@ public final class ChatVirtualizer {
 
         let visible = collectStampedBlocksInRange(minBottom: minBottom, maxTop: maxTop)
 
-        // Refresh saved anchor when first established or whenever the user actively scrolled
         let userScrolled = (lastResolvedScrollY < 0 || abs(scrollYFromBottom - lastResolvedScrollY) > 0.25)
         if effectiveScrollY <= 2.0 {
             savedAnchor = nil
         } else if savedAnchor == nil || savedAnchor?.sessionId != lastSessionId || userScrolled {
             let probeOffset: Float = 12.0
             let probeY = viewportTopContentY + probeOffset
-            let targetBlock = visible.first(where: { $0.entryId != "live-partial" && ($0.yOffset + $0.height) >= probeY })
-                ?? visible.first(where: { $0.entryId != "live-partial" })
+            let targetBlock = visible.first(where: { $0.entryId != "live-partial" && $0.entryId != "live-status" && ($0.yOffset + $0.height) >= probeY })
+                ?? visible.first(where: { $0.entryId != "live-partial" && $0.entryId != "live-status" })
             if let blk = targetBlock {
                 let frac: Float
                 let offsetFromTop: Float
@@ -626,7 +1026,7 @@ public final class ChatVirtualizer {
     }
 
     /// Returns the slice of `MeasuredBlock` intersecting `[viewportTopContentY - overscan, viewportBottomContentY + overscan]`,
-    /// lazily materializing only entries overlapping that range.
+    /// lazily materializing only slots overlapping that range.
     public func visibleBlocks(
         viewportTopContentY: Float,
         viewportBottomContentY: Float,
@@ -643,9 +1043,7 @@ public final class ChatVirtualizer {
     }
 
     /// Computes the bottom-anchored `scrollSpring` target offset (`>= 0`, where `0` is pinned to the
-    /// bottom and positive values scroll upward) that centers/reveals the block (or a specific
-    /// vertical `withinBlockFraction` inside a tall block) for `entryId` inside a chat viewport
-    /// of `viewportHeight` points.
+    /// bottom and positive values scroll upward) that centers/reveals the block for `entryId`.
     public func scrollOffsetToReveal(
         entryId: String,
         viewportHeight: Float,
@@ -656,15 +1054,11 @@ public final class ChatVirtualizer {
             return nil
         }
 
-        // Programmatic jump replaces any prior resize anchor
         savedAnchor = nil
         pendingResizeAnchorRestore = false
 
-        // Always materialize the target entry itself for exact within-block height
         materializeEntry(at: entryIdx)
 
-        // When close enough to the bottom (<= 64 entries), materialize the suffix so bottom-anchored
-        // distance is 100% exact even before scrolling down through it.
         if entrySlots.count - entryIdx <= 64 {
             for idx in (entryIdx + 1)..<entrySlots.count {
                 materializeEntry(at: idx)
@@ -716,8 +1110,17 @@ public final class ChatVirtualizer {
         lastWidthBucket = -1
         lastLivePartialText = nil
         lastExpandedToolIds.removeAll(keepingCapacity: false)
+        lastExpandedActivityGroupIds.removeAll(keepingCapacity: false)
         lastToolOutputsById.removeAll(keepingCapacity: false)
         lastToolOutputsCount = 0
+        lastToolErrorsById.removeAll(keepingCapacity: false)
+        lastToolPatchStatsById.removeAll(keepingCapacity: false)
+        lastTurnCheckpoints.removeAll(keepingCapacity: false)
+        lastIsWorking = false
+        lastLiveStatusLabel = nil
+        lastLiveTurnStartedAt = nil
+        lastLiveThoughtPreview = nil
+        lastLiveThoughtExpanded = false
         savedAnchor = nil
         pendingResizeAnchorRestore = false
         lastResolvedViewportHeight = -1
@@ -732,6 +1135,14 @@ public final class ChatVirtualizer {
         case word(text: String, kind: InlineRunKind, role: FontRole, sizePt: CGFloat, extraPadPt: Float)
     }
 
+    private static func isChipSegment(_ kind: InlineRunKind) -> Bool {
+        switch kind {
+        case .code: return true
+        case .link(let url): return isLocalPathURL(url)
+        default: return false
+        }
+    }
+
     /// Wraps `[InlineRun]` into word-wrapped `[WrappedRichLine]` entries with exact CoreText
     /// `xOffsetPt` and `widthPt` metrics for every `StyledSegment`.
     public static func wrapRichRuns(
@@ -744,7 +1155,6 @@ public final class ChatVirtualizer {
         guard !runs.isEmpty, maxLines > 0 else { return [] }
         let maxW = Float(max(32, maxWidthPt))
 
-        // Fast path: single plain-text run uses CoreText's native C CTTypesetter directly (~15x faster)
         if runs.count == 1, runs[0].kind == .plain {
             let text = runs[0].text
             guard !text.isEmpty else { return [] }
@@ -771,7 +1181,6 @@ public final class ChatVirtualizer {
             return out
         }
 
-        // 1. Tokenize runs into atomic pieces (newline / space / word)
         var pieces: [RichPiece] = []
         pieces.reserveCapacity(runs.count * 4)
 
@@ -789,6 +1198,20 @@ public final class ChatVirtualizer {
                         role: role,
                         sizePt: sizePt,
                         extraPadPt: inlineCodeHorizontalPadPt
+                    ))
+                }
+                continue
+            }
+
+            if case .link(let url) = run.kind, isLocalPathURL(url) {
+                let sanitized = run.text.replacingOccurrences(of: "\n", with: " ")
+                if !sanitized.isEmpty {
+                    pieces.append(.word(
+                        text: sanitized,
+                        kind: run.kind,
+                        role: role,
+                        sizePt: sizePt,
+                        extraPadPt: localLinkChipHorizontalPadPt
                     ))
                 }
                 continue
@@ -835,7 +1258,6 @@ public final class ChatVirtualizer {
 
         guard !pieces.isEmpty else { return [] }
 
-        // 2. Flow pieces into wrapped lines, coalescing adjacent same-style runs WITHOUT per-word re-measurement
         var lines: [WrappedRichLine] = []
         lines.reserveCapacity(min(8, maxLines))
 
@@ -866,9 +1288,8 @@ public final class ChatVirtualizer {
                 return
             }
 
-            // Trim trailing spaces on the last non-code segment
             var didTrim = false
-            while let last = curSegments.last, last.kind != .code, last.text.hasSuffix(" ") {
+            while let last = curSegments.last, !isChipSegment(last.kind), last.text.hasSuffix(" ") {
                 var trimmed = last.text
                 while trimmed.hasSuffix(" ") { trimmed.removeLast() }
                 if trimmed.isEmpty {
@@ -887,8 +1308,7 @@ public final class ChatVirtualizer {
                 }
             }
 
-            if (didTrim || lastSegmentNeedsExactWidth), let last = curSegments.last, last.kind != .code {
-                // Re-measure the final merged segment once per line for exact selection & link underline width
+            if (didTrim || lastSegmentNeedsExactWidth), let last = curSegments.last, !isChipSegment(last.kind) {
                 let sizePt = fontSizePt(for: last.kind, baseSizePt: baseSizePt)
                 let exactW = Float(atlas.measureWidth(text: last.text, role: last.role, sizePt: sizePt))
                 curSegments[curSegments.count - 1] = StyledSegment(
@@ -921,7 +1341,7 @@ public final class ChatVirtualizer {
 
         func appendSegment(text: String, kind: InlineRunKind, role: FontRole, knownPieceW: Float) {
             guard !text.isEmpty else { return }
-            if kind != .code, let last = curSegments.last, last.kind == kind && last.role == role {
+            if !isChipSegment(kind), let last = curSegments.last, last.kind == kind && last.role == role {
                 let mergedText = last.text + text
                 let approxW = last.widthPt + knownPieceW
                 curSegments[curSegments.count - 1] = StyledSegment(
@@ -934,7 +1354,6 @@ public final class ChatVirtualizer {
                 curX = last.xOffsetPt + approxW
                 lastSegmentNeedsExactWidth = true
             } else {
-                // Lock exact kerned width of the previous segment before starting a new style span
                 finalizeLastSegmentWidthIfNeeded()
                 curSegments.append(StyledSegment(
                     text: text,
@@ -1001,7 +1420,6 @@ public final class ChatVirtualizer {
                 var clusterEnd = pIdx
                 var clusterWidth: Float = 0
 
-                // Cache measured widths for the cluster so we don't measure each piece twice
                 var clusterWidths: [Float] = []
                 while clusterEnd < pieces.count {
                     guard case .word(let text, _, let role, let sizePt, let extraPadPt) = pieces[clusterEnd] else {
@@ -1074,7 +1492,6 @@ public final class ChatVirtualizer {
         }
     }
 
-    /// Returns the sum of `entrySlots[0..<count].height` in O(log N).
     private func bitPrefixSum(count: Int) -> Float {
         var i = min(max(0, count), entrySlots.count)
         var sum: Float = 0
@@ -1085,8 +1502,6 @@ public final class ChatVirtualizer {
         return sum
     }
 
-    /// Binary lifting on the Fenwick tree: returns the smallest index `i` in `0..<n`
-    /// such that `prefixSum(i + 1) >= targetY` (or `n - 1` if `targetY` exceeds total height).
     private func bitFindEntryIndex(atY targetY: Float) -> Int {
         let n = entrySlots.count
         guard n > 0 else { return 0 }
@@ -1207,16 +1622,33 @@ public final class ChatVirtualizer {
         guard entrySlots[index].measuredWidthBucket != lastWidthBucket else { return }
         guard let atlas = activeAtlas else { return }
 
-        let entry = entrySlots[index].entry
-        let layout = cachedOrBuildEntry(
-            entry: entry,
-            sessionId: lastSessionId,
-            widthBucket: lastWidthBucket,
-            maxWidthPt: lastBucketWidthPt,
-            atlas: atlas,
-            expandedToolIds: lastExpandedToolIds,
-            toolOutputsById: lastToolOutputsById
-        )
+        let row = entrySlots[index].row
+        let layout: CachedEntryLayout
+        switch row {
+        case .single(let entry, let topGapPt, let footer):
+            layout = cachedOrBuildSingleEntry(
+                entry: entry,
+                topGapPt: topGapPt,
+                footer: footer,
+                sessionId: lastSessionId,
+                widthBucket: lastWidthBucket,
+                maxWidthPt: lastBucketWidthPt,
+                atlas: atlas
+            )
+        case .activityGroup(let groupId, let groupEntries, let bottomGapPt):
+            layout = buildActivityGroupLayout(
+                groupId: groupId,
+                entries: groupEntries,
+                bottomGapPt: bottomGapPt,
+                maxWidthPt: lastBucketWidthPt,
+                atlas: atlas,
+                isExpanded: lastExpandedActivityGroupIds.contains(groupId),
+                expandedToolIds: lastExpandedToolIds,
+                toolOutputsById: lastToolOutputsById,
+                toolErrorsById: lastToolErrorsById,
+                toolPatchStatsById: lastToolPatchStatsById
+            )
+        }
 
         let oldH = entrySlots[index].height
         let newH = layout.totalHeight
@@ -1275,27 +1707,32 @@ public final class ChatVirtualizer {
     // MARK: - Fast O(1) Arithmetic Height Estimation
 
     private func makeInitialSlot(
-        entry: ChatEntry,
+        row: VirtualRow,
         widthPt: Float,
+        expandedActivityGroupIds: Set<String>,
         expandedToolIds: Set<String>,
         toolOutputsById: [String: String]
     ) -> EntrySlot {
-        let imgHeight = Float(entry.imageKeys.count) * (164.0 + 8.0)
-
-        switch entry.kind {
-        case "tool":
-            let isExpanded = expandedToolIds.contains(entry.id)
-            var fixedH: Float = 28.0 + 6.0 + imgHeight
+        switch row {
+        case .activityGroup(let groupId, let groupEntries, let bottomGapPt):
+            let isExpanded = expandedActivityGroupIds.contains(groupId)
+            var fixedH: Float = Self.activityHeaderHeightPt + bottomGapPt
             var wrapArea: Float = 0
             if isExpanded {
-                let rawOut = (entry.toolUseId.flatMap { toolOutputsById[$0] } ?? toolOutputsById[entry.id]) ?? ""
-                let estLines = min(14, max(1, Self.estimateWrappedLineCount(utf8: rawOut.utf8, charsPerLine: max(14, Int((widthPt - 32) / 6.3)))))
-                fixedH += 4.0 + 14.0
-                wrapArea = Float(estLines) * 15.0 * widthPt
+                fixedH += 4.0 + Float(groupEntries.count) * Self.activityItemRowHeightPt
+                for item in groupEntries where expandedToolIds.contains(item.id) {
+                    let rawOut: String = {
+                        if item.kind == "thinking" { return item.text }
+                        return (item.toolUseId.flatMap { toolOutputsById[$0] } ?? toolOutputsById[item.id]) ?? ""
+                    }()
+                    let estLines = min(14, max(1, Self.estimateWrappedLineCount(utf8: rawOut.utf8, charsPerLine: max(14, Int((widthPt - 44) / 6.3)))))
+                    fixedH += 16.0
+                    wrapArea += Float(estLines) * Self.activityOutputLineHeightPt * widthPt
+                }
             }
             let h = fixedH + wrapArea / max(60, widthPt)
             return EntrySlot(
-                entry: entry,
+                row: row,
                 measuredWidthBucket: -1,
                 height: h,
                 blocks: [],
@@ -1304,84 +1741,80 @@ public final class ChatVirtualizer {
                 isZeroHeight: false
             )
 
-        case "thinking":
-            let fixedH: Float = 28.0 + 6.0 + imgHeight
-            return EntrySlot(
-                entry: entry,
-                measuredWidthBucket: -1,
-                height: fixedH,
-                blocks: [],
-                fixedHeightHint: fixedH,
-                wrappingAreaHint: 0,
-                isZeroHeight: false
-            )
+        case .single(let entry, let topGapPt, let footer):
+            let imgHeight = Float(entry.imageKeys.count) * (164.0 + 8.0)
+            let footerH: Float = (footer != nil) ? 28.0 : 0.0
 
-        case "user":
-            let isEmptyText = entry.text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
-            if isEmptyText && !entry.imageKeys.isEmpty {
+            switch entry.kind {
+            case "user":
+                let isEmptyText = entry.text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
+                if isEmptyText && !entry.imageKeys.isEmpty {
+                    return EntrySlot(
+                        row: row,
+                        measuredWidthBucket: -1,
+                        height: topGapPt + imgHeight,
+                        blocks: [],
+                        fixedHeightHint: topGapPt + imgHeight,
+                        wrappingAreaHint: 0,
+                        isZeroHeight: (topGapPt + imgHeight) <= 0
+                    )
+                }
+                let bubbleMaxW = entry.fromAgent == nil ? max(80, widthPt * 0.74 - 24) : max(60, widthPt - 20)
+                let cpl = max(12, Int(bubbleMaxW / 7.2))
+                let estLines = min(24, max(1, Self.estimateWrappedLineCount(utf8: entry.text.utf8, charsPerLine: cpl)))
+                let agentHeaderH: Float = (entry.fromAgent != nil) ? 18.0 : 0.0
+                let fixedH: Float = topGapPt + agentHeaderH + 18.0 + (entry.imageKeys.isEmpty ? 12.0 : 8.0) + imgHeight
+                let wrapH = Float(estLines) * Self.bodyLineHeightPt
                 return EntrySlot(
-                    entry: entry,
+                    row: row,
                     measuredWidthBucket: -1,
-                    height: imgHeight,
+                    height: fixedH + wrapH,
                     blocks: [],
-                    fixedHeightHint: imgHeight,
-                    wrappingAreaHint: 0,
-                    isZeroHeight: imgHeight <= 0
+                    fixedHeightHint: fixedH,
+                    wrappingAreaHint: wrapH * widthPt,
+                    isZeroHeight: false
+                )
+
+            case "notice":
+                let cpl = max(12, Int((widthPt - 24) / 6.6))
+                let estLines = min(6, max(1, Self.estimateWrappedLineCount(utf8: entry.text.utf8, charsPerLine: cpl)))
+                let fixedH: Float = topGapPt + 14.0 + 8.0 + imgHeight
+                let wrapH = Float(estLines) * 16.0
+                return EntrySlot(
+                    row: row,
+                    measuredWidthBucket: -1,
+                    height: fixedH + wrapH,
+                    blocks: [],
+                    fixedHeightHint: fixedH,
+                    wrappingAreaHint: wrapH * widthPt,
+                    isZeroHeight: false
+                )
+
+            default:
+                let isEmptyText = entry.text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
+                if isEmptyText {
+                    return EntrySlot(
+                        row: row,
+                        measuredWidthBucket: -1,
+                        height: imgHeight + footerH,
+                        blocks: [],
+                        fixedHeightHint: imgHeight + footerH,
+                        wrappingAreaHint: 0,
+                        isZeroHeight: (imgHeight + footerH) <= 0
+                    )
+                }
+                let (fixedH, wrapH) = Self.estimateAssistantHeight(text: entry.text, widthPt: widthPt)
+                let totalFixed = topGapPt + fixedH + imgHeight + footerH
+                return EntrySlot(
+                    row: row,
+                    measuredWidthBucket: -1,
+                    height: max(24.0, totalFixed + wrapH),
+                    blocks: [],
+                    fixedHeightHint: totalFixed,
+                    wrappingAreaHint: wrapH * widthPt,
+                    isZeroHeight: false
                 )
             }
-            let cpl = max(12, Int((widthPt - 18) / 7.3))
-            let estLines = min(24, max(1, Self.estimateWrappedLineCount(utf8: entry.text.utf8, charsPerLine: cpl)))
-            let fixedH: Float = 18.0 + (entry.imageKeys.isEmpty ? 12.0 : 8.0) + imgHeight
-            let wrapH = Float(estLines) * Self.bodyLineHeightPt
-            return EntrySlot(
-                entry: entry,
-                measuredWidthBucket: -1,
-                height: fixedH + wrapH,
-                blocks: [],
-                fixedHeightHint: fixedH,
-                wrappingAreaHint: wrapH * widthPt,
-                isZeroHeight: false
-            )
-
-        case "notice":
-            let cpl = max(12, Int((widthPt - 24) / 6.6))
-            let estLines = min(6, max(1, Self.estimateWrappedLineCount(utf8: entry.text.utf8, charsPerLine: cpl)))
-            let fixedH: Float = 14.0 + 8.0 + imgHeight
-            let wrapH = Float(estLines) * 16.0
-            return EntrySlot(
-                entry: entry,
-                measuredWidthBucket: -1,
-                height: fixedH + wrapH,
-                blocks: [],
-                fixedHeightHint: fixedH,
-                wrappingAreaHint: wrapH * widthPt,
-                isZeroHeight: false
-            )
-
-        default:
-            let isEmptyText = entry.text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
-            if isEmptyText {
-                return EntrySlot(
-                    entry: entry,
-                    measuredWidthBucket: -1,
-                    height: imgHeight,
-                    blocks: [],
-                    fixedHeightHint: imgHeight,
-                    wrappingAreaHint: 0,
-                    isZeroHeight: imgHeight <= 0
-                )
-            }
-            let (fixedH, wrapH) = Self.estimateAssistantHeight(text: entry.text, widthPt: widthPt)
-            let totalFixed = fixedH + imgHeight
-            return EntrySlot(
-                entry: entry,
-                measuredWidthBucket: -1,
-                height: max(24.0, totalFixed + wrapH),
-                blocks: [],
-                fixedHeightHint: totalFixed,
-                wrappingAreaHint: wrapH * widthPt,
-                isZeroHeight: false
-            )
         }
     }
 
@@ -1403,11 +1836,9 @@ public final class ChatVirtualizer {
         return lines
     }
 
-    /// Single-pass allocation-free UTF-8 height heuristic separating width-invariant code blocks
-    /// from wrapping prose/lists so resize scaling stays within ~5–10% even before materialization.
     private static func estimateAssistantHeight(text: String, widthPt: Float) -> (fixed: Float, wrapping: Float) {
         let cpl = max(14, Int(widthPt / 6.9))
-        var fixedH: Float = 6.0 // trailing entry gap
+        var fixedH: Float = 6.0
         var wrapH: Float = 0
 
         var inCodeFence = false
@@ -1446,7 +1877,7 @@ public final class ChatVirtualizer {
                 continue
             }
             if atLineStart {
-                if b == 0x60 { // '`'
+                if b == 0x60 {
                     tickRun += 1
                 } else if b == 0x20 || b == 0x09 {
                     if tickRun > 0 { atLineStart = false }
@@ -1455,7 +1886,6 @@ public final class ChatVirtualizer {
                     if tickRun < 3 { sawNonSpace = true }
                 }
             } else if tickRun >= 3 {
-                // Fence info string like ```swift does not invalidate the fence
             } else if b != 0x20 && b != 0x09 && b != 0x0D {
                 sawNonSpace = true
             }
@@ -1472,62 +1902,243 @@ public final class ChatVirtualizer {
 
     // MARK: - Internal Layout & Cache Management
 
-    private func rebuildLiveTail(partial: String?, maxWidthPt: CGFloat, atlas: CoreTextAtlas) {
+    private func rebuildLiveTail(
+        partial: String?,
+        liveStatusLabel: String?,
+        liveTurnStartedAt: Double?,
+        liveThoughtPreview: String?,
+        liveThoughtExpanded: Bool,
+        maxWidthPt: CGFloat,
+        atlas: CoreTextAtlas
+    ) {
         liveTailBlocks.removeAll(keepingCapacity: true)
         liveTailHeight = 0
-        guard let partial, !partial.isEmpty else { return }
 
-        let liveText = partial + " ▍"
-        let mdBlocks = MarkdownParser.parseRich(liveText)
-        let parsedItems = Self.buildParsedAssistantItems(from: mdBlocks)
-        let built = buildAssistantLayout(
-            entryId: "live-partial",
-            items: parsedItems,
-            maxWidthPt: maxWidthPt,
-            atlas: atlas,
-            trailingEntryGap: 6
-        )
+        var cursorY: Float = 0
 
-        if built.blocks.isEmpty {
-            let fallbackLines = Self.wrapRichRuns(
-                [InlineRun(text: liveText, kind: .plain)],
+        if let partial, !partial.isEmpty {
+            let liveText = partial + " ▍"
+            let mdBlocks = MarkdownParser.parseRich(liveText)
+            let parsedItems = Self.buildParsedAssistantItems(from: mdBlocks)
+            let built = buildAssistantLayout(
+                entryId: "live-partial",
+                items: parsedItems,
                 maxWidthPt: maxWidthPt,
                 atlas: atlas,
-                maxLines: 16
+                trailingEntryGap: 6
             )
-            let h = Float(max(1, fallbackLines.count)) * Self.bodyLineHeightPt + 8
-            liveTailBlocks = [MeasuredBlock(
-                id: "live-partial-0",
-                entryId: "live-partial",
-                kind: .paragraph(lines: fallbackLines),
-                yOffset: 0,
-                height: h,
-                bottomSpacing: 12
-            )]
-            liveTailHeight = h + 12
-        } else {
-            liveTailBlocks = built.blocks
-            liveTailHeight = built.totalHeight
+            if built.blocks.isEmpty {
+                let fallbackLines = Self.wrapRichRuns(
+                    [InlineRun(text: liveText, kind: .plain)],
+                    maxWidthPt: maxWidthPt,
+                    atlas: atlas,
+                    maxLines: 16
+                )
+                let h = Float(max(1, fallbackLines.count)) * Self.bodyLineHeightPt + 8
+                liveTailBlocks.append(MeasuredBlock(
+                    id: "live-partial-0",
+                    entryId: "live-partial",
+                    kind: .paragraph(lines: fallbackLines),
+                    yOffset: cursorY,
+                    height: h,
+                    bottomSpacing: 8
+                ))
+                cursorY += h + 8
+            } else {
+                for b in built.blocks {
+                    liveTailBlocks.append(MeasuredBlock(
+                        id: b.id,
+                        entryId: b.entryId,
+                        kind: b.kind,
+                        yOffset: cursorY + b.yOffset,
+                        height: b.height,
+                        bottomSpacing: b.bottomSpacing
+                    ))
+                }
+                cursorY += built.totalHeight
+            }
         }
+
+        if let label = liveStatusLabel, !label.isEmpty {
+            let hasPreview = (liveThoughtPreview?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            var thoughtLines: [String] = []
+            var h: Float = 26.0
+            if liveThoughtExpanded, let preview = liveThoughtPreview, !preview.isEmpty {
+                let wrapped = atlas.wrapLines(
+                    text: preview,
+                    role: .regular,
+                    sizePt: 11.0,
+                    maxWidthPt: max(60, maxWidthPt - 30),
+                    maxLines: 10
+                )
+                thoughtLines = wrapped.isEmpty ? [preview] : wrapped
+                h += 6.0 + Float(thoughtLines.count) * 15.5 + 10.0
+            }
+            liveTailBlocks.append(MeasuredBlock(
+                id: "live-status-0",
+                entryId: "live-status",
+                kind: .liveStatus(
+                    label: label,
+                    turnStartedAt: liveTurnStartedAt,
+                    thoughtLines: thoughtLines,
+                    isThoughtExpanded: liveThoughtExpanded && !thoughtLines.isEmpty,
+                    hasThoughtPreview: hasPreview
+                ),
+                yOffset: cursorY,
+                height: h,
+                bottomSpacing: 8
+            ))
+            cursorY += h + 8
+        }
+
+        liveTailHeight = cursorY
     }
 
-    private func cachedOrBuildEntry(
+    private func buildActivityGroupLayout(
+        groupId: String,
+        entries: [ChatEntry],
+        bottomGapPt: Float,
+        maxWidthPt: CGFloat,
+        atlas: CoreTextAtlas,
+        isExpanded: Bool,
+        expandedToolIds: Set<String>,
+        toolOutputsById: [String: String],
+        toolErrorsById: Set<String>,
+        toolPatchStatsById: [String: ToolPatchStats]
+    ) -> CachedEntryLayout {
+        let rawSummary = Self.summarizeActivityGroup(entries)
+        let summaryTitle = atlas.truncateSingleLine(
+            text: rawSummary,
+            role: .medium,
+            sizePt: Self.toolFontSizePt,
+            maxWidthPt: max(60, maxWidthPt - 34)
+        )
+
+        var anyError = false
+        var items: [ActivityGroupItem] = []
+        items.reserveCapacity(entries.count)
+
+        var totalH: Float = Self.activityHeaderHeightPt
+        var fixedH: Float = Self.activityHeaderHeightPt + bottomGapPt
+        var wrappingH: Float = 0
+
+        if isExpanded {
+            totalH += 4.0
+            fixedH += 4.0
+        }
+
+        for entry in entries {
+            let tid = entry.toolUseId ?? entry.id
+            let itemErr = entry.isError || toolErrorsById.contains(tid) || toolErrorsById.contains(entry.id)
+            if itemErr { anyError = true }
+
+            let patchStats = toolPatchStatsById[tid] ?? toolPatchStatsById[entry.id]
+            let rawOutput: String? = {
+                if entry.kind == "thinking" {
+                    let t = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return t.isEmpty ? nil : t
+                }
+                return entry.toolUseId.flatMap { toolOutputsById[$0] } ?? toolOutputsById[entry.id]
+            }()
+            let hasOutput = (rawOutput?.isEmpty == false)
+            let itemExpanded = isExpanded && expandedToolIds.contains(entry.id)
+
+            let verb: String
+            let target: String
+            if entry.kind == "thinking" {
+                verb = "Thought"
+                let firstLine = entry.text
+                    .split(whereSeparator: \.isNewline)
+                    .first
+                    .map { MarkdownParser.cleanInlineMarkdown(String($0)).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "Reasoning"
+                target = firstLine
+            } else if let v = entry.toolVerb, !v.isEmpty {
+                verb = v
+                target = entry.toolTarget ?? ""
+            } else {
+                // Fallback for synthetic/demo entries constructed directly without toolVerb
+                let parts = entry.text.components(separatedBy: " · ")
+                if parts.count >= 2 {
+                    verb = parts[0]
+                    target = parts.dropFirst().joined(separator: " · ")
+                } else {
+                    verb = entry.toolName ?? "Ran"
+                    target = entry.text
+                }
+            }
+
+            var outputLines: [String] = []
+            if isExpanded {
+                totalH += Self.activityItemRowHeightPt
+                fixedH += Self.activityItemRowHeightPt
+                if itemExpanded {
+                    let displayOut = hasOutput ? rawOutput! : "(No output captured)"
+                    let wrapped = atlas.wrapLines(
+                        text: displayOut,
+                        role: entry.kind == "thinking" ? .regular : .mono,
+                        sizePt: 10.5,
+                        maxWidthPt: max(48, maxWidthPt - 44),
+                        maxLines: 14
+                    )
+                    outputLines = wrapped.isEmpty ? [displayOut] : wrapped
+                    let linesH = Float(outputLines.count) * Self.activityOutputLineHeightPt
+                    let drawerH = linesH + 14.0
+                    totalH += drawerH + 4.0
+                    fixedH += 18.0
+                    wrappingH += linesH
+                }
+            }
+
+            items.append(ActivityGroupItem(
+                id: entry.id,
+                entryKind: entry.kind,
+                verb: verb,
+                target: target,
+                category: entry.toolCategory,
+                isError: itemErr,
+                patchStats: patchStats,
+                isExpanded: itemExpanded,
+                outputLines: outputLines,
+                hasOutput: hasOutput
+            ))
+        }
+
+        let block = MeasuredBlock(
+            id: groupId,
+            entryId: groupId,
+            kind: .activityGroup(
+                groupId: groupId,
+                summaryTitle: summaryTitle,
+                items: items,
+                isExpanded: isExpanded,
+                hasError: anyError
+            ),
+            yOffset: 0,
+            height: totalH,
+            bottomSpacing: bottomGapPt
+        )
+
+        return CachedEntryLayout(
+            blocks: [block],
+            totalHeight: totalH + bottomGapPt,
+            fixedHeight: fixedH,
+            wrappingArea: wrappingH * Float(max(60, maxWidthPt))
+        )
+    }
+
+    private func cachedOrBuildSingleEntry(
         entry: ChatEntry,
+        topGapPt: Float,
+        footer: TurnFooterMeta?,
         sessionId: String,
         widthBucket: Int,
         maxWidthPt: CGFloat,
-        atlas: CoreTextAtlas,
-        expandedToolIds: Set<String>,
-        toolOutputsById: [String: String]
+        atlas: CoreTextAtlas
     ) -> CachedEntryLayout {
-        let isExpanded = (entry.kind == "tool") && expandedToolIds.contains(entry.id)
-        let toolOutput: String? = (entry.kind == "tool")
-            ? (entry.toolUseId.flatMap { toolOutputsById[$0] } ?? toolOutputsById[entry.id])
-            : nil
-        let outputHash: UInt64 = (isExpanded && toolOutput != nil) ? Self.fnv1a64(toolOutput!, extra: nil) : 0
         let imageKeysHash: UInt64 = entry.imageKeys.isEmpty
             ? 0
             : Self.fnv1a64(entry.imageKeys.joined(separator: "\u{1f}"), extra: sessionId)
+        let fromKey = entry.fromAgent.map { "\($0.session)|\($0.title ?? "")|\($0.notice ?? "")" } ?? ""
 
         let parsedKey = ParsedEntryKey(
             sessionId: sessionId,
@@ -1536,35 +2147,40 @@ public final class ChatVirtualizer {
             entryTextHash: Self.fnv1a64(entry.text, extra: entry.toolName),
             textLength: entry.text.utf8.count,
             isError: entry.isError,
-            isExpanded: isExpanded,
-            outputHash: outputHash,
-            imageKeysHash: imageKeysHash
+            imageKeysHash: imageKeysHash,
+            fromAgentKey: fromKey
         )
-        let cacheKey = EntryCacheKey(parsedKey: parsedKey, widthBucketPx: widthBucket)
+        let footerHash: UInt64 = {
+            guard let f = footer else { return 0 }
+            let cpPart = f.checkpoint.map { "\($0.turn):\($0.added):\($0.removed)" } ?? ""
+            return Self.fnv1a64("\(f.turnId)|\(f.relativeTime ?? "")|\(cpPart)", extra: "\(f.fullMarkdown.utf8.count)")
+        }()
+        let cacheKey = EntryCacheKey(
+            parsedKey: parsedKey,
+            widthBucketPx: widthBucket,
+            topGapBucket: Int(topGapPt),
+            footerHash: footerHash
+        )
         if let cached = entryCache[cacheKey] {
             return cached
         }
 
-        // Width-independent parse + syntax tokenization runs ONCE per entry lifetime
         let parsed: ParsedEntry
         if let cachedParsed = parsedEntryCache[parsedKey] {
             parsed = cachedParsed
         } else {
-            parsed = Self.parseEntry(
-                entry: entry,
-                sessionId: sessionId,
-                isExpanded: isExpanded,
-                toolOutput: toolOutput
-            )
+            parsed = Self.parseSingleEntry(entry: entry, sessionId: sessionId)
             if parsedEntryCache.count >= Self.maxParsedEntries {
                 parsedEntryCache.removeAll(keepingCapacity: true)
             }
             parsedEntryCache[parsedKey] = parsed
         }
 
-        let built = buildEntryLayout(
+        let built = buildSingleEntryLayout(
             entryId: entry.id,
             parsed: parsed,
+            topGapPt: topGapPt,
+            footer: footer,
             maxWidthPt: maxWidthPt,
             atlas: atlas
         )
@@ -1572,27 +2188,24 @@ public final class ChatVirtualizer {
         return built
     }
 
-    private static func parseEntry(
+    private static func parseSingleEntry(
         entry: ChatEntry,
-        sessionId: String,
-        isExpanded: Bool,
-        toolOutput: String?
+        sessionId: String
     ) -> ParsedEntry {
         let body: ParsedEntryBody
         switch entry.kind {
-        case "tool":
-            body = .tool(rawText: entry.text, toolName: entry.toolName, isExpanded: isExpanded, rawOutput: toolOutput)
         case "user":
             let skip = entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !entry.imageKeys.isEmpty
-            body = .user(text: entry.text, skipText: skip)
+            body = .user(
+                text: entry.text,
+                skipText: skip,
+                fromAgent: entry.fromAgent,
+                command: entry.command,
+                files: entry.files,
+                isError: entry.isError
+            )
         case "notice":
             body = .notice(cleanText: MarkdownParser.cleanInlineMarkdown(entry.text), isError: entry.isError)
-        case "thinking":
-            let firstLine = entry.text
-                .split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true)
-                .first
-                .map(String.init) ?? "Reasoning"
-            body = .thinking(cleanText: "Thinking · " + MarkdownParser.cleanInlineMarkdown(firstLine))
         default:
             if entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 body = .assistant(items: [])
@@ -1613,8 +2226,9 @@ public final class ChatVirtualizer {
                 items.append(.heading(level: lvl, plainText: plainText))
             case .paragraph(let runs, _):
                 items.append(.paragraph(runs: runs))
-            case .bullet(let marker, let runs, _):
-                items.append(.bullet(marker: marker, runs: runs))
+            case .bullet(let rawMarker, let runs, _):
+                let (depth, glyph) = MarkdownParser.bulletIndentAndGlyph(from: rawMarker)
+                items.append(.bullet(marker: glyph, indentLevel: depth, runs: runs))
             case .codeBlock(let lang, let rawLines):
                 let cappedLines = Array(rawLines.prefix(2000))
                 let fullCode = rawLines.joined(separator: "\n")
@@ -1624,21 +2238,23 @@ public final class ChatVirtualizer {
                 items.append(.codeBlock(language: lang, lines: cappedLines, fullCode: fullCode, highlighted: highlighted))
             case .thinking(let summary, let lines):
                 let labelSrc = summary.isEmpty ? (lines.first ?? "Reasoning") : summary
-                items.append(.thinking(cleanText: "Thinking · " + MarkdownParser.cleanInlineMarkdown(labelSrc)))
+                items.append(.thinking(cleanText: "Thought · " + MarkdownParser.cleanInlineMarkdown(labelSrc)))
             }
         }
         return items
     }
 
-    private func buildEntryLayout(
+    private func buildSingleEntryLayout(
         entryId: String,
         parsed: ParsedEntry,
+        topGapPt: Float,
+        footer: TurnFooterMeta?,
         maxWidthPt: CGFloat,
         atlas: CoreTextAtlas
     ) -> CachedEntryLayout {
         var blocks: [MeasuredBlock] = []
-        var cursorY: Float = 0
-        var fixedH: Float = 0
+        var cursorY: Float = topGapPt
+        var fixedH: Float = topGapPt
         var wrappingH: Float = 0
 
         func appendRelative(id: String, kind: VirtualBlockKind, height: Float, bottomSpacing: Float) {
@@ -1654,57 +2270,45 @@ public final class ChatVirtualizer {
         }
 
         switch parsed.body {
-        case .tool(let rawText, let toolName, let isExpanded, let rawOutput):
-            let line = atlas.truncateSingleLine(
-                text: rawText,
-                role: .mono,
-                sizePt: Self.toolFontSizePt,
-                maxWidthPt: max(40, maxWidthPt - 34)
-            )
-            var outputLines: [String] = []
-            var totalH: Float = 28
-            fixedH += 28 + 6
-            if isExpanded {
-                let rawOut = (rawOutput?.isEmpty == false) ? rawOutput! : "(No tool output captured)"
-                let wrapped = atlas.wrapLines(
-                    text: rawOut,
-                    role: .mono,
-                    sizePt: 10.5,
-                    maxWidthPt: max(48, maxWidthPt - 32),
-                    maxLines: 14
-                )
-                outputLines = wrapped.isEmpty ? [rawOut] : wrapped
-                let linesH = Float(outputLines.count) * 15.0
-                let drawerH = linesH + 14.0
-                totalH = 28 + 4 + drawerH
-                fixedH += 4 + 14
-                wrappingH += linesH
-            }
-            appendRelative(
-                id: entryId,
-                kind: .tool(label: line, toolName: toolName, isExpanded: isExpanded, outputLines: outputLines),
-                height: totalH,
-                bottomSpacing: 6
-            )
-
-        case .user(let text, let skipText):
+        case .user(let text, let skipText, let fromAgent, let command, let files, let isError):
             if !skipText {
+                let wrapBudget: CGFloat = fromAgent == nil
+                    ? max(64, maxWidthPt * 0.74 - 24)
+                    : max(40, maxWidthPt - 20)
+                let displaySource: String = {
+                    if !text.isEmpty { return text }
+                    if let cmd = command, !cmd.isEmpty { return "/\(cmd)" }
+                    return files.joined(separator: " ")
+                }()
                 let wrapped = atlas.wrapLines(
-                    text: text,
+                    text: displaySource,
                     role: .medium,
                     sizePt: Self.userFontSizePt,
-                    maxWidthPt: max(40, maxWidthPt - 18),
+                    maxWidthPt: wrapBudget,
                     maxLines: 24
                 )
-                let lines = wrapped.isEmpty ? [text] : wrapped
+                let lines = wrapped.isEmpty ? [displaySource] : wrapped
+                var maxLineW: Float = 24
+                for l in lines {
+                    let lw = Float(atlas.measureWidth(text: l, role: .medium, sizePt: Self.userFontSizePt))
+                    if lw > maxLineW { maxLineW = lw }
+                }
                 let linesH = Float(max(1, lines.count)) * Self.bodyLineHeightPt
-                let h = linesH + 18
+                let agentHeaderH: Float = (fromAgent != nil) ? 18.0 : 0.0
+                let h = agentHeaderH + linesH + 18
                 let spacing: Float = parsed.imageKeys.isEmpty ? 12 : 8
-                fixedH += 18 + spacing
+                fixedH += agentHeaderH + 18 + spacing
                 wrappingH += linesH
                 appendRelative(
                     id: entryId,
-                    kind: .user(lines: lines),
+                    kind: .user(
+                        lines: lines,
+                        maxLineWidthPt: maxLineW,
+                        fromAgent: fromAgent,
+                        command: command,
+                        files: files,
+                        isError: isError
+                    ),
                     height: h,
                     bottomSpacing: spacing
                 )
@@ -1729,33 +2333,28 @@ public final class ChatVirtualizer {
                 bottomSpacing: 8
             )
 
-        case .thinking(let clean):
-            let truncated = atlas.truncateSingleLine(
-                text: clean,
-                role: .medium,
-                sizePt: Self.noticeFontSizePt,
-                maxWidthPt: max(40, maxWidthPt - 24)
-            )
-            fixedH += 28 + 6
-            appendRelative(
-                id: entryId,
-                kind: .notice(text: truncated, isError: false),
-                height: 28,
-                bottomSpacing: 6
-            )
-
         case .assistant(let items):
+            let trailingGap: Float = (footer != nil) ? 2.0 : 6.0
             let asst = buildAssistantLayout(
                 entryId: entryId,
                 items: items,
                 maxWidthPt: maxWidthPt,
                 atlas: atlas,
-                trailingEntryGap: 6
+                trailingEntryGap: trailingGap
             )
-            blocks = asst.blocks
-            cursorY = asst.totalHeight
-            fixedH = asst.fixedHeight
-            wrappingH = asst.wrappingArea / Float(max(60, maxWidthPt))
+            for b in asst.blocks {
+                blocks.append(MeasuredBlock(
+                    id: b.id,
+                    entryId: b.entryId,
+                    kind: b.kind,
+                    yOffset: cursorY + b.yOffset,
+                    height: b.height,
+                    bottomSpacing: b.bottomSpacing
+                ))
+            }
+            cursorY += asst.totalHeight
+            fixedH += asst.fixedHeight
+            wrappingH += asst.wrappingArea / Float(max(60, maxWidthPt))
         }
 
         if !parsed.imageKeys.isEmpty {
@@ -1768,6 +2367,23 @@ public final class ChatVirtualizer {
                     bottomSpacing: 8
                 )
             }
+        }
+
+        if let f = footer {
+            let footerH: Float = 20
+            let footerGap: Float = 8
+            fixedH += footerH + footerGap
+            appendRelative(
+                id: "\(entryId)-footer",
+                kind: .turnFooter(
+                    turnId: f.turnId,
+                    fullMarkdown: f.fullMarkdown,
+                    relativeTime: f.relativeTime,
+                    checkpoint: f.checkpoint
+                ),
+                height: footerH,
+                bottomSpacing: footerGap
+            )
         }
 
         return CachedEntryLayout(
@@ -1804,9 +2420,13 @@ public final class ChatVirtualizer {
                     maxLines: 4
                 )
                 guard !lines.isEmpty else { continue }
+                if !out.isEmpty {
+                    cursorY += 12.0
+                    fixedH += 12.0
+                }
                 let linesH = Float(lines.count) * Float(sz + 6)
                 let h = linesH + 6
-                let spacing: Float = 4
+                let spacing: Float = 5
                 out.append(MeasuredBlock(
                     id: bid,
                     entryId: entryId,
@@ -1830,7 +2450,7 @@ public final class ChatVirtualizer {
                 guard !lines.isEmpty else { continue }
                 let linesH = Float(lines.count) * Self.bodyLineHeightPt
                 let h = linesH + 4
-                let spacing: Float = 6
+                let spacing: Float = 7
                 out.append(MeasuredBlock(
                     id: bid,
                     entryId: entryId,
@@ -1843,10 +2463,11 @@ public final class ChatVirtualizer {
                 fixedH += 4 + spacing
                 wrappingH += linesH
 
-            case .bullet(let marker, let runs):
+            case .bullet(let marker, let indentLevel, let runs):
+                let indentPx = CGFloat(indentLevel) * 16.0
                 let lines = Self.wrapRichRuns(
                     runs,
-                    maxWidthPt: max(40, maxWidthPt - 18),
+                    maxWidthPt: max(40, maxWidthPt - 18 - indentPx),
                     atlas: atlas,
                     baseSizePt: Self.bodyFontSizePt,
                     maxLines: 20
@@ -1858,7 +2479,7 @@ public final class ChatVirtualizer {
                 out.append(MeasuredBlock(
                     id: bid,
                     entryId: entryId,
-                    kind: .bullet(marker: marker, lines: lines),
+                    kind: .bullet(marker: marker, indentLevel: indentLevel, lines: lines),
                     yOffset: cursorY,
                     height: h,
                     bottomSpacing: spacing
@@ -1868,8 +2489,6 @@ public final class ChatVirtualizer {
                 wrappingH += linesH
 
             case .codeBlock(let lang, let lines, let fullCode, let highlighted):
-                // Code block height and syntax spans are 100% width-independent; ChatView clips
-                // visible code lines cleanly inside the card bounds via GPU scissor.
                 let h = 24 + Float(max(1, lines.count)) * Self.codeLineHeightPt + 10
                 let spacing: Float = 10
                 out.append(MeasuredBlock(
@@ -1890,7 +2509,7 @@ public final class ChatVirtualizer {
                     sizePt: Self.noticeFontSizePt,
                     maxWidthPt: max(40, maxWidthPt - 24)
                 )
-                let h: Float = 28
+                let h: Float = 24
                 let spacing: Float = 6
                 out.append(MeasuredBlock(
                     id: bid,
@@ -1947,7 +2566,6 @@ public final class ChatVirtualizer {
         }
     }
 
-    /// Deterministic 64-bit FNV-1a hash over UTF-8 bytes so entry cache keys remain fast and collision-resistant.
     private static func fnv1a64(_ text: String, extra: String?) -> UInt64 {
         var hash: UInt64 = 0xcbf29ce484222325
         let prime: UInt64 = 0x100000001b3

@@ -201,28 +201,17 @@ public enum SkyOverlayView {
             let hasNotchBand = (state.safeArea.top >= 24 && state.safeArea.topCutoutRectPt.width > 20)
             let ribbonH: Float = hasNotchBand ? max(32, state.safeArea.top) : 36
 
-            // Whisper-quiet resting cue (dissolves smoothly as the atmospheric glass ribbon blooms open)
+            // Pure uninterrupted top edge at rest (zero grey handle bar); surface only a tiny warm-amber
+            // status speck quietly at top-center when disconnected or waiting on an approval.
             let cueAlpha = (1.0 - smoothstep(0.0, 0.45, menuReveal)) * workspaceAlpha
-            if cueAlpha > 0.01 {
-                let cueW: Float = 36
-                let cueH: Float = 2.0
-                let cueX = (windowW - cueW) * 0.5
-                let cueY: Float = hasNotchBand ? (state.safeArea.top + 3.0) : 5.0
-                let cueFill = mixColor(
-                    SIMD4<Float>(1, 1, 1, 0.13),
-                    SIMD4<Float>(0.07, 0.07, 0.08, 0.13),
-                    light
-                )
+            if cueAlpha > 0.01 && ((!state.connected && !state.demoMode) || state.livePendingCount > 0) {
+                let speckSize: Float = 4.5
+                let speckX = (windowW - speckSize) * 0.5
+                let speckY: Float = hasNotchBand ? (state.safeArea.top + 2.0) : 6.0
                 ctx.addSolidRect(
-                    x: cueX, y: cueY, w: cueW, h: cueH,
-                    radius: cueH * 0.5, fill: cueFill, opacity: cueAlpha
+                    x: speckX, y: speckY, w: speckSize, h: speckSize,
+                    radius: speckSize * 0.5, fill: pal.warnAmber, opacity: cueAlpha * 0.88
                 )
-                if (!state.connected && !state.demoMode) || state.livePendingCount > 0 {
-                    ctx.addSolidRect(
-                        x: cueX + cueW + 8, y: cueY - 1.25, w: 4.5, h: 4.5,
-                        radius: 2.25, fill: pal.warnAmber, opacity: cueAlpha * 0.88
-                    )
-                }
             }
 
             // Flush Borderless Atmospheric Glass Ribbon (`0.00 ms` GPU cost when tucked at `menuReveal <= 0.01`)
@@ -689,11 +678,10 @@ public enum SkyOverlayView {
             let ch = Float(capsuleRect.height)
             let capsuleRadius = min(22.0, ch * 0.5)
 
-            // Apple Liquid Glass floating composer capsule: airy crystalline edge lensing,
-            // gossamer directional white specular rim (never a flat grey wireframe stroke),
-            // and soft wide ambient lift shadow underneath.
+            // True optical Apple Liquid Glass floating composer capsule: convex inward edge refraction,
+            // razor-thin diagonal corner specular catchlights, and dual-layer ambient + contact lift shadow.
             let capsuleBorder: SIMD4<Float> = state.composerFocused
-                ? mixColor(SIMD4<Float>(1, 1, 1, 0.34), SIMD4<Float>(1, 1, 1, 0.94), light)
+                ? mixColor(SIMD4<Float>(1, 1, 1, 0.78), SIMD4<Float>(1, 1, 1, 1.00), light)
                 : pal.glassBorder
 
             // Unified Two-Regime Blur Rule:
@@ -707,12 +695,21 @@ public enum SkyOverlayView {
                     fill: pal.glassFill, opacity: skySmokeAlpha * 0.96, smokeIntensity: 0.88
                 )
             }
-            let ambientShadowBoost = mixFloat(1.0, 1.38, ambientBlend)
-            let splitShadowAlpha = (1.0 - skySmokeAlpha) * mixFloat(0.28, 0.16, light) * ambientShadowBoost
-            if splitShadowAlpha > 0.005 {
+            let ambientShadowBoost = mixFloat(1.0, 1.35, ambientBlend)
+            let wideShadowAlpha = min(0.38, (1.0 - skySmokeAlpha) * mixFloat(0.28, 0.15, light) * ambientShadowBoost)
+            if wideShadowAlpha > 0.005 {
+                // Wide airy ambient lift shadow
                 ctx.addShadowRect(
-                    x: cx, y: cy + 6, w: cw, h: ch,
-                    radius: capsuleRadius, spread: mixFloat(18, 26, ambientBlend), opacity: min(0.42, splitShadowAlpha)
+                    x: cx, y: cy + 8, w: cw, h: ch,
+                    radius: capsuleRadius, spread: mixFloat(24, 30, ambientBlend), opacity: wideShadowAlpha
+                )
+            }
+            let contactShadowAlpha = min(0.30, (1.0 - skySmokeAlpha * 0.72) * mixFloat(0.20, 0.11, light) * ambientShadowBoost)
+            if contactShadowAlpha > 0.005 {
+                // Tight soft contact shadow directly beneath the optical glass rim
+                ctx.addShadowRect(
+                    x: cx, y: cy + 2, w: cw, h: ch,
+                    radius: capsuleRadius, spread: 7, opacity: contactShadowAlpha
                 )
             }
             let ambientGlassOpacity = mixFloat(1.0, mixFloat(0.92, 0.96, light), ambientBlend)

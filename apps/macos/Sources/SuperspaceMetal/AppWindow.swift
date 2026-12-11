@@ -46,13 +46,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var lastMagnification: CGFloat = 0
     private var pinchActive: Bool = false
     private var osrMouseDownActive: Bool = false
+    private var osrPressedButton: String = "left"
+    private var lastOsrMousePt: (x: Double, y: Double) = (0, 0)
     private var textSelectionDragging: Bool = false
     private var composerSelectionDragging: Bool = false
     private var activeResizeDivider: String? = nil
+    private var isWindowLiveResizing: Bool = false
+    private var lastCommittedExpansionTarget: Double = 0
+    private var lastSyncedArtifactId: String? = nil
     private var trackingAreaRef: NSTrackingArea?
     private var windowCloseObserver: NSObjectProtocol?
     private var windowOcclusionObserver: NSObjectProtocol?
     private var windowScreenObserver: NSObjectProtocol?
+    private var windowWillStartLiveResizeObserver: NSObjectProtocol?
+    private var windowDidEndLiveResizeObserver: NSObjectProtocol?
     private var caretBlinkTimer: Timer?
     private var menuBarHideTimer: Timer?
     private var menuBarClockTimer: Timer?
@@ -168,7 +175,40 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self?.requestRender()
         }
         state.onWebContentChanged = { [weak self] in
-            self?.syncOSRLifecycle()
+            guard let self else { return }
+            let apply = { [weak self] in
+                guard let self else { return }
+                if let art = self.state.selectedArtifact,
+                   (art.kind == "visual" || art.kind == "preview"),
+                   self.lastSyncedArtifactId != art.id {
+                    self.userRequestedPreviewPort = false
+                }
+                self.syncOSRLifecycle()
+                self.state.markDirty()
+                self.requestRender()
+            }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.async(execute: apply)
+            }
+        }
+        state.onArtifactPresented = { [weak self] art in
+            guard let self else { return }
+            let apply = { [weak self] in
+                guard let self else { return }
+                if art.kind == "visual" || art.kind == "preview" {
+                    self.userRequestedPreviewPort = false
+                }
+                self.syncOSRLifecycle()
+                self.state.markDirty()
+                self.requestRender()
+            }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.async(execute: apply)
+            }
         }
         client.onPreviewOriginActivated = { [weak self] origin in
             guard let self else { return }
@@ -339,9 +379,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func notifyWebSlotResized(_ size: CGSize) {
+        let scale = Double(backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale)
+        let slotsAnimating = state.slotPresenceSprings.values.contains { !$0.isSettled }
+        let settleNow = !isWindowLiveResizing && activeResizeDivider == nil && !pinchActive && !slotsAnimating && state.expansionSpring.isSettled
         osrBridge.updateViewportSize(
             widthPt: Int(size.width.rounded()),
-            heightPt: Int(size.height.rounded())
+            heightPt: Int(size.height.rounded()),
+            scale: scale,
+            immediate: settleNow
         )
     }
 
@@ -467,6 +512,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             NotificationCenter.default.removeObserver(scr)
             windowScreenObserver = nil
         }
+        if let startResize = windowWillStartLiveResizeObserver {
+            NotificationCenter.default.removeObserver(startResize)
+            windowWillStartLiveResizeObserver = nil
+        }
+        if let endResize = windowDidEndLiveResizeObserver {
+            NotificationCenter.default.removeObserver(endResize)
+            windowDidEndLiveResizeObserver = nil
+        }
+        isWindowLiveResizing = false
 
         guard let win = window else {
             caretBlinkTimer?.invalidate()
@@ -535,9 +589,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         ) { [weak self] _ in
             guard let self, self.window != nil else { return }
             self.startDisplayLink()
+            self.preSizeOSRForTargetLayout(immediate: true)
             self.state.markDirty()
         }
 
+        windowWillStartLiveResizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willStartLiveResizeNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            self?.isWindowLiveResizing = true
+        }
+
+        windowDidEndLiveResizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didEndLiveResizeNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.isWindowLiveResizing = false
+            self.preSizeOSRForTargetLayout(immediate: true)
+            self.state.markDirty()
+            self.requestRender()
+        }
+
+        lastCommittedExpansionTarget = state.expansionSpring.target
         startDisplayLink()
         startMenuBarClockTimer()
     }
@@ -568,12 +644,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         super.viewDidChangeBackingProperties()
         if let scale = window?.backingScaleFactor {
             metalLayer.contentsScale = scale
+            preSizeOSRForTargetLayout(immediate: true)
             state.markDirty()
         }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        preSizeOSRForTargetLayout(immediate: !isWindowLiveResizing)
         state.markDirty()
     }
 
@@ -605,6 +683,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             NotificationCenter.default.removeObserver(scr)
             windowScreenObserver = nil
         }
+        if let startResize = windowWillStartLiveResizeObserver {
+            NotificationCenter.default.removeObserver(startResize)
+            windowWillStartLiveResizeObserver = nil
+        }
+        if let endResize = windowDidEndLiveResizeObserver {
+            NotificationCenter.default.removeObserver(endResize)
+            windowDidEndLiveResizeObserver = nil
+        }
+        isWindowLiveResizing = false
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
         menuBarHideTimer?.invalidate()
@@ -624,13 +711,99 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         renderer.remoteTerminalStatusLabel = nil
     }
 
+    /// Computes the exact settled `.web` viewport size in points for the committed layout target
+    /// (`bounds.size` when fullscreen target is committed, or settled FlexLayout split rect otherwise).
+    /// Enables Frame-0 Target-Size Pre-Sizing so Chromium reflows asynchronously during the ~250ms
+    /// spring flight instead of waiting ~1s for `expansionSpring.isSettled`.
+    private func targetWebSlotSizePt() -> CGSize? {
+        let slots: [CompanionSlotKind] = state.companionSlots.isEmpty ? [.surface] : Array(state.companionSlots.prefix(2))
+        guard let webIdx = slots.firstIndex(of: .web) else { return nil }
+
+        let W = Float(max(1, bounds.width))
+        let H = Float(max(1, bounds.height))
+        let fsIdx = max(0, min(state.activeFullscreenSlotIndex, slots.count - 1))
+
+        if state.expansionSpring.target >= 0.5 && fsIdx == webIdx {
+            return CGSize(width: CGFloat(W), height: CGFloat(H))
+        }
+
+        let totalPresence = Float(slots.count)
+        let effectiveSlotReserve: Float = 260 + min(1.0, max(0.0, totalPresence - 1.0)) * 220
+        let sidebarW = max(168, min(state.sidebarWidthPt, W * 0.28))
+        let remainingW = max(520, W - sidebarW)
+        let ratio = max(0.26, min(0.62, state.chatSplitRatio))
+        let chatTargetW = max(290, min(remainingW - effectiveSlotReserve, remainingW * ratio))
+
+        let safeTopPt: Float = max(0, state.safeArea.top)
+        let safeBottomPt: Float = max(0, state.safeArea.bottom)
+        let hasNotchBand = (state.safeArea.top >= 24 && state.safeArea.topCutoutRectPt.width > 20)
+        let nonNotchMenuPush: Float = hasNotchBand ? 0.0 : (Float(clamp01(state.menuBarRevealSpring.target)) * 30.0)
+
+        var companionBoxes: [LayoutBox] = []
+        companionBoxes.reserveCapacity(slots.count)
+        for i in 0..<slots.count {
+            companionBoxes.append(LayoutBox(
+                id: "slot-\(i)",
+                minWidth: 210,
+                flexGrow: 1.0,
+                flexShrink: 1.0
+            ))
+        }
+
+        let rootBox = LayoutBox(
+            id: "root",
+            axis: .horizontal,
+            gap: 0,
+            align: .stretch,
+            children: [
+                LayoutBox(id: "sidebar", width: sidebarW, minWidth: 168, flexGrow: 0, flexShrink: 0),
+                LayoutBox(
+                    id: "chat",
+                    width: chatTargetW,
+                    minWidth: 290,
+                    maxWidth: max(320, remainingW - 260),
+                    flexGrow: 0,
+                    flexShrink: 1.0
+                ),
+                LayoutBox(
+                    id: "companions",
+                    axis: .horizontal,
+                    gap: 12,
+                    padding: EdgeInsets(top: 14 + safeTopPt + nonNotchMenuPush, right: 14, bottom: 14 + safeBottomPt, left: 10),
+                    align: .stretch,
+                    minWidth: 250,
+                    flexGrow: 1.0,
+                    flexShrink: 1.0,
+                    children: companionBoxes
+                )
+            ]
+        )
+        let resolved = FlexLayout.compute(rootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
+        if let rect = resolved.rect(for: "slot-\(webIdx)") {
+            return CGSize(width: max(200, rect.width), height: max(200, rect.height))
+        }
+        return renderer.lastScene?.webSlotRectPt?.size
+    }
+
+    private func preSizeOSRForTargetLayout(immediate: Bool) {
+        guard osrBridge.isRunning, state.hasWebSlotOpen, let targetSize = targetWebSlotSizePt() else { return }
+        let scale = Double(backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale)
+        osrBridge.updateViewportSize(
+            widthPt: Int(targetSize.width.rounded()),
+            heightPt: Int(targetSize.height.rounded()),
+            scale: scale,
+            immediate: immediate
+        )
+    }
+
     /// Starts Chromium OSR lazily ONLY when a `.web` companion slot is open; schedules 20s idle teardown otherwise.
     func syncOSRLifecycle() {
         if state.hasWebSlotOpen {
-            let rect = renderer.lastScene?.webSlotRectPt
-            let initW = max(320, Int((rect?.width ?? bounds.width * 0.50).rounded()))
-            let initH = max(280, Int((rect?.height ?? (bounds.height - 60)).rounded()))
-            osrBridge.ensureStarted(widthPt: initW, heightPt: initH)
+            let targetSize = targetWebSlotSizePt() ?? renderer.lastScene?.webSlotRectPt?.size
+            let initW = max(320, Int((targetSize?.width ?? bounds.width * 0.50).rounded()))
+            let initH = max(280, Int((targetSize?.height ?? (bounds.height - 60)).rounded()))
+            let scale = Double(backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale)
+            osrBridge.ensureStarted(widthPt: initW, heightPt: initH, scale: scale)
             syncWebContent()
         } else {
             state.webSlotFocused = false
@@ -722,6 +895,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
+    private static func fnv1a64(_ text: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return String(hash, radix: 16)
+    }
+
     func syncWebContent() {
         guard osrBridge.isRunning else { return }
         let light = state.lightModeTarget
@@ -736,20 +918,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // 2. Selected "visual" HTML/Canvas/SVG Space artifact
         if let art = state.selectedArtifact, art.kind == "visual" {
+            lastSyncedArtifactId = art.id
             let html = ChromiumOSRBridge.wrapVisualFragment(
                 title: art.title,
                 bodyHTML: art.content,
                 lightMode: light
             )
-            osrBridge.loadHTML(html, contentKey: "artifact:\(art.id):\(art.updatedAt):\(light ? 1 : 0)")
+            let contentHash = Self.fnv1a64(art.content)
+            let titleHash = Self.fnv1a64(art.title)
+            osrBridge.loadHTML(html, contentKey: "artifact:\(art.id):\(art.updatedAt):\(titleHash):\(contentHash):\(light ? 1 : 0)")
             return
         }
 
         // 3. Selected "preview" Space artifact
         if let art = state.selectedArtifact, art.kind == "preview" {
+            lastSyncedArtifactId = art.id
             let trimmedURL = art.content.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedURL.hasPrefix("http://") || trimmedURL.hasPrefix("https://") {
-                osrBridge.loadURL(trimmedURL, contentKey: "preview-art:\(art.id)")
+                osrBridge.loadURL(trimmedURL, contentKey: "preview-art:\(art.id):\(trimmedURL)")
                 return
             } else if let origin = state.previewStatus.origin, !origin.isEmpty, state.previewStatus.activePort != nil {
                 osrBridge.loadURL(origin, contentKey: "preview:\(origin)")
@@ -770,7 +956,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 bodyHTML: vis.html,
                 lightMode: light
             )
-            osrBridge.loadHTML(html, contentKey: "inline:\(vis.title):\(vis.html.count):\(light ? 1 : 0)")
+            let contentHash = Self.fnv1a64(vis.html)
+            osrBridge.loadHTML(html, contentKey: "inline:\(vis.title):\(vis.html.count):\(contentHash):\(light ? 1 : 0)")
             return
         }
 
@@ -853,6 +1040,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         justWokeFromIdle = false
 
         state.stepSprings(dt: clampedDt)
+
+        // Target-Size Pre-Sizing on Frame 0: the instant `expansionSpring.target` commits to fullscreen
+        // or split (via pinch release, `⌘↩`, double-click, or Escape), immediately resize Chromium to
+        // the exact final target viewport so it reflows asynchronously during the ~250ms spring flight!
+        if !state.expansionSpring.isGestureDriven {
+            let committedTarget = state.expansionSpring.target
+            if abs(committedTarget - lastCommittedExpansionTarget) > 0.01 {
+                lastCommittedExpansionTarget = committedTarget
+                preSizeOSRForTargetLayout(immediate: true)
+            }
+        }
 
         let capturePath = onTick?(self, frameIndex)
         let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
@@ -945,10 +1143,25 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             let delta = Double(rec.magnification - lastMagnification) * 1.65
             lastMagnification = rec.magnification
             state.expansionSpring.trackGesture(delta: delta, timestamp: now)
+            // While holding/scrubbing mid-pinch, smoothly update Chromium at ~30Hz (4pt quantized, ack-gated)
+            // so responsive CSS adapts without spamming 120Hz layouts.
+            if osrBridge.isRunning, let webRect = webSlotRectPt() {
+                let scale = Double(backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale)
+                osrBridge.updateViewportSize(
+                    widthPt: Int(webRect.width.rounded()),
+                    heightPt: Int(webRect.height.rounded()),
+                    scale: scale,
+                    immediate: false
+                )
+            }
         case .ended, .cancelled:
             guard pinchActive else { return }
             pinchActive = false
             let chosen = state.expansionSpring.endGesture(snapTargets: (0.0, 1.0), velocityProjectionSec: 0.14)
+            lastCommittedExpansionTarget = chosen
+            // Target-Size Pre-Sizing: immediately resize Chromium to exact final fullscreen/split viewport
+            // on frame 0 of commit so it finishes reflowing right as the ~250ms spring lands!
+            preSizeOSRForTargetLayout(immediate: true)
             if chosen > 0.5 {
                 state.skyCardsVisible = true
                 state.skyCardsSpring.animate(to: 1.0)
@@ -962,6 +1175,29 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     // MARK: - Pointer, Text Selection, Terminal & Chromium OSR Forwarding
+
+    private func osrModifiers(from flags: NSEvent.ModifierFlags, pressedButton: String? = nil) -> [String] {
+        let clean = flags.intersection(.deviceIndependentFlagsMask)
+        var mods: [String] = []
+        if clean.contains(.shift) { mods.append("shift") }
+        if clean.contains(.control) { mods.append("control") }
+        if clean.contains(.option) { mods.append("alt") }
+        if clean.contains(.command) { mods.append("meta") }
+        if let btn = pressedButton {
+            switch btn {
+            case "right": mods.append("rightButtonDown")
+            case "middle": mods.append("middleButtonDown")
+            default: mods.append("leftButtonDown")
+            }
+        }
+        return mods
+    }
+
+    private func clampedOSRPoint(for pt: CGPoint, in webRect: CGRect) -> (x: Double, y: Double) {
+        let x = max(0.0, min(Double(webRect.width), Double(pt.x - webRect.origin.x)))
+        let y = max(0.0, min(Double(webRect.height), Double(pt.y - webRect.origin.y)))
+        return (x, y)
+    }
 
     private func topHitRegion(at pt: CGPoint) -> HitRegion? {
         renderer.lastScene?.topHitRegion(at: pt)
@@ -1072,9 +1308,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if let hit = topHitRegion(at: pt) {
                 switch hit.action {
                 case .artifactArea, .focusSlot:
-                    let relX = Double(pt.x - webRect.origin.x)
-                    let relY = Double(pt.y - webRect.origin.y)
-                    osrBridge.sendMouseMove(xPt: relX, yPt: relY)
+                    let rel = clampedOSRPoint(for: pt, in: webRect)
+                    let dx = rel.x - lastOsrMousePt.0
+                    let dy = rel.y - lastOsrMousePt.1
+                    lastOsrMousePt = rel
+                    osrBridge.sendMouseMove(
+                        xPt: rel.x,
+                        yPt: rel.y,
+                        modifiers: osrModifiers(from: event.modifierFlags),
+                        movementX: dx,
+                        movementY: dy
+                    )
                 default:
                     break
                 }
@@ -1105,6 +1349,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 state.chatSplitRatio = max(0.26, min(0.62, desiredChatW / remainingW))
             }
             updateFloatingResizeHandles(at: pt, dragging: divider)
+            preSizeOSRForTargetLayout(immediate: false)
             return
         }
         if composerSelectionDragging {
@@ -1124,10 +1369,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             renderer.selection.updateSelection(at: pt, atlas: renderer.atlas)
             return
         }
-        if osrMouseDownActive, let webRect = webSlotRectPt(), webRect.contains(pt) {
-            let relX = Double(pt.x - webRect.origin.x)
-            let relY = Double(pt.y - webRect.origin.y)
-            osrBridge.sendMouseMove(xPt: relX, yPt: relY)
+        if osrMouseDownActive, let webRect = webSlotRectPt() {
+            // Forward EVERY drag event even when the cursor moves outside the slot edge (clamped cleanly
+            // to [0, width] x [0, height]) with `leftButtonDown` in modifiers so `<input type="range">`
+            // sliders, text selection drags, and HTML5 canvas pointer drags never drop!
+            let rel = clampedOSRPoint(for: pt, in: webRect)
+            let dx = rel.x - lastOsrMousePt.0
+            let dy = rel.y - lastOsrMousePt.1
+            lastOsrMousePt = rel
+            osrBridge.sendMouseMove(
+                xPt: rel.x,
+                yPt: rel.y,
+                modifiers: osrModifiers(from: event.modifierFlags, pressedButton: osrPressedButton),
+                movementX: dx,
+                movementY: dy
+            )
         }
     }
 
@@ -1224,7 +1480,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         controller.setFocus(.none)
         renderer.selection.clearSelection()
-        if pt.y < 42 {
+        if state.presentationMode == .window && pt.y < 42 {
             window?.performDrag(with: event)
         }
     }
@@ -1235,14 +1491,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             let kind = state.companionSlots[idx]
             if kind == .web, let webRect = webSlotRectPt() {
                 controller.setFocus(.webPreview)
-                if pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
+                if state.presentationMode == .window && pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
                     window?.performDrag(with: event)
                     return
                 }
                 osrMouseDownActive = true
-                let relX = Double(pt.x - webRect.origin.x)
-                let relY = Double(pt.y - webRect.origin.y)
-                osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
+                osrPressedButton = "left"
+                let rel = clampedOSRPoint(for: pt, in: webRect)
+                lastOsrMousePt = rel
+                osrBridge.sendMouseDown(
+                    xPt: rel.x,
+                    yPt: rel.y,
+                    clickCount: max(1, event.clickCount),
+                    button: "left",
+                    modifiers: osrModifiers(from: event.modifierFlags, pressedButton: "left")
+                )
                 return
             }
             if kind == .diffs {
@@ -1259,14 +1522,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.handle(action: .toggleFullscreen)
             return
         }
-        if pt.y < 40 {
+        if state.presentationMode == .window && pt.y < 40 {
             window?.performDrag(with: event)
         }
     }
 
     private func handleArtifactAreaPointerDown(pt: CGPoint, event: NSEvent) {
-        // Allow dragging frameless window from top titlebar strip while fullscreen
-        if pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
+        // Allow dragging frameless window from top titlebar strip while fullscreen (window mode only)
+        if state.presentationMode == .window && pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
             controller.setFocus(.none)
             window?.performDrag(with: event)
             return
@@ -1276,9 +1539,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if hitSlot.kind == .web {
                 controller.setFocus(.webPreview)
                 osrMouseDownActive = true
-                let relX = Double(pt.x - hitSlot.rect.origin.x)
-                let relY = Double(pt.y - hitSlot.rect.origin.y)
-                osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
+                osrPressedButton = "left"
+                let rel = clampedOSRPoint(for: pt, in: hitSlot.rect)
+                lastOsrMousePt = rel
+                osrBridge.sendMouseDown(
+                    xPt: rel.x,
+                    yPt: rel.y,
+                    clickCount: max(1, event.clickCount),
+                    button: "left",
+                    modifiers: osrModifiers(from: event.modifierFlags, pressedButton: "left")
+                )
                 return
             }
             if hitSlot.kind == .diffs {
@@ -1295,7 +1565,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.handle(action: .toggleFullscreen)
             return
         }
-        if pt.y < 40 {
+        if state.presentationMode == .window && pt.y < 40 {
             window?.performDrag(with: event)
         }
     }
@@ -1308,6 +1578,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.activeResizeDivider = nil
             NSCursor.arrow.set()
             updateFloatingResizeHandles(at: pt, dragging: nil)
+            // Snap Chromium immediately to exact 1pt dimensions on divider release
+            preSizeOSRForTargetLayout(immediate: true)
         }
         if composerSelectionDragging {
             composerSelectionDragging = false
@@ -1316,14 +1588,91 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             renderer.selection.endSelection()
             textSelectionDragging = false
         }
-        if osrMouseDownActive, let webRect = webSlotRectPt() {
+        if osrMouseDownActive {
             osrMouseDownActive = false
-            let relX = Double(pt.x - webRect.origin.x)
-            let relY = Double(pt.y - webRect.origin.y)
-            osrBridge.sendMouseUp(xPt: relX, yPt: relY, clickCount: event.clickCount)
-        } else {
-            osrMouseDownActive = false
+            let rel: (x: Double, y: Double)
+            if let webRect = webSlotRectPt() {
+                rel = clampedOSRPoint(for: pt, in: webRect)
+            } else {
+                rel = lastOsrMousePt
+            }
+            lastOsrMousePt = rel
+            osrBridge.sendMouseUp(
+                xPt: rel.x,
+                yPt: rel.y,
+                clickCount: max(1, event.clickCount),
+                button: osrPressedButton,
+                modifiers: osrModifiers(from: event.modifierFlags)
+            )
+            osrPressedButton = "left"
         }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        state.markDirty()
+        let pt = convert(event.locationInWindow, from: nil)
+        if let webRect = webSlotRectPt(), webRect.contains(pt),
+           let hit = topHitRegion(at: pt) {
+            switch hit.action {
+            case .artifactArea, .focusSlot:
+                controller.setFocus(.webPreview)
+                osrMouseDownActive = true
+                osrPressedButton = "right"
+                let rel = clampedOSRPoint(for: pt, in: webRect)
+                lastOsrMousePt = rel
+                osrBridge.sendMouseDown(
+                    xPt: rel.x,
+                    yPt: rel.y,
+                    clickCount: max(1, event.clickCount),
+                    button: "right",
+                    modifiers: osrModifiers(from: event.modifierFlags, pressedButton: "right")
+                )
+                return
+            default:
+                break
+            }
+        }
+        super.rightMouseDown(with: event)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        if osrMouseDownActive && osrPressedButton == "right", let webRect = webSlotRectPt() {
+            state.markDirty()
+            let pt = convert(event.locationInWindow, from: nil)
+            let rel = clampedOSRPoint(for: pt, in: webRect)
+            let dx = rel.x - lastOsrMousePt.0
+            let dy = rel.y - lastOsrMousePt.1
+            lastOsrMousePt = rel
+            osrBridge.sendMouseMove(
+                xPt: rel.x,
+                yPt: rel.y,
+                modifiers: osrModifiers(from: event.modifierFlags, pressedButton: "right"),
+                movementX: dx,
+                movementY: dy
+            )
+            return
+        }
+        super.rightMouseDragged(with: event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        if osrMouseDownActive && osrPressedButton == "right" {
+            state.markDirty()
+            let pt = convert(event.locationInWindow, from: nil)
+            osrMouseDownActive = false
+            let rel = webSlotRectPt().map { clampedOSRPoint(for: pt, in: $0) } ?? lastOsrMousePt
+            lastOsrMousePt = rel
+            osrBridge.sendMouseUp(
+                xPt: rel.x,
+                yPt: rel.y,
+                clickCount: max(1, event.clickCount),
+                button: "right",
+                modifiers: osrModifiers(from: event.modifierFlags)
+            )
+            osrPressedButton = "left"
+            return
+        }
+        super.rightMouseUp(with: event)
     }
 
     private func applyScrollDelta(
@@ -1360,7 +1709,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             let dy = Double(event.scrollingDeltaY) * (isPrecise ? 0.004 : 0.04)
             state.expansionSpring.trackGesture(delta: dy, timestamp: now)
             if event.phase == .ended || event.phase == .cancelled || event.phase == [] {
-                _ = state.expansionSpring.endGesture()
+                let chosen = state.expansionSpring.endGesture()
+                lastCommittedExpansionTarget = chosen
+                preSizeOSRForTargetLayout(immediate: true)
             }
             return
         }
@@ -1389,13 +1740,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let hit = slotKindAndRect(at: pt) {
             switch hit.kind {
             case .web:
-                let relX = Double(pt.x - hit.rect.origin.x)
-                let relY = Double(pt.y - hit.rect.origin.y)
+                let rel = clampedOSRPoint(for: pt, in: hit.rect)
                 osrBridge.sendMouseWheel(
-                    xPt: relX,
-                    yPt: relY,
+                    xPt: rel.x,
+                    yPt: rel.y,
                     deltaX: Double(event.scrollingDeltaX) * scrollScale,
-                    deltaY: Double(event.scrollingDeltaY) * scrollScale
+                    deltaY: Double(event.scrollingDeltaY) * scrollScale,
+                    modifiers: osrModifiers(from: event.modifierFlags)
                 )
                 return
 
@@ -2321,6 +2672,7 @@ final class FramelessSuperspaceWindow: NSWindow {
             isOpaque = false
             backgroundColor = .clear
             hasShadow = false
+            isMovable = false
             isMovableByWindowBackground = false
             collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         } else {

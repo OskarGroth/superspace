@@ -51,8 +51,9 @@ public final class MetalRenderer {
     private let initialMaxTextVertices = 98304 // 16384 * 6 (exact multiple of 6)
     private let hardMaxTextVertices = 524280   // 87380 * 6 (exact multiple of 6 for per-glyph quads)
 
-    // Offscreen render targets (Contours + 12Hz ContoursBlur for ContentBlurLayer + Scissored Dual-Kawase Pyramid for Sky Overlays)
+    // Offscreen render targets (Full-res scissored sceneTex for optical Liquid Glass + Contours + Dual-Kawase Pyramid)
     private let fallbackGlassTex: MTLTexture
+    private var sceneTex: MTLTexture?
     private var contoursHalfTex: MTLTexture?
     private var contoursBlurTex: MTLTexture?
     private var blurQuarter: MTLTexture?
@@ -183,7 +184,8 @@ public final class MetalRenderer {
     private func ensureTargets(width: Int, height: Int, needCapture: Bool) {
         let w = max(width, 4)
         let h = max(height, 4)
-        let hasCoreTargets = blurQuarter != nil &&
+        let hasCoreTargets = sceneTex != nil &&
+            blurQuarter != nil &&
             contoursHalfTex != nil &&
             contoursBlurTex != nil &&
             blurEighth != nil &&
@@ -221,6 +223,7 @@ public final class MetalRenderer {
             return device.makeTexture(descriptor: d)!
         }
 
+        sceneTex = makeTex(w, h)
         contoursHalfTex = makeTex(w / 4, h / 4)
         contoursBlurTex = makeTex(w / 4, h / 4)
         blurQuarter = makeTex(w / 4, h / 4)
@@ -584,13 +587,16 @@ public final class MetalRenderer {
             }
 
             var res = SIMD2<Float>(Float(pxW), Float(pxH))
+            let nativeBlurTex = self.contoursBlurTex ?? self.contoursHalfTex ?? self.fallbackGlassTex
+            let nativeSceneTex = self.contoursHalfTex ?? nativeBlurTex
             self.encodeLayerDraw(
                 enc: enc,
                 layerIndex: RenderLayer.nativeArtifact.rawValue,
                 ranges: batchRanges,
                 slot: currentSlot,
                 res: &res,
-                blurTex: self.contoursBlurTex ?? self.contoursHalfTex ?? self.fallbackGlassTex,
+                blurTex: nativeBlurTex,
+                sceneTex: nativeSceneTex,
                 targetW: targetW,
                 targetH: targetH,
                 restoreScissor: restoreScissor,
@@ -631,28 +637,33 @@ public final class MetalRenderer {
             }
         }
 
-        // === PASS 1 & 2: Scissored Multi-Pass Dual-Kawase Frosted Sky Smoke Blur ===
+        // === PASS 1 & 2: Full-Res Scissored Scene Snapshot (`sceneTex`) + Dual-Kawase Blur Pyramid ===
         var activeBlurTex: MTLTexture = contoursHalfTex ?? fallbackGlassTex
+        var activeSceneTex: MTLTexture = contoursHalfTex ?? fallbackGlassTex
         if backdropAlpha >= 0.005 && !glassBandsPx.isEmpty, let blurEighth = blurEighth, let blurSixteenth = blurSixteenth {
+            let sharpTarget: MTLTexture = sceneTex ?? blurQuarter
+            let isFullResScene = (sceneTex != nil)
             let brp = MTLRenderPassDescriptor()
-            brp.colorAttachments[0].texture = blurQuarter
+            brp.colorAttachments[0].texture = sharpTarget
             brp.colorAttachments[0].loadAction = .clear
             brp.colorAttachments[0].clearColor = lightMode > 0.5
                 ? MTLClearColor(red: 0.90, green: 0.93, blue: 0.97, alpha: 1.0)
                 : MTLClearColor(red: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
             brp.colorAttachments[0].storeAction = .store
             if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: brp) {
-                let scaleX = CGFloat(blurQuarter.width) / CGFloat(max(1, pxW))
-                let scaleY = CGFloat(blurQuarter.height) / CGFloat(max(1, pxH))
+                let scaleX = CGFloat(sharpTarget.width) / CGFloat(max(1, pxW))
+                let scaleY = CGFloat(sharpTarget.height) / CGFloat(max(1, pxH))
+                let pad = isFullResScene ? 192 : 45
+                let baseLayerBlurTex = contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex
+                let baseLayerSceneTex = contoursHalfTex ?? baseLayerBlurTex
                 for band in glassBandsPx {
-                    let pad = 40
-                    let x = max(0, min(blurQuarter.width - 1, Int(floor(band.minX * scaleX)) - pad))
-                    let y = max(0, min(blurQuarter.height - 1, Int(floor(band.minY * scaleY)) - pad))
-                    let maxX = max(x + 1, min(blurQuarter.width, Int(ceil(band.maxX * scaleX)) + pad))
-                    let maxY = max(y + 1, min(blurQuarter.height, Int(ceil(band.maxY * scaleY)) + pad))
+                    let x = max(0, min(sharpTarget.width - 1, Int(floor(band.minX * scaleX)) - pad))
+                    let y = max(0, min(sharpTarget.height - 1, Int(floor(band.minY * scaleY)) - pad))
+                    let maxX = max(x + 1, min(sharpTarget.width, Int(ceil(band.maxX * scaleX)) + pad))
+                    let maxY = max(y + 1, min(sharpTarget.height, Int(ceil(band.maxY * scaleY)) + pad))
                     let bandScissor = MTLScissorRect(x: x, y: y, width: max(1, maxX - x), height: max(1, maxY - y))
                     enc.setScissorRect(bandScissor)
-                    encodeBackdropContent(enc, blurQuarter.width, blurQuarter.height, bandScissor)
+                    encodeBackdropContent(enc, sharpTarget.width, sharpTarget.height, bandScissor)
                     var res = SIMD2<Float>(Float(pxW), Float(pxH))
                     encodeLayerDraw(
                         enc: enc,
@@ -660,9 +671,10 @@ public final class MetalRenderer {
                         ranges: batchRanges,
                         slot: currentSlot,
                         res: &res,
-                        blurTex: contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex,
-                        targetW: blurQuarter.width,
-                        targetH: blurQuarter.height,
+                        blurTex: baseLayerBlurTex,
+                        sceneTex: baseLayerSceneTex,
+                        targetW: sharpTarget.width,
+                        targetH: sharpTarget.height,
                         restoreScissor: bandScissor,
                         scale: scale,
                         lightMode: lightMode
@@ -697,23 +709,31 @@ public final class MetalRenderer {
                 enc.endEncoding()
             }
 
-            // Strictly nested scissor padding (Pass 1A 160px -> 1B 176px -> 1C 192px -> 1D 80px -> 1E 24px)
-            // guarantees Kawase up-sampling NEVER reads stale Pass 0A Contours texels outside the written band!
-            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurQuarter, dst: blurEighth, offset: 1.6, padTexels: 22)
-            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurEighth, dst: blurSixteenth, offset: 2.0, padTexels: 12)
-            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurSixteenth, dst: blurEighth, offset: 2.0, padTexels: 10)
-            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurEighth, dst: blurQuarter, offset: 2.4, padTexels: 6)
+            // Monotonically shrinking scissor padding (192px -> 180px -> 168px -> 144px -> 64px -> 16px)
+            // guarantees every Kawase tap stays strictly inside freshly written texels!
+            if isFullResScene {
+                encodeScissoredKawase(pipeline: kawaseDownPipeline, src: sharpTarget, dst: blurQuarter, offset: 1.0, padTexels: 45)
+            }
+            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurQuarter, dst: blurEighth, offset: 1.6, padTexels: 21)
+            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurEighth, dst: blurSixteenth, offset: 2.0, padTexels: 9)
+            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurSixteenth, dst: blurEighth, offset: 2.0, padTexels: 8)
+            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurEighth, dst: blurQuarter, offset: 2.4, padTexels: 4)
             activeBlurTex = blurQuarter
+            activeSceneTex = isFullResScene ? sharpTarget : blurQuarter
         }
 
         // === PASS 3: Unified Full-Res Retina Composite ===
         let baseContentBlurTex = backdropAlpha >= 0.005 ? (contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex) : fallbackGlassTex
+        let baseContentSceneTex = backdropAlpha >= 0.005 ? (contoursHalfTex ?? baseContentBlurTex) : fallbackGlassTex
         let overlayBlurForPass3 = backdropAlpha >= 0.005 ? activeBlurTex : fallbackGlassTex
+        let overlaySceneForPass3 = backdropAlpha >= 0.005 ? activeSceneTex : fallbackGlassTex
         encodeUnifiedCompositePass(
             cmdBuf: cmdBuf,
             dstTex: primaryDstTex,
             baseBlurTex: baseContentBlurTex,
+            baseSceneTex: baseContentSceneTex,
             overlayBlurTex: overlayBlurForPass3,
+            overlaySceneTex: overlaySceneForPass3,
             pxW: Float(pxW),
             pxH: Float(pxH),
             scale: scale,
@@ -730,7 +750,9 @@ public final class MetalRenderer {
                 cmdBuf: cmdBuf,
                 dstTex: presentTex,
                 baseBlurTex: baseContentBlurTex,
+                baseSceneTex: baseContentSceneTex,
                 overlayBlurTex: overlayBlurForPass3,
+                overlaySceneTex: overlaySceneForPass3,
                 pxW: Float(pxW),
                 pxH: Float(pxH),
                 scale: scale,
@@ -839,6 +861,7 @@ public final class MetalRenderer {
         slot: Int,
         res: inout SIMD2<Float>,
         blurTex: MTLTexture,
+        sceneTex: MTLTexture,
         targetW: Int,
         targetH: Int,
         restoreScissor: MTLScissorRect?,
@@ -852,6 +875,7 @@ public final class MetalRenderer {
             enc.setVertexBuffer(uiBuffers[slot], offset: r.uiOffset * MemoryLayout<UIInstanceGPU>.stride, index: 0)
             enc.setVertexBytes(&res, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
             enc.setFragmentTexture(blurTex, index: 0)
+            enc.setFragmentTexture(sceneTex, index: 1)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: r.uiCount)
         }
         if layerIndex < ctx.imageQuads.count && !ctx.imageQuads[layerIndex].isEmpty {
@@ -913,7 +937,9 @@ public final class MetalRenderer {
         cmdBuf: MTLCommandBuffer,
         dstTex: MTLTexture,
         baseBlurTex: MTLTexture,
+        baseSceneTex: MTLTexture,
         overlayBlurTex: MTLTexture,
+        overlaySceneTex: MTLTexture,
         pxW: Float,
         pxH: Float,
         scale: Float,
@@ -944,13 +970,15 @@ public final class MetalRenderer {
 
         var res = SIMD2<Float>(pxW, pxH)
         for layer in [RenderLayer.base, .skyBack, .skyFront, .skyTop] {
+            let isBase = (layer == .base)
             encodeLayerDraw(
                 enc: enc,
                 layerIndex: layer.rawValue,
                 ranges: ranges,
                 slot: slot,
                 res: &res,
-                blurTex: layer == .base ? baseBlurTex : overlayBlurTex,
+                blurTex: isBase ? baseBlurTex : overlayBlurTex,
+                sceneTex: isBase ? baseSceneTex : overlaySceneTex,
                 targetW: dstW,
                 targetH: dstH,
                 restoreScissor: nil,

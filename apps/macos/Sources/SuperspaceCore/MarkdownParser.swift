@@ -110,15 +110,18 @@ public enum MarkdownParser {
                 continue
             }
 
-            // Bullet list items (- , * , • )
+            // Bullet list items (- , * , • ) with nested indentation support (2+ leading spaces per level)
             if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
                 flushPara()
-                blocks.append(.bullet(text: cleanInlineMarkdown(String(trimmed.dropFirst(2))), marker: "•"))
+                let depth = bulletIndentLevel(of: line)
+                let glyph = unorderedBulletGlyph(forDepth: depth)
+                let marker = String(repeating: "  ", count: depth) + glyph
+                blocks.append(.bullet(text: cleanInlineMarkdown(String(trimmed.dropFirst(2))), marker: marker))
                 i += 1
                 continue
             }
 
-            // Ordered list items ("1. ", "2. ", ...)
+            // Ordered list items ("1. ", "2. ", ...) with nested indentation support
             if let dotIdx = trimmed.firstIndex(of: "."),
                dotIdx > trimmed.startIndex,
                trimmed.distance(from: trimmed.startIndex, to: dotIdx) <= 3 {
@@ -126,8 +129,10 @@ public enum MarkdownParser {
                 let afterDot = trimmed.index(after: dotIdx)
                 if prefix.allSatisfy(\.isNumber), afterDot < trimmed.endIndex, trimmed[afterDot] == " " {
                     flushPara()
+                    let depth = bulletIndentLevel(of: line)
+                    let marker = String(repeating: "  ", count: depth) + "\(prefix)."
                     let bodyStart = trimmed.index(after: afterDot)
-                    blocks.append(.bullet(text: cleanInlineMarkdown(String(trimmed[bodyStart...])), marker: "\(prefix)."))
+                    blocks.append(.bullet(text: cleanInlineMarkdown(String(trimmed[bodyStart...])), marker: marker))
                     i += 1
                     continue
                 }
@@ -257,17 +262,20 @@ public enum MarkdownParser {
                 continue
             }
 
-            // Bullet list items (- , * , • )
+            // Bullet list items (- , * , • ) with nested indentation support (2+ leading spaces per level)
             if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
                 flushPara()
+                let depth = bulletIndentLevel(of: line)
+                let glyph = unorderedBulletGlyph(forDepth: depth)
+                let marker = String(repeating: "  ", count: depth) + glyph
                 let body = String(trimmed.dropFirst(2))
                 let runs = parseInlineRuns(body)
-                blocks.append(.bullet(marker: "•", runs: runs, plainText: plainText(from: runs)))
+                blocks.append(.bullet(marker: marker, runs: runs, plainText: plainText(from: runs)))
                 i += 1
                 continue
             }
 
-            // Ordered list items ("1. ", "2. ", ...)
+            // Ordered list items ("1. ", "2. ", ...) with nested indentation support
             if let dotIdx = trimmed.firstIndex(of: "."),
                dotIdx > trimmed.startIndex,
                trimmed.distance(from: trimmed.startIndex, to: dotIdx) <= 3 {
@@ -275,10 +283,12 @@ public enum MarkdownParser {
                 let afterDot = trimmed.index(after: dotIdx)
                 if prefix.allSatisfy(\.isNumber), afterDot < trimmed.endIndex, trimmed[afterDot] == " " {
                     flushPara()
+                    let depth = bulletIndentLevel(of: line)
+                    let marker = String(repeating: "  ", count: depth) + "\(prefix)."
                     let bodyStart = trimmed.index(after: afterDot)
                     let body = String(trimmed[bodyStart...])
                     let runs = parseInlineRuns(body)
-                    blocks.append(.bullet(marker: "\(prefix).", runs: runs, plainText: plainText(from: runs)))
+                    blocks.append(.bullet(marker: marker, runs: runs, plainText: plainText(from: runs)))
                     i += 1
                     continue
                 }
@@ -548,7 +558,48 @@ public enum MarkdownParser {
         return s
     }
 
+    /// Extracts bullet nesting depth (`0...3`) and clean marker glyph (`•`, `◦`, `▪`, `1.`, etc.)
+    /// from an encoded bullet marker string.
+    public static func bulletIndentAndGlyph(from marker: String) -> (depth: Int, glyph: String) {
+        var leadingSpaces = 0
+        for ch in marker {
+            if ch == " " {
+                leadingSpaces += 1
+            } else if ch == "\t" {
+                leadingSpaces += 2
+            } else {
+                break
+            }
+        }
+        let depth = min(3, leadingSpaces / 2)
+        let glyph = marker.trimmingCharacters(in: .whitespaces)
+        return (depth, glyph.isEmpty ? "•" : glyph)
+    }
+
     // MARK: - Inline Scanner Helpers
+
+    private static func bulletIndentLevel(of rawLine: String) -> Int {
+        var spaces = 0
+        for ch in rawLine {
+            if ch == " " {
+                spaces += 1
+            } else if ch == "\t" {
+                spaces += 2
+            } else {
+                break
+            }
+        }
+        return min(3, spaces / 2)
+    }
+
+    private static func unorderedBulletGlyph(forDepth depth: Int) -> String {
+        switch depth {
+        case 0: return "•"
+        case 1: return "◦"
+        case 2: return "▪"
+        default: return "·"
+        }
+    }
 
     private static func isWordChar(_ ch: Character) -> Bool {
         ch.isLetter || ch.isNumber

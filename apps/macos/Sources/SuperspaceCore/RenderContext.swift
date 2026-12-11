@@ -155,9 +155,9 @@ public struct ThemePalette {
             hairlineColor: mixColor(SIMD4<Float>(1, 1, 1, 0.065), SIMD4<Float>(0, 0, 0, 0.075), light),
             activePillFill: mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0, 0, 0, 0.065), light),
             activePillBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0, 0, 0, 0.09), light),
-            // Pure neutral obsidian smoked crystal (dark) <-> luminous frosted crystal (light)
-            glassFill: mixColor(SIMD4<Float>(0.075, 0.077, 0.082, 1.0), SIMD4<Float>(0.975, 0.976, 0.980, 1.0), light),
-            glassBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.24), SIMD4<Float>(1, 1, 1, 0.86), light),
+            // True optical Apple Liquid Glass crystal (clear smoked obsidian in dark, airy transparent crystal in light)
+            glassFill: mixColor(SIMD4<Float>(0.068, 0.070, 0.076, 0.72), SIMD4<Float>(0.985, 0.987, 0.992, 0.20), light),
+            glassBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.58), SIMD4<Float>(1, 1, 1, 0.92), light),
             skyTextPrimary: mixColor(SIMD4<Float>(0.97, 0.97, 0.98, 0.96), SIMD4<Float>(0.08, 0.08, 0.09, 0.96), light),
             skyTextMuted: mixColor(SIMD4<Float>(0.78, 0.78, 0.82, 0.74), SIMD4<Float>(0.36, 0.36, 0.39, 0.76), light),
             accentBlue: mixColor(SIMD4<Float>(0.38, 0.68, 0.98, 0.95), SIMD4<Float>(0.14, 0.45, 0.88, 0.95), light),

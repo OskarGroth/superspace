@@ -323,6 +323,16 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
     /// Single serialized lifecycle owner for start/stop/navigation/resize/command I/O.
     private let lifecycleQueue = DispatchQueue(label: "SuperspaceMetal.OSRLifecycle", qos: .userInitiated)
 
+    // Adaptive live-resize constants (30Hz ack-gated drag cadence + exact 1pt settle)
+    private static let minViewportWidthPt = 200
+    private static let maxViewportWidthPt = 3840
+    private static let minViewportHeightPt = 200
+    private static let maxViewportHeightPt = 2400
+    private static let activeResizeMinIntervalSec: CFAbsoluteTime = 0.033
+    private static let inFlightAckTimeoutSec: CFAbsoluteTime = 0.065
+    private static let settleDelaySec: CFAbsoluteTime = 0.075
+    private static let dragQuantizeStepPt: Int = 4
+
     /// Fast lock protecting scalar lifecycle state, active run pointer, and callback reference.
     /// Strict global lock ordering: ALWAYS acquire `stateLock` BEFORE `textureLock` when both are needed.
     private let stateLock = NSLock()
@@ -337,7 +347,15 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
     private var _idleShutdownWorkItem: DispatchWorkItem?
     private var _lastContentKey: String = ""
     private var _lastRequestedSizePt: (Int, Int) = (0, 0)
+    private var _lastRequestedScale: Double = 0
+    private var _desiredSizePt: (Int, Int) = (0, 0)
+    private var _desiredScale: Double = 0
     private var _lastResizeSentAt: CFAbsoluteTime = 0
+    private var _resizeSeq: UInt64 = 0
+    private var _inFlightResizeSeq: UInt64 = 0
+    private var _inFlightResizeSentAt: CFAbsoluteTime = 0
+    private var _resizeCadenceWorkItem: DispatchWorkItem?
+    private var _resizeSettleWorkItem: DispatchWorkItem?
     private var _demoAccentIndex: Int = 0
     private var _onNewFrame: (() -> Void)?
 
@@ -562,13 +580,13 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
 
     /// Lazily starts the isolated Electron OSR helper only when a `.web` slot is opened.
     /// Does nothing (except updating viewport size) if the helper is already running.
-    func ensureStarted(widthPt: Int, heightPt: Int) {
+    func ensureStarted(widthPt: Int, heightPt: Int, scale: Double? = nil) {
         cancelIdleShutdown()
         if isRunning {
-            updateViewportSize(widthPt: widthPt, heightPt: heightPt)
+            updateViewportSize(widthPt: widthPt, heightPt: heightPt, scale: scale, immediate: true)
             return
         }
-        start(initialWidthPt: widthPt, initialHeightPt: heightPt)
+        start(initialWidthPt: widthPt, initialHeightPt: heightPt, scale: scale)
     }
 
     /// Schedules automatic subprocess teardown when no `.web` slot is visible so RAM returns to 0 MB.
@@ -602,9 +620,10 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         stateLock.unlock()
     }
 
-    func start(initialWidthPt: Int = 820, initialHeightPt: Int = 760) {
-        let clampedW = max(200, min(2560, initialWidthPt))
-        let clampedH = max(200, min(1600, initialHeightPt))
+    func start(initialWidthPt: Int = 820, initialHeightPt: Int = 760, scale: Double? = nil) {
+        let clampedW = max(Self.minViewportWidthPt, min(Self.maxViewportWidthPt, initialWidthPt))
+        let clampedH = max(Self.minViewportHeightPt, min(Self.maxViewportHeightPt, initialHeightPt))
+        let initialScale = (scale != nil && scale! > 0) ? scale! : 0
 
         stateLock.lock()
         _idleShutdownGen &+= 1
@@ -638,7 +657,17 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         _isAvailable = true
         _statusNote = "Chromium GPU IOSurface active"
         _lastRequestedSizePt = (clampedW, clampedH)
+        _desiredSizePt = (clampedW, clampedH)
+        _lastRequestedScale = initialScale
+        _desiredScale = initialScale
         _lastResizeSentAt = CFAbsoluteTimeGetCurrent()
+        _resizeSeq = 0
+        _inFlightResizeSeq = 0
+        _inFlightResizeSentAt = 0
+        _resizeCadenceWorkItem?.cancel()
+        _resizeCadenceWorkItem = nil
+        _resizeSettleWorkItem?.cancel()
+        _resizeSettleWorkItem = nil
         _lastContentKey = ""
         resetTextureGenerationsForNewRunLocked(activeEpoch: targetEpoch)
         stateLock.unlock()
@@ -687,7 +716,7 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             paths.helperScript,
             "--width", "\(initialWidthPt)",
             "--height", "\(initialHeightPt)",
-            "--fps", "60"
+            "--fps", "120"
         ]
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "ELECTRON_RUN_AS_NODE")
@@ -755,8 +784,9 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
                       let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                       let type = obj["type"] as? String else { continue }
                 let msg = obj["message"] as? String
+                let seq = (obj["seq"] as? NSNumber)?.uint64Value ?? 0
                 self.lifecycleQueue.async { [weak self] in
-                    self?.handleHelperMessageOnLifecycleQueue(run: run, type: type, message: msg)
+                    self?.handleHelperMessageOnLifecycleQueue(run: run, type: type, message: msg, seq: seq)
                 }
             }
         }
@@ -803,12 +833,17 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             _isAvailable = false
             _statusNote = note
             _activeRun = nil
+            _inFlightResizeSeq = 0
+            _resizeCadenceWorkItem?.cancel()
+            _resizeCadenceWorkItem = nil
+            _resizeSettleWorkItem?.cancel()
+            _resizeSettleWorkItem = nil
             clearAllTexturesLocked(activeEpoch: 0)
         }
         stateLock.unlock()
     }
 
-    private func handleHelperMessageOnLifecycleQueue(run: HelperRun, type: String, message: String?) {
+    private func handleHelperMessageOnLifecycleQueue(run: HelperRun, type: String, message: String?, seq: UInt64 = 0) {
         guard isCurrentEpoch(run.epoch) else { return }
         if type == "ready" {
             let needsDefault: Bool = {
@@ -819,6 +854,8 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             if needsDefault {
                 loadDefaultInteractiveArtifactOnLifecycleQueue(expectedEpoch: run.epoch)
             }
+        } else if type == "resizeAck" {
+            handleResizeAckOnLifecycleQueue(run: run, ackSeq: seq)
         } else if type == "error", let msg = message {
             stateLock.lock()
             if _currentEpoch == run.epoch {
@@ -841,6 +878,11 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             _idleShutdownGen &+= 1
             _idleShutdownWorkItem?.cancel()
             _idleShutdownWorkItem = nil
+            _inFlightResizeSeq = 0
+            _resizeCadenceWorkItem?.cancel()
+            _resizeCadenceWorkItem = nil
+            _resizeSettleWorkItem?.cancel()
+            _resizeSettleWorkItem = nil
             clearAllTexturesLocked(activeEpoch: 0)
         }
         stateLock.unlock()
@@ -893,6 +935,11 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         _idleShutdownGen &+= 1
         _idleShutdownWorkItem?.cancel()
         _idleShutdownWorkItem = nil
+        _inFlightResizeSeq = 0
+        _resizeCadenceWorkItem?.cancel()
+        _resizeCadenceWorkItem = nil
+        _resizeSettleWorkItem?.cancel()
+        _resizeSettleWorkItem = nil
         let hadActivity = _isRunning || _activeRun != nil
         if hadActivity {
             _currentEpoch &+= 1
@@ -1067,74 +1114,406 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         return true
     }
 
-    /// Throttled viewport resize so pinch morphs stay 120Hz in Metal while Chromium re-layouts smoothly on settle.
-    func updateViewportSize(widthPt: Int, heightPt: Int, immediate: Bool = false) {
-        let w = max(200, min(2560, widthPt))
-        let h = max(200, min(1600, heightPt))
+    private static func quantizeDragDimension(_ value: Int, minVal: Int, maxVal: Int) -> Int {
+        let step = dragQuantizeStepPt
+        let snapped = ((value + (step / 2)) / step) * step
+        return max(minVal, min(maxVal, snapped))
+    }
+
+    /// Adaptive in-flight ack-gated + leading/trailing coalesced viewport resize.
+    /// - During active drag (`immediate == false`): fires immediately on leading edge, caps reflow cadence
+    ///   at ~30Hz (`33ms`) gated by Chromium paint completion (`resizeAck` with `65ms` safety valve),
+    ///   quantizes intermediate dimensions to `4pt` multiples to avoid thrashing IOSurface/Metal allocations,
+    ///   and schedules an automatic exact `1pt` trailing settle (`75ms`) once motion pauses.
+    /// - On commit/settle (`immediate == true` — e.g. pinch-to-fullscreen target pre-size, `⌘↩`, drag release):
+    ///   bypasses cadence/quantization and dispatches the exact `1pt` viewport immediately on frame 0.
+    /// - Strictly non-blocking on the caller/main thread, and NEVER blanks `latestTexture`.
+    func updateViewportSize(widthPt: Int, heightPt: Int, scale: Double? = nil, immediate: Bool = false) {
+        let exactW = max(Self.minViewportWidthPt, min(Self.maxViewportWidthPt, widthPt))
+        let exactH = max(Self.minViewportHeightPt, min(Self.maxViewportHeightPt, heightPt))
         let now = CFAbsoluteTimeGetCurrent()
 
+        var dispatchPayload: (epoch: UInt64, w: Int, h: Int, seq: UInt64, forceInvalidate: Bool)? = nil
+        var scheduleCadence: (delay: TimeInterval, item: DispatchWorkItem)? = nil
+        var scheduleSettle: (delay: TimeInterval, item: DispatchWorkItem)? = nil
+
         stateLock.lock()
-        let changed = abs(w - _lastRequestedSizePt.0) >= 8 || abs(h - _lastRequestedSizePt.1) >= 8
-        let throttleOk = immediate || (now - _lastResizeSentAt) >= 0.14
-        guard _isRunning && changed && throttleOk else {
+        guard _isRunning else {
             stateLock.unlock()
             return
         }
-        _lastRequestedSizePt = (w, h)
-        _lastResizeSentAt = now
+
+        let resolvedScale: Double = {
+            if let s = scale, s.isFinite && s > 0 { return s }
+            if _desiredScale > 0 { return _desiredScale }
+            return _lastRequestedScale
+        }()
+
+        _desiredSizePt = (exactW, exactH)
+        _desiredScale = resolvedScale
+
+        let scaleChanged = resolvedScale > 0 && _lastRequestedScale > 0 && abs(resolvedScale - _lastRequestedScale) >= 0.05
+        let exactMatchesLastSent = (_lastRequestedSizePt.0 == exactW && _lastRequestedSizePt.1 == exactH && !scaleChanged)
+
+        if exactMatchesLastSent {
+            _resizeCadenceWorkItem?.cancel()
+            _resizeCadenceWorkItem = nil
+            _resizeSettleWorkItem?.cancel()
+            _resizeSettleWorkItem = nil
+            stateLock.unlock()
+            return
+        }
+
         let targetEpoch = _currentEpoch
+
+        if immediate {
+            _resizeCadenceWorkItem?.cancel()
+            _resizeCadenceWorkItem = nil
+            _resizeSettleWorkItem?.cancel()
+            _resizeSettleWorkItem = nil
+            _lastRequestedSizePt = (exactW, exactH)
+            if resolvedScale > 0 { _lastRequestedScale = resolvedScale }
+            _lastResizeSentAt = now
+            _resizeSeq &+= 1
+            let seq = _resizeSeq
+            _inFlightResizeSeq = seq
+            _inFlightResizeSentAt = now
+            dispatchPayload = (targetEpoch, exactW, exactH, seq, scaleChanged)
+        } else {
+            let sendW = Self.quantizeDragDimension(exactW, minVal: Self.minViewportWidthPt, maxVal: Self.maxViewportWidthPt)
+            let sendH = Self.quantizeDragDimension(exactH, minVal: Self.minViewportHeightPt, maxVal: Self.maxViewportHeightPt)
+            let quantizedChanged = (sendW != _lastRequestedSizePt.0 || sendH != _lastRequestedSizePt.1 || scaleChanged)
+
+            let elapsedSinceSend = now - _lastResizeSentAt
+            let inFlightElapsed = now - _inFlightResizeSentAt
+            let inFlightActive = (_inFlightResizeSeq != 0) && (inFlightElapsed < Self.inFlightAckTimeoutSec)
+            let cadenceReady = elapsedSinceSend >= Self.activeResizeMinIntervalSec
+
+            if quantizedChanged && !inFlightActive && cadenceReady {
+                // Leading edge / ready cadence tick: send immediately
+                _resizeCadenceWorkItem?.cancel()
+                _resizeCadenceWorkItem = nil
+                _lastRequestedSizePt = (sendW, sendH)
+                if resolvedScale > 0 { _lastRequestedScale = resolvedScale }
+                _lastResizeSentAt = now
+                _resizeSeq &+= 1
+                let seq = _resizeSeq
+                _inFlightResizeSeq = seq
+                _inFlightResizeSentAt = now
+                dispatchPayload = (targetEpoch, sendW, sendH, seq, scaleChanged)
+            } else if quantizedChanged && _resizeCadenceWorkItem == nil {
+                // Defer to the next eligible cadence/ack tick (never drop intermediate drags!)
+                let waitForCadence = max(0.0, Self.activeResizeMinIntervalSec - elapsedSinceSend)
+                let waitForAck = inFlightActive ? max(0.0, Self.inFlightAckTimeoutSec - inFlightElapsed) : 0.0
+                let delay = max(0.004, max(waitForCadence, waitForAck))
+                let item = DispatchWorkItem { [weak self] in
+                    self?.flushDeferredResizeOnLifecycleQueue(expectedEpoch: targetEpoch, settleExact: false)
+                }
+                _resizeCadenceWorkItem = item
+                scheduleCadence = (delay, item)
+            }
+
+            // Always refresh trailing settle timer so exact 1pt dimensions land cleanly after drag stops
+            if _lastRequestedSizePt.0 != exactW || _lastRequestedSizePt.1 != exactH || scaleChanged {
+                _resizeSettleWorkItem?.cancel()
+                let settleItem = DispatchWorkItem { [weak self] in
+                    self?.flushDeferredResizeOnLifecycleQueue(expectedEpoch: targetEpoch, settleExact: true)
+                }
+                _resizeSettleWorkItem = settleItem
+                scheduleSettle = (Self.settleDelaySec, settleItem)
+            }
+        }
         stateLock.unlock()
 
-        guard let data = Self.encodeCommand(["type": "resize", "width": w, "height": h]) else { return }
+        if let p = dispatchPayload {
+            dispatchResizeCommand(
+                epoch: p.epoch,
+                widthPt: p.w,
+                heightPt: p.h,
+                seq: p.seq,
+                forceInvalidate: p.forceInvalidate
+            )
+        }
+        if let c = scheduleCadence {
+            lifecycleQueue.asyncAfter(deadline: .now() + c.delay, execute: c.item)
+        }
+        if let s = scheduleSettle {
+            lifecycleQueue.asyncAfter(deadline: .now() + s.delay, execute: s.item)
+        }
+    }
+
+    private func dispatchResizeCommand(
+        epoch: UInt64,
+        widthPt: Int,
+        heightPt: Int,
+        seq: UInt64,
+        forceInvalidate: Bool
+    ) {
+        var payload: [String: Any] = [
+            "type": "resize",
+            "width": widthPt,
+            "height": heightPt,
+            "seq": seq
+        ]
+        if forceInvalidate {
+            payload["forceInvalidate"] = true
+        }
+        guard let data = Self.encodeCommand(payload) else { return }
         lifecycleQueue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
-            let run = (self._currentEpoch == targetEpoch && self._isRunning) ? self._activeRun : nil
+            let run = (self._currentEpoch == epoch && self._isRunning) ? self._activeRun : nil
             self.stateLock.unlock()
             run?.enqueueCommand(data, coalesceKey: .resize, isCritical: false)
         }
     }
 
+    /// Invoked on `lifecycleQueue` when Chromium finishes painting a resized surface.
+    private func handleResizeAckOnLifecycleQueue(run: HelperRun, ackSeq: UInt64) {
+        var flushNow = false
+        var scheduleCadence: (delay: TimeInterval, item: DispatchWorkItem)? = nil
+
+        stateLock.lock()
+        guard _currentEpoch == run.epoch && _isRunning else {
+            stateLock.unlock()
+            return
+        }
+        if ackSeq == 0 || ackSeq >= _inFlightResizeSeq {
+            _inFlightResizeSeq = 0
+            _inFlightResizeSentAt = 0
+        }
+        let scaleChanged = _desiredScale > 0 && _lastRequestedScale > 0 && abs(_desiredScale - _lastRequestedScale) >= 0.05
+        let desiredQ = (
+            Self.quantizeDragDimension(_desiredSizePt.0, minVal: Self.minViewportWidthPt, maxVal: Self.maxViewportWidthPt),
+            Self.quantizeDragDimension(_desiredSizePt.1, minVal: Self.minViewportHeightPt, maxVal: Self.maxViewportHeightPt)
+        )
+        let needsUpdate = (_desiredSizePt.0 >= Self.minViewportWidthPt && _desiredSizePt.1 >= Self.minViewportHeightPt) &&
+            (desiredQ.0 != _lastRequestedSizePt.0 || desiredQ.1 != _lastRequestedSizePt.1 || scaleChanged)
+
+        if needsUpdate && _inFlightResizeSeq == 0 {
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - _lastResizeSentAt
+            _resizeCadenceWorkItem?.cancel()
+            _resizeCadenceWorkItem = nil
+            if elapsed >= Self.activeResizeMinIntervalSec {
+                flushNow = true
+            } else {
+                let targetEpoch = _currentEpoch
+                let delay = max(0.004, Self.activeResizeMinIntervalSec - elapsed)
+                let item = DispatchWorkItem { [weak self] in
+                    self?.flushDeferredResizeOnLifecycleQueue(expectedEpoch: targetEpoch, settleExact: false)
+                }
+                _resizeCadenceWorkItem = item
+                scheduleCadence = (delay, item)
+            }
+        }
+        stateLock.unlock()
+
+        if flushNow {
+            flushDeferredResizeOnLifecycleQueue(expectedEpoch: run.epoch, settleExact: false)
+        } else if let c = scheduleCadence {
+            lifecycleQueue.asyncAfter(deadline: .now() + c.delay, execute: c.item)
+        }
+    }
+
+    /// Flushes a deferred cadence or exact-settle resize directly on `lifecycleQueue`.
+    private func flushDeferredResizeOnLifecycleQueue(expectedEpoch: UInt64, settleExact: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        var runToUse: HelperRun?
+        var sendW = 0
+        var sendH = 0
+        var seq: UInt64 = 0
+        var forceInvalidate = false
+        var reschedule: (delay: TimeInterval, item: DispatchWorkItem)? = nil
+
+        stateLock.lock()
+        guard _currentEpoch == expectedEpoch && _isRunning else {
+            stateLock.unlock()
+            return
+        }
+        if settleExact {
+            _resizeSettleWorkItem = nil
+        } else {
+            _resizeCadenceWorkItem = nil
+        }
+
+        let exactW = _desiredSizePt.0
+        let exactH = _desiredSizePt.1
+        guard exactW >= Self.minViewportWidthPt && exactH >= Self.minViewportHeightPt else {
+            stateLock.unlock()
+            return
+        }
+
+        let scaleChanged = _desiredScale > 0 && _lastRequestedScale > 0 && abs(_desiredScale - _lastRequestedScale) >= 0.05
+        let targetW = settleExact ? exactW : Self.quantizeDragDimension(exactW, minVal: Self.minViewportWidthPt, maxVal: Self.maxViewportWidthPt)
+        let targetH = settleExact ? exactH : Self.quantizeDragDimension(exactH, minVal: Self.minViewportHeightPt, maxVal: Self.maxViewportHeightPt)
+
+        guard targetW != _lastRequestedSizePt.0 || targetH != _lastRequestedSizePt.1 || scaleChanged else {
+            stateLock.unlock()
+            return
+        }
+
+        // For non-settle ticks, honor in-flight ack gate (up to safety ceiling)
+        if !settleExact {
+            let inFlightActive = (_inFlightResizeSeq != 0) && ((now - _inFlightResizeSentAt) < Self.inFlightAckTimeoutSec)
+            let elapsed = now - _lastResizeSentAt
+            if inFlightActive || elapsed < Self.activeResizeMinIntervalSec {
+                let waitAck = inFlightActive ? max(0.0, Self.inFlightAckTimeoutSec - (now - _inFlightResizeSentAt)) : 0.0
+                let waitCadence = max(0.0, Self.activeResizeMinIntervalSec - elapsed)
+                let delay = max(0.004, max(waitAck, waitCadence))
+                let item = DispatchWorkItem { [weak self] in
+                    self?.flushDeferredResizeOnLifecycleQueue(expectedEpoch: expectedEpoch, settleExact: false)
+                }
+                _resizeCadenceWorkItem = item
+                reschedule = (delay, item)
+                stateLock.unlock()
+                if let r = reschedule {
+                    lifecycleQueue.asyncAfter(deadline: .now() + r.delay, execute: r.item)
+                }
+                return
+            }
+        }
+
+        _lastRequestedSizePt = (targetW, targetH)
+        if _desiredScale > 0 { _lastRequestedScale = _desiredScale }
+        _lastResizeSentAt = now
+        _resizeSeq &+= 1
+        seq = _resizeSeq
+        _inFlightResizeSeq = seq
+        _inFlightResizeSentAt = now
+        sendW = targetW
+        sendH = targetH
+        forceInvalidate = scaleChanged
+        runToUse = _activeRun
+        if settleExact {
+            _resizeCadenceWorkItem?.cancel()
+            _resizeCadenceWorkItem = nil
+        }
+        stateLock.unlock()
+
+        guard let run = runToUse else { return }
+        var payload: [String: Any] = [
+            "type": "resize",
+            "width": sendW,
+            "height": sendH,
+            "seq": seq
+        ]
+        if forceInvalidate {
+            payload["forceInvalidate"] = true
+        }
+        if let data = Self.encodeCommand(payload) {
+            run.enqueueCommand(data, coalesceKey: .resize, isCritical: false)
+        }
+    }
+
     // MARK: - Input Forwarding
 
-    func sendMouseMove(xPt: Double, yPt: Double) {
+    func sendMouseMove(
+        xPt: Double,
+        yPt: Double,
+        modifiers: [String] = [],
+        movementX: Double? = nil,
+        movementY: Double? = nil
+    ) {
         guard xPt.isFinite, yPt.isFinite else { return }
-        enqueueCommandForCurrentRun(["type": "mouseMove", "x": xPt, "y": yPt], coalesceKey: .mouseMove)
+        var cmd: [String: Any] = ["type": "mouseMove", "x": xPt, "y": yPt]
+        if !modifiers.isEmpty {
+            cmd["modifiers"] = modifiers
+        }
+        if let dx = movementX, dx.isFinite {
+            cmd["movementX"] = dx
+        }
+        if let dy = movementY, dy.isFinite {
+            cmd["movementY"] = dy
+        }
+        enqueueCommandForCurrentRun(cmd, coalesceKey: .mouseMove)
     }
 
-    func sendMouseDown(xPt: Double, yPt: Double, clickCount: Int = 1) {
+    func sendMouseDown(
+        xPt: Double,
+        yPt: Double,
+        clickCount: Int = 1,
+        button: String = "left",
+        modifiers: [String] = []
+    ) {
         guard xPt.isFinite, yPt.isFinite else { return }
-        enqueueCommandForCurrentRun(["type": "mouseDown", "x": xPt, "y": yPt, "clickCount": clickCount], coalesceKey: .none)
+        var cmd: [String: Any] = [
+            "type": "mouseDown",
+            "x": xPt,
+            "y": yPt,
+            "button": button,
+            "clickCount": clickCount
+        ]
+        if !modifiers.isEmpty {
+            cmd["modifiers"] = modifiers
+        }
+        enqueueCommandForCurrentRun(cmd, coalesceKey: .none)
     }
 
-    func sendMouseUp(xPt: Double, yPt: Double, clickCount: Int = 1) {
+    func sendMouseUp(
+        xPt: Double,
+        yPt: Double,
+        clickCount: Int = 1,
+        button: String = "left",
+        modifiers: [String] = []
+    ) {
         guard xPt.isFinite, yPt.isFinite else { return }
-        enqueueCommandForCurrentRun(["type": "mouseUp", "x": xPt, "y": yPt, "clickCount": clickCount], coalesceKey: .none)
+        var cmd: [String: Any] = [
+            "type": "mouseUp",
+            "x": xPt,
+            "y": yPt,
+            "button": button,
+            "clickCount": clickCount
+        ]
+        if !modifiers.isEmpty {
+            cmd["modifiers"] = modifiers
+        }
+        enqueueCommandForCurrentRun(cmd, coalesceKey: .none)
     }
 
-    func sendMouseEvent(type: String, xPt: Double, yPt: Double, clickCount: Int = 1) {
+    func sendMouseEvent(
+        type: String,
+        xPt: Double,
+        yPt: Double,
+        clickCount: Int = 1,
+        button: String = "left",
+        modifiers: [String] = []
+    ) {
         switch type {
         case "mouseMove":
-            sendMouseMove(xPt: xPt, yPt: yPt)
+            sendMouseMove(xPt: xPt, yPt: yPt, modifiers: modifiers)
         case "mouseDown":
-            sendMouseDown(xPt: xPt, yPt: yPt, clickCount: clickCount)
+            sendMouseDown(xPt: xPt, yPt: yPt, clickCount: clickCount, button: button, modifiers: modifiers)
         case "mouseUp":
-            sendMouseUp(xPt: xPt, yPt: yPt, clickCount: clickCount)
+            sendMouseUp(xPt: xPt, yPt: yPt, clickCount: clickCount, button: button, modifiers: modifiers)
         default:
             break
         }
     }
 
-    func sendMouseWheel(xPt: Double, yPt: Double, deltaX: Double, deltaY: Double) {
+    func sendMouseWheel(
+        xPt: Double,
+        yPt: Double,
+        deltaX: Double,
+        deltaY: Double,
+        modifiers: [String] = []
+    ) {
         guard xPt.isFinite, yPt.isFinite, deltaX.isFinite, deltaY.isFinite else { return }
-        enqueueCommandForCurrentRun(
-            ["type": "mouseWheel", "x": xPt, "y": yPt, "deltaX": deltaX, "deltaY": deltaY],
-            coalesceKey: .scroll
-        )
+        var cmd: [String: Any] = [
+            "type": "mouseWheel",
+            "x": xPt,
+            "y": yPt,
+            "deltaX": deltaX,
+            "deltaY": deltaY
+        ]
+        if !modifiers.isEmpty {
+            cmd["modifiers"] = modifiers
+        }
+        enqueueCommandForCurrentRun(cmd, coalesceKey: .scroll)
     }
 
-    func sendScrollEvent(xPt: Double, yPt: Double, deltaX: Double, deltaY: Double) {
-        sendMouseWheel(xPt: xPt, yPt: yPt, deltaX: deltaX, deltaY: deltaY)
+    func sendScrollEvent(xPt: Double, yPt: Double, deltaX: Double, deltaY: Double, modifiers: [String] = []) {
+        sendMouseWheel(xPt: xPt, yPt: yPt, deltaX: deltaX, deltaY: deltaY, modifiers: modifiers)
     }
 
     /// Forwards a keyboard event (`"keyDown"`, `"char"`, or `"keyUp"`) to the focused offscreen Chromium page.

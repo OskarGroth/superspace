@@ -546,6 +546,31 @@ public final class WorkspaceController {
             }
             state.markDirty()
 
+        case .toggleActivityGroup(let groupId):
+            if state.expandedActivityGroupIds.contains(groupId) {
+                state.expandedActivityGroupIds.remove(groupId)
+            } else {
+                state.expandedActivityGroupIds.insert(groupId)
+            }
+            state.markDirty()
+
+        case .toggleLiveThoughtPreview:
+            state.liveThoughtExpanded.toggle()
+            state.markDirty()
+
+        case .toggleChecklistExpanded:
+            state.checklistExpanded.toggle()
+            state.markDirty()
+
+        case .revertCheckpoint(let turn):
+            if let client, let sid = activeSessionId, !sid.isEmpty {
+                client.revertCheckpoint(sessionId: sid, turn: turn)
+            } else {
+                state.composerStatusNote = "Reverting turn \(turn) requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
         case .toggleVoice:
             hostDelegate?.toggleVoiceRecording()
 
@@ -772,7 +797,21 @@ public final class WorkspaceController {
             state.activeSessionCwd = payload.session.cwd
             state.entries = payload.entries
             state.toolOutputsById = payload.toolOutputsById
+            state.toolErrorsById.removeAll()
+            state.toolPatchStatsById.removeAll()
+            state.toolAgentIdsById.removeAll()
             state.expandedToolIds.removeAll()
+            state.expandedActivityGroupIds.removeAll()
+            state.turnCheckpoints.removeAll()
+            state.liveFocus = nil
+            state.liveThoughtPreview = nil
+            state.liveThinking = false
+            state.liveTurnStartedAt = nil
+            state.livePhaseStartedAt = nil
+            state.liveActiveTools.removeAll()
+            state.liveQueuedMessages.removeAll()
+            state.liveThoughtExpanded = false
+            state.checklistExpanded = false
             state.pendingRequests.removeAll()
             state.livePartialText = nil
             state.livePhase = "idle"

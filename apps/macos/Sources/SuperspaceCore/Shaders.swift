@@ -83,6 +83,7 @@ struct UIVertexOut {
     float2 localPos;        // pixel offset relative to rect center
     float2 screenUV;        // [0..1] into framebuffer & blurTex
     float2 pixelPos;        // pixel coordinates (top-left origin)
+    float2 invRes;          // 1.0 / resolution (exact pixel-to-UV conversion)
     float4 rect;
     float4 clipRect;
     float4 fillColor;
@@ -219,6 +220,63 @@ inline float sdSquircle(float2 p, float2 halfSize, float radius) {
     float outside = cornerDist - r;
     float inside = min(max(raw.x, raw.y), 0.0);
     return (q.x > 0.0 && q.y > 0.0) ? outside : (length(max(raw, 0.0)) + inside);
+}
+
+// Exact 100% analytical squircle / rounded-rect SDF returning float3(dist, normal.x, normal.y).
+// Zero dfdx/dfdy 2x2 quad stair-stepping; C1-continuous outward normal across flat edges and corners.
+inline float3 sdSquircleWithNormal(float2 p, float2 halfSize, float radius) {
+    float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    float2 ap = abs(p);
+    float minH = min(halfSize.x, halfSize.y);
+    float r = clamp(radius, 0.0, minH);
+
+    if (r < 0.25) {
+        float2 raw = ap - halfSize;
+        float2 outsideVec = max(raw, 0.0);
+        float outsideLen = length(outsideVec);
+        float inside = min(max(raw.x, raw.y), 0.0);
+        float dist = outsideLen + inside;
+        float2 n;
+        if (outsideLen > 1e-5) {
+            n = (outsideVec / outsideLen) * s;
+        } else {
+            float k = smoothstep(-1.5, 1.5, raw.x - raw.y);
+            n = normalize(mix(float2(0.0, s.y), float2(s.x, 0.0), k));
+        }
+        return float3(dist, n.x, n.y);
+    }
+
+    float2 inner = max(halfSize - float2(r), float2(0.0));
+    float2 q = ap - inner;
+
+    if (q.x > 0.0 && q.y > 0.0) {
+        float pillFactor = smoothstep(minH * 0.65, minH * 0.98, r);
+        float nExp = mix(3.6, 2.0, pillFactor);
+        float qx = max(q.x, 1e-5);
+        float qy = max(q.y, 1e-5);
+        // Scale-invariant Lp norm & exact analytical gradient (zero fp32 overflow for any radius)
+        float qScale = max(qx, qy);
+        float2 qn = float2(qx, qy) / qScale;
+        float cornerDist = qScale * pow(pow(qn.x, nExp) + pow(qn.y, nExp), 1.0 / nExp);
+        float dist = cornerDist - r;
+        float2 grad = float2(pow(qn.x, nExp - 1.0), pow(qn.y, nExp - 1.0));
+        float gLen = max(length(grad), 1e-6);
+        float2 n = (grad / gLen) * s;
+        return float3(dist, n.x, n.y);
+    }
+
+    float2 raw = ap - halfSize;
+    float dist = max(raw.x, raw.y);
+    float2 n;
+    if (q.x <= 0.0 && q.y > 0.0) {
+        n = float2(0.0, s.y);
+    } else if (q.y <= 0.0 && q.x > 0.0) {
+        n = float2(s.x, 0.0);
+    } else {
+        float k = smoothstep(-2.0, 2.0, raw.x - raw.y);
+        n = normalize(mix(float2(0.0, s.y), float2(s.x, 0.0), k));
+    }
+    return float3(dist, n.x, n.y);
 }
 
 inline float ignDither(float2 pixelPos) {
@@ -931,7 +989,8 @@ vertex UIVertexOut uiSurfaceVertex(
     UIVertexOut out;
     out.position = float4(ndc, 0.0, 1.0);
     out.pixelPos = px;
-    out.screenUV = px / max(resolution, float2(1.0));
+    out.invRes = 1.0 / max(resolution, float2(1.0));
+    out.screenUV = px * out.invRes;
     out.localPos = px - (inst.rect.xy + inst.rect.zw * 0.5);
     out.rect = inst.rect;
     out.clipRect = inst.clipRect;
@@ -944,7 +1003,8 @@ vertex UIVertexOut uiSurfaceVertex(
 
 fragment float4 uiSurfaceFragment(
     UIVertexOut in [[stage_in]],
-    texture2d<float> blurTex [[texture(0)]]
+    texture2d<float> blurTex [[texture(0)]],
+    texture2d<float> sceneTex [[texture(1)]]
 ) {
     if (in.clipRect.z > 0.0 && in.clipRect.w > 0.0) {
         if (in.pixelPos.x < in.clipRect.x || in.pixelPos.x > in.clipRect.x + in.clipRect.z ||
@@ -1039,7 +1099,7 @@ fragment float4 uiSurfaceFragment(
 
     // Mode 3: Soft Gaussian elevation shadow (reaches 0.0 smoothly well before quad boundary)
     if (mode == 3) {
-        float spread = max(borderW, 14.0);
+        float spread = max(borderW, 4.0);
         float dist = max(d, 0.0);
         float t = dist / spread;
         // Compactly supported smooth Gaussian-like kernel (exact 0 at dist >= 2.2 * spread)
@@ -1182,75 +1242,104 @@ fragment float4 uiSurfaceFragment(
         return float4(clamp(finalCol, 0.0, 1.0), orbAlpha * outerMask * opacity);
     }
 
-    // Mode 1: True Apple Liquid Glass Optical Shader (crystalline edge-lensing + directional specular rim)
+    // Mode 1: True Optical Apple Liquid Glass (iOS 26 / macOS Tahoe + glassen/orb.h physical optics)
+    // Exact analytical SDF outward normal, convex inward lens refraction of full-res `sceneTex` with
+    // tangential RGB chromatic dispersion around the curved lip, airy lightly-frosted interior,
+    // subtle perpendicular optical rim depth, and razor-thin diagonal corner specular catchlights (ZERO emboss!).
     if (mode == 1) {
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
         float lightMode = in.params1.x;
         float glassStrength = clamp(in.params1.y, 0.0, 1.0);
 
-        // True Liquid Glass edge lensing: bends background pixels around the curved squircle rim
+        float3 sdfN = sdSquircleWithNormal(in.localPos, halfSize, radius);
+        float2 normal = sdfN.yz;
+        float depth = max(-sdfN.x, 0.0);
+
+        // Convex lens bezel slope (glassen/orb.h): peaks sharply at 1.0 at outer lip, drops smoothly to 0.0 across flat center
         float minHalf = max(min(halfSize.x, halfSize.y), 1.0);
-        float edgeDist = clamp(-d / minHalf, 0.0, 1.0);
-        float edgeLens = pow(1.0 - smoothstep(0.0, 0.34, edgeDist), 2.15);
-        float2 normDir = in.localPos / max(length(in.localPos), 1e-4);
-        float2 refractOffset = normDir * edgeLens * 0.0048 * glassStrength;
+        float bezelW = clamp(minHalf * 0.42, 8.0, 26.0);
+        float t = clamp(depth / bezelW, 0.0, 1.0);
+        float profile = 1.0 - sqrt(max(0.0, t * (2.0 - t)));
 
-        // Sample 4-pass Dual-Kawase blurred scene with subtle chromatic optical dispersion at curved rim
-        float2 uv0 = clamp(in.screenUV + refractOffset, float2(0.001), float2(0.999));
-        float3 blurred;
-        blurred.r = blurTex.sample(s, clamp(in.screenUV + refractOffset * 1.18, float2(0.001), float2(0.999))).r;
-        blurred.g = blurTex.sample(s, uv0).g;
-        blurred.b = blurTex.sample(s, clamp(in.screenUV + refractOffset * 0.82, float2(0.001), float2(0.999))).b;
+        // Inward optical pull along true SDF normal (convex lens bends background into curved glass rim)
+        float2 pixelToUV = in.invRes;
+        float bendPx = mix(10.0, 20.0, glassStrength) * profile;
+        float2 refractUV = clamp(in.screenUV - normal * bendPx * pixelToUV, float2(0.001), float2(0.999));
 
-        float2 micro = float2(0.0018, 0.0030);
-        float3 softAvg = (
-            blurred * 2.0 +
-            blurTex.sample(s, clamp(uv0 + float2( micro.x,  micro.y), float2(0.001), float2(0.999))).rgb +
-            blurTex.sample(s, clamp(uv0 + float2(-micro.x,  micro.y), float2(0.001), float2(0.999))).rgb +
-            blurTex.sample(s, clamp(uv0 + float2( micro.x, -micro.y), float2(0.001), float2(0.999))).rgb +
-            blurTex.sample(s, clamp(uv0 + float2(-micro.x, -micro.y), float2(0.001), float2(0.999))).rgb
-        ) / 6.0;
+        // Tangential RGB chromatic dispersion along the curved glass lip
+        float2 tang = float2(normal.y, -normal.x);
+        float fringePx = 2.4 * profile * glassStrength;
+        float2 uvR = clamp(refractUV + tang * fringePx * pixelToUV, float2(0.001), float2(0.999));
+        float2 uvB = clamp(refractUV - tang * fringePx * pixelToUV, float2(0.001), float2(0.999));
 
-        float3 sqAvg = softAvg * softAvg;
-        float linLum = dot(sqAvg, float3(0.2126, 0.7152, 0.0722));
-        float rawLum = sqrt(max(linLum, 0.0));
-        float3 saturated = clamp(mix(float3(rawLum), softAvg, 1.18), 0.0, 1.0);
+        float3 sharpRefracted;
+        sharpRefracted.r = sceneTex.sample(s, uvR).r;
+        sharpRefracted.g = sceneTex.sample(s, refractUV).g;
+        sharpRefracted.b = sceneTex.sample(s, uvB).b;
 
-        // Dark Obsidian Liquid Glass: pure achromatic smoked crystal (zero muddy navy tint!)
-        float darkMaxLum = 0.25;
-        float darkTargetLum = darkMaxLum * (1.0 - exp(-rawLum * 2.1)) + 0.068;
-        float lumScale = darkTargetLum / max(rawLum, 0.06);
-        float3 darkClamped = saturated * min(lumScale, 1.0);
-        float whiteSuppression = smoothstep(0.36, 0.92, rawLum);
-        float3 darkGlassBase = mix(darkClamped, in.fillColor.rgb, mix(0.22, 0.44, whiteSuppression));
-        // Clean neutral crystal lift over deep obsidian void so elevated glass floats visibly
-        float blackLift = (1.0 - smoothstep(0.0, 0.16, rawLum)) * 0.048;
-        darkGlassBase += float3(0.96, 0.96, 0.98) * blackLift;
+        float3 blurSample = blurTex.sample(s, refractUV).rgb;
 
-        // Nordic Daylight Liquid Glass: bright airy frosted crystal (iOS 26 / visionOS look)
-        float3 lightTint = float3(0.965, 0.967, 0.972);
-        float darkSuppression = 1.0 - smoothstep(0.04, 0.62, rawLum);
-        float3 lightGlassBase = mix(saturated * 0.38 + lightTint * 0.62, lightTint, mix(0.32, 0.56, darkSuppression));
+        // Crisp refracted `sceneTex` dominates the curved optical lip; slim pills stay ultra-clear
+        // while larger text-bearing cards/modals softly frost their flat interior for effortless legibility.
+        float largeCardFrost = smoothstep(48.0, 96.0, minHalf);
+        float centerSharp = mix(mix(0.26, 0.38, lightMode), mix(0.03, 0.08, lightMode), largeCardFrost);
+        float sharpWeight = clamp(centerSharp + profile * (0.90 - centerSharp), 0.0, 0.90);
+        float3 opticalBg = mix(blurSample, sharpRefracted, sharpWeight);
+
+        float3 sqBg = opticalBg * opticalBg;
+        float rawLum = sqrt(max(dot(sqBg, float3(0.2126, 0.7152, 0.0722)), 0.0));
+        float3 vibrant = clamp(mix(float3(rawLum), opticalBg, mix(1.12, 1.24, profile)), 0.0, 1.0);
+
+        // Dark Obsidian Liquid Glass: clear smoked crystal with luminance clamping ONLY over stark white content
+        float darkMaxLum = 0.28;
+        float darkTargetLum = darkMaxLum * (1.0 - exp(-rawLum * 2.2)) + 0.045;
+        float lumScale = darkTargetLum / max(rawLum, 0.05);
+        float3 darkClamped = vibrant * min(lumScale, 1.0);
+        float whiteVeil = smoothstep(0.42, 0.94, rawLum);
+        float darkTintAmt = clamp(in.fillColor.a, 0.25, 1.0) * mix(0.24, 0.64, whiteVeil) * (1.0 - profile * 0.36);
+        float3 darkGlassBase = mix(darkClamped, in.fillColor.rgb, darkTintAmt);
+        float blackLift = (1.0 - smoothstep(0.0, 0.14, rawLum)) * 0.036;
+        darkGlassBase += float3(0.95, 0.96, 0.98) * blackLift;
+
+        // Nordic Daylight Liquid Glass: ultra-clear airy Apple crystal (~18-22% veil, zero opaque white paint!)
+        float3 lightTint = in.fillColor.rgb;
+        float darkBehind = 1.0 - smoothstep(0.08, 0.62, rawLum);
+        float baseLightVeil = clamp(in.fillColor.a, 0.14, 0.24);
+        float lightTintAmt = mix(baseLightVeil, 0.44, darkBehind) * (1.0 - profile * 0.40);
+        float3 lightGlassBase = mix(vibrant, lightTint, lightTintAmt);
 
         float3 col = mix(darkGlassBase, lightGlassBase, lightMode);
 
-        // Directional Liquid Glass specular light catching top-left & bottom-right bevel curves
-        float2 glassLightDir = normalize(float2(-0.62, -0.78));
-        float diagCatch = pow(abs(dot(normDir, glassLightDir)), 1.65);
-        float topSheen = smoothstep(halfSize.y * 0.35, -halfSize.y, in.localPos.y) * mix(0.038, 0.065, lightMode);
-        col += float3(1.0) * topSheen * glassStrength;
-        col += float3(1.0) * edgeLens * (0.045 + diagCatch * 0.11) * glassStrength;
+        // Authentic glassen / Apple Liquid Glass razor-thin diagonal corner specular catchlights (ZERO emboss!)
+        float2 keyDir = normalize(float2(-0.68, -0.73));
+        float2 perpDir = float2(keyDir.y, -keyDir.x);
+        float2 posDir = in.localPos / max(length(in.localPos), 1e-4);
+        float keySide = smoothstep(-0.35, 0.55, dot(posDir, keyDir));
+        float oppSide = smoothstep(-0.35, 0.55, dot(posDir, -keyDir));
+        float cornerFocus = mix(0.28, 1.0, smoothstep(0.0, 0.85, 2.0 * abs(normal.x * normal.y)));
 
-        // Gossamer directional specular rim (bright crisp catchlight on curved edges, melting gently along sides — zero GTK wireframe!)
-        if (borderW > 0.0) {
-            float rimWidth = max(borderW, 0.75);
-            float borderMask = 1.0 - smoothstep(0.0, aa, abs(d + rimWidth * 0.5) - rimWidth * 0.5);
-            float topFactor = smoothstep(halfSize.y, -halfSize.y, in.localPos.y);
-            float rimEnvelope = mix(0.38, 1.15, clamp(diagCatch * 0.65 + topFactor * 0.45, 0.0, 1.0));
-            float3 rimCol = mix(in.borderColor.rgb, float3(1.0), 0.72);
-            float rimAlpha = clamp(in.borderColor.a * rimEnvelope, 0.0, 1.0);
-            col = mix(col, rimCol, borderMask * rimAlpha);
-        }
+        float specPrimary = pow(max(dot(normal, keyDir), 0.0), 2.4) * mix(keySide, 1.0, cornerFocus * 0.5) * cornerFocus;
+        float specOpposite = pow(max(dot(normal, -keyDir), 0.0), 2.8) * 0.78 * mix(oppSide, 1.0, cornerFocus * 0.5) * cornerFocus;
+        float diagSpec = specPrimary + specOpposite;
+
+        // Strict ~1.25px outer caustic band hugging depth in [0 .. 2.2px] Retina
+        float rimBand = pow(1.0 - smoothstep(0.0, 2.2, depth), 1.35);
+
+        // Ultra-subtle perpendicular optical refraction depth (glassen bevel) for real glass rim density
+        float perpAlign = pow(abs(dot(normal, perpDir)), 2.2);
+        float darkRimDepth = mix(0.075, 0.055, lightMode) * perpAlign * (0.35 * profile + 0.65 * rimBand) * glassStrength;
+        col *= (1.0 - darkRimDepth);
+
+        // Razor-thin specular caustic + ultra-delicate whisper definition edge (zero wireframe border!)
+        float borderAlpha = (borderW > 0.0) ? clamp(in.borderColor.a, 0.0, 1.0) : 0.0;
+        float whisperEdge = (borderW > 0.0) ? mix(0.085, 0.065, lightMode) : 0.0;
+        float specWeight = (diagSpec * borderAlpha + whisperEdge) * rimBand * glassStrength;
+        float3 causticCol = mix(in.borderColor.rgb, float3(1.0), 0.88);
+        col = mix(col, causticCol, clamp(specWeight, 0.0, 0.96));
+
+        // Crisp 1px outer specular glint strictly at top-left & bottom-right catchlight peaks
+        float crispGlint = diagSpec * (1.0 - smoothstep(0.0, 1.35, depth)) * borderAlpha * mix(0.28, 0.32, lightMode) * glassStrength;
+        col += float3(1.0) * crispGlint;
 
         // Micro-dither eliminates 8-bit glass banding
         col += (ignDither(in.pixelPos) - 0.5) * (1.3 / 255.0);

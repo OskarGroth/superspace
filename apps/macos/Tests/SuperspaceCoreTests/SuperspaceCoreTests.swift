@@ -1730,4 +1730,315 @@ final class SuperspaceCoreTests: XCTestCase {
         let listed = NewSessionSheetState.listSafeSubdirectories(at: tmp.path)
         XCTAssertEqual(listed.map { ($0 as NSString).lastPathComponent }, ["alpha"])
     }
+
+    // MARK: - Chat Overhaul & Live Artifact Auto-Presentation
+
+    func testMultiBackendToolSummarizationAcrossAntigravityClaudeAndCodex() {
+        // 1. Antigravity (`agy acp`) schemas
+        let agyCmd = SuperspaceClient.summarizeToolUse(
+            name: "run_command",
+            input: ["CommandLine": "git status --short", "toolSummary": "Check repository status"]
+        )
+        XCTAssertEqual(agyCmd.verb, "Ran")
+        XCTAssertEqual(agyCmd.target, "Check repository status")
+        XCTAssertEqual(agyCmd.category, .command)
+        XCTAssertEqual(agyCmd.displayText, "Ran Check repository status")
+
+        let agyCmdFallback = SuperspaceClient.summarizeToolUse(
+            name: "run_command",
+            input: ["CommandLine": "swift test --filter SuperspaceCore"]
+        )
+        XCTAssertEqual(agyCmdFallback.verb, "Ran")
+        XCTAssertEqual(agyCmdFallback.target, "swift test --filter SuperspaceCore")
+        XCTAssertEqual(agyCmdFallback.category, .command)
+
+        let agyRead = SuperspaceClient.summarizeToolUse(
+            name: "read_file",
+            input: ["Path": "/Users/oskar/superspace/AGENTS.local.md", "StartLine": 1, "EndLine": 23]
+        )
+        XCTAssertEqual(agyRead.verb, "Analyzed")
+        XCTAssertEqual(agyRead.target, "AGENTS.local.md #L1-23")
+        XCTAssertEqual(agyRead.category, .read)
+
+        let agyPresent = SuperspaceClient.summarizeToolUse(
+            name: "present_artifact",
+            input: ["title": "Latency Comparison", "kind": "visual"]
+        )
+        XCTAssertEqual(agyPresent.verb, "Presented")
+        XCTAssertEqual(agyPresent.target, "Latency Comparison")
+        XCTAssertEqual(agyPresent.category, .mcp)
+
+        // 2. Claude Code schemas
+        let claudeBash = SuperspaceClient.summarizeToolUse(
+            name: "Bash",
+            input: ["description": "Run typecheck and lint", "command": "npm run typecheck && npm run lint"]
+        )
+        XCTAssertEqual(claudeBash.verb, "Ran")
+        XCTAssertEqual(claudeBash.target, "Run typecheck and lint")
+        XCTAssertEqual(claudeBash.category, .command)
+
+        let claudeRead = SuperspaceClient.summarizeToolUse(
+            name: "Read",
+            input: ["file_path": "/Users/oskar/superspace/apps/macos/Sources/SuperspaceCore/ChatView.swift"]
+        )
+        XCTAssertEqual(claudeRead.verb, "Analyzed")
+        XCTAssertEqual(claudeRead.target, "ChatView.swift")
+        XCTAssertEqual(claudeRead.category, .read)
+
+        let claudeEdit = SuperspaceClient.summarizeToolUse(
+            name: "Edit",
+            input: ["file_path": "/Users/oskar/superspace/server/main.ts"]
+        )
+        XCTAssertEqual(claudeEdit.verb, "Edited")
+        XCTAssertEqual(claudeEdit.target, "main.ts")
+        XCTAssertEqual(claudeEdit.category, .edit)
+
+        let claudeGrep = SuperspaceClient.summarizeToolUse(
+            name: "Grep",
+            input: ["pattern": "present_artifact"]
+        )
+        XCTAssertEqual(claudeGrep.verb, "Searched")
+        XCTAssertEqual(claudeGrep.target, "present_artifact")
+        XCTAssertEqual(claudeGrep.category, .search)
+
+        let claudeSub = SuperspaceClient.summarizeToolUse(
+            name: "Agent",
+            input: ["description": "Audit Metal render pipeline"]
+        )
+        XCTAssertEqual(claudeSub.verb, "Delegated")
+        XCTAssertEqual(claudeSub.target, "Audit Metal render pipeline")
+        XCTAssertEqual(claudeSub.category, .subagent)
+
+        // 3. Codex schemas (`cmd`, `changes`)
+        let codexShell = SuperspaceClient.summarizeToolUse(
+            name: "shell",
+            input: ["cmd": "git diff --stat"]
+        )
+        XCTAssertEqual(codexShell.verb, "Ran")
+        XCTAssertEqual(codexShell.target, "git diff --stat")
+        XCTAssertEqual(codexShell.category, .command)
+
+        let codexPatch = SuperspaceClient.summarizeToolUse(
+            name: "apply_patch",
+            input: [
+                "changes": [
+                    ["path": "apps/macos/Sources/SuperspaceCore/ChatView.swift"],
+                    ["path": "apps/macos/Sources/SuperspaceCore/ChatVirtualizer.swift"],
+                    ["path": "apps/macos/Sources/SuperspaceCore/WorkspaceState.swift"]
+                ]
+            ]
+        )
+        XCTAssertEqual(codexPatch.verb, "Edited")
+        XCTAssertEqual(codexPatch.target, "ChatView.swift (+2)")
+        XCTAssertEqual(codexPatch.category, .edit)
+    }
+
+    func testChatVirtualizerCollapsesActivityGroupsAndUpdatesHeightOnExpandCollapse() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to instantiate CoreTextAtlas")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virtualizer = ChatVirtualizer()
+
+        let entries: [ChatEntry] = [
+            ChatEntry(id: "u-1", kind: "user", text: "Check the architecture docs and run status.", toolName: nil, isError: false),
+            ChatEntry(id: "th-1", kind: "thinking", text: "Inspecting local workspace rules before running git status.", toolName: nil, isError: false),
+            ChatEntry(
+                id: "t-1", kind: "tool", text: "Analyzed AGENTS.md",
+                toolName: "read_file", isError: false, toolUseId: "tu-1",
+                toolVerb: "Analyzed", toolTarget: "AGENTS.md #L1-40", toolCategory: .read
+            ),
+            ChatEntry(
+                id: "t-2", kind: "tool", text: "Analyzed ChatView.swift",
+                toolName: "read_file", isError: false, toolUseId: "tu-2",
+                toolVerb: "Analyzed", toolTarget: "ChatView.swift", toolCategory: .read
+            ),
+            ChatEntry(
+                id: "t-3", kind: "tool", text: "Ran Check repository status",
+                toolName: "run_command", isError: false, toolUseId: "tu-3",
+                toolVerb: "Ran", toolTarget: "Check repository status", toolCategory: .command
+            ),
+            ChatEntry(
+                id: "a-1", kind: "assistant",
+                text: "All clean:\n- Top bullet\n  - Nested bullet referencing [ChatView.swift](file:///Users/oskar/superspace/ChatView.swift)",
+                toolName: nil, isError: false, ts: "2026-12-11T18:00:00Z"
+            )
+        ]
+        let outputs: [String: String] = [
+            "tu-3": "M apps/macos/Sources/SuperspaceCore/Views/ChatView.swift\nM apps/macos/Sources/SuperspaceCore/ChatVirtualizer.swift"
+        ]
+
+        // 1. Collapsed by default: all 4 contiguous thinking/tool entries collapse into ONE `.activityGroup` block
+        virtualizer.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            toolOutputsById: outputs,
+            sessionId: "sess-group-test"
+        )
+        let collapsedBlocks = virtualizer.blocks
+        let groups = collapsedBlocks.filter {
+            if case .activityGroup = $0.kind { return true }
+            return false
+        }
+        XCTAssertEqual(groups.count, 1, "Contiguous thinking + tool entries must collapse into a single .activityGroup")
+        guard let groupBlk = groups.first,
+              case .activityGroup(let groupId, let summaryTitle, let items, let isExpanded, let hasError) = groupBlk.kind else {
+            XCTFail("Expected .activityGroup block")
+            return
+        }
+        XCTAssertEqual(groupId, "group-th-1")
+        XCTAssertEqual(summaryTitle, "Thought · Explored 2 files, ran 1 command")
+        XCTAssertEqual(items.count, 4)
+        XCTAssertFalse(isExpanded)
+        XCTAssertFalse(hasError)
+        let collapsedHeight = virtualizer.totalContentHeight
+
+        // Verify nested bullet depth & local file link detection
+        let bulletBlocks = collapsedBlocks.compactMap { blk -> (Int, String)? in
+            if case .bullet(let marker, let indent, _) = blk.kind { return (indent, marker) }
+            return nil
+        }
+        XCTAssertEqual(bulletBlocks.count, 2)
+        XCTAssertEqual(bulletBlocks[0].0, 0)
+        XCTAssertEqual(bulletBlocks[1].0, 1)
+        XCTAssertTrue(ChatVirtualizer.isLocalPathURL("file:///Users/oskar/superspace/ChatView.swift"))
+        XCTAssertFalse(ChatVirtualizer.isLocalPathURL("https://example.com/docs"))
+
+        // 2. Expanding the group increases height cleanly
+        virtualizer.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            toolOutputsById: outputs,
+            sessionId: "sess-group-test",
+            expandedActivityGroupIds: [groupId]
+        )
+        let expandedGroupHeight = virtualizer.totalContentHeight
+        XCTAssertGreaterThan(expandedGroupHeight, collapsedHeight + 60, "Expanding a 4-item activity group must grow total height")
+
+        // 3. Expanding an individual tool output inside the expanded group grows height further
+        virtualizer.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            expandedToolIds: ["t-3"],
+            toolOutputsById: outputs,
+            sessionId: "sess-group-test",
+            expandedActivityGroupIds: [groupId]
+        )
+        let expandedItemHeight = virtualizer.totalContentHeight
+        XCTAssertGreaterThan(expandedItemHeight, expandedGroupHeight + 20, "Expanding tool output drawer must grow height further")
+
+        // 4. Collapsing the group restores exact original collapsed height
+        virtualizer.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            expandedToolIds: ["t-3"],
+            toolOutputsById: outputs,
+            sessionId: "sess-group-test",
+            expandedActivityGroupIds: []
+        )
+        XCTAssertEqual(virtualizer.totalContentHeight, collapsedHeight, accuracy: 0.5)
+    }
+
+    func testLiveSpaceEventAutoPresentsVisualArtifactAndIgnoresBackdrop() throws {
+        // 1. Parse `event: space` SSE payload broadcast by `present_artifact`
+        let rawEvent = #"{"spaceId":"main","artifactId":"visual:003f3b97-f","sessionId":"sess-active","kind":"visual","fromAgent":true}"#
+        let parsedEvent = try XCTUnwrap(SuperspaceClient.parseSpaceEvent(Data(rawEvent.utf8)))
+        XCTAssertEqual(parsedEvent.spaceId, "main")
+        XCTAssertEqual(parsedEvent.artifactId, "visual:003f3b97-f")
+        XCTAssertEqual(parsedEvent.sessionId, "sess-active")
+        XCTAssertEqual(parsedEvent.kind, "visual")
+        XCTAssertTrue(parsedEvent.fromAgent)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.activeSessionId = "sess-active"
+        state.companionSlots = [.surface]
+        state.sceneMode = .nativeSurface
+
+        let scratchpad = SpaceArtifact(
+            id: "doc-scratchpad",
+            kind: "document",
+            title: "Scratchpad",
+            content: "# Notes",
+            sessionId: nil,
+            updatedAt: 100,
+            surfacePayload: nil
+        )
+        let visualArt = SpaceArtifact(
+            id: "visual:003f3b97-f",
+            kind: "visual",
+            title: "Interactive Chart",
+            content: "<html><body><h1>Live Chart</h1></body></html>",
+            sessionId: "sess-active",
+            updatedAt: 200,
+            surfacePayload: nil
+        )
+        let backdropArt = SpaceArtifact(
+            id: "art-backdrop",
+            kind: "document",
+            title: "Backdrop",
+            content: #"{"style":"aurora","environment":"midnight"}"#,
+            sessionId: nil,
+            updatedAt: 300,
+            surfacePayload: nil
+        )
+
+        // Seed Scratchpad as currently selected on `.surface`
+        state.spaceArtifacts = [scratchpad]
+        state.selectedArtifactId = scratchpad.id
+
+        var webReloadCount = 0
+        var presentedArtifacts: [SpaceArtifact] = []
+        state.onWebContentChanged = { webReloadCount += 1 }
+        state.onArtifactPresented = { presentedArtifacts.append($0) }
+
+        // 2. Auto-presenting a `visual` artifact replaces Scratchpad `.surface` with `.web`, selects it, and fires hooks
+        state.applySpaceSnapshot(
+            [backdropArt, visualArt, scratchpad],
+            autoPresentArtifactId: parsedEvent.artifactId,
+            sourceSessionId: parsedEvent.sessionId
+        )
+        XCTAssertEqual(state.selectedArtifactId, "visual:003f3b97-f")
+        XCTAssertTrue(state.companionSlots.contains(.web), "Auto-presenting a visual artifact must open the .web slot")
+        XCTAssertEqual(state.companionSlots, [.web], "Scratchpad .surface slot should be cleanly replaced by .web")
+        XCTAssertEqual(state.sceneMode, .webOSR)
+        XCTAssertEqual(webReloadCount, 1)
+        XCTAssertEqual(presentedArtifacts.map(\.id), ["visual:003f3b97-f"])
+        XCTAssertEqual(state.backdropConfig.style, .aurora)
+
+        // 3. Backdrop config artifact update must NEVER hijack selectedArtifactId or fire onArtifactPresented
+        state.applySpaceSnapshot(
+            [backdropArt, visualArt, scratchpad],
+            autoPresentArtifactId: backdropArt.id,
+            sourceSessionId: "sess-active"
+        )
+        XCTAssertEqual(state.selectedArtifactId, "visual:003f3b97-f")
+        XCTAssertEqual(state.companionSlots, [.web])
+        XCTAssertEqual(presentedArtifacts.count, 1, "Backdrop artifacts must never trigger auto-presentation")
+
+        // 4. Artifact event from a different session must NOT hijack the active session's stage
+        let otherSurface = SpaceArtifact(
+            id: "surf-other",
+            kind: "surface",
+            title: "Other Session Surface",
+            content: "",
+            sessionId: "sess-other",
+            updatedAt: 400,
+            surfacePayload: nil
+        )
+        state.applySpaceSnapshot(
+            [otherSurface, backdropArt, visualArt, scratchpad],
+            autoPresentArtifactId: otherSurface.id,
+            sourceSessionId: "sess-other"
+        )
+        XCTAssertEqual(state.selectedArtifactId, "visual:003f3b97-f")
+        XCTAssertEqual(presentedArtifacts.count, 1)
+    }
 }

@@ -356,6 +356,7 @@ final class SpaceSurfaceController {
             win.isOpaque = false
             win.backgroundColor = .clear
             win.hasShadow = false
+            win.isMovable = false
             win.isMovableByWindowBackground = false
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             if let screenFrame = targetScreen?.frame, !win.frame.equalTo(screenFrame) {
@@ -391,6 +392,7 @@ final class SpaceSurfaceController {
             win.isOpaque = true
             win.backgroundColor = NSColor(calibratedRed: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
             win.hasShadow = true
+            win.isMovable = true
             win.isMovableByWindowBackground = false
             if let saved = savedWindowFrame {
                 win.setFrame(saved, display: true)
