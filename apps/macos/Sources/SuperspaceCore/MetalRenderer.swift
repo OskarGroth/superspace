@@ -648,7 +648,7 @@ public final class MetalRenderer {
                 if let wTex = self.webProvider.latestTexture {
                     drawArtifactQuad(ws, sceneMode: 4, texture: wTex)
                 } else {
-                    drawArtifactQuad(ws, sceneMode: 2.0, texture: nil)
+                    drawArtifactQuad(ws, sceneMode: 6.0, texture: nil)
                 }
             }
 

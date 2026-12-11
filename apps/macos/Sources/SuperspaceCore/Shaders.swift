@@ -811,7 +811,10 @@ fragment float4 artifactSceneFragment(
 
     int mode = int(round(u.sceneMode));
     float3 sceneCol;
-    if (mode == 1) {
+    if (mode == 6) {
+        // Calm flat obsidian / Nordic daylight surface while an OSR web artifact paints its first frame
+        sceneCol = mix(float3(0.055, 0.057, 0.064), float3(0.955, 0.960, 0.972), u.lightMode);
+    } else if (mode == 1) {
         sceneCol = renderWhiteScene(isoP, u.time);
     } else if (mode == 2) {
         sceneCol = renderDarkScene(isoP, u.time);
