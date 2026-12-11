@@ -590,15 +590,17 @@ public enum SkyOverlayView {
             }
         }
 
-        // 5B. Centered boot status note over `.web` slot while Chromium IOSurface initializes
-        // (Detected dev-server ports now live cleanly inside the hover top ribbon — zero overlay clipping!)
+        // 5B. Only surface an actual OSR error note when Chromium is NOT running (never flash
+        // a "Booting Chromium…" loading screen during normal 100ms artifact switches).
         if let wsRect = webSlotRectPt, webSlotOpacity > 0.3 {
-            if webProvider.latestTexture == nil {
-                let msg = webProvider.isRunning ? "Booting Chromium GPU IOSurface…" : webProvider.statusNote
-                let mw = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 12.5))
-                let mx = Float(wsRect.midX) - mw * 0.5
-                let my = Float(wsRect.midY) - 8
-                ctx.drawLine(msg, x: mx, y: my, role: .medium, sizePt: 12.5, color: pal.textMuted, opacity: 0.85 * webSlotOpacity)
+            if webProvider.latestTexture == nil && !webProvider.isRunning {
+                let msg = webProvider.statusNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !msg.isEmpty && !msg.lowercased().contains("booting") && !msg.lowercased().contains("starting") {
+                    let mw = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 12.5))
+                    let mx = Float(wsRect.midX) - mw * 0.5
+                    let my = Float(wsRect.midY) - 8
+                    ctx.drawLine(msg, x: mx, y: my, role: .medium, sizePt: 12.5, color: pal.textMuted, opacity: 0.85 * webSlotOpacity)
+                }
             }
         }
 

@@ -1730,7 +1730,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         switch rec.state {
         case .began:
-            if let hitSlot = slotKindAndRect(at: loc), state.expansionSpring.position < 0.15 {
+            if state.companionSlots.isEmpty && state.expansionSpring.position < 0.05 {
+                pinchActive = false
+            } else if let hitSlot = slotKindAndRect(at: loc), state.expansionSpring.position < 0.15 {
                 state.activeFullscreenSlotIndex = hitSlot.index
                 pinchActive = true
                 lastMagnification = rec.magnification
@@ -1747,17 +1749,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             let delta = Double(rec.magnification - lastMagnification) * 1.65
             lastMagnification = rec.magnification
             state.expansionSpring.trackGesture(delta: delta, timestamp: now)
-            // While holding/scrubbing mid-pinch, smoothly update Chromium at ~30Hz (4pt quantized, ack-gated)
-            // so responsive CSS adapts without spamming 120Hz layouts.
-            if osrBridge.isRunning, let webRect = webSlotRectPt() {
-                let scale = Double(backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale)
-                osrBridge.updateViewportSize(
-                    widthPt: Int(webRect.width.rounded()),
-                    heightPt: Int(webRect.height.rounded()),
-                    scale: scale,
-                    immediate: false
-                )
-            }
+            // Keep the live Chromium IOSurface steady at 120Hz during the active pinch (no mid-gesture
+            // reflow/zoom-snap judder). One exact resize fires immediately on `.ended` as the spring lands.
             if appWindowBridge.isCapturing, let appRect = renderer.lastScene?.appWindowSlotRectPt {
                 let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
                 appWindowBridge.updateTargetSize(widthPt: appRect.width, heightPt: appRect.height, scale: scale)

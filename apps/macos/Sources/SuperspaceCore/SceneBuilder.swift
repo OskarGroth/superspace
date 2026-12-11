@@ -27,7 +27,6 @@ public enum SceneBuilder {
         let pxW = max(4, Int((CGFloat(W) * CGFloat(scale)).rounded()))
         let pxH = max(4, Int((CGFloat(H) * CGFloat(scale)).rounded()))
         let light = Float(clamp01(state.themeSpring.position))
-        let expRaw = Float(state.expansionSpring.position)
         let expClamped = Float(clamp01(state.expansionSpring.position))
         let summonRaw = (state.presentationMode == .osPlane) ? Float(clamp01(state.spaceSummonSpring.position)) : 1.0
         let backdropAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.0, 0.86, summonRaw) : 1.0
@@ -45,9 +44,9 @@ public enum SceneBuilder {
 
         ctx.beginFrame(scale: scale, light: light)
 
-        let slots: [CompanionSlotKind] = state.companionSlots.isEmpty ? [.surface] : Array(state.companionSlots.prefix(2))
-        let fsIdx = max(0, min(state.activeFullscreenSlotIndex, slots.count - 1))
-        let activeFSKind = slots[fsIdx]
+        let slots: [CompanionSlotKind] = Array(state.companionSlots.prefix(2))
+        let fsIdx = slots.isEmpty ? 0 : max(0, min(state.activeFullscreenSlotIndex, slots.count - 1))
+        let activeFSKind: CompanionSlotKind? = slots.isEmpty ? nil : slots[fsIdx]
 
         // Include active + smoothly exiting companion slots for 120Hz Apple spring space transitions
         var displaySlots: [CompanionSlotKind] = state.slotTransitionOrder.filter { kind in
@@ -56,17 +55,15 @@ public enum SceneBuilder {
         for kind in slots where !displaySlots.contains(kind) {
             displaySlots.append(kind)
         }
-        if displaySlots.isEmpty {
-            displaySlots = slots
-        }
         let displayCount = displaySlots.count
-        let displayFSIdx = displaySlots.firstIndex(of: activeFSKind) ?? 0
+        let displayFSIdx = activeFSKind.flatMap { displaySlots.firstIndex(of: $0) } ?? 0
         let totalPresence = displaySlots.reduce(Float(0)) { $0 + state.slotPresence($1) }
+        let companionPresence = min(1.0, max(0.0, totalPresence))
         let effectiveSlotReserve: Float = 260 + min(1.0, max(0.0, totalPresence - 1.0)) * 220
 
         // Responsive FlexLayout honoring interactive column splitter widths (`sidebarWidthPt` & `chatSplitRatio`)
         let sidebarW = max(168, min(state.sidebarWidthPt, W * 0.28))
-        let remainingW = max(520, W - sidebarW)
+        let remainingW = max(360, W - sidebarW)
         let ratio = max(0.26, min(0.62, state.chatSplitRatio))
         let chatTargetW = max(290, min(remainingW - effectiveSlotReserve, remainingW * ratio))
 
@@ -112,7 +109,19 @@ public enum SceneBuilder {
         )
         let resolved = FlexLayout.compute(rootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
         let sidebarRect = resolved.rect(for: "sidebar") ?? CGRect(x: 0, y: 0, width: CGFloat(sidebarW), height: CGFloat(H))
-        let chatRect = resolved.rect(for: "chat") ?? CGRect(x: CGFloat(sidebarW), y: 0, width: 380, height: CGFloat(H))
+        let splitChatRect = resolved.rect(for: "chat") ?? CGRect(x: CGFloat(sidebarW), y: 0, width: 380, height: CGFloat(H))
+        // When no companion slots are open, center Chat calmly on the open obsidian canvas;
+        // smoothly glide into split layout via 120Hz spring presence when a companion slot opens.
+        let soloChatW = min(760, max(320, remainingW - 80))
+        let soloChatRect = CGRect(
+            x: CGFloat(sidebarW + (remainingW - soloChatW) * 0.5),
+            y: 0,
+            width: CGFloat(soloChatW),
+            height: CGFloat(H)
+        )
+        let chatRect = (companionPresence < 0.999)
+            ? lerpRect(soloChatRect, splitChatRect, t: CGFloat(companionPresence))
+            : splitChatRect
 
         let splitChromeAlpha = (1.0 - smoothstep(0.04, 0.48, expClamped)) * workspaceAlpha
         let splitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha
@@ -124,9 +133,9 @@ public enum SceneBuilder {
         for i in 0..<displayCount {
             let kind = displaySlots[i]
             let p = state.slotPresence(kind)
-            let baseSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: chatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
+            let baseSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
             if i == displayFSIdx {
-                let morphed = lerpRect(baseSlotRect, fullWindowRect, t: CGFloat(expRaw))
+                let morphed = lerpRect(baseSlotRect, fullWindowRect, t: CGFloat(expClamped))
                 let slideX = CGFloat((1.0 - p) * 20.0 * (1.0 - expClamped))
                 displaySlotRectsPt.append(CGRect(
                     x: max(0, morphed.origin.x + slideX),
@@ -151,10 +160,10 @@ public enum SceneBuilder {
             if let dIdx = displaySlots.firstIndex(of: kind) {
                 slotRectsPt.append(displaySlotRectsPt[dIdx])
             } else {
-                slotRectsPt.append(CGRect(x: chatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60)))
+                slotRectsPt.append(CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60)))
             }
         }
-        let activeArtifactRectPt = displaySlotRectsPt[displayFSIdx]
+        let activeArtifactRectPt: CGRect = (displayFSIdx < displaySlotRectsPt.count) ? displaySlotRectsPt[displayFSIdx] : .zero
 
         let fsRadiusPt = max(0, 14.0 * (1.0 - smoothstep(0.0, 0.96, expClamped)))
         var webSlotGeo: Pass0SlotGeometry? = nil
@@ -405,7 +414,7 @@ public enum SceneBuilder {
             width: skyCapsuleW,
             height: CGFloat(composerH)
         )
-        let workspaceCompRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expRaw))
+        let workspaceCompRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expClamped))
         let fullAmbientW: CGFloat = min(500, CGFloat(W) - 48)
         let tuckedOrbSize: CGFloat = 44
         let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
@@ -558,7 +567,7 @@ public enum SceneBuilder {
 
         let shaderIdx: Float = state.sceneMode.isContinuouslyAnimatedShader ? Float(state.sceneMode.rawValue) : 0.0
         let sidebarTrackXPt: Float? = splitChromeAlpha > 0.5 ? (Float(sidebarRect.width) - 56.0 * expClamped) : nil
-        let chatTrackXPt: Float? = splitChatAlpha > 0.5 ? (Float(chatRect.maxX) + 1.5) : nil
+        let chatTrackXPt: Float? = (displayCount > 0 && companionPresence > 0.25 && splitChatAlpha > 0.5) ? (Float(chatRect.maxX) + 1.5) : nil
 
         return RenderScene(
             hitRegions: ctx.hitRegions,

@@ -64,15 +64,17 @@ public struct Spring1D {
         let dt = max(0.002, min(0.05, timestamp - lastGestureTime))
         lastGestureTime = timestamp
 
-        // Gentle rubber-band resistance outside [0, 1] just like iOS/visionOS sheets
+        // Gentle bounded rubber-band resistance outside [minVal, maxVal] (capped at ±0.06 so
+        // over-pinching never extrapolates overlays or feels sluggish snapping back).
         let resistance: Double
         if (position < minVal && delta < 0) || (position > maxVal && delta > 0) {
-            resistance = 0.28
+            resistance = 0.22
         } else {
             resistance = 1.0
         }
         let applied = delta * resistance
-        position += applied
+        let maxOvershoot = 0.06
+        position = max(minVal - maxOvershoot, min(maxVal + maxOvershoot, position + applied))
 
         let instVel = applied / dt
         // Smooth velocity slightly to filter trackpad quantization while staying ultra-responsive

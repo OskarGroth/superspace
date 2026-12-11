@@ -1166,8 +1166,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var previewStatus: PreviewStatusModel = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
     public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [])
 
-    // Multi-Slot Living Canvas state (1 or 2 simultaneous companion slots beside Chat)
-    public var companionSlots: [CompanionSlotKind] = [.surface] {
+    // Multi-Slot Living Canvas state (0, 1, or 2 simultaneous companion slots beside Chat — clean open canvas by default)
+    public var companionSlots: [CompanionSlotKind] = [] {
         didSet {
             if oldValue != companionSlots {
                 syncSpaceSlotTransitions(previous: oldValue)
@@ -1177,12 +1177,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var activeFullscreenSlotIndex: Int = 0
     public var currentSlotRectsPt: [CGRect] = []
     /// Ordered active + exiting companion slots currently animating on the Space.
-    public private(set) var slotTransitionOrder: [CompanionSlotKind] = [.surface]
+    public private(set) var slotTransitionOrder: [CompanionSlotKind] = []
     /// 120Hz Apple spring presence (`0.0` hidden -> `1.0` settled) per companion surface kind.
     public var slotPresenceSprings: [CompanionSlotKind: Spring1D] = {
         var map: [CompanionSlotKind: Spring1D] = [:]
         for kind in CompanionSlotKind.allCases {
-            map[kind] = Spring1D.apple(response: 0.34, dampingFraction: 0.85, initial: kind == .surface ? 1.0 : 0.0)
+            map[kind] = Spring1D.apple(response: 0.34, dampingFraction: 0.85, initial: 0.0)
         }
         return map
     }()
@@ -1359,6 +1359,10 @@ public final class WorkspaceState: @unchecked Sendable {
         self.recentFrameIntervalsMs.reserveCapacity(1024)
         self.recentPresentedIntervalsMs.reserveCapacity(1024)
         self.recentGpuTimesMs.reserveCapacity(1024)
+        if demoMode {
+            self.companionSlots = [.surface]
+            self.snapSpaceSlotTransitions()
+        }
     }
 
     /// Synchronizes layout-derived scroll bounds from the latest immutable `RenderScene`.
@@ -1469,8 +1473,11 @@ public final class WorkspaceState: @unchecked Sendable {
     public func toggleCompanionSlot(_ kind: CompanionSlotKind) {
         let hadWeb = hasWebSlotOpen
         if let idx = companionSlots.firstIndex(of: kind) {
-            if companionSlots.count > 1 {
-                companionSlots.remove(at: idx)
+            companionSlots.remove(at: idx)
+            if companionSlots.isEmpty && (expansionSpring.target > 0.5 || expansionSpring.position > 0.05) {
+                expansionSpring.animate(to: 0.0)
+                skyDeckFanned = false
+                deckFanSpring.animate(to: 0.0)
             }
         } else if companionSlots.count < 2 {
             companionSlots.append(kind)

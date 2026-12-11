@@ -855,17 +855,28 @@ fragment float4 artifactTextureFragment(
     }
 
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    // Aspect-preserving top-left pinned mapping during rapid pinch morphs (zero stretching, zero snap, never clips left edge!)
     float2 sampleUV = in.localUV;
     if (u.texSize.x > 1.0 && u.texSize.y > 1.0) {
-        float rectAspect = u.rectSize.x / max(u.rectSize.y, 1.0);
-        float texAspect = u.texSize.x / max(u.texSize.y, 1.0);
-        if (rectAspect > texAspect) {
-            float scaleY = texAspect / rectAspect;
-            sampleUV.y = in.localUV.y * scaleY;
+        if (u.sceneMode < 4.5) {
+            // Live OSR web & macOS app surfaces: keep 1:1 native pixel crispness while expanding
+            // (centered horizontally, top-aligned vertically, with clamp_to_edge extending the page's own
+            // background seamlessly) and smooth aspect-fit while shrinking — ZERO zoom-in/snap judder!
+            float fitScale = min(1.0, min(u.rectSize.x / u.texSize.x, u.rectSize.y / u.texSize.y));
+            float2 drawnSize = u.texSize * fitScale;
+            float2 relPx = pixelPos - u.rectOrigin;
+            float2 originOffset = float2((u.rectSize.x - drawnSize.x) * 0.5, 0.0);
+            sampleUV = (relPx - originOffset) / max(drawnSize, float2(1.0));
         } else {
-            float scaleX = rectAspect / texAspect;
-            sampleUV.x = in.localUV.x * scaleX;
+            // Inline chat images & thumbnails: aspect-fill inside rounded frame
+            float rectAspect = u.rectSize.x / max(u.rectSize.y, 1.0);
+            float texAspect = u.texSize.x / max(u.texSize.y, 1.0);
+            if (rectAspect > texAspect) {
+                float scaleY = texAspect / rectAspect;
+                sampleUV.y = in.localUV.y * scaleY;
+            } else {
+                float scaleX = rectAspect / texAspect;
+                sampleUV.x = in.localUV.x * scaleX;
+            }
         }
     }
     float4 texSample = webTex.sample(s, clamp(sampleUV, float2(0.0), float2(1.0)));

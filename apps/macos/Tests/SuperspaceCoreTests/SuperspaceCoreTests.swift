@@ -1219,11 +1219,11 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .settingsSurfaceAction(.setBackdropEnvironment(.dawn)))
         XCTAssertEqual(state.backdropConfig.environment, .dawn)
 
-        // Toggling Settings again removes `.settings` cleanly and keeps a valid companion slot
+        // Toggling Settings again removes `.settings` cleanly and returns to the open canvas when no other slots were open
         controller.handle(action: .toggleSettings)
         XCTAssertFalse(state.companionSlots.contains(.settings))
         XCTAssertFalse(state.settingsOpen)
-        XCTAssertFalse(state.companionSlots.isEmpty)
+        XCTAssertTrue(state.companionSlots.isEmpty)
     }
 
     // MARK: - Pure-Metal TextEditor & Space Surface Spring Animations
@@ -2727,5 +2727,30 @@ final class SuperspaceCoreTests: XCTestCase {
         let encodedOutbox = try JSONEncoder().encode(voiceOutbox)
         let roundTrippedOutbox = try JSONDecoder().decode(OutboxMessage.self, from: encodedOutbox)
         XCTAssertEqual(roundTrippedOutbox.voicePrompt, true)
+    }
+
+    func testEmptyDefaultStageAndBoundedPinchRubberBand() {
+        // Production mode starts clean with zero forced Artifacts/Scratchpad companion slots
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        XCTAssertTrue(state.companionSlots.isEmpty)
+        state.toggleCompanionSlot(.surface)
+        XCTAssertEqual(state.companionSlots, [.surface])
+        // Last slot can be toggled closed back to open canvas
+        state.toggleCompanionSlot(.surface)
+        XCTAssertTrue(state.companionSlots.isEmpty)
+
+        // Pinch rubber-band is tightly bounded to ±0.06 so fullscreen chat never extrapolates off-center
+        var sp = Spring1D.apple(response: 0.30, dampingFraction: 0.85, initial: 1.0)
+        sp.beginGesture(timestamp: 1.0)
+        for i in 1...10 {
+            sp.trackGesture(delta: 0.5, timestamp: 1.0 + Double(i) * 0.016)
+        }
+        XCTAssertLessThanOrEqual(sp.position, 1.0601)
+        sp.snap(to: 0.0)
+        sp.beginGesture(timestamp: 2.0)
+        for i in 1...10 {
+            sp.trackGesture(delta: -0.5, timestamp: 2.0 + Double(i) * 0.016)
+        }
+        XCTAssertGreaterThanOrEqual(sp.position, -0.0601)
     }
 }

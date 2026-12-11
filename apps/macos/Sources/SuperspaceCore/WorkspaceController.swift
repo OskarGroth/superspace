@@ -330,10 +330,10 @@ public final class WorkspaceController {
         state.settingsOpen = false
         let hadWeb = state.hasWebSlotOpen
         state.companionSlots.removeAll { $0 == .settings }
-        if state.companionSlots.isEmpty {
-            state.companionSlots = [.surface]
+        if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
+            state.expansionSpring.animate(to: 0.0)
         }
-        state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, state.companionSlots.count - 1))
+        state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
         if state.focusTarget == .settings {
             setFocus(.none)
         }
