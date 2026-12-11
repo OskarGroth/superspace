@@ -1,11 +1,39 @@
-# Superspace Native macOS Flagship (`apps/macos/`) — Architecture, Benchmarks & Wave 2 Report
+# Superspace Native macOS Flagship (`apps/macos/`) — Architecture, Status & Benchmarks
 
-> **Location:** `apps/macos/` (self-contained native Swift + Metal + AppKit macOS shell; zero modifications to `server/`, `web/`, or `desktop/`).  
-> **Hardware Tested:** Apple M5 Max (`arm64`), 2× Retina backing scale (`2720 × 1720` framebuffer), isolated synthetic Superspace host via `tools/demo.ts` + `server/main.ts` on `127.0.0.1:4399`.
+> **Branch:** `feat/macos-native-flagship` (`apps/macos/` self-contained native Swift + Metal app; `server/`, `web/`, and `desktop/` remain untouched).  
+> **Strategic Endgame (confirmed):** `SuperspaceCore` + Metal (`apps/macos/`) becomes Superspace's **one and only full desktop workspace** (retiring `desktop/` after dogfooding). `web/` (Solid 2) stays frozen as a lean mobile-check-in / open-source fallback companion, and `SuperspaceCore` (`0` `import AppKit`) stays ready to power a thin iOS/iPadOS shell later.  
+> **Live Dogfooding Target:** Built via `./apps/macos/build.sh` + `./apps/macos/bundle-app.sh --no-build --with-electron` and staged to `oskar@oskars-mbp-2:~/Desktop/SuperspaceMetal.app` (`codesign --verify --deep --strict`; never touch `/Applications/Superspace.app` or `:4317`).
 
 ---
 
-## 1. Executive Summary
+## 0. Current State & What Comes Next
+
+### Major Upgrades Completed Since Wave 2
+1. **3-Round Cross-Model Architecture Hardening (Codex Astra + Claude Opus):**
+   - Clean unidirectional pipeline: `WorkspaceState -> pure SceneBuilder.build() -> immutable RenderScene -> read-only MetalRenderer.encode(scene:)`.
+   - Unified `WorkspaceController` + mutually exclusive `FocusTarget`, `WeakDisplayLinkProxy` (zero retain cycle), durable `0600` + `fsync` + `rename` outbox persistence with restart-safe echo reconciliation, CJK double-width + combining-mark terminal buffer fixes, and full-document off-screen `⌘F` search reveal.
+   - Hardened OSR bridge (`HelperRun` epochs, strict `stateLock -> textureLock` ordering, non-blocking pipes, synchronous fail-closed navigation revocation + `navEpoch` frame gating, bundle-pinned helper discovery).
+2. **Zero Apple UI Controls (`TextEditor.swift` + `NSTextInputClient`):**
+   - Completely removed `NSTextView` and `NSScrollView` (`0` AppKit widgets left in the window). `MetalWorkspaceView` conforms directly to `NSTextInputClient` (native IME, dead keys, Swedish `åäö`, `⌃⌘Space` emoji picker, dictation, word jumps, drag/double/triple-click selection, undo/redo, `⌘C/X/V/A/Z`) while Metal renders 100% of composer text, frosted selection quads, preedit underline, and caret inside the single compositor.
+3. **Quiet Obsidian Sci-Fi UI Craft & Anti-Slop Overhaul:**
+   - Formalized timeless visual standard in `docs/design/README.md` + `.agents/skills/superspace-ui-craft/SKILL.md` (blind-tested with an isolated zero-tool agent and tightened for silent `revision`, button states, Sky Capsule/Pearl Orb, calm top-right chrome, single-line segmented labels, and neutral container/focus borders).
+   - Built shared AppKit-free `UIPrimitives.swift` and migrated `ModalSheetsView`, `CommandPaletteView`, `SidebarView`, `ApprovalCardView`, `TerminalView`, `SkyOverlayView`, and `SettingsSurfaceView` onto calm monochrome obsidian + crisp white craft (restoring canonical `Super / Auto / Ask / Plan` ladder and full `PendingRequest` approval context).
+4. **Living Surface Physics, Unified Blur & Open-Canvas Settings:**
+   - **Unified Two-Regime Blur:** Pure neutral `0%`-fill `ContentBlurLayer` (`mode == 5`) hugging actual drawn content everywhere in Split Mode (zero dark `Sky Smoke` soot behind split composer); adaptive `Sky Smoke` (`mode == 4`) fades in strictly during Fullscreen Sky (`expansion > 0.05`).
+   - **120Hz Apple Spring Space Transitions:** Per-slot `Spring1D.apple` presence springs (`slotPresenceSprings` / `slotTransitionOrder`) smoothly glide companion surfaces (Settings, Changes, Terminal, Surface, Web Preview) into and out of the space as neighboring columns reflow in real time.
+   - **Hover-Only Spring Resize Handles:** Full-height pane dividers removed; floating vertical grab pills stay `0%` invisible at rest and smoothly fade in and track pointer Y on hover/drag.
+   - **Open-Canvas Settings Surface & Agent-Editable `Backdrop` Artifact:** Clicking `👤` / `⌘,` opens `SettingsSurfaceView` directly on the open canvas with `Contours / Void / Aurora` shaders, `Obsidian / Twilight / Midnight / Dawn` palettes synced to `/api/workspace`, live parsing of any `"Backdrop"` Space artifact, and a **Customize with Agent** composer flow. Living backdrops drift continuously in foreground and suspend to 0Hz when `Void` or occluded.
+   - **Full Host Switching, Pairing & Stress Harness:** Live host URL switching + `#pair-code` / 64-hex / 6-digit pairing (`SuperspaceMetal/target.json`), plus 1-click **200-Turn Rich Chat Stress Test** (`StressTestFixtures.swift`, 650 entries, 2,658 blocks, procedural `640×320` PNG chart) and `19/19` passing `SuperspaceCoreTests`.
+
+### Prioritized Next Steps
+1. **Dogfooding polish from live MacBook Pro testing:** Address any real-world interaction/visual rough edges Oskar hits on `oskars-mbp-2` (typing feel, selection, pinch transitions, pairing, 200-turn scroll smoothness, Backdrop agent edits).
+2. **Unify remaining inputs onto `TextEditorState`:** Migrate `New Session`, `Pair Host`, `⌘K` Command Palette, and `⌘F` Find inputs from basic string append/backspace onto `TextEditorState` + `NSTextInputClient` so every input in the app shares full cursor movement, selection, IME, and undo/redo.
+3. **Craft upgrades surfaced by the blind UI audit:** Add visual **Backdrop palette swatch thumbnails** in Settings, clean aligned **`Folder / Reason / Network`** rows in `ApprovalCardView`, and subtle **120Hz entrance springs** for transient modals (`⌘K`, `⌘N`, `Pair`) and Approval cards.
+4. **Thin-bundle OSR & promotion to `main`:** Run a final fresh benchmark + cross-model audit pass, then prepare to merge `feat/macos-native-flagship` and retire `desktop/` once daily-driver dogfooding feels rock-solid.
+
+---
+
+## 1. Architecture Summary & Wave 2 Baseline Benchmarks
 
 `apps/macos/` is Superspace's native Swift + Metal macOS flagship client. It connects strictly local-first (localhost or Tailscale `*.ts.net`, HMAC-SHA256 host proof + `0600` per-origin pairing keys, same-origin redirect enforcement) to the canonical Superspace Node host while rendering the entire workspace on a single unified **120Hz ProMotion Metal compositor** with true **0Hz idle suspension**, a **3-target cross-platform `SuperspaceCore` split (0 AppKit imports)** with **8 modular stateless `Views/`**, a **shaped `(CTFont, CGGlyph)` Glyph-ID atlas (`atlas_reset_count: 0`)**, **`O(log N)` virtualized rich Markdown chat with expandable tool drawers**, **local-first `AVAudioEngine` -> Whisper voice dictation**, **remote Tailscale PTY streaming**, a **Liquid Glass `⌘K` Command Palette**, and **on-demand zero-copy Chromium `IOSurface` Mach IPC**.
 
@@ -174,7 +202,9 @@ All **7 Retina PNG proofs (`2720 × 1720`)** were freshly captured against the l
 | 4 | **Fullscreen Sky Smoke over Live Chromium `IOSurface`:** On-demand zero-copy Chromium HTML/CSS/Canvas DOM rendered directly into Metal Pass 0B behind floating Sky Turn Card & Sky Capsule (`osr_frames_received=67`) | [04-fullscreen-sky-web-osr.png](captures/04-fullscreen-sky-web-osr.png) |
 | 5 | **Mid-Morph 120Hz Expansion (`t = 0.52`):** Continuous spring morph over open-canvas Diffs with Z-layered Sky Overlay cleanly occluding split chat | [05-mid-morph-diffs.png](captures/05-mid-morph-diffs.png) |
 | 6 | **Light Nordic Daylight Parity:** Smoothly interpolated light Contours atmosphere, dark ink, inline code pills, open-canvas Changes, and Tier-1 Native Surface | [06-split-light-parity.png](captures/06-split-light-parity.png) |
-| 7 | **Liquid Glass `⌘K` Command Palette:** Centered Sky Smoke & Liquid Glass palette blurring live diffs & Contours behind it, with `⌘K` query input, caret, fuzzy-ranked sessions/commands/surfaces, category tags, and shortcut badges | [07-command-palette.png](captures/07-command-palette.png) |
+| 7 | **Liquid Glass `⌘K` Command Palette:** Centered Liquid Glass palette blurring live diffs & Contours behind it, with `⌘K` query input, caret, fuzzy-ranked sessions/commands/surfaces | [07-command-palette.png](captures/07-command-palette.png) |
+| 8 | **Open-Canvas Settings Surface:** Frameless Settings companion slot with `Dark/Light`, `Contours/Void/Aurora`, `Obsidian/Twilight/Midnight/Dawn`, `Customize with Agent`, `Super/Auto/Ask/Plan`, Host & 200-turn Stress Test | [08-settings-surface.png](captures/08-settings-surface.png) |
+| 9 | **De-Slopped New Session Sheet:** Pure-Metal `UIPrimitives` Liquid Glass sheet with sentence-case labels, monochrome CTA, and canonical `Super / Auto / Ask / Plan` ladder | [09-new-session-modal.png](captures/09-new-session-modal.png) |
 
 ---
 
