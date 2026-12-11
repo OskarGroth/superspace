@@ -148,18 +148,20 @@ public struct ThemePalette {
     public static func make(light: Float) -> ThemePalette {
         ThemePalette(
             light: light,
-            textPrimary: mixColor(SIMD4<Float>(0.96, 0.97, 0.99, 0.95), SIMD4<Float>(0.07, 0.10, 0.16, 0.94), light),
-            textSecondary: mixColor(SIMD4<Float>(0.72, 0.77, 0.86, 0.78), SIMD4<Float>(0.24, 0.30, 0.40, 0.80), light),
-            textMuted: mixColor(SIMD4<Float>(0.56, 0.62, 0.72, 0.62), SIMD4<Float>(0.36, 0.42, 0.52, 0.68), light),
-            hairlineColor: mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(0.06, 0.10, 0.18, 0.11), light),
-            activePillFill: mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(1, 1, 1, 0.64), light),
-            activePillBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.16), SIMD4<Float>(0.08, 0.12, 0.22, 0.14), light),
-            glassFill: mixColor(SIMD4<Float>(0.055, 0.072, 0.108, 1.0), SIMD4<Float>(0.955, 0.968, 0.988, 1.0), light),
-            glassBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.24), SIMD4<Float>(0.08, 0.12, 0.22, 0.18), light),
-            skyTextPrimary: mixColor(SIMD4<Float>(0.97, 0.98, 1.00, 0.96), SIMD4<Float>(0.07, 0.10, 0.16, 0.95), light),
-            skyTextMuted: mixColor(SIMD4<Float>(0.84, 0.88, 0.94, 0.76), SIMD4<Float>(0.24, 0.30, 0.40, 0.76), light),
-            accentBlue: mixColor(SIMD4<Float>(0.36, 0.68, 0.99, 0.95), SIMD4<Float>(0.14, 0.45, 0.88, 0.95), light),
-            goodGreen: mixColor(SIMD4<Float>(0.24, 0.82, 0.56, 0.95), SIMD4<Float>(0.12, 0.56, 0.36, 0.95), light),
+            // Pure achromatic Gestalt ink ladder (zero muddy blue-grey Linux tint)
+            textPrimary: mixColor(SIMD4<Float>(0.96, 0.96, 0.97, 0.96), SIMD4<Float>(0.08, 0.08, 0.09, 0.96), light),
+            textSecondary: mixColor(SIMD4<Float>(0.72, 0.72, 0.75, 0.80), SIMD4<Float>(0.34, 0.34, 0.36, 0.84), light),
+            textMuted: mixColor(SIMD4<Float>(0.54, 0.54, 0.58, 0.64), SIMD4<Float>(0.54, 0.54, 0.56, 0.72), light),
+            hairlineColor: mixColor(SIMD4<Float>(1, 1, 1, 0.065), SIMD4<Float>(0, 0, 0, 0.075), light),
+            activePillFill: mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0, 0, 0, 0.065), light),
+            activePillBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0, 0, 0, 0.09), light),
+            // Pure neutral obsidian smoked crystal (dark) <-> luminous frosted crystal (light)
+            glassFill: mixColor(SIMD4<Float>(0.075, 0.077, 0.082, 1.0), SIMD4<Float>(0.975, 0.976, 0.980, 1.0), light),
+            glassBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.24), SIMD4<Float>(1, 1, 1, 0.86), light),
+            skyTextPrimary: mixColor(SIMD4<Float>(0.97, 0.97, 0.98, 0.96), SIMD4<Float>(0.08, 0.08, 0.09, 0.96), light),
+            skyTextMuted: mixColor(SIMD4<Float>(0.78, 0.78, 0.82, 0.74), SIMD4<Float>(0.36, 0.36, 0.39, 0.76), light),
+            accentBlue: mixColor(SIMD4<Float>(0.38, 0.68, 0.98, 0.95), SIMD4<Float>(0.14, 0.45, 0.88, 0.95), light),
+            goodGreen: mixColor(SIMD4<Float>(0.24, 0.80, 0.54, 0.95), SIMD4<Float>(0.12, 0.56, 0.36, 0.95), light),
             warnAmber: mixColor(SIMD4<Float>(0.98, 0.64, 0.14, 0.96), SIMD4<Float>(0.78, 0.46, 0.05, 0.96), light),
             badRose: mixColor(SIMD4<Float>(0.94, 0.34, 0.38, 0.95), SIMD4<Float>(0.76, 0.18, 0.24, 0.95), light)
         )

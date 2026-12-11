@@ -53,7 +53,7 @@ public enum SidebarView {
             radius: 16, falloff: 30, opacity: splitChromeAlpha
         )
 
-        let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(1, 1, 1, 0.58), pal.light)
+        let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), pal.light)
 
         // Sessions header row with quiet borderless `+ New` button on the right
         ctx.drawLine(

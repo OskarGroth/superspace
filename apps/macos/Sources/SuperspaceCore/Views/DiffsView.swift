@@ -29,7 +29,7 @@ public enum DiffsView {
         // subtle obsidian wash only when morphing fullscreen.
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.86
-            let washBg = mixColor(SIMD4<Float>(0.028, 0.036, 0.060, 1.0), SIMD4<Float>(0.955, 0.968, 0.988, 1.0), pal.light)
+            let washBg = mixColor(SIMD4<Float>(0.032, 0.033, 0.036, 1.0), SIMD4<Float>(0.968, 0.968, 0.972, 1.0), pal.light)
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
@@ -55,8 +55,8 @@ public enum DiffsView {
             }
             ctx.addSolidRect(
                 x: Float(refreshRect.minX), y: Float(refreshRect.minY), w: refreshW, h: 22,
-                radius: 11, fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.65,
-                opacity: alpha, clipPx: clipPx
+                radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+                opacity: alpha * 0.85, clipPx: clipPx
             )
             ctx.drawLine("Refresh", x: Float(refreshRect.minX) + 8, y: Float(refreshRect.minY) + 4.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
             if alpha > 0.5 {
@@ -99,11 +99,11 @@ public enum DiffsView {
         let totalRemoved = changes.files.reduce(0) { $0 + $1.removed }
         let branchStr = changes.branch ?? "working tree"
 
-        // Header: `branch · N files · +A / -R` + Refresh button
+        // Header: `branch · N files · +A / -R` + borderless quiet Refresh button
         ctx.addSolidRect(
             x: Float(refreshRect.minX), y: Float(refreshRect.minY), w: refreshW, h: 22,
-            radius: 11, fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.65,
-            opacity: alpha, clipPx: clipPx
+            radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+            opacity: alpha * 0.85, clipPx: clipPx
         )
         ctx.drawLine("Refresh", x: Float(refreshRect.minX) + 8, y: Float(refreshRect.minY) + 4.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
         if alpha > 0.5 {
@@ -135,9 +135,9 @@ public enum DiffsView {
             let cRect = CGRect(x: CGFloat(chipX), y: CGFloat(chipY), width: CGFloat(chipW), height: 22)
             ctx.addSolidRect(
                 x: chipX, y: chipY, w: chipW, h: 22, radius: 11,
-                fill: isSel ? pal.activePillFill : mixColor(SIMD4<Float>(1, 1, 1, 0.03), SIMD4<Float>(0.08, 0.12, 0.22, 0.04), pal.light),
-                border: isSel ? pal.activePillBorder : pal.hairlineColor,
-                borderWidth: isSel ? 0.85 : 0.5,
+                fill: isSel ? pal.activePillFill : mixColor(SIMD4<Float>(1, 1, 1, 0.035), SIMD4<Float>(0.07, 0.07, 0.08, 0.035), pal.light),
+                border: .zero,
+                borderWidth: 0,
                 opacity: alpha, clipPx: clipPx
             )
             ctx.drawLine(

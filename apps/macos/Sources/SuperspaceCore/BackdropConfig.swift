@@ -70,12 +70,12 @@ public enum BackdropEnvironment: String, CaseIterable, Codable, Equatable, Senda
     ) {
         switch self {
         case .obsidian:
-            // Deep cool slate-obsidian sky with sculpted silver-indigo contours
+            // Pure architectural achromatic obsidian with sculpted graphite depth (zero navy/blue cast)
             return (
-                bg: SIMD3<Float>(0.024, 0.031, 0.052),
-                primary: SIMD3<Float>(0.082, 0.128, 0.225),
-                secondary: SIMD3<Float>(0.118, 0.118, 0.205),
-                accent: SIMD3<Float>(0.188, 0.242, 0.348)
+                bg: SIMD3<Float>(0.035, 0.036, 0.040),
+                primary: SIMD3<Float>(0.088, 0.090, 0.098),
+                secondary: SIMD3<Float>(0.118, 0.120, 0.128),
+                accent: SIMD3<Float>(0.215, 0.218, 0.230)
             )
         case .twilight:
             // Signature indigo-violet twilight with luminous alpine dusk sheen
@@ -112,11 +112,12 @@ public enum BackdropEnvironment: String, CaseIterable, Codable, Equatable, Senda
     ) {
         switch self {
         case .obsidian:
+            // Pure crisp architectural alabaster (Gestalt-grade neutral light surface)
             return (
-                bg: SIMD3<Float>(0.852, 0.894, 0.952),
-                primary: SIMD3<Float>(0.595, 0.718, 0.878),
-                secondary: SIMD3<Float>(0.732, 0.802, 0.918),
-                accent: SIMD3<Float>(0.958, 0.975, 0.996)
+                bg: SIMD3<Float>(0.952, 0.952, 0.958),
+                primary: SIMD3<Float>(0.865, 0.867, 0.876),
+                secondary: SIMD3<Float>(0.905, 0.907, 0.914),
+                accent: SIMD3<Float>(0.992, 0.992, 0.995)
             )
         case .twilight:
             return (

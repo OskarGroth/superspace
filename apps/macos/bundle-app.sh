@@ -17,7 +17,7 @@ for arg in "$@"; do
             ;;
         -h|--help)
             echo "Usage: $(basename "$0") [--no-build] [--with-electron]"
-            echo "Packages apps/macos into dist/SuperspaceMetal.app."
+            echo "Packages apps/macos into dist/Superspace.app."
             exit 0
             ;;
         *)
@@ -28,7 +28,7 @@ for arg in "$@"; do
     esac
 done
 
-APP_NAME="SuperspaceMetal"
+APP_NAME="Superspace"
 DIST_DIR="$SCRIPT_DIR/dist"
 APP_DIR="$DIST_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -151,17 +151,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Superspace Metal</string>
+    <string>Superspace</string>
     <key>CFBundleExecutable</key>
-    <string>SuperspaceMetal</string>
+    <string>Superspace</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
 ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
-    <string>dev.superspace.metal</string>
+    <string>dev.superspace.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Superspace Metal</string>
+    <string>Superspace</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -175,7 +175,7 @@ ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Superspace Metal uses your microphone for local-first voice dictation transcribed strictly on your own Superspace host.</string>
+    <string>Superspace uses your microphone for local-first voice dictation transcribed strictly on your own Superspace host.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>

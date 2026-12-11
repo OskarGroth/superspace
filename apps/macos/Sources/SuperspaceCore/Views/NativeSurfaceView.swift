@@ -350,11 +350,8 @@ public enum NativeSurfaceView {
                             let pillFill = item.tone == "accent" || item.tone == "good"
                                 ? SIMD4<Float>(accent.x, accent.y, accent.z, 0.18)
                                 : pal.activePillFill
-                            let pillBorder = item.tone == "accent" || item.tone == "good"
-                                ? SIMD4<Float>(accent.x, accent.y, accent.z, 0.45)
-                                : pal.activePillBorder
                             let rect = CGRect(x: CGFloat(px), y: CGFloat(cy), width: CGFloat(pw), height: 28)
-                            ctx.addSolidRect(x: px, y: cy, w: pw, h: 28, radius: 14, fill: pillFill, border: pillBorder, borderWidth: 0.85, opacity: alpha, clipPx: artClip)
+                            ctx.addSolidRect(x: px, y: cy, w: pw, h: 28, radius: 14, fill: pillFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
                             ctx.drawLine(item.label, x: px + 11, y: cy + 7, role: .medium, sizePt: 11.5, color: pal.textPrimary, opacity: alpha, clipPx: artClip)
                             if alpha > 0.5 && cy + 28 >= ay && cy <= ay + ah {
                                 ctx.hitRegions.append(HitRegion(rectPt: rect, action: .triggerSurfaceAction(action: item.action, label: item.label)))

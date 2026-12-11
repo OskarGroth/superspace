@@ -898,7 +898,7 @@ public enum ModalSheetsView {
             } else {
                 let firstIdx = max(0, Int(floor(clampedScroll / rowH)))
                 let lastIdx = min(rowCount - 1, Int(ceil((clampedScroll + listH) / rowH)))
-                let rowHoverFill = mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(0.08, 0.12, 0.22, 0.08), pal.light)
+                let rowHoverFill = mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(0.07, 0.07, 0.08, 0.075), pal.light)
                 for rowIdx in firstIdx...lastIdx {
                     let ry = listY + Float(rowIdx) * rowH - clampedScroll
                     let isHighlighted = (rowIdx == sheet.folderHighlightIndex)
@@ -1322,8 +1322,8 @@ public enum ModalSheetsView {
             && sheet.codeDigits.allSatisfy { $0.isASCII && $0.isNumber }
 
         let activeMonoBorder = mixColor(
-            SIMD4<Float>(1, 1, 1, 0.36),
-            SIMD4<Float>(0.10, 0.15, 0.25, 0.38),
+            SIMD4<Float>(1, 1, 1, 0.28),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.24),
             pal.light
         )
         let codeSectionRect: CGRect
@@ -1342,11 +1342,9 @@ public enum ModalSheetsView {
             let digits = Array(sheet.codeDigits.prefix(cellCount))
             let activeCellIndex = min(digits.count, cellCount - 1)
 
-            let emptyCellFill = mixColor(SIMD4<Float>(0.012, 0.016, 0.028, 0.50), SIMD4<Float>(1, 1, 1, 0.64), pal.light)
-            let activeCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(1, 1, 1, 0.84), pal.light)
-            let filledCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(1, 1, 1, 0.90), pal.light)
-            let unfocusedCellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.11), SIMD4<Float>(0.08, 0.12, 0.22, 0.12), pal.light)
-            let filledCellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.22), SIMD4<Float>(0.08, 0.12, 0.22, 0.20), pal.light)
+            let emptyCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.048), SIMD4<Float>(0.07, 0.07, 0.08, 0.052), pal.light)
+            let activeCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(1, 1, 1, 0.88), pal.light)
+            let filledCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.115), SIMD4<Float>(1, 1, 1, 0.94), pal.light)
 
             var curX = cellsStartX
             for i in 0..<cellCount {
@@ -1368,8 +1366,8 @@ public enum ModalSheetsView {
                 let cellFill: SIMD4<Float> = isFilled ? filledCellFill : (isActive ? activeCellFill : emptyCellFill)
                 let cellBorder: SIMD4<Float> = (sheet.isError && codeFocused)
                     ? errorBorder
-                    : (isActive ? activeMonoBorder : (isFilled ? filledCellBorder : unfocusedCellBorder))
-                let borderW: Float = (isActive || (sheet.isError && codeFocused)) ? 0.95 : 0.6
+                    : (isActive ? activeMonoBorder : .zero)
+                let borderW: Float = (isActive || (sheet.isError && codeFocused)) ? 0.7 : 0.0
 
                 ctx.addSolidRect(
                     x: curX, y: cellsY, w: cellW, h: codeH, radius: 11,
@@ -1423,11 +1421,11 @@ public enum ModalSheetsView {
             )
             let tokenBorder = sheet.isError
                 ? errorBorder
-                : (codeFocused ? activeMonoBorder : pal.hairlineColor)
+                : (codeFocused ? activeMonoBorder : .zero)
 
             ctx.addSolidRect(
                 x: innerX, y: cy, w: innerW, h: codeH, radius: 11,
-                fill: tokenFill, border: tokenBorder, borderWidth: codeFocused ? 0.95 : 0.7,
+                fill: tokenFill, border: tokenBorder, borderWidth: (codeFocused || sheet.isError) ? 0.7 : 0.0,
                 opacity: 1.0, clipPx: sheetClip
             )
 

@@ -433,7 +433,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         let isTailnet = scheme == "https" && Self.isRealTailnetHost(host)
         guard isLocal || isTailnet else {
             throw NSError(domain: "SuperspaceClient", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Superspace Metal only connects to localhost or Tailscale (.ts.net)"
+                NSLocalizedDescriptionKey: "Superspace only connects to localhost or Tailscale (.ts.net)"
             ])
         }
 
@@ -2049,11 +2049,23 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private static var hostsStoreURL: URL {
         appSupportBaseURL
+            .appendingPathComponent("Superspace", isDirectory: true)
+            .appendingPathComponent("hosts.json")
+    }
+
+    private static var legacyHostsStoreURL: URL {
+        appSupportBaseURL
             .appendingPathComponent("SuperspaceMetal", isDirectory: true)
             .appendingPathComponent("hosts.json")
     }
 
     private static var metalTargetStoreURL: URL {
+        appSupportBaseURL
+            .appendingPathComponent("Superspace", isDirectory: true)
+            .appendingPathComponent("target.json")
+    }
+
+    private static var legacyMetalTargetStoreURL: URL {
         appSupportBaseURL
             .appendingPathComponent("SuperspaceMetal", isDirectory: true)
             .appendingPathComponent("target.json")
@@ -2235,11 +2247,17 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     private func loadStoredKey(forOrigin origin: String) -> String? {
-        guard let data = try? Data(contentsOf: Self.hostsStoreURL),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
-            return nil
+        if let data = try? Data(contentsOf: Self.hostsStoreURL),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+           let key = dict[origin] {
+            return key
         }
-        return dict[origin]
+        if let legacyData = try? Data(contentsOf: Self.legacyHostsStoreURL),
+           let dict = try? JSONSerialization.jsonObject(with: legacyData) as? [String: String],
+           let key = dict[origin] {
+            return key
+        }
+        return nil
     }
 
     private func saveStoredKey(_ key: String, forOrigin origin: String) {
@@ -2250,9 +2268,13 @@ public final class SuperspaceClient: @unchecked Sendable {
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
 
         var dict: [String: String] = [:]
+        if let legacyData = try? Data(contentsOf: Self.legacyHostsStoreURL),
+           let legacy = try? JSONSerialization.jsonObject(with: legacyData) as? [String: String] {
+            dict = legacy
+        }
         if let data = try? Data(contentsOf: url),
            let existing = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-            dict = existing
+            for (k, v) in existing { dict[k] = v }
         }
         dict[origin] = key
         guard let out = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) else {
@@ -2333,11 +2355,14 @@ public final class SuperspaceClient: @unchecked Sendable {
         return canonicalOrigin(for: normalized)
     }
 
-    /// Reads SuperspaceMetal's own saved host target (`Application Support/SuperspaceMetal/target.json`) first,
-    /// then falls back read-only to `Application Support/Superspace/desktop-target.json` if present.
+    /// Reads Superspace's own saved host target (`Application Support/Superspace/target.json`) first,
+    /// then falls back read-only to legacy `SuperspaceMetal/target.json` and `Superspace/desktop-target.json`.
     public static func readSavedDesktopTargetURL() -> String? {
-        if let metalTarget = readValidatedTargetURL(from: metalTargetStoreURL) {
-            return metalTarget
+        if let target = readValidatedTargetURL(from: metalTargetStoreURL) {
+            return target
+        }
+        if let legacyMetalTarget = readValidatedTargetURL(from: legacyMetalTargetStoreURL) {
+            return legacyMetalTarget
         }
         let legacyURL = appSupportBaseURL
             .appendingPathComponent("Superspace", isDirectory: true)

@@ -15,7 +15,8 @@ public enum WindowPresentationMode: String, CaseIterable, Codable, Equatable, Se
     }
 }
 
-/// Persisted lightweight local UI preferences (`~/Library/Application Support/SuperspaceMetal/preferences.json`).
+/// Persisted lightweight local UI preferences (`~/Library/Application Support/Superspace/preferences.json`,
+/// with seamless read-fallback from legacy `SuperspaceMetal/preferences.json`).
 public struct MetalAppPreferences: Codable, Equatable, Sendable {
     public var presentationMode: WindowPresentationMode
     public var ambientAutoTuck: Bool
@@ -29,17 +30,35 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         return base
+            .appendingPathComponent("Superspace", isDirectory: true)
+            .appendingPathComponent("preferences.json")
+    }
+
+    public static var legacyFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base
             .appendingPathComponent("SuperspaceMetal", isDirectory: true)
             .appendingPathComponent("preferences.json")
     }
 
     public static func load(from url: URL? = nil) -> MetalAppPreferences {
-        let target = url ?? defaultFileURL
-        guard let data = try? Data(contentsOf: target),
-              let decoded = try? JSONDecoder().decode(MetalAppPreferences.self, from: data) else {
+        if let explicit = url {
+            if let data = try? Data(contentsOf: explicit),
+               let decoded = try? JSONDecoder().decode(MetalAppPreferences.self, from: data) {
+                return decoded
+            }
             return MetalAppPreferences()
         }
-        return decoded
+        if let data = try? Data(contentsOf: defaultFileURL),
+           let decoded = try? JSONDecoder().decode(MetalAppPreferences.self, from: data) {
+            return decoded
+        }
+        if let legacyData = try? Data(contentsOf: legacyFileURL),
+           let decoded = try? JSONDecoder().decode(MetalAppPreferences.self, from: legacyData) {
+            return decoded
+        }
+        return MetalAppPreferences()
     }
 
     public func save(to url: URL? = nil) {

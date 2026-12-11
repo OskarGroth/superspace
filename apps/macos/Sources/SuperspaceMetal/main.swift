@@ -212,7 +212,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(NSMenuItem(title: "Quit Superspace Metal", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "Quit Superspace", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
 
         // Standard Edit menu so AppKit routes ⌘Z / ⇧⌘Z / ⌘X / ⌘C / ⌘V / ⌘A natively into SkyComposerTextView

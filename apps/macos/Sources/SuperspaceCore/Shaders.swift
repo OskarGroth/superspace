@@ -1182,72 +1182,73 @@ fragment float4 uiSurfaceFragment(
         return float4(clamp(finalCol, 0.0, 1.0), orbAlpha * outerMask * opacity);
     }
 
-    // Mode 1: True Multi-Pass Sky Smoke & Liquid Glass Optical Shader
+    // Mode 1: True Apple Liquid Glass Optical Shader (crystalline edge-lensing + directional specular rim)
     if (mode == 1) {
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
         float lightMode = in.params1.x;
         float glassStrength = clamp(in.params1.y, 0.0, 1.0);
 
-        // Subtle Liquid Glass edge refraction: bend UVs gently near the squircle perimeter
-        float edgeDist = clamp(-d / max(min(halfSize.x, halfSize.y), 1.0), 0.0, 1.0);
-        float edgeLens = pow(1.0 - smoothstep(0.0, 0.26, edgeDist), 2.0);
+        // True Liquid Glass edge lensing: bends background pixels around the curved squircle rim
+        float minHalf = max(min(halfSize.x, halfSize.y), 1.0);
+        float edgeDist = clamp(-d / minHalf, 0.0, 1.0);
+        float edgeLens = pow(1.0 - smoothstep(0.0, 0.34, edgeDist), 2.15);
         float2 normDir = in.localPos / max(length(in.localPos), 1e-4);
-        float2 refractOffset = normDir * edgeLens * 0.0028 * glassStrength;
+        float2 refractOffset = normDir * edgeLens * 0.0048 * glassStrength;
 
-        // Sample true multi-pass Dual-Kawase blurred scene (`blurQuarter` from Quarter->Eighth->Sixteenth->Eighth->Quarter)
-        // with gentle 5-tap micro-softening & subtle visionOS chromatic rim dispersion (zero ghosting!)
-        float2 uv0 = in.screenUV + refractOffset;
+        // Sample 4-pass Dual-Kawase blurred scene with subtle chromatic optical dispersion at curved rim
+        float2 uv0 = clamp(in.screenUV + refractOffset, float2(0.001), float2(0.999));
         float3 blurred;
-        blurred.r = blurTex.sample(s, in.screenUV + refractOffset * 1.15).r;
+        blurred.r = blurTex.sample(s, clamp(in.screenUV + refractOffset * 1.18, float2(0.001), float2(0.999))).r;
         blurred.g = blurTex.sample(s, uv0).g;
-        blurred.b = blurTex.sample(s, in.screenUV + refractOffset * 0.85).b;
+        blurred.b = blurTex.sample(s, clamp(in.screenUV + refractOffset * 0.82, float2(0.001), float2(0.999))).b;
 
-        float2 micro = float2(0.0020, 0.0034);
+        float2 micro = float2(0.0018, 0.0030);
         float3 softAvg = (
             blurred * 2.0 +
-            blurTex.sample(s, uv0 + float2( micro.x,  micro.y)).rgb +
-            blurTex.sample(s, uv0 + float2(-micro.x,  micro.y)).rgb +
-            blurTex.sample(s, uv0 + float2( micro.x, -micro.y)).rgb +
-            blurTex.sample(s, uv0 + float2(-micro.x, -micro.y)).rgb
+            blurTex.sample(s, clamp(uv0 + float2( micro.x,  micro.y), float2(0.001), float2(0.999))).rgb +
+            blurTex.sample(s, clamp(uv0 + float2(-micro.x,  micro.y), float2(0.001), float2(0.999))).rgb +
+            blurTex.sample(s, clamp(uv0 + float2( micro.x, -micro.y), float2(0.001), float2(0.999))).rgb +
+            blurTex.sample(s, clamp(uv0 + float2(-micro.x, -micro.y), float2(0.001), float2(0.999))).rgb
         ) / 6.0;
 
-        // Fast linear-light perceptual luminance approximation (avoids 4 pow() calls per pixel!)
         float3 sqAvg = softAvg * softAvg;
         float linLum = dot(sqAvg, float3(0.2126, 0.7152, 0.0722));
         float rawLum = sqrt(max(linLum, 0.0));
-        float3 saturated = mix(float3(rawLum), softAvg, 1.32);
-        saturated = clamp(saturated, 0.0, 1.0);
+        float3 saturated = clamp(mix(float3(rawLum), softAvg, 1.18), 0.0, 1.0);
 
-        // === ADAPTIVE LUMINANCE CLAMPING (Luminous Smoked Glass — lets real colors breathe through!) ===
-        float darkMaxLum = 0.26;
-        float darkTargetLum = darkMaxLum * (1.0 - exp(-rawLum * 2.3)) + 0.055;
+        // Dark Obsidian Liquid Glass: pure achromatic smoked crystal (zero muddy navy tint!)
+        float darkMaxLum = 0.25;
+        float darkTargetLum = darkMaxLum * (1.0 - exp(-rawLum * 2.1)) + 0.068;
         float lumScale = darkTargetLum / max(rawLum, 0.06);
         float3 darkClamped = saturated * min(lumScale, 1.0);
-        // Keep smoke veil airy (18%..48%) so live vivid colors glow softly through instead of turning into a solid dark box
-        float whiteSuppression = smoothstep(0.34, 0.94, rawLum);
-        float3 darkGlassBase = mix(darkClamped, in.fillColor.rgb, mix(0.18, 0.48, whiteSuppression));
-        // Subtle floor lift over pure black so dark capsules remain tactile
-        float blackLift = (1.0 - smoothstep(0.0, 0.15, rawLum)) * 0.055;
-        darkGlassBase += float3(0.07, 0.09, 0.13) * (blackLift / 0.055);
+        float whiteSuppression = smoothstep(0.36, 0.92, rawLum);
+        float3 darkGlassBase = mix(darkClamped, in.fillColor.rgb, mix(0.22, 0.44, whiteSuppression));
+        // Clean neutral crystal lift over deep obsidian void so elevated glass floats visibly
+        float blackLift = (1.0 - smoothstep(0.0, 0.16, rawLum)) * 0.048;
+        darkGlassBase += float3(0.96, 0.96, 0.98) * blackLift;
 
-        // Light Sky Glass (for light-theme parity):
-        float3 lightTint = float3(0.955, 0.968, 0.988);
-        float darkSuppression = 1.0 - smoothstep(0.05, 0.65, rawLum);
-        float3 lightGlassBase = mix(saturated * 0.48 + lightTint * 0.52, lightTint, mix(0.34, 0.68, darkSuppression));
+        // Nordic Daylight Liquid Glass: bright airy frosted crystal (iOS 26 / visionOS look)
+        float3 lightTint = float3(0.965, 0.967, 0.972);
+        float darkSuppression = 1.0 - smoothstep(0.04, 0.62, rawLum);
+        float3 lightGlassBase = mix(saturated * 0.38 + lightTint * 0.62, lightTint, mix(0.32, 0.56, darkSuppression));
 
         float3 col = mix(darkGlassBase, lightGlassBase, lightMode);
 
-        // Liquid Glass Fresnel specular top highlight + calm neutral silver perimeter refraction (zero blue glow bevel)
-        float topSheen = smoothstep(halfSize.y * 0.45, -halfSize.y, in.localPos.y) * 0.048 * (1.0 - lightMode * 0.35);
+        // Directional Liquid Glass specular light catching top-left & bottom-right bevel curves
+        float2 glassLightDir = normalize(float2(-0.62, -0.78));
+        float diagCatch = pow(abs(dot(normDir, glassLightDir)), 1.65);
+        float topSheen = smoothstep(halfSize.y * 0.35, -halfSize.y, in.localPos.y) * mix(0.038, 0.065, lightMode);
         col += float3(1.0) * topSheen * glassStrength;
-        col += float3(0.96, 0.97, 0.98) * edgeLens * (0.045 + (1.0 - smoothstep(0.0, 0.20, rawLum)) * 0.035) * (1.0 - lightMode * 0.65);
+        col += float3(1.0) * edgeLens * (0.045 + diagCatch * 0.11) * glassStrength;
 
-        // Crisp 0.75px specular border rim (top-lit brighter than bottom)
+        // Gossamer directional specular rim (bright crisp catchlight on curved edges, melting gently along sides — zero GTK wireframe!)
         if (borderW > 0.0) {
-            float borderMask = (1.0 - smoothstep(0.0, aa, abs(d + borderW * 0.5) - borderW * 0.5));
-            float topAccent = mix(0.65, 1.35, smoothstep(halfSize.y, -halfSize.y, in.localPos.y));
-            float3 rimCol = in.borderColor.rgb;
-            float rimAlpha = clamp(in.borderColor.a * topAccent, 0.0, 1.0);
+            float rimWidth = max(borderW, 0.75);
+            float borderMask = 1.0 - smoothstep(0.0, aa, abs(d + rimWidth * 0.5) - rimWidth * 0.5);
+            float topFactor = smoothstep(halfSize.y, -halfSize.y, in.localPos.y);
+            float rimEnvelope = mix(0.38, 1.15, clamp(diagCatch * 0.65 + topFactor * 0.45, 0.0, 1.0));
+            float3 rimCol = mix(in.borderColor.rgb, float3(1.0), 0.72);
+            float rimAlpha = clamp(in.borderColor.a * rimEnvelope, 0.0, 1.0);
             col = mix(col, rimCol, borderMask * rimAlpha);
         }
 

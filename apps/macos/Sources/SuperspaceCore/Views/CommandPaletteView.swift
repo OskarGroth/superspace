@@ -23,8 +23,8 @@ public enum CommandPaletteView {
         }
 
         let scrimCol = mixColor(
-            SIMD4<Float>(0.008, 0.012, 0.026, 0.40),
-            SIMD4<Float>(0.05, 0.09, 0.16, 0.18),
+            SIMD4<Float>(0.02, 0.02, 0.024, 0.38),
+            SIMD4<Float>(0.05, 0.05, 0.06, 0.14),
             pal.light
         )
         ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
@@ -45,23 +45,14 @@ public enum CommandPaletteView {
         let boundsRect = CGRect(x: CGFloat(palX), y: CGFloat(palY), width: CGFloat(palW), height: CGFloat(palH))
 
         ctx.addShadowRect(
-            x: palX, y: palY + 14, w: palW, h: palH,
-            radius: 18, spread: 34,
-            opacity: mixFloat(0.46, 0.22, pal.light)
+            x: palX, y: palY + 16, w: palW, h: palH,
+            radius: 20, spread: 40,
+            opacity: mixFloat(0.42, 0.18, pal.light)
         )
         ctx.addSkyGlassRect(
-            x: palX, y: palY, w: palW, h: palH, radius: 18,
-            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.85,
+            x: palX, y: palY, w: palW, h: palH, radius: 20,
+            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
             opacity: 1.0, glassStrength: 1.0
-        )
-        let specularSheen = mixColor(
-            SIMD4<Float>(1, 1, 1, 0.13),
-            SIMD4<Float>(1, 1, 1, 0.56),
-            pal.light
-        )
-        ctx.addSolidRect(
-            x: palX + 18, y: palY + 1, w: max(0, palW - 36), h: 0.75,
-            radius: 0, fill: specularSheen, opacity: 1.0, clipPx: palClip
         )
 
         // Clean search bar (zero decorative [⌘K] keycap badge)
@@ -104,13 +95,13 @@ public enum CommandPaletteView {
         let listTop = palY + searchBarH + 8
         let listBottom = palY + palH - 8
         let selectedRowFill = mixColor(
-            SIMD4<Float>(1, 1, 1, 0.12),
-            SIMD4<Float>(0.08, 0.12, 0.22, 0.10),
+            SIMD4<Float>(1, 1, 1, 0.10),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.075),
             pal.light
         )
         let microTagFill = mixColor(
-            SIMD4<Float>(1, 1, 1, 0.065),
-            SIMD4<Float>(0.08, 0.12, 0.22, 0.06),
+            SIMD4<Float>(1, 1, 1, 0.060),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.052),
             pal.light
         )
 

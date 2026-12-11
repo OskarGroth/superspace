@@ -50,31 +50,26 @@ public enum ChatView {
         var headerRightX = cx + cw - 14
         let headerY = 11 + topInset + driftY * 0.25
 
-        // Archive pill (quiet borderless soft frosted fill)
-        let archW: Float = 54
+        // Archive control (quiet borderless Gestalt typography — zero pill box clutter)
+        let archW: Float = 52
         let archRect = CGRect(x: CGFloat(headerRightX - archW), y: CGFloat(headerY), width: CGFloat(archW), height: 22)
-        ctx.addSolidRect(
-            x: Float(archRect.minX), y: Float(archRect.minY), w: archW, h: 22,
-            radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
-            opacity: splitChatAlpha * 0.85
-        )
         ctx.drawLine(
             "Archive",
-            x: Float(archRect.minX) + 8, y: Float(archRect.minY) + 4.5,
-            role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: splitChatAlpha
+            x: Float(archRect.minX) + 6, y: Float(archRect.minY) + 4.5,
+            role: .medium, sizePt: 11.0, color: pal.textMuted, opacity: splitChatAlpha * 0.84
         )
         if splitChatAlpha > 0.5 {
             ctx.hitRegions.append(HitRegion(rectPt: archRect, action: .archiveActiveSession))
         }
-        headerRightX -= (archW + 5)
+        headerRightX -= (archW + 6)
 
-        // Stop pill when working (subtle red border to highlight active interrupt)
+        // Stop pill when working (borderless soft rose tonal wash)
         if state.livePhase == "working" {
             let stopW: Float = 44
             let stopRect = CGRect(x: CGFloat(headerRightX - stopW), y: CGFloat(headerY), width: CGFloat(stopW), height: 22)
             ctx.addSolidRect(
                 x: Float(stopRect.minX), y: Float(stopRect.minY), w: stopW, h: 22,
-                radius: 11, fill: SIMD4<Float>(0.92, 0.30, 0.34, 0.22), border: SIMD4<Float>(0.94, 0.36, 0.40, 0.45), borderWidth: 0.75,
+                radius: 11, fill: SIMD4<Float>(0.92, 0.30, 0.34, 0.18), border: .zero, borderWidth: 0,
                 opacity: splitChatAlpha
             )
             ctx.drawLine(
@@ -85,25 +80,22 @@ public enum ChatView {
             if splitChatAlpha > 0.5 {
                 ctx.hitRegions.append(HitRegion(rectPt: stopRect, action: .interruptTurn))
             }
-            headerRightX -= (stopW + 5)
+            headerRightX -= (stopW + 6)
         }
 
-        // Permission Mode pill (`Ask / Auto / Plan / Super` — quiet borderless frosted fill, subtle amber rim in Super mode)
+        // Permission Mode pill (`Ask / Auto / Plan / Super` — 100% borderless flat tonal stepping)
         let modeLabel = permissionModeLabel(state.activePermissionMode)
         let modeW = Float(atlas.measureWidth(text: modeLabel, role: .medium, sizePt: 10.5)) + 16
         let modeRect = CGRect(x: CGFloat(headerRightX - modeW), y: CGFloat(headerY), width: CGFloat(modeW), height: 22)
         let isSuperMode = (state.activePermissionMode == "super" || state.activePermissionMode == "bypassPermissions")
         let modeTint: SIMD4<Float> = isSuperMode
-            ? SIMD4<Float>(0.98, 0.64, 0.14, 0.20)
-            : (state.activePermissionMode == "auto" ? SIMD4<Float>(0.34, 0.66, 0.99, 0.16) : pal.activePillFill)
-        let modeBorder: SIMD4<Float> = isSuperMode
-            ? SIMD4<Float>(0.98, 0.64, 0.14, 0.48)
-            : .zero
+            ? SIMD4<Float>(0.98, 0.64, 0.14, 0.18)
+            : pal.activePillFill
         let modeTextCol: SIMD4<Float> = isSuperMode ? pal.warnAmber : pal.textSecondary
         ctx.addSolidRect(
             x: Float(modeRect.minX), y: Float(modeRect.minY), w: modeW, h: 22,
-            radius: 11, fill: modeTint, border: modeBorder, borderWidth: isSuperMode ? 0.75 : 0,
-            opacity: splitChatAlpha * (isSuperMode ? 1.0 : 0.88)
+            radius: 11, fill: modeTint, border: .zero, borderWidth: 0,
+            opacity: splitChatAlpha * (isSuperMode ? 1.0 : 0.85)
         )
         ctx.drawLine(
             modeLabel,
@@ -179,8 +171,8 @@ public enum ChatView {
             )
         }
 
-        let inlineCodePillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(0.08, 0.12, 0.22, 0.075), light)
-        let inlineCodeTextCol = mixColor(SIMD4<Float>(0.76, 0.89, 1.0, 0.96), SIMD4<Float>(0.10, 0.34, 0.72, 0.96), light)
+        let inlineCodePillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.058), light)
+        let inlineCodeTextCol = mixColor(SIMD4<Float>(0.88, 0.90, 0.94, 0.96), SIMD4<Float>(0.16, 0.16, 0.18, 0.96), light)
         let linkUnderlineCol = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.55)
 
         func threadEdgeFade(yMid: Float) -> Float {
@@ -222,7 +214,7 @@ public enum ChatView {
                         case .code:
                             ctx.addSolidRect(
                                 x: segX, y: ly - 1, w: seg.widthPt, h: 18,
-                                radius: 5, fill: inlineCodePillFill, border: pal.hairlineColor, borderWidth: 0.5,
+                                radius: 5, fill: inlineCodePillFill, border: .zero, borderWidth: 0,
                                 opacity: lineAlpha, clipPx: threadClipPx
                             )
                             ctx.drawLine(
@@ -288,7 +280,7 @@ public enum ChatView {
 
             switch blk.kind {
             case .user(let lines):
-                let pillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.068), SIMD4<Float>(0.08, 0.12, 0.22, 0.060), light)
+                let pillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.068), SIMD4<Float>(0.07, 0.07, 0.08, 0.055), light)
                 ctx.addSolidRect(
                     x: cx + 20, y: curY, w: cw - 40, h: h,
                     radius: 12, fill: pillFill, border: .zero, borderWidth: 0,
@@ -310,23 +302,20 @@ public enum ChatView {
 
             case .tool(let lineText, _, let isExpanded, let outputLines):
                 let toolFill = isExpanded
-                    ? mixColor(SIMD4<Float>(0.34, 0.66, 0.99, 0.18), SIMD4<Float>(0.12, 0.40, 0.88, 0.15), light)
-                    : mixColor(SIMD4<Float>(0.34, 0.66, 0.99, 0.11), SIMD4<Float>(0.12, 0.40, 0.88, 0.10), light)
-                let toolBorder = isExpanded
-                    ? SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.45)
-                    : pal.hairlineColor
+                    ? mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(0.07, 0.07, 0.08, 0.085), light)
+                    : mixColor(SIMD4<Float>(1, 1, 1, 0.055), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
                 let chevron = isExpanded ? "▾" : "▸"
                 let tw = min(cw - 44, Float(atlas.measureWidth(text: lineText, role: .mono, sizePt: ChatVirtualizer.toolFontSizePt)) + 40)
                 let pillRect = CGRect(x: CGFloat(cx + 22), y: CGFloat(curY + 2), width: CGFloat(tw), height: 24)
                 ctx.addSolidRect(
                     x: Float(pillRect.minX), y: Float(pillRect.minY), w: tw, h: 24,
-                    radius: 12, fill: toolFill, border: toolBorder, borderWidth: isExpanded ? 0.75 : 0.5,
+                    radius: 12, fill: toolFill, border: .zero, borderWidth: 0,
                     opacity: splitChatAlpha, clipPx: threadClipPx
                 )
                 ctx.addSolidRect(
-                    x: cx + 31, y: curY + 11, w: 6, h: 6,
-                    radius: 3, fill: pal.accentBlue,
-                    opacity: splitChatAlpha, clipPx: threadClipPx
+                    x: cx + 31, y: curY + 11, w: 5.5, h: 5.5,
+                    radius: 2.75, fill: pal.textMuted,
+                    opacity: splitChatAlpha * 0.85, clipPx: threadClipPx
                 )
                 ctx.drawLine(lineText, x: cx + 42, y: curY + 7, role: .mono, sizePt: ChatVirtualizer.toolFontSizePt, color: pal.textSecondary, opacity: splitChatAlpha, clipPx: threadClipPx)
                 ctx.drawLine(chevron, x: cx + 22 + tw - 14, y: curY + 7, role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: splitChatAlpha * 0.9, clipPx: threadClipPx)
@@ -335,14 +324,14 @@ public enum ChatView {
                     ctx.hitRegions.append(HitRegion(rectPt: pillRect, action: .toggleToolExpand(blk.entryId)))
                 }
 
-                // Expandable sleek monospace output drawer underneath the pill
+                // Expandable sleek monospace output drawer underneath the pill (100% borderless Gestalt flat surface)
                 if isExpanded && !outputLines.isEmpty {
                     let drawerY = curY + 30
                     let drawerH = max(24, h - 30)
-                    let drawerBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.68), SIMD4<Float>(0.07, 0.10, 0.18, 0.06), light)
+                    let drawerBg = mixColor(SIMD4<Float>(1, 1, 1, 0.045), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
                     ctx.addSolidRect(
                         x: cx + 24, y: drawerY, w: cw - 48, h: drawerH,
-                        radius: 9, fill: drawerBg, border: pal.hairlineColor, borderWidth: 0.6,
+                        radius: 10, fill: drawerBg, border: .zero, borderWidth: 0,
                         opacity: splitChatAlpha, clipPx: threadClipPx
                     )
                     var ly = drawerY + 7
@@ -392,10 +381,10 @@ public enum ChatView {
                 renderRichLines(blockId: blk.id, lines: lines, baseX: cx + 40, startLineY: curY + 1)
 
             case .codeBlock(let lang, let lines, let fullCode, let highlighted):
-                let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.72), SIMD4<Float>(0.07, 0.10, 0.18, 0.065), light)
+                let codeBg = mixColor(SIMD4<Float>(1, 1, 1, 0.048), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
                 ctx.addSolidRect(
                     x: cx + 20, y: curY, w: cw - 40, h: h,
-                    radius: 10, fill: codeBg, border: pal.hairlineColor, borderWidth: 0.75,
+                    radius: 12, fill: codeBg, border: .zero, borderWidth: 0,
                     opacity: splitChatAlpha, clipPx: threadClipPx
                 )
                 ctx.drawLine(lang.uppercased(), x: cx + 31, y: curY + 6, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: splitChatAlpha * 0.85, clipPx: threadClipPx)
@@ -406,8 +395,8 @@ public enum ChatView {
                 let copyY = curY + 4
                 ctx.addSolidRect(
                     x: copyX, y: copyY, w: copyW, h: copyH,
-                    radius: 8.5, fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.5,
-                    opacity: splitChatAlpha * 0.92, clipPx: threadClipPx
+                    radius: 8.5, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+                    opacity: splitChatAlpha * 0.90, clipPx: threadClipPx
                 )
                 ctx.drawLine("Copy", x: copyX + 9, y: copyY + 2.5, role: .medium, sizePt: 9.5, color: pal.textSecondary, opacity: splitChatAlpha, clipPx: threadClipPx)
                 if splitChatAlpha > 0.5 && copyY + copyH >= threadTop && copyY <= threadBottom {
@@ -460,13 +449,10 @@ public enum ChatView {
             case .notice(let text, let isError):
                 let noticeBg = isError
                     ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14)
-                    : mixColor(SIMD4<Float>(1, 1, 1, 0.045), SIMD4<Float>(0.08, 0.12, 0.22, 0.05), light)
-                let noticeBorder = isError
-                    ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.40)
-                    : pal.hairlineColor
+                    : mixColor(SIMD4<Float>(1, 1, 1, 0.048), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
                 ctx.addSolidRect(
                     x: cx + 22, y: curY + 2, w: cw - 44, h: max(22, h - 4),
-                    radius: 9, fill: noticeBg, border: noticeBorder, borderWidth: 0.6,
+                    radius: 10, fill: noticeBg, border: .zero, borderWidth: 0,
                     opacity: splitChatAlpha, clipPx: threadClipPx
                 )
                 let nLines = atlas.wrapLines(text: text, role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt, maxWidthPt: max(40, textMaxW - 24), maxLines: 6)
@@ -510,7 +496,7 @@ public enum ChatView {
                     }
                     let phW = min(maxBoxW, 220)
                     let phH: Float = 128
-                    let phFill = mixColor(SIMD4<Float>(1, 1, 1, 0.052), SIMD4<Float>(0.08, 0.12, 0.22, 0.050), light)
+                    let phFill = mixColor(SIMD4<Float>(1, 1, 1, 0.052), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
                     ctx.addSolidRect(
                         x: cx + 20, y: curY, w: phW, h: phH,
                         radius: 10, fill: phFill, border: .zero, borderWidth: 0,

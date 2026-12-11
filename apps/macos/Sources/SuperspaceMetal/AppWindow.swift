@@ -2312,7 +2312,7 @@ final class FramelessSuperspaceWindow: NSWindow {
             backing: .buffered,
             defer: false
         )
-        title = "Superspace Metal"
+        title = "Superspace"
         acceptsMouseMovedEvents = true
         minSize = NSSize(width: 860, height: 540)
         tabbingMode = .disallowed
@@ -2327,7 +2327,7 @@ final class FramelessSuperspaceWindow: NSWindow {
             titleVisibility = .hidden
             titlebarAppearsTransparent = true
             isOpaque = true
-            backgroundColor = NSColor(calibratedRed: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
+            backgroundColor = NSColor(calibratedRed: 0.031, green: 0.032, blue: 0.036, alpha: 1.0)
             center()
         }
     }

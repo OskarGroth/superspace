@@ -57,13 +57,13 @@ public enum UIPrimitives {
     ) -> CGRect {
         let pal = ctx.pal
         let fill = mixColor(
-            SIMD4<Float>(0.96, 0.97, 0.99, 0.96),
-            SIMD4<Float>(0.08, 0.11, 0.18, 0.94),
+            SIMD4<Float>(0.96, 0.96, 0.97, 0.97),
+            SIMD4<Float>(0.09, 0.09, 0.10, 0.95),
             pal.light
         )
         let ink = mixColor(
-            SIMD4<Float>(0.06, 0.08, 0.13, 0.96),
-            SIMD4<Float>(0.97, 0.98, 1.00, 0.96),
+            SIMD4<Float>(0.05, 0.05, 0.06, 0.98),
+            SIMD4<Float>(0.98, 0.98, 0.99, 0.98),
             pal.light
         )
 
@@ -123,12 +123,12 @@ public enum UIPrimitives {
         switch tone {
         case .neutral:
             fill = mixColor(
-                SIMD4<Float>(1, 1, 1, 0.08),
-                SIMD4<Float>(0.08, 0.12, 0.22, 0.07),
+                SIMD4<Float>(1, 1, 1, 0.075),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.060),
                 pal.light
             )
             ink = pal.skyTextPrimary
-            inkOpacity = 0.90
+            inkOpacity = 0.92
         case .subtle:
             fill = .zero
             ink = pal.skyTextMuted
@@ -192,8 +192,8 @@ public enum UIPrimitives {
         return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
     }
 
-    /// Draws a quiet recessed text input well with a neutral monochrome hairline
-    /// (`0.6pt` unfocused, `0.9pt` soft white/slate when focused — never bright blue).
+    /// Draws a Gestalt flat borderless text input well (`borderWidth: 0` unfocused,
+    /// whisper neutral `0.6pt` hairline only when actively focused — zero stroked GTK boxes).
     public static func drawTextWell(
         ctx: RenderContext,
         x: Float,
@@ -201,27 +201,29 @@ public enum UIPrimitives {
         w: Float,
         h: Float,
         focused: Bool,
-        radius: Float = 9,
+        radius: Float = 10,
         clipPx: SIMD4<Float> = .zero
     ) {
         let pal = ctx.pal
-        let fill = mixColor(
-            SIMD4<Float>(0.012, 0.016, 0.028, 0.52),
-            SIMD4<Float>(1, 1, 1, 0.68),
-            pal.light
-        )
-        let border = focused
+        let fill = focused
             ? mixColor(
-                SIMD4<Float>(1, 1, 1, 0.32),
-                SIMD4<Float>(0.10, 0.15, 0.25, 0.34),
+                SIMD4<Float>(1, 1, 1, 0.075),
+                SIMD4<Float>(1, 1, 1, 0.86),
                 pal.light
             )
             : mixColor(
-                SIMD4<Float>(1, 1, 1, 0.11),
-                SIMD4<Float>(0.08, 0.12, 0.22, 0.12),
+                SIMD4<Float>(1, 1, 1, 0.048),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.052),
                 pal.light
             )
-        let borderWidth: Float = focused ? 0.9 : 0.6
+        let border = focused
+            ? mixColor(
+                SIMD4<Float>(1, 1, 1, 0.24),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.22),
+                pal.light
+            )
+            : SIMD4<Float>.zero
+        let borderWidth: Float = focused ? 0.65 : 0.0
 
         ctx.addSolidRect(
             x: x, y: y, w: w, h: h,
@@ -234,7 +236,7 @@ public enum UIPrimitives {
         )
     }
 
-    /// Draws an Apple-quiet recessed segmented track (`radius: 9`, `borderWidth: 0`) where inactive
+    /// Draws a Gestalt flat borderless segmented track (`radius: 10`, `borderWidth: 0`) where inactive
     /// segments have zero fill and zero border, and only the single selected segment lifts cleanly
     /// with a borderless monochrome pill (or subtle warm amber wash when `selectedIndex == amberIndex`).
     /// Returns exact segment `CGRect`s in points for hit registration.
@@ -254,13 +256,13 @@ public enum UIPrimitives {
         let pal = ctx.pal
 
         let trackFill = mixColor(
-            SIMD4<Float>(0.012, 0.016, 0.028, 0.42),
-            SIMD4<Float>(0.06, 0.10, 0.18, 0.065),
+            SIMD4<Float>(1, 1, 1, 0.052),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.055),
             pal.light
         )
         ctx.addSolidRect(
             x: x, y: y, w: w, h: h,
-            radius: 9,
+            radius: 10,
             fill: trackFill,
             border: .zero,
             borderWidth: 0,
@@ -273,11 +275,11 @@ public enum UIPrimitives {
         let segW = innerW / Float(labels.count)
         let segH = max(1, h - inset * 2)
         let segY = y + inset
-        let segRadius: Float = 6.5
+        let segRadius: Float = 7.5
 
         let activeMonoFill = mixColor(
-            SIMD4<Float>(1, 1, 1, 0.15),
-            SIMD4<Float>(1, 1, 1, 0.92),
+            SIMD4<Float>(1, 1, 1, 0.14),
+            SIMD4<Float>(1, 1, 1, 0.94),
             pal.light
         )
         let activeAmberFill = mixColor(
@@ -390,16 +392,16 @@ public enum UIPrimitives {
             inkOpacity = 1.0
         } else if selected {
             fill = mixColor(
-                SIMD4<Float>(1, 1, 1, 0.15),
-                SIMD4<Float>(1, 1, 1, 0.90),
+                SIMD4<Float>(1, 1, 1, 0.14),
+                SIMD4<Float>(1, 1, 1, 0.92),
                 pal.light
             )
             ink = pal.skyTextPrimary
             inkOpacity = 1.0
         } else {
             fill = mixColor(
-                SIMD4<Float>(1, 1, 1, 0.06),
-                SIMD4<Float>(0.08, 0.12, 0.22, 0.06),
+                SIMD4<Float>(1, 1, 1, 0.055),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.052),
                 pal.light
             )
             ink = pal.skyTextMuted
@@ -452,10 +454,10 @@ public enum UIPrimitives {
         let scale = ctx.scale
         ctx.activeLayer = .skyTop
 
-        // 1. Serene full-window dimming scrim
+        // 1. Serene achromatic full-window dimming scrim
         let scrimCol = mixColor(
-            SIMD4<Float>(0.008, 0.012, 0.026, 0.44),
-            SIMD4<Float>(0.05, 0.09, 0.16, 0.20),
+            SIMD4<Float>(0.02, 0.02, 0.024, 0.42),
+            SIMD4<Float>(0.05, 0.05, 0.06, 0.16),
             pal.light
         )
         ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
@@ -465,33 +467,21 @@ public enum UIPrimitives {
         let sy = sheetY ?? max(44, min(windowH - sheetH - 28, (windowH - sheetH) * 0.44))
         let sheetClip = SIMD4<Float>(sx * scale, sy * scale, sheetW * scale, sheetH * scale)
 
-        // 3. Continuous elevation shadow + 4-pass Dual-Kawase Liquid Glass card + top specular highlight
+        // 3. Continuous ambient lift shadow + Apple Liquid Glass card (curved optical lensing + directional catchlight rim)
         ctx.addShadowRect(
-            x: sx, y: sy + 14, w: sheetW, h: sheetH,
-            radius: 18,
-            spread: 36,
-            opacity: mixFloat(0.46, 0.22, pal.light)
+            x: sx, y: sy + 16, w: sheetW, h: sheetH,
+            radius: 20,
+            spread: 42,
+            opacity: mixFloat(0.42, 0.18, pal.light)
         )
         ctx.addSkyGlassRect(
             x: sx, y: sy, w: sheetW, h: sheetH,
-            radius: 18,
+            radius: 20,
             fill: pal.glassFill,
             border: pal.glassBorder,
-            borderWidth: 0.85,
+            borderWidth: 1.0,
             opacity: 1.0,
             glassStrength: 1.0
-        )
-        let specularSheen = mixColor(
-            SIMD4<Float>(1, 1, 1, 0.13),
-            SIMD4<Float>(1, 1, 1, 0.56),
-            pal.light
-        )
-        ctx.addSolidRect(
-            x: sx + 18, y: sy + 1, w: max(0, sheetW - 36), h: 0.75,
-            radius: 0,
-            fill: specularSheen,
-            opacity: 1.0,
-            clipPx: sheetClip
         )
 
         // 4. Borderless circular × close button (24×24)
@@ -506,8 +496,8 @@ public enum UIPrimitives {
             height: CGFloat(closeSize)
         )
         let closeFill = mixColor(
-            SIMD4<Float>(1, 1, 1, 0.08),
-            SIMD4<Float>(0.08, 0.12, 0.22, 0.07),
+            SIMD4<Float>(1, 1, 1, 0.075),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.06),
             pal.light
         )
         ctx.addSolidRect(
@@ -590,8 +580,8 @@ public enum UIPrimitives {
         let thumbY = viewportY + trackPadY + (trackH - thumbH) * frac
 
         let thumbCol = mixColor(
-            SIMD4<Float>(1.0, 1.0, 1.0, 0.34),
-            SIMD4<Float>(0.08, 0.12, 0.22, 0.28),
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.32),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.26),
             ctx.pal.light
         )
         ctx.addSolidRect(

@@ -133,14 +133,13 @@ public enum ApprovalCardView {
         let cardY = max(44, Float(capsuleRect.minY) - bodyH - 12)
         let cardClip = SIMD4<Float>(cardX * scale, cardY * scale, cardW * scale, bodyH * scale)
 
-        // Quiet obsidian Liquid Glass card (neutral glass rim; semantic dot conveys status)
-        let cardBorder: SIMD4<Float> = pal.glassBorder
-        ctx.addShadowRect(x: cardX, y: cardY + 10, w: cardW, h: bodyH, radius: 14, spread: 28, opacity: 0.36)
+        // Apple Liquid Glass floating approval card (crystalline lensing + directional white rim)
+        ctx.addShadowRect(x: cardX, y: cardY + 12, w: cardW, h: bodyH, radius: 18, spread: 34, opacity: mixFloat(0.38, 0.16, pal.light))
         ctx.addSkyGlassRect(
-            x: cardX, y: cardY, w: cardW, h: bodyH, radius: 14,
+            x: cardX, y: cardY, w: cardW, h: bodyH, radius: 18,
             fill: pal.glassFill,
-            border: cardBorder,
-            borderWidth: 0.9,
+            border: pal.glassBorder,
+            borderWidth: 1.0,
             opacity: 1.0, glassStrength: 1.0
         )
 
@@ -191,7 +190,7 @@ public enum ApprovalCardView {
                 let bw = min(max(40, cardX + cardW - 16 - bx), Float(atlas.measureWidth(text: net, role: .medium, sizePt: 10.5)) + 14)
                 ctx.addSolidRect(
                     x: bx, y: cy, w: bw, h: 19, radius: 6,
-                    fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.6,
+                    fill: pal.activePillFill, border: .zero, borderWidth: 0,
                     opacity: 1.0, clipPx: cardClip
                 )
                 ctx.drawLine(
@@ -202,7 +201,7 @@ public enum ApprovalCardView {
             cy += 24
         }
 
-        let metaPillBg = mixColor(SIMD4<Float>(1, 1, 1, 0.065), SIMD4<Float>(0.08, 0.12, 0.22, 0.07), pal.light)
+        let metaPillBg = mixColor(SIMD4<Float>(1, 1, 1, 0.065), SIMD4<Float>(0.07, 0.07, 0.08, 0.058), pal.light)
         func drawMetaPathRow(label: String, value: String) {
             let lblW = Float(atlas.measureWidth(text: label, role: .medium, sizePt: 11.0))
             ctx.drawLine(label, x: cardX + 16, y: cy + 3, role: .medium, sizePt: 11.0, color: pal.skyTextMuted, opacity: 0.92, clipPx: cardClip)
@@ -242,9 +241,9 @@ public enum ApprovalCardView {
             let availH = max(32, buttonsTopY - cy - 6)
             let desiredBoxH = Float(detailLines.count) * 16 + (hasTruncatedOverflow ? 16 : 0) + 14
             let boxH = min(desiredBoxH, availH)
-            let codeBg = mixColor(SIMD4<Float>(0.012, 0.015, 0.024, 0.72), SIMD4<Float>(0.08, 0.12, 0.22, 0.075), pal.light)
+            let codeBg = mixColor(SIMD4<Float>(1, 1, 1, 0.055), SIMD4<Float>(0.07, 0.07, 0.08, 0.055), pal.light)
             let codeClip = SIMD4<Float>((cardX + 16) * scale, cy * scale, innerW * scale, boxH * scale)
-            ctx.addSolidRect(x: cardX + 16, y: cy, w: innerW, h: boxH, radius: 8, fill: codeBg, border: pal.hairlineColor, borderWidth: 0.55, opacity: 1.0, clipPx: cardClip)
+            ctx.addSolidRect(x: cardX + 16, y: cy, w: innerW, h: boxH, radius: 10, fill: codeBg, border: .zero, borderWidth: 0, opacity: 1.0, clipPx: cardClip)
             var ly = cy + 7
             for ln in detailLines {
                 if ly + 15 > cy + boxH - 4 { break }
@@ -275,9 +274,9 @@ public enum ApprovalCardView {
                     let oRect = CGRect(x: CGFloat(ox), y: CGFloat(cy + 2), width: CGFloat(ow), height: 24)
                     ctx.addSolidRect(
                         x: ox, y: cy + 2, w: ow, h: 24, radius: 12,
-                        fill: isPicked ? SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.28) : pal.activePillFill,
-                        border: isPicked ? pal.accentBlue : pal.glassBorder,
-                        borderWidth: isPicked ? 1.0 : 0.65, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip
+                        fill: isPicked ? mixColor(SIMD4<Float>(1, 1, 1, 0.18), SIMD4<Float>(0.09, 0.09, 0.10, 0.14), pal.light) : pal.activePillFill,
+                        border: .zero,
+                        borderWidth: 0, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip
                     )
                     ctx.drawLine(opt.label, x: ox + 9, y: cy + 7.5, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip)
                     if !req.ended {
@@ -294,23 +293,21 @@ public enum ApprovalCardView {
         let btnY = cardY + bodyH - 38
         let btnH: Float = 26
 
-        func addActionButton(label: String, fill: SIMD4<Float>, border: SIMD4<Float>, borderWidth: Float, textColor: SIMD4<Float>, action: HitAction) {
+        func addActionButton(label: String, fill: SIMD4<Float>, textColor: SIMD4<Float>, action: HitAction) {
             let bw = Float(atlas.measureWidth(text: label, role: .semibold, sizePt: 11.5)) + 20
             guard bx + bw <= cardX + cardW - 12 else { return }
             let rect = CGRect(x: CGFloat(bx), y: CGFloat(btnY), width: CGFloat(bw), height: CGFloat(btnH))
-            ctx.addSolidRect(x: bx, y: btnY, w: bw, h: btnH, radius: 7, fill: fill, border: border, borderWidth: borderWidth, opacity: 1.0, clipPx: cardClip)
+            ctx.addSolidRect(x: bx, y: btnY, w: bw, h: btnH, radius: 8, fill: fill, border: .zero, borderWidth: 0, opacity: 1.0, clipPx: cardClip)
             ctx.drawLine(label, x: bx + 10, y: btnY + 6, role: .semibold, sizePt: 11.5, color: textColor, opacity: 1.0, clipPx: cardClip)
             ctx.hitRegions.append(HitRegion(rectPt: rect, action: action))
             bx += bw + 7
         }
 
-        // Calm monochrome Superspace buttons: crisp white Allow (obsidian in light mode), quiet neutral Deny
-        let primaryFill = mixColor(SIMD4<Float>(0.96, 0.97, 0.99, 0.96), SIMD4<Float>(0.08, 0.11, 0.18, 0.94), pal.light)
-        let primaryText = mixColor(SIMD4<Float>(0.05, 0.07, 0.12, 0.98), SIMD4<Float>(0.98, 0.99, 1.0, 0.98), pal.light)
-        let neutralFill = mixColor(SIMD4<Float>(1, 1, 1, 0.08), SIMD4<Float>(0.08, 0.12, 0.22, 0.07), pal.light)
-        let neutralBorder = pal.glassBorder
-        let denyProminentFill = SIMD4<Float>(0.86, 0.26, 0.32, 0.90)
-        let denyProminentBorder = SIMD4<Float>(1.0, 0.60, 0.64, 0.50)
+        // Calm monochrome Gestalt borderless buttons: crisp white Allow (obsidian in light mode), quiet flat neutral Deny
+        let primaryFill = mixColor(SIMD4<Float>(0.96, 0.96, 0.97, 0.97), SIMD4<Float>(0.09, 0.09, 0.10, 0.95), pal.light)
+        let primaryText = mixColor(SIMD4<Float>(0.05, 0.05, 0.06, 0.98), SIMD4<Float>(0.98, 0.98, 0.99, 0.98), pal.light)
+        let neutralFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.062), pal.light)
+        let denyProminentFill = SIMD4<Float>(0.86, 0.26, 0.32, 0.92)
         let whiteText = SIMD4<Float>(1, 1, 1, 0.98)
 
         let snapRev = req.revision
@@ -320,35 +317,33 @@ public enum ApprovalCardView {
             addActionButton(
                 label: "Dismiss",
                 fill: neutralFill,
-                border: neutralBorder,
-                borderWidth: 0.7,
                 textColor: pal.skyTextPrimary,
                 action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: true)
             )
         } else if req.kind == "plan" {
-            addActionButton(label: "Ask", fill: primaryFill, border: .zero, borderWidth: 0, textColor: primaryText, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "default", revision: snapRev, ended: false))
-            addActionButton(label: "Accept edits", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.skyTextPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "acceptEdits", revision: snapRev, ended: false))
-            addActionButton(label: "Auto", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.skyTextPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "auto", revision: snapRev, ended: false))
-            addActionButton(label: "Deny", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.textSecondary, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+            addActionButton(label: "Ask", fill: primaryFill, textColor: primaryText, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "default", revision: snapRev, ended: false))
+            addActionButton(label: "Accept edits", fill: neutralFill, textColor: pal.skyTextPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "acceptEdits", revision: snapRev, ended: false))
+            addActionButton(label: "Auto", fill: neutralFill, textColor: pal.skyTextPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "auto", revision: snapRev, ended: false))
+            addActionButton(label: "Deny", fill: neutralFill, textColor: pal.textSecondary, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
         } else if req.kind == "question" {
-            addActionButton(label: "Submit", fill: primaryFill, border: .zero, borderWidth: 0, textColor: primaryText, action: .submitQuestionAnswers(requestId: req.requestId, revision: snapRev, ended: false))
-            addActionButton(label: "Dismiss", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.skyTextMuted, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+            addActionButton(label: "Submit", fill: primaryFill, textColor: primaryText, action: .submitQuestionAnswers(requestId: req.requestId, revision: snapRev, ended: false))
+            addActionButton(label: "Dismiss", fill: neutralFill, textColor: pal.skyTextMuted, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
         } else {
             if req.defaultToNo {
-                addActionButton(label: "Deny", fill: denyProminentFill, border: denyProminentBorder, borderWidth: 0.8, textColor: whiteText, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
-                addActionButton(label: "Allow", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.skyTextPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+                addActionButton(label: "Deny", fill: denyProminentFill, textColor: whiteText, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+                addActionButton(label: "Allow", fill: neutralFill, textColor: pal.skyTextPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
             } else {
-                addActionButton(label: "Allow", fill: primaryFill, border: .zero, borderWidth: 0, textColor: primaryText, action: .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
-                addActionButton(label: "Deny", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.textSecondary, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+                addActionButton(label: "Allow", fill: primaryFill, textColor: primaryText, action: .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+                addActionButton(label: "Deny", fill: neutralFill, textColor: pal.textSecondary, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
             }
             if req.sessionRule != nil {
-                addActionButton(label: "Session", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.textSecondary, action: .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
+                addActionButton(label: "Session", fill: neutralFill, textColor: pal.textSecondary, action: .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
             }
             if req.alwaysRule != nil && !req.suppressAlwaysAllowRule {
-                addActionButton(label: "Always", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.textSecondary, action: .approveRequest(requestId: req.requestId, remember: "always", mode: nil, revision: snapRev, ended: false))
+                addActionButton(label: "Always", fill: neutralFill, textColor: pal.textSecondary, action: .approveRequest(requestId: req.requestId, remember: "always", mode: nil, revision: snapRev, ended: false))
             }
             if req.canCancelTurn {
-                addActionButton(label: "Cancel", fill: neutralFill, border: neutralBorder, borderWidth: 0.7, textColor: pal.skyTextMuted, action: .denyRequest(requestId: req.requestId, cancel: true, revision: snapRev, ended: false))
+                addActionButton(label: "Cancel", fill: neutralFill, textColor: pal.skyTextMuted, action: .denyRequest(requestId: req.requestId, cancel: true, revision: snapRev, ended: false))
             }
         }
 

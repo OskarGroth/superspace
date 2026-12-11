@@ -64,10 +64,10 @@ public enum SkyOverlayView {
             let backOpacity = cardsReveal * mixFloat(0.88, 1.0, fanT)
             let backClip = SIMD4<Float>(backX * scale, backY * scale, backW * scale, backH * scale)
 
-            ctx.addShadowRect(x: backX, y: backY + 5, w: backW, h: backH, radius: 16, spread: 18, opacity: backOpacity * 0.24)
+            ctx.addShadowRect(x: backX, y: backY + 7, w: backW, h: backH, radius: 18, spread: 24, opacity: backOpacity * mixFloat(0.26, 0.14, light))
             ctx.addSkyGlassRect(
-                x: backX, y: backY, w: backW, h: backH, radius: 16,
-                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.8,
+                x: backX, y: backY, w: backW, h: backH, radius: 18,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
                 opacity: backOpacity, glassStrength: 1.0
             )
 
@@ -111,8 +111,8 @@ public enum SkyOverlayView {
             }
         }
         ctx.addSkyGlassRect(
-            x: cardX, y: frontY, w: cardW, h: frontH, radius: 16,
-            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
+            x: cardX, y: frontY, w: cardW, h: frontH, radius: 18,
+            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
             opacity: cardsReveal, glassStrength: 1.0
         )
 
@@ -137,8 +137,8 @@ public enum SkyOverlayView {
             for tool in frontTurn.tools.prefix(4) {
                 let tw = Float(atlas.measureWidth(text: tool, role: .monoMedium, sizePt: 10.5)) + 20
                 if tx + tw > cardX + cardW - 14 { break }
-                let pillBg = mixColor(SIMD4<Float>(0, 0, 0, 0.28), SIMD4<Float>(0.08, 0.12, 0.22, 0.08), light)
-                ctx.addSolidRect(x: tx, y: cy, w: tw, h: 20, radius: 10, fill: pillBg, border: pal.hairlineColor, borderWidth: 0.5, opacity: cardsReveal)
+                let pillBg = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.055), light)
+                ctx.addSolidRect(x: tx, y: cy, w: tw, h: 20, radius: 10, fill: pillBg, border: .zero, borderWidth: 0, opacity: cardsReveal)
                 ctx.addSolidRect(x: tx + 7, y: cy + 7.5, w: 5, h: 5, radius: 2.5, fill: pal.goodGreen, opacity: cardsReveal)
                 ctx.drawLine(tool, x: tx + 15, y: cy + 3.5, role: .monoMedium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: cardsReveal * 0.9, clipPx: frontClip)
                 tx += tw + 6
@@ -210,7 +210,7 @@ public enum SkyOverlayView {
                 let cueY: Float = hasNotchBand ? (state.safeArea.top + 3.0) : 5.0
                 let cueFill = mixColor(
                     SIMD4<Float>(1, 1, 1, 0.13),
-                    SIMD4<Float>(0.08, 0.12, 0.22, 0.13),
+                    SIMD4<Float>(0.07, 0.07, 0.08, 0.13),
                     light
                 )
                 ctx.addSolidRect(
@@ -250,7 +250,7 @@ public enum SkyOverlayView {
                 let hitH: Float = ribbonH
                 let activeTextCol = pal.skyTextPrimary
                 let quietTextCol = pal.skyTextMuted
-                let lightBarCol = mixColor(SIMD4<Float>(1, 1, 1, 0.72), SIMD4<Float>(0.08, 0.12, 0.22, 0.58), light)
+                let lightBarCol = mixColor(SIMD4<Float>(1, 1, 1, 0.72), SIMD4<Float>(0.07, 0.07, 0.08, 0.58), light)
 
                 let leftStartX: Float = (state.presentationMode == .osPlane) ? 20 : 84
                 let notchMinX: Float = hasNotchBand ? Float(state.safeArea.topCutoutRectPt.minX) - 20 : windowW
@@ -563,11 +563,11 @@ public enum SkyOverlayView {
             let barH: Float = 30
             let bx = chatX + chatW - barW - 18
             let by: Float = 52 + topInset
-            ctx.addShadowRect(x: bx, y: by + 4, w: barW, h: barH, radius: 12, spread: 14, opacity: 0.24 * splitChatAlpha)
+            ctx.addShadowRect(x: bx, y: by + 6, w: barW, h: barH, radius: 14, spread: 18, opacity: mixFloat(0.26, 0.14, light) * splitChatAlpha)
             ctx.addSkyGlassRect(
-                x: bx, y: by, w: barW, h: barH, radius: 12,
-                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.85,
-                opacity: splitChatAlpha, glassStrength: 0.95
+                x: bx, y: by, w: barW, h: barH, radius: 14,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
+                opacity: splitChatAlpha, glassStrength: 1.0
             )
             let docCount = selection.documentSearchMatches.count
             let visCount = selection.searchMatches.count
@@ -624,9 +624,9 @@ public enum SkyOverlayView {
                 let chipClip = SIMD4<Float>(chipX * scale, chipY * scale, clampedChipW * scale, chipH * scale)
 
                 ctx.addSkyGlassRect(
-                    x: chipX, y: chipY, w: clampedChipW, h: chipH, radius: 10,
-                    fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
-                    opacity: 0.96, glassStrength: 0.90
+                    x: chipX, y: chipY, w: clampedChipW, h: chipH, radius: 14,
+                    fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
+                    opacity: 0.96, glassStrength: 1.0
                 )
 
                 if att.isImage, let cached = imageCache?.texture(forKey: "pending/\(att.id)") {
@@ -658,7 +658,7 @@ public enum SkyOverlayView {
                 let dismissX = chipX + clampedChipW - closeBtnW - 4
                 let dismissY = chipY + (chipH - 18) * 0.5
                 let dismissRect = CGRect(x: CGFloat(dismissX), y: CGFloat(dismissY), width: CGFloat(closeBtnW), height: 18)
-                let dismissBg = mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0.08, 0.12, 0.22, 0.10), light)
+                let dismissBg = mixColor(SIMD4<Float>(1, 1, 1, 0.10), SIMD4<Float>(0.07, 0.07, 0.08, 0.07), light)
                 ctx.addSolidRect(
                     x: dismissX, y: dismissY, w: closeBtnW, h: 18,
                     radius: 9, fill: dismissBg, border: .zero, borderWidth: 0,
@@ -689,8 +689,11 @@ public enum SkyOverlayView {
             let ch = Float(capsuleRect.height)
             let capsuleRadius = min(22.0, ch * 0.5)
 
+            // Apple Liquid Glass floating composer capsule: airy crystalline edge lensing,
+            // gossamer directional white specular rim (never a flat grey wireframe stroke),
+            // and soft wide ambient lift shadow underneath.
             let capsuleBorder: SIMD4<Float> = state.composerFocused
-                ? mixColor(SIMD4<Float>(1, 1, 1, 0.26), SIMD4<Float>(0.08, 0.12, 0.22, 0.24), light)
+                ? mixColor(SIMD4<Float>(1, 1, 1, 0.34), SIMD4<Float>(1, 1, 1, 0.94), light)
                 : pal.glassBorder
 
             // Unified Two-Regime Blur Rule:
@@ -704,22 +707,22 @@ public enum SkyOverlayView {
                     fill: pal.glassFill, opacity: skySmokeAlpha * 0.96, smokeIntensity: 0.88
                 )
             }
-            let ambientShadowBoost = mixFloat(1.0, 1.45, ambientBlend)
-            let splitShadowAlpha = (1.0 - skySmokeAlpha) * mixFloat(0.22, 0.14, light) * ambientShadowBoost
+            let ambientShadowBoost = mixFloat(1.0, 1.38, ambientBlend)
+            let splitShadowAlpha = (1.0 - skySmokeAlpha) * mixFloat(0.28, 0.16, light) * ambientShadowBoost
             if splitShadowAlpha > 0.005 {
                 ctx.addShadowRect(
-                    x: cx, y: cy + 4, w: cw, h: ch,
-                    radius: capsuleRadius, spread: mixFloat(14, 22, ambientBlend), opacity: min(0.45, splitShadowAlpha)
+                    x: cx, y: cy + 6, w: cw, h: ch,
+                    radius: capsuleRadius, spread: mixFloat(18, 26, ambientBlend), opacity: min(0.42, splitShadowAlpha)
                 )
             }
-            let ambientGlassOpacity = mixFloat(1.0, mixFloat(0.90, 0.94, light), ambientBlend)
+            let ambientGlassOpacity = mixFloat(1.0, mixFloat(0.92, 0.96, light), ambientBlend)
             ctx.addSkyGlassRect(
                 x: cx, y: cy, w: cw, h: ch, radius: capsuleRadius,
                 fill: pal.glassFill,
                 border: capsuleBorder,
-                borderWidth: (state.composerFocused || state.voiceRecording) ? 1.15 : 0.75,
+                borderWidth: (state.composerFocused || state.voiceRecording) ? 1.15 : 1.0,
                 opacity: ambientGlassOpacity,
-                glassStrength: mixFloat(0.75, 1.0, max(expClamped, ambientBlend))
+                glassStrength: 1.0
             )
 
             // Volumetric 3D Pearl Sky Orb (Mode 2): smoothly glides to dead-center when tucked into circular medallion!
@@ -749,13 +752,13 @@ public enum SkyOverlayView {
             let pillContentReveal = (ambientBlend > 0.05) ? smoothstep(0.32, 0.88, ambientPillExpand) : 1.0
             let hasDraft = !state.composerText.isEmpty || !state.markedText.isEmpty || !state.pendingAttachments.isEmpty
             var rightEdge = cx + cw - 10
-            let microBg = mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0.08, 0.12, 0.22, 0.08), light)
+            let microBg = mixColor(SIMD4<Float>(1, 1, 1, 0.10), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), light)
 
             if pillContentReveal > 0.04 {
                 if hasDraft {
                     let sendRect = CGRect(x: CGFloat(rightEdge - 26), y: CGFloat(cy + ch - 35), width: 26, height: 26)
-                    let sendFill = mixColor(SIMD4<Float>(0.96, 0.97, 0.98, 0.96), SIMD4<Float>(0.09, 0.11, 0.15, 0.94), light)
-                    let sendInk = mixColor(SIMD4<Float>(0.05, 0.06, 0.09, 0.98), SIMD4<Float>(0.98, 0.99, 1.0, 0.98), light)
+                    let sendFill = mixColor(SIMD4<Float>(0.96, 0.96, 0.97, 0.97), SIMD4<Float>(0.08, 0.08, 0.09, 0.95), light)
+                    let sendInk = mixColor(SIMD4<Float>(0.05, 0.05, 0.06, 0.98), SIMD4<Float>(0.98, 0.98, 0.99, 0.98), light)
                     ctx.addSolidRect(
                         x: Float(sendRect.minX), y: Float(sendRect.minY), w: 26, h: 26,
                         radius: 13, fill: sendFill,
@@ -899,13 +902,13 @@ public enum SkyOverlayView {
             let popY: Float = (hasNotchBand ? max(32, state.safeArea.top) : (menuReveal > 0.05 ? 36 : 10)) + 8
 
             ctx.addShadowRect(
-                x: popX, y: popY + 4, w: popW, h: popH,
-                radius: 14, spread: 16, opacity: 0.24 * workspaceAlpha
+                x: popX, y: popY + 6, w: popW, h: popH,
+                radius: 16, spread: 22, opacity: mixFloat(0.28, 0.14, light) * workspaceAlpha
             )
             ctx.addSkyGlassRect(
-                x: popX, y: popY, w: popW, h: popH, radius: 14,
-                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.65,
-                opacity: 0.95 * workspaceAlpha, glassStrength: 0.95
+                x: popX, y: popY, w: popW, h: popH, radius: 16,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
+                opacity: 0.96 * workspaceAlpha, glassStrength: 1.0
             )
 
             var ry = popY + padY
