@@ -1513,4 +1513,73 @@ final class SuperspaceCoreTests: XCTestCase {
             )
         }
     }
+
+    func testOSPlaneSummonSpringAndAmbientSkyIdlePolicy() {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let spy = MockWorkspaceHostDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+
+        XCTAssertEqual(state.presentationMode, .window)
+        XCTAssertTrue(state.isSummonedTarget)
+        XCTAssertFalse(state.isAmbientSkyMode)
+
+        // Pressing global summon from standard Window mode enters OS Plane (summoned)
+        controller.handle(action: .toggleSpaceSummon)
+        XCTAssertEqual(state.presentationMode, .osPlane)
+        XCTAssertTrue(state.isSummonedTarget)
+
+        // Toggling summon again springs smoothly from 1.0 -> 0.0 (Ambient Floating Sky over macOS)
+        controller.handle(action: .toggleSpaceSummon)
+        XCTAssertFalse(state.isSummonedTarget)
+        XCTAssertFalse(state.allSpringsSettled)
+
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertTrue(state.isAmbientSkyMode)
+        XCTAssertEqual(state.spaceSummonSpring.position, 0.0, accuracy: 0.02)
+        // Collapsed Ambient Floating Sky suspends cleanly to 0Hz once idle settle window elapses, even with Contours selected!
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 1.0)
+        XCTAssertTrue(state.canSuspendTo0Hz)
+
+        // Switching back to standard Window mode restores summoned state
+        controller.handle(action: .setPresentationMode(.window))
+        XCTAssertEqual(state.presentationMode, .window)
+        XCTAssertTrue(state.isSummonedTarget)
+    }
+
+    func testAmbientAutoTuckOrbSpringAndPreferencesPersistence() throws {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+
+        // Collapse into OS Plane Ambient Sky with auto-tuck enabled -> pill springs smoothly down to 0.0 (tucked orb)
+        state.ambientAutoTuck = true
+        state.setPresentationMode(.osPlane, summoned: false, immediate: false)
+        XCTAssertFalse(state.wantsAmbientPillExpanded)
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertEqual(state.ambientPillSpring.position, 0.0, accuracy: 0.02)
+
+        // Hovering near the orb blooms the Sky Capsule open smoothly (`0.0 -> 1.0`)
+        state.ambientPointerHovering = true
+        state.syncAmbientPillSpring()
+        XCTAssertTrue(state.wantsAmbientPillExpanded)
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertEqual(state.ambientPillSpring.position, 1.0, accuracy: 0.02)
+
+        // Preferences round-trip cleanly via atomic 0600 JSON file
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("prefs-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("preferences.json")
+        let prefs = MetalAppPreferences(presentationMode: .osPlane, ambientAutoTuck: false)
+        prefs.save(to: fileURL)
+        let loaded = MetalAppPreferences.load(from: fileURL)
+        XCTAssertEqual(loaded, prefs)
+    }
 }

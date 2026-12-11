@@ -1,0 +1,463 @@
+import AppKit
+import Carbon.HIToolbox
+import Darwin
+import SuperspaceCore
+
+// MARK: - Dynamic SkyLight `SLSSpace` Bridge (SIP-Safe Own-Process Windows + Public AppKit Fallback)
+
+/// Dynamically resolves macOS SkyLight private space symbols via `dlopen`/`dlsym` so `SuperspaceMetal`
+/// has zero hard link-time dependency on private frameworks and degrades gracefully to public AppKit
+/// `.canJoinAllSpaces` + `.fullScreenAuxiliary` if Apple ever changes a symbol signature.
+///
+/// Works cleanly with SIP enabled because it operates strictly on spaces & windows owned by this process.
+final class SkyLightSpaceBridge {
+    private typealias MainConnectionIDFn = @convention(c) () -> Int32
+    private typealias SpaceCreateFn = @convention(c) (Int32, Int32, CFDictionary?) -> UInt64
+    private typealias SpaceDestroyFn = @convention(c) (Int32, UInt64) -> Int32
+    private typealias SpaceSetAbsoluteLevelFn = @convention(c) (Int32, UInt64, Int32) -> Int32
+    private typealias AddWindowsToSpacesFn = @convention(c) (Int32, CFArray, CFArray) -> Int32
+    private typealias RemoveWindowsFromSpacesFn = @convention(c) (Int32, CFArray, CFArray) -> Int32
+    private typealias ShowSpacesFn = @convention(c) (Int32, CFArray) -> Int32
+    private typealias HideSpacesFn = @convention(c) (Int32, CFArray) -> Int32
+
+    private var handle: UnsafeMutableRawPointer?
+    private let mainConnectionID: MainConnectionIDFn?
+    private let spaceCreate: SpaceCreateFn?
+    private let spaceDestroy: SpaceDestroyFn?
+    private let spaceSetAbsoluteLevel: SpaceSetAbsoluteLevelFn?
+    private let addWindowsToSpaces: AddWindowsToSpacesFn?
+    private let removeWindowsFromSpaces: RemoveWindowsFromSpacesFn?
+    private let showSpaces: ShowSpacesFn?
+    private let hideSpaces: HideSpacesFn?
+
+    private var activeSpaceID: UInt64 = 0
+    private var attachedWindowNumber: Int = 0
+    private var currentLevel: Int32 = 0
+
+    var isAvailable: Bool {
+        mainConnectionID != nil &&
+        spaceCreate != nil &&
+        spaceDestroy != nil &&
+        spaceSetAbsoluteLevel != nil &&
+        addWindowsToSpaces != nil &&
+        removeWindowsFromSpaces != nil &&
+        showSpaces != nil &&
+        hideSpaces != nil
+    }
+
+    var isAttached: Bool {
+        activeSpaceID != 0 && attachedWindowNumber != 0
+    }
+
+    init() {
+        let path = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+        let h = dlopen(path, RTLD_LAZY | RTLD_LOCAL)
+        self.handle = h
+
+        func load<T>(_ name: String, as type: T.Type) -> T? {
+            guard let h, let sym = dlsym(h, name) else { return nil }
+            return unsafeBitCast(sym, to: type)
+        }
+
+        self.mainConnectionID = load("SLSMainConnectionID", as: MainConnectionIDFn.self)
+        self.spaceCreate = load("SLSSpaceCreate", as: SpaceCreateFn.self)
+        self.spaceDestroy = load("SLSSpaceDestroy", as: SpaceDestroyFn.self)
+        self.spaceSetAbsoluteLevel = load("SLSSpaceSetAbsoluteLevel", as: SpaceSetAbsoluteLevelFn.self)
+        self.addWindowsToSpaces = load("SLSAddWindowsToSpaces", as: AddWindowsToSpacesFn.self)
+        self.removeWindowsFromSpaces = load("SLSRemoveWindowsFromSpaces", as: RemoveWindowsFromSpacesFn.self)
+        self.showSpaces = load("SLSShowSpaces", as: ShowSpacesFn.self)
+        self.hideSpaces = load("SLSHideSpaces", as: HideSpacesFn.self)
+    }
+
+    deinit {
+        detach()
+        if let handle {
+            dlclose(handle)
+        }
+    }
+
+    @discardableResult
+    func attach(windowNumber: Int, absoluteLevel: Int32) -> Bool {
+        guard isAvailable, windowNumber > 0 else { return false }
+        guard let cid = mainConnectionID?(), cid != 0 else { return false }
+
+        if activeSpaceID != 0 {
+            if attachedWindowNumber == windowNumber {
+                setLevel(absoluteLevel)
+                return true
+            }
+            detach()
+        }
+
+        // Type `1` = system/overlay space owned by our connection
+        guard let sid = spaceCreate?(cid, 1, nil), sid != 0 else { return false }
+        _ = spaceSetAbsoluteLevel?(cid, sid, absoluteLevel)
+
+        let winArr = [NSNumber(value: windowNumber)] as CFArray
+        let spaceArr = [NSNumber(value: sid)] as CFArray
+        _ = addWindowsToSpaces?(cid, winArr, spaceArr)
+        _ = showSpaces?(cid, spaceArr)
+
+        activeSpaceID = sid
+        attachedWindowNumber = windowNumber
+        currentLevel = absoluteLevel
+        return true
+    }
+
+    func setLevel(_ absoluteLevel: Int32) {
+        guard activeSpaceID != 0, currentLevel != absoluteLevel else { return }
+        guard let cid = mainConnectionID?(), cid != 0 else { return }
+        _ = spaceSetAbsoluteLevel?(cid, activeSpaceID, absoluteLevel)
+        currentLevel = absoluteLevel
+    }
+
+    func detach() {
+        guard activeSpaceID != 0 else { return }
+        if let cid = mainConnectionID?(), cid != 0 {
+            let spaceArr = [NSNumber(value: activeSpaceID)] as CFArray
+            if attachedWindowNumber > 0 {
+                let winArr = [NSNumber(value: attachedWindowNumber)] as CFArray
+                _ = removeWindowsFromSpaces?(cid, winArr, spaceArr)
+            }
+            _ = hideSpaces?(cid, spaceArr)
+            _ = spaceDestroy?(cid, activeSpaceID)
+        }
+        activeSpaceID = 0
+        attachedWindowNumber = 0
+        currentLevel = 0
+    }
+}
+
+// MARK: - Global Carbon Hotkey (`⌥Space` — Zero Accessibility Permission Required)
+
+/// Registers a global macOS hotkey via Carbon `RegisterEventHotKey` so `⌥Space` summons or
+/// collapses Superspace from *any* app or fullscreen Space without requiring Accessibility consent.
+final class GlobalSummonHotkey {
+    private var hotKeyRef: EventHotKeyRef?
+    private var eventHandlerRef: EventHandlerRef?
+    private var callback: (() -> Void)?
+
+    private static weak var activeInstance: GlobalSummonHotkey?
+
+    func registerOptionSpace(onTrigger: @escaping () -> Void) {
+        unregister()
+        callback = onTrigger
+        Self.activeInstance = self
+
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+
+        let handler: EventHandlerUPP = { _, eventRef, _ in
+            guard let eventRef else { return noErr }
+            var hkID = EventHotKeyID()
+            let err = GetEventParameter(
+                eventRef,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hkID
+            )
+            if err == noErr && hkID.signature == 0x5353_5043 /* 'SSPC' */ && hkID.id == 1 {
+                DispatchQueue.main.async {
+                    GlobalSummonHotkey.activeInstance?.callback?()
+                }
+            }
+            return noErr
+        }
+
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            handler,
+            1,
+            &eventType,
+            nil,
+            &eventHandlerRef
+        )
+        guard installStatus == noErr else { return }
+
+        let hotKeyID = EventHotKeyID(signature: 0x5353_5043 /* 'SSPC' */, id: 1)
+        _ = RegisterEventHotKey(
+            UInt32(kVK_Space),
+            UInt32(optionKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+    }
+
+    func unregister() {
+        if let hk = hotKeyRef {
+            UnregisterEventHotKey(hk)
+            hotKeyRef = nil
+        }
+        if let eh = eventHandlerRef {
+            RemoveEventHandler(eh)
+            eventHandlerRef = nil
+        }
+        callback = nil
+        if Self.activeInstance === self {
+            Self.activeInstance = nil
+        }
+    }
+
+    deinit {
+        unregister()
+    }
+}
+
+// MARK: - SpaceSurfaceController (Window <-> Summonable OS Plane <-> Ambient Floating Sky)
+
+/// Coordinates macOS window geometry, SkyLight `SLSSpace` attachment, click-through hit-testing
+/// in Ambient Floating Sky mode, previous-app focus handoff, and the global `⌥Space` hotkey.
+final class SpaceSurfaceController {
+    private weak var window: NSWindow?
+    private weak var contentView: NSView?
+    private let skyLight = SkyLightSpaceBridge()
+    private let globalHotkey = GlobalSummonHotkey()
+
+    private var activeMode: WindowPresentationMode = .window
+    private var savedWindowFrame: NSRect?
+    private var previousFrontApp: NSRunningApplication?
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
+    private var ambientTuckTimer: Timer?
+    private weak var latestState: WorkspaceState?
+    private var ambientInteractiveRectsViewPt: [CGRect] = []
+    private var isAmbientClickThroughActive: Bool = false
+
+    private let summonedLevel: Int32 = Int32(CGWindowLevelForKey(.mainMenuWindow)) + 1
+    private let ambientLevel: Int32 = Int32(CGWindowLevelForKey(.floatingWindow))
+
+    var isUsingSkyLightSpace: Bool { skyLight.isAttached }
+
+    func attach(window: NSWindow, contentView: NSView, onGlobalHotkey: @escaping () -> Void) {
+        self.window = window
+        self.contentView = contentView
+        globalHotkey.registerOptionSpace(onTrigger: onGlobalHotkey)
+    }
+
+    func shutdown() {
+        stopAmbientMouseMonitors()
+        globalHotkey.unregister()
+        skyLight.detach()
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    /// Synchronizes macOS window chrome, `SLSSpace` level, screen frame, and click-through monitors
+    /// with the latest `WorkspaceState` + `RenderScene`. Safe to call every frame (no-ops when unchanged).
+    func sync(state: WorkspaceState, scene: RenderScene?, inHarnessMode: Bool) {
+        self.latestState = state
+        guard !inHarnessMode, let win = window else { return }
+
+        if activeMode != state.presentationMode {
+            transition(window: win, to: state.presentationMode, summoned: state.isSummonedTarget)
+        }
+
+        guard state.presentationMode == .osPlane else {
+            state.isSkyLightSpaceActive = false
+            state.safeTopInsetPt = 0
+            if state.ambientPointerHovering {
+                state.ambientPointerHovering = false
+                state.syncAmbientPillSpring()
+            }
+            return
+        }
+
+        state.isSkyLightSpaceActive = skyLight.isAttached
+        let screenSafeTop = Float(win.screen?.safeAreaInsets.top ?? NSScreen.main?.safeAreaInsets.top ?? 0)
+        if abs(state.safeTopInsetPt - screenSafeTop) > 0.5 {
+            state.safeTopInsetPt = screenSafeTop
+        }
+        ambientInteractiveRectsViewPt = scene?.ambientInteractiveRectsPt ?? []
+
+        let summonPos = state.spaceSummonSpring.position
+        let summonTarget = state.spaceSummonSpring.target
+        let inAmbientCollapsed = (summonTarget < 0.5 && summonPos < 0.08)
+
+        // Dynamically step SLSSpace / window level between Full-Bleed OS Plane (above menu bar) and Ambient Floating Sky
+        let desiredLevel: Int32 = (summonTarget >= 0.5 || summonPos > 0.15) ? summonedLevel : ambientLevel
+        if skyLight.isAttached {
+            skyLight.setLevel(desiredLevel)
+        } else {
+            let nsLevel = NSWindow.Level(rawValue: Int(desiredLevel))
+            if win.level != nsLevel {
+                win.level = nsLevel
+            }
+        }
+
+        if inAmbientCollapsed {
+            ensureAmbientMouseMonitors()
+            updateClickThroughForCurrentPointer()
+        } else {
+            stopAmbientMouseMonitors()
+            if win.ignoresMouseEvents {
+                win.ignoresMouseEvents = false
+            }
+            isAmbientClickThroughActive = false
+        }
+    }
+
+    /// Called right before summoning (`0 -> 1`) so we remember the user's previous app and focus Superspace cleanly.
+    func willSummonOSPlane() {
+        guard let win = window else { return }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousFrontApp = front
+        }
+        // Snap onto whichever screen currently holds the pointer and refresh notch safe area
+        if let activeScreen = screenUnderPointer() ?? win.screen ?? NSScreen.main {
+            if !win.frame.equalTo(activeScreen.frame) {
+                win.setFrame(activeScreen.frame, display: true)
+            }
+            latestState?.safeTopInsetPt = Float(activeScreen.safeAreaInsets.top)
+        }
+        win.ignoresMouseEvents = false
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    /// Called right after collapsing (`1 -> 0`) into Ambient Floating Sky to hand focus back to the previous Mac app.
+    func didCollapseToAmbientSky() {
+        if let prev = previousFrontApp, !prev.isTerminated {
+            prev.activate(options: [])
+        }
+        previousFrontApp = nil
+    }
+
+    // MARK: - Window <-> OS Plane Transition
+
+    private func transition(window win: NSWindow, to mode: WindowPresentationMode, summoned: Bool) {
+        activeMode = mode
+
+        switch mode {
+        case .osPlane:
+            if savedWindowFrame == nil {
+                savedWindowFrame = win.frame
+            }
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previousFrontApp = front
+            }
+            let targetScreen = screenUnderPointer() ?? win.screen ?? NSScreen.main
+            win.styleMask = [.borderless]
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            win.hasShadow = false
+            win.isMovableByWindowBackground = false
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            if let screenFrame = targetScreen?.frame {
+                win.setFrame(screenFrame, display: true)
+            }
+
+            let level = summoned ? summonedLevel : ambientLevel
+            let attached = skyLight.attach(windowNumber: win.windowNumber, absoluteLevel: level)
+            if !attached {
+                win.level = NSWindow.Level(rawValue: Int(level))
+            }
+
+            if summoned {
+                win.ignoresMouseEvents = false
+                NSApp.activate(ignoringOtherApps: true)
+                win.makeKeyAndOrderFront(nil)
+            } else {
+                win.orderFrontRegardless()
+            }
+
+        case .window:
+            stopAmbientMouseMonitors()
+            skyLight.detach()
+            win.ignoresMouseEvents = false
+            win.level = .normal
+            win.collectionBehavior = [.fullScreenPrimary]
+            win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.isOpaque = true
+            win.backgroundColor = NSColor(calibratedRed: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
+            win.hasShadow = true
+            win.isMovableByWindowBackground = false
+            if let saved = savedWindowFrame {
+                win.setFrame(saved, display: true)
+                savedWindowFrame = nil
+            } else {
+                win.setFrame(NSRect(x: 120, y: 120, width: 1360, height: 860), display: true)
+                win.center()
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    // MARK: - Ambient Click-Through Hit-Testing
+
+    private func ensureAmbientMouseMonitors() {
+        guard globalMouseMonitor == nil else { return }
+        isAmbientClickThroughActive = true
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+            self?.updateClickThroughForCurrentPointer()
+        }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+            self?.updateClickThroughForCurrentPointer()
+            return event
+        }
+    }
+
+    private func stopAmbientMouseMonitors() {
+        ambientTuckTimer?.invalidate()
+        ambientTuckTimer = nil
+        if let g = globalMouseMonitor {
+            NSEvent.removeMonitor(g)
+            globalMouseMonitor = nil
+        }
+        if let l = localMouseMonitor {
+            NSEvent.removeMonitor(l)
+            localMouseMonitor = nil
+        }
+        isAmbientClickThroughActive = false
+    }
+
+    private func updateClickThroughForCurrentPointer() {
+        guard isAmbientClickThroughActive, let win = window, let view = contentView else { return }
+        let screenPt = NSEvent.mouseLocation
+        let winPt = win.convertPoint(fromScreen: screenPt)
+        let viewPt = view.convert(winPt, from: nil)
+        let hitInteractive = ambientInteractiveRectsViewPt.contains(where: { $0.contains(viewPt) })
+        let shouldIgnore = !hitInteractive
+        if win.ignoresMouseEvents != shouldIgnore {
+            win.ignoresMouseEvents = shouldIgnore
+        }
+
+        // Smooth hover-to-bloom for Auto-Tuck Pearl Orb (instant expand on hover, gentle 0.45s grace before tucking)
+        guard let st = latestState else { return }
+        if hitInteractive {
+            ambientTuckTimer?.invalidate()
+            ambientTuckTimer = nil
+            if !st.ambientPointerHovering {
+                st.ambientPointerHovering = true
+                st.syncAmbientPillSpring()
+            }
+        } else if st.ambientPointerHovering && ambientTuckTimer == nil {
+            ambientTuckTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.ambientTuckTimer = nil
+                if let s = self.latestState, s.ambientPointerHovering {
+                    s.ambientPointerHovering = false
+                    s.syncAmbientPillSpring()
+                }
+            }
+        }
+    }
+
+    private func screenUnderPointer() -> NSScreen? {
+        let loc = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(loc) })
+    }
+}

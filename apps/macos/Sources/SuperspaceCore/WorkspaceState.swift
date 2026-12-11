@@ -1,6 +1,65 @@
 import Foundation
 import CoreGraphics
 
+public enum WindowPresentationMode: String, CaseIterable, Codable, Equatable, Sendable {
+    /// Standard movable macOS desktop window.
+    case window
+    /// Summonable full-bleed OS Plane (`1.0`) <-> transparent click-through Ambient Floating Sky (`0.0`).
+    case osPlane
+
+    public var label: String {
+        switch self {
+        case .window: return "Window"
+        case .osPlane: return "OS Space"
+        }
+    }
+}
+
+/// Persisted lightweight local UI preferences (`~/Library/Application Support/SuperspaceMetal/preferences.json`).
+public struct MetalAppPreferences: Codable, Equatable, Sendable {
+    public var presentationMode: WindowPresentationMode
+    public var ambientAutoTuck: Bool
+
+    public init(presentationMode: WindowPresentationMode = .window, ambientAutoTuck: Bool = true) {
+        self.presentationMode = presentationMode
+        self.ambientAutoTuck = ambientAutoTuck
+    }
+
+    public static var defaultFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base
+            .appendingPathComponent("SuperspaceMetal", isDirectory: true)
+            .appendingPathComponent("preferences.json")
+    }
+
+    public static func load(from url: URL? = nil) -> MetalAppPreferences {
+        let target = url ?? defaultFileURL
+        guard let data = try? Data(contentsOf: target),
+              let decoded = try? JSONDecoder().decode(MetalAppPreferences.self, from: data) else {
+            return MetalAppPreferences()
+        }
+        return decoded
+    }
+
+    public func save(to url: URL? = nil) {
+        let target = url ?? Self.defaultFileURL
+        let dir = target.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? enc.encode(self) else { return }
+        let tmp = dir.appendingPathComponent(".preferences.\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: tmp, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+            _ = try FileManager.default.replaceItemAt(target, withItemAt: tmp)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+}
+
 public enum ArtifactSceneMode: Int, CaseIterable, Sendable {
     case vivid = 0
     case white = 1
@@ -555,6 +614,9 @@ public enum HitAction {
     case settingsSurfaceAction(SettingsSurfaceAction)
     case removePendingAttachment(String)
     case retryOutbox
+    case setPresentationMode(WindowPresentationMode)
+    case toggleSpaceSummon
+    case toggleAmbientAutoTuck
 }
 
 public struct HitRegion {
@@ -629,6 +691,8 @@ public struct RenderScene {
     public let settingsMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
+    public let backdropAlpha: Float
+    public let ambientInteractiveRectsPt: [CGRect]
     public let sidebarTrackXPt: Float?
     public let chatTrackXPt: Float?
     public let windowSizePx: (width: Int, height: Int)
@@ -671,6 +735,8 @@ public struct RenderScene {
         settingsMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
+        backdropAlpha: Float = 1.0,
+        ambientInteractiveRectsPt: [CGRect] = [],
         sidebarTrackXPt: Float? = nil,
         chatTrackXPt: Float? = nil,
         windowSizePx: (width: Int, height: Int) = (4, 4),
@@ -712,6 +778,8 @@ public struct RenderScene {
         self.settingsMaxScrollY = settingsMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
+        self.backdropAlpha = backdropAlpha
+        self.ambientInteractiveRectsPt = ambientInteractiveRectsPt
         self.sidebarTrackXPt = sidebarTrackXPt
         self.chatTrackXPt = chatTrackXPt
         self.windowSizePx = windowSizePx
@@ -892,6 +960,15 @@ public final class WorkspaceState: @unchecked Sendable {
     // Visual & interaction state
     public var sceneMode: ArtifactSceneMode = .nativeSurface
     public var backdropConfig = BackdropConfig()
+    public var presentationMode: WindowPresentationMode = .window
+    /// Updated by the macOS host shell when `SpaceSurfaceController` attaches via SkyLight `SLSSpace`.
+    public var isSkyLightSpaceActive: Bool = false
+    /// Top display notch / safe-area inset in points when running full-bleed in `.osPlane` mode.
+    public var safeTopInsetPt: Float = 0
+    /// When true, collapsed Ambient Floating Sky tucks smoothly into a quiet `44×44` Pearl Orb medallion until hovered, typing, or needs-you.
+    public var ambientAutoTuck: Bool = true
+    /// Live pointer hover signal over the Ambient Floating Sky Orb/Capsule.
+    public var ambientPointerHovering: Bool = false
     public var lightModeTarget: Bool = false
     public var skyCardsVisible: Bool = true
     public var skyDeckFanned: Bool = false
@@ -906,6 +983,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var settingsMaxScrollY: Double = 0
 
     // === 120Hz Velocity-Preserving Spring Bank ===
+    /// 0.0 = Ambient Floating Sky over macOS, 1.0 = Summoned Full-Bleed OS Plane
+    public var spaceSummonSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.86, initial: 1.0)
+    /// 0.0 = Tucked circular Pearl Orb medallion, 1.0 = Full Ambient Sky Capsule
+    public var ambientPillSpring = Spring1D.apple(response: 0.28, dampingFraction: 0.84, initial: 1.0)
     /// 0.0 = Split Workspace, 1.0 = Full-Bleed Artifact + Sky Overlay
     public var expansionSpring = Spring1D.apple(response: 0.38, dampingFraction: 0.84, initial: 0.0)
     /// 0.0 = Dark Obsidian, 1.0 = Light Nordic Daylight
@@ -1141,7 +1222,9 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public var allSpringsSettled: Bool {
         let slotsSettled = slotPresenceSprings.values.allSatisfy { $0.isSettled }
-        return expansionSpring.isSettled &&
+        return spaceSummonSpring.isSettled &&
+        ambientPillSpring.isSettled &&
+        expansionSpring.isSettled &&
         themeSpring.isSettled &&
         deckFanSpring.isSettled &&
         skyCardsSpring.isSettled &&
@@ -1165,8 +1248,9 @@ public final class WorkspaceState: @unchecked Sendable {
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
             return false
         }
-        // Keep living animated backdrops (`Contours` / `Aurora`) drifting smoothly in foreground unless explicitly suspended
-        if !allowLivingBackdropIdleSuspend && backdropConfig.style != .void && backdropConfig.speed > 0.001 {
+        // Keep living animated backdrops (`Contours` / `Aurora`) drifting smoothly in foreground unless explicitly suspended or collapsed to Ambient Sky
+        let inCollapsedAmbientSky = (presentationMode == .osPlane && spaceSummonSpring.target < 0.5 && spaceSummonSpring.position < 0.02)
+        if !inCollapsedAmbientSky && !allowLivingBackdropIdleSuspend && backdropConfig.style != .void && backdropConfig.speed > 0.001 {
             return false
         }
         // Keep animating when a continuous GPU shader slot is actually visible
@@ -1194,6 +1278,63 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public var isFullscreenTarget: Bool {
         expansionSpring.target > 0.5
+    }
+
+    public var isSummonedTarget: Bool {
+        presentationMode == .window || spaceSummonSpring.target > 0.5
+    }
+
+    public var isAmbientSkyMode: Bool {
+        presentationMode == .osPlane && spaceSummonSpring.position < 0.5
+    }
+
+    public var wantsAmbientPillExpanded: Bool {
+        presentationMode == .window
+            || isSummonedTarget
+            || !ambientAutoTuck
+            || ambientPointerHovering
+            || composerFocused
+            || !composerEditor.isEmpty
+            || !pendingAttachments.isEmpty
+            || !pendingRequests.isEmpty
+            || voiceRecording
+    }
+
+    public func syncAmbientPillSpring(immediate: Bool = false) {
+        let target: Double = wantsAmbientPillExpanded ? 1.0 : 0.0
+        if immediate {
+            ambientPillSpring.snap(to: target)
+        } else if abs(ambientPillSpring.target - target) > 0.001 {
+            ambientPillSpring.animate(to: target)
+            markDirty()
+        }
+    }
+
+    public func setPresentationMode(_ mode: WindowPresentationMode, summoned: Bool = true, immediate: Bool = false) {
+        presentationMode = mode
+        let target: Double = (mode == .window || summoned) ? 1.0 : 0.0
+        if immediate {
+            spaceSummonSpring.snap(to: target)
+        } else {
+            spaceSummonSpring.animate(to: target)
+        }
+        syncAmbientPillSpring(immediate: immediate)
+        markDirty()
+    }
+
+    public func toggleSpaceSummon(immediate: Bool = false) {
+        if presentationMode == .window {
+            setPresentationMode(.osPlane, summoned: true, immediate: immediate)
+            return
+        }
+        let nextTarget: Double = spaceSummonSpring.target > 0.5 ? 0.0 : 1.0
+        if immediate {
+            spaceSummonSpring.snap(to: nextTarget)
+        } else {
+            spaceSummonSpring.animate(to: nextTarget)
+        }
+        syncAmbientPillSpring(immediate: immediate)
+        markDirty()
     }
 
     public func toggleFullscreen() {
@@ -1325,6 +1466,9 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public func stepSprings(dt: Double) {
         elapsedTime += dt
+        syncAmbientPillSpring(immediate: false)
+        spaceSummonSpring.step(dt: dt)
+        ambientPillSpring.step(dt: dt)
         expansionSpring.step(dt: dt)
         themeSpring.step(dt: dt)
         deckFanSpring.step(dt: dt)

@@ -59,6 +59,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var userRequestedPreviewPort: Bool = false
     private let voiceRecorder = NativeVoiceRecorder()
     private let attentionNotifier = AttentionNotifier()
+    private let spaceSurfaceController = SpaceSurfaceController()
 
     // Harness & lifecycle flags
     var inHarnessMode: Bool = false {
@@ -290,6 +291,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.markDirty()
     }
 
+    func syncPresentationMode(summoning: Bool) {
+        let wantOpaque = (state.presentationMode == .window)
+        if metalLayer.isOpaque != wantOpaque {
+            metalLayer.isOpaque = wantOpaque
+        }
+        if state.presentationMode == .osPlane {
+            if summoning {
+                spaceSurfaceController.willSummonOSPlane()
+            } else {
+                controller.setFocus(.none)
+                spaceSurfaceController.didCollapseToAmbientSky()
+            }
+        }
+        spaceSurfaceController.sync(state: state, scene: renderer.lastScene, inHarnessMode: inHarnessMode)
+        state.markDirty()
+        requestRender()
+    }
+
     func copyToClipboard(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -460,6 +479,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         metalLayer.contentsScale = win.backingScaleFactor
         win.makeFirstResponder(self)
         isWindowOccluded = !win.occlusionState.contains(.visible)
+        metalLayer.isOpaque = (state.presentationMode == .window)
+
+        spaceSurfaceController.attach(window: win, contentView: self) { [weak self] in
+            guard let self, !self.inHarnessMode else { return }
+            self.controller.handle(action: .toggleSpaceSummon)
+        }
+        spaceSurfaceController.sync(state: state, scene: renderer.lastScene, inHarnessMode: inHarnessMode)
 
         // Strictly on-demand: do NOT eagerly boot Chromium OSR or PTY unless those slots are open!
         syncOSRLifecycle()
@@ -531,6 +557,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
+        spaceSurfaceController.shutdown()
         stopDisplayLink()
         attentionNotifier.clearBadge()
         voiceRecorder.cancel()
@@ -797,8 +824,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             useNativeOverlayComposer: false
         )
 
-        // Sync layout-derived scroll bounds & pure-Metal composer metrics BEFORE GPU encode
+        // Sync layout-derived scroll bounds, pure-Metal composer metrics & OS Space / Ambient click-through BEFORE GPU encode
         state.applyScrollMetrics(from: scene)
+        let wantOpaque = (state.presentationMode == .window)
+        if metalLayer.isOpaque != wantOpaque {
+            metalLayer.isOpaque = wantOpaque
+        }
+        spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
 
         // Dispatch debounced OSR / PTY resize notifications cleanly outside GPU encoding
         controller.notifySceneLayoutIfNeeded(
@@ -1429,6 +1461,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         } else if renderer.selection.hasSelection {
             renderer.selection.clearSelection()
             state.markDirty()
+        } else if state.presentationMode == .osPlane && state.isSummonedTarget {
+            controller.handle(action: .toggleSpaceSummon)
         }
     }
 

@@ -28,6 +28,16 @@ public enum SceneBuilder {
         let light = Float(clamp01(state.themeSpring.position))
         let expRaw = Float(state.expansionSpring.position)
         let expClamped = Float(clamp01(state.expansionSpring.position))
+        let summonRaw = (state.presentationMode == .osPlane) ? Float(clamp01(state.spaceSummonSpring.position)) : 1.0
+        let backdropAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.0, 0.86, summonRaw) : 1.0
+        let workspaceAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.12, 0.94, summonRaw) : 1.0
+        let ambientBlend = (state.presentationMode == .osPlane) ? (1.0 - smoothstep(0.05, 0.85, summonRaw)) : 0.0
+        let safeTopPt: Float = (state.presentationMode == .osPlane) ? max(0, state.safeTopInsetPt) : 0.0
+        let bloomLiftY: Float = (state.presentationMode == .osPlane) ? (1.0 - summonRaw) * 28.0 : 0.0
+        let workspaceTopOffset: Float = safeTopPt + bloomLiftY
+        let ambientPillExpand: Float = (state.presentationMode == .osPlane)
+            ? Float(clamp01(state.ambientPillSpring.position))
+            : 1.0
 
         ctx.beginFrame(scale: scale, light: light)
 
@@ -87,7 +97,7 @@ public enum SceneBuilder {
                     id: "companions",
                     axis: .horizontal,
                     gap: 12,
-                    padding: EdgeInsets(top: 46, right: 14, bottom: 14, left: 10),
+                    padding: EdgeInsets(top: 46 + workspaceTopOffset, right: 14, bottom: 14, left: 10),
                     align: .stretch,
                     minWidth: 250,
                     flexGrow: 1.0,
@@ -100,8 +110,8 @@ public enum SceneBuilder {
         let sidebarRect = resolved.rect(for: "sidebar") ?? CGRect(x: 0, y: 0, width: CGFloat(sidebarW), height: CGFloat(H))
         let chatRect = resolved.rect(for: "chat") ?? CGRect(x: CGFloat(sidebarW), y: 0, width: 380, height: CGFloat(H))
 
-        let splitChromeAlpha = 1.0 - smoothstep(0.04, 0.48, expClamped)
-        let splitChatAlpha = 1.0 - smoothstep(0.08, 0.56, expClamped)
+        let splitChromeAlpha = (1.0 - smoothstep(0.04, 0.48, expClamped)) * workspaceAlpha
+        let splitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha
 
         // Compute morphed + 120Hz spring-transitioned rects for each displayed companion slot
         var displaySlotRectsPt: [CGRect] = []
@@ -169,7 +179,7 @@ public enum SceneBuilder {
             let isFS = (idx == displayFSIdx)
             let presence = state.slotPresence(kind)
             let presenceAlpha = smoothstep(0.0, 0.72, presence)
-            let slotAlpha: Float = (isFS ? 1.0 : splitChromeAlpha) * presenceAlpha
+            let slotAlpha: Float = (isFS ? workspaceAlpha : splitChromeAlpha) * presenceAlpha
             if slotAlpha <= 0.01 || rectPt.width < 48 { continue }
 
             let slotRadiusPt: Float = isFS ? fsRadiusPt : 14.0
@@ -264,6 +274,7 @@ public enum SceneBuilder {
             state: state,
             sidebarRect: sidebarRect,
             windowH: H,
+            topInset: workspaceTopOffset,
             expClamped: expClamped,
             splitChromeAlpha: splitChromeAlpha
         )
@@ -276,6 +287,7 @@ public enum SceneBuilder {
             chatRect: chatRect,
             windowW: W,
             windowH: H,
+            topInset: workspaceTopOffset,
             composerH: composerH,
             expClamped: expClamped,
             splitChatAlpha: splitChatAlpha,
@@ -288,7 +300,7 @@ public enum SceneBuilder {
             splitChatAlpha: splitChatAlpha
         )
 
-        // 3. Morphing Composer Anchor Rect
+        // 3. Morphing Composer Anchor Rect (Split <-> Fullscreen Sky <-> Ambient Floating Sky over macOS)
         let splitCompRect = CGRect(
             x: chatRect.minX + 16,
             y: CGFloat(H - composerH - 18),
@@ -302,11 +314,35 @@ public enum SceneBuilder {
             width: skyCapsuleW,
             height: CGFloat(composerH)
         )
-        let capsuleRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expRaw))
+        let workspaceCompRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expRaw))
+        let fullAmbientW: CGFloat = min(500, CGFloat(W) - 48)
+        let tuckedOrbSize: CGFloat = 44
+        let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
+        let ambientCapsuleH: CGFloat = tuckedOrbSize + (CGFloat(composerH) - tuckedOrbSize) * CGFloat(ambientPillExpand)
+        let ambientCompRect = CGRect(
+            x: (CGFloat(W) - ambientCapsuleW) * 0.5,
+            y: CGFloat(H) - ambientCapsuleH - 28,
+            width: ambientCapsuleW,
+            height: ambientCapsuleH
+        )
+        let capsuleRect = (state.presentationMode == .osPlane)
+            ? lerpRect(ambientCompRect, workspaceCompRect, t: CGFloat(summonRaw))
+            : workspaceCompRect
 
         // 4. Approval Card & Wallet Turn Deck (`.skyBack` / `.skyFront`)
+        let ambientHitPad: CGFloat = (ambientPillExpand < 0.5) ? 20 : 12
+        var ambientInteractiveRectsPt: [CGRect] = [capsuleRect.insetBy(dx: -ambientHitPad, dy: -ambientHitPad)]
+        if !state.pendingAttachments.isEmpty {
+            ambientInteractiveRectsPt.append(CGRect(
+                x: capsuleRect.minX - 6,
+                y: capsuleRect.minY - 38,
+                width: capsuleRect.width + 12,
+                height: 36
+            ))
+        }
         var approvalTopY = Float(capsuleRect.minY) - (state.pendingAttachments.isEmpty ? 0 : 36)
         if let pendingReq = state.pendingRequests.first {
+            let prevTop = approvalTopY
             approvalTopY = ApprovalCardView.render(
                 ctx: ctx,
                 req: pendingReq,
@@ -314,13 +350,21 @@ public enum SceneBuilder {
                 capsuleRect: capsuleRect,
                 windowW: W
             )
+            if approvalTopY < prevTop {
+                ambientInteractiveRectsPt.append(CGRect(
+                    x: capsuleRect.minX - 12,
+                    y: CGFloat(approvalTopY) - 10,
+                    width: capsuleRect.width + 24,
+                    height: CGFloat(prevTop - approvalTopY) + 18
+                ))
+            }
         }
         SkyOverlayView.renderTurnDeck(
             ctx: ctx,
             state: state,
             capsuleRect: capsuleRect,
             approvalTopY: approvalTopY,
-            expClamped: expClamped
+            expClamped: expClamped * workspaceAlpha
         )
 
         // 5. Top Chrome, Stage Bar, Port/Shader Pills, Search Bar, Morphing Sky Capsule & HUD (`.skyTop`)
@@ -339,6 +383,10 @@ public enum SceneBuilder {
             windowW: W,
             expClamped: expClamped,
             splitChatAlpha: splitChatAlpha,
+            workspaceAlpha: workspaceAlpha,
+            ambientBlend: ambientBlend,
+            ambientPillExpand: ambientPillExpand,
+            topInset: workspaceTopOffset,
             useNativeOverlayComposer: useNativeOverlayComposer,
             imageCache: imageCache
         )
@@ -388,6 +436,7 @@ public enum SceneBuilder {
         let glassBandsPx = ctx.mergedGlassBands(pxW: pxW, pxH: pxH)
 
         let fullyCoveredByOpaqueSlot: Bool = {
+            guard backdropAlpha >= 0.999 else { return false }
             if let ws = webSlotGeo, webProvider.latestTexture != nil,
                ws.rectPx.x <= 0.5 && ws.rectPx.y <= 0.5 &&
                ws.rectPx.z >= Float(pxW) - 0.5 && ws.rectPx.w >= Float(pxH) - 0.5 &&
@@ -444,6 +493,8 @@ public enum SceneBuilder {
             settingsMaxScrollY: settingsMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
             backdropConfig: state.backdropConfig,
+            backdropAlpha: backdropAlpha,
+            ambientInteractiveRectsPt: ambientInteractiveRectsPt,
             sidebarTrackXPt: sidebarTrackXPt,
             chatTrackXPt: chatTrackXPt,
             windowSizePx: (width: pxW, height: pxH),

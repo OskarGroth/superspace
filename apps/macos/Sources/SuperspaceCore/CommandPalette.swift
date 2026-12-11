@@ -22,6 +22,7 @@ public enum PaletteAction: Equatable {
     case toggleVoice
     case retryOutbox
     case loadChatStressTest
+    case toggleOSPlane
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -281,6 +282,15 @@ public final class CommandPaletteController {
                 .newSession,
                 "create start agent claude codex gemini prompt",
                 95
+            ),
+            (
+                "cmd:toggle-os-plane",
+                state.presentationMode == .osPlane ? "Switch to Standard Window" : "Enter OS Space Mode",
+                "Summonable full-bleed OS surface + Ambient Floating Sky over macOS",
+                "⌥Space",
+                .toggleOSPlane,
+                "space plane overlay summon ambient sky macos fullscreen window",
+                90
             ),
             (
                 "cmd:toggle-fullscreen",

@@ -7,6 +7,9 @@ import simd
 /// Interactive actions emitted by the open-canvas Settings companion surface.
 public enum SettingsSurfaceAction: Equatable, Sendable {
     case setLightMode(Bool)
+    case setPresentationMode(WindowPresentationMode)
+    case toggleSpaceSummon
+    case toggleAmbientAutoTuck
     case setBackdropStyle(BackdropStyle)
     case setBackdropEnvironment(BackdropEnvironment)
     case customizeBackdropWithAgent
@@ -167,9 +170,9 @@ public enum SettingsSurfaceView {
             cursorY += 48
         }
 
-        // MARK: 2. Appearance (Dark / Light)
+        // MARK: 2. Appearance (Dark / Light) & Presence (Window / OS Space + Auto-tuck orb)
         do {
-            let blockH: Float = 54
+            let blockH: Float = 166
             if scrollVP.isVisible(y: cursorY, height: blockH) {
                 let y = drawY(cursorY)
                 UIPrimitives.drawFieldLabel(
@@ -195,8 +198,65 @@ public enum SettingsSurfaceView {
                     appendHit(segRects[0], action: .setLightMode(false))
                     appendHit(segRects[1], action: .setLightMode(true))
                 }
+
+                let presY = y + 66
+                UIPrimitives.drawFieldLabel(
+                    ctx: ctx,
+                    text: "Presence",
+                    x: leftX,
+                    y: presY,
+                    opacity: alpha,
+                    clipPx: slotClip
+                )
+                let presRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: ["Window", "OS Space"],
+                    selectedIndex: state.presentationMode == .osPlane ? 1 : 0,
+                    amberIndex: nil,
+                    x: leftX,
+                    y: presY + 20,
+                    w: contentW,
+                    h: 30,
+                    clipPx: slotClip
+                )
+                if presRects.count == 2 {
+                    appendHit(presRects[0], action: .setPresentationMode(.window))
+                    appendHit(presRects[1], action: .setPresentationMode(.osPlane))
+                }
+
+                let chipY = presY + 58
+                let tuckChipRect = UIPrimitives.drawQuietChip(
+                    ctx: ctx,
+                    label: state.ambientAutoTuck ? "Auto-tuck orb · On" : "Auto-tuck orb · Off",
+                    x: leftX,
+                    y: chipY,
+                    maxW: min(contentW, 180),
+                    selected: state.ambientAutoTuck,
+                    clipPx: slotClip
+                )
+                appendHit(tuckChipRect, action: .toggleAmbientAutoTuck)
+
+                let presenceCaption: String
+                if state.presentationMode == .osPlane {
+                    let backend = state.isSkyLightSpaceActive ? "SkyLight" : "Overlay"
+                    presenceCaption = "\(backend) · ⌥Space toggles full Space"
+                } else {
+                    presenceCaption = "⌥Space summons OS Space from any app"
+                }
+                let capX = Float(tuckChipRect.maxX) + 10
+                let capMaxW = CGFloat(max(40, (leftX + contentW) - capX))
+                ctx.drawLine(
+                    atlas.truncateSingleLine(text: presenceCaption, role: .regular, sizePt: 11.0, maxWidthPt: capMaxW),
+                    x: capX,
+                    y: chipY + 5.5,
+                    role: .regular,
+                    sizePt: 11.0,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.85,
+                    clipPx: slotClip
+                )
             }
-            cursorY += 68
+            cursorY += 176
         }
 
         drawHairline(at: cursorY)

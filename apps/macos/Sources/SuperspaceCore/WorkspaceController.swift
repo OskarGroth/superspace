@@ -29,6 +29,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func makeWorkspaceFirstResponder()
     func chatViewportHeightPt() -> Float
     func insertChatImageData(_ data: Data, sessionId: String, imageKey: String)
+    func syncPresentationMode(summoning: Bool)
 }
 
 public extension WorkspaceHostDelegate {
@@ -42,6 +43,7 @@ public extension WorkspaceHostDelegate {
     func makeWorkspaceFirstResponder() {}
     func chatViewportHeightPt() -> Float { 0 }
     func insertChatImageData(_ data: Data, sessionId: String, imageKey: String) {}
+    func syncPresentationMode(summoning: Bool) {}
 }
 
 /// Single canonical action & focus coordinator for the Superspace native workspace.
@@ -581,6 +583,27 @@ public final class WorkspaceController {
         case .retryOutbox:
             retryOutbox()
 
+        case .setPresentationMode(let mode):
+            let summoning = (mode == .osPlane)
+            state.setPresentationMode(mode, summoned: true)
+            MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
+            hostDelegate?.syncPresentationMode(summoning: summoning)
+
+        case .toggleSpaceSummon:
+            let willSummon = (state.presentationMode == .window) || !state.isSummonedTarget
+            let prevMode = state.presentationMode
+            state.toggleSpaceSummon()
+            if prevMode != state.presentationMode {
+                MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
+            }
+            hostDelegate?.syncPresentationMode(summoning: willSummon)
+
+        case .toggleAmbientAutoTuck:
+            state.ambientAutoTuck.toggle()
+            state.syncAmbientPillSpring()
+            MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
+            state.markDirty()
+
         case .focusSlot(let idx):
             if idx >= 0 && idx < state.companionSlots.count {
                 state.activeFullscreenSlotIndex = idx
@@ -599,6 +622,15 @@ public final class WorkspaceController {
             if state.hasWebSlotOpen {
                 hostDelegate?.syncWebContent()
             }
+
+        case .setPresentationMode(let mode):
+            handle(action: .setPresentationMode(mode))
+
+        case .toggleSpaceSummon:
+            handle(action: .toggleSpaceSummon)
+
+        case .toggleAmbientAutoTuck:
+            handle(action: .toggleAmbientAutoTuck)
 
         case .setBackdropStyle(let style):
             state.backdropConfig.style = style
@@ -721,6 +753,9 @@ public final class WorkspaceController {
             handle(action: .toggleVoice)
         case .retryOutbox:
             handle(action: .retryOutbox)
+        case .toggleOSPlane:
+            let next: WindowPresentationMode = (state.presentationMode == .osPlane) ? .window : .osPlane
+            handle(action: .setPresentationMode(next))
         case .loadChatStressTest:
             let payload = StressTestFixtures.makeHeavyChatThread(turnCount: 200)
             commandPalette.close()
