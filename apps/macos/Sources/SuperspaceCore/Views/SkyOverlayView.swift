@@ -176,6 +176,8 @@ public enum SkyOverlayView {
         windowW: Float,
         expClamped: Float,
         splitChatAlpha: Float,
+        workspaceAlpha: Float = 1.0,
+        ambientBlend: Float = 0.0,
         useNativeOverlayComposer: Bool,
         imageCache: ChatImageTextureCache? = nil
     ) -> ComposerRenderOutput {
@@ -187,8 +189,8 @@ public enum SkyOverlayView {
 
         ctx.activeLayer = .skyTop
 
-        // 5A. Calm Minimal Top-Right Chrome: `Changes   Terminal   |   ● <host>   (👤)`
-        do {
+        // 5A. Calm Minimal Top-Right Chrome: `Changes   Terminal   |   ● <host>   (👤)` (hidden in Ambient Floating Sky)
+        if workspaceAlpha > 0.05 {
             let inFullscreen = expClamped >= 0.5
             let barH: Float = 26
             let barY: Float = 10
@@ -425,7 +427,7 @@ public enum SkyOverlayView {
         }
 
         // 5D. Top-Left Fullscreen Exit Pill
-        let skyAlpha = smoothstep(0.32, 0.88, expClamped)
+        let skyAlpha = smoothstep(0.32, 0.88, expClamped) * workspaceAlpha
         if skyAlpha > 0.01 {
             let activeSlotKind = slots[fsIdx]
             let exitTitle = "← Split · \(activeSlotKind.label)"
@@ -583,10 +585,9 @@ public enum SkyOverlayView {
                 : pal.glassBorder
 
             // Unified Two-Regime Blur Rule:
-            // - Split Mode (`expClamped <= 0.05`): ZERO `Sky Smoke` halo; crisp Liquid Glass + subtle neutral drop shadow.
-            // - Fullscreen Sky (`expClamped > 0.05`): adaptive luminance-clamping `Sky Smoke` fades in smoothly by
-            //   `smoothstep(0.05, 0.72, expClamped)` to keep floating controls legible over bright foreign content.
-            let skySmokeAlpha = expClamped > 0.05 ? smoothstep(0.05, 0.72, expClamped) : 0.0
+            // - Split Mode (`expClamped <= 0.05`) & Ambient Floating Sky (`ambientBlend > 0.5`): ZERO `Sky Smoke` halo.
+            // - Fullscreen Sky (`expClamped > 0.05` & summoned): adaptive luminance-clamping `Sky Smoke` fades in smoothly.
+            let skySmokeAlpha = (expClamped > 0.05 ? smoothstep(0.05, 0.72, expClamped) : 0.0) * workspaceAlpha
             if skySmokeAlpha > 0.01 {
                 ctx.addSmokeHalo(
                     x: cx - 4, y: cy - 2, w: cw + 8, h: ch + 4,
@@ -594,20 +595,22 @@ public enum SkyOverlayView {
                     fill: pal.glassFill, opacity: skySmokeAlpha * 0.96, smokeIntensity: 0.88
                 )
             }
-            let splitShadowAlpha = (1.0 - skySmokeAlpha) * mixFloat(0.22, 0.14, light)
+            let ambientShadowBoost = mixFloat(1.0, 1.45, ambientBlend)
+            let splitShadowAlpha = (1.0 - skySmokeAlpha) * mixFloat(0.22, 0.14, light) * ambientShadowBoost
             if splitShadowAlpha > 0.005 {
                 ctx.addShadowRect(
                     x: cx, y: cy + 4, w: cw, h: ch,
-                    radius: capsuleRadius, spread: 14, opacity: splitShadowAlpha
+                    radius: capsuleRadius, spread: mixFloat(14, 22, ambientBlend), opacity: min(0.45, splitShadowAlpha)
                 )
             }
+            let ambientGlassOpacity = mixFloat(1.0, mixFloat(0.90, 0.94, light), ambientBlend)
             ctx.addSkyGlassRect(
                 x: cx, y: cy, w: cw, h: ch, radius: capsuleRadius,
                 fill: pal.glassFill,
                 border: capsuleBorder,
                 borderWidth: (state.composerFocused || state.voiceRecording) ? 1.15 : 0.75,
-                opacity: 1.0,
-                glassStrength: mixFloat(0.75, 1.0, expClamped)
+                opacity: ambientGlassOpacity,
+                glassStrength: mixFloat(0.75, 1.0, max(expClamped, ambientBlend))
             )
 
             // Volumetric 3D Pearl Sky Orb (Mode 2): orbState == 3 when live voice recording!
@@ -623,7 +626,9 @@ public enum SkyOverlayView {
                 audioLevel: state.voiceRecording ? state.voiceAudioLevel : 0,
                 opacity: 1.0
             )
-            if expClamped > 0.5 {
+            if ambientBlend > 0.5 {
+                ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -6, dy: -6), action: .toggleSpaceSummon))
+            } else if expClamped > 0.5 {
                 ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
             }
 
@@ -652,7 +657,18 @@ public enum SkyOverlayView {
                 ctx.drawLine(badge, x: Float(badgeRect.minX) + 8, y: Float(badgeRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9)
                 rightEdge -= (badgeW + 6)
 
-                if expClamped > 0.5 {
+                if ambientBlend > 0.5 {
+                    let spaceLbl = "Space"
+                    let sW = Float(atlas.measureWidth(text: spaceLbl, role: .medium, sizePt: 10.5)) + 16
+                    let sRect = CGRect(x: CGFloat(rightEdge - sW), y: CGFloat(cy + ch - 33), width: CGFloat(sW), height: 22)
+                    ctx.addSolidRect(
+                        x: Float(sRect.minX), y: Float(sRect.minY), w: sW, h: 22,
+                        radius: 7, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92
+                    )
+                    ctx.drawLine(spaceLbl, x: Float(sRect.minX) + 8, y: Float(sRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92)
+                    ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon))
+                    rightEdge -= (sW + 6)
+                } else if expClamped > 0.5 {
                     let cardsLbl = state.skyCardsVisible ? (state.skyDeckFanned ? "Stack" : "Deck") : "Cards"
                     let cW = Float(atlas.measureWidth(text: cardsLbl, role: .medium, sizePt: 10.5)) + 16
                     let cRect = CGRect(x: CGFloat(rightEdge - cW), y: CGFloat(cy + ch - 33), width: CGFloat(cW), height: 22)

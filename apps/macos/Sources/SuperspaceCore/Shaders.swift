@@ -883,10 +883,12 @@ fragment float4 kawaseUpFragment(
 
 fragment float4 blitSceneFragment(
     FullscreenOut in [[stage_in]],
-    texture2d<float> sceneTex [[texture(0)]]
+    texture2d<float> sceneTex [[texture(0)]],
+    constant float &blitAlpha [[buffer(0)]]
 ) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    return sceneTex.sample(s, in.uv);
+    float4 c = sceneTex.sample(s, in.uv);
+    return float4(c.rgb, c.a * clamp(blitAlpha, 0.0, 1.0));
 }
 
 // ============================================================================

@@ -1320,4 +1320,41 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(state.slotTransitionOrder.contains(.settings))
         XCTAssertEqual(state.slotPresence(.settings), 0.0, accuracy: 0.02)
     }
+
+    func testOSPlaneSummonSpringAndAmbientSkyIdlePolicy() {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let spy = MockWorkspaceHostDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+
+        XCTAssertEqual(state.presentationMode, .window)
+        XCTAssertTrue(state.isSummonedTarget)
+        XCTAssertFalse(state.isAmbientSkyMode)
+
+        // Pressing global summon from standard Window mode enters OS Plane (summoned)
+        controller.handle(action: .toggleSpaceSummon)
+        XCTAssertEqual(state.presentationMode, .osPlane)
+        XCTAssertTrue(state.isSummonedTarget)
+
+        // Toggling summon again springs smoothly from 1.0 -> 0.0 (Ambient Floating Sky over macOS)
+        controller.handle(action: .toggleSpaceSummon)
+        XCTAssertFalse(state.isSummonedTarget)
+        XCTAssertFalse(state.allSpringsSettled)
+
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertTrue(state.isAmbientSkyMode)
+        XCTAssertEqual(state.spaceSummonSpring.position, 0.0, accuracy: 0.02)
+        // Collapsed Ambient Floating Sky suspends cleanly to 0Hz once idle settle window elapses, even with Contours selected!
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 1.0)
+        XCTAssertTrue(state.canSuspendTo0Hz)
+
+        // Switching back to standard Window mode restores summoned state
+        controller.handle(action: .setPresentationMode(.window))
+        XCTAssertEqual(state.presentationMode, .window)
+        XCTAssertTrue(state.isSummonedTarget)
+    }
 }

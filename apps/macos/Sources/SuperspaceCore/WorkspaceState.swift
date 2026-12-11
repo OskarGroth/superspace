@@ -1,6 +1,20 @@
 import Foundation
 import CoreGraphics
 
+public enum WindowPresentationMode: String, CaseIterable, Equatable, Sendable {
+    /// Standard movable macOS desktop window.
+    case window
+    /// Summonable full-bleed OS Plane (`1.0`) <-> transparent click-through Ambient Floating Sky (`0.0`).
+    case osPlane
+
+    public var label: String {
+        switch self {
+        case .window: return "Window"
+        case .osPlane: return "OS Space"
+        }
+    }
+}
+
 public enum ArtifactSceneMode: Int, CaseIterable, Sendable {
     case vivid = 0
     case white = 1
@@ -555,6 +569,8 @@ public enum HitAction {
     case settingsSurfaceAction(SettingsSurfaceAction)
     case removePendingAttachment(String)
     case retryOutbox
+    case setPresentationMode(WindowPresentationMode)
+    case toggleSpaceSummon
 }
 
 public struct HitRegion {
@@ -628,6 +644,8 @@ public struct RenderScene {
     public let settingsMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
+    public let backdropAlpha: Float
+    public let ambientInteractiveRectsPt: [CGRect]
     public let sidebarTrackXPt: Float?
     public let chatTrackXPt: Float?
     public let windowSizePx: (width: Int, height: Int)
@@ -669,6 +687,8 @@ public struct RenderScene {
         settingsMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
+        backdropAlpha: Float = 1.0,
+        ambientInteractiveRectsPt: [CGRect] = [],
         sidebarTrackXPt: Float? = nil,
         chatTrackXPt: Float? = nil,
         windowSizePx: (width: Int, height: Int) = (4, 4),
@@ -709,6 +729,8 @@ public struct RenderScene {
         self.settingsMaxScrollY = settingsMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
+        self.backdropAlpha = backdropAlpha
+        self.ambientInteractiveRectsPt = ambientInteractiveRectsPt
         self.sidebarTrackXPt = sidebarTrackXPt
         self.chatTrackXPt = chatTrackXPt
         self.windowSizePx = windowSizePx
@@ -889,6 +911,9 @@ public final class WorkspaceState: @unchecked Sendable {
     // Visual & interaction state
     public var sceneMode: ArtifactSceneMode = .nativeSurface
     public var backdropConfig = BackdropConfig()
+    public var presentationMode: WindowPresentationMode = .window
+    /// Updated by the macOS host shell when `SpaceSurfaceController` attaches via SkyLight `SLSSpace`.
+    public var isSkyLightSpaceActive: Bool = false
     public var lightModeTarget: Bool = false
     public var skyCardsVisible: Bool = true
     public var skyDeckFanned: Bool = false
@@ -903,6 +928,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var settingsMaxScrollY: Double = 0
 
     // === 120Hz Velocity-Preserving Spring Bank ===
+    /// 0.0 = Ambient Floating Sky over macOS, 1.0 = Summoned Full-Bleed OS Plane
+    public var spaceSummonSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.86, initial: 1.0)
     /// 0.0 = Split Workspace, 1.0 = Full-Bleed Artifact + Sky Overlay
     public var expansionSpring = Spring1D.apple(response: 0.38, dampingFraction: 0.84, initial: 0.0)
     /// 0.0 = Dark Obsidian, 1.0 = Light Nordic Daylight
@@ -1126,7 +1153,8 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public var allSpringsSettled: Bool {
         let slotsSettled = slotPresenceSprings.values.allSatisfy { $0.isSettled }
-        return expansionSpring.isSettled &&
+        return spaceSummonSpring.isSettled &&
+        expansionSpring.isSettled &&
         themeSpring.isSettled &&
         deckFanSpring.isSettled &&
         skyCardsSpring.isSettled &&
@@ -1150,8 +1178,9 @@ public final class WorkspaceState: @unchecked Sendable {
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
             return false
         }
-        // Keep living animated backdrops (`Contours` / `Aurora`) drifting smoothly in foreground unless explicitly suspended
-        if !allowLivingBackdropIdleSuspend && backdropConfig.style != .void && backdropConfig.speed > 0.001 {
+        // Keep living animated backdrops (`Contours` / `Aurora`) drifting smoothly in foreground unless explicitly suspended or collapsed to Ambient Sky
+        let inCollapsedAmbientSky = (presentationMode == .osPlane && spaceSummonSpring.target < 0.5 && spaceSummonSpring.position < 0.02)
+        if !inCollapsedAmbientSky && !allowLivingBackdropIdleSuspend && backdropConfig.style != .void && backdropConfig.speed > 0.001 {
             return false
         }
         // Keep animating when a continuous GPU shader slot is actually visible
@@ -1179,6 +1208,39 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public var isFullscreenTarget: Bool {
         expansionSpring.target > 0.5
+    }
+
+    public var isSummonedTarget: Bool {
+        presentationMode == .window || spaceSummonSpring.target > 0.5
+    }
+
+    public var isAmbientSkyMode: Bool {
+        presentationMode == .osPlane && spaceSummonSpring.position < 0.5
+    }
+
+    public func setPresentationMode(_ mode: WindowPresentationMode, summoned: Bool = true, immediate: Bool = false) {
+        presentationMode = mode
+        let target: Double = (mode == .window || summoned) ? 1.0 : 0.0
+        if immediate {
+            spaceSummonSpring.snap(to: target)
+        } else {
+            spaceSummonSpring.animate(to: target)
+        }
+        markDirty()
+    }
+
+    public func toggleSpaceSummon(immediate: Bool = false) {
+        if presentationMode == .window {
+            setPresentationMode(.osPlane, summoned: true, immediate: immediate)
+            return
+        }
+        let nextTarget: Double = spaceSummonSpring.target > 0.5 ? 0.0 : 1.0
+        if immediate {
+            spaceSummonSpring.snap(to: nextTarget)
+        } else {
+            spaceSummonSpring.animate(to: nextTarget)
+        }
+        markDirty()
     }
 
     public func toggleFullscreen() {
@@ -1310,6 +1372,7 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public func stepSprings(dt: Double) {
         elapsedTime += dt
+        spaceSummonSpring.step(dt: dt)
         expansionSpring.step(dt: dt)
         themeSpring.step(dt: dt)
         deckFanSpring.step(dt: dt)

@@ -148,7 +148,7 @@ public final class MetalRenderer {
         self.artifactTexturePipeline = try makePipe(vertex: "artifactVertex", fragment: "artifactTextureFragment", blending: true)
         self.kawaseDownPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "kawaseDownFragment", blending: false)
         self.kawaseUpPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "kawaseUpFragment", blending: false)
-        self.blitPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "blitSceneFragment", blending: false)
+        self.blitPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "blitSceneFragment", blending: true)
         self.uiPipeline = try makePipe(vertex: "uiSurfaceVertex", fragment: "uiSurfaceFragment", blending: true)
         self.textPipeline = try makePipe(vertex: "textVertex", fragment: "textFragment", blending: true)
 
@@ -519,11 +519,11 @@ public final class MetalRenderer {
         let expClamped = scene.expansion
         let lightMode = scene.lightMode
         let fullyCoveredByOpaqueSlot = scene.fullyCoveredByOpaqueSlot
+        let backdropAlpha = max(0.0, min(1.0, scene.backdropAlpha))
 
         // === PASS 0A: Quarter-Res Contours Atmosphere (Full Active Refresh — Zero 12Hz Stutter!) ===
-        // Pass live window `(pxW, pxH)` into `ContoursUniformsGPU` so aspect ratio stays 100% locked
-        // at 120Hz even while `ensureTargets` reuses existing GPU textures during a rapid drag resize.
-        let didContours = !fullyCoveredByOpaqueSlot && contoursHalfTex != nil
+        // Skipped completely when collapsed into transparent Ambient Floating Sky (`backdropAlpha < 0.005`).
+        let didContours = backdropAlpha >= 0.005 && !fullyCoveredByOpaqueSlot && contoursHalfTex != nil
         if didContours, let cTex = contoursHalfTex {
             let crp = MTLRenderPassDescriptor()
             crp.colorAttachments[0].texture = cTex
@@ -575,9 +575,11 @@ public final class MetalRenderer {
 
         // Shared Pass 0B backdrop encoder (Contours + Native Companion Slots + Web IOSurface + Shaders)
         let encodeBackdropContent: (MTLRenderCommandEncoder, Int, Int, MTLScissorRect?) -> Void = { enc, targetW, targetH, restoreScissor in
-            if !fullyCoveredByOpaqueSlot, let cTex = self.contoursHalfTex {
+            if backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot, let cTex = self.contoursHalfTex {
+                var bAlpha = backdropAlpha
                 enc.setRenderPipelineState(self.blitPipeline)
                 enc.setFragmentTexture(cTex, index: 0)
+                enc.setFragmentBytes(&bAlpha, length: MemoryLayout<Float>.stride, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
 
@@ -631,7 +633,7 @@ public final class MetalRenderer {
 
         // === PASS 1 & 2: Scissored Multi-Pass Dual-Kawase Frosted Sky Smoke Blur ===
         var activeBlurTex: MTLTexture = contoursHalfTex ?? fallbackGlassTex
-        if !glassBandsPx.isEmpty, let blurEighth = blurEighth, let blurSixteenth = blurSixteenth {
+        if backdropAlpha >= 0.005 && !glassBandsPx.isEmpty, let blurEighth = blurEighth, let blurSixteenth = blurSixteenth {
             let brp = MTLRenderPassDescriptor()
             brp.colorAttachments[0].texture = blurQuarter
             brp.colorAttachments[0].loadAction = .clear
@@ -705,16 +707,18 @@ public final class MetalRenderer {
         }
 
         // === PASS 3: Unified Full-Res Retina Composite ===
-        let baseContentBlurTex = contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex
+        let baseContentBlurTex = backdropAlpha >= 0.005 ? (contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex) : fallbackGlassTex
+        let overlayBlurForPass3 = backdropAlpha >= 0.005 ? activeBlurTex : fallbackGlassTex
         encodeUnifiedCompositePass(
             cmdBuf: cmdBuf,
             dstTex: primaryDstTex,
             baseBlurTex: baseContentBlurTex,
-            overlayBlurTex: activeBlurTex,
+            overlayBlurTex: overlayBlurForPass3,
             pxW: Float(pxW),
             pxH: Float(pxH),
             scale: scale,
             lightMode: lightMode,
+            backdropAlpha: backdropAlpha,
             fullyCovered: fullyCoveredByOpaqueSlot,
             slot: currentSlot,
             ranges: batchRanges,
@@ -726,11 +730,12 @@ public final class MetalRenderer {
                 cmdBuf: cmdBuf,
                 dstTex: presentTex,
                 baseBlurTex: baseContentBlurTex,
-                overlayBlurTex: activeBlurTex,
+                overlayBlurTex: overlayBlurForPass3,
                 pxW: Float(pxW),
                 pxH: Float(pxH),
                 scale: scale,
                 lightMode: lightMode,
+                backdropAlpha: backdropAlpha,
                 fullyCovered: fullyCoveredByOpaqueSlot,
                 slot: currentSlot,
                 ranges: batchRanges,
@@ -913,6 +918,7 @@ public final class MetalRenderer {
         pxH: Float,
         scale: Float,
         lightMode: Float,
+        backdropAlpha: Float,
         fullyCovered: Bool,
         slot: Int,
         ranges: [LayerRange],
@@ -920,10 +926,15 @@ public final class MetalRenderer {
     ) {
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = dstTex
-        rp.colorAttachments[0].loadAction = fullyCovered ? .clear : .dontCare
-        rp.colorAttachments[0].clearColor = lightMode > 0.5
-            ? MTLClearColor(red: 0.94, green: 0.96, blue: 0.985, alpha: 1.0)
-            : MTLClearColor(red: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
+        let needsTransparentClear = backdropAlpha < 0.999
+        rp.colorAttachments[0].loadAction = (needsTransparentClear || fullyCovered) ? .clear : .dontCare
+        if needsTransparentClear {
+            rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        } else {
+            rp.colorAttachments[0].clearColor = lightMode > 0.5
+                ? MTLClearColor(red: 0.94, green: 0.96, blue: 0.985, alpha: 1.0)
+                : MTLClearColor(red: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
+        }
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return }
 

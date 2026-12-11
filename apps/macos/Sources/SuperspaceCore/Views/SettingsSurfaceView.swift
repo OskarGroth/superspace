@@ -7,6 +7,8 @@ import simd
 /// Interactive actions emitted by the open-canvas Settings companion surface.
 public enum SettingsSurfaceAction: Equatable, Sendable {
     case setLightMode(Bool)
+    case setPresentationMode(WindowPresentationMode)
+    case toggleSpaceSummon
     case setBackdropStyle(BackdropStyle)
     case setBackdropEnvironment(BackdropEnvironment)
     case customizeBackdropWithAgent
@@ -167,9 +169,9 @@ public enum SettingsSurfaceView {
             cursorY += 48
         }
 
-        // MARK: 2. Appearance (Dark / Light)
+        // MARK: 2. Appearance (Dark / Light) & Presence (Window / OS Space)
         do {
-            let blockH: Float = 54
+            let blockH: Float = 132
             if scrollVP.isVisible(y: cursorY, height: blockH) {
                 let y = drawY(cursorY)
                 UIPrimitives.drawFieldLabel(
@@ -195,8 +197,51 @@ public enum SettingsSurfaceView {
                     appendHit(segRects[0], action: .setLightMode(false))
                     appendHit(segRects[1], action: .setLightMode(true))
                 }
+
+                let presY = y + 66
+                UIPrimitives.drawFieldLabel(
+                    ctx: ctx,
+                    text: "Presence",
+                    x: leftX,
+                    y: presY,
+                    opacity: alpha,
+                    clipPx: slotClip
+                )
+                let presRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: ["Window", "OS Space"],
+                    selectedIndex: state.presentationMode == .osPlane ? 1 : 0,
+                    amberIndex: nil,
+                    x: leftX,
+                    y: presY + 20,
+                    w: contentW,
+                    h: 30,
+                    clipPx: slotClip
+                )
+                if presRects.count == 2 {
+                    appendHit(presRects[0], action: .setPresentationMode(.window))
+                    appendHit(presRects[1], action: .setPresentationMode(.osPlane))
+                }
+
+                let presenceCaption: String
+                if state.presentationMode == .osPlane {
+                    let backend = state.isSkyLightSpaceActive ? "SkyLight Space" : "Overlay Space"
+                    presenceCaption = "\(backend) active · ⌥Space summons or collapses to Ambient Sky"
+                } else {
+                    presenceCaption = "⌥Space summons a full-bleed OS Space from any app"
+                }
+                ctx.drawLine(
+                    atlas.truncateSingleLine(text: presenceCaption, role: .regular, sizePt: 11.2, maxWidthPt: CGFloat(contentW)),
+                    x: leftX,
+                    y: presY + 56,
+                    role: .regular,
+                    sizePt: 11.2,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.85,
+                    clipPx: slotClip
+                )
             }
-            cursorY += 68
+            cursorY += 146
         }
 
         drawHairline(at: cursorY)

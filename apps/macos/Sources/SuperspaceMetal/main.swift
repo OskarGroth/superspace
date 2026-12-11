@@ -14,6 +14,7 @@ struct LaunchConfig {
     var stateDir: String? = ProcessInfo.processInfo.environment["SUPERSPACE_STATE_DIR"]
     var pairCode: String? = nil
     var showHud: Bool = false
+    var startInOSSpace: Bool = false
     var benchmarkMode: Bool = false
     var captureDir: String? = nil
     var recordDemoDir: String? = nil
@@ -37,6 +38,8 @@ struct LaunchConfig {
                 if i + 1 < args.count { cfg.pairCode = args[i + 1]; i += 1 }
             case "--hud":
                 cfg.showHud = true
+            case "--os-space":
+                cfg.startInOSSpace = true
             case "--benchmark":
                 cfg.benchmarkMode = true
             case "--capture-dir":
@@ -108,6 +111,9 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
 
         let wsState = WorkspaceState(hostURL: hostURL)
         wsState.showHud = config.showHud
+        if config.startInOSSpace {
+            wsState.setPresentationMode(.osPlane, summoned: true, immediate: true)
+        }
         self.state = wsState
 
         do {
@@ -677,7 +683,40 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     return "\(captureDir)/09-new-session-modal.png"
 
                 case 48:
+                    // 10. Ambient Floating Sky over transparent OS Plane (Sky Capsule + Pearl Orb + Approval Card)
                     state.newSessionSheet.isOpen = false
+                    state.setLightMode(false, immediate: true)
+                    state.setFullscreen(false, immediate: true)
+                    state.setPresentationMode(.osPlane, summoned: false, immediate: true)
+                    state.pendingRequests = [
+                        PendingRequestModel(
+                            requestId: "capture-ambient-req",
+                            kind: "permission",
+                            toolName: "Bash",
+                            title: "Run staging schema migration",
+                            description: "Applies migration 0042 against staging Postgres.",
+                            blockedPath: nil,
+                            decisionReason: "Shell execution requires explicit approval",
+                            defaultToNo: false,
+                            suppressAlwaysAllowRule: true,
+                            canCancelTurn: true,
+                            ended: false,
+                            revision: "cap-ambient-1",
+                            plan: nil,
+                            sessionRule: nil,
+                            alwaysRule: nil,
+                            inputSummary: "npm run db:migrate -- --env=staging",
+                            questions: []
+                        )
+                    ]
+                    state.livePendingCount = 1
+                    state.elapsedTime = 9.2
+                    capturedCount += 1
+                    return "\(captureDir)/10-ambient-floating-sky.png"
+
+                case 54:
+                    state.pendingRequests = []
+                    state.setPresentationMode(.window, summoned: true, immediate: true)
                     print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount), cached_glyphs=\(v.renderer.atlas.cachedGlyphCount))")
                     DispatchQueue.main.async {
                         NSApp.terminate(nil)
