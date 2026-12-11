@@ -48,6 +48,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     case surface
     case web
     case shader
+    case settings
 
     public var label: String {
         switch self {
@@ -56,6 +57,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .surface: return "Surface"
         case .web: return "Preview"
         case .shader: return "Shaders"
+        case .settings: return "Settings"
         }
     }
 
@@ -66,6 +68,14 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .surface: return "Surface"
         case .web: return "Preview"
         case .shader: return "Shaders"
+        case .settings: return "Settings"
+        }
+    }
+
+    public var isBoundedViewport: Bool {
+        switch self {
+        case .terminal, .web, .shader: return true
+        case .diffs, .surface, .settings: return false
         }
     }
 }
@@ -115,6 +125,10 @@ public struct PendingRequestModel: Identifiable, Equatable, Sendable {
     public let alwaysRule: String?
     public let inputSummary: String
     public let questions: [PendingQuestion]
+    public let mcpBadge: String?
+    public let mcpUntrusted: Bool
+    public let networkBadge: String?
+    public let inputCwd: String?
 
     public init(
         id: String? = nil,
@@ -134,7 +148,11 @@ public struct PendingRequestModel: Identifiable, Equatable, Sendable {
         sessionRule: String? = nil,
         alwaysRule: String? = nil,
         inputSummary: String = "",
-        questions: [PendingQuestion] = []
+        questions: [PendingQuestion] = [],
+        mcpBadge: String? = nil,
+        mcpUntrusted: Bool = false,
+        networkBadge: String? = nil,
+        inputCwd: String? = nil
     ) {
         self.id = id ?? requestId
         self.requestId = requestId
@@ -154,6 +172,10 @@ public struct PendingRequestModel: Identifiable, Equatable, Sendable {
         self.alwaysRule = alwaysRule
         self.inputSummary = inputSummary
         self.questions = questions
+        self.mcpBadge = mcpBadge
+        self.mcpUntrusted = mcpUntrusted
+        self.networkBadge = networkBadge
+        self.inputCwd = inputCwd
     }
 }
 
@@ -530,6 +552,7 @@ public enum HitAction {
     case shutdownOSR
     case startResizeDivider(String)
     case modalSheetAction(ModalSheetHitAction)
+    case settingsSurfaceAction(SettingsSurfaceAction)
     case removePendingAttachment(String)
     case retryOutbox
 }
@@ -598,7 +621,11 @@ public struct RenderScene {
     public let threadMaxScrollY: Double?
     public let artifactMaxScrollY: Double?
     public let diffMaxScrollY: Double?
+    public let settingsMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
+    public let backdropConfig: BackdropConfig
+    public let sidebarTrackXPt: Float?
+    public let chatTrackXPt: Float?
     public let windowSizePx: (width: Int, height: Int)
     public let scale: Float
     public let lightMode: Float
@@ -631,7 +658,11 @@ public struct RenderScene {
         threadMaxScrollY: Double? = nil,
         artifactMaxScrollY: Double? = nil,
         diffMaxScrollY: Double? = nil,
+        settingsMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
+        backdropConfig: BackdropConfig = .default,
+        sidebarTrackXPt: Float? = nil,
+        chatTrackXPt: Float? = nil,
         windowSizePx: (width: Int, height: Int) = (4, 4),
         scale: Float = 2.0,
         lightMode: Float = 0.0,
@@ -663,7 +694,11 @@ public struct RenderScene {
         self.threadMaxScrollY = threadMaxScrollY
         self.artifactMaxScrollY = artifactMaxScrollY
         self.diffMaxScrollY = diffMaxScrollY
+        self.settingsMaxScrollY = settingsMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
+        self.backdropConfig = backdropConfig
+        self.sidebarTrackXPt = sidebarTrackXPt
+        self.chatTrackXPt = chatTrackXPt
         self.windowSizePx = windowSizePx
         self.scale = scale
         self.lightMode = lightMode
@@ -735,6 +770,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var pairHostSheet = PairHostSheetState()
     public var pendingAttachments: [PendingAttachment] = []
     public var activeResizeDivider: String? = nil
+    public var hoverResizeDivider: String? = nil
     public var modalPromptRectPt: CGRect? = nil
     public var expandedToolIds: Set<String> = []
     public var sidebarWidthPt: Float = 228
@@ -805,6 +841,7 @@ public final class WorkspaceState: @unchecked Sendable {
 
     // Visual & interaction state
     public var sceneMode: ArtifactSceneMode = .nativeSurface
+    public var backdropConfig = BackdropConfig()
     public var lightModeTarget: Bool = false
     public var skyCardsVisible: Bool = true
     public var skyDeckFanned: Bool = false
@@ -815,6 +852,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var threadMaxScrollY: Double = 0
     public var artifactScrollY: Double = 0
     public var artifactMaxScrollY: Double = 0
+    public var settingsScrollY: Double = 0
+    public var settingsMaxScrollY: Double = 0
 
     // === 120Hz Velocity-Preserving Spring Bank ===
     /// 0.0 = Split Workspace, 1.0 = Full-Bleed Artifact + Sky Overlay
@@ -829,6 +868,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var scrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
     /// Smoothly tracks native artifact scroll momentum
     public var artifactScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
+    /// Smoothly tracks open-canvas Settings surface scroll momentum
+    public var settingsScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
+    /// 120Hz floating resize handle position & hover focus springs
+    public var sidebarHandleYSpring = Spring1D.apple(response: 0.16, dampingFraction: 0.88, initial: 420.0)
+    public var chatHandleYSpring = Spring1D.apple(response: 0.16, dampingFraction: 0.88, initial: 420.0)
+    public var sidebarHandleFocusSpring = Spring1D.apple(response: 0.20, dampingFraction: 0.90, initial: 0.0)
+    public var chatHandleFocusSpring = Spring1D.apple(response: 0.20, dampingFraction: 0.90, initial: 0.0)
 
     // Latest hit regions rebuilt during layout
     public var hitRegions: [HitRegion] = []
@@ -877,6 +923,10 @@ public final class WorkspaceState: @unchecked Sendable {
         if let maxDiff = scene.diffMaxScrollY {
             diffMaxScrollY = maxDiff
             diffScrollY = max(0, min(diffMaxScrollY, diffScrollY))
+        }
+        if let maxSettings = scene.settingsMaxScrollY {
+            settingsMaxScrollY = maxSettings
+            settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollY))
         }
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll
@@ -942,7 +992,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if !sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .vivid
             }
-        case .diffs, .terminal:
+        case .diffs, .terminal, .settings:
             if sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .nativeSurface
             }
@@ -985,7 +1035,12 @@ public final class WorkspaceState: @unchecked Sendable {
         skyCardsSpring.isSettled &&
         scrollSpring.isSettled &&
         artifactScrollSpring.isSettled &&
-        diffScrollSpring.isSettled
+        diffScrollSpring.isSettled &&
+        settingsScrollSpring.isSettled &&
+        sidebarHandleYSpring.isSettled &&
+        chatHandleYSpring.isSettled &&
+        sidebarHandleFocusSpring.isSettled &&
+        chatHandleFocusSpring.isSettled
     }
 
     /// Returns true if the compositor can safely enter true 0Hz idle suspension right now.
@@ -1160,9 +1215,15 @@ public final class WorkspaceState: @unchecked Sendable {
         scrollSpring.step(dt: dt)
         artifactScrollSpring.step(dt: dt)
         diffScrollSpring.step(dt: dt)
+        settingsScrollSpring.step(dt: dt)
+        sidebarHandleYSpring.step(dt: dt)
+        chatHandleYSpring.step(dt: dt)
+        sidebarHandleFocusSpring.step(dt: dt)
+        chatHandleFocusSpring.step(dt: dt)
         threadScrollY = max(0, min(threadMaxScrollY, scrollSpring.position))
         artifactScrollY = max(0, min(artifactMaxScrollY, artifactScrollSpring.position))
         diffScrollY = max(0, min(diffMaxScrollY, diffScrollSpring.position))
+        settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollSpring.position))
     }
 
     /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck.

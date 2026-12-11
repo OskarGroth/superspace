@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import simd
 
-/// Stateless frameless open-canvas Sidebar view (`SESSIONS`, `+ New`, and `ARTIFACTS`).
+/// Stateless frameless open-canvas Sidebar view (`Sessions`, `+ New`, and `Artifacts`).
 public enum SidebarView {
     public static func render(
         ctx: RenderContext,
@@ -35,7 +35,7 @@ public enum SidebarView {
         var contentBottomY = sessionCountDrawn > 0 ? (simSessionY - 4) : 68
         if !state.spaceArtifacts.isEmpty && simSessionY + 60 < windowH {
             let artTopY = simSessionY + 8
-            var simArtY = artTopY + 18
+            var simArtY = artTopY + 20
             for _ in state.spaceArtifacts.prefix(6) {
                 if simArtY + 32 > windowH - 14 { break }
                 simArtY += 33
@@ -47,49 +47,57 @@ public enum SidebarView {
             radius: 16, falloff: 30, opacity: splitChromeAlpha
         )
 
-        // Invisible interactive resize splitter along the open Sidebar/Chat edge (visible only on hover/drag)
-        let divX = sW + sideShift
-        if state.activeResizeDivider == "sidebar" && splitChromeAlpha > 0.3 {
-            let divCol = mixColor(SIMD4<Float>(1, 1, 1, 0.22), SIMD4<Float>(0.10, 0.20, 0.38, 0.22), pal.light)
+        // Whisper-quiet 120Hz spring-tracked floating resize handle along the open Sidebar/Chat track (zero full-height line)
+        let trackX = sW + sideShift
+        if splitChromeAlpha > 0.25 {
+            let isDragging = (state.activeResizeDivider == "sidebar")
+            let focus = Float(max(0.0, min(1.0, state.sidebarHandleFocusSpring.position)))
+            let handleW: Float = 3.0 + focus * 0.8
+            let handleH: Float = 32.0 + focus * 16.0
+            let centerY = Float(max(72.0, min(Double(max(144.0, windowH - 72)), state.sidebarHandleYSpring.position)))
+            let baseAlpha: Float = isDragging ? 0.72 : (0.14 + focus * 0.36)
+            let handleCol = mixColor(SIMD4<Float>(1, 1, 1, baseAlpha), SIMD4<Float>(0.08, 0.14, 0.26, baseAlpha), pal.light)
             ctx.addSolidRect(
-                x: divX, y: 12, w: 1.5, h: max(40, windowH - 24),
-                radius: 0.75, fill: divCol, opacity: splitChromeAlpha
+                x: trackX - handleW * 0.5, y: centerY - handleH * 0.5,
+                w: handleW, h: handleH,
+                radius: handleW * 0.5, fill: handleCol, opacity: splitChromeAlpha
             )
         }
         if splitChromeAlpha > 0.5 {
             ctx.hitRegions.append(HitRegion(
-                rectPt: CGRect(x: CGFloat(divX - 4), y: 12, width: 9, height: CGFloat(max(40, windowH - 24))),
+                rectPt: CGRect(x: CGFloat(trackX - 5), y: 12, width: 10, height: CGFloat(max(40, windowH - 24))),
                 action: .startResizeDivider("sidebar")
             ))
         }
 
         let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(1, 1, 1, 0.58), pal.light)
-        let quietChipFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(1, 1, 1, 0.52), pal.light)
 
-        // SESSIONS header row with quiet borderless `+ New` pill on the right
+        // Sessions header row with quiet borderless `+ New` button on the right
         ctx.drawLine(
-            "SESSIONS",
-            x: 16 + sideShift, y: 48,
-            role: .semibold, sizePt: 10,
-            color: pal.textMuted, opacity: splitChromeAlpha * 0.85, clipPx: sideClip
+            "Sessions",
+            x: 16 + sideShift, y: 46,
+            role: .medium, sizePt: 11.5,
+            color: pal.textMuted, opacity: splitChromeAlpha * 0.88, clipPx: sideClip
         )
 
-        let newPillW: Float = 48
-        let newPillRect = CGRect(x: CGFloat(sW - newPillW - 10 + sideShift), y: 42, width: CGFloat(newPillW), height: 22)
-        ctx.addSolidRect(
-            x: Float(newPillRect.minX), y: Float(newPillRect.minY),
-            w: newPillW, h: 22,
-            radius: 11, fill: quietChipFill, border: .zero, borderWidth: 0,
-            opacity: splitChromeAlpha
-        )
-        ctx.drawLine(
-            "+ New",
-            x: Float(newPillRect.minX) + 7.5, y: Float(newPillRect.minY) + 4.5,
-            role: .medium, sizePt: 10.5,
-            color: pal.textPrimary, opacity: splitChromeAlpha * 0.92, clipPx: sideClip
-        )
-        if splitChromeAlpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(rectPt: newPillRect, action: .promptNewSession))
+        let newBtnW: Float = 54
+        let newBtnH: Float = 24
+        let newBtnX = sW - newBtnW - 10 + sideShift
+        let newBtnY: Float = 41
+        if splitChromeAlpha > 0.25 {
+            let newPillRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: "+ New",
+                x: newBtnX,
+                y: newBtnY,
+                w: newBtnW,
+                h: newBtnH,
+                tone: .neutral,
+                clipPx: sideClip
+            )
+            if splitChromeAlpha > 0.5 {
+                ctx.hitRegions.append(HitRegion(rectPt: newPillRect, action: .promptNewSession))
+            }
         }
 
         var rowY: Float = 72
@@ -147,16 +155,16 @@ public enum SidebarView {
             rowY += 48
         }
 
-        // ARTIFACTS section
+        // Artifacts section
         if !state.spaceArtifacts.isEmpty && rowY + 60 < windowH {
             rowY += 10
             ctx.drawLine(
-                "ARTIFACTS",
+                "Artifacts",
                 x: 16 + sideShift, y: rowY,
-                role: .semibold, sizePt: 10,
-                color: pal.textMuted, opacity: splitChromeAlpha * 0.85, clipPx: sideClip
+                role: .medium, sizePt: 11.5,
+                color: pal.textMuted, opacity: splitChromeAlpha * 0.88, clipPx: sideClip
             )
-            rowY += 18
+            rowY += 20
             for art in state.spaceArtifacts.prefix(6) {
                 if rowY + 32 > windowH - 14 { break }
                 let isSel = art.id == state.selectedArtifact?.id

@@ -113,6 +113,7 @@ public enum SceneBuilder {
 
         var diffMaxScrollY: Double? = nil
         var artifactMaxScrollY: Double? = nil
+        var settingsMaxScrollY: Double? = nil
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
         var clampedTerminalScrollLines: Int? = nil
 
@@ -195,6 +196,21 @@ public enum SceneBuilder {
                     radiusPx: slotRadiusPt * scale,
                     opacity: slotAlpha
                 )
+            case .settings:
+                let settingsResult = SettingsSurfaceView.render(
+                    ctx: ctx,
+                    state: state,
+                    backdrop: state.backdropConfig,
+                    slotRect: rectPt,
+                    scrollY: Float(state.settingsScrollY),
+                    alpha: slotAlpha,
+                    osrRunning: webProvider.isRunning,
+                    osrStatusNote: webProvider.statusNote
+                )
+                for hit in settingsResult.hitRegions {
+                    ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .settingsSurfaceAction(hit.action)))
+                }
+                settingsMaxScrollY = settingsResult.maxScrollY
             }
         }
 
@@ -283,10 +299,10 @@ public enum SceneBuilder {
             imageCache: imageCache
         )
 
-        // 5H. Liquid Glass `⌘K` Command Palette, `⌘,` Settings Sheet, or Modal Sheets (`⌘N` / `⌘P`)
+        // 5H. Liquid Glass `⌘K` Command Palette or Modal Sheets (`⌘N` / `⌘P`)
         var modalPromptRectPt: CGRect? = nil
         var commandPaletteRectPt: CGRect = .zero
-        var settingsSheetRectPt: CGRect = .zero
+        let settingsSheetRectPt: CGRect = .zero
 
         if state.newSessionSheet.isOpen {
             let hostLabel = state.hostURL.host ?? "localhost"
@@ -323,14 +339,6 @@ public enum SceneBuilder {
                 windowW: W,
                 windowH: H
             )
-        } else if state.settingsOpen {
-            settingsSheetRectPt = CommandPaletteView.renderSettingsSheet(
-                ctx: ctx,
-                state: state,
-                webProvider: webProvider,
-                windowW: W,
-                windowH: H
-            )
         }
 
         let glassBandsPx = ctx.mergedGlassBands(pxW: pxW, pxH: pxH)
@@ -357,6 +365,8 @@ public enum SceneBuilder {
         }()
 
         let shaderIdx: Float = state.sceneMode.isContinuouslyAnimatedShader ? Float(state.sceneMode.rawValue) : 0.0
+        let sidebarTrackXPt: Float? = splitChromeAlpha > 0.5 ? (Float(sidebarRect.width) - 56.0 * expClamped) : nil
+        let chatTrackXPt: Float? = splitChatAlpha > 0.5 ? (Float(chatRect.maxX) + 1.5) : nil
 
         return RenderScene(
             hitRegions: ctx.hitRegions,
@@ -382,7 +392,11 @@ public enum SceneBuilder {
             threadMaxScrollY: splitChatAlpha > 0.01 ? chatResult.maxScrollY : nil,
             artifactMaxScrollY: artifactMaxScrollY,
             diffMaxScrollY: diffMaxScrollY,
+            settingsMaxScrollY: settingsMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
+            backdropConfig: state.backdropConfig,
+            sidebarTrackXPt: sidebarTrackXPt,
+            chatTrackXPt: chatTrackXPt,
             windowSizePx: (width: pxW, height: pxH),
             scale: scale,
             lightMode: light,

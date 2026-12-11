@@ -640,7 +640,31 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     return "\(captureDir)/07-command-palette.png"
 
                 case 36:
+                    // 8. Open-Canvas Settings Surface (Contours/Void/Aurora + Environments + Super Mode)
                     v.renderer.commandPalette.close()
+                    state.setLightMode(false, immediate: true)
+                    state.setFullscreen(false, immediate: true)
+                    state.companionSlots = [.settings]
+                    state.activeFullscreenSlotIndex = 0
+                    state.settingsScrollSpring.snap(to: 0)
+                    state.elapsedTime = 8.4
+                    capturedCount += 1
+                    return "\(captureDir)/08-settings-surface.png"
+
+                case 42:
+                    // 9. De-Slopped New Session Liquid Glass Sheet (Super / Auto / Ask / Plan)
+                    state.companionSlots = [.diffs]
+                    state.newSessionSheet.isOpen = true
+                    state.newSessionSheet.folders = ["/Users/demo/acme-app", "/Users/demo/field-notes", "/Users/demo/superspace"]
+                    state.newSessionSheet.selectedFolderIndex = 0
+                    state.newSessionSheet.selectedBackendIndex = 0
+                    state.newSessionSheet.selectedModeIndex = 0
+                    state.elapsedTime = 8.8
+                    capturedCount += 1
+                    return "\(captureDir)/09-new-session-modal.png"
+
+                case 48:
+                    state.newSessionSheet.isOpen = false
                     print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount), cached_glyphs=\(v.renderer.atlas.cachedGlyphCount))")
                     DispatchQueue.main.async {
                         NSApp.terminate(nil)

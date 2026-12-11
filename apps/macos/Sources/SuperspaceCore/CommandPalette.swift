@@ -423,6 +423,7 @@ public final class CommandPaletteController {
         case .surface: return "native surface artifact tier1 blocks"
         case .web: return "preview browser web chromium live iframe"
         case .shader: return "shader metal gpu vivid prism stress"
+        case .settings: return "settings preferences appearance backdrop theme host approval"
         }
     }
 

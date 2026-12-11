@@ -532,9 +532,10 @@ public final class MetalRenderer {
             if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: crp) {
                 var contoursU = ContoursUniformsGPU.make(
                     pxW: Float(pxW), pxH: Float(pxH),
-                    time: Float(scene.elapsedTime) * 0.22,
+                    time: Float(scene.elapsedTime) * 0.22 * scene.backdropConfig.speed,
                     lightMode: lightMode,
-                    pulse: scene.isWorking ? 0.85 : 0.25
+                    pulse: scene.isWorking ? 0.85 : 0.25,
+                    backdrop: scene.backdropConfig
                 )
                 enc.setRenderPipelineState(contoursPipeline)
                 enc.setFragmentBytes(&contoursU, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)

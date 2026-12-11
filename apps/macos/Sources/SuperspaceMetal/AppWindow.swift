@@ -325,6 +325,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         composerTextView.minSize = NSSize(width: 40, height: 22)
         composerTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         composerTextView.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        composerTextView.selectedTextAttributes = [
+            .backgroundColor: NSColor(white: 1.0, alpha: 0.20)
+        ]
         composerTextView.textContainerInset = NSSize(width: 0, height: 2)
         composerTextView.textContainer?.lineFragmentPadding = 0
         composerTextView.textContainer?.widthTracksTextView = true
@@ -410,6 +413,25 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         state.markedText = ""
         state.composerHeightPt = 44
         composerTextView.undoManager?.removeAllActions()
+        state.markDirty()
+    }
+
+    func prefillComposer(_ text: String) {
+        state.composerText = text
+        composerTextView.string = text
+        let endLoc = (text as NSString).length
+        composerTextView.setSelectedRange(NSRange(location: endLoc, length: 0))
+        syncComposerStateFromTextView()
+        controller.setFocus(.composer)
+        if !inHarnessMode && !suppressOverlayComposer {
+            if composerScrollView.isHidden, let sceneRect = renderer.lastScene?.composerRectPt, sceneRect.width >= 20 {
+                syncComposerOverlayGeometry(composerRectPt: sceneRect)
+            }
+            if window?.firstResponder !== composerTextView {
+                window?.makeFirstResponder(composerTextView)
+            }
+            composerTextView.setSelectedRange(NSRange(location: endLoc, length: 0))
+        }
         state.markDirty()
     }
 
@@ -626,6 +648,13 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             let col = NSColor(calibratedRed: r, green: g, blue: b, alpha: 0.96)
             composerTextView.textColor = col
             composerTextView.insertionPointColor = col
+            let selR = 1.0 + (0.10 - 1.0) * light
+            let selG = 1.0 + (0.18 - 1.0) * light
+            let selB = 1.0 + (0.34 - 1.0) * light
+            let selA = 0.20 + (0.14 - 0.20) * light
+            composerTextView.selectedTextAttributes = [
+                .backgroundColor: NSColor(calibratedRed: selR, green: selG, blue: selB, alpha: selA)
+            ]
             lastAppliedLightTone = light
         }
     }
@@ -694,7 +723,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -1059,23 +1088,57 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         renderer.lastScene?.topHitRegion(at: pt)
     }
 
+    private func updateFloatingResizeHandles(at pt: CGPoint?, dragging: String?) {
+        let winH = Double(max(200, bounds.height))
+        let midY = winH * 0.5
+        let clampedY = pt.map { max(72.0, min(winH - 72.0, Double($0.y))) } ?? midY
+
+        var hovered: String? = dragging
+        if hovered == nil, let pt, pt.y >= 46 {
+            let sDist: CGFloat? = renderer.lastScene?.sidebarTrackXPt.map { abs(pt.x - CGFloat($0)) }
+            let cDist: CGFloat? = renderer.lastScene?.chatTrackXPt.map { abs(pt.x - CGFloat($0)) }
+            if let sd = sDist, sd <= 24, (cDist == nil || sd <= cDist!) {
+                hovered = "sidebar"
+            } else if let cd = cDist, cd <= 24 {
+                hovered = "chat"
+            }
+        }
+
+        let prevHovered = state.hoverResizeDivider
+        state.hoverResizeDivider = hovered
+
+        if hovered == "sidebar" {
+            state.sidebarHandleFocusSpring.animate(to: 1.0)
+            state.sidebarHandleYSpring.animate(to: clampedY)
+        } else {
+            state.sidebarHandleFocusSpring.animate(to: 0.0)
+            state.sidebarHandleYSpring.animate(to: midY)
+        }
+
+        if hovered == "chat" {
+            state.chatHandleFocusSpring.animate(to: 1.0)
+            state.chatHandleYSpring.animate(to: clampedY)
+        } else {
+            state.chatHandleFocusSpring.animate(to: 0.0)
+            state.chatHandleYSpring.animate(to: midY)
+        }
+
+        if hovered != nil || prevHovered != nil || dragging != nil {
+            state.markDirty()
+        }
+    }
+
     override func mouseMoved(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         requestRender()
 
+        updateFloatingResizeHandles(at: pt, dragging: activeResizeDivider)
+
         if activeResizeDivider == nil {
-            if let hit = topHitRegion(at: pt), case .startResizeDivider(let which) = hit.action {
+            if let hit = topHitRegion(at: pt), case .startResizeDivider = hit.action {
                 NSCursor.resizeLeftRight.set()
-                if state.activeResizeDivider != which {
-                    state.activeResizeDivider = which
-                    state.markDirty()
-                }
             } else {
                 NSCursor.arrow.set()
-                if state.activeResizeDivider != nil {
-                    state.activeResizeDivider = nil
-                    state.markDirty()
-                }
             }
         }
 
@@ -1093,6 +1156,13 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         }
     }
 
+    override func mouseExited(with event: NSEvent) {
+        updateFloatingResizeHandles(at: nil, dragging: activeResizeDivider)
+        if activeResizeDivider == nil {
+            NSCursor.arrow.set()
+        }
+    }
+
     override func mouseDragged(with event: NSEvent) {
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
@@ -1107,6 +1177,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
                 let desiredChatW = Float(pt.x) - sidebarW
                 state.chatSplitRatio = max(0.26, min(0.62, desiredChatW / remainingW))
             }
+            updateFloatingResizeHandles(at: pt, dragging: divider)
             return
         }
         if textSelectionDragging {
@@ -1279,6 +1350,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             activeResizeDivider = nil
             state.activeResizeDivider = nil
             NSCursor.arrow.set()
+            updateFloatingResizeHandles(at: pt, dragging: nil)
         }
         if textSelectionDragging {
             renderer.selection.endSelection()
@@ -1348,6 +1420,12 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
                 return
 
             case .shader:
+                return
+
+            case .settings:
+                let delta = -Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 14.0)
+                let nextTarget = max(0, min(state.settingsMaxScrollY, state.settingsScrollSpring.target + delta))
+                state.settingsScrollSpring.animate(to: nextTarget)
                 return
             }
         }

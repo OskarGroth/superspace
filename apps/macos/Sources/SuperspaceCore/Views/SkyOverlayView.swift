@@ -98,12 +98,18 @@ public enum SkyOverlayView {
         // Layer `.skyFront`: Borderless Feathered Atmospheric Smoke Halo + Active Front Sky Turn Card
         ctx.activeLayer = .skyFront
         let frontClip = SIMD4<Float>(cardX * scale, frontY * scale, cardW * scale, frontH * scale)
-        // Soft atmospheric smoke blur blooming seamlessly behind the floating Sky stack into the live content!
-        ctx.addSmokeHalo(
-            x: cardX - 6, y: frontY - 4, w: cardW + 12, h: frontH + Float(capsuleRect.height) + 18,
-            radius: 26, feather: 46,
-            fill: pal.glassFill, opacity: cardsReveal * 0.95, smokeIntensity: 0.92
-        )
+        // Strictly gated to Fullscreen Sky (`expClamped > 0.05`; `cardsReveal` activates above 0.24):
+        // soft atmospheric smoke blur blooming seamlessly behind the floating Sky stack over live content.
+        if expClamped > 0.05 {
+            let deckSmokeAlpha = cardsReveal * smoothstep(0.05, 0.72, expClamped) * 0.95
+            if deckSmokeAlpha > 0.01 {
+                ctx.addSmokeHalo(
+                    x: cardX - 6, y: frontY - 4, w: cardW + 12, h: frontH + Float(capsuleRect.height) + 18,
+                    radius: 26, feather: 46,
+                    fill: pal.glassFill, opacity: deckSmokeAlpha, smokeIntensity: 0.92
+                )
+            }
+        }
         ctx.addSkyGlassRect(
             x: cardX, y: frontY, w: cardW, h: frontH, radius: 16,
             fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
@@ -325,21 +331,22 @@ public enum SkyOverlayView {
             px += avatarGap
 
             // Circular User / Settings avatar button (`26×26` subtle frosted circle + crisp 2-shape person silhouette)
+            let isSettingsOpen = state.companionSlots.contains(.settings)
             let avatarRect = CGRect(x: CGFloat(px), y: CGFloat(barY), width: CGFloat(avatarSize), height: CGFloat(avatarSize))
-            let avatarFill = state.settingsOpen
+            let avatarFill = isSettingsOpen
                 ? SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.22)
                 : pal.activePillFill
             ctx.addSolidRect(
                 x: px, y: barY, w: avatarSize, h: avatarSize,
                 radius: avatarSize * 0.5,
                 fill: avatarFill,
-                border: state.settingsOpen ? pal.accentBlue : .zero,
-                borderWidth: state.settingsOpen ? 0.75 : 0,
+                border: isSettingsOpen ? pal.accentBlue : .zero,
+                borderWidth: isSettingsOpen ? 0.75 : 0,
                 opacity: 0.95
             )
             let avatarCx = px + avatarSize * 0.5
             let avatarCy = barY + avatarSize * 0.5
-            let glyphCol = state.settingsOpen ? pal.accentBlue : inactiveTextCol
+            let glyphCol = isSettingsOpen ? pal.accentBlue : inactiveTextCol
             ctx.addSolidRect(
                 x: avatarCx - 3, y: avatarCy - 6, w: 6, h: 6,
                 radius: 3, fill: glyphCol, opacity: 0.94
@@ -563,12 +570,25 @@ public enum SkyOverlayView {
                 ? SIMD4<Float>(0.98, 0.46, 0.38, 0.72)
                 : (state.composerFocused ? SIMD4<Float>(1, 1, 1, 0.42) : pal.glassBorder)
 
-            // Feathered atmospheric smoke bloom behind the floating Sky Capsule
-            ctx.addSmokeHalo(
-                x: cx - 4, y: cy - 2, w: cw + 8, h: ch + 4,
-                radius: capsuleRadius, feather: mixFloat(22, 38, expClamped),
-                fill: pal.glassFill, opacity: mixFloat(0.70, 0.96, expClamped), smokeIntensity: 0.88
-            )
+            // Unified Two-Regime Blur Rule:
+            // - Split Mode (`expClamped <= 0.05`): ZERO `Sky Smoke` halo; crisp Liquid Glass + subtle neutral drop shadow.
+            // - Fullscreen Sky (`expClamped > 0.05`): adaptive luminance-clamping `Sky Smoke` fades in smoothly by
+            //   `smoothstep(0.05, 0.72, expClamped)` to keep floating controls legible over bright foreign content.
+            let skySmokeAlpha = expClamped > 0.05 ? smoothstep(0.05, 0.72, expClamped) : 0.0
+            if skySmokeAlpha > 0.01 {
+                ctx.addSmokeHalo(
+                    x: cx - 4, y: cy - 2, w: cw + 8, h: ch + 4,
+                    radius: capsuleRadius, feather: mixFloat(22, 38, expClamped),
+                    fill: pal.glassFill, opacity: skySmokeAlpha * 0.96, smokeIntensity: 0.88
+                )
+            }
+            let splitShadowAlpha = (1.0 - skySmokeAlpha) * mixFloat(0.22, 0.14, light)
+            if splitShadowAlpha > 0.005 {
+                ctx.addShadowRect(
+                    x: cx, y: cy + 4, w: cw, h: ch,
+                    radius: capsuleRadius, spread: 14, opacity: splitShadowAlpha
+                )
+            }
             ctx.addSkyGlassRect(
                 x: cx, y: cy, w: cw, h: ch, radius: capsuleRadius,
                 fill: pal.glassFill,

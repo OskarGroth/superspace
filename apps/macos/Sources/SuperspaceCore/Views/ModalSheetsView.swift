@@ -24,9 +24,9 @@ public struct NewSessionSheetState {
     ]
 
     public static let defaultModes: [(label: String, id: String)] = [
-        ("Ask", "default"),
-        ("Accept edits", "acceptEdits"),
+        ("Super", "super"),
         ("Auto", "auto"),
+        ("Ask", "default"),
         ("Plan", "plan")
     ]
 
@@ -37,7 +37,7 @@ public struct NewSessionSheetState {
         backends: [(label: String, id: String)] = NewSessionSheetState.defaultBackends,
         selectedBackendIndex: Int = 0,
         modes: [(label: String, id: String)] = NewSessionSheetState.defaultModes,
-        selectedModeIndex: Int = 0,
+        selectedModeIndex: Int = 2,
         promptText: String = "",
         errorMessage: String? = nil,
         isSubmitting: Bool = false
@@ -488,38 +488,26 @@ public enum ModalSheetsView {
         let atlas = ctx.atlas
         let scale = ctx.scale
 
-        ctx.activeLayer = .skyTop
-
         var hits: [ModalSheetHitRegion] = []
         hits.reserveCapacity(24)
 
-        // 1. Full-window serene dimming scrim (outside click dismisses sheet)
-        let scrimCol = mixColor(
-            SIMD4<Float>(0.008, 0.012, 0.026, 0.44),
-            SIMD4<Float>(0.05, 0.09, 0.16, 0.20),
-            pal.light
-        )
-        ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
-        hits.append(ModalSheetHitRegion(
-            rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
-            action: .dismissSheet
-        ))
-
-        // 2. Sheet geometry
-        let sheetW: Float = min(544, max(364, windowW - 72))
+        // 1. Sheet geometry
+        let sheetW: Float = min(540, max(364, windowW - 72))
         let hasQuickFolderChips = sheet.folders.count > 1
         let hasError = !(sheet.errorMessage ?? "").isEmpty
+        let subtitle: String? = hostLabel.isEmpty ? nil : hostLabel
 
-        let headerH: Float = 54
-        let folderBlockH: Float = hasQuickFolderChips ? 88 : 60
-        let backendBlockH: Float = 56
-        let modeBlockH: Float = 56
-        let promptWellH: Float = 72
-        let promptBlockH: Float = 22 + promptWellH + 8
+        let headerH: Float = subtitle != nil ? 62 : 52
+        let bodyPadTop: Float = 14
+        let folderBarH: Float = 34
+        let folderBlockH: Float = 20 + folderBarH + (hasQuickFolderChips ? 32 : 0)
+        let sectionGap: Float = 14
+        let backendBlockH: Float = 20 + 32
+        let modeBlockH: Float = 20 + 32
+        let promptWellH: Float = 74
+        let promptBlockH: Float = 20 + promptWellH + 12
         let errorBlockH: Float = hasError ? 24 : 0
         let footerH: Float = 54
-        let bodyPadTop: Float = 14
-        let sectionGap: Float = 12
 
         let sheetH: Float = headerH
             + bodyPadTop
@@ -530,136 +518,61 @@ public enum ModalSheetsView {
             + errorBlockH
             + footerH
 
-        let sheetX: Float = (windowW - sheetW) * 0.5
-        let sheetY: Float = max(44, min(windowH - sheetH - 28, (windowH - sheetH) * 0.44))
-        let sheetClip = SIMD4<Float>(sheetX * scale, sheetY * scale, sheetW * scale, sheetH * scale)
+        // 2. Canonical Liquid Glass modal chrome (zero [⌘N] badge, zero bright host pill)
+        let chrome = UIPrimitives.drawModalChrome(
+            ctx: ctx,
+            windowW: windowW,
+            windowH: windowH,
+            sheetW: sheetW,
+            sheetH: sheetH,
+            title: "New Session",
+            subtitle: subtitle
+        )
+        let sheetX = chrome.sheetX
+        let sheetY = chrome.sheetY
+        let sheetClip = chrome.sheetClip
         let sheetBounds = CGRect(x: CGFloat(sheetX), y: CGFloat(sheetY), width: CGFloat(sheetW), height: CGFloat(sheetH))
 
-        // Absorb interior clicks so clicking non-control card space keeps focus instead of dismissing
+        // Scrim outside sheet dismisses; interior non-control space preserves prompt focus; × button dismisses
+        hits.append(ModalSheetHitRegion(
+            rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
+            action: .dismissSheet
+        ))
         hits.append(ModalSheetHitRegion(rectPt: sheetBounds, action: .focusNewSessionPrompt))
-
-        // 3. Soft elevation shadow + 4-pass Dual-Kawase Liquid Glass card + top specular highlight
-        ctx.addShadowRect(x: sheetX, y: sheetY + 14, w: sheetW, h: sheetH, radius: 20, spread: 36, opacity: 0.46)
-        ctx.addSkyGlassRect(
-            x: sheetX, y: sheetY, w: sheetW, h: sheetH, radius: 20,
-            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
-            opacity: 1.0, glassStrength: 1.0
-        )
-        let specularSheen = mixColor(SIMD4<Float>(1, 1, 1, 0.14), SIMD4<Float>(1, 1, 1, 0.55), pal.light)
-        ctx.addSolidRect(
-            x: sheetX + 20, y: sheetY + 1, w: sheetW - 40, h: 0.75, radius: 0,
-            fill: specularSheen, opacity: 1.0, clipPx: sheetClip
-        )
+        hits.append(ModalSheetHitRegion(rectPt: chrome.closeRect, action: .dismissSheet))
 
         let padX: Float = 22
         let innerX = sheetX + padX
         let innerW = sheetW - padX * 2
 
-        let quietPillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.08, 0.12, 0.22, 0.075), pal.light)
-        let wellFill = mixColor(SIMD4<Float>(0.015, 0.022, 0.042, 0.48), SIMD4<Float>(1, 1, 1, 0.62), pal.light)
-        let wellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.14), SIMD4<Float>(0.08, 0.12, 0.22, 0.14), pal.light)
-        let selectedPillFill = mixColor(
-            SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.22),
-            SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.15),
-            pal.light
-        )
-        let selectedPillBorder = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.62)
-
-        // 4. Header: ⌘N badge + Title + Host pill + Close button
         ctx.addSolidRect(
-            x: innerX, y: sheetY + 17, w: 32, h: 20, radius: 6,
-            fill: quietPillFill, border: pal.glassBorder, borderWidth: 0.6,
-            opacity: 1.0, clipPx: sheetClip
-        )
-        ctx.drawLine(
-            "⌘N",
-            x: innerX + 6, y: sheetY + 20.5,
-            role: .monoMedium, sizePt: 10.2,
-            color: pal.skyTextMuted, opacity: 0.94, clipPx: sheetClip
-        )
-        ctx.drawLine(
-            "New Session",
-            x: innerX + 41, y: sheetY + 17,
-            role: .semibold, sizePt: 15,
-            color: pal.skyTextPrimary, opacity: 1.0, clipPx: sheetClip
-        )
-
-        let closeSize: Float = 24
-        let closeRect = CGRect(
-            x: CGFloat(sheetX + sheetW - padX - closeSize),
-            y: CGFloat(sheetY + 15),
-            width: CGFloat(closeSize),
-            height: CGFloat(closeSize)
-        )
-        ctx.addSolidRect(
-            x: Float(closeRect.minX), y: Float(closeRect.minY),
-            w: closeSize, h: closeSize, radius: 12,
-            fill: quietPillFill, border: pal.glassBorder, borderWidth: 0.65,
-            opacity: 1.0, clipPx: sheetClip
-        )
-        let xGlyphW = Float(atlas.measureWidth(text: "✕", role: .medium, sizePt: 10.5))
-        ctx.drawLine(
-            "✕",
-            x: Float(closeRect.minX) + (closeSize - xGlyphW) * 0.5,
-            y: Float(closeRect.minY) + 5.5,
-            role: .medium, sizePt: 10.5,
-            color: pal.skyTextMuted, opacity: 0.92, clipPx: sheetClip
-        )
-        hits.append(ModalSheetHitRegion(rectPt: closeRect, action: .dismissSheet))
-
-        if !hostLabel.isEmpty {
-            let maxHostW = CGFloat(max(60, Float(closeRect.minX) - (innerX + 154) - 12))
-            let truncatedHost = atlas.truncateSingleLine(text: hostLabel, role: .mono, sizePt: 10.2, maxWidthPt: maxHostW)
-            let hostPillW = Float(atlas.measureWidth(text: truncatedHost, role: .mono, sizePt: 10.2)) + 14
-            let hostPillX = Float(closeRect.minX) - hostPillW - 8
-            ctx.addSolidRect(
-                x: hostPillX, y: sheetY + 17, w: hostPillW, h: 20, radius: 10,
-                fill: quietPillFill, border: pal.hairlineColor, borderWidth: 0.55,
-                opacity: 0.95, clipPx: sheetClip
-            )
-            ctx.drawLine(
-                truncatedHost,
-                x: hostPillX + 7, y: sheetY + 20.5,
-                role: .mono, sizePt: 10.2,
-                color: pal.skyTextMuted, opacity: 0.85, clipPx: sheetClip
-            )
-        }
-
-        ctx.addSolidRect(
-            x: sheetX + 14, y: sheetY + headerH, w: sheetW - 28, h: 0.75, radius: 0,
-            fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip
+            x: sheetX + 18, y: sheetY + headerH, w: sheetW - 36, h: 0.75,
+            radius: 0, fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip
         )
 
         var cy = sheetY + headerH + bodyPadTop
 
-        // 5. Folder selector section
-        ctx.drawLine(
-            "WORKSPACE FOLDER",
-            x: innerX, y: cy,
-            role: .semibold, sizePt: 9.6,
-            color: pal.skyTextMuted, opacity: 0.76, clipPx: sheetClip
-        )
+        // 3. Folder section
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Folder", x: innerX, y: cy, clipPx: sheetClip)
         if sheet.folders.count > 1 {
             let idx = max(0, min(sheet.folders.count - 1, sheet.selectedFolderIndex))
             let counterStr = "\(idx + 1) / \(sheet.folders.count)"
-            let counterW = Float(atlas.measureWidth(text: counterStr, role: .mono, sizePt: 9.8))
+            let counterW = Float(atlas.measureWidth(text: counterStr, role: .mono, sizePt: 10.2))
             ctx.drawLine(
                 counterStr,
-                x: innerX + innerW - counterW, y: cy,
-                role: .mono, sizePt: 9.8,
-                color: pal.skyTextMuted, opacity: 0.68, clipPx: sheetClip
+                x: innerX + innerW - counterW, y: cy + 1,
+                role: .mono, sizePt: 10.2,
+                color: pal.skyTextMuted, opacity: 0.66, clipPx: sheetClip
             )
         }
-        cy += 18
+        cy += 20
 
-        let stepperBtnW: Float = 28
-        let folderBarH: Float = 36
-        let folderBarW = sheet.folders.count > 1 ? (innerW - stepperBtnW * 2 - 10) : innerW
-
-        ctx.addSolidRect(
-            x: innerX, y: cy, w: folderBarW, h: folderBarH, radius: 10,
-            fill: wellFill, border: wellBorder, borderWidth: 0.75,
-            opacity: 1.0, clipPx: sheetClip
+        let stepperBtnW: Float = 30
+        let folderBarW = sheet.folders.count > 1 ? (innerW - stepperBtnW * 2 - 12) : innerW
+        UIPrimitives.drawTextWell(
+            ctx: ctx,
+            x: innerX, y: cy, w: folderBarW, h: folderBarH,
+            focused: false, radius: 9, clipPx: sheetClip
         )
 
         let displayPath = formatDisplayPath(sheet.selectedFolder.isEmpty ? "Default workspace" : sheet.selectedFolder)
@@ -667,198 +580,138 @@ public enum ModalSheetsView {
             text: displayPath,
             role: .mono,
             sizePt: 11.8,
-            maxWidthPt: CGFloat(max(60, folderBarW - 24))
+            maxWidthPt: CGFloat(max(60, folderBarW - 22))
         )
         ctx.drawLine(
             truncPath,
-            x: innerX + 12, y: cy + 10.5,
+            x: innerX + 11, y: cy + (folderBarH - 14.2) * 0.5,
             role: .mono, sizePt: 11.8,
             color: pal.skyTextPrimary, opacity: 0.94, clipPx: sheetClip
         )
 
         if sheet.folders.count > 1 {
-            // Clicking the folder well advances to the next folder
             hits.append(ModalSheetHitRegion(
                 rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(folderBarW), height: CGFloat(folderBarH)),
                 action: .cycleNewSessionFolder(1)
             ))
 
             let prevX = innerX + folderBarW + 6
-            let nextX = prevX + stepperBtnW + 4
-            let prevRect = CGRect(x: CGFloat(prevX), y: CGFloat(cy), width: CGFloat(stepperBtnW), height: CGFloat(folderBarH))
-            let nextRect = CGRect(x: CGFloat(nextX), y: CGFloat(cy), width: CGFloat(stepperBtnW), height: CGFloat(folderBarH))
+            let nextX = prevX + stepperBtnW + 6
+            let prevRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: "‹",
+                x: prevX, y: cy, w: stepperBtnW, h: folderBarH,
+                tone: .neutral,
+                clipPx: sheetClip
+            )
+            let nextRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: "›",
+                x: nextX, y: cy, w: stepperBtnW, h: folderBarH,
+                tone: .neutral,
+                clipPx: sheetClip
+            )
+            hits.append(ModalSheetHitRegion(rectPt: prevRect, action: .cycleNewSessionFolder(-1)))
+            hits.append(ModalSheetHitRegion(rectPt: nextRect, action: .cycleNewSessionFolder(1)))
 
-            for (rect, glyph, delta) in [(prevRect, "‹", -1), (nextRect, "›", 1)] {
-                ctx.addSolidRect(
-                    x: Float(rect.minX), y: Float(rect.minY),
-                    w: Float(rect.width), h: Float(rect.height), radius: 10,
-                    fill: quietPillFill, border: pal.glassBorder, borderWidth: 0.65,
-                    opacity: 1.0, clipPx: sheetClip
-                )
-                let gw = Float(atlas.measureWidth(text: glyph, role: .semibold, sizePt: 14))
-                ctx.drawLine(
-                    glyph,
-                    x: Float(rect.minX) + (Float(rect.width) - gw) * 0.5,
-                    y: Float(rect.minY) + 8.5,
-                    role: .semibold, sizePt: 14,
-                    color: pal.skyTextPrimary, opacity: 0.90, clipPx: sheetClip
-                )
-                hits.append(ModalSheetHitRegion(rectPt: rect, action: .cycleNewSessionFolder(delta)))
-            }
-
-            // Quick-pick folder chips row
+            // Quiet borderless quick-pick folder chips row
             let chipY = cy + folderBarH + 8
-            let chipH: Float = 22
             var chipX = innerX
             let chipIndices = visibleFolderChipIndices(count: sheet.folders.count, selected: sheet.selectedFolderIndex, maxChips: 4)
             for idx in chipIndices {
+                let remainingW = (innerX + innerW) - chipX
+                if remainingW < 40 { break }
                 let raw = sheet.folders[idx]
-                let chipTitle = atlas.truncateSingleLine(
-                    text: folderShortName(raw),
-                    role: .medium,
-                    sizePt: 10.4,
-                    maxWidthPt: 112
-                )
-                let cw = Float(atlas.measureWidth(text: chipTitle, role: .medium, sizePt: 10.4)) + 16
-                if chipX + cw > innerX + innerW + 1 { break }
                 let isSelected = (idx == sheet.selectedFolderIndex)
-                let chipRect = CGRect(x: CGFloat(chipX), y: CGFloat(chipY), width: CGFloat(cw), height: CGFloat(chipH))
-                ctx.addSolidRect(
-                    x: chipX, y: chipY, w: cw, h: chipH, radius: 11,
-                    fill: isSelected ? selectedPillFill : quietPillFill,
-                    border: isSelected ? selectedPillBorder : pal.hairlineColor,
-                    borderWidth: isSelected ? 0.85 : 0.55,
-                    opacity: 1.0, clipPx: sheetClip
-                )
-                ctx.drawLine(
-                    chipTitle,
-                    x: chipX + 8, y: chipY + 4.5,
-                    role: isSelected ? .semibold : .medium, sizePt: 10.4,
-                    color: isSelected ? pal.skyTextPrimary : pal.skyTextMuted,
-                    opacity: isSelected ? 0.98 : 0.86, clipPx: sheetClip
+                let chipRect = UIPrimitives.drawQuietChip(
+                    ctx: ctx,
+                    label: folderShortName(raw),
+                    x: chipX,
+                    y: chipY,
+                    maxW: min(128, remainingW),
+                    selected: isSelected,
+                    amberAccent: false,
+                    clipPx: sheetClip
                 )
                 hits.append(ModalSheetHitRegion(rectPt: chipRect, action: .selectNewSessionFolder(idx)))
-                chipX += cw + 6
+                chipX += Float(chipRect.width) + 6
             }
         }
 
         cy = sheetY + headerH + bodyPadTop + folderBlockH + sectionGap
 
-        // 6. Backend segmented pills
-        ctx.drawLine(
-            "BACKEND",
-            x: innerX, y: cy,
-            role: .semibold, sizePt: 9.6,
-            color: pal.skyTextMuted, opacity: 0.76, clipPx: sheetClip
+        // 4. Backend segmented control
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Backend", x: innerX, y: cy, clipPx: sheetClip)
+        cy += 20
+
+        let backendRects = UIPrimitives.drawSegmentedControl(
+            ctx: ctx,
+            labels: sheet.backends.map(\.label),
+            selectedIndex: sheet.selectedBackendIndex,
+            amberIndex: nil,
+            x: innerX,
+            y: cy,
+            w: innerW,
+            h: 32,
+            clipPx: sheetClip
         )
-        cy += 18
-
-        let backendCount = max(1, sheet.backends.count)
-        let segGap: Float = 8
-        let backendPillW = (innerW - segGap * Float(backendCount - 1)) / Float(backendCount)
-        let pillH: Float = 32
-
-        for (idx, backend) in sheet.backends.enumerated() {
-            let px = innerX + Float(idx) * (backendPillW + segGap)
-            let isSelected = (idx == sheet.selectedBackendIndex)
-            let rect = CGRect(x: CGFloat(px), y: CGFloat(cy), width: CGFloat(backendPillW), height: CGFloat(pillH))
-
-            ctx.addSolidRect(
-                x: px, y: cy, w: backendPillW, h: pillH, radius: 10,
-                fill: isSelected ? selectedPillFill : quietPillFill,
-                border: isSelected ? selectedPillBorder : pal.glassBorder,
-                borderWidth: isSelected ? 1.0 : 0.65,
-                opacity: 1.0, clipPx: sheetClip
-            )
-            let role: FontRole = isSelected ? .semibold : .medium
-            let label = atlas.truncateSingleLine(text: backend.label, role: role, sizePt: 12.2, maxWidthPt: CGFloat(max(24, backendPillW - 14)))
-            let lw = Float(atlas.measureWidth(text: label, role: role, sizePt: 12.2))
-            ctx.drawLine(
-                label,
-                x: px + (backendPillW - lw) * 0.5, y: cy + 8.5,
-                role: role, sizePt: 12.2,
-                color: isSelected ? pal.skyTextPrimary : pal.skyTextMuted,
-                opacity: isSelected ? 1.0 : 0.90, clipPx: sheetClip
-            )
+        for (idx, rect) in backendRects.enumerated() {
             hits.append(ModalSheetHitRegion(rectPt: rect, action: .selectNewSessionBackend(idx)))
         }
 
-        cy += pillH + 6 + sectionGap
+        cy += 32 + sectionGap
 
-        // 7. Approval mode segmented pills
-        ctx.drawLine(
-            "APPROVAL MODE",
-            x: innerX, y: cy,
-            role: .semibold, sizePt: 9.6,
-            color: pal.skyTextMuted, opacity: 0.76, clipPx: sheetClip
+        // 5. Mode segmented control (Super lifts with subtle warm amber; Auto / Ask / Plan in monochrome)
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Mode", x: innerX, y: cy, clipPx: sheetClip)
+        cy += 20
+
+        let superIndex = sheet.modes.firstIndex(where: { $0.id == "super" })
+        let modeRects = UIPrimitives.drawSegmentedControl(
+            ctx: ctx,
+            labels: sheet.modes.map(\.label),
+            selectedIndex: sheet.selectedModeIndex,
+            amberIndex: superIndex,
+            x: innerX,
+            y: cy,
+            w: innerW,
+            h: 32,
+            clipPx: sheetClip
         )
-        cy += 18
-
-        let modeCount = max(1, sheet.modes.count)
-        let modePillW = (innerW - segGap * Float(modeCount - 1)) / Float(modeCount)
-
-        for (idx, mode) in sheet.modes.enumerated() {
-            let px = innerX + Float(idx) * (modePillW + segGap)
-            let isSelected = (idx == sheet.selectedModeIndex)
-            let rect = CGRect(x: CGFloat(px), y: CGFloat(cy), width: CGFloat(modePillW), height: CGFloat(pillH))
-
-            ctx.addSolidRect(
-                x: px, y: cy, w: modePillW, h: pillH, radius: 10,
-                fill: isSelected ? selectedPillFill : quietPillFill,
-                border: isSelected ? selectedPillBorder : pal.glassBorder,
-                borderWidth: isSelected ? 1.0 : 0.65,
-                opacity: 1.0, clipPx: sheetClip
-            )
-            let role: FontRole = isSelected ? .semibold : .medium
-            let label = atlas.truncateSingleLine(text: mode.label, role: role, sizePt: 11.6, maxWidthPt: CGFloat(max(20, modePillW - 10)))
-            let lw = Float(atlas.measureWidth(text: label, role: role, sizePt: 11.6))
-            ctx.drawLine(
-                label,
-                x: px + (modePillW - lw) * 0.5, y: cy + 9,
-                role: role, sizePt: 11.6,
-                color: isSelected ? pal.skyTextPrimary : pal.skyTextMuted,
-                opacity: isSelected ? 1.0 : 0.88, clipPx: sheetClip
-            )
+        for (idx, rect) in modeRects.enumerated() {
             hits.append(ModalSheetHitRegion(rectPt: rect, action: .selectNewSessionMode(idx)))
         }
 
-        cy += pillH + 6 + sectionGap
+        cy += 32 + sectionGap
 
-        // 8. Initial Prompt text well
-        ctx.drawLine(
-            "INITIAL PROMPT",
-            x: innerX, y: cy,
-            role: .semibold, sizePt: 9.6,
-            color: pal.skyTextMuted, opacity: 0.76, clipPx: sheetClip
-        )
-        cy += 18
+        // 6. Prompt text well (neutral monochrome focus hairline)
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Prompt", x: innerX, y: cy, clipPx: sheetClip)
+        cy += 20
 
         let promptRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(promptWellH))
         let promptClip = SIMD4<Float>(innerX * scale, cy * scale, innerW * scale, promptWellH * scale)
-        let focusBorder = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.52)
 
-        ctx.addSolidRect(
-            x: innerX, y: cy, w: innerW, h: promptWellH, radius: 12,
-            fill: wellFill, border: focusBorder, borderWidth: 1.0,
-            opacity: 1.0, clipPx: sheetClip
+        UIPrimitives.drawTextWell(
+            ctx: ctx,
+            x: innerX, y: cy, w: innerW, h: promptWellH,
+            focused: !sheet.isSubmitting, radius: 10, clipPx: sheetClip
         )
 
-        let caretAlpha: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.94 : 0.18
-        let textX = innerX + 13
+        let caretAlpha: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.92 : 0.18
+        let textX = innerX + 12
         let textY = cy + 12
-        let textMaxW = CGFloat(max(60, innerW - 28))
+        let textMaxW = CGFloat(max(60, innerW - 26))
 
         if sheet.promptText.isEmpty {
             ctx.drawLine(
                 "What should the agent work on?",
                 x: textX + 3, y: textY,
                 role: .regular, sizePt: 13.5,
-                color: pal.skyTextMuted, opacity: 0.62, clipPx: promptClip
+                color: pal.skyTextMuted, opacity: 0.60, clipPx: promptClip
             )
             if !sheet.isSubmitting {
                 ctx.addSolidRect(
                     x: textX, y: textY + 0.5, w: 1.5, h: 16, radius: 0.75,
-                    fill: pal.accentBlue, opacity: caretAlpha, clipPx: promptClip
+                    fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: promptClip
                 )
             }
         } else {
@@ -886,85 +739,56 @@ public enum ModalSheetsView {
                 let caretY = textY + Float(max(0, visibleLines.count - 1)) * lineH + 0.5
                 ctx.addSolidRect(
                     x: caretX, y: caretY, w: 1.5, h: 16, radius: 0.75,
-                    fill: pal.accentBlue, opacity: caretAlpha, clipPx: promptClip
+                    fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: promptClip
                 )
             }
         }
         hits.append(ModalSheetHitRegion(rectPt: promptRect, action: .focusNewSessionPrompt))
 
-        cy += promptWellH + 8
+        cy += promptWellH + 10
 
-        // 9. Optional inline validation / submission error
+        // 7. Optional inline validation / submission error
         if let err = sheet.errorMessage, !err.isEmpty {
             let truncErr = atlas.truncateSingleLine(text: err, role: .medium, sizePt: 11.2, maxWidthPt: CGFloat(innerW))
             ctx.drawLine(
                 truncErr,
-                x: innerX + 2, y: cy + 2,
+                x: innerX + 2, y: cy,
                 role: .medium, sizePt: 11.2,
                 color: pal.badRose, opacity: 0.96, clipPx: sheetClip
             )
-            cy += errorBlockH
         }
 
-        // 10. Footer divider + keyboard hints + Cancel / Start Session CTAs
+        // 8. Clean footer: Cancel + Monochrome Primary CTA (zero shortcut legend)
         let footerY = sheetY + sheetH - footerH
         ctx.addSolidRect(
-            x: sheetX + 14, y: footerY, w: sheetW - 28, h: 0.75, radius: 0,
-            fill: pal.hairlineColor, opacity: 0.92, clipPx: sheetClip
+            x: sheetX + 18, y: footerY, w: sheetW - 36, h: 0.75,
+            radius: 0, fill: pal.hairlineColor, opacity: 0.90, clipPx: sheetClip
         )
 
         let ctaLabel = sheet.isSubmitting ? "Starting…" : "Start Session"
-        let ctaW = max(108, Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28)
-        let cancelW: Float = 72
+        let ctaW = max(112, Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28)
+        let cancelW: Float = 76
         let btnH: Float = 30
         let btnY = footerY + (footerH - btnH) * 0.5
 
-        let ctaX = sheetX + sheetW - padX - ctaW
+        let ctaX = innerX + innerW - ctaW
         let cancelX = ctaX - cancelW - 8
 
-        let hintMaxW = CGFloat(max(40, cancelX - innerX - 10))
-        let hintText = atlas.truncateSingleLine(text: "Tab Cycle   ↵ Start   ⎋ Cancel", role: .medium, sizePt: 10.2, maxWidthPt: hintMaxW)
-        ctx.drawLine(
-            hintText,
-            x: innerX, y: footerY + 20.5,
-            role: .medium, sizePt: 10.2,
-            color: pal.skyTextMuted, opacity: 0.72, clipPx: sheetClip
-        )
-
-        // Cancel pill
-        let cancelRect = CGRect(x: CGFloat(cancelX), y: CGFloat(btnY), width: CGFloat(cancelW), height: CGFloat(btnH))
-        ctx.addSolidRect(
-            x: cancelX, y: btnY, w: cancelW, h: btnH, radius: 15,
-            fill: quietPillFill, border: pal.glassBorder, borderWidth: 0.75,
-            opacity: 1.0, clipPx: sheetClip
-        )
-        let cancelLW = Float(atlas.measureWidth(text: "Cancel", role: .medium, sizePt: 11.8))
-        ctx.drawLine(
-            "Cancel",
-            x: cancelX + (cancelW - cancelLW) * 0.5, y: btnY + 7.5,
-            role: .medium, sizePt: 11.8,
-            color: pal.skyTextPrimary, opacity: 0.90, clipPx: sheetClip
+        let cancelRect = UIPrimitives.drawQuietButton(
+            ctx: ctx,
+            label: "Cancel",
+            x: cancelX, y: btnY, w: cancelW, h: btnH,
+            tone: .neutral,
+            clipPx: sheetClip
         )
         hits.append(ModalSheetHitRegion(rectPt: cancelRect, action: .dismissSheet))
 
-        // Primary Accent CTA pill
-        let ctaRect = CGRect(x: CGFloat(ctaX), y: CGFloat(btnY), width: CGFloat(ctaW), height: CGFloat(btnH))
-        let ctaReady = sheet.canSubmit
-        let ctaFill = SIMD4<Float>(0.22, 0.54, 0.96, ctaReady ? 0.92 : 0.42)
-        let ctaBorder = SIMD4<Float>(0.62, 0.84, 1.0, ctaReady ? 0.65 : 0.28)
-        let ctaTextCol = SIMD4<Float>(1, 1, 1, ctaReady ? 0.98 : 0.72)
-
-        ctx.addSolidRect(
-            x: ctaX, y: btnY, w: ctaW, h: btnH, radius: 15,
-            fill: ctaFill, border: ctaBorder, borderWidth: 0.9,
-            opacity: 1.0, clipPx: sheetClip
-        )
-        let ctaLW = Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12))
-        ctx.drawLine(
-            ctaLabel,
-            x: ctaX + (ctaW - ctaLW) * 0.5, y: btnY + 7.5,
-            role: .semibold, sizePt: 12,
-            color: ctaTextCol, opacity: 1.0, clipPx: sheetClip
+        let ctaRect = UIPrimitives.drawPrimaryButton(
+            ctx: ctx,
+            label: ctaLabel,
+            x: ctaX, y: btnY, w: ctaW, h: btnH,
+            enabled: sheet.canSubmit,
+            clipPx: sheetClip
         )
         hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitNewSession))
 
@@ -985,31 +809,19 @@ public enum ModalSheetsView {
         let atlas = ctx.atlas
         let scale = ctx.scale
 
-        ctx.activeLayer = .skyTop
-
         var hits: [ModalSheetHitRegion] = []
         hits.reserveCapacity(14)
 
-        // 1. Full-window serene dimming scrim
-        let scrimCol = mixColor(
-            SIMD4<Float>(0.008, 0.012, 0.026, 0.44),
-            SIMD4<Float>(0.05, 0.09, 0.16, 0.20),
-            pal.light
-        )
-        ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
-        hits.append(ModalSheetHitRegion(
-            rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
-            action: .dismissSheet
-        ))
-
-        // 2. Sheet geometry
+        // 1. Sheet geometry
         let hasStatus = !(sheet.statusMessage ?? "").isEmpty
         let sheetW: Float = min(476, max(356, windowW - 72))
-        let headerH: Float = 54
+        let headerH: Float = 52
         let bodyPadTop: Float = 16
-        let hostSectionH: Float = 16 + 38 + 20   // eyebrow + URL input well + paste hint
-        let sectionGap: Float = 12
-        let codeSectionH: Float = 18 + 56        // eyebrow + 6 cells or token pill
+        let hostWellH: Float = 36
+        let hostSectionH: Float = 20 + hostWellH + 20   // label + URL well + paste hint
+        let sectionGap: Float = 14
+        let codeH: Float = 54
+        let codeSectionH: Float = 20 + codeH            // label + 6 cells or token pill
         let statusBlockH: Float = hasStatus ? 26 : 0
         let bodyPadBottom: Float = 16
         let footerH: Float = 54
@@ -1023,130 +835,76 @@ public enum ModalSheetsView {
             + bodyPadBottom
             + footerH
 
-        let sheetX: Float = (windowW - sheetW) * 0.5
-        let sheetY: Float = max(48, min(windowH - sheetH - 28, (windowH - sheetH) * 0.44))
-        let sheetClip = SIMD4<Float>(sheetX * scale, sheetY * scale, sheetW * scale, sheetH * scale)
+        // 2. Canonical Liquid Glass modal chrome (zero [⌘P] badge)
+        let chrome = UIPrimitives.drawModalChrome(
+            ctx: ctx,
+            windowW: windowW,
+            windowH: windowH,
+            sheetW: sheetW,
+            sheetH: sheetH,
+            title: "Pair Host",
+            subtitle: nil
+        )
+        let sheetX = chrome.sheetX
+        let sheetY = chrome.sheetY
+        let sheetClip = chrome.sheetClip
         let sheetBounds = CGRect(x: CGFloat(sheetX), y: CGFloat(sheetY), width: CGFloat(sheetW), height: CGFloat(sheetH))
 
-        // Absorb interior clicks while keeping whichever input is currently focused
+        hits.append(ModalSheetHitRegion(
+            rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
+            action: .dismissSheet
+        ))
         hits.append(ModalSheetHitRegion(
             rectPt: sheetBounds,
             action: sheet.focusedField == .hostURL ? .focusPairHostURL : .focusPairCode
         ))
-
-        // 3. Soft elevation shadow + 4-pass Dual-Kawase Liquid Glass card + top specular highlight
-        ctx.addShadowRect(x: sheetX, y: sheetY + 14, w: sheetW, h: sheetH, radius: 20, spread: 36, opacity: 0.46)
-        ctx.addSkyGlassRect(
-            x: sheetX, y: sheetY, w: sheetW, h: sheetH, radius: 20,
-            fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
-            opacity: 1.0, glassStrength: 1.0
-        )
-        let specularSheen = mixColor(SIMD4<Float>(1, 1, 1, 0.14), SIMD4<Float>(1, 1, 1, 0.55), pal.light)
-        ctx.addSolidRect(
-            x: sheetX + 20, y: sheetY + 1, w: sheetW - 40, h: 0.75, radius: 0,
-            fill: specularSheen, opacity: 1.0, clipPx: sheetClip
-        )
+        hits.append(ModalSheetHitRegion(rectPt: chrome.closeRect, action: .dismissSheet))
 
         let padX: Float = 22
         let innerX = sheetX + padX
         let innerW = sheetW - padX * 2
-        let quietPillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.08, 0.12, 0.22, 0.075), pal.light)
-        let wellFill = mixColor(SIMD4<Float>(0.015, 0.022, 0.042, 0.46), SIMD4<Float>(1, 1, 1, 0.62), pal.light)
-        let focusedWellFill = mixColor(
-            SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.12),
-            SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.08),
-            pal.light
-        )
-        let wellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.16), SIMD4<Float>(0.08, 0.12, 0.22, 0.16), pal.light)
-        let activeFocusBorder = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.78)
-        let errorBorder = SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.72)
+
+        let errorBorder = SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.68)
         let caretAlpha: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.92 : 0.20
 
-        // 4. Header: ⌘P badge + Title + Close button
         ctx.addSolidRect(
-            x: innerX, y: sheetY + 17, w: 32, h: 20, radius: 6,
-            fill: quietPillFill, border: pal.glassBorder, borderWidth: 0.6,
-            opacity: 1.0, clipPx: sheetClip
-        )
-        ctx.drawLine(
-            "⌘P",
-            x: innerX + 6.5, y: sheetY + 20.5,
-            role: .monoMedium, sizePt: 10.2,
-            color: pal.skyTextMuted, opacity: 0.94, clipPx: sheetClip
-        )
-        ctx.drawLine(
-            "Connect & Pair Host",
-            x: innerX + 41, y: sheetY + 17,
-            role: .semibold, sizePt: 15,
-            color: pal.skyTextPrimary, opacity: 1.0, clipPx: sheetClip
-        )
-
-        let closeSize: Float = 24
-        let closeRect = CGRect(
-            x: CGFloat(sheetX + sheetW - padX - closeSize),
-            y: CGFloat(sheetY + 15),
-            width: CGFloat(closeSize),
-            height: CGFloat(closeSize)
-        )
-        ctx.addSolidRect(
-            x: Float(closeRect.minX), y: Float(closeRect.minY),
-            w: closeSize, h: closeSize, radius: 12,
-            fill: quietPillFill, border: pal.glassBorder, borderWidth: 0.65,
-            opacity: 1.0, clipPx: sheetClip
-        )
-        let xGlyphW = Float(atlas.measureWidth(text: "✕", role: .medium, sizePt: 10.5))
-        ctx.drawLine(
-            "✕",
-            x: Float(closeRect.minX) + (closeSize - xGlyphW) * 0.5,
-            y: Float(closeRect.minY) + 5.5,
-            role: .medium, sizePt: 10.5,
-            color: pal.skyTextMuted, opacity: 0.92, clipPx: sheetClip
-        )
-        hits.append(ModalSheetHitRegion(rectPt: closeRect, action: .dismissSheet))
-
-        ctx.addSolidRect(
-            x: sheetX + 14, y: sheetY + headerH, w: sheetW - 28, h: 0.75, radius: 0,
-            fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip
+            x: sheetX + 18, y: sheetY + headerH, w: sheetW - 36, h: 0.75,
+            radius: 0, fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip
         )
 
         var cy = sheetY + headerH + bodyPadTop
 
-        // 5. Section 1: Editable Host URL input box
-        ctx.drawLine(
-            "HOST URL",
-            x: innerX, y: cy,
-            role: .semibold, sizePt: 9.6,
-            color: pal.skyTextMuted, opacity: 0.78, clipPx: sheetClip
-        )
+        // 3. Section 1: Editable Host URL input well
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Host URL", x: innerX, y: cy, clipPx: sheetClip)
         let scopeHint = "Tailscale .ts.net or localhost"
-        let scopeHintW = Float(atlas.measureWidth(text: scopeHint, role: .regular, sizePt: 9.6))
+        let scopeHintW = Float(atlas.measureWidth(text: scopeHint, role: .regular, sizePt: 10.2))
         ctx.drawLine(
             scopeHint,
-            x: innerX + innerW - scopeHintW, y: cy,
-            role: .regular, sizePt: 9.6,
+            x: innerX + innerW - scopeHintW, y: cy + 1,
+            role: .regular, sizePt: 10.2,
             color: pal.skyTextMuted, opacity: 0.62, clipPx: sheetClip
         )
-        cy += 16
+        cy += 20
 
-        let hostWellH: Float = 38
         let hostWellRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(hostWellH))
         let hostWellClip = SIMD4<Float>((innerX + 8) * scale, cy * scale, (innerW - 16) * scale, hostWellH * scale)
         let hostFocused = (sheet.focusedField == .hostURL && !sheet.isSubmitting)
 
-        ctx.addSolidRect(
-            x: innerX, y: cy, w: innerW, h: hostWellH, radius: 11,
-            fill: hostFocused ? focusedWellFill : wellFill,
-            border: (sheet.isError && hostFocused) ? errorBorder : (hostFocused ? activeFocusBorder : wellBorder),
-            borderWidth: hostFocused ? 1.2 : 0.75,
-            opacity: 1.0, clipPx: sheetClip
+        UIPrimitives.drawTextWell(
+            ctx: ctx,
+            x: innerX, y: cy, w: innerW, h: hostWellH,
+            focused: hostFocused, radius: 9, clipPx: sheetClip
         )
-        ctx.addSolidRect(
-            x: innerX + 10, y: cy + 1, w: max(12, innerW - 20), h: 0.65, radius: 0,
-            fill: specularSheen, opacity: hostFocused ? 0.80 : 0.42, clipPx: sheetClip
-        )
+        if sheet.isError && hostFocused {
+            ctx.addSolidRect(
+                x: innerX, y: cy, w: innerW, h: hostWellH, radius: 9,
+                fill: .zero, border: errorBorder, borderWidth: 0.9,
+                opacity: 1.0, clipPx: sheetClip
+            )
+        }
 
         let hostTextX = innerX + 12
-        let hostTextY = cy + 11.5
+        let hostTextY = cy + (hostWellH - 14.2) * 0.5
         let hostAvailW = max(60, innerW - 26)
         if sheet.hostURLText.isEmpty {
             let placeholder = hostURLString.isEmpty ? "https://my-mac.tailnet.ts.net" : hostURLString
@@ -1157,12 +915,12 @@ public enum ModalSheetsView {
                 truncPlaceholder,
                 x: hostTextX + (hostFocused ? 3.5 : 0), y: hostTextY,
                 role: .mono, sizePt: 11.8,
-                color: pal.skyTextMuted, opacity: 0.64, clipPx: hostWellClip
+                color: pal.skyTextMuted, opacity: 0.62, clipPx: hostWellClip
             )
             if hostFocused {
                 ctx.addSolidRect(
-                    x: hostTextX, y: cy + 10, w: 1.6, h: 18, radius: 0.8,
-                    fill: pal.accentBlue, opacity: caretAlpha, clipPx: hostWellClip
+                    x: hostTextX, y: cy + 9, w: 1.5, h: 18, radius: 0.75,
+                    fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: hostWellClip
                 )
             }
         } else {
@@ -1178,8 +936,8 @@ public enum ModalSheetsView {
             if hostFocused {
                 let caretX = min(innerX + innerW - 12, hostTextX + fullW - scrollOffset + 1.5)
                 ctx.addSolidRect(
-                    x: caretX, y: cy + 10, w: 1.6, h: 18, radius: 0.8,
-                    fill: pal.accentBlue, opacity: caretAlpha, clipPx: hostWellClip
+                    x: caretX, y: cy + 9, w: 1.5, h: 18, radius: 0.75,
+                    fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: hostWellClip
                 )
             }
         }
@@ -1188,42 +946,41 @@ public enum ModalSheetsView {
         cy += hostWellH + 6
         let pasteHint = atlas.truncateSingleLine(
             text: "Paste a #pair-code link to auto-fill both",
-            role: .regular, sizePt: 10.2, maxWidthPt: CGFloat(innerW)
+            role: .regular, sizePt: 10.4, maxWidthPt: CGFloat(innerW)
         )
         ctx.drawLine(
             pasteHint,
             x: innerX + 2, y: cy,
-            role: .regular, sizePt: 10.2,
-            color: pal.skyTextMuted, opacity: 0.72, clipPx: sheetClip
+            role: .regular, sizePt: 10.4,
+            color: pal.skyTextMuted, opacity: 0.68, clipPx: sheetClip
         )
         cy += 14 + sectionGap
 
-        // 6. Section 2: 6-Digit Code / Pair Link / Key
-        ctx.drawLine(
-            "6-DIGIT CODE, PAIR LINK, OR KEY",
-            x: innerX, y: cy,
-            role: .semibold, sizePt: 9.6,
-            color: pal.skyTextMuted, opacity: 0.78, clipPx: sheetClip
-        )
+        // 4. Section 2: Pairing code or link
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Pairing code or link", x: innerX, y: cy, clipPx: sheetClip)
         let optHint = "Optional if already paired"
-        let optHintW = Float(atlas.measureWidth(text: optHint, role: .regular, sizePt: 9.6))
+        let optHintW = Float(atlas.measureWidth(text: optHint, role: .regular, sizePt: 10.2))
         ctx.drawLine(
             optHint,
-            x: innerX + innerW - optHintW, y: cy,
-            role: .regular, sizePt: 9.6,
+            x: innerX + innerW - optHintW, y: cy + 1,
+            role: .regular, sizePt: 10.2,
             color: pal.skyTextMuted, opacity: 0.62, clipPx: sheetClip
         )
-        cy += 18
+        cy += 20
 
         let codeFocused = (sheet.focusedField == .code && !sheet.isSubmitting)
         let isDigitCellsMode = sheet.codeDigits.count <= PairHostSheetState.maxCodeLength
             && sheet.codeDigits.allSatisfy { $0.isASCII && $0.isNumber }
 
-        let codeH: Float = 56
+        let activeMonoBorder = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.36),
+            SIMD4<Float>(0.10, 0.15, 0.25, 0.38),
+            pal.light
+        )
         let codeSectionRect: CGRect
 
         if isDigitCellsMode {
-            // Six separated Liquid Glass digit cells (`0 0 0  ·  0 0 0`)
+            // Six sculpted monochrome digit cells (`0 0 0  ·  0 0 0`, zero electric blue)
             let cellCount = PairHostSheetState.maxCodeLength
             let cellGap: Float = 8
             let midGroupGap: Float = 14
@@ -1236,9 +993,11 @@ public enum ModalSheetsView {
             let digits = Array(sheet.codeDigits.prefix(cellCount))
             let activeCellIndex = min(digits.count, cellCount - 1)
 
-            let emptyCellFill = mixColor(SIMD4<Float>(0.015, 0.022, 0.042, 0.44), SIMD4<Float>(1, 1, 1, 0.54), pal.light)
-            let filledCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.11), SIMD4<Float>(1, 1, 1, 0.86), pal.light)
-            let filledCellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.30), SIMD4<Float>(0.08, 0.12, 0.22, 0.26), pal.light)
+            let emptyCellFill = mixColor(SIMD4<Float>(0.012, 0.016, 0.028, 0.50), SIMD4<Float>(1, 1, 1, 0.64), pal.light)
+            let activeCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(1, 1, 1, 0.84), pal.light)
+            let filledCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(1, 1, 1, 0.90), pal.light)
+            let unfocusedCellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.11), SIMD4<Float>(0.08, 0.12, 0.22, 0.12), pal.light)
+            let filledCellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.22), SIMD4<Float>(0.08, 0.12, 0.22, 0.20), pal.light)
 
             var curX = cellsStartX
             for i in 0..<cellCount {
@@ -1257,38 +1016,34 @@ public enum ModalSheetsView {
                     || (digits.count == cellCount && i == activeCellIndex && sheet.isError)
                 )
 
-                let cellFill: SIMD4<Float> = isFilled ? filledCellFill : (isActive ? focusedWellFill : emptyCellFill)
+                let cellFill: SIMD4<Float> = isFilled ? filledCellFill : (isActive ? activeCellFill : emptyCellFill)
                 let cellBorder: SIMD4<Float> = (sheet.isError && codeFocused)
                     ? errorBorder
-                    : (isActive ? activeFocusBorder : (isFilled ? filledCellBorder : wellBorder))
-                let borderW: Float = (isActive || (sheet.isError && codeFocused)) ? 1.2 : 0.75
+                    : (isActive ? activeMonoBorder : (isFilled ? filledCellBorder : unfocusedCellBorder))
+                let borderW: Float = (isActive || (sheet.isError && codeFocused)) ? 0.95 : 0.6
 
                 ctx.addSolidRect(
-                    x: curX, y: cellsY, w: cellW, h: codeH, radius: 13,
+                    x: curX, y: cellsY, w: cellW, h: codeH, radius: 11,
                     fill: cellFill, border: cellBorder, borderWidth: borderW,
                     opacity: 1.0, clipPx: sheetClip
-                )
-                ctx.addSolidRect(
-                    x: curX + 8, y: cellsY + 1, w: max(8, cellW - 16), h: 0.65, radius: 0,
-                    fill: specularSheen, opacity: isFilled ? 0.90 : 0.45, clipPx: sheetClip
                 )
 
                 if isFilled {
                     let ch = String(digits[i])
-                    let dw = Float(atlas.measureWidth(text: ch, role: .monoMedium, sizePt: 22.5))
+                    let dw = Float(atlas.measureWidth(text: ch, role: .monoMedium, sizePt: 22.0))
                     ctx.drawLine(
                         ch,
                         x: curX + (cellW - dw) * 0.5,
-                        y: cellsY + 15,
-                        role: .monoMedium, sizePt: 22.5,
+                        y: cellsY + 14.5,
+                        role: .monoMedium, sizePt: 22.0,
                         color: pal.skyTextPrimary, opacity: 1.0, clipPx: sheetClip
                     )
                 } else if isActive {
                     ctx.addSolidRect(
-                        x: curX + (cellW - 1.8) * 0.5,
-                        y: cellsY + 17,
-                        w: 1.8, h: 22, radius: 0.9,
-                        fill: pal.accentBlue, opacity: caretAlpha, clipPx: sheetClip
+                        x: curX + (cellW - 1.6) * 0.5,
+                        y: cellsY + 16,
+                        w: 1.6, h: 22, radius: 0.8,
+                        fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: sheetClip
                     )
                 } else {
                     ctx.addSolidRect(
@@ -1310,7 +1065,7 @@ public enum ModalSheetsView {
             )
             hits.append(ModalSheetHitRegion(rectPt: codeSectionRect, action: .focusPairCode))
         } else {
-            // Sleek single Liquid Glass token pill for pasted 32-hex pair tokens or 64-hex install keys
+            // Sleek single token pill for pasted 32-hex pair tokens or 64-hex install keys
             codeSectionRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(codeH))
             let tokenFill = mixColor(
                 SIMD4<Float>(pal.goodGreen.x, pal.goodGreen.y, pal.goodGreen.z, 0.14),
@@ -1319,16 +1074,12 @@ public enum ModalSheetsView {
             )
             let tokenBorder = sheet.isError
                 ? errorBorder
-                : (codeFocused ? activeFocusBorder : SIMD4<Float>(pal.goodGreen.x, pal.goodGreen.y, pal.goodGreen.z, 0.62))
+                : (codeFocused ? activeMonoBorder : SIMD4<Float>(pal.goodGreen.x, pal.goodGreen.y, pal.goodGreen.z, 0.45))
 
             ctx.addSolidRect(
-                x: innerX, y: cy, w: innerW, h: codeH, radius: 13,
-                fill: tokenFill, border: tokenBorder, borderWidth: codeFocused ? 1.2 : 0.95,
+                x: innerX, y: cy, w: innerW, h: codeH, radius: 11,
+                fill: tokenFill, border: tokenBorder, borderWidth: codeFocused ? 0.95 : 0.7,
                 opacity: 1.0, clipPx: sheetClip
-            )
-            ctx.addSolidRect(
-                x: innerX + 12, y: cy + 1, w: max(16, innerW - 24), h: 0.65, radius: 0,
-                fill: specularSheen, opacity: 0.78, clipPx: sheetClip
             )
 
             let badgeTitle: String
@@ -1340,14 +1091,14 @@ public enum ModalSheetsView {
                 badgeTitle = "Credential ready (\(sheet.codeDigits.count) chars)"
             }
 
-            let dotY = cy + 16
+            let dotY = cy + 15.5
             ctx.addSolidRect(
                 x: innerX + 14, y: dotY, w: 7, h: 7, radius: 3.5,
                 fill: pal.goodGreen, opacity: 0.96, clipPx: sheetClip
             )
             ctx.drawLine(
                 badgeTitle,
-                x: innerX + 28, y: cy + 11.5,
+                x: innerX + 28, y: cy + 11,
                 role: .semibold, sizePt: 12.6,
                 color: pal.skyTextPrimary, opacity: 0.98, clipPx: sheetClip
             )
@@ -1358,14 +1109,14 @@ public enum ModalSheetsView {
             )
             ctx.drawLine(
                 truncMasked,
-                x: innerX + 28, y: cy + 31.5,
+                x: innerX + 28, y: cy + 30.5,
                 role: .mono, sizePt: 10.4,
                 color: pal.skyTextMuted, opacity: 0.84, clipPx: sheetClip
             )
             hits.append(ModalSheetHitRegion(rectPt: codeSectionRect, action: .focusPairCode))
         }
 
-        // 7. Optional status / error line
+        // 5. Optional status / error line
         if let msg = sheet.statusMessage, !msg.isEmpty {
             let truncMsg = atlas.truncateSingleLine(text: msg, role: .medium, sizePt: 11.4, maxWidthPt: CGFloat(innerW))
             let msgW = Float(atlas.measureWidth(text: truncMsg, role: .medium, sizePt: 11.4))
@@ -1379,11 +1130,11 @@ public enum ModalSheetsView {
             )
         }
 
-        // 8. Footer divider + hints + Cancel / Pair & Connect CTAs
+        // 6. Clean footer: Cancel + Monochrome Primary CTA (zero shortcut legend)
         let footerY = sheetY + sheetH - footerH
         ctx.addSolidRect(
-            x: sheetX + 14, y: footerY, w: sheetW - 28, h: 0.75, radius: 0,
-            fill: pal.hairlineColor, opacity: 0.92, clipPx: sheetClip
+            x: sheetX + 18, y: footerY, w: sheetW - 36, h: 0.75,
+            radius: 0, fill: pal.hairlineColor, opacity: 0.90, clipPx: sheetClip
         )
 
         let hasSecret = !sheet.codeDigits.isEmpty
@@ -1393,55 +1144,30 @@ public enum ModalSheetsView {
         } else {
             ctaLabel = hasSecret ? "Pair & Connect" : "Connect"
         }
-        let ctaW = max(92, Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28)
-        let cancelW: Float = 72
+        let ctaW = max(96, Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28)
+        let cancelW: Float = 76
         let btnH: Float = 30
         let btnY = footerY + (footerH - btnH) * 0.5
 
-        let ctaX = sheetX + sheetW - padX - ctaW
+        let ctaX = innerX + innerW - ctaW
         let cancelX = ctaX - cancelW - 8
 
-        let hintMaxW = CGFloat(max(40, cancelX - innerX - 10))
-        let hintStr = atlas.truncateSingleLine(text: "Tab Switch   ⌘V Paste   ↵ Go   ⎋ Cancel", role: .medium, sizePt: 10.0, maxWidthPt: hintMaxW)
-        ctx.drawLine(
-            hintStr,
-            x: innerX, y: footerY + 20.5,
-            role: .medium, sizePt: 10.0,
-            color: pal.skyTextMuted, opacity: 0.72, clipPx: sheetClip
-        )
-
-        let cancelRect = CGRect(x: CGFloat(cancelX), y: CGFloat(btnY), width: CGFloat(cancelW), height: CGFloat(btnH))
-        ctx.addSolidRect(
-            x: cancelX, y: btnY, w: cancelW, h: btnH, radius: 15,
-            fill: quietPillFill, border: pal.glassBorder, borderWidth: 0.75,
-            opacity: 1.0, clipPx: sheetClip
-        )
-        let cancelLW = Float(atlas.measureWidth(text: "Cancel", role: .medium, sizePt: 11.8))
-        ctx.drawLine(
-            "Cancel",
-            x: cancelX + (cancelW - cancelLW) * 0.5, y: btnY + 7.5,
-            role: .medium, sizePt: 11.8,
-            color: pal.skyTextPrimary, opacity: 0.90, clipPx: sheetClip
+        let cancelRect = UIPrimitives.drawQuietButton(
+            ctx: ctx,
+            label: "Cancel",
+            x: cancelX, y: btnY, w: cancelW, h: btnH,
+            tone: .neutral,
+            clipPx: sheetClip
         )
         hits.append(ModalSheetHitRegion(rectPt: cancelRect, action: .dismissSheet))
 
-        let ctaRect = CGRect(x: CGFloat(ctaX), y: CGFloat(btnY), width: CGFloat(ctaW), height: CGFloat(btnH))
         let ctaReady = sheet.canSubmit || (!sheet.isSubmitting && !hasSecret && !hostURLString.isEmpty)
-        let ctaFill = SIMD4<Float>(0.22, 0.54, 0.96, ctaReady ? 0.92 : 0.42)
-        let ctaBorder = SIMD4<Float>(0.62, 0.84, 1.0, ctaReady ? 0.65 : 0.28)
-        let ctaTextCol = SIMD4<Float>(1, 1, 1, ctaReady ? 0.98 : 0.72)
-
-        ctx.addSolidRect(
-            x: ctaX, y: btnY, w: ctaW, h: btnH, radius: 15,
-            fill: ctaFill, border: ctaBorder, borderWidth: 0.9,
-            opacity: 1.0, clipPx: sheetClip
-        )
-        let ctaLW = Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12))
-        ctx.drawLine(
-            ctaLabel,
-            x: ctaX + (ctaW - ctaLW) * 0.5, y: btnY + 7.5,
-            role: .semibold, sizePt: 12,
-            color: ctaTextCol, opacity: 1.0, clipPx: sheetClip
+        let ctaRect = UIPrimitives.drawPrimaryButton(
+            ctx: ctx,
+            label: ctaLabel,
+            x: ctaX, y: btnY, w: ctaW, h: btnH,
+            enabled: ctaReady,
+            clipPx: sheetClip
         )
         hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitPairCode))
 

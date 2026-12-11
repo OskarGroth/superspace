@@ -44,17 +44,25 @@ public enum ChatView {
             radius: 12, falloff: 28, opacity: splitChatAlpha
         )
 
-        // Interactive column splitter along the right edge of the Chat column
-        if state.activeResizeDivider == "chat" && splitChatAlpha > 0.3 {
-            let divCol = mixColor(SIMD4<Float>(1, 1, 1, 0.22), SIMD4<Float>(0.10, 0.20, 0.38, 0.22), light)
+        // Whisper-quiet 120Hz spring-tracked floating resize handle along the open Chat/Companion track (zero full-height line)
+        let trackX = chatX + chatW + 1.5
+        if splitChatAlpha > 0.25 {
+            let isDragging = (state.activeResizeDivider == "chat")
+            let focus = Float(max(0.0, min(1.0, state.chatHandleFocusSpring.position)))
+            let handleW: Float = 3.0 + focus * 0.8
+            let handleH: Float = 32.0 + focus * 16.0
+            let centerY = Float(max(72.0, min(Double(max(144.0, windowH - 72)), state.chatHandleYSpring.position)))
+            let baseAlpha: Float = isDragging ? 0.72 : (0.14 + focus * 0.36)
+            let handleCol = mixColor(SIMD4<Float>(1, 1, 1, baseAlpha), SIMD4<Float>(0.08, 0.14, 0.26, baseAlpha), light)
             ctx.addSolidRect(
-                x: chatX + chatW + 1, y: 46, w: 1.5, h: max(60, windowH - 60),
-                radius: 0.75, fill: divCol, opacity: splitChatAlpha
+                x: trackX - handleW * 0.5, y: centerY - handleH * 0.5,
+                w: handleW, h: handleH,
+                radius: handleW * 0.5, fill: handleCol, opacity: splitChatAlpha
             )
         }
         if splitChatAlpha > 0.5 {
             ctx.hitRegions.append(HitRegion(
-                rectPt: CGRect(x: CGFloat(chatX + chatW - 3), y: 46, width: 10, height: CGFloat(max(60, windowH - 60))),
+                rectPt: CGRect(x: CGFloat(trackX - 5), y: 46, width: 10, height: CGFloat(max(60, windowH - 60))),
                 action: .startResizeDivider("chat")
             ))
         }

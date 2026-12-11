@@ -18,9 +18,41 @@ Think ***Ex Machina*, *Her*, and Apple visionOS** — **not** boxed IDE panes, *
    - **Tactile interactive anchors (subtle rim only on actionable controls):** Sky Capsule composer, Approval/Decision cards (amber rim for needs-you), and active toggle chips.
    - **Bounded foreign viewports (crisp 1px inner viewport frame only):** Terminal PTY, Live Web Preview (`IOSurface`), and sandboxed Widgets so embedded screens stay legible and anchored.
    - **Floating Liquid Glass modals (elevated plane):** `⌘K` Command Palette, `⌘,` Settings, New Session, and Pair Host — 4-pass Dual-Kawase glass, soft elevation shadow, and specular top rim.
+
+   **Unified two-regime blur rule:**
+   - **Open canvas (Split Mode):** Use one blur language everywhere — pure neutral `0%`-fill `ContentBlurLayer` (`mode == 5`) behind drawn content — and never draw dark `Sky Smoke` halos around the composer or overlays in Split Mode.
+   - **Fullscreen Sky over foreign content:** Fade in adaptive luminance-clamping `Sky Smoke` (`mode == 4`) smoothly *only* as `expansionSpring` morphs into Fullscreen Sky (`expansion > 0.05`) so floating white controls stay legible over arbitrary `#FFFFFF` web pages or bright artifacts.
 5. **Strictly one plane, zero gimmicky spectacle:** Workspace content lives on one non-overlapping plane (excluding true modals like Settings `⌘,` and Command Palette `⌘K`). Zero mouse-chasing spotlights, zero spinning neon borders, zero blank/blur reload flashes on chat switch, zero overlapping `position: fixed` utility drawers.
 6. **Quiet restraint & tactile anchors:** Navigation floats borderlessly over the backdrop (soft frosted pill only on the active selection). Only tactile interactive anchors (composer pill, approval prompts, active pinned chips) carry subtle depth. Warm amber/apricot is reserved strictly for items needing your input or active pins. Always honor `prefers-reduced-motion` and full light-theme parity.
 7. **Safe by construction:** Any agent-generated interactive artifact or widget executes strictly inside an opaque-origin sandboxed frame with zero access to Superspace's storage, pairing key, or external network ([SECURITY.md](../SECURITY.md)).
+
+---
+
+## UI Craft & Anti-Slop Standard
+
+Every native view, modal sheet, inspector, approval surface, and control in Superspace must hold to Apple-quiet craft — zero developer-tool chrome, zero neon bloat, and full fidelity to host contracts.
+
+### Hard Anti-Slop Bans
+
+1. **Zero ALL-CAPS tracked field or section labels:** Never render `WORKSPACE FOLDER`, `APPROVAL MODE`, `SESSIONS`, or similar uppercase telemetry headers. Always use clean sentence case (`Folder`, `Backend`, `Mode`, `Prompt`, `Sessions`, `Artifacts`).
+2. **Zero decorative shortcut keycap badges or footer shortcut legends:** Never place `[⌘N]`, `[⌘P]`, or `[⌘K]` keycaps next to sheet titles, and never append footer shortcut legends (`Tab Cycle ↵ Start ⎋ Cancel`). Shortcuts live in menus and muscle memory, not visual clutter.
+3. **Zero bright-blue stroked/embossed borders or neon fills:** Never outline segmented controls, buttons, pills, or input wells in electric blue or neon accents. Superspace is **monochrome obsidian + crisp white**:
+   - **Primary CTA:** crisp white fill with obsidian ink in Dark Obsidian mode; crisp obsidian fill with white ink in Nordic Daylight mode (`borderWidth: 0`).
+   - **Focus rings:** subtle neutral monochrome hairline — never electric blue.
+4. **Zero stroked borders around every inactive button or chip:** Use soft, borderless Apple segmented tracks where inactive segments carry zero fill and zero border, and only the single selected segment lifts cleanly. Reserve subtle hairlines strictly for recessed input wells, elevated modal rims, and bounded foreign viewports.
+5. **Strict semantic discipline for warm amber/apricot:** Reserve warm amber/apricot **strictly** for needs-you beacons (pending approvals, questions, plans), `Super` mode, and active pins. Never use amber as decorative highlight chrome.
+
+### Domain Contract Completeness
+
+Native views must honor the canonical contracts in [`shared/types.ts`](../../shared/types.ts) and `server/` rather than hardcoding partial subsets:
+
+- **Permission mode ladder (`PRIMARY_PERMISSION_MODES`):** `Super / Auto / Ask / Plan` (`super`, `auto`, `default`, `plan`).
+- **Plan approval modes (`PLAN_APPROVAL_MODES`):** `Ask / Accept edits / Auto` (`default`, `acceptEdits`, `auto` — never `Plan`, never `Super`).
+- **Complete approval context (`PendingRequest`):** Render all relevant safety and provenance context supplied by the host: `description`, `blockedPath`, `cwd` / Folder, `decisionReason`, `mcpServer` provenance, `networkContext`, readable command preview, `defaultToNo` (suppress single-key approve and default focus to Decline), `suppressAlwaysAllowRule`, `ended`, and `revision`.
+
+### Shared Component Layer
+
+Use [`apps/macos/Sources/SuperspaceCore/UIPrimitives.swift`](../../apps/macos/Sources/SuperspaceCore/UIPrimitives.swift) (`UIPrimitives`) as the canonical AppKit-free Metal UI component layer (`drawFieldLabel`, `drawPrimaryButton`, `drawQuietButton`, `drawTextWell`, `drawSegmentedControl`, `drawQuietChip`, `drawModalChrome`) instead of hand-rolling ad-hoc rectangles, buttons, or modal chrome in individual views.
 
 ---
 

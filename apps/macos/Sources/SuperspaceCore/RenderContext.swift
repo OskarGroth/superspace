@@ -18,23 +18,25 @@ public struct ContoursUniformsGPU {
     public var secondary: SIMD4<Float>
     public var accent: SIMD4<Float>
 
-    public static func make(pxW: Float, pxH: Float, time: Float, lightMode: Float, pulse: Float) -> ContoursUniformsGPU {
-        let darkBg = SIMD3<Float>(0.024, 0.031, 0.052)
-        let darkPri = SIMD3<Float>(0.082, 0.128, 0.225)
-        let darkSec = SIMD3<Float>(0.118, 0.118, 0.205)
-        let darkAcc = SIMD3<Float>(0.188, 0.242, 0.348)
-        let lightBg = SIMD3<Float>(0.852, 0.894, 0.952)
-        let lightPri = SIMD3<Float>(0.595, 0.718, 0.878)
-        let lightSec = SIMD3<Float>(0.732, 0.802, 0.918)
-        let lightAcc = SIMD3<Float>(0.958, 0.975, 0.996)
-        func mix3(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ t: Float) -> SIMD4<Float> {
-            let v = a + (b - a) * t
-            return SIMD4<Float>(v.x, v.y, v.z, 1.0)
-        }
+    public static func make(
+        pxW: Float,
+        pxH: Float,
+        time: Float,
+        lightMode: Float,
+        pulse: Float,
+        backdrop: BackdropConfig = .default
+    ) -> ContoursUniformsGPU {
+        let colors = backdrop.resolvedColors(lightMode: lightMode)
         return ContoursUniformsGPU(
-            resolution: SIMD2<Float>(pxW, pxH), time: time, lightMode: lightMode, pulse: pulse, zoom: 0.86,
-            bg: mix3(darkBg, lightBg, lightMode), primary: mix3(darkPri, lightPri, lightMode),
-            secondary: mix3(darkSec, lightSec, lightMode), accent: mix3(darkAcc, lightAcc, lightMode)
+            resolution: SIMD2<Float>(pxW, pxH),
+            time: time,
+            lightMode: lightMode,
+            pulse: pulse,
+            zoom: backdrop.zoom,
+            bg: SIMD4<Float>(colors.bg.x, colors.bg.y, colors.bg.z, backdrop.style.shaderStyleCode),
+            primary: SIMD4<Float>(colors.primary.x, colors.primary.y, colors.primary.z, backdrop.ribbonIntensity),
+            secondary: SIMD4<Float>(colors.secondary.x, colors.secondary.y, colors.secondary.z, 1.0),
+            accent: SIMD4<Float>(colors.accent.x, colors.accent.y, colors.accent.z, 1.0)
         )
     }
 }

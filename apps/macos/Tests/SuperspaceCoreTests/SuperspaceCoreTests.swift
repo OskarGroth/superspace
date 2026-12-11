@@ -799,7 +799,8 @@ final class SuperspaceCoreTests: XCTestCase {
 
         controller.toggleSettingsSheet()
         XCTAssertEqual(state.focusTarget, .settings)
-        XCTAssertTrue(state.settingsOpen)
+        XCTAssertTrue(state.companionSlots.contains(.settings))
+        XCTAssertFalse(state.settingsOpen)
         XCTAssertFalse(controller.commandPalette.isOpen)
 
         controller.openNewSessionSheet()
@@ -1114,5 +1115,113 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.activeSessionId, "stress-chat-200")
         XCTAssertEqual(state.entries.count, 650)
         XCTAssertTrue(state.showHud)
+    }
+
+    // MARK: - BackdropConfig & Open-Canvas Settings Surface
+
+    func testBackdropConfigParsesRawAndFencedArtifactJSONWithCustomHexColors() throws {
+        let rawArtifact = SpaceArtifact(
+            id: "art-backdrop-1",
+            kind: "document",
+            title: "Backdrop",
+            content: """
+            {
+              "style": "aurora",
+              "environment": "midnight",
+              "speed": 9.5,
+              "zoom": 0.1,
+              "ribbonIntensity": 4.2,
+              "colors": {
+                "bg": "#0A1020",
+                "primary": "#112233",
+                "secondary": "#445566",
+                "accent": "#778899"
+              }
+            }
+            """,
+            sessionId: nil,
+            updatedAt: 100,
+            surfacePayload: nil
+        )
+
+        let rawConfig = try XCTUnwrap(BackdropConfig.parse(fromArtifact: rawArtifact))
+        XCTAssertEqual(rawConfig.style, .aurora)
+        XCTAssertEqual(rawConfig.environment, .midnight)
+        XCTAssertEqual(rawConfig.speed, BackdropConfig.speedRange.upperBound, accuracy: 0.0001)
+        XCTAssertEqual(rawConfig.zoom, BackdropConfig.zoomRange.lowerBound, accuracy: 0.0001)
+        XCTAssertEqual(rawConfig.ribbonIntensity, BackdropConfig.ribbonIntensityRange.upperBound, accuracy: 0.0001)
+        XCTAssertEqual(rawConfig.sourceArtifactId, "art-backdrop-1")
+        XCTAssertEqual(rawConfig.customColors?.bg, "#0A1020")
+        XCTAssertEqual(rawConfig.customColors?.primary, "#112233")
+        XCTAssertEqual(rawConfig.customColors?.secondary, "#445566")
+        XCTAssertEqual(rawConfig.customColors?.accent, "#778899")
+
+        let darkColors = rawConfig.resolvedColors(lightMode: 0.0)
+        XCTAssertEqual(darkColors.bg.x, 10.0 / 255.0, accuracy: 0.002)
+        XCTAssertEqual(darkColors.bg.y, 16.0 / 255.0, accuracy: 0.002)
+        XCTAssertEqual(darkColors.bg.z, 32.0 / 255.0, accuracy: 0.002)
+
+        let fencedArtifact = SpaceArtifact(
+            id: "backdrop",
+            kind: "document",
+            title: "Custom Atmosphere",
+            content: """
+            Living backdrop configuration edited by agent:
+
+            ```json
+            {
+              "style": "void",
+              "environment": "dawn",
+              "speed": -2.0,
+              "zoom": 8.0,
+              "ribbonIntensity": -0.5,
+              "colors": {
+                "accent": "#ff8844"
+              }
+            }
+            ```
+            """,
+            sessionId: nil,
+            updatedAt: 200,
+            surfacePayload: nil
+        )
+
+        let fencedConfig = try XCTUnwrap(BackdropConfig.parse(fromArtifact: fencedArtifact))
+        XCTAssertEqual(fencedConfig.style, .void)
+        XCTAssertEqual(fencedConfig.environment, .dawn)
+        XCTAssertEqual(fencedConfig.speed, BackdropConfig.speedRange.lowerBound, accuracy: 0.0001)
+        XCTAssertEqual(fencedConfig.zoom, BackdropConfig.zoomRange.upperBound, accuracy: 0.0001)
+        XCTAssertEqual(fencedConfig.ribbonIntensity, BackdropConfig.ribbonIntensityRange.lowerBound, accuracy: 0.0001)
+        XCTAssertEqual(fencedConfig.customColors?.accent, "#FF8844")
+        XCTAssertNil(fencedConfig.customColors?.bg)
+    }
+
+    func testSettingsOpensAsCompanionSpaceSurfaceWithoutModalOverlay() {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let spy = MockWorkspaceHostDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+
+        XCTAssertFalse(state.companionSlots.contains(.settings))
+        XCTAssertFalse(state.settingsOpen)
+
+        // Toggling Settings opens `.settings` directly as a companion Space surface with zero modal overlay
+        controller.handle(action: .toggleSettings)
+        XCTAssertTrue(state.companionSlots.contains(.settings))
+        XCTAssertFalse(state.settingsOpen)
+        XCTAssertEqual(state.backdropConfig.style, .contours)
+
+        // Settings surface actions update live backdrop config directly
+        controller.handle(action: .settingsSurfaceAction(.setBackdropStyle(.aurora)))
+        XCTAssertEqual(state.backdropConfig.style, .aurora)
+
+        controller.handle(action: .settingsSurfaceAction(.setBackdropEnvironment(.dawn)))
+        XCTAssertEqual(state.backdropConfig.environment, .dawn)
+
+        // Toggling Settings again removes `.settings` cleanly and keeps a valid companion slot
+        controller.handle(action: .toggleSettings)
+        XCTAssertFalse(state.companionSlots.contains(.settings))
+        XCTAssertFalse(state.settingsOpen)
+        XCTAssertFalse(state.companionSlots.isEmpty)
     }
 }

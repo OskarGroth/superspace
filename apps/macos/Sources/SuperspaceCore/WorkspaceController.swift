@@ -20,6 +20,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
 
     // Optional platform helpers with safe defaults
     func submitComposer()
+    func prefillComposer(_ text: String)
     func syncWebContent()
     func syncTerminalLifecycle()
     func startResizeDivider(_ divider: String)
@@ -32,6 +33,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
 
 public extension WorkspaceHostDelegate {
     func submitComposer() {}
+    func prefillComposer(_ text: String) {}
     func syncWebContent() {}
     func syncTerminalLifecycle() {}
     func startResizeDivider(_ divider: String) {}
@@ -265,13 +267,55 @@ public final class WorkspaceController {
     }
 
     public func toggleSettingsSheet() {
-        if state.settingsOpen {
-            setFocus(.none)
+        state.settingsOpen = false
+        if state.companionSlots.contains(.settings) {
+            closeSettingsSlot()
         } else {
-            setFocus(.settings)
-            state.settingsOpen = true
-            state.markDirty()
+            openSettingsSlot()
         }
+    }
+
+    private func openSettingsSlot() {
+        state.settingsOpen = false
+        setFocus(.settings)
+        let hadWeb = state.hasWebSlotOpen
+        if !state.companionSlots.contains(.settings) {
+            if state.companionSlots.count < 2 {
+                state.companionSlots.append(.settings)
+            } else {
+                state.companionSlots[1] = .settings
+            }
+        }
+        if let idx = state.companionSlots.firstIndex(of: .settings) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        state.settingsScrollSpring.snap(to: 0)
+        state.settingsScrollY = 0
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+        state.markDirty()
+    }
+
+    private func closeSettingsSlot() {
+        state.settingsOpen = false
+        let hadWeb = state.hasWebSlotOpen
+        state.companionSlots.removeAll { $0 == .settings }
+        if state.companionSlots.isEmpty {
+            state.companionSlots = [.surface]
+        }
+        state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, state.companionSlots.count - 1))
+        if state.focusTarget == .settings {
+            setFocus(.none)
+        }
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+        state.markDirty()
     }
 
     public func openNewSessionSheet() {
@@ -507,9 +551,12 @@ public final class WorkspaceController {
             toggleSettingsSheet()
 
         case .closeSettings:
-            if state.settingsOpen {
-                setFocus(.none)
+            if state.companionSlots.contains(.settings) || state.settingsOpen {
+                closeSettingsSlot()
             }
+
+        case .settingsSurfaceAction(let settingsAction):
+            handleSettingsSurfaceAction(settingsAction)
 
         case .shutdownOSR:
             hostDelegate?.shutdownOSR()
@@ -542,6 +589,80 @@ public final class WorkspaceController {
 
         case .artifactArea:
             break
+        }
+    }
+
+    private func handleSettingsSurfaceAction(_ action: SettingsSurfaceAction) {
+        switch action {
+        case .setLightMode(let light):
+            state.setLightMode(light)
+            if state.hasWebSlotOpen {
+                hostDelegate?.syncWebContent()
+            }
+
+        case .setBackdropStyle(let style):
+            state.backdropConfig.style = style
+            state.markDirty()
+            if state.backdropConfig.sourceArtifactId != nil {
+                client?.saveBackdropArtifact(config: state.backdropConfig)
+            }
+
+        case .setBackdropEnvironment(let env):
+            state.backdropConfig.environment = env
+            state.backdropConfig.customColors = nil
+            client?.setWorkspaceEnvironment(env.rawValue)
+            state.markDirty()
+            if state.backdropConfig.sourceArtifactId != nil {
+                client?.saveBackdropArtifact(config: state.backdropConfig)
+            }
+
+        case .customizeBackdropWithAgent:
+            client?.saveBackdropArtifact(config: state.backdropConfig)
+            hostDelegate?.prefillComposer("Update the Backdrop artifact to ")
+
+        case .resetBackdropDefaults:
+            let existingArtifactId = state.backdropConfig.sourceArtifactId
+            state.backdropConfig = .default
+            client?.setWorkspaceEnvironment("twilight")
+            if let existingArtifactId {
+                var resetArtConfig = BackdropConfig.default
+                resetArtConfig.sourceArtifactId = existingArtifactId
+                client?.saveBackdropArtifact(config: resetArtConfig)
+            }
+            state.markDirty()
+
+        case .setPermissionMode(let mode):
+            state.activePermissionMode = mode
+            if let sid = activeSessionId {
+                client?.setPermissionMode(sessionId: sid, mode: mode)
+            }
+            state.composerStatusNote = "Mode: \(permissionModeLabel(mode))"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
+
+        case .openPairing:
+            openPairHostSheet()
+
+        case .toggleSlot(let kind):
+            handle(action: .toggleSlot(kind))
+
+        case .toggleFullscreen:
+            handle(action: .toggleFullscreen)
+
+        case .toggleVoice:
+            handle(action: .toggleVoice)
+
+        case .toggleHud:
+            executePaletteCommand(.toggleHud)
+
+        case .loadStressTest:
+            executePaletteCommand(.loadChatStressTest)
+
+        case .shutdownOSR:
+            handle(action: .shutdownOSR)
+
+        case .closeSettingsSlot:
+            closeSettingsSlot()
         }
     }
 
@@ -591,8 +712,10 @@ public final class WorkspaceController {
         case .activatePreviewPort(let port):
             handle(action: .activatePreviewPort(port))
         case .openSettings:
-            if !state.settingsOpen {
-                toggleSettingsSheet()
+            if !state.companionSlots.contains(.settings) {
+                openSettingsSlot()
+            } else {
+                setFocus(.settings)
             }
         case .toggleVoice:
             handle(action: .toggleVoice)

@@ -4,7 +4,7 @@ import Foundation
 /// Compiled via `MTLDevice.makeLibrary(source:options:)` and also validated offline with `xcrun metal`.
 ///
 /// Pipeline passes:
-/// - Pass 0A: `contoursFragment` — Port of Superspace's 3D sculpted Contours atmosphere (dark & light parity, zero mouse parallax).
+/// - Pass 0A: `contoursFragment` — Multi-style calm living atmospheric backdrop (Contours, Void, Aurora; dark & light parity, zero mouse parallax).
 /// - Pass 0B: `artifactSceneFragment` — 4 live 120Hz animated GPU stress scenes (Vivid Prism, Stark White Studio, Obsidian Void, Quad Split)
 ///            rendered inside an exact Apple-continuous squircle SDF clipping rect (16pt -> 0pt morph).
 /// - Pass 1/2: `kawaseDownFragment` & `kawaseUpFragment` — Multi-pass Dual-Kawase blur pyramid sampling the ACTUAL rendered Pass 0 framebuffer.
@@ -36,10 +36,10 @@ struct ContoursUniforms {
     float zoom;
     float pad0;
     float pad1;
-    float4 bg;
-    float4 primary;
-    float4 secondary;
-    float4 accent;
+    float4 bg;          // .rgb = base void/sky color; .a = backdrop style (<=1: Contours [default], 2: Void, 3: Aurora)
+    float4 primary;     // .rgb = primary palette tone; .a = ribbon/atmosphere intensity (0.0..2.0, default 1.0)
+    float4 secondary;   // .rgb = secondary palette tone; .a = unused (1.0)
+    float4 accent;      // .rgb = accent/highlight tone; .a = unused (1.0)
 };
 
 struct ArtifactUniforms {
@@ -242,8 +242,178 @@ vertex FullscreenOut fullscreenVertex(uint vid [[vertex_id]]) {
 }
 
 // ============================================================================
-// Pass 0A — Superspace Native Contours Atmospheric Backdrop (Zero Mouse Parallax)
+// Pass 0A — Multi-Style Living Atmospheric Backdrop (Zero Mouse Parallax)
+// Style 1 (or <=1, default): Contours — 3D sculpted topographic glass ribbons
+// Style 2: Void — Ultra-calm obsidian/alabaster atmospheric horizon gradient
+// Style 3: Aurora — Slow sculptural volumetric silk aurora curtains
 // ============================================================================
+
+inline float3 shadeVoidDark(
+    float2 uv,
+    float aspect,
+    float primaryGlow,
+    float secondaryGlow,
+    float vertGrad,
+    float glowStrength,
+    float3 u_bg,
+    float3 u_primary,
+    float3 u_secondary,
+    float3 u_accent
+) {
+    float3 darkCol = mix(u_bg * 1.18, u_bg * 0.66, vertGrad);
+    darkCol += u_primary * (primaryGlow * 0.42 * glowStrength);
+    darkCol += u_secondary * (secondaryGlow * 0.24 * glowStrength);
+    float horizonLip = exp(-pow(uv.y * 3.1, 2.0));
+    darkCol += u_accent * (horizonLip * primaryGlow * 0.14 * glowStrength);
+    float vignette = 1.0 - smoothstep(0.45, 1.50, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+    return mix(u_bg * 0.52, darkCol, 0.76 + 0.24 * vignette);
+}
+
+inline float3 shadeVoidLight(
+    float2 uv,
+    float aspect,
+    float primaryGlow,
+    float secondaryGlow,
+    float vertGrad,
+    float glowStrength,
+    float3 u_bg,
+    float3 u_primary,
+    float3 u_secondary,
+    float3 u_accent
+) {
+    float3 lightBase = mix(mix(u_bg, u_accent, 0.42), u_bg, vertGrad);
+    float3 lightCol = mix(lightBase, mix(u_bg, u_primary, 0.48), clamp((0.32 * vertGrad + secondaryGlow * 0.24) * glowStrength, 0.0, 0.46));
+    lightCol = mix(lightCol, u_secondary, clamp(secondaryGlow * 0.22 * glowStrength, 0.0, 0.30));
+    float3 lightHighlight = mix(u_accent, float3(0.992, 0.995, 1.0), 0.48);
+    lightCol = mix(lightCol, lightHighlight, clamp(primaryGlow * 0.48 * glowStrength, 0.0, 0.62));
+    float vignette = 1.0 - smoothstep(0.48, 1.52, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+    return mix(mix(u_bg, u_primary, 0.16), lightCol, 0.86 + 0.14 * vignette);
+}
+
+inline float3 shadeAuroraDark(
+    float2 uv,
+    float aspect,
+    float curtain1,
+    float curtain2,
+    float curtain3,
+    float curtainIntensity,
+    float3 u_bg,
+    float3 u_primary,
+    float3 u_secondary,
+    float3 u_accent
+) {
+    float3 darkCol = mix(u_bg * 1.15, u_bg * 0.58, smoothstep(0.0, 1.0, uv.y));
+    float horizonMist = exp(-pow((uv.y - 0.08) * 2.4, 2.0));
+    darkCol += mix(u_primary, u_secondary, 0.50) * (horizonMist * 0.22);
+
+    // Restrained Ex Machina / obsidian glacier silk tones — zero garish neon saturation
+    float3 c1Col = mix(u_primary * 1.32, u_accent * 1.08, 0.24);
+    float3 c2Col = mix(u_secondary * 1.35, u_primary * 1.12, 0.32);
+    float3 c3Col = mix(u_accent * 1.28, float3(0.76, 0.84, 0.94), 0.18);
+
+    darkCol += c1Col * (curtain1 * 0.62 * curtainIntensity);
+    darkCol += c2Col * (curtain2 * 0.54 * curtainIntensity);
+    darkCol += c3Col * (curtain3 * 0.36 * curtainIntensity);
+
+    float vignette = 1.0 - smoothstep(0.52, 1.52, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+    return mix(u_bg * 0.50, darkCol, 0.76 + 0.24 * vignette);
+}
+
+inline float3 shadeAuroraLight(
+    float2 uv,
+    float aspect,
+    float curtain1,
+    float curtain2,
+    float curtain3,
+    float curtainIntensity,
+    float3 u_bg,
+    float3 u_primary,
+    float3 u_secondary,
+    float3 u_accent
+) {
+    float3 lightCol = mix(mix(u_bg, u_accent, 0.38), mix(u_bg, u_primary, 0.16), smoothstep(0.0, 1.0, uv.y));
+    float3 lCurtain1 = mix(u_primary, u_bg, 0.26);
+    float3 lCurtain2 = mix(u_secondary, u_primary, 0.35);
+    float3 lHighlight = mix(u_accent, float3(1.0, 0.996, 0.992), 0.52);
+
+    lightCol = mix(lightCol, lCurtain1, clamp(curtain1 * 0.44 * curtainIntensity, 0.0, 0.56));
+    lightCol = mix(lightCol, lCurtain2, clamp(curtain2 * 0.38 * curtainIntensity, 0.0, 0.50));
+    lightCol = mix(lightCol, lHighlight, clamp((curtain3 * 0.52 + curtain1 * curtain2 * 0.35) * curtainIntensity, 0.0, 0.68));
+
+    float vignette = 1.0 - smoothstep(0.54, 1.54, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+    return mix(mix(u_bg, u_primary, 0.14), lightCol, 0.88 + 0.12 * vignette);
+}
+
+inline float3 shadeContoursDark(
+    float2 uv,
+    float aspect,
+    float hC,
+    float diffKey,
+    float diffRim,
+    float specKey,
+    float specRim,
+    float fresnel,
+    float fineContour,
+    float majorContour,
+    float glassRibbon,
+    float ribbonStrength,
+    float2 bokehFar,
+    float2 bokehMid,
+    float horizonGlow,
+    float horizonBand,
+    float pulse,
+    float3 u_bg,
+    float3 u_primary,
+    float3 u_secondary,
+    float3 u_accent
+) {
+    float3 darkCol = mix(u_bg * 0.68, u_bg * 1.25, horizonBand * 0.58);
+    darkCol += u_primary * (0.30 + diffKey * 0.72 + fresnel * 0.34);
+    darkCol += u_secondary * (diffRim * 0.62 + horizonGlow * 0.28 + smoothstep(-0.25, 0.55, hC) * 0.24);
+    darkCol += u_accent * (specKey * 0.52 + specRim * 0.68 + horizonGlow * (0.20 + 0.08 * pulse));
+    float3 darkContourCol = mix(u_primary * 1.9 + float3(0.18, 0.22, 0.30), u_accent * 1.65 + float3(0.24, 0.22, 0.26), 0.52);
+    darkCol += darkContourCol * ((fineContour * 0.22 + majorContour * 0.28 + glassRibbon * 0.24) * ribbonStrength);
+    float3 darkCoolOrb = mix(u_primary * 2.3 + float3(0.24, 0.30, 0.42), float3(0.84, 0.92, 1.0), 0.52);
+    float3 darkWarmOrb = mix(u_accent * 2.0 + float3(0.28, 0.22, 0.16), float3(1.0, 0.88, 0.74), 0.50);
+    darkCol += darkCoolOrb * (bokehFar.x * 0.38 + bokehMid.x * 0.20);
+    darkCol += darkWarmOrb * (bokehFar.y * 0.38 + bokehMid.y * 0.20);
+    float vignette = 1.0 - smoothstep(0.54, 1.48, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
+    return mix(u_bg * 0.54, darkCol, 0.78 + 0.22 * vignette);
+}
+
+inline float3 shadeContoursLight(
+    float hC,
+    float diffKey,
+    float diffRim,
+    float specKey,
+    float specRim,
+    float fresnel,
+    float fineContour,
+    float majorContour,
+    float glassRibbon,
+    float ribbonStrength,
+    float2 bokehFar,
+    float2 bokehMid,
+    float horizonGlow,
+    float horizonBand,
+    float3 u_bg,
+    float3 u_primary,
+    float3 u_secondary,
+    float3 u_accent
+) {
+    float3 lightShadow = mix(u_primary, u_secondary, 0.42);
+    float3 lightHighlight = mix(u_accent, float3(1.0, 0.995, 0.99), 0.55);
+    float3 lightCol = mix(u_bg, lightShadow, clamp((1.0 - diffKey) * 0.62 + smoothstep(0.45, -0.35, hC) * 0.26, 0.0, 0.72));
+    lightCol = mix(lightCol, u_secondary, clamp(diffRim * 0.38 + fresnel * 0.24, 0.0, 0.52));
+    lightCol = mix(lightCol, lightHighlight, clamp(specKey * 0.58 + specRim * 0.52 + horizonGlow * 0.42 + horizonBand * 0.16, 0.0, 0.82));
+    float3 lightContourDark = mix(u_primary * 0.68, float3(0.32, 0.38, 0.48), 0.38);
+    float contourMax = min(0.42 * max(ribbonStrength, 1.0), 0.72);
+    float ribbonMax = min(0.40 * max(ribbonStrength, 1.0), 0.64);
+    lightCol = mix(lightCol, lightContourDark, clamp((fineContour * 0.22 + majorContour * 0.26) * ribbonStrength, 0.0, contourMax));
+    lightCol = mix(lightCol, float3(1.0), clamp(glassRibbon * 0.34 * ribbonStrength, 0.0, ribbonMax));
+    float lightDust = (bokehFar.x + bokehFar.y) * 0.22 + (bokehMid.x + bokehMid.y) * 0.16;
+    return mix(lightCol, float3(1.0, 0.995, 0.985), clamp(lightDust, 0.0, 0.34));
+}
 
 fragment float4 contoursFragment(
     FullscreenOut in [[stage_in]],
@@ -256,52 +426,11 @@ fragment float4 contoursFragment(
     float2 p = (uv - 0.5) * float2(aspect, 1.0) * u.zoom;
     float t = u.time;
 
-    float persp = mix(1.55, 0.78, smoothstep(0.0, 1.0, uv.y));
-    float2 p3d = float2(p.x * persp, (uv.y - 0.35) * persp * 1.35);
-
-    // Hardware screen-space derivatives with full perspective Jacobian chain rule
-    float hC = terrainHeight(p3d, t);
-    float dpx = dfdx(p3d.x);
-    float dpy = dfdy(p3d.y);
-    float dpx_dy = dfdy(p3d.x);
-    float dh_dpx = dfdx(hC) / (abs(dpx) > 1e-4 ? dpx : (dpx >= 0.0 ? 1e-4 : -1e-4));
-    float dh_dpy = (dfdy(hC) - dh_dpx * dpx_dy) / (abs(dpy) > 1e-4 ? dpy : (dpy >= 0.0 ? 1e-4 : -1e-4));
-    float3 normal = normalize(float3(-dh_dpx * 0.52, -dh_dpy * 0.52, 1.0));
-
-    float3 keyDir = normalize(float3(-0.48, 0.56, 0.68));
-    float3 rimDir = normalize(float3(0.62, -0.44, 0.42));
-    float3 viewDir = normalize(float3(-p.x * 0.22, -p.y * 0.22, 1.0));
-
-    float diffKey = max(dot(normal, keyDir), 0.0);
-    float diffRim = max(dot(normal, rimDir), 0.0);
-    float3 halfKey = normalize(keyDir + viewDir);
-    float3 halfRim = normalize(rimDir + viewDir);
-    float specKey = pow(max(dot(normal, halfKey), 0.0), 22.0);
-    float specRim = pow(max(dot(normal, halfRim), 0.0), 34.0);
-    float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 2.8);
-
-    // Anti-aliased 1px topographic contours via hardware derivatives (fwidth)
-    float contourFreq = 11.5;
-    float contourVal = hC * contourFreq;
-    float contourDist = abs(fract(contourVal - 0.5) - 0.5) / max(fwidth(contourVal), 0.001);
-    float fineContour = 1.0 - smoothstep(0.35, 1.45, contourDist);
-
-    float majorVal = hC * (contourFreq * 0.25);
-    float majorDist = abs(fract(majorVal - 0.5) - 0.5) / max(fwidth(majorVal), 0.001);
-    float majorContour = 1.0 - smoothstep(0.45, 1.85, majorDist);
-
-    float ribbonCoord = p3d.y * 3.8 + hC * 3.2 + sin(p3d.x * 1.6 + t * 0.22) * 0.65;
-    float ribbonLine = abs(fract(ribbonCoord - 0.5) - 0.5) / max(fwidth(ribbonCoord), 0.001);
-    float glassRibbon = (1.0 - smoothstep(0.6, 2.6, ribbonLine)) * (0.35 + 0.65 * fresnel);
-
-    float2 bokehFar = bokehPlane(p, 8.2, t, float2(0.015, -0.045), 0.56, 0.018, 0.042, 0.42, 0.0);
-    float2 bokehMid = bokehPlane(p, 3.9, t, float2(0.026, -0.075), 0.62, 0.045, 0.095, 0.28, 0.18);
-
-    float2 horizonCenter = float2(0.0, -0.36);
-    float horizonDist = length((uv - 0.5 - horizonCenter) * float2(aspect * 0.62, 1.08));
-    float breath = 1.0 + u.pulse * (0.12 * sin(t * 1.6) + 0.10);
-    float horizonGlow = exp(-horizonDist * horizonDist * 2.3) * breath;
-    float horizonBand = smoothstep(0.76, 0.0, uv.y);
+    // Uniform-encoded backdrop parameters (100% ABI-compatible with existing ContoursUniformsGPU):
+    // - u.bg.a: style selector (<= 1 = Contours [default], 2 = Void, 3 = Aurora)
+    // - u.primary.a: ribbon / atmosphere intensity (0.0..2.0, default 1.0)
+    int style = int(round(u.bg.a));
+    float ribbonStrength = clamp(u.primary.a, 0.0, 2.0);
 
     float3 u_bg = u.bg.rgb;
     float3 u_primary = u.primary.rgb;
@@ -309,61 +438,149 @@ fragment float4 contoursFragment(
     float3 u_accent = u.accent.rgb;
 
     float3 col;
-    if (u.lightMode <= 0.001) {
-        // Dark mode Contours only
-        float3 darkCol = mix(u_bg * 0.68, u_bg * 1.25, horizonBand * 0.58);
-        darkCol += u_primary * (0.30 + diffKey * 0.72 + fresnel * 0.34);
-        darkCol += u_secondary * (diffRim * 0.62 + horizonGlow * 0.28 + smoothstep(-0.25, 0.55, hC) * 0.24);
-        darkCol += u_accent * (specKey * 0.52 + specRim * 0.68 + horizonGlow * (0.20 + 0.08 * u.pulse));
-        float3 darkContourCol = mix(u_primary * 1.9 + float3(0.18, 0.22, 0.30), u_accent * 1.65 + float3(0.24, 0.22, 0.26), 0.52);
-        darkCol += darkContourCol * (fineContour * 0.22 + majorContour * 0.28 + glassRibbon * 0.24);
-        float3 darkCoolOrb = mix(u_primary * 2.3 + float3(0.24, 0.30, 0.42), float3(0.84, 0.92, 1.0), 0.52);
-        float3 darkWarmOrb = mix(u_accent * 2.0 + float3(0.28, 0.22, 0.16), float3(1.0, 0.88, 0.74), 0.50);
-        darkCol += darkCoolOrb * (bokehFar.x * 0.38 + bokehMid.x * 0.20);
-        darkCol += darkWarmOrb * (bokehFar.y * 0.38 + bokehMid.y * 0.20);
-        float vignette = 1.0 - smoothstep(0.54, 1.48, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
-        col = mix(u_bg * 0.54, darkCol, 0.78 + 0.22 * vignette);
-    } else if (u.lightMode >= 0.999) {
-        // Light mode Contours only
-        float3 lightShadow = mix(u_primary, u_secondary, 0.42);
-        float3 lightHighlight = mix(u_accent, float3(1.0, 0.995, 0.99), 0.55);
-        float3 lightCol = mix(u_bg, lightShadow, clamp((1.0 - diffKey) * 0.62 + smoothstep(0.45, -0.35, hC) * 0.26, 0.0, 0.72));
-        lightCol = mix(lightCol, u_secondary, clamp(diffRim * 0.38 + fresnel * 0.24, 0.0, 0.52));
-        lightCol = mix(lightCol, lightHighlight, clamp(specKey * 0.58 + specRim * 0.52 + horizonGlow * 0.42 + horizonBand * 0.16, 0.0, 0.82));
-        float3 lightContourDark = mix(u_primary * 0.68, float3(0.32, 0.38, 0.48), 0.38);
-        lightCol = mix(lightCol, lightContourDark, clamp(fineContour * 0.22 + majorContour * 0.26, 0.0, 0.42));
-        lightCol = mix(lightCol, float3(1.0), clamp(glassRibbon * 0.34, 0.0, 0.40));
-        float lightDust = (bokehFar.x + bokehFar.y) * 0.22 + (bokehMid.x + bokehMid.y) * 0.16;
-        col = mix(lightCol, float3(1.0, 0.995, 0.985), clamp(lightDust, 0.0, 0.34));
+
+    if (style == 2) {
+        // Style 2: Void — Ultra-calm minimal obsidian / alabaster horizon atmosphere
+        float glowStrength = mix(0.65, 1.35, clamp(ribbonStrength * 0.5, 0.0, 1.0));
+        float breath = 1.0 + 0.045 * sin(t * 0.28) + u.pulse * (0.08 * sin(t * 1.4) + 0.06);
+        float2 driftA = float2(sin(t * 0.07) * 0.09, cos(t * 0.05) * 0.035);
+        float2 driftB = float2(cos(t * 0.06 + 1.4) * 0.11, sin(t * 0.045 + 0.8) * 0.045);
+
+        float2 dPrimary = (uv - float2(0.50, 0.14) - driftA) * float2(aspect * 0.58, 1.15);
+        float primaryGlow = exp(-dot(dPrimary, dPrimary) * 1.65) * breath;
+
+        float2 dSecondary = (uv - float2(0.64, 0.78) - driftB) * float2(aspect * 0.52, 1.05);
+        float secondaryGlow = exp(-dot(dSecondary, dSecondary) * 1.45) * (0.92 + 0.08 * cos(t * 0.21));
+
+        float vertGrad = smoothstep(0.0, 1.0, uv.y);
+
+        if (u.lightMode <= 0.001) {
+            col = shadeVoidDark(uv, aspect, primaryGlow, secondaryGlow, vertGrad, glowStrength, u_bg, u_primary, u_secondary, u_accent);
+        } else if (u.lightMode >= 0.999) {
+            col = shadeVoidLight(uv, aspect, primaryGlow, secondaryGlow, vertGrad, glowStrength, u_bg, u_primary, u_secondary, u_accent);
+        } else {
+            float3 darkCol = shadeVoidDark(uv, aspect, primaryGlow, secondaryGlow, vertGrad, glowStrength, u_bg, u_primary, u_secondary, u_accent);
+            float3 lightCol = shadeVoidLight(uv, aspect, primaryGlow, secondaryGlow, vertGrad, glowStrength, u_bg, u_primary, u_secondary, u_accent);
+            col = mix(darkCol, lightCol, u.lightMode);
+        }
+    } else if (style == 3) {
+        // Style 3: Aurora — Slow sculptural volumetric silk aurora curtains
+        float2 flow1 = float2(p.x * 0.85 + t * 0.045, p.y * 0.55 - t * 0.025);
+        float warpA = fbm(flow1 * 1.15) - 0.5;
+        float warpB = fbm2(float2(p.x * 1.35 - t * 0.035 + warpA * 0.9, p.y * 0.80 + t * 0.02)) - 0.5;
+
+        float crest1 = 0.65 + sin(p.x * 1.45 + t * 0.14) * 0.085 + warpA * 0.18;
+        float d1 = uv.y - crest1;
+        float fold1 = 0.55 + 0.45 * fbm2(float2(p.x * 2.2 + warpA * 1.5 + t * 0.055, uv.y * 1.3 - t * 0.025));
+        float curtain1 = exp(-pow(d1 < 0.0 ? d1 * 7.5 : d1 * 2.9, 2.0)) * fold1;
+
+        float crest2 = 0.53 + cos(p.x * 1.85 - t * 0.11 + 0.8) * 0.095 + warpB * 0.21;
+        float d2 = uv.y - crest2;
+        float fold2 = 0.52 + 0.48 * fbm2(float2(p.x * 2.6 - warpB * 1.4 - t * 0.048, uv.y * 1.5 + t * 0.02));
+        float curtain2 = exp(-pow(d2 < 0.0 ? d2 * 6.8 : d2 * 2.6, 2.0)) * fold2;
+
+        float crest3 = 0.43 + sin(p.x * 2.35 + t * 0.09 + 2.1) * 0.075 + (warpA - warpB) * 0.14;
+        float d3 = uv.y - crest3;
+        float shimmer3 = 0.55 + 0.45 * (0.5 + 0.5 * sin(p.x * 2.9 + warpA * 2.8 + t * 0.18));
+        float curtain3 = exp(-pow(d3 < 0.0 ? d3 * 9.2 : d3 * 3.8, 2.0)) * shimmer3;
+
+        float breath = 1.0 + 0.05 * sin(t * 0.35) + u.pulse * (0.10 * sin(t * 1.5) + 0.08);
+        float horizEnv = 0.72 + 0.28 * exp(-p.x * p.x * 0.45);
+        float env = horizEnv * breath;
+        curtain1 *= env;
+        curtain2 *= env;
+        curtain3 *= env;
+
+        if (u.lightMode <= 0.001) {
+            col = shadeAuroraDark(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
+        } else if (u.lightMode >= 0.999) {
+            col = shadeAuroraLight(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
+        } else {
+            float3 darkCol = shadeAuroraDark(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
+            float3 lightCol = shadeAuroraLight(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
+            col = mix(darkCol, lightCol, u.lightMode);
+        }
     } else {
-        // Theme transition blend
-        float3 darkCol = mix(u_bg * 0.68, u_bg * 1.25, horizonBand * 0.58);
-        darkCol += u_primary * (0.30 + diffKey * 0.72 + fresnel * 0.34);
-        darkCol += u_secondary * (diffRim * 0.62 + horizonGlow * 0.28 + smoothstep(-0.25, 0.55, hC) * 0.24);
-        darkCol += u_accent * (specKey * 0.52 + specRim * 0.68 + horizonGlow * (0.20 + 0.08 * u.pulse));
-        float3 darkContourCol = mix(u_primary * 1.9 + float3(0.18, 0.22, 0.30), u_accent * 1.65 + float3(0.24, 0.22, 0.26), 0.52);
-        darkCol += darkContourCol * (fineContour * 0.22 + majorContour * 0.28 + glassRibbon * 0.24);
-        float3 darkCoolOrb = mix(u_primary * 2.3 + float3(0.24, 0.30, 0.42), float3(0.84, 0.92, 1.0), 0.52);
-        float3 darkWarmOrb = mix(u_accent * 2.0 + float3(0.28, 0.22, 0.16), float3(1.0, 0.88, 0.74), 0.50);
-        darkCol += darkCoolOrb * (bokehFar.x * 0.38 + bokehMid.x * 0.20);
-        darkCol += darkWarmOrb * (bokehFar.y * 0.38 + bokehMid.y * 0.20);
-        float vignette = 1.0 - smoothstep(0.54, 1.48, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
-        darkCol = mix(u_bg * 0.54, darkCol, 0.78 + 0.22 * vignette);
+        // Style 1 (default): Contours — 3D sculpted topographic glass-ribbon terrain
+        float persp = mix(1.55, 0.78, smoothstep(0.0, 1.0, uv.y));
+        float2 p3d = float2(p.x * persp, (uv.y - 0.35) * persp * 1.35);
 
-        float3 lightShadow = mix(u_primary, u_secondary, 0.42);
-        float3 lightHighlight = mix(u_accent, float3(1.0, 0.995, 0.99), 0.55);
-        float3 lightCol = mix(u_bg, lightShadow, clamp((1.0 - diffKey) * 0.62 + smoothstep(0.45, -0.35, hC) * 0.26, 0.0, 0.72));
-        lightCol = mix(lightCol, u_secondary, clamp(diffRim * 0.38 + fresnel * 0.24, 0.0, 0.52));
-        lightCol = mix(lightCol, lightHighlight, clamp(specKey * 0.58 + specRim * 0.52 + horizonGlow * 0.42 + horizonBand * 0.16, 0.0, 0.82));
-        float3 lightContourDark = mix(u_primary * 0.68, float3(0.32, 0.38, 0.48), 0.38);
-        lightCol = mix(lightCol, lightContourDark, clamp(fineContour * 0.22 + majorContour * 0.26, 0.0, 0.42));
-        lightCol = mix(lightCol, float3(1.0), clamp(glassRibbon * 0.34, 0.0, 0.40));
-        float lightDust = (bokehFar.x + bokehFar.y) * 0.22 + (bokehMid.x + bokehMid.y) * 0.16;
-        lightCol = mix(lightCol, float3(1.0, 0.995, 0.985), clamp(lightDust, 0.0, 0.34));
+        // Hardware screen-space derivatives with full perspective Jacobian chain rule
+        float hC = terrainHeight(p3d, t);
+        float dpx = dfdx(p3d.x);
+        float dpy = dfdy(p3d.y);
+        float dpx_dy = dfdy(p3d.x);
+        float dh_dpx = dfdx(hC) / (abs(dpx) > 1e-4 ? dpx : (dpx >= 0.0 ? 1e-4 : -1e-4));
+        float dh_dpy = (dfdy(hC) - dh_dpx * dpx_dy) / (abs(dpy) > 1e-4 ? dpy : (dpy >= 0.0 ? 1e-4 : -1e-4));
+        float3 normal = normalize(float3(-dh_dpx * 0.52, -dh_dpy * 0.52, 1.0));
 
-        col = mix(darkCol, lightCol, u.lightMode);
+        float3 keyDir = normalize(float3(-0.48, 0.56, 0.68));
+        float3 rimDir = normalize(float3(0.62, -0.44, 0.42));
+        float3 viewDir = normalize(float3(-p.x * 0.22, -p.y * 0.22, 1.0));
+
+        float diffKey = max(dot(normal, keyDir), 0.0);
+        float diffRim = max(dot(normal, rimDir), 0.0);
+        float3 halfKey = normalize(keyDir + viewDir);
+        float3 halfRim = normalize(rimDir + viewDir);
+        float specKey = pow(max(dot(normal, halfKey), 0.0), 22.0);
+        float specRim = pow(max(dot(normal, halfRim), 0.0), 34.0);
+        float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 2.8);
+
+        // Anti-aliased 1px topographic contours via hardware derivatives (fwidth)
+        float contourFreq = 11.5;
+        float contourVal = hC * contourFreq;
+        float contourDist = abs(fract(contourVal - 0.5) - 0.5) / max(fwidth(contourVal), 0.001);
+        float fineContour = 1.0 - smoothstep(0.35, 1.45, contourDist);
+
+        float majorVal = hC * (contourFreq * 0.25);
+        float majorDist = abs(fract(majorVal - 0.5) - 0.5) / max(fwidth(majorVal), 0.001);
+        float majorContour = 1.0 - smoothstep(0.45, 1.85, majorDist);
+
+        float ribbonCoord = p3d.y * 3.8 + hC * 3.2 + sin(p3d.x * 1.6 + t * 0.22) * 0.65;
+        float ribbonLine = abs(fract(ribbonCoord - 0.5) - 0.5) / max(fwidth(ribbonCoord), 0.001);
+        float glassRibbon = (1.0 - smoothstep(0.6, 2.6, ribbonLine)) * (0.35 + 0.65 * fresnel);
+
+        float2 bokehFar = bokehPlane(p, 8.2, t, float2(0.015, -0.045), 0.56, 0.018, 0.042, 0.42, 0.0);
+        float2 bokehMid = bokehPlane(p, 3.9, t, float2(0.026, -0.075), 0.62, 0.045, 0.095, 0.28, 0.18);
+
+        float2 horizonCenter = float2(0.0, -0.36);
+        float horizonDist = length((uv - 0.5 - horizonCenter) * float2(aspect * 0.62, 1.08));
+        float breath = 1.0 + u.pulse * (0.12 * sin(t * 1.6) + 0.10);
+        float horizonGlow = exp(-horizonDist * horizonDist * 2.3) * breath;
+        float horizonBand = smoothstep(0.76, 0.0, uv.y);
+
+        if (u.lightMode <= 0.001) {
+            col = shadeContoursDark(
+                uv, aspect, hC, diffKey, diffRim, specKey, specRim, fresnel,
+                fineContour, majorContour, glassRibbon, ribbonStrength,
+                bokehFar, bokehMid, horizonGlow, horizonBand, u.pulse,
+                u_bg, u_primary, u_secondary, u_accent
+            );
+        } else if (u.lightMode >= 0.999) {
+            col = shadeContoursLight(
+                hC, diffKey, diffRim, specKey, specRim, fresnel,
+                fineContour, majorContour, glassRibbon, ribbonStrength,
+                bokehFar, bokehMid, horizonGlow, horizonBand,
+                u_bg, u_primary, u_secondary, u_accent
+            );
+        } else {
+            float3 darkCol = shadeContoursDark(
+                uv, aspect, hC, diffKey, diffRim, specKey, specRim, fresnel,
+                fineContour, majorContour, glassRibbon, ribbonStrength,
+                bokehFar, bokehMid, horizonGlow, horizonBand, u.pulse,
+                u_bg, u_primary, u_secondary, u_accent
+            );
+            float3 lightCol = shadeContoursLight(
+                hC, diffKey, diffRim, specKey, specRim, fresnel,
+                fineContour, majorContour, glassRibbon, ribbonStrength,
+                bokehFar, bokehMid, horizonGlow, horizonBand,
+                u_bg, u_primary, u_secondary, u_accent
+            );
+            col = mix(darkCol, lightCol, u.lightMode);
+        }
     }
-    col += (ignDither(frag) - 0.5) * (1.4 / 255.0);
+
+    col += (ignDither(frag) - 0.5) * (1.2 / 255.0);
     return float4(clamp(col, 0.0, 1.0), 1.0);
 }
 

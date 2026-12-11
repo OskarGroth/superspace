@@ -497,9 +497,10 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
             async let opts: () = self.performFetchStartOptions()
             async let prevs: () = self.performFetchPreviews()
+            async let wsEnv: () = self.fetchWorkspaceEnvironment()
             async let ev: () = self.runEventsStreamLoop()
             async let sp: () = self.runSpacesRefreshLoop()
-            _ = await (opts, prevs, ev, sp)
+            _ = await (opts, prevs, wsEnv, ev, sp)
         }
         stateLock.lock()
         eventsTask = task
@@ -730,9 +731,10 @@ public final class SuperspaceClient: @unchecked Sendable {
             if verifiedSecret != nil {
                 startStreams(initialPairCode: nil, skipInitialVerify: true)
                 async let sp: () = fetchSpaceSnapshot()
+                async let wsEnv: () = fetchWorkspaceEnvironment()
                 async let op: () = performFetchStartOptions()
                 async let pr: () = performFetchPreviews()
-                _ = await (sp, op, pr)
+                _ = await (sp, wsEnv, op, pr)
                 DispatchQueue.main.async { [weak self] in
                     guard let s = self?.state else { return }
                     s.paired = true
@@ -837,9 +839,10 @@ public final class SuperspaceClient: @unchecked Sendable {
         // Restart SSE streams with the newly verified pairing key and refresh initial snapshots.
         self.startStreams(initialPairCode: nil, skipInitialVerify: true)
         async let sp: () = fetchSpaceSnapshot()
+        async let wsEnv: () = fetchWorkspaceEnvironment()
         async let op: () = performFetchStartOptions()
         async let pr: () = performFetchPreviews()
-        _ = await (sp, op, pr)
+        _ = await (sp, wsEnv, op, pr)
         return (true, "Paired with \(hostDisplay)")
     }
 
@@ -2489,8 +2492,17 @@ public final class SuperspaceClient: @unchecked Sendable {
                 .filter { ["surface", "document", "visual", "preview", "decision", "diff"].contains($0.kind) }
                 .sorted { $0.updatedAt > $1.updatedAt }
 
+            let parsedBackdrop = parsed.compactMap(BackdropConfig.parse(fromArtifact:)).first
+
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
+                if let backdrop = parsedBackdrop {
+                    if s.backdropConfig != backdrop {
+                        s.backdropConfig = backdrop
+                    }
+                } else if s.backdropConfig.sourceArtifactId != nil {
+                    s.backdropConfig.sourceArtifactId = nil
+                }
                 if parsed.isEmpty {
                     if s.demoMode {
                         if s.spaceArtifacts.isEmpty {
@@ -2522,6 +2534,112 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
         } catch {
             // Host offline or unpaired; fallback handled cleanly
+        }
+    }
+
+    // MARK: - Live Workspace Environment & Agent-Editable Backdrop Sync
+
+    public func fetchWorkspaceEnvironment() async {
+        guard let url = URL(string: "/api/workspace?space=main", relativeTo: baseURL) else { return }
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let spec = obj["spec"] as? [String: Any]
+            let rawEnv = (spec?["environment"] as? String) ?? (obj["environment"] as? String)
+            guard let envStr = rawEnv?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  let parsedEnv = BackdropEnvironment(rawValue: envStr) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                // Explicit `"Backdrop"` Space artifact takes precedence over workspace environment preset
+                guard s.backdropConfig.sourceArtifactId == nil else { return }
+                if s.backdropConfig.environment != parsedEnv {
+                    s.backdropConfig.environment = parsedEnv
+                    s.markDirty()
+                }
+            }
+        } catch {
+            // Host offline or unpaired; fallback handled cleanly
+        }
+    }
+
+    public func setWorkspaceEnvironment(_ env: String) {
+        let trimmed = env.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard BackdropEnvironment(rawValue: trimmed) != nil else { return }
+        Task { [weak self] in
+            guard let self,
+                  let url = URL(string: "/api/workspace/mutate", relativeTo: self.baseURL) else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            self.applyAuthHeaders(to: &req)
+            let payload: [String: Any] = [
+                "spaceId": "main",
+                "patch": ["environment": trimmed]
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            _ = try? await self.session.data(for: req)
+        }
+    }
+
+    public func saveBackdropArtifact(config: BackdropConfig) {
+        let jsonContent = config.toArtifactJSON()
+        let explicitId = config.sourceArtifactId
+        Task { [weak self] in
+            guard let self else { return }
+            let existingId: String?
+            if let explicitId, !explicitId.isEmpty {
+                existingId = explicitId
+            } else {
+                existingId = await MainActor.run {
+                    self.state?.spaceArtifacts.first(where: { BackdropConfig.parse(fromArtifact: $0) != nil })?.id
+                }
+            }
+
+            let targetURL: URL?
+            let body: [String: Any]
+            if let existingId, !existingId.isEmpty, let encodedId = Self.encodePathSegment(existingId) {
+                targetURL = URL(string: "/api/spaces/main/artifacts/\(encodedId)", relativeTo: self.baseURL)
+                body = [
+                    "title": "Backdrop",
+                    "content": jsonContent
+                ]
+            } else {
+                targetURL = URL(string: "/api/spaces/main/artifacts", relativeTo: self.baseURL)
+                body = [
+                    "kind": "document",
+                    "title": "Backdrop",
+                    "content": jsonContent
+                ]
+            }
+
+            guard let url = targetURL else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            self.applyAuthHeaders(to: &req)
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let artObj = obj["artifact"] as? [String: Any],
+                   let savedId = artObj["id"] as? String {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let s = self?.state else { return }
+                        if s.backdropConfig.sourceArtifactId != savedId {
+                            s.backdropConfig.sourceArtifactId = savedId
+                            s.markDirty()
+                        }
+                    }
+                }
+                await self.fetchSpaceSnapshot()
+            } catch {
+                // Host offline or unpaired; local backdrop state remains active
+            }
         }
     }
 
@@ -2631,7 +2749,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         let kind = (dict["kind"] as? String) ?? "permission"
         let toolName = (dict["toolName"] as? String) ?? "Tool"
         let title = dict["title"] as? String
-        let description = dict["description"] as? String
+        let inputDict = dict["input"] as? [String: Any]
+        let rawDesc = (dict["description"] as? String) ?? (inputDict?["description"] as? String)
+        let description = rawDesc?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? rawDesc : nil
         let blockedPath = dict["blockedPath"] as? String
         let decisionReason = dict["decisionReason"] as? String
         let defaultToNo = (dict["defaultToNo"] as? Bool) ?? false
@@ -2642,8 +2762,28 @@ public final class SuperspaceClient: @unchecked Sendable {
         let plan = dict["plan"] as? String
         let sessionRule = dict["session"] as? String
         let alwaysRule = dict["always"] as? String
+        let inputCwd = (inputDict?["cwd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let inputSummary = summarizeRequestInput(dict["input"] as? [String: Any])
+        var mcpBadge: String? = nil
+        var mcpUntrusted = false
+        if let mcp = dict["mcpServer"] as? [String: Any],
+           let name = mcp["name"] as? String, !name.isEmpty {
+            let source = (mcp["source"] as? String) ?? "external"
+            mcpUntrusted = (source != "sdk")
+            mcpBadge = mcpUntrusted ? "External MCP · \(source): \(name)" : "MCP · sdk: \(name)"
+        }
+        var networkBadge: String? = nil
+        if let net = dict["networkContext"] as? [String: Any] {
+            let parts = [net["protocol"] as? String, net["host"] as? String].compactMap { s -> String? in
+                guard let s, !s.isEmpty else { return nil }
+                return s
+            }
+            if !parts.isEmpty {
+                networkBadge = "Network · " + parts.joined(separator: " · ")
+            }
+        }
+
+        let inputSummary = summarizeRequestInput(inputDict)
 
         let questions: [PendingQuestion] = (dict["questions"] as? [[String: Any]] ?? []).compactMap { q in
             guard let qText = q["question"] as? String else { return nil }
@@ -2674,7 +2814,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             sessionRule: sessionRule,
             alwaysRule: alwaysRule,
             inputSummary: inputSummary,
-            questions: questions
+            questions: questions,
+            mcpBadge: mcpBadge,
+            mcpUntrusted: mcpUntrusted,
+            networkBadge: networkBadge,
+            inputCwd: (inputCwd?.isEmpty == false) ? inputCwd : nil
         )
     }
 
@@ -2956,6 +3100,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
         } else if name == "space" || name == "spaces" {
             Task { await self.fetchSpaceSnapshot() }
+        } else if name == "workspace" {
+            Task { await self.fetchWorkspaceEnvironment() }
         } else if name == "preview" {
             fetchPreviews()
         }
