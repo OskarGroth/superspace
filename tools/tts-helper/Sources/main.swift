@@ -179,7 +179,7 @@ actor TTSEngine {
             refText: refText,
             language: langArg,
             generationParameters: model.defaultGenerationParameters,
-            streamingInterval: 0.28
+            streamingInterval: 0.16
         )
 
         for try await event in stream {

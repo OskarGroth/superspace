@@ -17,6 +17,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
 
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
+    private var timePitchNode: AVAudioUnitTimePitch?
     private var currentSampleRate: Double = 24_000
     private var activeHandle: SuperspaceClient.TTSStreamHandle?
     private var generation: UInt64 = 0
@@ -28,8 +29,10 @@ final class VoiceOutputEngine: @unchecked Sendable {
     private var pendingPCMBytes = Data()
     private var leftoverByte: UInt8?
 
-    // ~80ms jitter buffer at 24kHz s16le (24000 * 2 * 0.08 = 3840 bytes)
-    private let minPrebufferBytes = 3_840
+    // ~160ms jitter buffer at 24kHz s16le (24000 * 2 * 0.16 = 7680 bytes) prevents chunk underruns over Tailscale
+    private let minPrebufferBytes = 7_680
+    // Gentle pitch-preserved cadence lift so Jarvis feels crisp and conversational
+    private let playbackRate: Float = 1.08
 
     var onSpeakingStateChanged: ((_ isSpeaking: Bool, _ entryId: String?, _ spokenText: String?) -> Void)?
     var onAudioLevel: ((Float) -> Void)?
@@ -311,11 +314,16 @@ final class VoiceOutputEngine: @unchecked Sendable {
             }
             let newEngine = AVAudioEngine()
             let newPlayer = AVAudioPlayerNode()
+            let newTimePitch = AVAudioUnitTimePitch()
+            newTimePitch.rate = playbackRate
+            newTimePitch.pitch = 0
             newEngine.attach(newPlayer)
+            newEngine.attach(newTimePitch)
             guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
                 return false
             }
-            newEngine.connect(newPlayer, to: newEngine.mainMixerNode, format: format)
+            newEngine.connect(newPlayer, to: newTimePitch, format: format)
+            newEngine.connect(newTimePitch, to: newEngine.mainMixerNode, format: format)
             newEngine.prepare()
             do {
                 try newEngine.start()
@@ -325,6 +333,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             lock.withLock {
                 engine = newEngine
                 playerNode = newPlayer
+                timePitchNode = newTimePitch
                 currentSampleRate = sampleRate
             }
             return true

@@ -88,7 +88,7 @@ export function sanitizeTextForSpeech(raw: string, opts?: SanitizeSpeechOptions)
   s = s.replace(/^[ \t]*(?:[-*+•]|\d+\.)[ \t]+/gm, '');
   s = s.replace(/(\*\*|__|~~|\*)/g, '');
 
-  // 9. Turn line breaks into gentle sentence pauses if a line lacks terminal punctuation
+  // 9. Turn line breaks into smooth flow (commas for short list/fragment lines, periods for sentences)
   const lines = s
     .split(/\n+/)
     .map((l) => l.replace(/\s+/g, ' ').trim())
@@ -98,14 +98,19 @@ export function sanitizeTextForSpeech(raw: string, opts?: SanitizeSpeechOptions)
   for (const line of lines) {
     if (!joined) {
       joined = line;
-    } else if (/[.!?…:]$/.test(joined)) {
+    } else if (/[.!?…]$/.test(joined)) {
       joined += ' ' + line;
+    } else if (/:$/.test(joined)) {
+      joined = joined.slice(0, -1) + ', ' + line;
+    } else if (line.split(/\s+/).length <= 8 && joined.split(/\s+/).length <= 12) {
+      joined += ', ' + line;
     } else {
       joined += '. ' + line;
     }
   }
 
   joined = joined
+    .replace(/\s*[—–]\s*/g, ', ')
     .replace(/\s+([.,!?;:])/g, '$1')
     .replace(/([.,!?]){2,}/g, '$1')
     .replace(/\s+/g, ' ')
