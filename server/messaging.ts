@@ -176,6 +176,13 @@ export interface MessagingOptions {
   onWorkspaceChange?: (spaceId?: string) => void;
   /** Optional host handler for the `goal` tool (`status` | `complete` | `blocked` only). */
   handleGoalTool?: (caller: string, args: Record<string, unknown>) => ToolAnswer;
+  /** Optional host handler for listing apps on connected client Mac(s) (`list_client_apps`, read-only). */
+  listClientApps?: (caller: string, opts?: { query?: string }) => string;
+  /** Optional host handler for presenting a live macOS app window on the user's connected client Mac (`present_client_app`). */
+  presentClientApp?: (
+    caller: string,
+    args: { appName: string; focus?: boolean; deviceId?: string },
+  ) => Promise<{ ok: boolean; message: string }>;
 }
 
 const MIN = 60_000;
@@ -205,6 +212,8 @@ export class Messaging extends EventEmitter {
   private workspaces?: WorkspaceStore;
   private onWorkspaceChange?: (spaceId?: string) => void;
   private handleGoalTool?: (caller: string, args: Record<string, unknown>) => ToolAnswer;
+  private listClientApps?: MessagingOptions['listClientApps'];
+  private presentClientApp?: MessagingOptions['presentClientApp'];
   private handling = new Set<string>();
   private pumping = new Set<string>();
   /** Per target: when to try delivering again after a failure, and since when it has been failing. */
@@ -239,6 +248,8 @@ export class Messaging extends EventEmitter {
     this.workspaces = opts.workspaces;
     this.onWorkspaceChange = opts.onWorkspaceChange;
     this.handleGoalTool = opts.handleGoalTool;
+    this.listClientApps = opts.listClientApps;
+    this.presentClientApp = opts.presentClientApp;
   }
 
   /** Plain error code if the latest mailbox write failed, for /api/health. */
@@ -673,6 +684,32 @@ export class Messaging extends EventEmitter {
           return {
             text: `Patched ${res.kind} “${res.title}” (${res.id}, rev ${res.revision}, ${res.applied} edit${res.applied === 1 ? '' : 's'} applied). Prior revision saved for 1-click Undo.`,
           };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'list_client_apps': {
+        if (!this.listClientApps) {
+          return { text: 'Connected client app discovery is not enabled on this host.', error: true };
+        }
+        const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim().slice(0, 80) : undefined;
+        return { text: this.listClientApps(caller, { query }) };
+      }
+      case 'present_client_app': {
+        if (!this.presentClientApp) {
+          return { text: 'Connected client app presentation is not enabled on this host.', error: true };
+        }
+        const appName = typeof args.appName === 'string' ? args.appName.trim().slice(0, 80) : '';
+        if (!appName) {
+          return { text: 'Provide an appName to present (for example "Signal", "Safari", or "Notes").', error: true };
+        }
+        const focus = args.focus === true;
+        const deviceId = typeof args.deviceId === 'string' && /^[\w-]{1,80}$/.test(args.deviceId.trim())
+          ? args.deviceId.trim()
+          : undefined;
+        try {
+          const res = await this.presentClientApp(caller, { appName, focus, deviceId });
+          return { text: res.message, ...(res.ok ? {} : { error: true }) };
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }

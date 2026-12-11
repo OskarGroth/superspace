@@ -75,6 +75,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private let multitouchGesture = MultitouchSpaceGestureController()
     private var fiveFingerScrubActive: Bool = false
     private var fiveFingerStartSummon: Double = 1.0
+    private let localClientDeviceId: String = {
+        let key = "dev.superspace.clientDeviceId"
+        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let generated = "mac-\(UUID().uuidString.lowercased().prefix(16))"
+        UserDefaults.standard.set(generated, forKey: key)
+        return generated
+    }()
+    private var clientHeartbeatTimer: Timer?
+    private var cachedInstalledApps: [String] = []
+    private var handledClientActionIds: Set<String> = []
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
     private var globalKeyDownMonitor: Any?
@@ -92,6 +104,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if inHarnessMode {
                 teardownHoldToTalkMonitors()
                 realtimeVoice.stopStandbyWake()
+                clientHeartbeatTimer?.invalidate()
+                clientHeartbeatTimer = nil
             }
         }
     }
@@ -240,6 +254,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.syncOSRLifecycle()
             }
         }
+        client.clientDeviceId = self.localClientDeviceId
+        client.onSessionsConnected = { [weak self] in
+            self?.pushClientDeviceHeartbeat(refreshInstalledApps: true)
+        }
+        client.onClientAction = { [weak self] event in
+            self?.handleRemoteClientAction(event)
+        }
         osrBridge.onNewFrame = { [weak self] in
             guard let self else { return }
             if self.state.hasWebSlotOpen {
@@ -264,6 +285,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             self.state.markDirty()
             self.requestRender()
+            self.pushClientDeviceHeartbeat(refreshInstalledApps: false)
         }
         state.onRefreshAppWindows = { [weak self] in
             guard let self else { return }
@@ -593,6 +615,169 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         return match.isPureOpenIntent
     }
 
+    // MARK: - Host <-> Client Mac Device Presence & Remote Present Relay
+
+    private func startClientDeviceHeartbeatLoop() {
+        guard !inHarnessMode else { return }
+        pushClientDeviceHeartbeat(refreshInstalledApps: true)
+        if clientHeartbeatTimer == nil {
+            let timer = Timer(timeInterval: 30.0, repeats: true) { [weak self] _ in
+                self?.pushClientDeviceHeartbeat(refreshInstalledApps: false)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            clientHeartbeatTimer = timer
+        }
+    }
+
+    private func pushClientDeviceHeartbeat(refreshInstalledApps: Bool) {
+        guard !inHarnessMode else { return }
+        let deviceId = localClientDeviceId
+        let deviceName = Host.current().localizedName ?? "Mac"
+        let screenPerm = appWindowBridge.refreshPermissionState()
+        let activeApp = appWindowBridge.isCapturing ? appWindowBridge.capturedWindow?.appName : nil
+
+        var openSet = Set<String>(ScreenCaptureWindowBridge.listRunningRegularAppNames())
+        for win in appWindowBridge.availableWindowsSnapshot where !win.appName.isEmpty {
+            openSet.insert(win.appName)
+        }
+        let openApps = openSet.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+
+        if refreshInstalledApps || cachedInstalledApps.isEmpty {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let scanned = ScreenCaptureWindowBridge.listInstalledAppNames()
+                DispatchQueue.main.async {
+                    guard let self, !self.inHarnessMode else { return }
+                    self.cachedInstalledApps = scanned
+                    self.client.sendClientHeartbeat(
+                        deviceId: deviceId,
+                        deviceName: deviceName,
+                        canCaptureWindows: true,
+                        screenRecordingGranted: screenPerm,
+                        openApps: openApps,
+                        installedApps: scanned,
+                        activeApp: activeApp
+                    )
+                }
+            }
+        } else {
+            client.sendClientHeartbeat(
+                deviceId: deviceId,
+                deviceName: deviceName,
+                canCaptureWindows: true,
+                screenRecordingGranted: screenPerm,
+                openApps: openApps,
+                installedApps: cachedInstalledApps,
+                activeApp: activeApp
+            )
+        }
+    }
+
+    /// Executes a host-relayed `present_client_app` action from a remote agent (e.g. running on Mac Studio)
+    /// locally on this MacBook Pro using ScreenCaptureKit, then posts the result back to the host.
+    /// Strictly visual presentation only — never synthesizes clicks, typing, or message sends.
+    private func handleRemoteClientAction(_ event: ClientActionEvent) {
+        guard !inHarnessMode else { return }
+        guard event.deviceId == localClientDeviceId else { return }
+        guard event.action == "present_app" else { return }
+        guard handledClientActionIds.insert(event.actionId).inserted else { return }
+        if handledClientActionIds.count > 128 {
+            handledClientActionIds.removeAll()
+            handledClientActionIds.insert(event.actionId)
+        }
+
+        if state.presentationMode == .osPlane && !state.isSummonedTarget {
+            controller.handle(action: .toggleSpaceSummon)
+        }
+
+        let hadWeb = state.hasWebSlotOpen
+        if !state.companionSlots.contains(.appWindow) {
+            if state.companionSlots.isEmpty || (state.companionSlots == [.surface] && state.selectedArtifact == nil) {
+                state.setPrimarySlot(.appWindow)
+            } else if state.companionSlots.count < 2 {
+                state.toggleCompanionSlot(.appWindow)
+            } else {
+                state.setPrimarySlot(.appWindow)
+            }
+        }
+        if let appIdx = state.companionSlots.firstIndex(of: .appWindow) {
+            state.activeFullscreenSlotIndex = appIdx
+        }
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        syncOSRLifecycle()
+        syncTerminalLifecycle()
+
+        let targetSize = targetAppWindowSlotSizePt()
+            ?? CGSize(width: max(480, bounds.width * 0.50), height: max(360, bounds.height - 60))
+        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+
+        let hasPermission = appWindowBridge.refreshPermissionState()
+        state.appWindowPermissionGranted = hasPermission
+
+        if !hasPermission {
+            appWindowBridge.requestPermission()
+            state.composerStatusNote = "Allow Screen Recording to stream \(event.appName) in Space"
+            state.composerStatusExpiry = state.elapsedTime + 4.0
+            state.markDirty()
+            requestRender()
+            client.sendClientActionResult(
+                actionId: event.actionId,
+                ok: true,
+                status: "permission_required",
+                appName: event.appName
+            )
+            return
+        }
+
+        state.composerStatusNote = "Opening \(event.appName) in Space…"
+        state.composerStatusExpiry = state.elapsedTime + 3.0
+        state.markDirty()
+        requestRender()
+
+        appWindowBridge.openAppByName(event.appName, targetSizePt: targetSize, scale: scale) { [weak self] captured in
+            guard let self else { return }
+            self.state.availableAppWindows = self.appWindowBridge.availableWindowsSnapshot
+            self.state.appWindowPermissionGranted = self.appWindowBridge.permissionGranted
+
+            if let captured {
+                self.state.capturedAppWindow = captured
+                self.state.selectedAppWindowID = captured.windowID
+                if event.focus {
+                    self.appWindowBridge.focusCapturedApp()
+                }
+                self.state.composerStatusNote = "Presented \(captured.appName) in Space"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                self.state.markDirty()
+                self.requestRender()
+                self.pushClientDeviceHeartbeat(refreshInstalledApps: false)
+                self.client.sendClientActionResult(
+                    actionId: event.actionId,
+                    ok: true,
+                    status: "presented",
+                    appName: captured.appName
+                )
+            } else {
+                let installed = ScreenCaptureWindowBridge.resolveInstalledAppURL(named: event.appName) != nil
+                let status = installed ? "error" : "not_found"
+                let errMsg = installed
+                    ? (self.appWindowBridge.statusNote.isEmpty ? "Launched \(event.appName), but no capturable window appeared." : self.appWindowBridge.statusNote)
+                    : "\(event.appName) is not installed on \(Host.current().localizedName ?? "this Mac")."
+                self.state.composerStatusNote = errMsg
+                self.state.composerStatusExpiry = self.state.elapsedTime + 3.8
+                self.state.markDirty()
+                self.requestRender()
+                self.client.sendClientActionResult(
+                    actionId: event.actionId,
+                    ok: false,
+                    status: status,
+                    appName: event.appName,
+                    error: errMsg
+                )
+            }
+        }
+    }
+
     func prefillComposer(_ text: String) {
         state.composerEditor.setText(text, selectEnd: true, recordUndo: true)
         controller.setFocus(.composer)
@@ -909,6 +1094,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             syncHoldToTalkMonitors()
             syncWakeWordStandby()
             syncFiveFingerGestureController()
+            startClientDeviceHeartbeatLoop()
             // Quietly pre-populate capturable macOS windows ONLY if permission is already granted
             // (never triggers an unsolicited macOS Screen Recording prompt on launch).
             if CGPreflightScreenCaptureAccess() {
@@ -990,6 +1176,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         menuBarHideTimer = nil
         menuBarClockTimer?.invalidate()
         menuBarClockTimer = nil
+        clientHeartbeatTimer?.invalidate()
+        clientHeartbeatTimer = nil
         spaceSurfaceController.shutdown()
         stopDisplayLink()
         attentionNotifier.clearBadge()

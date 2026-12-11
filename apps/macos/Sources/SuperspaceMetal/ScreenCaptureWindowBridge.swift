@@ -1050,7 +1050,7 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
         return windows.first(where: { $0.appName.lowercased().contains(needle) })
     }
 
-    private static func resolveInstalledAppURL(named appName: String) -> URL? {
+    static func resolveInstalledAppURL(named appName: String) -> URL? {
         let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
@@ -1100,5 +1100,54 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
         }
 
         return nil
+    }
+
+    /// Scans standard macOS Applications directories for installed `.app` bundle names (names only).
+    static func listInstalledAppNames() -> [String] {
+        let fm = FileManager.default
+        let roots = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            (NSHomeDirectory() as NSString).appendingPathComponent("Applications")
+        ]
+        var seen = Set<String>()
+        var names: [String] = []
+        for dir in roots {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for entry in entries where entry.hasSuffix(".app") {
+                let name = String(entry.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let lower = name.lowercased()
+                if lower == "superspace" || lower == "superspacemetal" || seen.contains(lower) {
+                    continue
+                }
+                seen.insert(lower)
+                names.append(name)
+            }
+        }
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Lists names of currently running regular macOS GUI apps (names only — zero window titles,
+    /// zero Screen Recording permission required).
+    static func listRunningRegularAppNames() -> [String] {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var seen = Set<String>()
+        var names: [String] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  app.processIdentifier != ownPID,
+                  !app.isTerminated,
+                  let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { continue }
+            let lower = name.lowercased()
+            if lower == "superspace" || lower == "superspacemetal" || seen.contains(lower) {
+                continue
+            }
+            seen.insert(lower)
+            names.append(name)
+        }
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 }

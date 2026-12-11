@@ -208,6 +208,32 @@ public struct PersistedOutboxEnvelope: Equatable, Sendable, Codable {
     }
 }
 
+/// Host-relayed presentation action targeted at a connected client Mac (e.g. `present_client_app`).
+public struct ClientActionEvent: Equatable, Sendable {
+    public let actionId: String
+    public let deviceId: String
+    public let action: String
+    public let appName: String
+    public let focus: Bool
+    public let sessionId: String?
+
+    public init(
+        actionId: String,
+        deviceId: String,
+        action: String,
+        appName: String,
+        focus: Bool,
+        sessionId: String? = nil
+    ) {
+        self.actionId = actionId
+        self.deviceId = deviceId
+        self.action = action
+        self.appName = appName
+        self.focus = focus
+        self.sessionId = sessionId
+    }
+}
+
 /// Strictly local-first HTTP + SSE client for Superspace's host API.
 /// Enforces AGENTS.md hard limits:
 /// - Connects ONLY to `http://localhost:*`, `http://127.0.0.1:*`, or `https://*.ts.net`.
@@ -236,9 +262,30 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Optional hook called on the main queue whenever sessions or pending approvals update.
     public var onAttentionChanged: (() -> Void)?
 
+    /// Optional hook called on the main queue when `/api/sessions` SSE connects or reconnects.
+    public var onSessionsConnected: (() -> Void)?
+
+    /// Optional hook called on the main queue when the host relays a `client_action` event (e.g. `present_app`).
+    public var onClientAction: ((ClientActionEvent) -> Void)?
+
+    /// Stable client device ID advertised via `X-Superspace-Device-Id` on prompts and heartbeats.
+    public var clientDeviceId: String? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _clientDeviceId
+        }
+        set {
+            stateLock.lock()
+            _clientDeviceId = newValue
+            stateLock.unlock()
+        }
+    }
+
     private let stateLock = NSLock()
     private let outboxPersistQueue = DispatchQueue(label: "dev.superspace.outbox-persist", qos: .utility)
     private var _baseURL: URL
+    private var _clientDeviceId: String?
     private var _session: URLSession
     private var _redirectDelegate: SameOriginRedirectDelegate
     private var _sessionInvalidated: Bool = false
@@ -2136,6 +2183,67 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Sends an ephemeral client presence heartbeat (app names only — never window titles) to the host.
+    public func sendClientHeartbeat(
+        deviceId: String,
+        deviceName: String,
+        canCaptureWindows: Bool,
+        screenRecordingGranted: Bool,
+        openApps: [String],
+        installedApps: [String],
+        activeApp: String?
+    ) {
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let url = URL(string: "/api/client/heartbeat", relativeTo: self.baseURL) else { return }
+            var body: [String: Any] = [
+                "deviceId": deviceId,
+                "deviceName": deviceName,
+                "platform": "macos",
+                "canCaptureWindows": canCaptureWindows,
+                "screenRecordingGranted": screenRecordingGranted,
+                "openApps": openApps,
+                "installedApps": installedApps
+            ]
+            if let activeApp, !activeApp.isEmpty {
+                body["activeApp"] = activeApp
+            }
+            let req = self.makeAuthenticatedPost(url: url, body: body)
+            _ = try? await self.session.data(for: req)
+        }
+    }
+
+    /// Reports the outcome of a host-dispatched `client_action` (`present_app`) back to the host.
+    public func sendClientActionResult(
+        actionId: String,
+        ok: Bool,
+        status: String,
+        appName: String,
+        error: String? = nil
+    ) {
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let url = URL(string: "/api/client/action-result", relativeTo: self.baseURL) else { return }
+            var body: [String: Any] = [
+                "actionId": actionId,
+                "ok": ok,
+                "status": status,
+                "appName": appName
+            ]
+            if let error, !error.isEmpty {
+                body["error"] = error
+            }
+            let req = self.makeAuthenticatedPost(url: url, body: body)
+            _ = try? await self.session.data(for: req)
+        }
+    }
+
     // MARK: - Authenticated Request & Status Helpers
 
     private func makeAuthenticatedPost(url: URL, body: [String: Any]) -> URLRequest {
@@ -2143,6 +2251,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(originString, forHTTPHeaderField: "Origin")
+        if let devId = clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
         applyAuthHeaders(to: &req)
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         return req
@@ -3229,6 +3340,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
                 s.markDirty()
                 self.onAttentionChanged?()
+                self.onSessionsConnected?()
             }
         } else if name == "sessions-delta" {
             guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -3267,7 +3379,32 @@ public final class SuperspaceClient: @unchecked Sendable {
             Task { await self.fetchWorkspaceEnvironment() }
         } else if name == "preview" {
             fetchPreviews()
+        } else if name == "client_action" {
+            if let ev = Self.parseClientActionEvent(data) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onClientAction?(ev)
+                }
+            }
         }
+    }
+
+    /// Parses a host `event: client_action` SSE JSON payload cleanly.
+    public static func parseClientActionEvent(_ data: Data) -> ClientActionEvent? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let actionId = obj["actionId"] as? String, !actionId.isEmpty,
+              let deviceId = obj["deviceId"] as? String, !deviceId.isEmpty,
+              let action = obj["action"] as? String, !action.isEmpty,
+              let appName = obj["appName"] as? String, !appName.isEmpty else {
+            return nil
+        }
+        return ClientActionEvent(
+            actionId: actionId,
+            deviceId: deviceId,
+            action: action,
+            appName: appName,
+            focus: (obj["focus"] as? Bool) ?? false,
+            sessionId: obj["sessionId"] as? String
+        )
     }
 
     private func parseSessionSummary(_ dict: [String: Any]) -> SessionItem? {

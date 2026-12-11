@@ -2614,4 +2614,23 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.205), timestamp: 4.05, currentSummonPosition: 1.0), .none)
         XCTAssertEqual(rec.processFrame(activePoints: [], timestamp: 4.08, currentSummonPosition: 1.0), .none)
     }
+
+    func testClientActionEventParsingHandlesValidAndMalformedPayloads() {
+        let valid = Data(#"{"actionId":"act-1","deviceId":"mac-abc","action":"present_app","appName":"Signal","focus":true,"sessionId":"sess-9"}"#.utf8)
+        let parsed = SuperspaceClient.parseClientActionEvent(valid)
+        XCTAssertEqual(parsed, ClientActionEvent(
+            actionId: "act-1",
+            deviceId: "mac-abc",
+            action: "present_app",
+            appName: "Signal",
+            focus: true,
+            sessionId: "sess-9"
+        ))
+
+        let missingApp = Data(#"{"actionId":"act-2","deviceId":"mac-abc","action":"present_app"}"#.utf8)
+        XCTAssertNil(SuperspaceClient.parseClientActionEvent(missingApp))
+
+        let invalidJSON = Data("not-json".utf8)
+        XCTAssertNil(SuperspaceClient.parseClientActionEvent(invalidJSON))
+    }
 }

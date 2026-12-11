@@ -18,6 +18,7 @@ import { normalizeProfile } from '../shared/profiles.ts';
 import { Driver, DriveError, type DrivenMeta } from './driver.ts';
 import { authoritativePermissionMode, HandoffCoordinator } from './handoff.ts';
 import { Messaging } from './messaging.ts';
+import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
 import { digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
@@ -261,6 +262,14 @@ function scheduleWorkspaceBroadcast(spaceId?: string): void {
   workspaceBroadcastTimer.unref();
 }
 
+// Ephemeral in-memory registry of connected client Macs (app names only) + live SSE action relay.
+const clientDevices = new ClientDeviceRegistry({
+  onDispatch: (event) => {
+    const raw = JSON.stringify(event);
+    for (const res of listClients) send(res, 'client_action', raw);
+  },
+});
+
 // Superspace's sessions talking to each other (server/messaging.ts): only its own sessions.
 const messaging = new Messaging(driver, {
   db,
@@ -273,6 +282,14 @@ const messaging = new Messaging(driver, {
   workspaces,
   onWorkspaceChange: (spaceId) => scheduleWorkspaceBroadcast(spaceId),
   handleGoalTool: (caller, args) => goals.handleGoalTool(caller, args),
+  listClientApps: (caller, opts) => clientDevices.formatListForAgent(caller, opts?.query),
+  presentClientApp: (caller, args) =>
+    clientDevices.dispatchPresentApp({
+      sessionId: caller,
+      appName: args.appName,
+      focus: args.focus,
+      deviceId: args.deviceId,
+    }),
   presentArtifact: (caller, callKey, { id, kind, title, content, interactive, space, requestFeedback, decision, preview, file, surface }) => {
     const res = spaces.presentFromAgent(caller, callKey, {
       id,
@@ -1467,6 +1484,35 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const defaultPermissionMode = writeDefaultPermissionMode(mode as PrimaryPermissionMode, by);
     return json(res, { ok: true, defaultPermissionMode });
   }
+  if (parts[1] === 'client' && parts.length === 3 && parts[2] === 'heartbeat') {
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+    if (!ClientDeviceRegistry.isValidDeviceId(deviceId)) {
+      throw new DriveError(400, 'Invalid deviceId');
+    }
+    clientDevices.heartbeat({
+      deviceId,
+      deviceName: typeof body.deviceName === 'string' ? body.deviceName : undefined,
+      platform: typeof body.platform === 'string' ? body.platform : undefined,
+      canCaptureWindows: body.canCaptureWindows === true,
+      screenRecordingGranted: body.screenRecordingGranted === true,
+      openApps: body.openApps,
+      installedApps: body.installedApps,
+      activeApp: body.activeApp,
+    });
+    return json(res, { ok: true, serverTime: Date.now() });
+  }
+  if (parts[1] === 'client' && parts.length === 3 && parts[2] === 'action-result') {
+    const actionId = typeof body.actionId === 'string' ? body.actionId.trim() : '';
+    if (!actionId) throw new DriveError(400, 'Missing actionId');
+    const matched = clientDevices.resolveActionResult({
+      actionId,
+      ok: body.ok === true,
+      status: typeof body.status === 'string' ? body.status : undefined,
+      appName: typeof body.appName === 'string' ? body.appName : undefined,
+      error: typeof body.error === 'string' ? body.error : undefined,
+    });
+    return json(res, { ok: true, matched });
+  }
   if (parts[1] === 'sessions' && parts.length === 2) {
     const cwd = String(body.cwd ?? '');
     const prompt = typeof body.prompt === 'string' ? body.prompt : '';
@@ -1477,6 +1523,10 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const worktree = body.worktree === true;
     if (worktree && !inGitRepo(cwd)) throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
     const id = await driver.start({ cwd, backend, prompt, attachments, by, settings: settingsOf(body), worktree, profile: backend && backend !== 'claude' ? undefined : profileOf(body), clientId: clientIdOf(body) });
+    const reqDeviceId = Array.isArray(req.headers['x-superspace-device-id'])
+      ? req.headers['x-superspace-device-id'][0]
+      : req.headers['x-superspace-device-id'];
+    if (reqDeviceId) clientDevices.noteSessionDevice(id, reqDeviceId.trim());
     return json(res, { id });
   }
   if (parts[1] === 'profiles' && parts.length === 2) {
@@ -2101,6 +2151,10 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     return json(res, result);
   }
   if (action === 'messages') {
+    const reqDeviceId = Array.isArray(req.headers['x-superspace-device-id'])
+      ? req.headers['x-superspace-device-id'][0]
+      : req.headers['x-superspace-device-id'];
+    if (reqDeviceId) clientDevices.noteSessionDevice(id, reqDeviceId.trim());
     await driver.send(id, String(body.text ?? ''), by, clientIdOf(body), attachmentsOf(body.attachments));
     return json(res, { ok: true });
   }
