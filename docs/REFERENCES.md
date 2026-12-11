@@ -29,7 +29,7 @@
 
 ## Official local agent harnesses
 
-Superspace drives official local CLIs and protocols strictly via their documented interfaces (Agent SDK, `app-server --stdio`, ACP `--stdio --sandbox`, MCP) on the user's own accounts — never reverse-engineering closed binaries, scraping credentials, or touching private app state ([AGENTS.md](../AGENTS.md#hard-limits-non-negotiable)):
+Superspace drives official local CLIs and protocols strictly via their documented interfaces (Agent SDK, `app-server --stdio`, ACP `--stdio --sandbox`, MCP) on the user's own accounts — never bypassing official harnesses, scraping credentials, or mutating private app state ([AGENTS.md](../AGENTS.md#hard-limits-non-negotiable)):
 
 - **Claude Code (`claude` CLI & official Agent SDK):** Scoped explicit approvals, structured clarifying-question and plan-review flows, multi-profile config directories, and read-only branched conversation import.
 - **OpenAI Codex (`codex app-server --stdio`):** Sandboxed Seatbelt execution on ChatGPT login over stdio with host-enforced dynamic tools and blind read-only second opinions.
