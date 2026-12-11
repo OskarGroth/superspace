@@ -176,6 +176,8 @@ ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Superspace uses your microphone for local-first voice dictation transcribed strictly on your own Superspace host.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Superspace uses on-device Apple Neural Engine speech recognition for realtime voice dictation and optional local wake-phrase listening. Audio never leaves your Mac.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>

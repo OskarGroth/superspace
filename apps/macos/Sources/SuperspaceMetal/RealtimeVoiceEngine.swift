@@ -1,0 +1,1856 @@
+import AppKit
+import AudioToolbox
+import AVFoundation
+import CoreAudio
+import Foundation
+import Speech
+import SuperspaceCore
+
+/// On-device realtime speech recognition engine powered by macOS 26+ Apple Neural Engine
+/// `SpeechAnalyzer` (`SpeechTranscriber` + `SpeechDetector`), with:
+/// - Live progressive streaming (`volatile` + `final` results) into the composer capsule
+/// - Optional always-on local Wake Phrase standby mode with AirPods/Bluetooth Hi-Fi protection
+/// - <20ms warm promotion from standby wake into Hold-to-Talk streaming
+/// - Superwhisper-inspired synthesized 45ms tactile micro-chimes (zero external audio files)
+/// - Safe CoreAudio output volume ducking ("Lower") with guaranteed restore on stop & teardown
+///
+/// Strictly local-first: zero cloud audio, zero network calls, zero credential access.
+final class RealtimeVoiceEngine: @unchecked Sendable {
+    enum ChimeKind: Sendable {
+        case start
+        case stop
+    }
+
+    // MARK: - Tuning Constants
+
+    private static let minMeterInterval: CFAbsoluteTime = 1.0 / 60.0
+    private static let silenceAutoCommitSeconds: CFAbsoluteTime = 1.45
+    private static let maxStreamingDurationSeconds: CFAbsoluteTime = 45.0
+    private static let maxEmptyWakeWaitSeconds: CFAbsoluteTime = 6.5
+    private static let standbyIdleRecycleSeconds: CFAbsoluteTime = 45.0
+    private static let finalizeTimeoutNanoseconds: UInt64 = 600_000_000 // 0.6s hard cap
+
+    // MARK: - Callbacks (Always Invoked on Main Queue)
+
+    var onAudioLevel: ((Float) -> Void)? {
+        get { withLock { _onAudioLevel } }
+        set { withLock { _onAudioLevel = newValue } }
+    }
+
+    var onModeChange: ((VoiceListeningMode) -> Void)? {
+        get { withLock { _onModeChange } }
+        set { withLock { _onModeChange = newValue } }
+    }
+
+    var onLiveTranscript: ((String, String) -> Void)? {
+        get { withLock { _onLiveTranscript } }
+        set { withLock { _onLiveTranscript = newValue } }
+    }
+
+    var onStatusChange: ((String?) -> Void)? {
+        get { withLock { _onStatusChange } }
+        set { withLock { _onStatusChange = newValue } }
+    }
+
+    var onWakeTriggered: ((String) -> Void)? {
+        get { withLock { _onWakeTriggered } }
+        set { withLock { _onWakeTriggered = newValue } }
+    }
+
+    var onCommitTranscript: ((String, Bool) -> Void)? {
+        get { withLock { _onCommitTranscript } }
+        set { withLock { _onCommitTranscript = newValue } }
+    }
+
+    /// Invoked on main queue if `SpeechAnalyzer` becomes unavailable asynchronously while starting
+    /// active streaming so the caller can fall back to `NativeVoiceRecorder` (`POST /api/transcribe`).
+    var onFallbackRequired: ((String) -> Void)? {
+        get { withLock { _onFallbackRequired } }
+        set { withLock { _onFallbackRequired = newValue } }
+    }
+
+    // MARK: - Public Thread-Safe State
+
+    var mode: VoiceListeningMode {
+        withLock { _mode }
+    }
+
+    var isNativeSpeechAvailable: Bool {
+        if #available(macOS 26.0, *) {
+            return SpeechTranscriber.isAvailable && !withLock { _markedUnavailable }
+        }
+        return false
+    }
+
+    // MARK: - Internal State
+
+    private let lock = NSLock()
+    private let audioQueue = DispatchQueue(label: "dev.superspace.metal.realtime-voice.audio", qos: .userInitiated)
+    private let watchdogQueue = DispatchQueue(label: "dev.superspace.metal.realtime-voice.watchdog", qos: .utility)
+
+    private var _mode: VoiceListeningMode = .idle
+    private var _generation: UInt64 = 0
+    private var _markedUnavailable: Bool = false
+    private var _isShuttingDown: Bool = false
+
+    // Wake standby configuration
+    private var _standbyDesired: Bool = false
+    private var _standbyPhrase: String = "Hey Superspace"
+    private var _standbyVocabulary: [String] = []
+
+    // Active streaming options
+    private var _autoCommitOnSilence: Bool = false
+    private var _wakeTriggerPhrase: String? = nil
+    private var _isCommitting: Bool = false
+
+    // Raw & projected transcript tracking
+    private var _rawCommitted: String = ""
+    private var _rawVolatile: String = ""
+    private var _consumedCommittedCount: Int = 0
+    private var _baselineVolatilePrefix: String = ""
+    private var _lastDisplayFinal: String = ""
+    private var _lastDisplayVolatile: String = ""
+
+    // Voice activity & silence watchdog timestamps
+    private var _sessionStartTime: CFAbsoluteTime = 0
+    private var _streamingStartTime: CFAbsoluteTime = 0
+    private var _lastVoiceActivityTime: CFAbsoluteTime = 0
+    private var _lastStandbySpeechTime: CFAbsoluteTime = 0
+    private var _speechDetected: Bool = false
+
+    // Perceptual RMS meter
+    private var _smoothedLevel: Float = 0
+    private var _lastMeterTime: CFAbsoluteTime = 0
+
+    // Callbacks storage
+    private var _onAudioLevel: ((Float) -> Void)?
+    private var _onModeChange: ((VoiceListeningMode) -> Void)?
+    private var _onLiveTranscript: ((String, String) -> Void)?
+    private var _onStatusChange: ((String?) -> Void)?
+    private var _onWakeTriggered: ((String) -> Void)?
+    private var _onCommitTranscript: ((String, Bool) -> Void)?
+    private var _onFallbackRequired: ((String) -> Void)?
+
+    // Audio engine owned exclusively by `audioQueue` (and torn down in `deinit`)
+    private var _engine: AVAudioEngine?
+    private var _tapInstalled: Bool = false
+    private var _engineUsingBuiltInOverride: Bool = false
+
+    // Type-erased `@available(macOS 26.0, *)` analyzer session handle
+    private var _analyzerSessionBox: AnyObject?
+    private var _startupTask: Task<Void, Never>?
+    private var _watchdogTimer: DispatchSourceTimer?
+
+    // System output volume ducking snapshot (protected by `lock`)
+    private struct DuckingEntry {
+        let selector: AudioObjectPropertySelector
+        let element: AudioObjectPropertyElement
+        let originalVolume: Float32
+    }
+    private struct DuckingSnapshot {
+        let deviceID: AudioDeviceID
+        let entries: [DuckingEntry]
+    }
+    private var _duckingSnapshot: DuckingSnapshot?
+
+    // Pre-synthesized 45ms tactile micro-chimes (zero external audio files)
+    private let startChimeWAV: Data
+    private let stopChimeWAV: Data
+    private var _activeChimeSound: NSSound?
+
+    init() {
+        self.startChimeWAV = Self.synthesizeChimeWAV(kind: .start)
+        self.stopChimeWAV = Self.synthesizeChimeWAV(kind: .stop)
+    }
+
+    deinit {
+        restoreSystemAudio()
+        if let timer = _watchdogTimer {
+            timer.cancel()
+            _watchdogTimer = nil
+        }
+        _startupTask?.cancel()
+        _startupTask = nil
+        if #available(macOS 26.0, *), let session = _analyzerSessionBox as? AnalyzerSessionHandle {
+            session.cancelImmediately()
+        }
+        _analyzerSessionBox = nil
+        if let engine = _engine {
+            if _tapInstalled {
+                engine.inputNode.removeTap(onBus: 0)
+                _tapInstalled = false
+            }
+            if engine.isRunning {
+                engine.stop()
+            }
+            _engine = nil
+        }
+    }
+
+    // MARK: - Public Controls
+
+    /// Starts (or updates) always-on local Wake Phrase standby listening.
+    func startStandbyWake(phrase: String, vocabulary: [String]) {
+        guard #available(macOS 26.0, *), isNativeSpeechAvailable else { return }
+
+        let cleanedPhrase = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePhrase = cleanedPhrase.isEmpty ? "Hey Superspace" : cleanedPhrase
+
+        enum Action {
+            case startFresh(UInt64)
+            case updateContextOnly(AnyObject?)
+            case noop
+        }
+
+        let action: Action = withLock {
+            guard !_isShuttingDown else { return .noop }
+            _standbyDesired = true
+            _standbyPhrase = effectivePhrase
+            _standbyVocabulary = vocabulary
+
+            switch _mode {
+            case .streaming:
+                // Don't interrupt active dictation; standby will resume cleanly after commit/cancel.
+                return .noop
+            case .standbyWake:
+                if _analyzerSessionBox != nil {
+                    return .updateContextOnly(_analyzerSessionBox)
+                }
+                _generation &+= 1
+                resetTranscriptTrackingLocked()
+                return .startFresh(_generation)
+            case .idle:
+                _generation &+= 1
+                _mode = .standbyWake
+                _isCommitting = false
+                resetTranscriptTrackingLocked()
+                return .startFresh(_generation)
+            }
+        }
+
+        switch action {
+        case .noop:
+            return
+        case .updateContextOnly(let box):
+            if let handle = box as? AnalyzerSessionHandle {
+                Task {
+                    await handle.updateVocabulary(vocabulary)
+                }
+            }
+        case .startFresh(let gen):
+            emitModeChange(.standbyWake)
+            launchSession(
+                generation: gen,
+                targetMode: .standbyWake,
+                vocabulary: vocabulary,
+                preferBuiltInMicForBluetooth: true
+            )
+        }
+    }
+
+    /// Stops local Wake Phrase standby mode (without cancelling active dictation if currently streaming).
+    func stopStandbyWake() {
+        let shouldTearDown: Bool = withLock {
+            _standbyDesired = false
+            guard _mode == .standbyWake else { return false }
+            _generation &+= 1
+            _mode = .idle
+            resetTranscriptTrackingLocked()
+            return true
+        }
+        guard shouldTearDown else { return }
+
+        tearDownActiveSession(cancelAnalyzer: true)
+        emitAudioLevel(0)
+        emitLiveTranscript("", "")
+        emitModeChange(.idle)
+    }
+
+    /// Starts realtime streaming immediately. If already warm in `.standbyWake`, promotes the live
+    /// analyzer stream with <20ms latency. Returns `false` if native `SpeechAnalyzer` is unavailable.
+    @discardableResult
+    func startStreaming(vocabulary: [String], autoCommitOnSilence: Bool) -> Bool {
+        guard #available(macOS 26.0, *), isNativeSpeechAvailable else {
+            return false
+        }
+
+        enum Action {
+            case promoteWarm(AnyObject?)
+            case startFresh(UInt64)
+            case alreadyStreaming
+            case unavailable
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let action: Action = withLock {
+            guard !_isShuttingDown else { return .unavailable }
+            if _mode == .streaming && !_isCommitting {
+                return .alreadyStreaming
+            }
+
+            // Warm promotion from active standby session (<20ms latency!)
+            if _mode == .standbyWake, let existing = _analyzerSessionBox, !_isCommitting {
+                _mode = .streaming
+                _autoCommitOnSilence = autoCommitOnSilence
+                _wakeTriggerPhrase = nil
+                _consumedCommittedCount = _rawCommitted.count
+                _baselineVolatilePrefix = _rawVolatile
+                _lastDisplayFinal = ""
+                _lastDisplayVolatile = ""
+                _streamingStartTime = now
+                _lastVoiceActivityTime = now
+                _smoothedLevel = 0
+                _lastMeterTime = 0
+                return .promoteWarm(existing)
+            }
+
+            _generation &+= 1
+            _mode = .streaming
+            _autoCommitOnSilence = autoCommitOnSilence
+            _wakeTriggerPhrase = nil
+            _isCommitting = false
+            resetTranscriptTrackingLocked()
+            _streamingStartTime = now
+            _lastVoiceActivityTime = now
+            return .startFresh(_generation)
+        }
+
+        switch action {
+        case .unavailable:
+            return false
+        case .alreadyStreaming:
+            return true
+        case .promoteWarm(let box):
+            playChime(.start)
+            duckSystemAudio()
+            emitModeChange(.streaming)
+            emitLiveTranscript("", "")
+            ensureWatchdogRunning()
+            if let handle = box as? AnalyzerSessionHandle {
+                Task {
+                    await handle.updateVocabulary(vocabulary)
+                }
+            }
+            return true
+        case .startFresh(let gen):
+            playChime(.start)
+            duckSystemAudio()
+            emitModeChange(.streaming)
+            emitLiveTranscript("", "")
+            launchSession(
+                generation: gen,
+                targetMode: .streaming,
+                vocabulary: vocabulary,
+                preferBuiltInMicForBluetooth: false
+            )
+            return true
+        }
+    }
+
+    /// Finalizes active streaming with a 0.6s safety timeout, plays `.stop` chime, restores output
+    /// volume, emits `onCommitTranscript`, and resumes `.standbyWake` if enabled.
+    func stopAndCommit() {
+        guard #available(macOS 26.0, *) else { return }
+
+        struct CommitContext {
+            let generation: UInt64
+            let session: AnalyzerSessionHandle?
+            let resumeStandby: Bool
+            let standbyPhrase: String
+            let standbyVocab: [String]
+        }
+
+        let ctx: CommitContext? = withLock {
+            guard _mode == .streaming, !_isCommitting else { return nil }
+            _isCommitting = true
+            let handle = _analyzerSessionBox as? AnalyzerSessionHandle
+            return CommitContext(
+                generation: _generation,
+                session: handle,
+                resumeStandby: _standbyDesired && !_isShuttingDown,
+                standbyPhrase: _standbyPhrase,
+                standbyVocab: _standbyVocabulary
+            )
+        }
+        guard let ctx else { return }
+
+        // Immediate tactile feedback & audio restoration on stop/key-release
+        playChime(.stop)
+        restoreSystemAudio()
+        emitAudioLevel(0)
+
+        // Stop feeding new audio buffers immediately
+        audioQueue.async { [weak self] in
+            self?.tearDownEngineOnAudioQueue()
+        }
+        ctx.session?.finishInputStream()
+
+        Task { [weak self] in
+            guard let self else { return }
+
+            // Race finalization against a hard 0.6s safety cap so releasing Right ⌥ never hangs
+            if let session = ctx.session {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        await session.finalizeAndWaitForDrain()
+                    }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: Self.finalizeTimeoutNanoseconds)
+                    }
+                    _ = await group.next()
+                    group.cancelAll()
+                }
+                session.cancelImmediately()
+            }
+
+            let commitResult: (text: String, autoSendEligible: Bool, shouldResumeStandby: Bool, phrase: String, vocab: [String])? = self.withLock {
+                guard self._generation == ctx.generation, self._isCommitting else { return nil }
+                let projected = self.projectCurrentDisplayTranscriptLocked()
+                let combined = Self.joinTranscript(projected.finalText, projected.volatileText)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let isCancel = WakePhraseMatcher.isCancelPhrase(combined)
+                let resume = self._standbyDesired && !self._isShuttingDown
+
+                self._generation &+= 1
+                self._mode = .idle
+                self._isCommitting = false
+                self._analyzerSessionBox = nil
+                self._startupTask?.cancel()
+                self._startupTask = nil
+                self.resetTranscriptTrackingLocked()
+
+                return (
+                    text: combined,
+                    autoSendEligible: !isCancel,
+                    shouldResumeStandby: resume,
+                    phrase: self._standbyPhrase,
+                    vocab: self._standbyVocabulary
+                )
+            }
+
+            self.stopWatchdog()
+            guard let result = commitResult else { return }
+
+            self.emitLiveTranscript("", "")
+            self.emitModeChange(.idle)
+            self.emitCommitTranscript(result.text, autoSendEligible: result.autoSendEligible)
+
+            if result.shouldResumeStandby {
+                self.startStandbyWake(phrase: result.phrase, vocabulary: result.vocab)
+            }
+        }
+    }
+
+    /// Cancels active streaming immediately without committing text, restores volume, and resumes
+    /// `.standbyWake` if enabled.
+    func cancelStreaming() {
+        let resumeInfo: (shouldResume: Bool, phrase: String, vocab: [String]) = withLock {
+            guard _mode == .streaming else {
+                return (false, _standbyPhrase, _standbyVocabulary)
+            }
+            _generation &+= 1
+            _mode = .idle
+            _isCommitting = false
+            resetTranscriptTrackingLocked()
+            return (_standbyDesired && !_isShuttingDown, _standbyPhrase, _standbyVocabulary)
+        }
+
+        restoreSystemAudio()
+        tearDownActiveSession(cancelAnalyzer: true)
+        emitAudioLevel(0)
+        emitLiveTranscript("", "")
+        emitModeChange(.idle)
+
+        if resumeInfo.shouldResume {
+            startStandbyWake(phrase: resumeInfo.phrase, vocabulary: resumeInfo.vocab)
+        }
+    }
+
+    /// Full teardown for window close / app termination. Always restores system output volume.
+    func shutdown() {
+        withLock {
+            _isShuttingDown = true
+            _standbyDesired = false
+            _generation &+= 1
+            _mode = .idle
+            _isCommitting = false
+            resetTranscriptTrackingLocked()
+        }
+        restoreSystemAudio()
+        tearDownActiveSession(cancelAnalyzer: true)
+        emitAudioLevel(0)
+        emitLiveTranscript("", "")
+        emitModeChange(.idle)
+    }
+
+    // MARK: - Tactile Micro-Chimes & CoreAudio Output Volume Ducking
+
+    /// Plays a 45ms synthesized glassy harmonic sine-bell at low gain (`0.10`), zero external files.
+    func playChime(_ kind: ChimeKind) {
+        let wavData = (kind == .start) ? startChimeWAV : stopChimeWAV
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard let sound = NSSound(data: wavData) else { return }
+            sound.volume = 1.0
+            self._activeChimeSound = sound
+            sound.play()
+        }
+    }
+
+    /// Gently lowers the default macOS output volume by 55% if > 0.18 and unmuted.
+    /// Completely non-throwing and safe on HDMI/external DACs without scalar volume control.
+    func duckSystemAudio() {
+        lock.lock()
+        let alreadyDucked = (_duckingSnapshot != nil)
+        lock.unlock()
+        guard !alreadyDucked else { return }
+
+        guard let outputDeviceID = Self.defaultAudioDevice(selector: kAudioHardwarePropertyDefaultOutputDevice) else {
+            return
+        }
+        if Self.isOutputDeviceMuted(outputDeviceID) {
+            return
+        }
+
+        let controls = Self.discoverSettableVolumeControls(deviceID: outputDeviceID)
+        guard !controls.isEmpty else { return }
+
+        // Only duck when current volume is above 0.18 so quiet setups aren't muted into silence.
+        guard let maxCurrent = controls.map(\.originalVolume).max(), maxCurrent > 0.18 else {
+            return
+        }
+
+        var applied: [DuckingEntry] = []
+        for entry in controls {
+            let lowered = Float32(max(0.05, entry.originalVolume * 0.45))
+            if Self.setVolumeScalar(deviceID: outputDeviceID, selector: entry.selector, element: entry.element, value: lowered) {
+                applied.append(entry)
+            }
+        }
+
+        guard !applied.isEmpty else { return }
+        lock.lock()
+        if _duckingSnapshot == nil {
+            _duckingSnapshot = DuckingSnapshot(deviceID: outputDeviceID, entries: applied)
+        }
+        lock.unlock()
+    }
+
+    /// Restores the exact output volume saved by `duckSystemAudio()`. Safe to call repeatedly.
+    func restoreSystemAudio() {
+        lock.lock()
+        let snapshot = _duckingSnapshot
+        _duckingSnapshot = nil
+        lock.unlock()
+
+        guard let snapshot else { return }
+        for entry in snapshot.entries {
+            _ = Self.setVolumeScalar(
+                deviceID: snapshot.deviceID,
+                selector: entry.selector,
+                element: entry.element,
+                value: entry.originalVolume
+            )
+        }
+    }
+
+    // MARK: - macOS 26+ SpeechAnalyzer Session Management
+
+    @available(macOS 26.0, *)
+    private final class AnalyzerSessionHandle: @unchecked Sendable {
+        let analyzer: SpeechAnalyzer
+        let transcriber: SpeechTranscriber
+        let detector: SpeechDetector
+        let continuation: AsyncStream<AnalyzerInput>.Continuation
+
+        private let stateLock = NSLock()
+        private var _transcriberTask: Task<Void, Never>?
+        private var _detectorTask: Task<Void, Never>?
+        private var _finishedInput = false
+
+        init(
+            analyzer: SpeechAnalyzer,
+            transcriber: SpeechTranscriber,
+            detector: SpeechDetector,
+            continuation: AsyncStream<AnalyzerInput>.Continuation
+        ) {
+            self.analyzer = analyzer
+            self.transcriber = transcriber
+            self.detector = detector
+            self.continuation = continuation
+        }
+
+        func setTasks(transcriberTask: Task<Void, Never>, detectorTask: Task<Void, Never>) {
+            stateLock.lock()
+            _transcriberTask = transcriberTask
+            _detectorTask = detectorTask
+            stateLock.unlock()
+        }
+
+        func finishInputStream() {
+            stateLock.lock()
+            let shouldFinish = !_finishedInput
+            _finishedInput = true
+            stateLock.unlock()
+            if shouldFinish {
+                continuation.finish()
+            }
+        }
+
+        func updateVocabulary(_ vocabulary: [String]) async {
+            let context = AnalysisContext()
+            if !vocabulary.isEmpty {
+                context.contextualStrings[.general] = vocabulary
+            }
+            try? await analyzer.setContext(context)
+        }
+
+        func finalizeAndWaitForDrain() async {
+            finishInputStream()
+            try? await analyzer.finalizeAndFinishThroughEndOfInput()
+            let tTask = stateLock.withLock { _transcriberTask }
+            _ = await tTask?.value
+        }
+
+        func cancelImmediately() {
+            finishInputStream()
+            stateLock.lock()
+            let tTask = _transcriberTask
+            let dTask = _detectorTask
+            _transcriberTask = nil
+            _detectorTask = nil
+            stateLock.unlock()
+            tTask?.cancel()
+            dTask?.cancel()
+            let analyzerRef = analyzer
+            Task.detached(priority: .utility) {
+                await analyzerRef.cancelAndFinishNow()
+            }
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func launchSession(
+        generation: UInt64,
+        targetMode: VoiceListeningMode,
+        vocabulary: [String],
+        preferBuiltInMicForBluetooth: Bool
+    ) {
+        tearDownActiveSession(cancelAnalyzer: true)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runSessionSetup(
+                generation: generation,
+                targetMode: targetMode,
+                vocabulary: vocabulary,
+                preferBuiltInMicForBluetooth: preferBuiltInMicForBluetooth
+            )
+        }
+        withLock {
+            if _generation == generation {
+                _startupTask = task
+            } else {
+                task.cancel()
+            }
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func runSessionSetup(
+        generation: UInt64,
+        targetMode: VoiceListeningMode,
+        vocabulary: [String],
+        preferBuiltInMicForBluetooth: Bool
+    ) async {
+        // 1. Verify microphone permission cleanly
+        let micGranted = await ensureMicrophoneAccess(generation: generation)
+        guard micGranted else {
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: "Allow Microphone in System Settings",
+                triggerFallback: false
+            )
+            return
+        }
+        guard isGenerationCurrent(generation) else { return }
+
+        // 2. Verify SpeechTranscriber availability & resolve locale
+        guard SpeechTranscriber.isAvailable else {
+            withLock { _markedUnavailable = true }
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: "On-device SpeechAnalyzer unavailable",
+                triggerFallback: (targetMode == .streaming)
+            )
+            return
+        }
+
+        let resolvedLocale: Locale
+        if let current = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) {
+            resolvedLocale = current
+        } else if let enUS = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")) {
+            resolvedLocale = enUS
+        } else if let first = await SpeechTranscriber.supportedLocales.first {
+            resolvedLocale = first
+        } else {
+            withLock { _markedUnavailable = true }
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: "No supported on-device speech locale",
+                triggerFallback: (targetMode == .streaming)
+            )
+            return
+        }
+        guard isGenerationCurrent(generation) else { return }
+
+        // Ensure locale asset slot is reserved cleanly if not already reserved
+        let reserved = await AssetInventory.reservedLocales
+        if !reserved.contains(resolvedLocale) {
+            _ = try? await AssetInventory.reserve(locale: resolvedLocale)
+        }
+        guard isGenerationCurrent(generation) else { return }
+
+        // 3. Configure progressive transcriber (volatile + fast results) + speech detector
+        var preset = SpeechTranscriber.Preset.progressiveTranscription
+        preset.reportingOptions.insert(.volatileResults)
+        preset.reportingOptions.insert(.fastResults)
+
+        let transcriber = SpeechTranscriber(locale: resolvedLocale, preset: preset)
+        let detector = SpeechDetector(
+            detectionOptions: .init(sensitivityLevel: .medium),
+            reportResults: true
+        )
+
+        // 4. Verify / install on-device Apple Neural Engine voice model via AssetInventory
+        let assetStatus = await AssetInventory.status(forModules: [transcriber])
+        switch assetStatus {
+        case .installed:
+            break
+        case .supported, .downloading:
+            emitStatusChange("Preparing on-device voice model…")
+            do {
+                if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                    try await request.downloadAndInstall()
+                }
+            } catch {
+                handleSessionFailure(
+                    generation: generation,
+                    targetMode: targetMode,
+                    message: "On-device voice model unavailable",
+                    triggerFallback: (targetMode == .streaming)
+                )
+                return
+            }
+            guard isGenerationCurrent(generation) else { return }
+            emitStatusChange(nil)
+        case .unsupported:
+            withLock { _markedUnavailable = true }
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: "On-device voice model unsupported",
+                triggerFallback: (targetMode == .streaming)
+            )
+            return
+        @unknown default:
+            break
+        }
+
+        // 5. Build SpeechAnalyzer + contextual vocabulary ("Supervocab")
+        let modules: [any SpeechModule] = [transcriber, detector]
+        let analyzer = SpeechAnalyzer(
+            modules: modules,
+            options: .init(priority: .userInitiated, modelRetention: .lingering)
+        )
+
+        if !vocabulary.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = vocabulary
+            try? await analyzer.setContext(context)
+        }
+        guard isGenerationCurrent(generation) else {
+            await analyzer.cancelAndFinishNow()
+            return
+        }
+
+        // 6. Prepare AVAudioEngine (with AirPods/Bluetooth Hi-Fi protection in standby mode)
+        let preparedAudio: (engine: AVAudioEngine, hardwareFormat: AVAudioFormat)
+        do {
+            preparedAudio = try await prepareAudioEngine(
+                preferBuiltInMicForBluetooth: preferBuiltInMicForBluetooth
+            )
+        } catch {
+            await analyzer.cancelAndFinishNow()
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: error.localizedDescription.isEmpty ? "No audio input device available" : error.localizedDescription,
+                triggerFallback: false
+            )
+            return
+        }
+
+        guard isGenerationCurrent(generation) else {
+            audioQueue.async {
+                preparedAudio.engine.stop()
+                preparedAudio.engine.reset()
+            }
+            await analyzer.cancelAndFinishNow()
+            return
+        }
+
+        // 7. Negotiate optimal analyzer audio format & prepare analyzer
+        let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+            compatibleWith: modules,
+            considering: preparedAudio.hardwareFormat
+        )
+        guard let targetFormat = bestFormat ?? AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ) else {
+            await analyzer.cancelAndFinishNow()
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: "Could not configure speech audio format",
+                triggerFallback: (targetMode == .streaming)
+            )
+            return
+        }
+
+        do {
+            try await analyzer.prepareToAnalyze(in: targetFormat)
+        } catch {
+            await analyzer.cancelAndFinishNow()
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: "SpeechAnalyzer preparation failed",
+                triggerFallback: (targetMode == .streaming)
+            )
+            return
+        }
+        guard isGenerationCurrent(generation) else {
+            await analyzer.cancelAndFinishNow()
+            return
+        }
+
+        // 8. Wire AsyncStream<AnalyzerInput> and launch transcriber + detector consumers
+        let (inputSequence, continuation) = AsyncStream<AnalyzerInput>.makeStream(
+            bufferingPolicy: .bufferingNewest(64)
+        )
+        let handle = AnalyzerSessionHandle(
+            analyzer: analyzer,
+            transcriber: transcriber,
+            detector: detector,
+            continuation: continuation
+        )
+
+        let transcriberTask = Task { [weak self] in
+            do {
+                for try await result in transcriber.results {
+                    guard let self else { break }
+                    self.handleTranscriberResult(
+                        text: String(result.text.characters),
+                        isFinal: result.isFinal,
+                        generation: generation
+                    )
+                }
+            } catch {
+                // Cancellation or stream completion ends the consumer loop cleanly.
+            }
+        }
+
+        let detectorTask = Task { [weak self] in
+            do {
+                for try await result in detector.results {
+                    guard let self else { break }
+                    self.handleDetectorResult(
+                        speechDetected: result.speechDetected,
+                        generation: generation
+                    )
+                }
+            } catch {
+                // Cancellation or stream completion ends the detector loop cleanly.
+            }
+        }
+        handle.setTasks(transcriberTask: transcriberTask, detectorTask: detectorTask)
+
+        do {
+            try await analyzer.start(inputSequence: inputSequence)
+        } catch {
+            handle.cancelImmediately()
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: "Could not start SpeechAnalyzer",
+                triggerFallback: (targetMode == .streaming)
+            )
+            return
+        }
+
+        let installed = withLock { () -> Bool in
+            guard _generation == generation, !_isShuttingDown else { return false }
+            _analyzerSessionBox = handle
+            let now = CFAbsoluteTimeGetCurrent()
+            _sessionStartTime = now
+            if _mode == .streaming && _streamingStartTime == 0 {
+                _streamingStartTime = now
+                _lastVoiceActivityTime = now
+            }
+            return true
+        }
+        guard installed else {
+            handle.cancelImmediately()
+            return
+        }
+
+        // 9. Install AVAudioEngine input tap & start capturing
+        do {
+            try await startAudioCaptureTap(
+                engine: preparedAudio.engine,
+                hardwareFormat: preparedAudio.hardwareFormat,
+                targetFormat: targetFormat,
+                continuation: continuation,
+                generation: generation
+            )
+        } catch {
+            handle.cancelImmediately()
+            handleSessionFailure(
+                generation: generation,
+                targetMode: targetMode,
+                message: error.localizedDescription.isEmpty ? "Could not start microphone capture" : error.localizedDescription,
+                triggerFallback: false
+            )
+            return
+        }
+
+        ensureWatchdogRunning()
+    }
+
+    // MARK: - Transcriber & Detector Result Handling
+
+    private func handleTranscriberResult(text: String, isFinal: Bool, generation: UInt64) {
+        enum Event {
+            case none
+            case wakeTriggered(trailingPrompt: String)
+            case liveTranscript(finalText: String, volatileText: String)
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let event: Event = withLock {
+            guard _generation == generation, !_isShuttingDown else { return .none }
+
+            if isFinal {
+                _rawCommitted = Self.joinTranscript(_rawCommitted, text)
+                _rawVolatile = ""
+            } else {
+                _rawVolatile = text
+            }
+
+            switch _mode {
+            case .idle:
+                return .none
+
+            case .standbyWake:
+                _lastStandbySpeechTime = now
+                let activeCommitted = activeCommittedSliceLocked()
+                let combined = Self.joinTranscript(activeCommitted, _rawVolatile)
+                guard let match = WakePhraseMatcher.match(transcript: combined, wakePhrase: _standbyPhrase) else {
+                    return .none
+                }
+
+                // Instant wake promotion -> `.streaming` keeping any trailing prompt in the same breath!
+                _mode = .streaming
+                _autoCommitOnSilence = true
+                _wakeTriggerPhrase = _standbyPhrase
+                _streamingStartTime = now
+                _lastVoiceActivityTime = now
+                _lastDisplayFinal = ""
+                _lastDisplayVolatile = match.trailingPrompt
+                return .wakeTriggered(trailingPrompt: match.trailingPrompt)
+
+            case .streaming:
+                let projected = projectCurrentDisplayTranscriptLocked()
+                if projected.finalText != _lastDisplayFinal || projected.volatileText != _lastDisplayVolatile {
+                    _lastDisplayFinal = projected.finalText
+                    _lastDisplayVolatile = projected.volatileText
+                    _lastVoiceActivityTime = now
+                    return .liveTranscript(finalText: projected.finalText, volatileText: projected.volatileText)
+                }
+                return .none
+            }
+        }
+
+        switch event {
+        case .none:
+            return
+        case .wakeTriggered(let trailingPrompt):
+            playChime(.start)
+            duckSystemAudio()
+            emitModeChange(.streaming)
+            emitWakeTriggered(trailingPrompt)
+            emitLiveTranscript("", trailingPrompt)
+            ensureWatchdogRunning()
+        case .liveTranscript(let finalText, let volatileText):
+            emitLiveTranscript(finalText, volatileText)
+        }
+    }
+
+    private func handleDetectorResult(speechDetected: Bool, generation: UInt64) {
+        let now = CFAbsoluteTimeGetCurrent()
+        withLock {
+            guard _generation == generation, !_isShuttingDown else { return }
+            _speechDetected = speechDetected
+            if speechDetected {
+                if _mode == .streaming {
+                    _lastVoiceActivityTime = now
+                } else if _mode == .standbyWake {
+                    _lastStandbySpeechTime = now
+                }
+            }
+        }
+    }
+
+    /// Projects raw `SpeechTranscriber` output into clean user-visible `(finalText, volatileText)`,
+    /// stripping pre-promotion standby audio or the matched wake phrase seamlessly.
+    private func projectCurrentDisplayTranscriptLocked() -> (finalText: String, volatileText: String) {
+        let activeCommitted = activeCommittedSliceLocked()
+
+        if let wakePhrase = _wakeTriggerPhrase {
+            if let matchInCommitted = WakePhraseMatcher.match(transcript: activeCommitted, wakePhrase: wakePhrase) {
+                return (matchInCommitted.trailingPrompt, _rawVolatile.trimmingCharacters(in: .whitespaces))
+            }
+            let combined = Self.joinTranscript(activeCommitted, _rawVolatile)
+            if let matchInCombined = WakePhraseMatcher.match(transcript: combined, wakePhrase: wakePhrase) {
+                return ("", matchInCombined.trailingPrompt)
+            }
+            return (_lastDisplayFinal, _lastDisplayVolatile)
+        }
+
+        var committedOut = activeCommitted
+        var volatileOut = _rawVolatile
+
+        if !_baselineVolatilePrefix.isEmpty {
+            if !committedOut.isEmpty {
+                if committedOut.hasPrefix(_baselineVolatilePrefix) {
+                    committedOut = String(committedOut.dropFirst(_baselineVolatilePrefix.count))
+                        .trimmingCharacters(in: .whitespaces)
+                    _baselineVolatilePrefix = ""
+                }
+            } else if volatileOut.hasPrefix(_baselineVolatilePrefix) {
+                volatileOut = String(volatileOut.dropFirst(_baselineVolatilePrefix.count))
+                    .trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        return (committedOut, volatileOut)
+    }
+
+    private func activeCommittedSliceLocked() -> String {
+        guard _consumedCommittedCount > 0 else { return _rawCommitted }
+        guard _consumedCommittedCount < _rawCommitted.count else { return "" }
+        return String(_rawCommitted.dropFirst(_consumedCommittedCount))
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    private func resetTranscriptTrackingLocked() {
+        _rawCommitted = ""
+        _rawVolatile = ""
+        _consumedCommittedCount = 0
+        _baselineVolatilePrefix = ""
+        _lastDisplayFinal = ""
+        _lastDisplayVolatile = ""
+        _wakeTriggerPhrase = nil
+        _speechDetected = false
+        _smoothedLevel = 0
+        _lastMeterTime = 0
+    }
+
+    // MARK: - Silence & Standby Recycle Watchdog
+
+    private func ensureWatchdogRunning() {
+        watchdogQueue.async { [weak self] in
+            guard let self else { return }
+            if self._watchdogTimer != nil { return }
+            let timer = DispatchSource.makeTimerSource(queue: self.watchdogQueue)
+            timer.schedule(deadline: .now() + 0.15, repeating: 0.15, leeway: .milliseconds(30))
+            timer.setEventHandler { [weak self] in
+                self?.tickWatchdog()
+            }
+            self._watchdogTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func stopWatchdog() {
+        watchdogQueue.async { [weak self] in
+            guard let self else { return }
+            self._watchdogTimer?.cancel()
+            self._watchdogTimer = nil
+        }
+    }
+
+    private func tickWatchdog() {
+        enum WatchdogAction {
+            case none
+            case commitStreaming
+            case cancelEmptyWake
+            case recycleStandby(generation: UInt64, phrase: String, vocabulary: [String])
+            case stopTimer
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let action: WatchdogAction = withLock {
+            if _isShuttingDown || _mode == .idle {
+                return .stopTimer
+            }
+
+            switch _mode {
+            case .idle:
+                return .stopTimer
+
+            case .streaming:
+                guard _autoCommitOnSilence, !_isCommitting else { return .none }
+                if _streamingStartTime > 0 && (now - _streamingStartTime) >= Self.maxStreamingDurationSeconds {
+                    return .commitStreaming
+                }
+                let projected = projectCurrentDisplayTranscriptLocked()
+                let hasPromptText = !Self.joinTranscript(projected.finalText, projected.volatileText)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty
+
+                if hasPromptText {
+                    if !_speechDetected && (now - _lastVoiceActivityTime) >= Self.silenceAutoCommitSeconds {
+                        return .commitStreaming
+                    }
+                } else if _wakeTriggerPhrase != nil {
+                    if !_speechDetected && _streamingStartTime > 0 && (now - _streamingStartTime) >= Self.maxEmptyWakeWaitSeconds {
+                        return .cancelEmptyWake
+                    }
+                }
+                return .none
+
+            case .standbyWake:
+                guard _sessionStartTime > 0 else { return .none }
+                let sessionAge = now - _sessionStartTime
+                let quietTime = now - max(_sessionStartTime, _lastStandbySpeechTime)
+                if sessionAge >= Self.standbyIdleRecycleSeconds && !_speechDetected && quietTime >= 1.5 {
+                    _generation &+= 1
+                    resetTranscriptTrackingLocked()
+                    return .recycleStandby(
+                        generation: _generation,
+                        phrase: _standbyPhrase,
+                        vocabulary: _standbyVocabulary
+                    )
+                }
+                return .none
+            }
+        }
+
+        switch action {
+        case .none:
+            return
+        case .stopTimer:
+            stopWatchdog()
+        case .commitStreaming:
+            stopAndCommit()
+        case .cancelEmptyWake:
+            playChime(.stop)
+            cancelStreaming()
+        case .recycleStandby(let gen, _, let vocab):
+            if #available(macOS 26.0, *) {
+                launchSession(
+                    generation: gen,
+                    targetMode: .standbyWake,
+                    vocabulary: vocab,
+                    preferBuiltInMicForBluetooth: true
+                )
+            }
+        }
+    }
+
+    // MARK: - AVAudioEngine Setup, AirPods Hi-Fi Protection & Buffer Tap
+
+    private func ensureMicrophoneAccess(generation: UInt64) async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return true
+        case .notDetermined:
+            emitStatusChange("Allow Microphone access…")
+            let granted = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                AVCaptureDevice.requestAccess(for: .audio) { ok in
+                    cont.resume(returning: ok)
+                }
+            }
+            if isGenerationCurrent(generation) {
+                emitStatusChange(nil)
+            }
+            return granted
+        case .denied, .restricted:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
+    private func prepareAudioEngine(
+        preferBuiltInMicForBluetooth: Bool
+    ) async throws -> (engine: AVAudioEngine, hardwareFormat: AVAudioFormat) {
+        try await withCheckedThrowingContinuation { cont in
+            audioQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(throwing: VoiceRecorderError.cancelled)
+                    return
+                }
+                self.tearDownEngineOnAudioQueue()
+
+                let engine = AVAudioEngine()
+                let inputNode = engine.inputNode
+                var usedBuiltInOverride = false
+
+                // AirPods / Bluetooth Hi-Fi protection in always-on standby wake mode:
+                // Prefer MacBook built-in microphone so Bluetooth headphones stay in stereo AAC instead of HFP!
+                if preferBuiltInMicForBluetooth,
+                   let defaultIn = Self.defaultAudioDevice(selector: kAudioHardwarePropertyDefaultInputDevice),
+                   let transport = Self.transportType(for: defaultIn),
+                   (transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE),
+                   let builtInMic = Self.findBuiltInInputDevice(),
+                   let audioUnit = inputNode.audioUnit {
+                    var devID = builtInMic
+                    let status = AudioUnitSetProperty(
+                        audioUnit,
+                        kAudioOutputUnitProperty_CurrentDevice,
+                        kAudioUnitScope_Global,
+                        0,
+                        &devID,
+                        UInt32(MemoryLayout<AudioDeviceID>.size)
+                    )
+                    if status == noErr {
+                        usedBuiltInOverride = true
+                    }
+                }
+
+                let hardwareFormat = inputNode.outputFormat(forBus: 0)
+                guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
+                    engine.reset()
+                    cont.resume(throwing: VoiceRecorderError.audioEngineUnavailable("No audio input device available"))
+                    return
+                }
+
+                self._engineUsingBuiltInOverride = usedBuiltInOverride
+                cont.resume(returning: (engine, hardwareFormat))
+            }
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func startAudioCaptureTap(
+        engine: AVAudioEngine,
+        hardwareFormat: AVAudioFormat,
+        targetFormat: AVAudioFormat,
+        continuation: AsyncStream<AnalyzerInput>.Continuation,
+        generation: UInt64
+    ) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            audioQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(throwing: VoiceRecorderError.cancelled)
+                    return
+                }
+                guard self.isGenerationCurrent(generation) else {
+                    engine.reset()
+                    cont.resume(throwing: VoiceRecorderError.cancelled)
+                    return
+                }
+
+                let needsConversion = (hardwareFormat != targetFormat)
+                var converter: AVAudioConverter? = nil
+                var fallbackMonoFormat: AVAudioFormat? = nil
+
+                if needsConversion {
+                    if let direct = AVAudioConverter(from: hardwareFormat, to: targetFormat) {
+                        converter = direct
+                    } else if let monoFormat = AVAudioFormat(
+                        commonFormat: .pcmFormatFloat32,
+                        sampleRate: hardwareFormat.sampleRate,
+                        channels: 1,
+                        interleaved: false
+                    ), let monoConv = AVAudioConverter(from: monoFormat, to: targetFormat) {
+                        converter = monoConv
+                        fallbackMonoFormat = monoFormat
+                    } else {
+                        engine.reset()
+                        cont.resume(throwing: VoiceRecorderError.audioEngineUnavailable("Could not initialize speech audio converter"))
+                        return
+                    }
+                }
+
+                let inputNode = engine.inputNode
+                let tapBufferSize: AVAudioFrameCount = 1024
+                inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: hardwareFormat) { [weak self] buffer, _ in
+                    self?.handleAudioTap(
+                        buffer: buffer,
+                        converter: converter,
+                        targetFormat: targetFormat,
+                        fallbackMonoFormat: fallbackMonoFormat,
+                        continuation: continuation,
+                        generation: generation
+                    )
+                }
+                self._engine = engine
+                self._tapInstalled = true
+
+                do {
+                    engine.prepare()
+                    try engine.start()
+                    if !self.isGenerationCurrent(generation) {
+                        self.tearDownEngineOnAudioQueue()
+                        cont.resume(throwing: VoiceRecorderError.cancelled)
+                        return
+                    }
+                    cont.resume(returning: ())
+                } catch {
+                    self.tearDownEngineOnAudioQueue()
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func handleAudioTap(
+        buffer: AVAudioPCMBuffer,
+        converter: AVAudioConverter?,
+        targetFormat: AVAudioFormat,
+        fallbackMonoFormat: AVAudioFormat?,
+        continuation: AsyncStream<AnalyzerInput>.Continuation,
+        generation: UInt64
+    ) {
+        guard buffer.frameLength > 0 else { return }
+
+        // 1. Compute perceptual RMS amplitude for the Liquid Glass Pearl Orb (~47-60 Hz)
+        let rawLevel = Self.normalizedRMSLevel(buffer: buffer)
+        let now = CFAbsoluteTimeGetCurrent()
+        var emitLevel: Float? = nil
+        var active = false
+
+        lock.lock()
+        if _generation == generation && !_isShuttingDown && !_isCommitting {
+            active = true
+            if _mode == .streaming {
+                let alpha: Float = rawLevel > _smoothedLevel ? 0.45 : 0.22
+                _smoothedLevel += (rawLevel - _smoothedLevel) * alpha
+                if now - _lastMeterTime >= Self.minMeterInterval {
+                    _lastMeterTime = now
+                    emitLevel = _smoothedLevel
+                }
+            }
+        }
+        lock.unlock()
+
+        guard active else { return }
+        if let level = emitLevel {
+            emitAudioLevel(level)
+        }
+
+        // 2. Convert (or copy) buffer cleanly into `targetFormat` and feed `SpeechAnalyzer`
+        let outputBuffer: AVAudioPCMBuffer
+        if let converter {
+            let sourceBuffer: AVAudioPCMBuffer
+            if let monoFormat = fallbackMonoFormat {
+                guard let srcChannels = buffer.floatChannelData,
+                      let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength),
+                      let dstChannels = monoBuffer.floatChannelData else {
+                    return
+                }
+                monoBuffer.frameLength = buffer.frameLength
+                dstChannels[0].update(from: srcChannels[0], count: Int(buffer.frameLength))
+                sourceBuffer = monoBuffer
+            } else {
+                sourceBuffer = buffer
+            }
+
+            let ratio = targetFormat.sampleRate / sourceBuffer.format.sampleRate
+            let estimatedFrames = AVAudioFrameCount(ceil(Double(sourceBuffer.frameLength) * ratio)) + 64
+            guard let converted = AVAudioPCMBuffer(
+                pcmFormat: targetFormat,
+                frameCapacity: max(estimatedFrames, 64)
+            ) else {
+                return
+            }
+
+            var provided = false
+            var conversionError: NSError?
+            let status = converter.convert(to: converted, error: &conversionError) { _, outStatus in
+                if provided {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                provided = true
+                outStatus.pointee = .haveData
+                return sourceBuffer
+            }
+            guard conversionError == nil,
+                  (status == .haveData || status == .inputRanDry),
+                  converted.frameLength > 0 else {
+                return
+            }
+            outputBuffer = converted
+        } else {
+            guard let copy = Self.copyPCMBuffer(buffer) else { return }
+            outputBuffer = copy
+        }
+
+        continuation.yield(AnalyzerInput(buffer: outputBuffer))
+    }
+
+    private func tearDownActiveSession(cancelAnalyzer: Bool) {
+        stopWatchdog()
+        let (startupTask, box): (Task<Void, Never>?, AnyObject?) = withLock {
+            let t = _startupTask
+            let b = _analyzerSessionBox
+            _startupTask = nil
+            _analyzerSessionBox = nil
+            return (t, b)
+        }
+        startupTask?.cancel()
+        if #available(macOS 26.0, *), let handle = box as? AnalyzerSessionHandle {
+            if cancelAnalyzer {
+                handle.cancelImmediately()
+            } else {
+                handle.finishInputStream()
+            }
+        }
+        audioQueue.async { [weak self] in
+            self?.tearDownEngineOnAudioQueue()
+        }
+    }
+
+    private func tearDownEngineOnAudioQueue() {
+        guard let engine = _engine else { return }
+        if _tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            _tapInstalled = false
+        }
+        if engine.isRunning {
+            engine.stop()
+        }
+        engine.reset()
+        _engine = nil
+        _engineUsingBuiltInOverride = false
+    }
+
+    private func handleSessionFailure(
+        generation: UInt64,
+        targetMode: VoiceListeningMode,
+        message: String,
+        triggerFallback: Bool
+    ) {
+        let wasCurrent = withLock { () -> Bool in
+            guard _generation == generation else { return false }
+            _generation &+= 1
+            _mode = .idle
+            _isCommitting = false
+            _analyzerSessionBox = nil
+            _startupTask = nil
+            resetTranscriptTrackingLocked()
+            return true
+        }
+        guard wasCurrent else { return }
+
+        if targetMode == .streaming {
+            restoreSystemAudio()
+        }
+        audioQueue.async { [weak self] in
+            self?.tearDownEngineOnAudioQueue()
+        }
+        stopWatchdog()
+        emitAudioLevel(0)
+        emitLiveTranscript("", "")
+        emitModeChange(.idle)
+
+        if triggerFallback {
+            emitFallbackRequired(message)
+        } else if !message.isEmpty {
+            emitStatusChange(message)
+        }
+    }
+
+    // MARK: - Lock & Main-Queue Callback Dispatch Helpers
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    private func isGenerationCurrent(_ generation: UInt64) -> Bool {
+        withLock { _generation == generation && !_isShuttingDown }
+    }
+
+    private func emitAudioLevel(_ level: Float) {
+        let clamped = min(max(level, 0), 1)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onAudioLevel }
+            cb?(clamped)
+        }
+    }
+
+    private func emitModeChange(_ mode: VoiceListeningMode) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onModeChange }
+            cb?(mode)
+        }
+    }
+
+    private func emitLiveTranscript(_ finalText: String, _ volatileText: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onLiveTranscript }
+            cb?(finalText, volatileText)
+        }
+    }
+
+    private func emitStatusChange(_ note: String?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onStatusChange }
+            cb?(note)
+        }
+    }
+
+    private func emitWakeTriggered(_ trailingPrompt: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onWakeTriggered }
+            cb?(trailingPrompt)
+        }
+    }
+
+    private func emitCommitTranscript(_ text: String, autoSendEligible: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onCommitTranscript }
+            cb?(text, autoSendEligible)
+        }
+    }
+
+    private func emitFallbackRequired(_ reason: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onFallbackRequired }
+            cb?(reason)
+        }
+    }
+
+    // MARK: - Audio DSP, Buffer Copying & Transcript Formatting
+
+    private static func joinTranscript(_ lhs: String, _ rhs: String) -> String {
+        let a = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if a.isEmpty { return b }
+        if b.isEmpty { return a }
+        if let first = b.first, ",.!?;:)]}".contains(first) {
+            return a + b
+        }
+        return a + " " + b
+    }
+
+    private static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
+            return nil
+        }
+        copy.frameLength = source.frameLength
+        let srcList = UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList)
+        let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        guard srcList.count == dstList.count else { return nil }
+        for i in 0..<srcList.count {
+            let byteCount = Int(min(srcList[i].mDataByteSize, dstList[i].mDataByteSize))
+            if let s = srcList[i].mData, let d = dstList[i].mData, byteCount > 0 {
+                memcpy(d, s, byteCount)
+                dstList[i].mDataByteSize = UInt32(byteCount)
+            }
+        }
+        return copy
+    }
+
+    private static func normalizedRMSLevel(buffer: AVAudioPCMBuffer) -> Float {
+        let count = Int(buffer.frameLength)
+        guard count > 0 else { return 0 }
+
+        var sumSquares: Double = 0
+        if let floatPtr = buffer.floatChannelData?[0] {
+            for i in 0..<count {
+                let s = Double(floatPtr[i])
+                sumSquares += s * s
+            }
+        } else if let int16Ptr = buffer.int16ChannelData?[0] {
+            let invScale = 1.0 / 32768.0
+            for i in 0..<count {
+                let s = Double(int16Ptr[i]) * invScale
+                sumSquares += s * s
+            }
+        } else {
+            return 0
+        }
+
+        let rms = sqrt(sumSquares / Double(count))
+        guard rms > 1e-5 else { return 0 }
+        let db = 20.0 * log10(rms)
+        let normalized = (db + 50.0) / 44.0
+        return Float(min(max(normalized, 0.0), 1.0))
+    }
+
+    /// Synthesizes a crisp 45ms 48 kHz mono 16-bit PCM glassy harmonic chime in memory.
+    private static func synthesizeChimeWAV(kind: ChimeKind) -> Data {
+        let sampleRate = 48_000
+        let durationSec = 0.045
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let gain = 0.10
+        let f1: Double = (kind == .start) ? 587.33 : 659.25 // D5 -> A5 (start), E5 -> B4 (stop)
+        let f2: Double = (kind == .start) ? 880.00 : 493.88
+
+        var pcm = Data(capacity: totalSamples * MemoryLayout<Int16>.size)
+        var phase1 = 0.0
+        var phase2 = 0.0
+        let invRate = 1.0 / Double(sampleRate)
+
+        for i in 0..<totalSamples {
+            let t = Double(i) * invRate
+            let u = Double(i) / Double(max(1, totalSamples - 1))
+            // Smooth two-note pitch glide across the 45ms glassy shimmer
+            let freq = (u < 0.45) ? f1 : f2
+            phase1 += 2.0 * Double.pi * freq * invRate
+            phase2 += 2.0 * Double.pi * (freq * 2.0) * invRate
+
+            // Click-free 4ms raised-cosine attack + exponential bell decay
+            let attack = min(1.0, t / 0.004)
+            let attackEnv = 0.5 - 0.5 * cos(Double.pi * attack)
+            let decayEnv = exp(-u * 4.2) * (1.0 - pow(u, 6.0))
+            let sample = (0.78 * sin(phase1) + 0.22 * sin(phase2)) * gain * attackEnv * decayEnv
+            let clamped = max(-1.0, min(1.0, sample))
+            var int16Sample = Int16(clamped * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16Sample) { pcm.append(contentsOf: $0) }
+        }
+
+        // Standard 44-byte RIFF/WAVE PCM header
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let sr = UInt32(sampleRate)
+        let byteRate = sr * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign = channels * (bitsPerSample / 8)
+        let dataSize = UInt32(pcm.count)
+        let riffSize = 36 &+ dataSize
+
+        var wav = Data(capacity: 44 + pcm.count)
+        wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // RIFF
+        withUnsafeBytes(of: riffSize.littleEndian) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // WAVE
+        wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // fmt
+        withUnsafeBytes(of: UInt32(16).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: channels.littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: sr.littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: byteRate.littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: blockAlign.littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: bitsPerSample.littleEndian) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // data
+        withUnsafeBytes(of: dataSize.littleEndian) { wav.append(contentsOf: $0) }
+        wav.append(pcm)
+        return wav
+    }
+
+    // MARK: - CoreAudio Device Discovery & Volume Helpers
+
+    private static func defaultAudioDevice(selector: AudioObjectPropertySelector) -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        guard status == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else { return nil }
+        return deviceID
+    }
+
+    private static func transportType(for deviceID: AudioDeviceID) -> UInt32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport)
+        return status == noErr ? transport : nil
+    }
+
+    private static func findBuiltInInputDevice() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size
+        ) == noErr, size > 0 else {
+            return nil
+        }
+
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devices = Array(repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &devices
+        ) == noErr else {
+            return nil
+        }
+
+        for deviceID in devices where deviceID != AudioDeviceID(kAudioObjectUnknown) {
+            if transportType(for: deviceID) == kAudioDeviceTransportTypeBuiltIn && deviceHasInputChannels(deviceID) {
+                return deviceID
+            }
+        }
+        return nil
+    }
+
+    private static func deviceHasInputChannels(_ deviceID: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr, size > 0 else {
+            return false
+        }
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, raw) == noErr else {
+            return false
+        }
+        let listPtr = raw.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(listPtr)
+        return buffers.contains { $0.mNumberChannels > 0 }
+    }
+
+    private static func isOutputDeviceMuted(_ deviceID: AudioDeviceID) -> Bool {
+        for element: AudioObjectPropertyElement in [kAudioObjectPropertyElementMain, 1] {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: element
+            )
+            guard AudioObjectHasProperty(deviceID, &address) else { continue }
+            var muted: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &muted) == noErr {
+                return muted != 0
+            }
+        }
+        return false
+    }
+
+    private static func discoverSettableVolumeControls(deviceID: AudioDeviceID) -> [DuckingEntry] {
+        // 1. Try standard main scalar volume
+        if let v = readSettableVolumeScalar(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyVolumeScalar,
+            element: kAudioObjectPropertyElementMain
+        ) {
+            return [DuckingEntry(selector: kAudioDevicePropertyVolumeScalar, element: kAudioObjectPropertyElementMain, originalVolume: v)]
+        }
+
+        // 2. Try AudioToolbox virtual main volume (works across Apple built-in speakers & AirPods)
+        if let v = readSettableVolumeScalar(
+            deviceID: deviceID,
+            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            element: kAudioObjectPropertyElementMain
+        ) {
+            return [DuckingEntry(selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume, element: kAudioObjectPropertyElementMain, originalVolume: v)]
+        }
+
+        // 3. Fallback to individual stereo channels (1 & 2)
+        var stereo: [DuckingEntry] = []
+        for ch: AudioObjectPropertyElement in [1, 2] {
+            if let v = readSettableVolumeScalar(
+                deviceID: deviceID,
+                selector: kAudioDevicePropertyVolumeScalar,
+                element: ch
+            ) {
+                stereo.append(DuckingEntry(selector: kAudioDevicePropertyVolumeScalar, element: ch, originalVolume: v))
+            }
+        }
+        return stereo
+    }
+
+    private static func readSettableVolumeScalar(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement
+    ) -> Float32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        var isSettable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(deviceID, &address, &isSettable) == noErr,
+              isSettable.boolValue else {
+            return nil
+        }
+        var volume: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &volume) == noErr else {
+            return nil
+        }
+        return volume
+    }
+
+    private static func setVolumeScalar(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement,
+        value: Float32
+    ) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: element
+        )
+        var clamped = min(max(value, 0.0), 1.0)
+        let size = UInt32(MemoryLayout<Float32>.size)
+        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &clamped) == noErr
+    }
+}

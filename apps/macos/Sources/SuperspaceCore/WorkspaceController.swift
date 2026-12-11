@@ -59,6 +59,8 @@ public final class WorkspaceController {
     public let commandPalette: CommandPaletteController
     public let chatVirtualizer: ChatVirtualizer?
     public weak var hostDelegate: WorkspaceHostDelegate?
+    /// Optional override for local UI preferences persistence (defaults to `MetalAppPreferences.defaultFileURL`).
+    public var preferencesURL: URL? = nil
 
     private var lastNotifiedTerminalGrid: (cols: Int, rows: Int) = (0, 0)
     private var lastChatViewportHeightPt: Float = 0
@@ -611,7 +613,7 @@ public final class WorkspaceController {
         case .setPresentationMode(let mode):
             let summoning = (mode == .osPlane)
             state.setPresentationMode(mode, summoned: true)
-            MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
+            state.currentPreferences.save(to: preferencesURL)
             hostDelegate?.syncPresentationMode(summoning: summoning)
 
         case .toggleSpaceSummon:
@@ -619,14 +621,14 @@ public final class WorkspaceController {
             let prevMode = state.presentationMode
             state.toggleSpaceSummon()
             if prevMode != state.presentationMode {
-                MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
+                state.currentPreferences.save(to: preferencesURL)
             }
             hostDelegate?.syncPresentationMode(summoning: willSummon)
 
         case .toggleAmbientAutoTuck:
             state.ambientAutoTuck.toggle()
             state.syncAmbientPillSpring()
-            MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
+            state.currentPreferences.save(to: preferencesURL)
             state.markDirty()
 
         case .toggleCommandPalette:
@@ -698,6 +700,29 @@ public final class WorkspaceController {
             }
             state.composerStatusNote = "Mode: \(permissionModeLabel(mode))"
             state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
+
+        case .setVoiceHoldToTalk(let enabled):
+            state.voiceHoldToTalkEnabled = enabled
+            state.currentPreferences.save(to: preferencesURL)
+            state.onVoicePreferencesChanged?()
+            state.markDirty()
+
+        case .setVoiceWakePhrase(let phrase):
+            if let trimmed = phrase?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                state.wakeWordEnabled = true
+                state.wakePhrase = trimmed
+            } else {
+                state.wakeWordEnabled = false
+            }
+            state.currentPreferences.save(to: preferencesURL)
+            state.onVoicePreferencesChanged?()
+            state.markDirty()
+
+        case .setVoiceAutoSend(let autoSend):
+            state.voiceAutoSend = autoSend
+            state.currentPreferences.save(to: preferencesURL)
+            state.onVoicePreferencesChanged?()
             state.markDirty()
 
         case .openPairing:

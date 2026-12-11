@@ -2041,4 +2041,178 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.selectedArtifactId, "visual:003f3b97-f")
         XCTAssertEqual(presentedArtifacts.count, 1)
     }
+
+    // MARK: - Voice Wake Matcher & Preferences
+
+    func testWakePhraseMatcherExtractsTrailingPromptHandlesVariantsAndCancel() throws {
+        // 1. Canonical "Hey Space" with punctuation & trailing prompt
+        let m1 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "Hey Space, check why the build failed",
+            wakePhrase: "Hey Space"
+        ))
+        XCTAssertEqual(m1.matchedPhrase, "Hey Space")
+        XCTAssertEqual(m1.trailingPrompt, "check why the build failed")
+
+        // 2. ASR variants for "Hey Space"
+        let m2 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "hey, space! open the diffs",
+            wakePhrase: "Hey Space"
+        ))
+        XCTAssertEqual(m2.trailingPrompt, "open the diffs")
+
+        let m3 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "Hay Space — run swift test",
+            wakePhrase: "Hey Space"
+        ))
+        XCTAssertEqual(m3.trailingPrompt, "run swift test")
+
+        let m4 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "Um, hey super space: fix the shader",
+            wakePhrase: "Hey Space"
+        ))
+        XCTAssertEqual(m4.trailingPrompt, "fix the shader")
+
+        // 3. Bare wake phrase yields empty trailingPrompt
+        let bare = try XCTUnwrap(WakePhraseMatcher.match(transcript: "Hey Space...", wakePhrase: "Hey Space"))
+        XCTAssertEqual(bare.trailingPrompt, "")
+
+        // 4. "Superspace" and ASR variants ("super space", "hey superspace")
+        let s1 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "Superspace, list changed files",
+            wakePhrase: "Superspace"
+        ))
+        XCTAssertEqual(s1.trailingPrompt, "list changed files")
+
+        let s2 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "super space check git status",
+            wakePhrase: "Superspace"
+        ))
+        XCTAssertEqual(s2.trailingPrompt, "check git status")
+
+        let s3 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "Hey Superspace: summarize the PR",
+            wakePhrase: "Superspace"
+        ))
+        XCTAssertEqual(s3.trailingPrompt, "summarize the PR")
+
+        // 5. Arbitrary custom wake phrase
+        let custom = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "Hey, Nova! Deploy to staging",
+            wakePhrase: "Hey Nova"
+        ))
+        XCTAssertEqual(custom.trailingPrompt, "Deploy to staging")
+
+        // 6. Word-boundary protection (no substring false positives)
+        XCTAssertNil(WakePhraseMatcher.match(transcript: "The workspace is clean today", wakePhrase: "Superspace"))
+        XCTAssertNil(WakePhraseMatcher.match(transcript: "hey there spacebar", wakePhrase: "Hey Space"))
+        XCTAssertNil(WakePhraseMatcher.match(transcript: "", wakePhrase: "Hey Space"))
+        XCTAssertNil(WakePhraseMatcher.match(transcript: "Hey Space", wakePhrase: "   "))
+
+        // 7. Standalone cancel phrases only
+        XCTAssertTrue(WakePhraseMatcher.isCancelPhrase("cancel"))
+        XCTAssertTrue(WakePhraseMatcher.isCancelPhrase("Cancel."))
+        XCTAssertTrue(WakePhraseMatcher.isCancelPhrase("  Never mind! "))
+        XCTAssertTrue(WakePhraseMatcher.isCancelPhrase("nevermind"))
+        XCTAssertTrue(WakePhraseMatcher.isCancelPhrase("Stop listening."))
+        XCTAssertTrue(WakePhraseMatcher.isCancelPhrase("ABORT"))
+        XCTAssertFalse(WakePhraseMatcher.isCancelPhrase("cancel the deployment job"))
+        XCTAssertFalse(WakePhraseMatcher.isCancelPhrase(""))
+
+        // 8. Contextual vocabulary deduplication & 16-file cap
+        let files = (1...20).map { "apps/macos/Sources/File\($0).swift" }
+        let vocab = WakePhraseMatcher.buildContextVocabulary(
+            projectName: "superspace-app",
+            branch: "feat/voice-wake_matcher",
+            changedFiles: files,
+            wakePhrase: "Hey Space"
+        )
+        XCTAssertTrue(vocab.contains("Superspace"))
+        XCTAssertTrue(vocab.contains("Claude"))
+        XCTAssertTrue(vocab.contains("Codex"))
+        XCTAssertTrue(vocab.contains("Antigravity"))
+        XCTAssertTrue(vocab.contains("Tailscale"))
+        XCTAssertTrue(vocab.contains("Metal"))
+        XCTAssertTrue(vocab.contains("Swift"))
+        XCTAssertTrue(vocab.contains("Hey Space"))
+        XCTAssertTrue(vocab.contains("superspace-app"))
+        XCTAssertTrue(vocab.contains("voice"))
+        XCTAssertTrue(vocab.contains("matcher"))
+        XCTAssertTrue(vocab.contains("File1.swift"))
+        XCTAssertTrue(vocab.contains("File16.swift"))
+        XCTAssertFalse(vocab.contains("File17.swift"), "Changed file vocabulary must cap at 16 basenames")
+        XCTAssertEqual(Set(vocab.map { $0.lowercased() }).count, vocab.count, "Vocabulary entries must be deduplicated")
+    }
+
+    func testMetalAppPreferencesBackwardsCompatibleDecodingWithVoiceFields() throws {
+        // 1. Legacy preferences.json with only presentationMode & ambientAutoTuck decodes cleanly with voice defaults
+        let legacyJSON = #"{"presentationMode":"osPlane","ambientAutoTuck":false}"#
+        let decodedLegacy = try JSONDecoder().decode(MetalAppPreferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.presentationMode, .osPlane)
+        XCTAssertFalse(decodedLegacy.ambientAutoTuck)
+        XCTAssertFalse(decodedLegacy.wakeWordEnabled)
+        XCTAssertEqual(decodedLegacy.wakePhrase, "Hey Space")
+        XCTAssertTrue(decodedLegacy.voiceAutoSend)
+        XCTAssertTrue(decodedLegacy.voiceHoldToTalkEnabled)
+
+        // 2. Empty JSON object decodes cleanly with all defaults
+        let decodedEmpty = try JSONDecoder().decode(MetalAppPreferences.self, from: Data("{}".utf8))
+        XCTAssertEqual(decodedEmpty, MetalAppPreferences())
+
+        // 3. Full voice preferences round-trip through disk & WorkspaceController Settings actions preserve all fields
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("voice-prefs-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let prefsURL = tmpDir.appendingPathComponent("preferences.json")
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        controller.preferencesURL = prefsURL
+
+        var voiceChangeCallbacks = 0
+        state.onVoicePreferencesChanged = { voiceChangeCallbacks += 1 }
+
+        controller.handle(action: .setPresentationMode(.osPlane))
+        controller.handle(action: .toggleAmbientAutoTuck)
+        controller.handle(action: .settingsSurfaceAction(.setVoiceHoldToTalk(false)))
+        controller.handle(action: .settingsSurfaceAction(.setVoiceWakePhrase("Superspace")))
+        controller.handle(action: .settingsSurfaceAction(.setVoiceAutoSend(false)))
+
+        XCTAssertEqual(voiceChangeCallbacks, 3)
+        XCTAssertFalse(state.voiceHoldToTalkEnabled)
+        XCTAssertTrue(state.wakeWordEnabled)
+        XCTAssertEqual(state.wakePhrase, "Superspace")
+        XCTAssertFalse(state.voiceAutoSend)
+
+        let saved = MetalAppPreferences.load(from: prefsURL)
+        XCTAssertEqual(saved.presentationMode, .osPlane)
+        XCTAssertFalse(saved.ambientAutoTuck)
+        XCTAssertTrue(saved.wakeWordEnabled)
+        XCTAssertEqual(saved.wakePhrase, "Superspace")
+        XCTAssertFalse(saved.voiceAutoSend)
+        XCTAssertFalse(saved.voiceHoldToTalkEnabled)
+
+        // Turning wake phrase off preserves other voice + presentation preferences
+        controller.handle(action: .settingsSurfaceAction(.setVoiceWakePhrase(nil)))
+        XCTAssertEqual(voiceChangeCallbacks, 4)
+        XCTAssertFalse(state.wakeWordEnabled)
+        let afterWakeOff = MetalAppPreferences.load(from: prefsURL)
+        XCTAssertFalse(afterWakeOff.wakeWordEnabled)
+        XCTAssertEqual(afterWakeOff.presentationMode, .osPlane)
+        XCTAssertFalse(afterWakeOff.ambientAutoTuck)
+        XCTAssertFalse(afterWakeOff.voiceAutoSend)
+        XCTAssertFalse(afterWakeOff.voiceHoldToTalkEnabled)
+
+        // 4. 0Hz idle suspension stays active in .standbyWake and pauses during active voiceRecording
+        state.setPresentationMode(.window, summoned: true, immediate: true)
+        state.snapSpaceSlotTransitions()
+        state.backdropConfig = BackdropConfig(style: .void, environment: .obsidian, speed: 0)
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+
+        state.voiceRecording = false
+        state.voiceListeningMode = .standbyWake
+        XCTAssertTrue(state.canSuspendTo0Hz, "Standby wake-word listening must not block 0Hz GPU idle suspension")
+
+        state.voiceRecording = true
+        state.voiceListeningMode = .streaming
+        XCTAssertFalse(state.canSuspendTo0Hz, "Active voice recording must keep 120Hz alive for audio-reactive orb")
+    }
 }

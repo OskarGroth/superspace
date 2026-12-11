@@ -20,6 +20,52 @@ public enum SkyOverlayView {
         }
         return raw
     }
+    /// Tail-fits `text` to `maxWidthPt` so the newest spoken words remain visible inside the composer capsule.
+    private static func tailFitText(
+        _ text: String,
+        role: FontRole,
+        sizePt: CGFloat,
+        maxWidthPt: Float,
+        atlas: CoreTextAtlas
+    ) -> String {
+        guard !text.isEmpty, maxWidthPt > 8 else { return "" }
+        let fullW = Float(atlas.measureWidth(text: text, role: role, sizePt: sizePt))
+        if fullW <= maxWidthPt { return text }
+
+        let chars = Array(text)
+        var lo = 0
+        var hi = chars.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let candidate = String(chars[mid...])
+            let w = Float(atlas.measureWidth(text: candidate, role: role, sizePt: sizePt))
+            if w <= maxWidthPt {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        guard lo < chars.count else { return "" }
+
+        // Prefer starting on a clean word boundary if it doesn't discard too much of the visible tail.
+        if lo > 0 && chars[lo - 1] != " " {
+            if let nextSpace = chars[lo...].firstIndex(of: " ") {
+                let wordStart = nextSpace + 1
+                let remainingAfterSnap = chars.count - wordStart
+                let rawRemaining = chars.count - lo
+                if remainingAfterSnap > 0 && remainingAfterSnap * 10 >= rawRemaining * 5 {
+                    lo = wordStart
+                }
+            }
+        }
+
+        while lo < chars.count && chars[lo] == " " {
+            lo += 1
+        }
+        guard lo < chars.count else { return "" }
+        return String(chars[lo...])
+    }
+
     public static func renderTurnDeck(
         ctx: RenderContext,
         state: WorkspaceState,
@@ -810,23 +856,48 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // Quiet borderless Voice Mic toggle (subtle coral halo only while recording)
+                // Quiet borderless Voice Mic toggle (subtle coral halo while recording; whisper-quiet dot when wake-word standby is armed)
                 let micW: Float = 24
                 let micRect = CGRect(x: CGFloat(rightEdge - micW), y: CGFloat(cy + ch - 33), width: CGFloat(micW), height: 22)
+                let isStandbyWake = (!state.voiceRecording && state.voiceListeningMode == .standbyWake)
                 if state.voiceRecording {
+                    let recBg = mixColor(
+                        SIMD4<Float>(0.98, 0.36, 0.30, 0.26),
+                        SIMD4<Float>(0.88, 0.24, 0.20, 0.16),
+                        light
+                    )
                     ctx.addSolidRect(
                         x: Float(micRect.minX), y: Float(micRect.minY), w: micW, h: 22,
-                        radius: 11, fill: SIMD4<Float>(0.98, 0.36, 0.30, 0.26), border: .zero, borderWidth: 0, opacity: 0.96 * pillContentReveal
+                        radius: 11, fill: recBg, border: .zero, borderWidth: 0, opacity: 0.96 * pillContentReveal
                     )
                 }
-                let micCol = state.voiceRecording
-                    ? SIMD4<Float>(1.00, 0.56, 0.48, 1.0)
-                    : pal.skyTextMuted
+                let micCol: SIMD4<Float> = state.voiceRecording
+                    ? mixColor(SIMD4<Float>(1.00, 0.56, 0.48, 1.0), SIMD4<Float>(0.84, 0.22, 0.18, 1.0), light)
+                    : (isStandbyWake ? pal.skyTextPrimary : pal.skyTextMuted)
+                let micOpacity: Float = state.voiceRecording ? 0.98 : (isStandbyWake ? 0.85 : 0.72)
                 ctx.drawLine(
                     state.voiceRecording ? "●" : "◎",
                     x: Float(micRect.minX) + 6.5, y: Float(micRect.minY) + 4.0,
-                    role: .medium, sizePt: 11, color: micCol, opacity: (state.voiceRecording ? 0.98 : 0.72) * pillContentReveal
+                    role: .medium, sizePt: 11, color: micCol, opacity: micOpacity * pillContentReveal
                 )
+                if isStandbyWake {
+                    let standbyDotCol = mixColor(
+                        SIMD4<Float>(0.76, 0.94, 0.82, 0.92),
+                        SIMD4<Float>(0.18, 0.62, 0.36, 0.90),
+                        light
+                    )
+                    ctx.addSolidRect(
+                        x: Float(micRect.maxX) - 5.0,
+                        y: Float(micRect.minY) + 4.0,
+                        w: 4.0,
+                        h: 4.0,
+                        radius: 2.0,
+                        fill: standbyDotCol,
+                        border: .zero,
+                        borderWidth: 0,
+                        opacity: 0.92 * pillContentReveal
+                    )
+                }
                 if pillContentReveal > 0.5 {
                     ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))
                 }
@@ -837,36 +908,141 @@ public enum SkyOverlayView {
                 let inputRectPt = CGRect(x: CGFloat(inputLeft), y: CGFloat(cy + 12), width: CGFloat(inputMaxW), height: CGFloat(max(20, ch - 22)))
                 computedComposerInputRectPt = inputRectPt
 
-                let placeholder: String
-                if state.voiceRecording {
-                    placeholder = "Listening… speak your prompt"
-                } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
-                    placeholder = note
-                } else {
-                    let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
-                    let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
-                    placeholder = (truncated == rawTitle && !truncated.hasSuffix("…")) ? "Ask \(truncated)…" : "Ask \(truncated)"
-                }
+                let liveFinal = state.voiceLiveFinalText
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespaces)
+                let liveVolatile = state.voiceLiveVolatileText
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespaces)
+                let hasLiveVoiceTranscript = state.voiceRecording && (!liveFinal.isEmpty || !liveVolatile.isEmpty)
 
-                let editorResult = TextEditorRenderer.render(
-                    ctx: ctx,
-                    editor: state.composerEditor,
-                    viewportRectPt: inputRectPt,
-                    placeholder: placeholder,
-                    placeholderColor: state.voiceRecording ? SIMD4<Float>(1.0, 0.72, 0.64, 0.94) : pal.skyTextMuted,
-                    placeholderOpacity: (state.voiceRecording ? 0.95 : 0.78) * pillContentReveal,
-                    focused: state.composerFocused,
-                    caretBlinkVisible: state.caretBlinkVisible,
-                    role: .regular,
-                    fontSizePt: 13.5,
-                    lineHeightPt: 18.5
-                )
-                computedCaretRectPt = editorResult.caretRectPt
-                computedClampedScrollY = editorResult.clampedScrollY
-                computedComposerLayout = editorResult.layout
-                computedDesiredHeightPt = state.composerEditor.isEmpty
-                    ? 44
-                    : min(124, max(44, CGFloat(editorResult.layout.totalHeightPt) + 25.5))
+                if hasLiveVoiceTranscript {
+                    let vpX = Float(inputRectPt.minX)
+                    let vpY = Float(inputRectPt.minY)
+                    let vpW = max(32, Float(inputRectPt.width))
+                    let vpH = max(18.5, Float(inputRectPt.height))
+                    let liveClip = SIMD4<Float>(
+                        (vpX - 2) * scale,
+                        (vpY - 2) * scale,
+                        (vpW + 4) * scale,
+                        (vpH + 4) * scale
+                    )
+                    let fontSize: CGFloat = 13.5
+                    let textY = vpY + 1.0
+
+                    let finalSeg = (!liveFinal.isEmpty && !liveVolatile.isEmpty) ? (liveFinal + " ") : liveFinal
+                    let finalW = finalSeg.isEmpty ? 0 : Float(atlas.measureWidth(text: finalSeg, role: .regular, sizePt: fontSize))
+                    let volatileW = liveVolatile.isEmpty ? 0 : Float(atlas.measureWidth(text: liveVolatile, role: .italic, sizePt: fontSize))
+
+                    if finalW + volatileW <= vpW {
+                        var cursorX = vpX
+                        if !finalSeg.isEmpty {
+                            ctx.drawLine(
+                                finalSeg,
+                                x: cursorX, y: textY,
+                                role: .regular, sizePt: fontSize,
+                                color: pal.skyTextPrimary, opacity: pillContentReveal, clipPx: liveClip
+                            )
+                            cursorX += finalW
+                        }
+                        if !liveVolatile.isEmpty {
+                            ctx.drawLine(
+                                liveVolatile,
+                                x: cursorX, y: textY,
+                                role: .italic, sizePt: fontSize,
+                                color: pal.skyTextMuted, opacity: 0.68 * pillContentReveal, clipPx: liveClip
+                            )
+                        }
+                    } else {
+                        let ellipsis = "… "
+                        let ellipsisW = Float(atlas.measureWidth(text: ellipsis, role: .regular, sizePt: fontSize))
+                        let availW = max(20, vpW - ellipsisW)
+                        var cursorX = vpX
+
+                        ctx.drawLine(
+                            ellipsis,
+                            x: cursorX, y: textY,
+                            role: .regular, sizePt: fontSize,
+                            color: pal.skyTextMuted, opacity: 0.55 * pillContentReveal, clipPx: liveClip
+                        )
+                        cursorX += ellipsisW
+
+                        if volatileW >= availW {
+                            let fittedVolatile = tailFitText(liveVolatile, role: .italic, sizePt: fontSize, maxWidthPt: availW, atlas: atlas)
+                            if !fittedVolatile.isEmpty {
+                                ctx.drawLine(
+                                    fittedVolatile,
+                                    x: cursorX, y: textY,
+                                    role: .italic, sizePt: fontSize,
+                                    color: pal.skyTextMuted, opacity: 0.68 * pillContentReveal, clipPx: liveClip
+                                )
+                            }
+                        } else {
+                            let remainingForFinal = availW - volatileW
+                            if !finalSeg.isEmpty && remainingForFinal > 8 {
+                                let fittedFinal = tailFitText(finalSeg, role: .regular, sizePt: fontSize, maxWidthPt: remainingForFinal, atlas: atlas)
+                                if !fittedFinal.isEmpty {
+                                    ctx.drawLine(
+                                        fittedFinal,
+                                        x: cursorX, y: textY,
+                                        role: .regular, sizePt: fontSize,
+                                        color: pal.skyTextPrimary, opacity: pillContentReveal, clipPx: liveClip
+                                    )
+                                    cursorX += Float(atlas.measureWidth(text: fittedFinal, role: .regular, sizePt: fontSize))
+                                }
+                            }
+                            if !liveVolatile.isEmpty {
+                                ctx.drawLine(
+                                    liveVolatile,
+                                    x: cursorX, y: textY,
+                                    role: .italic, sizePt: fontSize,
+                                    color: pal.skyTextMuted, opacity: 0.68 * pillContentReveal, clipPx: liveClip
+                                )
+                            }
+                        }
+                    }
+
+                    computedCaretRectPt = .zero
+                    computedClampedScrollY = 0
+                    computedComposerLayout = nil
+                    computedDesiredHeightPt = 44
+                } else {
+                    let placeholder: String
+                    if state.voiceRecording {
+                        placeholder = "Listening… speak your prompt"
+                    } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
+                        placeholder = note
+                    } else {
+                        let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
+                        let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
+                        placeholder = (truncated == rawTitle && !truncated.hasSuffix("…")) ? "Ask \(truncated)…" : "Ask \(truncated)"
+                    }
+
+                    let voicePlaceholderCol = mixColor(
+                        SIMD4<Float>(1.0, 0.72, 0.64, 0.94),
+                        SIMD4<Float>(0.76, 0.24, 0.18, 0.92),
+                        light
+                    )
+                    let editorResult = TextEditorRenderer.render(
+                        ctx: ctx,
+                        editor: state.composerEditor,
+                        viewportRectPt: inputRectPt,
+                        placeholder: placeholder,
+                        placeholderColor: state.voiceRecording ? voicePlaceholderCol : pal.skyTextMuted,
+                        placeholderOpacity: (state.voiceRecording ? 0.95 : 0.78) * pillContentReveal,
+                        focused: state.composerFocused,
+                        caretBlinkVisible: state.caretBlinkVisible,
+                        role: .regular,
+                        fontSizePt: 13.5,
+                        lineHeightPt: 18.5
+                    )
+                    computedCaretRectPt = editorResult.caretRectPt
+                    computedClampedScrollY = editorResult.clampedScrollY
+                    computedComposerLayout = editorResult.layout
+                    computedDesiredHeightPt = state.composerEditor.isEmpty
+                        ? 44
+                        : min(124, max(44, CGFloat(editorResult.layout.totalHeightPt) + 25.5))
+                }
 
                 if pillContentReveal > 0.5 {
                     ctx.hitRegions.append(HitRegion(

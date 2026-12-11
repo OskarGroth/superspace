@@ -68,13 +68,27 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var remoteTerminalSessionId: String?
     private var userRequestedPreviewPort: Bool = false
     private let voiceRecorder = NativeVoiceRecorder()
+    let realtimeVoice = RealtimeVoiceEngine()
     private let attentionNotifier = AttentionNotifier()
     private let spaceSurfaceController = SpaceSurfaceController()
+    private var globalFlagsMonitor: Any?
+    private var localFlagsMonitor: Any?
+    private var globalKeyDownMonitor: Any?
+    private var localKeyDownMonitor: Any?
+    private var holdToTalkTimer: Timer?
+    private var rightOptionHeld: Bool = false
+    private var holdToTalkStreamingActive: Bool = false
+    private var holdToTalkUsingFallbackRecorder: Bool = false
+    private var voiceExpandedAmbientPill: Bool = false
 
     // Harness & lifecycle flags
     var inHarnessMode: Bool = false {
         didSet {
             attentionNotifier.suppressNotifications = inHarnessMode
+            if inHarnessMode {
+                teardownHoldToTalkMonitors()
+                realtimeVoice.stopStandbyWake()
+            }
         }
     }
     var suppressOverlayComposer: Bool = false
@@ -236,8 +250,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         voiceRecorder.onStateChange = { [weak self] recording, note in
             guard let self else { return }
             self.state.voiceRecording = recording
+            self.state.voiceListeningMode = recording ? .streaming : .idle
             if !recording {
                 self.state.voiceAudioLevel = 0
+                self.holdToTalkUsingFallbackRecorder = false
             }
             if let note, !note.isEmpty {
                 self.state.composerStatusNote = note
@@ -245,8 +261,82 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             } else if !recording && self.state.composerStatusNote == "Listening…" {
                 self.state.composerStatusNote = nil
             }
+            self.state.syncAmbientPillSpring()
             self.state.markDirty()
             self.requestRender()
+        }
+
+        // Wire macOS 26+ native SpeechAnalyzer realtime streaming + local wake-phrase engine
+        realtimeVoice.onAudioLevel = { [weak self] level in
+            guard let self else { return }
+            self.state.voiceAudioLevel = level
+            self.state.markDirty()
+            self.requestRender()
+        }
+        realtimeVoice.onModeChange = { [weak self] mode in
+            guard let self else { return }
+            self.state.voiceListeningMode = mode
+            self.state.voiceRecording = (mode == .streaming)
+            if mode != .streaming {
+                self.state.voiceAudioLevel = 0
+                if self.voiceExpandedAmbientPill {
+                    self.voiceExpandedAmbientPill = false
+                    self.state.ambientPointerHovering = false
+                }
+            }
+            self.state.syncAmbientPillSpring()
+            self.state.markDirty()
+            self.requestRender()
+        }
+        realtimeVoice.onLiveTranscript = { [weak self] finalText, volatileText in
+            guard let self else { return }
+            self.state.voiceLiveFinalText = finalText
+            self.state.voiceLiveVolatileText = volatileText
+            self.state.markDirty()
+            self.requestRender()
+        }
+        realtimeVoice.onStatusChange = { [weak self] note in
+            guard let self else { return }
+            if let note, !note.isEmpty {
+                self.state.composerStatusNote = note
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
+            } else if self.state.composerStatusNote == "Preparing on-device voice model…"
+                        || self.state.composerStatusNote == "Allow Microphone access…" {
+                self.state.composerStatusNote = nil
+            }
+            self.state.markDirty()
+            self.requestRender()
+        }
+        realtimeVoice.onWakeTriggered = { [weak self] trailingPrompt in
+            guard let self else { return }
+            if self.state.presentationMode == .osPlane && !self.state.isSummonedTarget {
+                self.voiceExpandedAmbientPill = true
+                self.state.ambientPointerHovering = true
+                self.state.syncAmbientPillSpring()
+            } else {
+                self.controller.setFocus(.composer)
+            }
+            self.state.voiceLiveFinalText = ""
+            self.state.voiceLiveVolatileText = trailingPrompt
+            self.state.composerStatusNote = "Listening…"
+            self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
+            self.state.markDirty()
+            self.requestRender()
+        }
+        realtimeVoice.onCommitTranscript = { [weak self] text, autoSendEligible in
+            guard let self else { return }
+            self.handleRealtimeVoiceCommit(text: text, autoSendEligible: autoSendEligible)
+        }
+        realtimeVoice.onFallbackRequired = { [weak self] _ in
+            guard let self, !self.inHarnessMode else { return }
+            let wasHoldToTalk = self.holdToTalkStreamingActive
+            self.holdToTalkUsingFallbackRecorder = wasHoldToTalk
+            self.toggleLegacyVoiceDictation()
+        }
+        state.onVoicePreferencesChanged = { [weak self] in
+            guard let self, !self.inHarnessMode else { return }
+            self.syncWakeWordStandby()
+            self.syncHoldToTalkMonitors()
         }
     }
 
@@ -350,6 +440,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         spaceSurfaceController.sync(state: state, scene: renderer.lastScene, inHarnessMode: inHarnessMode)
         state.markDirty()
         requestRender()
+        if !inHarnessMode {
+            syncHoldToTalkMonitors()
+            syncWakeWordStandby()
+        }
     }
 
     func copyToClipboard(_ text: String) {
@@ -530,6 +624,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             menuBarClockTimer?.invalidate()
             menuBarClockTimer = nil
             stopDisplayLink()
+            teardownHoldToTalkMonitors()
+            realtimeVoice.shutdown()
             voiceRecorder.cancel()
             osrBridge.stop()
             terminalPTY.stop()
@@ -629,6 +725,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         state.markDirty()
         requestRender()
+        if !inHarnessMode {
+            syncHoldToTalkMonitors()
+            syncWakeWordStandby()
+        }
     }
 
     private func startMenuBarClockTimer() {
@@ -701,6 +801,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         spaceSurfaceController.shutdown()
         stopDisplayLink()
         attentionNotifier.clearBadge()
+        teardownHoldToTalkMonitors()
+        realtimeVoice.shutdown()
         voiceRecorder.cancel()
         osrBridge.stopForProcessExit()
         terminalPTY.stop()
@@ -1859,7 +1961,256 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
+    // MARK: - Realtime On-Device Voice, Wake Phrase & Global Hold-to-Talk (`Right ⌥`)
+
+    private func buildVoiceContextVocabulary() -> [String] {
+        let projectName = state.activeSession?.projectName
+        let branch = state.sessionChanges?.branch
+        let changedFiles = state.sessionChanges?.files.map(\.path) ?? []
+        return WakePhraseMatcher.buildContextVocabulary(
+            projectName: projectName,
+            branch: branch,
+            changedFiles: changedFiles,
+            wakePhrase: state.wakePhrase
+        )
+    }
+
+    private func syncWakeWordStandby() {
+        guard !inHarnessMode else { return }
+        if state.wakeWordEnabled && realtimeVoice.isNativeSpeechAvailable {
+            realtimeVoice.startStandbyWake(
+                phrase: state.wakePhrase,
+                vocabulary: buildVoiceContextVocabulary()
+            )
+        } else {
+            realtimeVoice.stopStandbyWake()
+        }
+    }
+
+    private func syncHoldToTalkMonitors() {
+        guard !inHarnessMode else {
+            teardownHoldToTalkMonitors()
+            return
+        }
+        if state.voiceHoldToTalkEnabled {
+            installHoldToTalkMonitors()
+        } else {
+            teardownHoldToTalkMonitors()
+        }
+    }
+
+    private func installHoldToTalkMonitors() {
+        guard globalFlagsMonitor == nil && localFlagsMonitor == nil else { return }
+
+        globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            DispatchQueue.main.async {
+                self?.handleHoldToTalkFlagsChanged(event)
+            }
+        }
+        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.handleHoldToTalkFlagsChanged(event)
+            return event
+        }
+        globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.cancelHoldToTalkArmTimer()
+            }
+        }
+        localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.cancelHoldToTalkArmTimer()
+            return event
+        }
+    }
+
+    private func teardownHoldToTalkMonitors() {
+        cancelHoldToTalkArmTimer()
+        rightOptionHeld = false
+        holdToTalkStreamingActive = false
+        holdToTalkUsingFallbackRecorder = false
+        if let m = globalFlagsMonitor {
+            NSEvent.removeMonitor(m)
+            globalFlagsMonitor = nil
+        }
+        if let m = localFlagsMonitor {
+            NSEvent.removeMonitor(m)
+            localFlagsMonitor = nil
+        }
+        if let m = globalKeyDownMonitor {
+            NSEvent.removeMonitor(m)
+            globalKeyDownMonitor = nil
+        }
+        if let m = localKeyDownMonitor {
+            NSEvent.removeMonitor(m)
+            localKeyDownMonitor = nil
+        }
+    }
+
+    private func cancelHoldToTalkArmTimer() {
+        holdToTalkTimer?.invalidate()
+        holdToTalkTimer = nil
+    }
+
+    private func handleHoldToTalkFlagsChanged(_ event: NSEvent) {
+        guard state.voiceHoldToTalkEnabled, !inHarnessMode else {
+            cancelHoldToTalkArmTimer()
+            return
+        }
+
+        // Right Option key (`kVK_RightOption` = 61 / 0x3D) + IOKit `NX_DEVICERALTKEYMASK` (0x40)
+        let rightOptionKeyCode: UInt16 = 61
+        let rightOptionMask = NSEvent.ModifierFlags(rawValue: 0x0000_0040)
+        let flags = event.modifierFlags
+        let otherMods = flags.intersection([.command, .control, .shift])
+
+        // If another modifier is pressed while arming, cancel so shortcuts never trigger dictation.
+        if !otherMods.isEmpty {
+            cancelHoldToTalkArmTimer()
+            return
+        }
+
+        let isRightOptionEvent = (event.keyCode == rightOptionKeyCode)
+        let rightOptionDown = flags.contains(rightOptionMask)
+            || (isRightOptionEvent && flags.contains(.option) && !flags.contains(NSEvent.ModifierFlags(rawValue: 0x0000_0020)))
+
+        if isRightOptionEvent && rightOptionDown {
+            guard !rightOptionHeld else { return }
+            rightOptionHeld = true
+            cancelHoldToTalkArmTimer()
+            // 180ms hold debounce ensures quick Option taps & diacritics (e.g. Swedish ⌥+2 `@`) never trigger voice.
+            holdToTalkTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.holdToTalkTimer = nil
+                guard self.rightOptionHeld, self.state.voiceHoldToTalkEnabled, !self.inHarnessMode else { return }
+                self.beginHoldToTalkStreaming()
+            }
+            return
+        }
+
+        // Right Option released (or all Option keys released)
+        let releasedRightOption = (isRightOptionEvent && !rightOptionDown) || !flags.contains(.option)
+        if releasedRightOption {
+            rightOptionHeld = false
+            cancelHoldToTalkArmTimer()
+            if holdToTalkStreamingActive {
+                holdToTalkStreamingActive = false
+                if holdToTalkUsingFallbackRecorder {
+                    holdToTalkUsingFallbackRecorder = false
+                    if voiceRecorder.isRecording {
+                        toggleLegacyVoiceDictation()
+                    }
+                } else if realtimeVoice.mode == .streaming {
+                    realtimeVoice.stopAndCommit()
+                }
+            }
+        }
+    }
+
+    private func beginHoldToTalkStreaming() {
+        holdToTalkStreamingActive = true
+        if state.presentationMode == .osPlane && !state.isSummonedTarget {
+            voiceExpandedAmbientPill = true
+            state.ambientPointerHovering = true
+            state.syncAmbientPillSpring()
+            state.markDirty()
+            requestRender()
+        } else {
+            controller.setFocus(.composer)
+        }
+
+        if !startRealtimeVoiceStreaming(autoCommitOnSilence: false) {
+            holdToTalkUsingFallbackRecorder = true
+            toggleLegacyVoiceDictation()
+        }
+    }
+
+    @discardableResult
+    private func startRealtimeVoiceStreaming(autoCommitOnSilence: Bool) -> Bool {
+        guard realtimeVoice.isNativeSpeechAvailable else { return false }
+        return realtimeVoice.startStreaming(
+            vocabulary: buildVoiceContextVocabulary(),
+            autoCommitOnSilence: autoCommitOnSilence
+        )
+    }
+
+    private func handleRealtimeVoiceCommit(text: String, autoSendEligible: Bool) {
+        state.voiceLiveFinalText = ""
+        state.voiceLiveVolatileText = ""
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.isEmpty {
+            state.composerStatusNote = "No speech detected"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
+            requestRender()
+            return
+        }
+
+        if WakePhraseMatcher.isCancelPhrase(trimmed) {
+            state.composerStatusNote = "Cancelled"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
+            requestRender()
+            return
+        }
+
+        let existingTrimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldAutoSend = autoSendEligible
+            && state.voiceAutoSend
+            && existingTrimmed.isEmpty
+            && state.pendingRequests.isEmpty
+
+        if shouldAutoSend {
+            state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
+            submitComposer()
+            state.composerStatusNote = "Sent voice prompt"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.syncAmbientPillSpring()
+            state.markDirty()
+            requestRender()
+        } else {
+            let existing = state.composerText
+            if existing.isEmpty {
+                state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
+            } else if existing.hasSuffix(" ") || existing.hasSuffix("\n") {
+                state.composerEditor.setText(existing + trimmed, selectEnd: true, recordUndo: true)
+            } else {
+                state.composerEditor.setText(existing + " " + trimmed, selectEnd: true, recordUndo: true)
+            }
+            if state.presentationMode == .window || state.isSummonedTarget {
+                controller.setFocus(.composer)
+                resetCaretBlinkTimer()
+            }
+            state.composerStatusNote = "Transcribed voice"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.syncAmbientPillSpring()
+            state.markDirty()
+            requestRender()
+        }
+    }
+
     private func toggleVoiceDictation() {
+        if realtimeVoice.mode == .streaming {
+            realtimeVoice.stopAndCommit()
+            return
+        }
+        if voiceRecorder.isRecording {
+            toggleLegacyVoiceDictation()
+            return
+        }
+        if realtimeVoice.isNativeSpeechAvailable {
+            if state.presentationMode == .osPlane && !state.isSummonedTarget {
+                voiceExpandedAmbientPill = true
+                state.ambientPointerHovering = true
+                state.syncAmbientPillSpring()
+            }
+            if startRealtimeVoiceStreaming(autoCommitOnSilence: false) {
+                return
+            }
+        }
+        toggleLegacyVoiceDictation()
+    }
+
+    private func toggleLegacyVoiceDictation() {
         let apiClient = self.client
         let hint = state.activeSession?.title
         voiceRecorder.toggleRecording(
@@ -1903,6 +2254,25 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     private func handleEscapeAction() {
+        if realtimeVoice.mode == .streaming {
+            holdToTalkStreamingActive = false
+            realtimeVoice.cancelStreaming()
+            state.composerStatusNote = "Cancelled"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
+            requestRender()
+            return
+        }
+        if voiceRecorder.isRecording {
+            holdToTalkStreamingActive = false
+            holdToTalkUsingFallbackRecorder = false
+            voiceRecorder.cancel()
+            state.composerStatusNote = "Cancelled"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
+            requestRender()
+            return
+        }
         if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen ||
             renderer.commandPalette.isOpen || state.settingsOpen || renderer.selection.searchOpen {
             controller.setFocus(.none)

@@ -20,10 +20,46 @@ public enum WindowPresentationMode: String, CaseIterable, Codable, Equatable, Se
 public struct MetalAppPreferences: Codable, Equatable, Sendable {
     public var presentationMode: WindowPresentationMode
     public var ambientAutoTuck: Bool
+    public var wakeWordEnabled: Bool
+    public var wakePhrase: String
+    public var voiceAutoSend: Bool
+    public var voiceHoldToTalkEnabled: Bool
 
-    public init(presentationMode: WindowPresentationMode = .window, ambientAutoTuck: Bool = true) {
+    public init(
+        presentationMode: WindowPresentationMode = .window,
+        ambientAutoTuck: Bool = true,
+        wakeWordEnabled: Bool = false,
+        wakePhrase: String = "Hey Space",
+        voiceAutoSend: Bool = true,
+        voiceHoldToTalkEnabled: Bool = true
+    ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
+        self.wakeWordEnabled = wakeWordEnabled
+        self.wakePhrase = wakePhrase
+        self.voiceAutoSend = voiceAutoSend
+        self.voiceHoldToTalkEnabled = voiceHoldToTalkEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case presentationMode
+        case ambientAutoTuck
+        case wakeWordEnabled
+        case wakePhrase
+        case voiceAutoSend
+        case voiceHoldToTalkEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.presentationMode = try container.decodeIfPresent(WindowPresentationMode.self, forKey: .presentationMode) ?? .window
+        self.ambientAutoTuck = try container.decodeIfPresent(Bool.self, forKey: .ambientAutoTuck) ?? true
+        self.wakeWordEnabled = try container.decodeIfPresent(Bool.self, forKey: .wakeWordEnabled) ?? false
+        let decodedPhrase = try container.decodeIfPresent(String.self, forKey: .wakePhrase)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.wakePhrase = (decodedPhrase?.isEmpty == false) ? decodedPhrase! : "Hey Space"
+        self.voiceAutoSend = try container.decodeIfPresent(Bool.self, forKey: .voiceAutoSend) ?? true
+        self.voiceHoldToTalkEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceHoldToTalkEnabled) ?? true
     }
 
     public static var defaultFileURL: URL {
@@ -1001,6 +1037,14 @@ public final class WorkspaceState: @unchecked Sendable {
     // Voice, Settings, Expandable Tools, Modal Sheets, Attachments & Column Split Ratios
     public var voiceRecording: Bool = false
     public var voiceAudioLevel: Float = 0
+    public var voiceLiveFinalText: String = ""
+    public var voiceLiveVolatileText: String = ""
+    public var voiceListeningMode: VoiceListeningMode = .idle
+    public var wakeWordEnabled: Bool = false
+    public var wakePhrase: String = "Hey Space"
+    public var voiceAutoSend: Bool = true
+    public var voiceHoldToTalkEnabled: Bool = true
+    public var onVoicePreferencesChanged: (() -> Void)?
     public var settingsOpen: Bool = false
     public var newSessionSheet = NewSessionSheetState()
     public var pairHostSheet = PairHostSheetState()
@@ -1425,10 +1469,23 @@ public final class WorkspaceState: @unchecked Sendable {
         slotsSettled
     }
 
+    public var currentPreferences: MetalAppPreferences {
+        MetalAppPreferences(
+            presentationMode: presentationMode,
+            ambientAutoTuck: ambientAutoTuck,
+            wakeWordEnabled: wakeWordEnabled,
+            wakePhrase: wakePhrase,
+            voiceAutoSend: voiceAutoSend,
+            voiceHoldToTalkEnabled: voiceHoldToTalkEnabled
+        )
+    }
+
     /// Returns true if the compositor can safely enter true 0Hz idle suspension right now.
     public var canSuspendTo0Hz: Bool {
         if !allSpringsSettled { return false }
         if livePhase == "working" { return false }
+        // Keep 120Hz active for the live coral audio-reactive ring during active recording;
+        // `.standbyWake` runs off-GPU on the audio thread and intentionally allows 0Hz idle suspension.
         if voiceRecording { return false }
         if newSessionSheet.isOpen || pairHostSheet.isOpen { return false }
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {

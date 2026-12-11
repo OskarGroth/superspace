@@ -15,6 +15,9 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case customizeBackdropWithAgent
     case resetBackdropDefaults
     case setPermissionMode(String)
+    case setVoiceHoldToTalk(Bool)
+    case setVoiceWakePhrase(String?)
+    case setVoiceAutoSend(Bool)
     case openPairing
     case toggleSlot(CompanionSlotKind)
     case toggleFullscreen
@@ -262,7 +265,100 @@ public enum SettingsSurfaceView {
         drawHairline(at: cursorY)
         cursorY += 20
 
-        // MARK: 3. Backdrop (Style + Environment + Agent-Editable Artifact Controls)
+        // MARK: 3. Voice (Hold Right ⌥, Always-On Wake Phrase, Auto-send / Draft)
+        do {
+            let blockH: Float = 152
+            if scrollVP.isVisible(y: cursorY, height: blockH) {
+                let y = drawY(cursorY)
+                UIPrimitives.drawFieldLabel(
+                    ctx: ctx,
+                    text: "Voice",
+                    x: leftX,
+                    y: y,
+                    opacity: alpha,
+                    clipPx: slotClip
+                )
+
+                // Segmented control 1: Hold Right ⌥ to talk
+                let holdRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: ["Hold Right ⌥", "Off"],
+                    selectedIndex: state.voiceHoldToTalkEnabled ? 0 : 1,
+                    amberIndex: nil,
+                    x: leftX,
+                    y: y + 20,
+                    w: contentW,
+                    h: 30,
+                    clipPx: slotClip
+                )
+                if holdRects.count == 2 {
+                    appendHit(holdRects[0], action: .setVoiceHoldToTalk(true))
+                    appendHit(holdRects[1], action: .setVoiceHoldToTalk(false))
+                }
+
+                // Segmented control 2: Wake phrase
+                let wakeSelectedIdx: Int = {
+                    guard state.wakeWordEnabled else { return 0 }
+                    let norm = state.wakePhrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return (norm == "superspace" || norm == "super space") ? 2 : 1
+                }()
+                let wakeRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: ["Off", "Hey Space", "Superspace"],
+                    selectedIndex: wakeSelectedIdx,
+                    amberIndex: nil,
+                    x: leftX,
+                    y: y + 58,
+                    w: contentW,
+                    h: 30,
+                    clipPx: slotClip
+                )
+                if wakeRects.count == 3 {
+                    appendHit(wakeRects[0], action: .setVoiceWakePhrase(nil))
+                    appendHit(wakeRects[1], action: .setVoiceWakePhrase("Hey Space"))
+                    appendHit(wakeRects[2], action: .setVoiceWakePhrase("Superspace"))
+                }
+
+                // Segmented control 3: After speaking
+                let sendRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: ["Auto-send", "Draft"],
+                    selectedIndex: state.voiceAutoSend ? 0 : 1,
+                    amberIndex: nil,
+                    x: leftX,
+                    y: y + 96,
+                    w: contentW,
+                    h: 30,
+                    clipPx: slotClip
+                )
+                if sendRects.count == 2 {
+                    appendHit(sendRects[0], action: .setVoiceAutoSend(true))
+                    appendHit(sendRects[1], action: .setVoiceAutoSend(false))
+                }
+
+                ctx.drawLine(
+                    atlas.truncateSingleLine(
+                        text: "On-device Apple Neural Engine · Zero cloud audio",
+                        role: .regular,
+                        sizePt: 11.2,
+                        maxWidthPt: CGFloat(contentW)
+                    ),
+                    x: leftX,
+                    y: y + 134,
+                    role: .regular,
+                    sizePt: 11.2,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.86,
+                    clipPx: slotClip
+                )
+            }
+            cursorY += 164
+        }
+
+        drawHairline(at: cursorY)
+        cursorY += 20
+
+        // MARK: 4. Backdrop (Style + Environment + Agent-Editable Artifact Controls)
         do {
             // Keep `Contours` shader intact in code for artifact compatibility, but surface only `Void | Aurora` in UI.
             let styles: [BackdropStyle] = [.void, .aurora]

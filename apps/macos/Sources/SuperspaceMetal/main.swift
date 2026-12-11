@@ -122,6 +122,10 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
         if !isAutomatedHarness {
             let savedPrefs = MetalAppPreferences.load()
             wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
+            wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
+            wsState.wakePhrase = savedPrefs.wakePhrase
+            wsState.voiceAutoSend = savedPrefs.voiceAutoSend
+            wsState.voiceHoldToTalkEnabled = savedPrefs.voiceHoldToTalkEnabled
             if config.startInOSSpace || savedPrefs.presentationMode == .osPlane {
                 wsState.setPresentationMode(.osPlane, summoned: true, immediate: true)
             }
