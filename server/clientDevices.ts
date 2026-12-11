@@ -186,6 +186,12 @@ export class ClientDeviceRegistry {
     }
   }
 
+  /** Returns the most recently associated client device ID for `sessionId`, if any. */
+  deviceForSession(sessionId: string): string | undefined {
+    if (!sessionId) return undefined;
+    return this.sessionDevice.get(sessionId);
+  }
+
   listOnline(): ClientDeviceRecord[] {
     this.pruneExpired();
     return [...this.devices.values()].sort((a, b) => b.lastSeenAt - a.lastSeenAt);

@@ -205,6 +205,8 @@ export interface StreamState extends Omit<LiveState, 'settings'> {
   pendingTurnCount: number;
   /** Oskar stopped the current turn: its ending isn't a failure. */
   interrupted?: boolean;
+  lastTurnInterrupted?: boolean;
+  lastTurnStartedAt?: number;
   /** Claude Code's "always allow" suggestions for pending requests. */
   suggestions: Map<string, unknown[]>;
   /** Answers to Superspace's own control requests (mode, model, effort), by request id. */
@@ -540,6 +542,7 @@ export function reduce(s: StreamState, line: LogLine): void {
         active(s, line.t);
         // A new turn reads a message: what it says next is its reply, not the last turn's.
         s.reply = undefined;
+        s.lastTurnInterrupted = false;
         // Echoes come in order: this one, and anything sent before it, has been read.
         if (typeof m.uuid === 'string' && s.unconfirmed.has(m.uuid)) {
           for (const key of [...s.unconfirmed.keys()]) {
@@ -606,10 +609,12 @@ export function reduce(s: StreamState, line: LogLine): void {
       s.phase = 'idle';
       s.pendingTurnCount = Math.max(0, s.pendingTurnCount - 1);
       s.lastTurnAt = line.t;
+      s.lastTurnStartedAt = s.turnStartedAt;
       clearLiveTurn(s);
       // A turn Oskar stopped ends as error_during_execution: that's no failure.
       const stopped = s.interrupted && m.subtype === 'error_during_execution';
       s.interrupted = false;
+      s.lastTurnInterrupted = Boolean(stopped);
       if (stopped) {
         // Nothing to report.
       } else if (m.is_error || m.subtype !== 'success') {

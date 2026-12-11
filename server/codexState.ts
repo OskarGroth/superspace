@@ -381,6 +381,7 @@ export function codexReduce(s: StreamState, line: LogLine): void {
     case 'turn/started':
       active(s, line.t);
       s.reply = undefined;
+      s.lastTurnInterrupted = false;
       s.turnSeq++;
       // Mark any retained plan from a prior turn as unconfirmed until refreshed in this turn.
       if (s.checklist?.length) {
@@ -395,6 +396,7 @@ export function codexReduce(s: StreamState, line: LogLine): void {
       if (item.type === 'userMessage') {
         active(s, line.t);
         s.reply = undefined;
+      s.lastTurnInterrupted = false;
         // Echo confirmation via clientUserMessageId -> userMessage.clientId.
         const cid = typeof item.clientId === 'string' ? item.clientId : undefined;
         if (cid && s.unconfirmed.has(cid)) {
@@ -477,12 +479,14 @@ export function codexReduce(s: StreamState, line: LogLine): void {
     case 'turn/completed': {
       s.phase = 'idle';
       s.lastTurnAt = line.t;
+      s.lastTurnStartedAt = s.turnStartedAt;
       clearLiveTurn(s);
       const turn = p.turn ?? {};
       const status = String(turn.status ?? 'completed');
       const stopped = s.interrupted && (status === 'interrupted' || status === 'cancelled');
       s.interrupted = false;
-      if (stopped || status === 'interrupted') {
+      s.lastTurnInterrupted = Boolean(stopped || status === 'interrupted' || status === 'cancelled');
+      if (stopped || status === 'interrupted' || status === 'cancelled') {
         // User-requested stop: not an error.
       } else if (status === 'failed' || turn.error) {
         const msg = typeof turn.error?.message === 'string' ? turn.error.message : typeof turn.error === 'string' ? turn.error : 'Turn failed';

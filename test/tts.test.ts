@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { unlinkSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { sanitizeTextForSpeech, TtsBridge } from '../server/tts.ts';
+import { safeEncodeHeaderText, sanitizeTextForSpeech, TtsBridge } from '../server/tts.ts';
 
 describe('sanitizeTextForSpeech', () => {
   it('strips markdown syntax, fenced code blocks, tables, URLs, and long file paths while keeping calm prose', () => {
@@ -33,9 +33,9 @@ See https://example.com/docs for more details and inspect \`/Users/oskar/supersp
     expect(spoken).toContain('verified everything on your MBP');
   });
 
-  it('returns a calm fallback cue when the reply consists only of code or tables', () => {
+  it('returns a neutral non-misleading fallback cue when the reply consists only of code or tables', () => {
     const raw = '```ts\nconst x = 42;\n```';
-    expect(sanitizeTextForSpeech(raw)).toBe('Done — the details are on screen.');
+    expect(sanitizeTextForSpeech(raw)).toBe('The details are on screen.');
   });
 
   it('caps automatic spoken replies cleanly to maxSentences and preserves decimal numbers', () => {
@@ -96,10 +96,16 @@ describe('TtsBridge HTTP streaming', () => {
       const resp = await fetch(`http://127.0.0.1:${port}/api/tts/stream`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: 'Hello from Jarvis.', voice: 'jarvis', sanitize: true }),
+        body: JSON.stringify({
+          text: `${'```ts\n' + 'x'.repeat(3000) + '\n```\n'}Hello from Jarvis. This manual speak reply has more than three words and arrives cleanly even when the raw markdown exceeded 2400 characters.`,
+          voice: 'jarvis',
+          sanitize: true,
+          summaryMode: false,
+        }),
       });
       expect(resp.status).toBe(200);
       expect(resp.headers.get('x-superspace-tts-sample-rate')).toBe('24000');
+      expect(decodeURIComponent(resp.headers.get('x-superspace-tts-spoken') ?? '')).toContain('Hello from Jarvis.');
       const bytes = Buffer.from(await resp.arrayBuffer());
       expect(bytes.length).toBe(pcmPayload.length);
       expect(bytes.equals(pcmPayload)).toBe(true);
@@ -113,5 +119,14 @@ describe('TtsBridge HTTP streaming', () => {
         // ignore
       }
     }
+  });
+
+  it('safeEncodeHeaderText never throws URIError when truncation hits a surrogate-pair emoji or lone surrogate', () => {
+    const boundaryText = 'a'.repeat(599) + '🚀🔥✨' + ' tail';
+    const encoded = safeEncodeHeaderText(boundaryText, 600);
+    expect(decodeURIComponent(encoded)).toBe('a'.repeat(599) + '🚀');
+
+    const loneSurrogate = 'ok \uD83D end';
+    expect(() => safeEncodeHeaderText(loneSurrogate, 600)).not.toThrow();
   });
 });

@@ -10,9 +10,39 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_TTS_TEXT_CHARS = 2400;
+export const MAX_RAW_TTS_INPUT_CHARS = 65_536;
 const MAX_CONCURRENT_TTS = 2;
 const DEFAULT_SAMPLE_RATE = 24_000;
 const ALLOWED_VOICES = new Set(['jarvis', 'alba', 'marius', 'javert', 'jean']);
+
+/**
+ * Truncates text on Unicode code-point boundaries (never splitting a UTF-16 surrogate pair)
+ * and strips lone surrogates before percent-encoding for HTTP response headers.
+ */
+export function safeEncodeHeaderText(raw: string, maxCodePoints = 600): string {
+  // Strip/replace lone UTF-16 surrogates and truncate strictly on Unicode scalar boundaries
+  // so `encodeURIComponent` never throws URIError even at an emoji boundary.
+  let out = '';
+  let count = 0;
+  for (let i = 0; i < raw.length && count < maxCodePoints; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += raw[i] + raw[i + 1];
+        i++;
+      } else {
+        out += '\uFFFD';
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\uFFFD';
+    } else {
+      out += raw[i];
+    }
+    count++;
+  }
+  return encodeURIComponent(out);
+}
 
 export interface SanitizeSpeechOptions {
   /** Cap automatic voice replies to a concise spoken verdict (default true). */
@@ -117,7 +147,7 @@ export function sanitizeTextForSpeech(raw: string, opts?: SanitizeSpeechOptions)
     .trim();
 
   if (!joined) {
-    return 'Done — the details are on screen.';
+    return 'The details are on screen.';
   }
 
   // 10. Split into sentences and cap cleanly for natural voice-back length
@@ -256,18 +286,14 @@ export class TtsBridge {
   }
 
   async streamSynthesize(
-    body: { text?: unknown; voice?: unknown; language?: unknown; sanitize?: unknown; maxSentences?: unknown },
+    body: { text?: unknown; voice?: unknown; language?: unknown; sanitize?: unknown; summaryMode?: unknown; maxSentences?: unknown },
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    if (this.activeStreams >= MAX_CONCURRENT_TTS) {
-      throw new TtsError(429, 'Voice synthesis is busy; try again in a moment.');
-    }
-
     const rawText = typeof body.text === 'string' ? body.text.trim() : '';
     if (!rawText) throw new TtsError(400, 'Provide text to synthesize.');
-    if (rawText.length > MAX_TTS_TEXT_CHARS) {
-      throw new TtsError(400, `Text exceeds ${MAX_TTS_TEXT_CHARS} characters.`);
+    if (rawText.length > MAX_RAW_TTS_INPUT_CHARS) {
+      throw new TtsError(400, `Raw text exceeds ${MAX_RAW_TTS_INPUT_CHARS} characters.`);
     }
 
     const shouldSanitize = body.sanitize !== false;
@@ -275,14 +301,18 @@ export class TtsBridge {
       typeof body.maxSentences === 'number' && Number.isFinite(body.maxSentences)
         ? Math.max(1, Math.min(12, Math.floor(body.maxSentences)))
         : undefined;
-    const spokenText = shouldSanitize
-      ? sanitizeTextForSpeech(rawText, { summaryMode: maxSentences !== undefined || true, maxSentences })
+    const summaryMode = body.summaryMode === true;
+    let spokenText = shouldSanitize
+      ? sanitizeTextForSpeech(rawText, { summaryMode, maxSentences })
       : rawText;
 
     if (!spokenText) {
       res.writeHead(204);
       res.end();
       return;
+    }
+    if (spokenText.length > MAX_TTS_TEXT_CHARS) {
+      spokenText = spokenText.slice(0, MAX_TTS_TEXT_CHARS).replace(/\s+\S*$/, '').trim();
     }
 
     const rawVoice = typeof body.voice === 'string' ? body.voice.trim().toLowerCase() : 'jarvis';
@@ -292,26 +322,33 @@ export class TtsBridge {
         ? body.language.trim().toLowerCase()
         : 'auto';
 
-    const ok = await this.ensureRunning();
-    if (!ok) {
-      throw new TtsError(503, 'Superspace native MLX TTS helper is not installed or failed to start on this host.');
+    // Reserve concurrency slot synchronously BEFORE any `await` so simultaneous requests cannot race past MAX_CONCURRENT_TTS.
+    if (this.activeStreams >= MAX_CONCURRENT_TTS) {
+      throw new TtsError(429, 'Voice synthesis is busy; try again in a moment.');
     }
-
-    // Wait briefly if model is still finishing initial warmup (~1-5s right after host boot)
-    for (let i = 0; i < 40; i++) {
-      if (res.destroyed) return;
-      const h = await this.probeHealth(500);
-      if (h?.status === 'ready') break;
-      if (h?.status === 'error') {
-        throw new TtsError(503, h.lastError ?? 'TTS helper failed to initialize Pocket-TTS.');
-      }
-      await new Promise((r) => setTimeout(r, 250));
-    }
-
     this.activeStreams++;
-    const payload = JSON.stringify({ text: spokenText, voice, language });
 
     try {
+      const ok = await this.ensureRunning();
+      if (!ok) {
+        throw new TtsError(503, 'Superspace native MLX TTS helper is not installed or failed to start on this host.');
+      }
+
+      // Wait briefly if model is still finishing initial warmup (~1-5s right after host boot)
+      for (let i = 0; i < 40; i++) {
+        if (res.destroyed) return;
+        const h = await this.probeHealth(500);
+        if (h?.status === 'ready') break;
+        if (h?.status === 'error') {
+          throw new TtsError(503, h.lastError ?? 'TTS helper failed to initialize Pocket-TTS.');
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+
+      if (res.destroyed) return;
+      const payload = JSON.stringify({ text: spokenText, voice, language });
+      const spokenHeader = safeEncodeHeaderText(spokenText, 600);
+
       await new Promise<void>((resolve, reject) => {
         let settled = false;
         const done = (err?: Error) => {
@@ -349,6 +386,7 @@ export class TtsBridge {
               'cache-control': 'no-store',
               'x-superspace-tts-sample-rate': sr,
               'x-superspace-tts-voice': voice,
+              'x-superspace-tts-spoken': spokenHeader,
             });
             res.flushHeaders?.();
 

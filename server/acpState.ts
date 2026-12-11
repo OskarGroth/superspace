@@ -293,6 +293,7 @@ export function acpReduce(s: StreamState, line: LogLine): void {
   if (m.type === 'acp_turn_ack') {
     active(s, line.t);
     s.reply = undefined;
+    s.lastTurnInterrupted = false;
     s.turnSeq++;
     if (s.checklist?.length) {
       s.checklistMeta = { ...(s.checklistMeta ?? { source: 'antigravity' }), source: 'antigravity', stale: true };
@@ -329,6 +330,7 @@ export function acpReduce(s: StreamState, line: LogLine): void {
   if (m.type === 'acp_turn_done') {
     s.phase = 'idle';
     s.lastTurnAt = line.t;
+    s.lastTurnStartedAt = s.turnStartedAt;
     clearLiveTurn(s);
     const cid = typeof m.clientUserMessageId === 'string' ? m.clientUserMessageId : undefined;
     if (cid && s.unconfirmed.has(cid)) {
@@ -341,7 +343,8 @@ export function acpReduce(s: StreamState, line: LogLine): void {
     const stopReason = String(m.stopReason ?? 'end_turn');
     const stopped = s.interrupted && (stopReason === 'cancelled' || stopReason === 'interrupted');
     s.interrupted = false;
-    if (stopped || stopReason === 'cancelled') {
+    s.lastTurnInterrupted = Boolean(stopped || stopReason === 'cancelled' || stopReason === 'interrupted');
+    if (stopped || stopReason === 'cancelled' || stopReason === 'interrupted') {
       // User-requested stop: not an error.
     } else if (m.error) {
       const errMsg = String(m.error).slice(0, 300);

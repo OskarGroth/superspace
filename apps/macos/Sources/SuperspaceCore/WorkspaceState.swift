@@ -1078,6 +1078,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var sessions: [SessionItem] = []
     public var activeSessionId: String? = nil
     public var activeSessionCwd: String? = nil
+    public var activeSessionDeviceId: String? = nil
     public var currentStreamId: String? = nil
     public var earlierCursor: String? = nil
     public var loadingEarlier: Bool = false

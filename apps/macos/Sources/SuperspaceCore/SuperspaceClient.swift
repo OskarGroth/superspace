@@ -106,6 +106,7 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         case createdAt
         case preSendServerEntryIds
         case postConfirmed
+        case voicePrompt
     }
 
     public var id: String { clientId }
@@ -117,6 +118,7 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
     public let createdAt: Date
     public var preSendServerEntryIds: Set<String>
     public var postConfirmed: Bool
+    public let voicePrompt: Bool
 
     public init(
         clientId: String,
@@ -126,7 +128,8 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         status: DeliveryStatus = .sending,
         createdAt: Date = Date(),
         preSendServerEntryIds: Set<String> = [],
-        postConfirmed: Bool = false
+        postConfirmed: Bool = false,
+        voicePrompt: Bool = false
     ) {
         self.clientId = clientId
         self.sessionId = sessionId
@@ -136,6 +139,7 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         self.createdAt = createdAt
         self.preSendServerEntryIds = preSendServerEntryIds
         self.postConfirmed = postConfirmed
+        self.voicePrompt = voicePrompt
     }
 
     public init(from decoder: Decoder) throws {
@@ -149,6 +153,7 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.preSendServerEntryIds = try c.decodeIfPresent(Set<String>.self, forKey: .preSendServerEntryIds) ?? []
         self.postConfirmed = try c.decodeIfPresent(Bool.self, forKey: .postConfirmed) ?? false
+        self.voicePrompt = try c.decodeIfPresent(Bool.self, forKey: .voicePrompt) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -161,6 +166,7 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(preSendServerEntryIds, forKey: .preSendServerEntryIds)
         try c.encode(postConfirmed, forKey: .postConfirmed)
+        try c.encode(voicePrompt, forKey: .voicePrompt)
     }
 
     public var optimisticDisplayText: String {
@@ -234,6 +240,47 @@ public struct ClientActionEvent: Equatable, Sendable {
     }
 }
 
+/// Host-committed agent-authored spoken brief for a completed turn (pure presentation data).
+public struct VoiceBriefEvent: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let sessionId: String
+    public let turnKey: String
+    public let text: String
+    public let voiceRequested: Bool
+    public let targetDeviceId: String?
+    public let inputClientId: String?
+    public let replyDigest: String?
+    public let turnStartedAt: Double
+    public let turnAt: Double
+    public let createdAt: Double
+
+    public init(
+        id: String,
+        sessionId: String,
+        turnKey: String,
+        text: String,
+        voiceRequested: Bool,
+        targetDeviceId: String? = nil,
+        inputClientId: String? = nil,
+        replyDigest: String? = nil,
+        turnStartedAt: Double = 0,
+        turnAt: Double = 0,
+        createdAt: Double = 0
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.turnKey = turnKey
+        self.text = text
+        self.voiceRequested = voiceRequested
+        self.targetDeviceId = targetDeviceId
+        self.inputClientId = inputClientId
+        self.replyDigest = replyDigest
+        self.turnStartedAt = turnStartedAt
+        self.turnAt = turnAt
+        self.createdAt = createdAt
+    }
+}
+
 /// Strictly local-first HTTP + SSE client for Superspace's host API.
 /// Enforces AGENTS.md hard limits:
 /// - Connects ONLY to `http://localhost:*`, `http://127.0.0.1:*`, or `https://*.ts.net`.
@@ -268,6 +315,12 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Optional hook called on the main queue when the host relays a `client_action` event (e.g. `present_app`).
     public var onClientAction: ((ClientActionEvent) -> Void)?
 
+    /// Optional hook called on the main queue when the host commits a turn-bound `voice_brief` on clean turn completion.
+    public var onVoiceBrief: ((VoiceBriefEvent) -> Void)?
+
+    /// Optional hook called on the main queue when a session's `live` SSE state updates (`isBaseline == true` on initial connect/reconnect).
+    public var onLiveStateUpdated: ((_ sessionId: String, _ isBaseline: Bool) -> Void)?
+
     /// Stable client device ID advertised via `X-Superspace-Device-Id` on prompts and heartbeats.
     public var clientDeviceId: String? {
         get {
@@ -295,6 +348,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var _firstSessionId: String?
     private var _allowDemoFallback: Bool = false
     private var _endedRequestIds: Set<String> = []
+    private var _needsLiveBaselineForSession: String? = nil
     private var sessionSelectionGen: UInt64 = 0
     private var outboxBySession: [String: [OutboxMessage]] = [:]
     private var confirmedServerEntryIdsBySession: [String: Set<String>] = [:]
@@ -987,6 +1041,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.activeSessionId = sessionId
         let matchedCwd = s.sessions.first(where: { $0.id == sessionId })?.cwd
         s.activeSessionCwd = (matchedCwd?.isEmpty == false) ? matchedCwd : nil
+        s.activeSessionDeviceId = nil
         s.currentStreamId = nil
         s.earlierCursor = nil
         s.loadingEarlier = false
@@ -1040,7 +1095,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     @discardableResult
-    public func sendMessage(text: String, attachments: [PendingAttachment] = []) -> Bool {
+    public func sendMessage(text: String, attachments: [PendingAttachment] = [], voicePrompt: Bool = false) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
@@ -1153,7 +1208,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             status: .sending,
             createdAt: Date(),
             preSendServerEntryIds: preSendIds,
-            postConfirmed: false
+            postConfirmed: false,
+            voicePrompt: voicePrompt
         )
         outboxBySession[sid, default: []].append(outboxMessage)
         shouldPersistToDisk = !_allowDemoFallback
@@ -1288,6 +1344,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             "text": message.text,
             "clientId": message.clientId
         ]
+        if message.voicePrompt {
+            body["voicePrompt"] = true
+        }
         if !message.attachments.isEmpty {
             body["attachments"] = message.attachments.map { $0.apiPayload }
         }
@@ -2282,6 +2341,7 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private final class TTSStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private let allowedOrigin: String
+        private let onSpokenText: (@Sendable (String) -> Void)?
         private let onPCMChunk: @Sendable (Data, Int) -> Void
         private let onComplete: @Sendable (Error?) -> Void
         private let lock = NSLock()
@@ -2292,10 +2352,12 @@ public final class SuperspaceClient: @unchecked Sendable {
 
         init(
             allowedOrigin: String,
+            onSpokenText: (@Sendable (String) -> Void)?,
             onPCMChunk: @escaping @Sendable (Data, Int) -> Void,
             onComplete: @escaping @Sendable (Error?) -> Void
         ) {
             self.allowedOrigin = allowedOrigin
+            self.onSpokenText = onSpokenText
             self.onPCMChunk = onPCMChunk
             self.onComplete = onComplete
         }
@@ -2325,6 +2387,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
+            var resolvedSpoken: String? = nil
             if let http = response as? HTTPURLResponse {
                 lock.lock()
                 statusCode = http.statusCode
@@ -2332,7 +2395,14 @@ public final class SuperspaceClient: @unchecked Sendable {
                    let parsed = Int(srHeader), parsed >= 8000, parsed <= 96000 {
                     sampleRate = parsed
                 }
+                if let rawSpoken = http.value(forHTTPHeaderField: "X-Superspace-TTS-Spoken"),
+                   let decoded = rawSpoken.removingPercentEncoding, !decoded.isEmpty {
+                    resolvedSpoken = decoded
+                }
                 lock.unlock()
+            }
+            if let resolvedSpoken {
+                onSpokenText?(resolvedSpoken)
             }
             completionHandler(.allow)
         }
@@ -2391,7 +2461,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         voice: VoiceReplyPersona = .jarvis,
         language: String = "auto",
         sanitize: Bool = true,
+        summaryMode: Bool = false,
         maxSentences: Int? = nil,
+        onSpokenText: (@Sendable (String) -> Void)? = nil,
         onPCMChunk: @escaping @Sendable (Data, Int) -> Void,
         onComplete: @escaping @Sendable (Error?) -> Void
     ) -> TTSStreamHandle {
@@ -2412,7 +2484,8 @@ public final class SuperspaceClient: @unchecked Sendable {
                 "text": text,
                 "voice": voice.rawValue,
                 "language": language,
-                "sanitize": sanitize
+                "sanitize": sanitize,
+                "summaryMode": summaryMode
             ]
             if let maxSentences {
                 body["maxSentences"] = maxSentences
@@ -2423,6 +2496,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             cfg.timeoutIntervalForResource = 120
             let delegate = TTSStreamDelegate(
                 allowedOrigin: self.originString,
+                onSpokenText: onSpokenText,
                 onPCMChunk: onPCMChunk,
                 onComplete: onComplete
             )
@@ -2432,6 +2506,28 @@ public final class SuperspaceClient: @unchecked Sendable {
             task.resume()
         }
         return handle
+    }
+
+    /// Fetches durable saved turn briefs for a session (newest first) for manual replay without auto-speaking.
+    public func fetchSessionBriefs(sessionId: String) async -> [VoiceBriefEvent] {
+        if self.verifiedSecret == nil {
+            await self.verifyPairingSecret()
+        }
+        guard let encodedId = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encodedId)/briefs", relativeTo: self.baseURL) else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        applyAuthHeaders(to: &req)
+        guard let (data, resp) = try? await self.session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["briefs"] as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap(Self.parseVoiceBriefDict)
     }
 
     // MARK: - Authenticated Request & Status Helpers
@@ -3575,7 +3671,139 @@ public final class SuperspaceClient: @unchecked Sendable {
                     self?.onClientAction?(ev)
                 }
             }
+        } else if name == "voice_brief" {
+            if let ev = Self.parseVoiceBriefEvent(data) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onVoiceBrief?(ev)
+                }
+            }
         }
+    }
+
+    /// Parses a host `event: voice_brief` SSE JSON payload cleanly.
+    public static func parseVoiceBriefEvent(_ data: Data) -> VoiceBriefEvent? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let dict = (obj["brief"] as? [String: Any]) ?? obj
+        return parseVoiceBriefDict(dict)
+    }
+
+    /// Deterministic 16-hex-char SHA-256 digest matching `server/briefs.ts#computeReplyDigest`:
+    /// trims ASCII whitespace (`[ \t\r\n]`), caps raw UTF-16 code units at MAX_REPLY (30,000) with lone-surrogate replacement,
+    /// and collapses ASCII whitespace runs identically to Node bit-for-bit (including U+FEFF preservation).
+    public static func replyDigest(for text: String) -> String {
+        let asciiWS = CharacterSet(charactersIn: " \t\r\n")
+        let trimmed = text.trimmingCharacters(in: asciiWS)
+        guard !trimmed.isEmpty else { return "" }
+        let raw30k = String(decoding: Array(trimmed.utf16.prefix(30_000)), as: UTF16.self)
+        var collapsed = ""
+        collapsed.reserveCapacity(raw30k.count)
+        var inWS = false
+        for scalar in raw30k.unicodeScalars {
+            if scalar == " " || scalar == "\t" || scalar == "\r" || scalar == "\n" {
+                if !collapsed.isEmpty && !inWS {
+                    collapsed.append(" ")
+                    inWS = true
+                }
+            } else {
+                collapsed.unicodeScalars.append(scalar)
+                inWS = false
+            }
+        }
+        if collapsed.hasSuffix(" ") {
+            collapsed.removeLast()
+        }
+        guard !collapsed.isEmpty else { return "" }
+        let digest = SHA256.hash(data: Data(collapsed.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Parses an ISO-8601 transcript entry timestamp into epoch milliseconds (or `nil`).
+    private static func parseEntryTimestampMs(_ ts: String?) -> Double? {
+        guard let ts, !ts.isEmpty else { return nil }
+        let f1 = ISO8601DateFormatter()
+        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f1.date(from: ts) { return d.timeIntervalSince1970 * 1000.0 }
+        let f2 = ISO8601DateFormatter()
+        f2.formatOptions = [.withInternetDateTime]
+        if let d = f2.date(from: ts) { return d.timeIntervalSince1970 * 1000.0 }
+        return nil
+    }
+
+    /// Performs strict 1-to-1 turn-interval matching between `entries` and `briefs`.
+    /// Requires BOTH matching full-reply `replyDigest` AND an entry timestamp strictly within
+    /// the brief's authoritative `[turnStartedAt, turnAt]` interval (with zero cross-turn overlap),
+    /// preventing duplicate short replies (e.g. consecutive `"Done."` turns) from ever cross-binding.
+    public static func matchBrief(
+        forEntryId entryId: String,
+        in entries: [ChatEntry],
+        briefs: [VoiceBriefEvent]
+    ) -> VoiceBriefEvent? {
+        guard !briefs.isEmpty else { return nil }
+        let assistants = entries.filter { $0.kind == "assistant" }
+        guard !assistants.isEmpty else { return nil }
+
+        struct AssistantInfo {
+            let id: String
+            let digest: String
+            let tsMs: Double?
+        }
+        let infos: [AssistantInfo] = assistants.map {
+            AssistantInfo(id: $0.id, digest: Self.replyDigest(for: $0.text), tsMs: Self.parseEntryTimestampMs($0.ts))
+        }
+
+        var assignedEntryIds = Set<String>()
+        var entryToBrief: [String: VoiceBriefEvent] = [:]
+
+        for brief in briefs.sorted(by: { ($0.turnAt > 0 ? $0.turnAt : $0.createdAt) < ($1.turnAt > 0 ? $1.turnAt : $1.createdAt) }) {
+            guard let digest = brief.replyDigest, !digest.isEmpty else { continue }
+            let endMs = brief.turnAt > 0 ? brief.turnAt : brief.createdAt
+            // Require authoritative non-overlapping [turnStartedAt, turnAt] interval so Brief B can NEVER match Entry A logged before B started.
+            guard brief.turnStartedAt > 0, endMs >= brief.turnStartedAt else { continue }
+            let startMs = brief.turnStartedAt
+
+            var bestIdx: Int? = nil
+            var bestDelta: Double = .greatestFiniteMagnitude
+            for (idx, info) in infos.enumerated() {
+                guard !assignedEntryIds.contains(info.id), info.digest == digest else { continue }
+                guard let entryMs = info.tsMs else { continue }
+                if entryMs >= startMs && entryMs <= endMs {
+                    let delta = abs(endMs - entryMs)
+                    if delta < bestDelta {
+                        bestDelta = delta
+                        bestIdx = idx
+                    }
+                }
+            }
+            if let idx = bestIdx {
+                let matchedId = infos[idx].id
+                assignedEntryIds.insert(matchedId)
+                entryToBrief[matchedId] = brief
+            }
+        }
+        return entryToBrief[entryId]
+    }
+
+    private static func parseVoiceBriefDict(_ dict: [String: Any]) -> VoiceBriefEvent? {
+        guard let id = dict["id"] as? String, !id.isEmpty,
+              let sessionId = dict["sessionId"] as? String, !sessionId.isEmpty,
+              let text = dict["text"] as? String, !text.isEmpty else {
+            return nil
+        }
+        return VoiceBriefEvent(
+            id: id,
+            sessionId: sessionId,
+            turnKey: (dict["turnKey"] as? String) ?? "",
+            text: text,
+            voiceRequested: (dict["voiceRequested"] as? Bool) ?? false,
+            targetDeviceId: dict["targetDeviceId"] as? String,
+            inputClientId: dict["inputClientId"] as? String,
+            replyDigest: dict["replyDigest"] as? String,
+            turnStartedAt: (dict["turnStartedAt"] as? Double) ?? 0,
+            turnAt: (dict["turnAt"] as? Double) ?? 0,
+            createdAt: (dict["createdAt"] as? Double) ?? 0
+        )
     }
 
     /// Parses a host `event: client_action` SSE JSON payload cleanly.
@@ -3628,6 +3856,13 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private func runConversationStreamLoop(sessionId: String, generation: UInt64) async {
         while !Task.isCancelled && self.isCurrentSelection(generation: generation) {
+            // Arm baseline protection immediately on every connect/reconnect attempt (before receiving any SSE event).
+            stateLock.withLock {
+                if _activeSessionId == sessionId {
+                    _needsLiveBaselineForSession = sessionId
+                }
+            }
+
             guard let encodedId = Self.encodePathSegment(sessionId),
                   let url = URL(string: "/api/sessions/\(encodedId)/stream", relativeTo: baseURL) else { return }
 
@@ -3691,6 +3926,11 @@ public final class SuperspaceClient: @unchecked Sendable {
                 let cid = (raw["clientId"] as? String) ?? (raw["cid"] as? String)
                 return ParsedServerEntry(entry: entry, clientId: cid)
             }
+            stateLock.lock()
+            if _activeSessionId == sessionId {
+                _needsLiveBaselineForSession = sessionId
+            }
+            stateLock.unlock()
             DispatchQueue.main.async { [weak self] in
                 self?.applyTranscriptSnapshot(
                     sessionId: sessionId,
@@ -3766,12 +4006,19 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return t.isEmpty ? nil : t
             }
             let agentNote = (live?["agentNote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let activeDeviceId = (live?["activeDeviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let settingsObj = live?["settings"] as? [String: Any]
             let permissionMode = (live?["permissionMode"] as? String) ?? (settingsObj?["permissionMode"] as? String)
+            let serverBaseline = (obj["baseline"] as? Bool) ?? false
 
+            var isBaseline = serverBaseline
             stateLock.lock()
             if _activeSessionId == sessionId {
                 _endedRequestIds = Set(pendingModels.filter(\.ended).map(\.requestId))
+                if _needsLiveBaselineForSession == sessionId {
+                    isBaseline = true
+                    _needsLiveBaselineForSession = nil
+                }
             }
             stateLock.unlock()
 
@@ -3788,6 +4035,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.liveActiveTools = activeToolModels
                 s.liveQueuedMessages = queued
                 s.liveAgentNote = (agentNote?.isEmpty == false) ? agentNote : nil
+                s.activeSessionDeviceId = (activeDeviceId?.isEmpty == false) ? activeDeviceId : nil
                 if phase != "working" {
                     s.liveThoughtExpanded = false
                 }
@@ -3802,6 +4050,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.questionDraftAnswers = s.questionDraftAnswers.filter { activeReqIds.contains($0.key) }
                 s.markDirty()
                 self.onAttentionChanged?()
+                self.onLiveStateUpdated?(sessionId, isBaseline)
 
                 if wasWorking && phase != "working" {
                     self.fetchChanges(sessionId: sessionId)

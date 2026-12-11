@@ -1035,6 +1035,9 @@ export class Driver extends EventEmitter {
       const built = backendOf(d.meta.backend).buildAnswer(latestPending, latestStale, answer, d.state, requestId);
       if ('error' in built) throw new DriveError(400, built.error);
       const response = built.response;
+      if (answer.behavior === 'deny' && answer.cancel === true) {
+        this.emit('turn-interrupted', id);
+      }
       await this.command(d, { op: 'answer', by, requestId, response }, info);
       const logged = await this.untilLogged(d, () => d.state.answered.has(requestId));
       const confirmed = logged && d.state.matchedAnswers.has(requestId);
@@ -1092,12 +1095,14 @@ export class Driver extends EventEmitter {
 
   async interrupt(id: string, by?: string): Promise<void> {
     const d = this.need(id);
+    this.emit('turn-interrupted', id);
     await this.command(d, { op: 'control', by, requestId: `interrupt-${randomUUID()}`, request: { subtype: 'interrupt' } });
   }
 
   /** Ends the session's process: closes its input, then SIGTERM, then SIGKILL. */
   async stop(id: string, by?: string): Promise<void> {
     const d = this.need(id);
+    this.emit('turn-interrupted', id);
     if (!(await this.runnerUp(d))) return;
     await this.note(d, by, { stop: true });
     await this.command(d, { op: 'stop' }).catch(() => {});
@@ -1359,6 +1364,17 @@ export class Driver extends EventEmitter {
     if (d.state.phase !== 'exited') this.watch(d);
     // From here on, what changes is news for the host log (replaying the past isn't).
     d.noted = { phase: d.state.phase, error: d.state.error };
+    // Reconcile persisted turn-brief drafts against the replayed runner state after host restart.
+    this.emit('session-reconciled', d.meta.id, {
+      phase: d.state.phase,
+      error: d.state.error,
+      pendingCount: d.state.pending.length,
+      lastTurnAt: d.state.lastTurnAt,
+      turnStartedAt: d.state.turnStartedAt,
+      lastTurnStartedAt: d.state.lastTurnStartedAt,
+      reply: d.state.reply,
+      interrupted: d.state.lastTurnInterrupted === true,
+    });
     // If a live detached runner completed a turn while the host was offline/restarting, capture
     // its checkpoint (deduplicated if unchanged) and release any waiting checkpoint barrier.
     const awaitingClaudeWorktree = !!(d.meta.backend === 'claude' && d.meta.worktree && d.meta.origin && d.meta.cwd === d.meta.origin);
@@ -1464,13 +1480,7 @@ export class Driver extends EventEmitter {
         if (!line) continue;
         try {
           const parsed = JSON.parse(line);
-          const prevPhase = d.state.phase;
-          backend.reduce(d.state, parsed);
-          // Capture completed-turn checkpoints synchronously on every turn-end record (even when
-          // another turn is queued in the runner) and release the runner's checkpoint barrier once done.
-          if (d.noted && (backend.isTurnEnd(parsed) || (prevPhase === 'working' && d.state.phase === 'idle'))) {
-            this.enqueueTurnCheckpoint(d);
-          }
+          this.applyLogLine(d, backend, parsed);
         } catch {
           // Skip a corrupt line.
         }
@@ -1541,6 +1551,43 @@ export class Driver extends EventEmitter {
     }
   }
 
+  /** Reduces one log record and emits synchronous turn lifecycle & checkpoint hooks across both active and rotated logs. */
+  private applyLogLine(d: Driven, backend: ReturnType<typeof backendOf>, parsed: LogLine): void {
+    const prevPhase = d.state.phase;
+    const prevTurnStartedAt = d.state.turnStartedAt;
+    const prevPendingSize = d.state.pending.length;
+    backend.reduce(d.state, parsed);
+    if (
+      d.noted &&
+      d.state.phase === 'working' &&
+      (prevPhase !== 'working' || d.state.turnStartedAt !== prevTurnStartedAt)
+    ) {
+      this.emit('turn-started', d.meta.id, {
+        turnStartedAt: d.state.turnStartedAt,
+      });
+    }
+    const turnEnded =
+      backend.isTurnEnd(parsed) ||
+      (prevPhase === 'working' && d.state.phase !== 'working') ||
+      (prevPhase !== 'exited' && d.state.phase === 'exited') ||
+      (prevPendingSize > 0 && d.state.pending.length === 0 && d.state.phase === 'idle');
+    if (d.noted && turnEnded) {
+      this.emit('turn-ended', d.meta.id, {
+        phase: d.state.phase,
+        error: d.state.error,
+        pendingCount: d.state.pending.length,
+        lastTurnAt: d.state.lastTurnAt,
+        turnStartedAt: d.state.turnStartedAt,
+        lastTurnStartedAt: d.state.lastTurnStartedAt,
+        reply: d.state.reply,
+        interrupted: d.state.lastTurnInterrupted === true,
+      });
+    }
+    if (d.noted && (backend.isTurnEnd(parsed) || (prevPhase === 'working' && d.state.phase === 'idle'))) {
+      this.enqueueTurnCheckpoint(d);
+    }
+  }
+
   /** Applies the complete lines of `path` from `offset` to its end. */
   private async readFrom(d: Driven, path: string, offset: number): Promise<void> {
     try {
@@ -1555,11 +1602,7 @@ export class Driver extends EventEmitter {
           if (!line) continue;
           try {
             const parsed = JSON.parse(line);
-            const prevPhase = d.state.phase;
-            backend.reduce(d.state, parsed);
-            if (d.noted && (backend.isTurnEnd(parsed) || (prevPhase === 'working' && d.state.phase === 'idle'))) {
-              this.enqueueTurnCheckpoint(d);
-            }
+            this.applyLogLine(d, backend, parsed);
           } catch {
             // Skip a corrupt line.
           }

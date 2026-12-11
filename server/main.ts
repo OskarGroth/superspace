@@ -33,6 +33,7 @@ import { PushManager } from './push.ts';
 import { PairingManager } from './pairing.ts';
 import { getTranscribeStatus, MAX_AUDIO_BYTES, TranscribeError, transcribeAudio } from './transcribe.ts';
 import { TtsBridge, TtsError } from './tts.ts';
+import { BriefStore } from './briefs.ts';
 import { Archive } from './archive.ts';
 import { listDelta } from './listDelta.ts';
 import { Db, MigrationError, clearStopped, recordStopped } from './db.ts';
@@ -275,6 +276,15 @@ const clientDevices = new ClientDeviceRegistry({
 const tts = new TtsBridge({ stateDir: STATE_DIR });
 if (process.env.SUPERSPACE_DISABLE_TTS !== '1') tts.warmStart();
 
+// Durable turn-linked agent-authored spoken briefs (pure presentation data; host-owned lifecycle).
+const briefs = new BriefStore({
+  db,
+  onCommitted: (brief) => {
+    const raw = JSON.stringify({ brief });
+    for (const res of listClients) send(res, 'voice_brief', raw);
+  },
+});
+
 // Superspace's sessions talking to each other (server/messaging.ts): only its own sessions.
 const messaging = new Messaging(driver, {
   db,
@@ -295,6 +305,7 @@ const messaging = new Messaging(driver, {
       focus: args.focus,
       deviceId: args.deviceId,
     }),
+  submitBrief: (caller, callKey, text) => briefs.submitDraft(caller, callKey, text),
   presentArtifact: (caller, callKey, { id, kind, title, content, interactive, space, requestFeedback, decision, preview, file, surface }) => {
     const res = spaces.presentFromAgent(caller, callKey, {
       id,
@@ -332,11 +343,13 @@ function liveOf(id: string): LiveState | null {
   if (!live) return null;
   const note = messaging.note(id);
   const freshQuota = live.quota ? expireStaleQuota(live.quota) : undefined;
-  if (!note && freshQuota === live.quota) return live;
+  const activeDeviceId = clientDevices.deviceForSession(id);
+  if (!note && freshQuota === live.quota && !activeDeviceId) return live;
   const out: LiveState = { ...live };
   if (freshQuota) out.quota = freshQuota;
   else delete out.quota;
   if (note) out.agentNote = note;
+  if (activeDeviceId) out.activeDeviceId = activeDeviceId;
   return out;
 }
 
@@ -738,6 +751,23 @@ const liveChanged = (id: string) => {
 driver.on('change', liveChanged);
 messaging.on('attention', liveChanged);
 driver.on('sessions', () => scheduleList(0));
+// Authoritative synchronous turn lifecycle hooks (before tool dispatch & independent of 80ms UI coalescing).
+driver.on('turn-started', (id: string, ev: { turnStartedAt?: number }) => {
+  if (driver.meta(id)?.reviewOf) return;
+  briefs.onTurnStarted(id, ev);
+});
+driver.on('turn-ended', (id: string, ev: { phase: LiveState['phase']; error?: string; pendingCount: number; lastTurnAt?: number; turnStartedAt?: number; lastTurnStartedAt?: number; reply?: string; interrupted?: boolean }) => {
+  if (driver.meta(id)?.reviewOf) return;
+  briefs.onTurnEnded(id, ev);
+});
+driver.on('turn-interrupted', (id: string) => {
+  if (driver.meta(id)?.reviewOf) return;
+  briefs.markInterrupted(id);
+});
+driver.on('session-reconciled', (id: string, ev: { phase: LiveState['phase']; error?: string; pendingCount: number; lastTurnAt?: number; turnStartedAt?: number; lastTurnStartedAt?: number; reply?: string; interrupted?: boolean }) => {
+  if (driver.meta(id)?.reviewOf) return;
+  briefs.reconcileOnAttach(id, ev);
+});
 
 function send(res: ServerResponse, event: string, data: string): void {
   res.write(`event: ${event}\ndata: ${data}\n\n`);
@@ -766,8 +796,6 @@ async function openStream(id: string, req: IncomingMessage, res: ServerResponse)
 
   const streamId = randomUUID();
   let transcript: TranscriptReader = usesItems ? codexReader(driver.sessionDir(id)) : new Transcript(file);
-  streams.set(streamId, { sessionId: id, transcript, res });
-  cleanups.push(() => streams.delete(streamId));
   sseHeaders(res);
   send(res, 'hello', JSON.stringify({ streamId }));
 
@@ -791,7 +819,9 @@ async function openStream(id: string, req: IncomingMessage, res: ServerResponse)
     if (now && now !== file) {
       file = now;
       transcript = new Transcript(file);
-      streams.set(streamId, { sessionId: id, transcript, res });
+      if (streams.has(streamId)) {
+        streams.set(streamId, { sessionId: id, transcript, res });
+      }
       return waitingForFile();
     }
     return true;
@@ -840,8 +870,12 @@ async function openStream(id: string, req: IncomingMessage, res: ServerResponse)
       emit({ type: 'missing' });
     }
   }
-  if (driver.has(id)) emit({ type: 'live', live: liveOf(id) });
+  if (driver.has(id)) emit({ type: 'live', live: liveOf(id), baseline: true });
   if (closed) return;
+  // Register for live broadcasts ONLY after initial `reset` and baseline `live` snapshot have been sent,
+  // so live updates never race ahead of reconnect baseline initialization.
+  streams.set(streamId, { sessionId: id, transcript, res });
+  cleanups.push(() => streams.delete(streamId));
   watchFile();
   const interval = setInterval(() => void poll(), 1000);
   const keepAlive = setInterval(() => send(res, 'ping', '{}'), 15_000);
@@ -1545,6 +1579,11 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       ? req.headers['x-superspace-device-id'][0]
       : req.headers['x-superspace-device-id'];
     if (reqDeviceId) clientDevices.noteSessionDevice(id, reqDeviceId.trim());
+    briefs.bindInitialSessionInput(id, {
+      inputClientId: clientIdOf(body),
+      deviceId: reqDeviceId?.trim() || undefined,
+      voiceRequested: body.voicePrompt === true,
+    });
     return json(res, { id });
   }
   if (parts[1] === 'profiles' && parts.length === 2) {
@@ -2173,7 +2212,17 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       ? req.headers['x-superspace-device-id'][0]
       : req.headers['x-superspace-device-id'];
     if (reqDeviceId) clientDevices.noteSessionDevice(id, reqDeviceId.trim());
-    await driver.send(id, String(body.text ?? ''), by, clientIdOf(body), attachmentsOf(body.attachments));
+    const rollbackBriefInput = briefs.noteTurnInput(id, {
+      inputClientId: clientIdOf(body),
+      deviceId: reqDeviceId?.trim() || undefined,
+      voiceRequested: body.voicePrompt === true,
+    });
+    try {
+      await driver.send(id, String(body.text ?? ''), by, clientIdOf(body), attachmentsOf(body.attachments));
+    } catch (err) {
+      rollbackBriefInput();
+      throw err;
+    }
     return json(res, { ok: true });
   }
   if (action === 'settings') {
@@ -2181,6 +2230,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     return json(res, { ok: true });
   }
   if (action === 'interrupt') {
+    briefs.markInterrupted(id);
     await driver.interrupt(id, by);
     return json(res, { ok: true });
   }
@@ -2210,6 +2260,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     return json(res, { ok: true });
   }
   if (action === 'stop') {
+    briefs.markInterrupted(id);
     await driver.stop(id, by);
     return json(res, { ok: true });
   }
@@ -2695,6 +2746,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   if (parts[3] === 'stream' && parts.length === 4) return openStream(id, req, res);
   if (parts[3] === 'live' && parts.length === 4 && driver.has(id)) return json(res, liveOf(id));
+  if (parts[3] === 'briefs' && parts.length === 4 && driver.has(id)) return json(res, { briefs: briefs.listForSession(id) });
   if (parts[3] === 'goal' && parts.length === 4 && driver.has(id)) {
     return json(res, { goal: goals.latestGoalForSession(id) ?? null });
   }

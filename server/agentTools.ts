@@ -38,6 +38,7 @@ export const TOOLS = [
   'patch_artifact',
   'list_client_apps',
   'present_client_app',
+  'submit_brief',
 ] as const;
 export type ToolName = (typeof TOOLS)[number];
 /** The names Claude Code knows them by; they are allowed without asking (they never approve anything). */
@@ -66,7 +67,8 @@ Living Generative Surface Guide:
 - Inspect existing Space artifacts with list_artifacts / read_artifact before editing them, and prefer surgical patch_artifact ({ old, new } edits) over rewriting an entire artifact. Every patch snapshots the prior revision so the user can step back at any time.
 - Live-patch your own existing surface, visual, or document in place by passing id to present_artifact (or use patch_artifact for targeted edits to any Space visual, document, or surface).
 - Use get_workspace / mutate_workspace for multi-slot stage choreography or propose_widget for reusable scoped widgets.
-- Connected Client Mac apps: the user may connect from another Mac (e.g. a MacBook Pro while you run on a Mac Studio). When asked to open, show, or work with a desktop app (Signal, Messages, Safari, Linear, Notes, Slack, etc.), call list_client_apps first to see what is open or installed on their connected Mac, and call present_client_app to stream that live app window into their Space. Never assume an app is missing just because it is not installed on this host machine. present_client_app is strictly visual presentation (it never clicks, types, or sends messages on the user's behalf).`;
+- Connected Client Mac apps: the user may connect from another Mac (e.g. a MacBook Pro while you run on a Mac Studio). When asked to open, show, or work with a desktop app (Signal, Messages, Safari, Linear, Notes, Slack, etc.), call list_client_apps first to see what is open or installed on their connected Mac, and call present_client_app to stream that live app window into their Space. Never assume an app is missing just because it is not installed on this host machine. present_client_app is strictly visual presentation (it never clicks, types, or sends messages on the user's behalf).
+- Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -431,6 +433,22 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'submit_brief',
+    description:
+      'Submit a concise plain-text spoken brief (25–60 words) for the current turn: (1) concrete result/outcome, (2) any consequential uncertainty or caveat, and (3) what needs the user’s decision. Pure presentation data stored per turn — never triggers approvals, changes permission modes, or controls playback. Can be updated up to 4 times within the turn before completion.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description: 'Plain-text spoken gist (25–60 words, max 600 chars; zero markdown, code, URLs, file paths, or commit hashes)',
+        },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function superspaceTools(call: (tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolAnswer>): McpSdkServerConfigWithInstance {
@@ -778,6 +796,14 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
           deviceId: z.string().optional().describe('Optional target deviceId from list_client_apps'),
         },
         async (args, extra) => run('present_client_app', args, extra),
+      ),
+      tool(
+        'submit_brief',
+        TOOL_SPECS.find((t) => t.name === 'submit_brief')!.description,
+        {
+          text: z.string().describe('Plain-text spoken gist (25–60 words, max 600 chars; zero markdown, code, URLs, or file paths)'),
+        },
+        async (args, extra) => run('submit_brief', args, extra),
       ),
     ],
   });

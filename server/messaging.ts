@@ -183,6 +183,12 @@ export interface MessagingOptions {
     caller: string,
     args: { appName: string; focus?: boolean; deviceId?: string },
   ) => Promise<{ ok: boolean; message: string }>;
+  /** Optional host handler for recording a turn-bound agent-authored spoken brief (`submit_brief`). */
+  submitBrief?: (
+    caller: string,
+    callKey: string,
+    text: string,
+  ) => { ok: boolean; replayed: boolean; text: string; replacesRemaining: number };
 }
 
 const MIN = 60_000;
@@ -214,6 +220,7 @@ export class Messaging extends EventEmitter {
   private handleGoalTool?: (caller: string, args: Record<string, unknown>) => ToolAnswer;
   private listClientApps?: MessagingOptions['listClientApps'];
   private presentClientApp?: MessagingOptions['presentClientApp'];
+  private submitBrief?: MessagingOptions['submitBrief'];
   private handling = new Set<string>();
   private pumping = new Set<string>();
   /** Per target: when to try delivering again after a failure, and since when it has been failing. */
@@ -250,6 +257,7 @@ export class Messaging extends EventEmitter {
     this.handleGoalTool = opts.handleGoalTool;
     this.listClientApps = opts.listClientApps;
     this.presentClientApp = opts.presentClientApp;
+    this.submitBrief = opts.submitBrief;
   }
 
   /** Plain error code if the latest mailbox write failed, for /api/health. */
@@ -710,6 +718,22 @@ export class Messaging extends EventEmitter {
         try {
           const res = await this.presentClientApp(caller, { appName, focus, deviceId });
           return { text: res.message, ...(res.ok ? {} : { error: true }) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'submit_brief': {
+        if (!this.submitBrief) {
+          return { text: 'Turn briefs are not enabled on this host.', error: true };
+        }
+        const text = typeof args.text === 'string' ? args.text : '';
+        try {
+          const res = this.submitBrief(caller, key, text);
+          return {
+            text: res.replayed
+              ? 'Spoken brief already recorded for this call.'
+              : `Recorded turn brief (${res.text.length} chars). Host will commit it when this turn finishes cleanly.`,
+          };
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }

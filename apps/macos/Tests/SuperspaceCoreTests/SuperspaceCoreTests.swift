@@ -2651,4 +2651,81 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(roundTripped.voiceReplyMode, .always)
         XCTAssertEqual(roundTripped.voiceReplyPersona, .alba)
     }
+
+    func testVoiceBriefEventParsingAndOutboxVoicePromptBackwardsCompat() throws {
+        // Wrapped SSE payload `{ "brief": { ... } }`
+        let wrapped = Data(#"{"brief":{"id":"brief_abc123","sessionId":"sess-1","turnKey":"done-1700000","text":"Tests pass and build is clean. Ready to deploy whenever you say go.","voiceRequested":true,"targetDeviceId":"mac-dev-1","inputClientId":"cid-9","replyDigest":"a1b2c3d4e5f60718","createdAt":1700000005}}"#.utf8)
+        let parsedWrapped = SuperspaceClient.parseVoiceBriefEvent(wrapped)
+        XCTAssertEqual(parsedWrapped, VoiceBriefEvent(
+            id: "brief_abc123",
+            sessionId: "sess-1",
+            turnKey: "done-1700000",
+            text: "Tests pass and build is clean. Ready to deploy whenever you say go.",
+            voiceRequested: true,
+            targetDeviceId: "mac-dev-1",
+            inputClientId: "cid-9",
+            replyDigest: "a1b2c3d4e5f60718",
+            createdAt: 1700000005
+        ))
+
+        // Deterministic replyDigest matches Node `computeReplyDigest` normalization (collapse whitespace, full 30k reply)
+        let d1 = SuperspaceClient.replyDigest(for: "  Hello   world \n  test  ")
+        let d2 = SuperspaceClient.replyDigest(for: "Hello world test")
+        XCTAssertEqual(d1.count, 16)
+        XCTAssertEqual(d1, d2)
+        XCTAssertNotEqual(d1, SuperspaceClient.replyDigest(for: "Different reply"))
+        let longPrefix = String(repeating: "a", count: 4100)
+        XCTAssertNotEqual(
+            SuperspaceClient.replyDigest(for: longPrefix + " one"),
+            SuperspaceClient.replyDigest(for: longPrefix + " two")
+        )
+
+        // 1-to-1 strict [turnStartedAt, turnAt] interval matching distinguishes consecutive "Done." turns even when Brief B arrives before Entry B
+        let doneDigest = SuperspaceClient.replyDigest(for: "Done.")
+        let e1 = ChatEntry(id: "a1", kind: "assistant", text: "Done.", toolName: nil, isError: false, ts: "2026-12-11T10:00:05.000Z")
+        let e2 = ChatEntry(id: "a2", kind: "assistant", text: "Done.", toolName: nil, isError: false, ts: "2026-12-11T10:00:25.000Z")
+        let e3 = ChatEntry(id: "a3", kind: "assistant", text: "Done.", toolName: nil, isError: false, ts: "2026-12-11T10:00:45.000Z")
+        let iso = ISO8601DateFormatter()
+        let s1Ms = iso.date(from: "2026-12-11T10:00:00Z")!.timeIntervalSince1970 * 1000.0
+        let t1Ms = iso.date(from: "2026-12-11T10:00:06Z")!.timeIntervalSince1970 * 1000.0
+        let s2Ms = iso.date(from: "2026-12-11T10:00:20Z")!.timeIntervalSince1970 * 1000.0
+        let t2Ms = iso.date(from: "2026-12-11T10:00:26Z")!.timeIntervalSince1970 * 1000.0
+        let b1 = VoiceBriefEvent(id: "b1", sessionId: "s1", turnKey: "done-1", text: "First brief.", voiceRequested: true, replyDigest: doneDigest, turnStartedAt: s1Ms, turnAt: t1Ms, createdAt: t1Ms)
+        let b2 = VoiceBriefEvent(id: "b2", sessionId: "s1", turnKey: "done-2", text: "Second brief.", voiceRequested: true, replyDigest: doneDigest, turnStartedAt: s2Ms, turnAt: t2Ms, createdAt: t2Ms)
+        XCTAssertEqual(SuperspaceClient.matchBrief(forEntryId: "a1", in: [e1, e2, e3], briefs: [b1, b2])?.id, "b1")
+        XCTAssertEqual(SuperspaceClient.matchBrief(forEntryId: "a2", in: [e1, e2, e3], briefs: [b1, b2])?.id, "b2")
+        XCTAssertNil(SuperspaceClient.matchBrief(forEntryId: "a3", in: [e1, e2, e3], briefs: [b1, b2]))
+        // Even if only Brief B is present and Entry B hasn't arrived yet, Brief B NEVER cross-binds to Entry A!
+        XCTAssertNil(SuperspaceClient.matchBrief(forEntryId: "a1", in: [e1], briefs: [b2]))
+
+        // Flat payload also parses cleanly
+        let flat = Data(#"{"id":"brief_flat","sessionId":"sess-2","turnKey":"t-1","text":"Done.","voiceRequested":false,"createdAt":100}"#.utf8)
+        let parsedFlat = SuperspaceClient.parseVoiceBriefEvent(flat)
+        XCTAssertEqual(parsedFlat?.id, "brief_flat")
+        XCTAssertEqual(parsedFlat?.voiceRequested, false)
+        XCTAssertNil(parsedFlat?.targetDeviceId)
+
+        // Malformed / missing text rejected
+        XCTAssertNil(SuperspaceClient.parseVoiceBriefEvent(Data(#"{"brief":{"id":"brief_empty","sessionId":"sess-1","text":""}}"#.utf8)))
+        XCTAssertNil(SuperspaceClient.parseVoiceBriefEvent(Data("invalid".utf8)))
+
+        // Legacy persisted OutboxMessage without `voicePrompt` field decodes cleanly with `voicePrompt == false`
+        let legacyOutbox = Data(#"{"clientId":"c1","sessionId":"s1","text":"hello","attachments":[],"createdAt":123,"status":{"kind":"sending"},"postConfirmed":false}"#.utf8)
+        let decodedOutbox = try JSONDecoder().decode(OutboxMessage.self, from: legacyOutbox)
+        XCTAssertEqual(decodedOutbox.voicePrompt, false)
+
+        // Round-trip `voicePrompt: true`
+        let voiceOutbox = OutboxMessage(
+            clientId: "c2",
+            sessionId: "s1",
+            text: "deploy it",
+            attachments: [],
+            status: .sending,
+            createdAt: Date(timeIntervalSinceReferenceDate: 124),
+            voicePrompt: true
+        )
+        let encodedOutbox = try JSONEncoder().encode(voiceOutbox)
+        let roundTrippedOutbox = try JSONDecoder().decode(OutboxMessage.self, from: encodedOutbox)
+        XCTAssertEqual(roundTrippedOutbox.voicePrompt, true)
+    }
 }

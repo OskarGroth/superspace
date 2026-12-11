@@ -343,6 +343,62 @@ const DATA_MIGRATIONS: string[] = [
     );
     CREATE INDEX IF NOT EXISTS artifact_revisions_art ON artifact_revisions (artifact_id, revision DESC);
   `,
+  // 15: Turn-linked agent-authored spoken briefs (pure presentation data; host-owned lifecycle).
+  `
+    CREATE TABLE IF NOT EXISTS turn_briefs (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      turn_key TEXT NOT NULL,
+      text TEXT NOT NULL,
+      voice_requested INTEGER NOT NULL DEFAULT 0,
+      target_device_id TEXT,
+      input_client_id TEXT,
+      reply_digest TEXT,
+      turn_started_at INTEGER,
+      turn_at INTEGER,
+      created_at INTEGER NOT NULL,
+      UNIQUE (session_id, turn_key)
+    );
+    CREATE INDEX IF NOT EXISTS turn_briefs_session ON turn_briefs (session_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS brief_calls (
+      call_key TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      turn_key TEXT NOT NULL,
+      text TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS brief_calls_turn ON brief_calls (session_id, turn_key);
+
+    CREATE TABLE IF NOT EXISTS brief_drafts (
+      session_id TEXT PRIMARY KEY,
+      turn_key TEXT NOT NULL,
+      draft_text TEXT,
+      replacements INTEGER NOT NULL DEFAULT 0,
+      interrupted INTEGER NOT NULL DEFAULT 0,
+      input_client_id TEXT,
+      device_id TEXT,
+      voice_requested INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS brief_input_queue (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      input_client_id TEXT,
+      device_id TEXT,
+      voice_requested INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS brief_input_queue_session ON brief_input_queue (session_id, seq ASC);
+
+    CREATE TABLE IF NOT EXISTS brief_seen_inputs (
+      session_id TEXT NOT NULL,
+      input_client_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (session_id, input_client_id)
+    );
+  `,
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

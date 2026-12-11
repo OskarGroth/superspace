@@ -300,6 +300,8 @@ export interface LiveState {
   focus?: string;
   /** Tools currently executing mid-turn across Claude, Codex, and Antigravity. */
   activeTools?: LiveActiveTool[];
+  /** Designated client device that most recently prompted this session (for single-device audio cues). */
+  activeDeviceId?: string;
   /** The model actually running (a full id), as Claude Code reports it. */
   model?: string;
   /** The current permission mode, as Claude Code reports it (it changes e.g. when a plan is approved). */
@@ -564,7 +566,7 @@ export type ConversationEvent =
   | ({ type: 'reset' } & Page)
   | { type: 'append'; entries: Entry[] }
   | { type: 'missing' }
-  | { type: 'live'; live: LiveState | null };
+  | { type: 'live'; live: LiveState | null; baseline?: boolean };
 
 // ---- Spatial Construct (host-owned Artifact Graph + Space projections) ----------------
 

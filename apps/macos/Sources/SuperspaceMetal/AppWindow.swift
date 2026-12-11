@@ -70,10 +70,19 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var userRequestedPreviewPort: Bool = false
     private let voiceRecorder = NativeVoiceRecorder()
     let realtimeVoice = RealtimeVoiceEngine()
+    private enum BriefPlaybackStatus: Equatable {
+        case available
+        case speaking
+        case failed
+        case consumed
+    }
     private let voiceOutput = VoiceOutputEngine()
-    private var voiceReplyWatchedSessionId: String? = nil
-    private var awaitingVoiceReplySessionId: String? = nil
-    private var spokenAssistantEntryIds: Set<String> = []
+    private var savedBriefsBySession: [String: [VoiceBriefEvent]] = [:]
+    private var briefPlaybackStatus: [String: BriefPlaybackStatus] = [:]
+    private var hydratedBriefSessionId: String? = nil
+    private var activeVoiceTurnSessionId: String? = nil
+    private var announcedPendingRequestIds: Set<String> = []
+    private var pendingBaselineSeenSessions: Set<String> = []
     private let attentionNotifier = AttentionNotifier()
     private let spaceSurfaceController = SpaceSurfaceController()
     private let multitouchGesture = MultitouchSpaceGestureController()
@@ -211,7 +220,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Wire reactive damage-driven wake hooks
         state.onNeedsDisplay = { [weak self] in
-            self?.checkPendingVoiceReply()
+            self?.syncActiveSessionVoiceState()
             self?.requestRender()
         }
         state.onWebContentChanged = { [weak self] in
@@ -265,6 +274,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         client.onClientAction = { [weak self] event in
             self?.handleRemoteClientAction(event)
+        }
+        client.onVoiceBrief = { [weak self] brief in
+            self?.handleCommittedVoiceBrief(brief)
+        }
+        client.onLiveStateUpdated = { [weak self] sessionId, isBaseline in
+            self?.handleLiveStateUpdated(sessionId: sessionId, isBaseline: isBaseline)
         }
         osrBridge.onNewFrame = { [weak self] in
             guard let self else { return }
@@ -456,13 +471,42 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         state.onSpeakEntry = { [weak self] entryId, text in
             guard let self, !self.inHarnessMode else { return }
-            self.voiceOutput.speak(
-                text: text,
-                entryId: entryId,
-                voice: self.state.voiceReplyPersona,
-                summaryMode: false,
-                using: self.client
-            )
+            let sid = self.state.activeSessionId
+            let matchedBrief: VoiceBriefEvent? = sid.flatMap { sessionId in
+                SuperspaceClient.matchBrief(
+                    forEntryId: entryId,
+                    in: self.state.entries,
+                    briefs: self.savedBriefsBySession[sessionId] ?? []
+                )
+            }
+            if let savedBrief = matchedBrief {
+                self.briefPlaybackStatus[savedBrief.id] = .speaking
+                self.state.composerStatusNote = "Speaking brief"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+                self.voiceOutput.speak(
+                    text: savedBrief.text,
+                    entryId: entryId,
+                    voice: self.state.voiceReplyPersona,
+                    sanitize: false,
+                    summaryMode: false,
+                    using: self.client,
+                    completion: { [weak self] succeeded in
+                        guard let self else { return }
+                        self.briefPlaybackStatus[savedBrief.id] = succeeded ? .consumed : .failed
+                    }
+                )
+            } else {
+                self.state.composerStatusNote = "Reading message text"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+                self.voiceOutput.speak(
+                    text: text,
+                    entryId: entryId,
+                    voice: self.state.voiceReplyPersona,
+                    sanitize: true,
+                    summaryMode: false,
+                    using: self.client
+                )
+            }
         }
         state.onStopSpeaking = { [weak self] in
             self?.voiceOutput.stop(fadeMs: 25)
@@ -477,6 +521,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.realtimeVoice.setTTSPlaybackActive(isSpeaking, spokenText: spokenText)
             self.state.markDirty()
             self.requestRender()
+        }
+        voiceOutput.onSpokenTextResolved = { [weak self] actualSpoken in
+            guard let self else { return }
+            if self.voiceOutput.isSpeaking {
+                self.realtimeVoice.setTTSPlaybackActive(true, spokenText: actualSpoken)
+            }
         }
         voiceOutput.onAudioLevel = { [weak self] level in
             guard let self else { return }
@@ -553,6 +603,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func submitComposer() {
+        submitComposer(fromVoice: false)
+    }
+
+    private func submitComposer(fromVoice: Bool) {
         state.composerEditor.unmarkText()
         let payload = state.composerEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = state.pendingAttachments
@@ -567,10 +621,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        guard client.sendMessage(text: payload, attachments: attachments) else {
+        guard client.sendMessage(text: payload, attachments: attachments, voicePrompt: fromVoice) else {
             // Durable enqueue failed or host has no active session — keep draft, undo stack, and attachments intact.
             state.markDirty()
             return
+        }
+        if fromVoice, let sid = state.activeSessionId {
+            activeVoiceTurnSessionId = sid
         }
         for att in attachments {
             renderer.imageCache.remove(forKey: "pending/\(att.id)")
@@ -2713,75 +2770,160 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         )
     }
 
-    private func armVoiceReplyForActiveSession() {
-        guard !inHarnessMode, state.voiceReplyMode != .off, let sid = state.activeSessionId else { return }
-        voiceReplyWatchedSessionId = sid
-        for entry in state.entries where entry.kind == "assistant" {
-            spokenAssistantEntryIds.insert(entry.id)
+    /// Hydrates historical briefs for the newly selected session strictly for manual `Speak` (never auto-plays on switch/reconnect).
+    private func syncActiveSessionVoiceState() {
+        guard !inHarnessMode, let sid = state.activeSessionId, !sid.isEmpty else { return }
+        guard hydratedBriefSessionId != sid else { return }
+        hydratedBriefSessionId = sid
+        pendingBaselineSeenSessions.remove(sid)
+        Task { [weak self] in
+            guard let self else { return }
+            let fetched = await self.client.fetchSessionBriefs(sessionId: sid)
+            await MainActor.run {
+                // Server returns newest-first; store chronologically so `.last` is the latest committed brief.
+                let ordered = Array(fetched.reversed().suffix(20))
+                var merged = self.savedBriefsBySession[sid] ?? []
+                for b in ordered {
+                    if !merged.contains(where: { $0.id == b.id }) {
+                        merged.append(b)
+                    }
+                    if self.briefPlaybackStatus[b.id] == nil {
+                        self.briefPlaybackStatus[b.id] = .available
+                    }
+                }
+                merged.sort { $0.createdAt < $1.createdAt }
+                if merged.count > 20 {
+                    merged = Array(merged.suffix(20))
+                }
+                self.savedBriefsBySession[sid] = merged
+            }
         }
-        awaitingVoiceReplySessionId = sid
     }
 
-    private func checkPendingVoiceReply() {
-        guard !inHarnessMode, state.voiceReplyMode != .off, let sid = state.activeSessionId else { return }
+    /// Handles a host-committed `voice_brief` SSE event emitted strictly on clean turn completion.
+    private func handleCommittedVoiceBrief(_ brief: VoiceBriefEvent) {
+        var list = savedBriefsBySession[brief.sessionId] ?? []
+        if let idx = list.firstIndex(where: { $0.id == brief.id }) {
+            list[idx] = brief
+        } else {
+            list.append(brief)
+        }
+        list.sort { $0.createdAt < $1.createdAt }
+        if list.count > 20 {
+            list = Array(list.suffix(20))
+        }
+        savedBriefsBySession[brief.sessionId] = list
 
-        if voiceReplyWatchedSessionId != sid {
-            voiceReplyWatchedSessionId = sid
-            for entry in state.entries where entry.kind == "assistant" {
-                spokenAssistantEntryIds.insert(entry.id)
-            }
+        if activeVoiceTurnSessionId == brief.sessionId {
+            activeVoiceTurnSessionId = nil
+        }
+
+        // Prevent duplicate playback for an already speaking or consumed brief.
+        if let existing = briefPlaybackStatus[brief.id], existing == .speaking || existing == .consumed {
+            return
+        }
+        if briefPlaybackStatus[brief.id] == nil {
+            briefPlaybackStatus[brief.id] = .available
+        }
+
+        guard !inHarnessMode, state.voiceReplyMode != .off else { return }
+
+        // Strict single designated playback device: untargeted or foreign-device briefs never auto-play.
+        guard let target = brief.targetDeviceId, !target.isEmpty, target == localClientDeviceId else {
             return
         }
 
-        let shouldAutoSpeak = (state.voiceReplyMode == .always) || (awaitingVoiceReplySessionId == sid)
-        guard shouldAutoSpeak else { return }
-
-        guard let newest = state.entries.last(where: { entry in
-            entry.kind == "assistant" && !spokenAssistantEntryIds.contains(entry.id)
-        }) else {
-            return
+        let eligible: Bool
+        switch state.voiceReplyMode {
+        case .off:
+            eligible = false
+        case .voiceTurns:
+            eligible = brief.voiceRequested
+        case .always:
+            eligible = (brief.sessionId == state.activeSessionId)
         }
-        let trimmed = newest.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard eligible else { return }
 
-        let isTurnSettled = (state.livePhase != "working")
-        let readyWhileStreaming = !isTurnSettled && Self.hasSpeakableOpeningClause(trimmed)
-        guard isTurnSettled || readyWhileStreaming else { return }
+        briefPlaybackStatus[brief.id] = .speaking
+        // Match only via strict turn-interval + digest lookup (never speculatively bind to an earlier entry if transcript B is still in flight).
+        let entryId: String? = (brief.sessionId == state.activeSessionId)
+            ? state.entries.last(where: { entry in
+                entry.kind == "assistant"
+                    && SuperspaceClient.matchBrief(forEntryId: entry.id, in: state.entries, briefs: [brief])?.id == brief.id
+            })?.id
+            : nil
 
-        spokenAssistantEntryIds.insert(newest.id)
-        if spokenAssistantEntryIds.count > 512 {
-            spokenAssistantEntryIds = Set(state.entries.filter { $0.kind == "assistant" }.map(\.id))
-        }
-        if awaitingVoiceReplySessionId == sid {
-            awaitingVoiceReplySessionId = nil
-        }
         voiceOutput.speak(
-            text: trimmed,
-            entryId: newest.id,
+            text: brief.text,
+            entryId: entryId,
             voice: state.voiceReplyPersona,
-            summaryMode: true,
-            using: client
+            sanitize: false,
+            summaryMode: false,
+            using: client,
+            completion: { [weak self] succeeded in
+                guard let self else { return }
+                // Only mark consumed when audio actually completed; failed synthesis stays manually replayable.
+                self.briefPlaybackStatus[brief.id] = succeeded ? .consumed : .failed
+            }
         )
     }
 
-    private static func hasSpeakableOpeningClause(_ text: String) -> Bool {
-        // Don't prematurely speak inside an unclosed code fence
-        let fenceCount = text.components(separatedBy: "```").count - 1
-        if fenceCount % 2 == 1 { return false }
-        guard text.count >= 120 else { return false }
-        var sentenceEnds = 0
-        let chars = Array(text)
-        for i in 0..<chars.count {
-            let c = chars[i]
-            if c == "." || c == "!" || c == "?" {
-                let nextIsSpaceOrEnd = (i + 1 >= chars.count) || chars[i + 1].isWhitespace
-                if nextIsSpaceOrEnd {
-                    sentenceEnds += 1
-                    if sentenceEnds >= 2 { return true }
-                }
+    /// Announces newly arrived host-owned pending approvals/questions/plans with a short factual cue.
+    /// Never reads untrusted agent text or tool payloads, and never replays pre-existing requests on connect/reconnect.
+    private func handleLiveStateUpdated(sessionId: String, isBaseline: Bool) {
+        guard !inHarnessMode, sessionId == state.activeSessionId else { return }
+
+        let currentIds = Set(state.pendingRequests.map(\.id))
+        if isBaseline || !pendingBaselineSeenSessions.contains(sessionId) {
+            pendingBaselineSeenSessions.insert(sessionId)
+            announcedPendingRequestIds.formUnion(currentIds)
+            if state.livePhase != "working" && state.pendingRequests.isEmpty && activeVoiceTurnSessionId == sessionId {
+                activeVoiceTurnSessionId = nil
             }
+            return
         }
-        return false
+
+        let newlyArrived = state.pendingRequests.filter { !$0.ended && !announcedPendingRequestIds.contains($0.id) }
+        announcedPendingRequestIds.formUnion(currentIds)
+        if announcedPendingRequestIds.count > 512 {
+            announcedPendingRequestIds = currentIds
+        }
+
+        if state.livePhase != "working" && state.pendingRequests.isEmpty && activeVoiceTurnSessionId == sessionId {
+            activeVoiceTurnSessionId = nil
+        }
+
+        guard let firstNew = newlyArrived.first else { return }
+        // Strict single designated playback device: require an explicit, matching host-designated device.
+        guard let hostDevice = state.activeSessionDeviceId,
+              !hostDevice.isEmpty,
+              hostDevice == localClientDeviceId else {
+            return
+        }
+
+        let voiceEligible = (state.voiceReplyMode == .always)
+            || (state.voiceReplyMode == .voiceTurns && activeVoiceTurnSessionId == sessionId)
+        guard voiceEligible else { return }
+
+        let cue: String
+        switch firstNew.kind {
+        case "permission":
+            cue = "A permission request needs your approval."
+        case "question":
+            cue = "The agent has a question for you."
+        case "plan":
+            cue = "A plan is ready for your review."
+        default:
+            cue = "An item needs your attention."
+        }
+        voiceOutput.speak(
+            text: cue,
+            entryId: nil,
+            voice: state.voiceReplyPersona,
+            sanitize: false,
+            summaryMode: false,
+            using: client
+        )
     }
 
     private func handleRealtimeVoiceCommit(text: String, autoSendEligible: Bool) {
@@ -2812,10 +2954,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             && state.pendingRequests.isEmpty
 
         if shouldAutoSend {
-            armVoiceReplyForActiveSession()
             state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
             let noteBeforeSubmit = state.composerStatusNote
-            submitComposer()
+            submitComposer(fromVoice: true)
             if state.composerStatusNote == noteBeforeSubmit || state.composerStatusNote == nil {
                 state.composerStatusNote = "Sent voice prompt"
                 state.composerStatusExpiry = state.elapsedTime + 2.5

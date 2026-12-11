@@ -24,10 +24,12 @@ final class VoiceOutputEngine: @unchecked Sendable {
     private var activeEntryId: String?
     private var isSpeakingFlag: Bool = false
     private var hasStartedPlaying: Bool = false
+    private var receivedAnyAudio: Bool = false
     private var streamCompleted: Bool = false
     private var scheduledBuffers: Int = 0
     private var pendingPCMBytes = Data()
     private var leftoverByte: UInt8?
+    private var activeCompletion: ((Bool) -> Void)?
 
     // ~160ms jitter buffer at 24kHz s16le (24000 * 2 * 0.16 = 7680 bytes) prevents chunk underruns over Tailscale
     private let minPrebufferBytes = 7_680
@@ -35,6 +37,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
     private let playbackRate: Float = 1.08
 
     var onSpeakingStateChanged: ((_ isSpeaking: Bool, _ entryId: String?, _ spokenText: String?) -> Void)?
+    var onSpokenTextResolved: ((String) -> Void)?
     var onAudioLevel: ((Float) -> Void)?
     var onStatusNote: ((String) -> Void)?
 
@@ -50,15 +53,21 @@ final class VoiceOutputEngine: @unchecked Sendable {
 
     /// Streams and plays spoken audio from the Superspace host for `text`.
     /// Cancels any currently playing speech cleanly before starting.
+    /// Calls `completion(true)` ONLY if audio actually streamed and completed without error.
     func speak(
         text: String,
         entryId: String?,
         voice: VoiceReplyPersona,
+        sanitize: Bool = true,
         summaryMode: Bool,
-        using client: SuperspaceClient
+        using client: SuperspaceClient,
+        completion: ((Bool) -> Void)? = nil
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else {
+            completion?(false)
+            return
+        }
 
         // Interrupt any prior speech immediately
         stop(fadeMs: 0)
@@ -68,24 +77,37 @@ final class VoiceOutputEngine: @unchecked Sendable {
             activeEntryId = entryId
             isSpeakingFlag = true
             hasStartedPlaying = false
+            receivedAnyAudio = false
             streamCompleted = false
             scheduledBuffers = 0
             pendingPCMBytes.removeAll(keepingCapacity: true)
             leftoverByte = nil
+            activeCompletion = completion
             return generation
         }
 
         let stateCallback = onSpeakingStateChanged
         DispatchQueue.main.async {
-            stateCallback?(true, entryId, trimmed)
+            // Pass nil spokenText initially until host returns exact `X-Superspace-TTS-Spoken`
+            stateCallback?(true, entryId, sanitize ? nil : trimmed)
         }
 
         let handle = client.streamTTS(
             text: trimmed,
             voice: voice,
             language: "auto",
-            sanitize: true,
-            maxSentences: summaryMode ? 3 : 10,
+            sanitize: sanitize,
+            summaryMode: summaryMode,
+            maxSentences: summaryMode ? 3 : nil,
+            onSpokenText: { [weak self] actualSpoken in
+                guard let self else { return }
+                let isCurrent = self.lock.withLock { self.generation == gen && self.isSpeakingFlag }
+                guard isCurrent else { return }
+                let cb = self.onSpokenTextResolved
+                DispatchQueue.main.async {
+                    cb?(actualSpoken)
+                }
+            },
             onPCMChunk: { [weak self] data, sampleRate in
                 self?.enqueuePCMChunk(data, sampleRate: Double(sampleRate), generation: gen)
             },
@@ -106,11 +128,12 @@ final class VoiceOutputEngine: @unchecked Sendable {
     /// Immediately stops playback with an optional brief fade-out (default 25ms for click-free barge-in)
     /// and cancels the upstream HTTP request so Mac Studio halts MLX GPU synthesis.
     func stop(fadeMs: Int = 25) {
-        let (handleToCancel, wasSpeaking, nodeToStop, engToStop): (
+        let (handleToCancel, wasSpeaking, nodeToStop, engToStop, pendingComp): (
             SuperspaceClient.TTSStreamHandle?,
             Bool,
             AVAudioPlayerNode?,
-            AVAudioEngine?
+            AVAudioEngine?,
+            ((Bool) -> Void)?
         ) = lock.withLock {
             generation &+= 1
             let h = activeHandle
@@ -119,11 +142,14 @@ final class VoiceOutputEngine: @unchecked Sendable {
             isSpeakingFlag = false
             activeEntryId = nil
             hasStartedPlaying = false
+            receivedAnyAudio = false
             streamCompleted = true
             scheduledBuffers = 0
             pendingPCMBytes.removeAll(keepingCapacity: false)
             leftoverByte = nil
-            return (h, was, playerNode, engine)
+            let comp = activeCompletion
+            activeCompletion = nil
+            return (h, was, playerNode, engine, comp)
         }
 
         handleToCancel?.cancel()
@@ -148,6 +174,11 @@ final class VoiceOutputEngine: @unchecked Sendable {
             }
         }
 
+        if let pendingComp {
+            DispatchQueue.main.async {
+                pendingComp(false)
+            }
+        }
         if wasSpeaking {
             let stateCallback = onSpeakingStateChanged
             let levelCallback = onAudioLevel
@@ -273,6 +304,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
 
         let stillCurrent: Bool = lock.withLock {
             guard generation == gen, isSpeakingFlag else { return false }
+            receivedAnyAudio = true
             scheduledBuffers += 1
             return true
         }
@@ -349,13 +381,17 @@ final class VoiceOutputEngine: @unchecked Sendable {
     }
 
     private func finishIfDone(generation gen: UInt64) {
-        let didFinish: Bool = lock.withLock {
-            guard generation == gen, isSpeakingFlag else { return false }
+        let (didFinish, hadAudio, comp): (Bool, Bool, ((Bool) -> Void)?) = lock.withLock {
+            guard generation == gen, isSpeakingFlag else { return (false, false, nil) }
             isSpeakingFlag = false
             activeEntryId = nil
             activeHandle = nil
             hasStartedPlaying = false
-            return true
+            let audio = receivedAnyAudio
+            receivedAnyAudio = false
+            let c = activeCompletion
+            activeCompletion = nil
+            return (true, audio, c)
         }
         guard didFinish else { return }
 
@@ -368,6 +404,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
         DispatchQueue.main.async {
             levelCb?(0.0)
             stateCb?(false, nil, nil)
+            comp?(hadAudio)
         }
     }
 }
