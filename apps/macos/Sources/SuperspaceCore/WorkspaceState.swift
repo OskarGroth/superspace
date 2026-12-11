@@ -963,8 +963,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var presentationMode: WindowPresentationMode = .window
     /// Updated by the macOS host shell when `SpaceSurfaceController` attaches via SkyLight `SLSSpace`.
     public var isSkyLightSpaceActive: Bool = false
-    /// Top display notch / safe-area inset in points when running full-bleed in `.osPlane` mode.
-    public var safeTopInsetPt: Float = 0
+    /// First-class hardware safe-area insets (macOS MacBook Pro notch, future iOS Dynamic Island / Home Indicator).
+    public var safeArea = SafeAreaInsets.zero
+    public var safeTopInsetPt: Float {
+        get { safeArea.top }
+        set { safeArea.top = max(0, newValue) }
+    }
     /// When true, collapsed Ambient Floating Sky tucks smoothly into a quiet `44×44` Pearl Orb medallion until hovered, typing, or needs-you.
     public var ambientAutoTuck: Bool = true
     /// Live pointer hover signal over the Ambient Floating Sky Orb/Capsule.

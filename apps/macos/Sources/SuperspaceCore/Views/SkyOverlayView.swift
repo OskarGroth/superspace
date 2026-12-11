@@ -373,9 +373,9 @@ public enum SkyOverlayView {
         // 5B. Compact Detected-Port Pill Bar over `.web` slot when local dev servers are detected
         if let wsRect = webSlotRectPt, webSlotOpacity > 0.3 {
             if !state.previewStatus.ports.isEmpty {
-                let exitOffset: Float = expClamped > 0.5 ? 210 : 12
+                let exitOffset: Float = expClamped > 0.5 ? (state.presentationMode == .osPlane ? 156 : 210) : 12
                 var px = Float(wsRect.minX) + exitOffset
-                let py = expClamped > 0.5 ? Float(10) : (Float(wsRect.minY) + 12)
+                let py = expClamped > 0.5 ? (Float(10) + topInset) : (Float(wsRect.minY) + 12)
                 for p in state.previewStatus.ports.prefix(3) {
                     let isAct = state.previewStatus.activePort == p.port
                     let lbl = ":\(p.port) \(p.command)"
@@ -409,7 +409,7 @@ public enum SkyOverlayView {
         if let ssRect = shaderSlotRectPt, shaderSlotOpacity > 0.3 {
             let modes: [ArtifactSceneMode] = [.vivid, .white, .dark, .quad]
             var px = Float(ssRect.minX) + 12
-            let py = Float(ssRect.minY) + (expClamped > 0.5 ? 48 : 12)
+            let py = Float(ssRect.minY) + (expClamped > 0.5 ? (48 + topInset) : 12)
             for mode in modes {
                 let isSel = (mode == state.sceneMode) || (!state.sceneMode.isContinuouslyAnimatedShader && mode == .vivid)
                 let w = Float(atlas.measureWidth(text: mode.shortLabel, role: .medium, sizePt: 10.5)) + 16
@@ -428,21 +428,22 @@ public enum SkyOverlayView {
             }
         }
 
-        // 5D. Top-Left Fullscreen Exit Pill
+        // 5D. Top-Left Fullscreen Exit Pill (respects notch safe area & aligns cleanly left in borderless OS Space)
         let skyAlpha = smoothstep(0.32, 0.88, expClamped) * workspaceAlpha
         if skyAlpha > 0.01 {
             let activeSlotKind = slots[fsIdx]
             let exitTitle = "← Split · \(activeSlotKind.label)"
             let exitW = Float(atlas.measureWidth(text: exitTitle, role: .medium, sizePt: 11.5)) + 24
-            let exitY: Float = 10 - (1.0 - skyAlpha) * 6
-            let exitRect = CGRect(x: 84, y: CGFloat(exitY), width: CGFloat(exitW), height: 26)
-            ctx.addShadowRect(x: 84, y: exitY + 3, w: exitW, h: 26, radius: 13, spread: 16, opacity: skyAlpha * 0.26)
+            let exitX: Float = (state.presentationMode == .osPlane) ? 16 : 84
+            let exitY: Float = 10 + topInset - (1.0 - skyAlpha) * 6
+            let exitRect = CGRect(x: CGFloat(exitX), y: CGFloat(exitY), width: CGFloat(exitW), height: 26)
+            ctx.addShadowRect(x: exitX, y: exitY + 3, w: exitW, h: 26, radius: 13, spread: 16, opacity: skyAlpha * 0.26)
             ctx.addSkyGlassRect(
-                x: 84, y: exitY, w: exitW, h: 26, radius: 13,
+                x: exitX, y: exitY, w: exitW, h: 26, radius: 13,
                 fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.85,
                 opacity: skyAlpha, glassStrength: 1.0
             )
-            ctx.drawLine(exitTitle, x: 96, y: exitY + 6.5, role: .medium, sizePt: 11.5, color: pal.skyTextPrimary, opacity: skyAlpha)
+            ctx.drawLine(exitTitle, x: exitX + 12, y: exitY + 6.5, role: .medium, sizePt: 11.5, color: pal.skyTextPrimary, opacity: skyAlpha)
             if skyAlpha > 0.5 {
                 ctx.hitRegions.append(HitRegion(rectPt: exitRect, action: .toggleFullscreen))
             }
@@ -455,7 +456,7 @@ public enum SkyOverlayView {
             let barW: Float = min(240, max(160, chatW - 36))
             let barH: Float = 30
             let bx = chatX + chatW - barW - 18
-            let by: Float = 52
+            let by: Float = 52 + topInset
             ctx.addShadowRect(x: bx, y: by + 4, w: barW, h: barH, radius: 12, spread: 14, opacity: 0.24 * splitChatAlpha)
             ctx.addSkyGlassRect(
                 x: bx, y: by, w: barW, h: barH, radius: 12,
@@ -768,20 +769,20 @@ public enum SkyOverlayView {
             }
         }
 
-        // 5G. Optional 120Hz Telemetry HUD (Toggle with Cmd+I / Cmd+Shift+H or --hud)
-        if state.showHud {
+        // 5G. Optional 120Hz Telemetry HUD (Toggle with Cmd+I / Cmd+Shift+H or --hud) — sits cleanly below hardware notch!
+        if state.showHud && workspaceAlpha > 0.05 {
             let hz = state.lastPresentedIntervalMs > 0.1 ? Int((1000.0 / state.lastPresentedIntervalMs).rounded()) : 120
             let osrTag = state.osrFramesReceived > 0 ? " · OSR \(state.osrFramesReceived)f" : ""
             let hudText = String(format: "%d Hz · Pres %.2f ms · GPU %.2f ms · Idle %d%@", hz, state.lastPresentedIntervalMs, state.lastGpuTimeMs, state.idleSuspensionCount, osrTag)
             let hudW = Float(atlas.measureWidth(text: hudText, role: .mono, sizePt: 10.5)) + 20
             let hudX = (windowW - hudW) * 0.5
-            let hudY: Float = 10
+            let hudY: Float = 10 + topInset
             ctx.addSkyGlassRect(
                 x: hudX, y: hudY, w: hudW, h: 24, radius: 12,
                 fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
-                opacity: 0.92, glassStrength: 0.95
+                opacity: 0.92 * workspaceAlpha, glassStrength: 0.95
             )
-            ctx.drawLine(hudText, x: hudX + 10, y: hudY + 5, role: .mono, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92)
+            ctx.drawLine(hudText, x: hudX + 10, y: hudY + 5, role: .mono, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92 * workspaceAlpha)
         }
 
         return ComposerRenderOutput(

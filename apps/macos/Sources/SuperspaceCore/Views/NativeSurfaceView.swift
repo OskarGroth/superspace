@@ -11,6 +11,7 @@ public enum NativeSurfaceView {
         rectPt: CGRect,
         isFullscreenSlot: Bool,
         expClamped: Float,
+        safeTopInset: Float = 0,
         alpha: Float
     ) -> Double {
         let pal = ctx.pal
@@ -48,7 +49,7 @@ public enum NativeSurfaceView {
         }
         let contentW = min(max(180, aw - 36), 760)
         let leftX = ax + (aw - contentW) * 0.5
-        let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? 56 : 12
+        let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (56 + safeTopInset) : 12
 
         guard let art = resolvedArtifact else {
             // Calm, borderless, quiet obsidian empty state in production mode (zero fake telemetry).

@@ -1582,4 +1582,38 @@ final class SuperspaceCoreTests: XCTestCase {
         let loaded = MetalAppPreferences.load(from: fileURL)
         XCTAssertEqual(loaded, prefs)
     }
+
+    func testSafeAreaInsetsComputesMacBookProNotchOverlapAndNormalWindowZero() {
+        // Exact 16-inch MacBook Pro display geometry
+        let screenFrame = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let auxL = CGRect(x: 0, y: 1085, width: 771.5, height: 32)
+        let auxR = CGRect(x: 956.5, y: 1085, width: 771.5, height: 32)
+
+        // 1. Full-bleed OS Space covering entire display -> exact 32pt top safe area + centered 185x32 notch cutout
+        let fullSafe = SafeAreaInsets.computeOverlap(
+            windowFrameScreen: screenFrame,
+            screenFrame: screenFrame,
+            screenSafeTop: 32,
+            auxiliaryTopLeftScreen: auxL,
+            auxiliaryTopRightScreen: auxR
+        )
+        XCTAssertEqual(fullSafe.top, 32, accuracy: 0.1)
+        XCTAssertEqual(fullSafe.topCutoutRectPt.minX, 771.5, accuracy: 0.1)
+        XCTAssertEqual(fullSafe.topCutoutRectPt.minY, 0, accuracy: 0.1)
+        XCTAssertEqual(fullSafe.topCutoutRectPt.width, 185, accuracy: 0.1)
+        XCTAssertEqual(fullSafe.topCutoutRectPt.height, 32, accuracy: 0.1)
+
+        // 2. Normal desktop window sitting below the menu bar -> zero top safe area, no cutout overlap
+        let desktopWin = CGRect(x: 180, y: 120, width: 1360, height: 860)
+        let normalSafe = SafeAreaInsets.computeOverlap(
+            windowFrameScreen: desktopWin,
+            screenFrame: screenFrame,
+            screenSafeTop: 32,
+            auxiliaryTopLeftScreen: auxL,
+            auxiliaryTopRightScreen: auxR
+        )
+        XCTAssertTrue(normalSafe.isEmpty)
+        XCTAssertEqual(normalSafe.top, 0, accuracy: 0.1)
+        XCTAssertEqual(normalSafe.topCutoutRectPt, .zero)
+    }
 }

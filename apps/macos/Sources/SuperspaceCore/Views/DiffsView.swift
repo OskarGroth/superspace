@@ -11,6 +11,7 @@ public enum DiffsView {
         rectPt: CGRect,
         isFullscreenSlot: Bool,
         expClamped: Float,
+        safeTopInset: Float = 0,
         alpha: Float
     ) -> Double {
         let pal = ctx.pal
@@ -32,7 +33,7 @@ public enum DiffsView {
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
-        let topPad: Float = (isFullscreenSlot && expClamped > 0.4) ? 52 : 6
+        let topPad: Float = (isFullscreenSlot && expClamped > 0.4) ? (52 + safeTopInset) : 6
         let innerX = ax + 14
         let innerW = max(120, aw - 28)
 

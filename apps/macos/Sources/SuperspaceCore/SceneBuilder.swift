@@ -32,7 +32,8 @@ public enum SceneBuilder {
         let backdropAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.0, 0.86, summonRaw) : 1.0
         let workspaceAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.12, 0.94, summonRaw) : 1.0
         let ambientBlend = (state.presentationMode == .osPlane) ? (1.0 - smoothstep(0.05, 0.85, summonRaw)) : 0.0
-        let safeTopPt: Float = (state.presentationMode == .osPlane) ? max(0, state.safeTopInsetPt) : 0.0
+        let safeTopPt: Float = max(0, state.safeArea.top)
+        let safeBottomPt: Float = max(0, state.safeArea.bottom)
         let bloomLiftY: Float = (state.presentationMode == .osPlane) ? (1.0 - summonRaw) * 28.0 : 0.0
         let workspaceTopOffset: Float = safeTopPt + bloomLiftY
         let ambientPillExpand: Float = (state.presentationMode == .osPlane)
@@ -97,7 +98,7 @@ public enum SceneBuilder {
                     id: "companions",
                     axis: .horizontal,
                     gap: 12,
-                    padding: EdgeInsets(top: 46 + workspaceTopOffset, right: 14, bottom: 14, left: 10),
+                    padding: EdgeInsets(top: 46 + workspaceTopOffset, right: 14, bottom: 14 + safeBottomPt, left: 10),
                     align: .stretch,
                     minWidth: 250,
                     flexGrow: 1.0,
@@ -207,6 +208,7 @@ public enum SceneBuilder {
                     rectPt: rectPt,
                     isFullscreenSlot: isFS,
                     expClamped: expClamped,
+                    safeTopInset: safeTopPt,
                     alpha: slotAlpha
                 )
             case .terminal:
@@ -219,6 +221,7 @@ public enum SceneBuilder {
                     remoteStatusLabel: remoteTerminalStatusLabel,
                     rectPt: rectPt,
                     radiusPt: slotRadiusPt,
+                    safeTopInset: safeTopPt,
                     alpha: slotAlpha
                 )
                 clampedTerminalScrollLines = termMetrics.clampedScrollLines
@@ -233,6 +236,7 @@ public enum SceneBuilder {
                     rectPt: rectPt,
                     isFullscreenSlot: isFS,
                     expClamped: expClamped,
+                    safeTopInset: safeTopPt,
                     alpha: slotAlpha
                 )
             case .web:
@@ -251,11 +255,15 @@ public enum SceneBuilder {
                     opacity: slotAlpha
                 )
             case .settings:
+                let fsPadTop: CGFloat = (isFS && expClamped > 0.4) ? CGFloat(44 + safeTopPt) : 0
+                let settingsRect = fsPadTop > 0
+                    ? CGRect(x: rectPt.minX, y: rectPt.minY + fsPadTop, width: rectPt.width, height: max(80, rectPt.height - fsPadTop))
+                    : rectPt
                 let settingsResult = SettingsSurfaceView.render(
                     ctx: ctx,
                     state: state,
                     backdrop: state.backdropConfig,
-                    slotRect: rectPt,
+                    slotRect: settingsRect,
                     scrollY: Float(state.settingsScrollY),
                     alpha: slotAlpha,
                     osrRunning: webProvider.isRunning,
@@ -303,14 +311,14 @@ public enum SceneBuilder {
         // 3. Morphing Composer Anchor Rect (Split <-> Fullscreen Sky <-> Ambient Floating Sky over macOS)
         let splitCompRect = CGRect(
             x: chatRect.minX + 16,
-            y: CGFloat(H - composerH - 18),
+            y: CGFloat(H - composerH - 18 - safeBottomPt),
             width: chatRect.width - 32,
             height: CGFloat(composerH)
         )
         let skyCapsuleW: CGFloat = min(520, CGFloat(W) - 48)
         let skyCompRect = CGRect(
             x: (CGFloat(W) - skyCapsuleW) * 0.5,
-            y: CGFloat(H - composerH - 24),
+            y: CGFloat(H - composerH - 24 - safeBottomPt),
             width: skyCapsuleW,
             height: CGFloat(composerH)
         )
@@ -321,7 +329,7 @@ public enum SceneBuilder {
         let ambientCapsuleH: CGFloat = tuckedOrbSize + (CGFloat(composerH) - tuckedOrbSize) * CGFloat(ambientPillExpand)
         let ambientCompRect = CGRect(
             x: (CGFloat(W) - ambientCapsuleW) * 0.5,
-            y: CGFloat(H) - ambientCapsuleH - 28,
+            y: CGFloat(H) - ambientCapsuleH - CGFloat(28 + safeBottomPt),
             width: ambientCapsuleW,
             height: ambientCapsuleH
         )

@@ -13,6 +13,7 @@ public enum TerminalView {
         remoteStatusLabel: String?,
         rectPt: CGRect,
         radiusPt: Float,
+        safeTopInset: Float = 0,
         alpha: Float
     ) -> (gridSize: (cols: Int, rows: Int), clampedScrollLines: Int) {
         let pal = ctx.pal
@@ -45,7 +46,7 @@ public enum TerminalView {
         }
 
         let headerH: Float = 26
-        let topPad: Float = radiusPt < 1.0 ? 44 : 0
+        let topPad: Float = radiusPt < 1.0 ? (44 + safeTopInset) : 0
         let headerY = ay + topPad
         let termClip = SIMD4<Float>(ax * scale, (headerY + headerH) * scale, aw * scale, max(20, ah - headerH - topPad) * scale)
 

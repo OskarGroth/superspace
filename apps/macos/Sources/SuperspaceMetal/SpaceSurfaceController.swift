@@ -261,9 +261,11 @@ final class SpaceSurfaceController {
             transition(window: win, to: state.presentationMode, summoned: state.isSummonedTarget)
         }
 
+        // Always sync hardware safe-area insets (handles OS Space, macOS Full Screen, and multi-monitor moves!)
+        syncSafeArea(for: win, state: state)
+
         guard state.presentationMode == .osPlane else {
             state.isSkyLightSpaceActive = false
-            state.safeTopInsetPt = 0
             if state.ambientPointerHovering {
                 state.ambientPointerHovering = false
                 state.syncAmbientPillSpring()
@@ -272,10 +274,6 @@ final class SpaceSurfaceController {
         }
 
         state.isSkyLightSpaceActive = skyLight.isAttached
-        let screenSafeTop = Float(win.screen?.safeAreaInsets.top ?? NSScreen.main?.safeAreaInsets.top ?? 0)
-        if abs(state.safeTopInsetPt - screenSafeTop) > 0.5 {
-            state.safeTopInsetPt = screenSafeTop
-        }
         ambientInteractiveRectsViewPt = scene?.ambientInteractiveRectsPt ?? []
 
         let summonPos = state.spaceSummonSpring.position
@@ -317,7 +315,9 @@ final class SpaceSurfaceController {
             if !win.frame.equalTo(activeScreen.frame) {
                 win.setFrame(activeScreen.frame, display: true)
             }
-            latestState?.safeTopInsetPt = Float(activeScreen.safeAreaInsets.top)
+            if let st = latestState {
+                syncSafeArea(for: win, screenOverride: activeScreen, state: st)
+            }
         }
         win.ignoresMouseEvents = false
         NSApp.activate(ignoringOtherApps: true)
@@ -355,6 +355,9 @@ final class SpaceSurfaceController {
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             if let screenFrame = targetScreen?.frame {
                 win.setFrame(screenFrame, display: true)
+            }
+            if let st = latestState {
+                syncSafeArea(for: win, screenOverride: targetScreen, state: st)
             }
 
             let level = summoned ? summonedLevel : ambientLevel
@@ -453,6 +456,25 @@ final class SpaceSurfaceController {
                     s.syncAmbientPillSpring()
                 }
             }
+        }
+    }
+
+    private func syncSafeArea(for win: NSWindow, screenOverride: NSScreen? = nil, state: WorkspaceState) {
+        guard let screen = screenOverride ?? win.screen ?? NSScreen.main else { return }
+        let insets = screen.safeAreaInsets
+        let computed = SafeAreaInsets.computeOverlap(
+            windowFrameScreen: win.frame,
+            screenFrame: screen.frame,
+            screenSafeTop: insets.top,
+            screenSafeLeft: insets.left,
+            screenSafeBottom: insets.bottom,
+            screenSafeRight: insets.right,
+            auxiliaryTopLeftScreen: screen.auxiliaryTopLeftArea,
+            auxiliaryTopRightScreen: screen.auxiliaryTopRightArea
+        )
+        if state.safeArea != computed {
+            state.safeArea = computed
+            state.markDirty()
         }
     }
 

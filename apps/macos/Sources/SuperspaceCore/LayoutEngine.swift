@@ -28,6 +28,101 @@ public struct EdgeInsets: Equatable {
     public var vertical: Float { top + bottom }
 }
 
+/// First-class cross-platform hardware safe-area insets (macOS MacBook Pro camera notch,
+/// future iOS Dynamic Island & Home Indicator) expressed in window-local top-left points.
+public struct SafeAreaInsets: Equatable, Sendable {
+    public var top: Float
+    public var left: Float
+    public var bottom: Float
+    public var right: Float
+    /// Exact hardware cutout rectangle in window-local top-left points (e.g., MBP notch `185×32pt`), or `.zero`.
+    public var topCutoutRectPt: CGRect
+
+    public init(
+        top: Float = 0,
+        left: Float = 0,
+        bottom: Float = 0,
+        right: Float = 0,
+        topCutoutRectPt: CGRect = .zero
+    ) {
+        self.top = max(0, top)
+        self.left = max(0, left)
+        self.bottom = max(0, bottom)
+        self.right = max(0, right)
+        self.topCutoutRectPt = topCutoutRectPt
+    }
+
+    public static let zero = SafeAreaInsets()
+
+    public var isEmpty: Bool {
+        top <= 0.1 && left <= 0.1 && bottom <= 0.1 && right <= 0.1 && topCutoutRectPt.isEmpty
+    }
+
+    /// Returns the safe inner frame inside a `(windowW × windowH)` viewport.
+    public func safeRect(windowW: Float, windowH: Float) -> CGRect {
+        CGRect(
+            x: CGFloat(left),
+            y: CGFloat(top),
+            width: CGFloat(max(1, windowW - left - right)),
+            height: CGFloat(max(1, windowH - top - bottom))
+        )
+    }
+
+    /// Computes exact hardware safe-area overlap between a window frame and its display (both in AppKit bottom-left screen coords).
+    public static func computeOverlap(
+        windowFrameScreen: CGRect,
+        screenFrame: CGRect,
+        screenSafeTop: CGFloat,
+        screenSafeLeft: CGFloat = 0,
+        screenSafeBottom: CGFloat = 0,
+        screenSafeRight: CGFloat = 0,
+        auxiliaryTopLeftScreen: CGRect? = nil,
+        auxiliaryTopRightScreen: CGRect? = nil
+    ) -> SafeAreaInsets {
+        guard windowFrameScreen.width > 0 && windowFrameScreen.height > 0 else { return .zero }
+
+        let unsafeTopMinY = screenFrame.maxY - max(0, screenSafeTop)
+        let topOverlap = Float(max(0, min(windowFrameScreen.maxY, screenFrame.maxY) - max(windowFrameScreen.minY, unsafeTopMinY)))
+
+        let unsafeBottomMaxY = screenFrame.minY + max(0, screenSafeBottom)
+        let bottomOverlap = Float(max(0, min(windowFrameScreen.maxY, unsafeBottomMaxY) - max(windowFrameScreen.minY, screenFrame.minY)))
+
+        let unsafeLeftMaxX = screenFrame.minX + max(0, screenSafeLeft)
+        let leftOverlap = Float(max(0, min(windowFrameScreen.maxX, unsafeLeftMaxX) - max(windowFrameScreen.minX, screenFrame.minX)))
+
+        let unsafeRightMinX = screenFrame.maxX - max(0, screenSafeRight)
+        let rightOverlap = Float(max(0, min(windowFrameScreen.maxX, screenFrame.maxX) - max(windowFrameScreen.minX, unsafeRightMinX)))
+
+        var cutoutLocal: CGRect = .zero
+        if topOverlap > 0.5, let auxL = auxiliaryTopLeftScreen, let auxR = auxiliaryTopRightScreen, auxR.minX > auxL.maxX {
+            let cutoutScreen = CGRect(
+                x: auxL.maxX,
+                y: min(auxL.minY, auxR.minY),
+                width: auxR.minX - auxL.maxX,
+                height: max(auxL.height, auxR.height)
+            )
+            let inter = cutoutScreen.intersection(windowFrameScreen)
+            if !inter.isNull && inter.width > 1 && inter.height > 1 {
+                // Convert from AppKit bottom-left screen coords into flipped top-left window-local points
+                cutoutLocal = CGRect(
+                    x: inter.minX - windowFrameScreen.minX,
+                    y: windowFrameScreen.maxY - inter.maxY,
+                    width: inter.width,
+                    height: inter.height
+                )
+            }
+        }
+
+        return SafeAreaInsets(
+            top: topOverlap,
+            left: leftOverlap,
+            bottom: bottomOverlap,
+            right: rightOverlap,
+            topCutoutRectPt: cutoutLocal
+        )
+    }
+}
+
 public enum Axis: Hashable {
     case horizontal
     case vertical
