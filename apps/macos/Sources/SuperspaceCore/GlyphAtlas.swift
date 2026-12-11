@@ -32,7 +32,7 @@ public struct AtlasEntry {
 }
 
 public struct GlyphKey: Hashable {
-    public let fontName: String
+    public let fontId: UInt32
     public let sizeTenths: Int
     public let scaleTenths: Int
     public let glyph: CGGlyph
@@ -58,6 +58,16 @@ public final class CoreTextAtlas {
     public private(set) var texture: MTLTexture
     public let atlasWidth: Int = 2048
     public let atlasHeight: Int = 2048
+
+    private struct CachedFontMeta {
+        let font: CTFont // retained so pointer key can never be recycled
+        let fontId: UInt32
+        let sizeTenths: Int
+        let isColorEmoji: Bool
+    }
+    private var fontMetaByPtr: [UInt: CachedFontMeta] = [:]
+    private var fontIdByName: [String: UInt32] = [:]
+    private var nextFontId: UInt32 = 1
 
     private var entries: [TextKey: AtlasEntry] = [:]
     private var glyphEntries: [GlyphKey: GlyphEntry] = [:]
@@ -428,9 +438,34 @@ public final class CoreTextAtlas {
                 runFont = primaryFont
             }
 
-            let fontName = CTFontCopyPostScriptName(runFont) as String
-            let runSizeTenths = Int((CTFontGetSize(runFont) * 10).rounded())
-            let isColorEmoji = CTFontGetSymbolicTraits(runFont).contains(.traitColorGlyphs)
+            let fontPtr = UInt(bitPattern: Unmanaged.passUnretained(runFont).toOpaque())
+            let meta: CachedFontMeta
+            if let existing = fontMetaByPtr[fontPtr] {
+                meta = existing
+            } else {
+                let psName = CTFontCopyPostScriptName(runFont) as String
+                let fid: UInt32
+                if let existingId = fontIdByName[psName] {
+                    fid = existingId
+                } else {
+                    fid = nextFontId
+                    nextFontId &+= 1
+                    fontIdByName[psName] = fid
+                }
+                let created = CachedFontMeta(
+                    font: runFont,
+                    fontId: fid,
+                    sizeTenths: Int((CTFontGetSize(runFont) * 10).rounded()),
+                    isColorEmoji: CTFontGetSymbolicTraits(runFont).contains(.traitColorGlyphs)
+                )
+                if fontMetaByPtr.count < 256 {
+                    fontMetaByPtr[fontPtr] = created
+                }
+                meta = created
+            }
+            let fontId = meta.fontId
+            let runSizeTenths = meta.sizeTenths
+            let isColorEmoji = meta.isColorEmoji
 
             // Fetch shaped glyph IDs (zero-copy pointer fast path with reusable scratch fallback)
             let glyphsPtr = CTRunGetGlyphsPtr(run)
@@ -454,7 +489,7 @@ public final class CoreTextAtlas {
                 let pos = positionsPtr != nil ? positionsPtr![i] : posScratch[i]
 
                 let key = GlyphKey(
-                    fontName: fontName,
+                    fontId: fontId,
                     sizeTenths: runSizeTenths,
                     scaleTenths: scaleTenths,
                     glyph: glyph

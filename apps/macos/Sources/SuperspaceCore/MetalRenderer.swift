@@ -520,13 +520,10 @@ public final class MetalRenderer {
         let lightMode = scene.lightMode
         let fullyCoveredByOpaqueSlot = scene.fullyCoveredByOpaqueSlot
 
-        // === PASS 0A: Cached Quarter-Res Contours Atmosphere ===
-        let didContours = !fullyCoveredByOpaqueSlot && contoursHalfTex != nil && (
-            (lastContoursSize.0 != contoursHalfTex!.width || lastContoursSize.1 != contoursHalfTex!.height) ||
-            abs(lightMode - lastContoursLightMode) > 0.025 ||
-            (scene.elapsedTime - lastContoursRenderTime) >= (1.0 / 12.0) ||
-            forceContoursRefresh
-        )
+        // === PASS 0A: Quarter-Res Contours Atmosphere (Full Active Refresh — Zero 12Hz Stutter!) ===
+        // Pass live window `(pxW, pxH)` into `ContoursUniformsGPU` so aspect ratio stays 100% locked
+        // at 120Hz even while `ensureTargets` reuses existing GPU textures during a rapid drag resize.
+        let didContours = !fullyCoveredByOpaqueSlot && contoursHalfTex != nil
         if didContours, let cTex = contoursHalfTex {
             let crp = MTLRenderPassDescriptor()
             crp.colorAttachments[0].texture = cTex
@@ -534,7 +531,7 @@ public final class MetalRenderer {
             crp.colorAttachments[0].storeAction = .store
             if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: crp) {
                 var contoursU = ContoursUniformsGPU.make(
-                    pxW: Float(cTex.width), pxH: Float(cTex.height),
+                    pxW: Float(pxW), pxH: Float(pxH),
                     time: Float(scene.elapsedTime) * 0.22,
                     lightMode: lightMode,
                     pulse: scene.isWorking ? 0.85 : 0.25
@@ -548,7 +545,7 @@ public final class MetalRenderer {
             lastContoursLightMode = lightMode
             lastContoursSize = (cTex.width, cTex.height)
 
-            // Pre-blur Contours at 12Hz into `contoursBlurTex` via a 6-pass Dual-Kawase pyramid (~28pt / 56px Retina)
+            // Pre-blur Contours into `contoursBlurTex` via 6-pass Dual-Kawase pyramid (~28pt / 56px Retina)
             if let cBlur = contoursBlurTex, let b8 = blurEighth, let b16 = blurSixteenth, let b32 = blur32nd {
                 func encodeFullKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) {
                     let krp = MTLRenderPassDescriptor()
