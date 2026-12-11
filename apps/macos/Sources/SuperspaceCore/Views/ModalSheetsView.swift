@@ -16,6 +16,17 @@ public struct NewSessionSheetState {
     public var promptText: String
     public var errorMessage: String?
     public var isSubmitting: Bool
+    public var folderBrowserOpen: Bool
+    public var folderSearchQuery: String
+    public var folderScrollY: Float
+    public var folderHighlightIndex: Int
+    public var browsingLocalDisk: Bool
+    public var localBrowseDir: String
+    public var localSubdirs: [String]
+
+    public static let blockedLocalDirNames: Set<String> = [
+        ".ssh", ".aws", ".gnupg", ".claude", ".codex", ".claude-profiles", ".kube", "Keychains", ".Trash"
+    ]
 
     public static let defaultBackends: [(label: String, id: String)] = [
         ("Claude", "claude"),
@@ -40,7 +51,14 @@ public struct NewSessionSheetState {
         selectedModeIndex: Int = 2,
         promptText: String = "",
         errorMessage: String? = nil,
-        isSubmitting: Bool = false
+        isSubmitting: Bool = false,
+        folderBrowserOpen: Bool = false,
+        folderSearchQuery: String = "",
+        folderScrollY: Float = 0,
+        folderHighlightIndex: Int = 0,
+        browsingLocalDisk: Bool = false,
+        localBrowseDir: String = NSHomeDirectory(),
+        localSubdirs: [String] = []
     ) {
         self.isOpen = isOpen
         self.folders = folders
@@ -52,6 +70,13 @@ public struct NewSessionSheetState {
         self.promptText = promptText
         self.errorMessage = errorMessage
         self.isSubmitting = isSubmitting
+        self.folderBrowserOpen = folderBrowserOpen
+        self.folderSearchQuery = folderSearchQuery
+        self.folderScrollY = folderScrollY
+        self.folderHighlightIndex = folderHighlightIndex
+        self.browsingLocalDisk = browsingLocalDisk
+        self.localBrowseDir = localBrowseDir
+        self.localSubdirs = localSubdirs
     }
 
     public var selectedFolder: String {
@@ -94,7 +119,149 @@ public struct NewSessionSheetState {
             return
         }
         selectedFolderIndex = max(0, min(folders.count - 1, index))
+        folderBrowserOpen = false
+        folderSearchQuery = ""
+        folderScrollY = 0
         errorMessage = nil
+    }
+
+    public mutating func toggleFolderBrowser() {
+        folderBrowserOpen.toggle()
+        if folderBrowserOpen {
+            folderSearchQuery = ""
+            folderScrollY = 0
+            folderHighlightIndex = max(0, min(max(0, folders.count - 1), selectedFolderIndex))
+            browsingLocalDisk = false
+        }
+    }
+
+    public mutating func updateFolderSearch(_ next: String) {
+        folderSearchQuery = next
+        folderHighlightIndex = 0
+        folderScrollY = 0
+    }
+
+    /// Instant fuzzy-ranked matching indices into `folders` for the inline directory browser.
+    public func filteredFolderIndices() -> [Int] {
+        let q = folderSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            return Array(0..<folders.count)
+        }
+        var scored: [(idx: Int, score: Int)] = []
+        scored.reserveCapacity(min(folders.count, 64))
+        for (idx, path) in folders.enumerated() {
+            let leaf = (path as NSString).lastPathComponent.lowercased()
+            let full = path.lowercased()
+            if leaf == q {
+                scored.append((idx, 1000))
+            } else if leaf.hasPrefix(q) {
+                scored.append((idx, 800 - min(200, leaf.count)))
+            } else if leaf.contains(q) {
+                scored.append((idx, 600 - min(200, leaf.count)))
+            } else if full.contains(q) {
+                scored.append((idx, 400 - min(200, full.count)))
+            } else {
+                // Subsequence match on leaf
+                var qi = q.startIndex
+                for ch in leaf where qi < q.endIndex {
+                    if ch == q[qi] { qi = q.index(after: qi) }
+                }
+                if qi == q.endIndex {
+                    scored.append((idx, 200 - min(150, leaf.count)))
+                }
+            }
+        }
+        scored.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            return a.idx < b.idx
+        }
+        return scored.map(\.idx)
+    }
+
+    public mutating func stepFolderHighlight(delta: Int) {
+        let count = browsingLocalDisk ? localSubdirs.count : filteredFolderIndices().count
+        guard count > 0 else {
+            folderHighlightIndex = 0
+            return
+        }
+        let next = max(0, min(count - 1, folderHighlightIndex + delta))
+        folderHighlightIndex = next
+        let rowH: Float = 30
+        let listH: Float = 168
+        let rowTop = Float(next) * rowH
+        let rowBot = rowTop + rowH
+        if rowTop < folderScrollY {
+            folderScrollY = rowTop
+        } else if rowBot > folderScrollY + listH {
+            folderScrollY = rowBot - listH
+        }
+    }
+
+    public mutating func scrollFolderBrowser(deltaY: Float) {
+        let count = browsingLocalDisk ? localSubdirs.count : filteredFolderIndices().count
+        let rowH: Float = 30
+        let listH: Float = 168
+        let maxScroll = max(0, Float(count) * rowH - listH)
+        folderScrollY = max(0, min(maxScroll, folderScrollY + deltaY))
+    }
+
+    public mutating func commitHighlightedFolder() {
+        if browsingLocalDisk {
+            if folderHighlightIndex >= 0 && folderHighlightIndex < localSubdirs.count {
+                navigateLocalDirectory(localSubdirs[folderHighlightIndex])
+            } else {
+                selectLocalDirectoryAsFolder(localBrowseDir)
+            }
+            return
+        }
+        let matches = filteredFolderIndices()
+        guard !matches.isEmpty else {
+            folderBrowserOpen = false
+            return
+        }
+        let idx = matches[max(0, min(matches.count - 1, folderHighlightIndex))]
+        selectFolder(at: idx)
+    }
+
+    public mutating func navigateLocalDirectory(_ dirPath: String) {
+        let clean = (dirPath as NSString).standardizingPath
+        localBrowseDir = clean
+        browsingLocalDisk = true
+        folderScrollY = 0
+        folderHighlightIndex = 0
+        localSubdirs = Self.listSafeSubdirectories(at: clean)
+    }
+
+    public mutating func selectLocalDirectoryAsFolder(_ dirPath: String) {
+        let clean = (dirPath as NSString).standardizingPath
+        if let existing = folders.firstIndex(of: clean) {
+            selectedFolderIndex = existing
+        } else {
+            folders.insert(clean, at: 0)
+            selectedFolderIndex = 0
+        }
+        browsingLocalDisk = false
+        folderBrowserOpen = false
+        folderSearchQuery = ""
+        folderScrollY = 0
+        errorMessage = nil
+    }
+
+    public static func listSafeSubdirectories(at dirPath: String) -> [String] {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(atPath: dirPath) else { return [] }
+        var dirs: [String] = []
+        dirs.reserveCapacity(min(items.count, 128))
+        for name in items {
+            if blockedLocalDirNames.contains(name) { continue }
+            if name.hasPrefix(".") && name != ".config" { continue }
+            let full = (dirPath as NSString).appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
+                dirs.append(full)
+            }
+        }
+        return dirs.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     public mutating func selectBackend(at index: Int) {
@@ -169,6 +336,11 @@ public struct NewSessionSheetState {
         self.promptText = ""
         self.errorMessage = nil
         self.isSubmitting = false
+        self.folderBrowserOpen = false
+        self.folderSearchQuery = ""
+        self.folderScrollY = 0
+        self.folderHighlightIndex = self.selectedFolderIndex
+        self.browsingLocalDisk = false
     }
 }
 
@@ -450,6 +622,10 @@ public enum ModalSheetHitAction: Equatable, Sendable {
     case dismissSheet
     case selectNewSessionFolder(Int)
     case cycleNewSessionFolder(Int)
+    case toggleNewSessionFolderBrowser
+    case toggleNewSessionLocalBrowse
+    case navigateLocalDir(String)
+    case selectLocalDirAsFolder(String)
     case selectNewSessionBackend(Int)
     case selectNewSessionMode(Int)
     case focusNewSessionPrompt
@@ -500,7 +676,8 @@ public enum ModalSheetsView {
         let headerH: Float = subtitle != nil ? 62 : 52
         let bodyPadTop: Float = 14
         let folderBarH: Float = 34
-        let folderBlockH: Float = 20 + folderBarH + (hasQuickFolderChips ? 32 : 0)
+        let browserListH: Float = sheet.folderBrowserOpen ? 196 : 0
+        let folderBlockH: Float = 20 + folderBarH + (sheet.folderBrowserOpen ? (8 + browserListH) : (hasQuickFolderChips ? 32 : 0))
         let sectionGap: Float = 14
         let backendBlockH: Float = 20 + 32
         let modeBlockH: Float = 20 + 32
@@ -567,54 +744,226 @@ public enum ModalSheetsView {
         }
         cy += 20
 
-        let stepperBtnW: Float = 30
-        let folderBarW = sheet.folders.count > 1 ? (innerW - stepperBtnW * 2 - 12) : innerW
+        let browseBtnW: Float = 66
+        let folderBarW = innerW - browseBtnW - 6
         UIPrimitives.drawTextWell(
             ctx: ctx,
             x: innerX, y: cy, w: folderBarW, h: folderBarH,
-            focused: false, radius: 9, clipPx: sheetClip
+            focused: sheet.folderBrowserOpen, radius: 9, clipPx: sheetClip
         )
 
-        let displayPath = formatDisplayPath(sheet.selectedFolder.isEmpty ? "Default workspace" : sheet.selectedFolder)
-        let truncPath = atlas.truncateSingleLine(
-            text: displayPath,
-            role: .mono,
-            sizePt: 11.8,
-            maxWidthPt: CGFloat(max(60, folderBarW - 22))
-        )
-        ctx.drawLine(
-            truncPath,
-            x: innerX + 11, y: cy + (folderBarH - 14.2) * 0.5,
-            role: .mono, sizePt: 11.8,
-            color: pal.skyTextPrimary, opacity: 0.94, clipPx: sheetClip
-        )
-
-        if sheet.folders.count > 1 {
-            hits.append(ModalSheetHitRegion(
-                rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(folderBarW), height: CGFloat(folderBarH)),
-                action: .cycleNewSessionFolder(1)
-            ))
-
-            let prevX = innerX + folderBarW + 6
-            let nextX = prevX + stepperBtnW + 6
-            let prevRect = UIPrimitives.drawQuietButton(
-                ctx: ctx,
-                label: "‹",
-                x: prevX, y: cy, w: stepperBtnW, h: folderBarH,
-                tone: .neutral,
+        let caretAlphaPreview: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.92 : 0.18
+        if sheet.folderBrowserOpen && !sheet.browsingLocalDisk {
+            let searchDisplay = sheet.folderSearchQuery.isEmpty
+                ? "Filter \(sheet.folders.count) workspaces…"
+                : sheet.folderSearchQuery
+            let truncSearch = atlas.truncateSingleLine(
+                text: searchDisplay,
+                role: .regular,
+                sizePt: 12.2,
+                maxWidthPt: CGFloat(max(60, folderBarW - 24))
+            )
+            ctx.drawLine(
+                truncSearch,
+                x: innerX + 11, y: cy + (folderBarH - 14.5) * 0.5,
+                role: .regular, sizePt: 12.2,
+                color: sheet.folderSearchQuery.isEmpty ? pal.skyTextMuted : pal.skyTextPrimary,
+                opacity: sheet.folderSearchQuery.isEmpty ? 0.62 : 0.96,
                 clipPx: sheetClip
             )
-            let nextRect = UIPrimitives.drawQuietButton(
-                ctx: ctx,
-                label: "›",
-                x: nextX, y: cy, w: stepperBtnW, h: folderBarH,
-                tone: .neutral,
-                clipPx: sheetClip
+            let caretOffset = sheet.folderSearchQuery.isEmpty
+                ? Float(0)
+                : Float(atlas.measureWidth(text: truncSearch, role: .regular, sizePt: 12.2)) + 1.5
+            ctx.addSolidRect(
+                x: innerX + 11 + caretOffset, y: cy + 8, w: 1.5, h: folderBarH - 16,
+                radius: 0.75, fill: pal.skyTextPrimary, opacity: caretAlphaPreview, clipPx: sheetClip
             )
-            hits.append(ModalSheetHitRegion(rectPt: prevRect, action: .cycleNewSessionFolder(-1)))
-            hits.append(ModalSheetHitRegion(rectPt: nextRect, action: .cycleNewSessionFolder(1)))
+        } else {
+            let rawShown = sheet.browsingLocalDisk
+                ? sheet.localBrowseDir
+                : (sheet.selectedFolder.isEmpty ? "Default workspace" : sheet.selectedFolder)
+            let displayPath = formatDisplayPath(rawShown)
+            let truncPath = atlas.truncateSingleLine(
+                text: displayPath,
+                role: .mono,
+                sizePt: 11.8,
+                maxWidthPt: CGFloat(max(60, folderBarW - 22))
+            )
+            ctx.drawLine(
+                truncPath,
+                x: innerX + 11, y: cy + (folderBarH - 14.2) * 0.5,
+                role: .mono, sizePt: 11.8,
+                color: pal.skyTextPrimary, opacity: 0.94, clipPx: sheetClip
+            )
+        }
 
-            // Quiet borderless quick-pick folder chips row
+        hits.append(ModalSheetHitRegion(
+            rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(folderBarW), height: CGFloat(folderBarH)),
+            action: .toggleNewSessionFolderBrowser
+        ))
+
+        let browseX = innerX + folderBarW + 6
+        let browseRect = UIPrimitives.drawQuietButton(
+            ctx: ctx,
+            label: sheet.folderBrowserOpen ? "Done" : "Browse",
+            x: browseX, y: cy, w: browseBtnW, h: folderBarH,
+            tone: .neutral,
+            clipPx: sheetClip
+        )
+        hits.append(ModalSheetHitRegion(rectPt: browseRect, action: .toggleNewSessionFolderBrowser))
+
+        if sheet.folderBrowserOpen {
+            // Inline pure-Metal Directory & Workspace Browser (works over Tailscale & localhost)
+            let boxY = cy + folderBarH + 8
+            let boxH = browserListH
+            let headerStripH: Float = 28
+            let listY = boxY + headerStripH
+            let listH = max(60, boxH - headerStripH)
+            let isRemoteHost = hostLabel.hasSuffix(".ts.net")
+
+            UIPrimitives.drawTextWell(
+                ctx: ctx,
+                x: innerX, y: boxY, w: innerW, h: boxH,
+                focused: false, radius: 10, clipPx: sheetClip
+            )
+
+            // Browser top utility strip (Workspaces count / Local Mac browse toggle / Up / Use)
+            var ux = innerX + 10
+            let matches = sheet.filteredFolderIndices()
+            let statusStr = sheet.browsingLocalDisk
+                ? formatDisplayPath(sheet.localBrowseDir)
+                : "\(matches.count) of \(sheet.folders.count) workspaces"
+            let maxStatW: Float = isRemoteHost ? (innerW - 24) : (innerW - 148)
+            ctx.drawLine(
+                atlas.truncateSingleLine(text: statusStr, role: .medium, sizePt: 10.5, maxWidthPt: CGFloat(max(40, maxStatW))),
+                x: ux, y: boxY + 7.5,
+                role: .medium, sizePt: 10.5, color: pal.skyTextMuted, opacity: 0.80, clipPx: sheetClip
+            )
+
+            if !isRemoteHost {
+                var rux = innerX + innerW - 8
+                if sheet.browsingLocalDisk {
+                    let useW: Float = 44
+                    rux -= useW
+                    let useRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx, label: "Use",
+                        x: rux, y: boxY + 4, w: useW, h: 20,
+                        tone: .neutral, clipPx: sheetClip
+                    )
+                    hits.append(ModalSheetHitRegion(rectPt: useRect, action: .selectLocalDirAsFolder(sheet.localBrowseDir)))
+                    rux -= 6
+
+                    let parentDir = (sheet.localBrowseDir as NSString).deletingLastPathComponent
+                    if !parentDir.isEmpty && parentDir != sheet.localBrowseDir {
+                        let upW: Float = 38
+                        rux -= upW
+                        let upRect = UIPrimitives.drawQuietButton(
+                            ctx: ctx, label: "↑ Up",
+                            x: rux, y: boxY + 4, w: upW, h: 20,
+                            tone: .neutral, clipPx: sheetClip
+                        )
+                        hits.append(ModalSheetHitRegion(rectPt: upRect, action: .navigateLocalDir(parentDir)))
+                        rux -= 6
+                    }
+                }
+                let localW: Float = sheet.browsingLocalDisk ? 78 : 66
+                rux -= localW
+                let localRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx, label: sheet.browsingLocalDisk ? "Workspaces" : "Local ~",
+                    x: rux, y: boxY + 4, w: localW, h: 20,
+                    tone: .neutral, clipPx: sheetClip
+                )
+                hits.append(ModalSheetHitRegion(rectPt: localRect, action: .toggleNewSessionLocalBrowse))
+            }
+
+            ctx.addSolidRect(
+                x: innerX + 8, y: listY - 0.5, w: innerW - 16, h: 0.5,
+                radius: 0, fill: pal.hairlineColor, opacity: 0.85, clipPx: sheetClip
+            )
+
+            let listClip = SIMD4<Float>(innerX * scale, listY * scale, innerW * scale, listH * scale)
+            let rowH: Float = 30
+            let rowCount = sheet.browsingLocalDisk ? sheet.localSubdirs.count : matches.count
+            let totalH = Float(rowCount) * rowH
+            let maxScroll = max(0, totalH - listH)
+            let clampedScroll = max(0, min(maxScroll, sheet.folderScrollY))
+
+            if rowCount == 0 {
+                let emptyText = sheet.browsingLocalDisk ? "No subfolders in this directory" : "No matching workspaces"
+                ctx.drawLine(
+                    emptyText,
+                    x: innerX + 12, y: listY + 14,
+                    role: .regular, sizePt: 11.5, color: pal.skyTextMuted, opacity: 0.65, clipPx: listClip
+                )
+            } else {
+                let firstIdx = max(0, Int(floor(clampedScroll / rowH)))
+                let lastIdx = min(rowCount - 1, Int(ceil((clampedScroll + listH) / rowH)))
+                let rowHoverFill = mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(0.08, 0.12, 0.22, 0.08), pal.light)
+                for rowIdx in firstIdx...lastIdx {
+                    let ry = listY + Float(rowIdx) * rowH - clampedScroll
+                    let isHighlighted = (rowIdx == sheet.folderHighlightIndex)
+                    let fullPath = sheet.browsingLocalDisk ? sheet.localSubdirs[rowIdx] : sheet.folders[matches[rowIdx]]
+                    let isCurrentSel = (!sheet.browsingLocalDisk && matches[rowIdx] == sheet.selectedFolderIndex)
+
+                    if isHighlighted || isCurrentSel {
+                        ctx.addSolidRect(
+                            x: innerX + 4, y: ry + 2, w: innerW - 14, h: rowH - 4,
+                            radius: 7, fill: rowHoverFill, border: .zero, borderWidth: 0,
+                            opacity: isHighlighted ? 1.0 : 0.65, clipPx: listClip
+                        )
+                    }
+
+                    let leaf = folderShortName(fullPath)
+                    let displayFull = formatDisplayPath(fullPath)
+                    let leafW = min(innerW * 0.42, Float(atlas.measureWidth(text: leaf, role: .medium, sizePt: 11.8)))
+                    ctx.drawLine(
+                        atlas.truncateSingleLine(text: leaf, role: .medium, sizePt: 11.8, maxWidthPt: CGFloat(max(40, innerW * 0.42))),
+                        x: innerX + 12, y: ry + 7.5,
+                        role: .medium, sizePt: 11.8,
+                        color: pal.skyTextPrimary, opacity: (isHighlighted || isCurrentSel) ? 0.98 : 0.88,
+                        clipPx: listClip
+                    )
+                    let parentX = innerX + 12 + leafW + 10
+                    let parentMaxW = max(30, (innerX + innerW - 18) - parentX)
+                    if parentMaxW > 40 {
+                        ctx.drawLine(
+                            atlas.truncateSingleLine(text: displayFull, role: .mono, sizePt: 10.2, maxWidthPt: CGFloat(parentMaxW)),
+                            x: parentX, y: ry + 8.5,
+                            role: .mono, sizePt: 10.2,
+                            color: pal.skyTextMuted, opacity: 0.62,
+                            clipPx: listClip
+                        )
+                    }
+
+                    let hitTop = max(listY, ry)
+                    let hitBot = min(listY + listH, ry + rowH)
+                    if hitBot > hitTop + 2 {
+                        let rowRect = CGRect(x: CGFloat(innerX + 4), y: CGFloat(hitTop), width: CGFloat(innerW - 14), height: CGFloat(hitBot - hitTop))
+                        let action: ModalSheetHitAction = sheet.browsingLocalDisk
+                            ? .navigateLocalDir(fullPath)
+                            : .selectNewSessionFolder(matches[rowIdx])
+                        hits.append(ModalSheetHitRegion(rectPt: rowRect, action: action))
+                    }
+                }
+
+                if maxScroll > 2 {
+                    UIPrimitives.drawOverlayScrollbar(
+                        ctx: ctx,
+                        viewportX: innerX,
+                        viewportY: listY,
+                        viewportW: innerW,
+                        viewportH: listH,
+                        maxScroll: maxScroll,
+                        scrollFraction: clampedScroll / max(1, maxScroll),
+                        activityAlpha: 0.85,
+                        clipPx: listClip
+                    )
+                }
+            }
+            ux = innerX
+            _ = ux
+        } else if sheet.folders.count > 1 {
+            // Quiet borderless quick-pick folder chips row when browser is collapsed
             let chipY = cy + folderBarH + 8
             var chipX = innerX
             let chipIndices = visibleFolderChipIndices(count: sheet.folders.count, selected: sheet.selectedFolderIndex, maxChips: 4)
@@ -693,10 +1042,10 @@ public enum ModalSheetsView {
         UIPrimitives.drawTextWell(
             ctx: ctx,
             x: innerX, y: cy, w: innerW, h: promptWellH,
-            focused: !sheet.isSubmitting, radius: 10, clipPx: sheetClip
+            focused: !sheet.isSubmitting && !sheet.folderBrowserOpen, radius: 10, clipPx: sheetClip
         )
 
-        let caretAlpha: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.92 : 0.18
+        let caretAlpha: Float = (!sheet.folderBrowserOpen && sin(elapsedTime * 5.4) > -0.22) ? 0.92 : 0.0
         let textX = innerX + 12
         let textY = cy + 12
         let textMaxW = CGFloat(max(60, innerW - 26))

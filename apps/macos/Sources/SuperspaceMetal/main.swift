@@ -699,12 +699,22 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     return "\(captureDir)/08-settings-surface.png"
 
                 case 42:
-                    // 9. De-Slopped New Session Liquid Glass Sheet (Super / Auto / Ask / Plan)
+                    // 9. De-Slopped New Session Liquid Glass Sheet with Inline Directory Browser
                     state.companionSlots = [.diffs]
-                state.snapSpaceSlotTransitions()
+                    state.snapSpaceSlotTransitions()
                     state.newSessionSheet.isOpen = true
-                    state.newSessionSheet.folders = ["/Users/demo/acme-app", "/Users/demo/field-notes", "/Users/demo/superspace"]
+                    state.newSessionSheet.folders = [
+                        "/Users/demo/Backdrop",
+                        "/Users/demo/Sensei3",
+                        "/Users/demo/superspace",
+                        "/Users/demo/mintly",
+                        "/Users/demo/acme-app",
+                        "/Users/demo/field-notes"
+                    ]
                     state.newSessionSheet.selectedFolderIndex = 0
+                    state.newSessionSheet.folderBrowserOpen = true
+                    state.newSessionSheet.folderSearchQuery = ""
+                    state.newSessionSheet.folderHighlightIndex = 2
                     state.newSessionSheet.selectedBackendIndex = 0
                     state.newSessionSheet.selectedModeIndex = 0
                     state.elapsedTime = 8.8

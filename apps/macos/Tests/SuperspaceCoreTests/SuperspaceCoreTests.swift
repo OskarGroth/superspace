@@ -1696,4 +1696,38 @@ final class SuperspaceCoreTests: XCTestCase {
         state.elapsedTime = 11.20
         XCTAssertEqual(state.scrollbarAlpha(lastActivityTime: state.chatScrollActivityTime), 0.0, accuracy: 0.001)
     }
+
+    func testNewSessionInlineDirectoryBrowserFuzzySearchAndSafeLocalFiltering() throws {
+        var sheet = NewSessionSheetState(isOpen: true)
+        sheet.reset(folders: [
+            "/Users/demo/Backdrop",
+            "/Users/demo/Sensei3",
+            "/Users/demo/superspace",
+            "/Users/demo/mintly"
+        ])
+        XCTAssertFalse(sheet.folderBrowserOpen)
+        sheet.toggleFolderBrowser()
+        XCTAssertTrue(sheet.folderBrowserOpen)
+        XCTAssertEqual(sheet.filteredFolderIndices().count, 4)
+
+        // Instant fuzzy search finds `superspace` first
+        sheet.updateFolderSearch("sup")
+        let matches = sheet.filteredFolderIndices()
+        XCTAssertEqual(matches, [2])
+
+        // Committing highlighted folder selects it and closes the browser cleanly
+        sheet.commitHighlightedFolder()
+        XCTAssertFalse(sheet.folderBrowserOpen)
+        XCTAssertEqual(sheet.selectedFolder, "/Users/demo/superspace")
+
+        // Local directory listing skips secret credential directories (`.ssh`, `.claude`, `.codex`)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dir-browse-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("alpha"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".ssh"), withIntermediateDirectories: true)
+        let listed = NewSessionSheetState.listSafeSubdirectories(at: tmp.path)
+        XCTAssertEqual(listed.map { ($0 as NSString).lastPathComponent }, ["alpha"])
+    }
 }

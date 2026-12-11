@@ -1365,6 +1365,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
+        // Scroll inline New Session directory browser when open
+        if state.newSessionSheet.isOpen && state.newSessionSheet.folderBrowserOpen {
+            let delta = -Float(event.scrollingDeltaY) * Float(scrollScale)
+            state.newSessionSheet.scrollFolderBrowser(deltaY: delta)
+            state.markDirty()
+            return
+        }
+
         // Scroll multi-line pure-Metal composer when hovering inside capsule
         if let scene = renderer.lastScene,
            scene.capsuleRectPt.contains(pt),
@@ -1582,6 +1590,28 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         case .cycleNewSessionFolder(let delta):
             state.newSessionSheet.cycleFolder(delta: delta)
             state.markDirty()
+        case .toggleNewSessionFolderBrowser:
+            state.newSessionSheet.toggleFolderBrowser()
+            window?.makeFirstResponder(self)
+            state.markDirty()
+        case .toggleNewSessionLocalBrowse:
+            if state.newSessionSheet.browsingLocalDisk {
+                state.newSessionSheet.browsingLocalDisk = false
+                state.newSessionSheet.folderScrollY = 0
+                state.newSessionSheet.folderHighlightIndex = 0
+            } else {
+                let startDir = state.newSessionSheet.selectedFolder.isEmpty
+                    ? NSHomeDirectory()
+                    : state.newSessionSheet.selectedFolder
+                state.newSessionSheet.navigateLocalDirectory(startDir)
+            }
+            state.markDirty()
+        case .navigateLocalDir(let path):
+            state.newSessionSheet.navigateLocalDirectory(path)
+            state.markDirty()
+        case .selectLocalDirAsFolder(let path):
+            state.newSessionSheet.selectLocalDirectoryAsFolder(path)
+            state.markDirty()
         case .selectNewSessionBackend(let idx):
             state.newSessionSheet.selectBackend(at: idx)
             state.markDirty()
@@ -1589,6 +1619,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.newSessionSheet.selectMode(at: idx)
             state.markDirty()
         case .focusNewSessionPrompt:
+            if state.newSessionSheet.folderBrowserOpen {
+                state.newSessionSheet.folderBrowserOpen = false
+            }
             window?.makeFirstResponder(self)
             state.markDirty()
         case .submitNewSession:
@@ -1720,6 +1753,45 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // 0A. Active Floating Liquid Glass "New Session" sheet (`⌘N`)
         if state.newSessionSheet.isOpen {
+            if state.newSessionSheet.folderBrowserOpen {
+                if event.keyCode == 53 { // Escape closes just the folder browser
+                    state.newSessionSheet.folderBrowserOpen = false
+                    state.markDirty()
+                    return
+                }
+                if event.keyCode == 125 { // Down arrow
+                    state.newSessionSheet.stepFolderHighlight(delta: 1)
+                    state.markDirty()
+                    return
+                }
+                if event.keyCode == 126 { // Up arrow
+                    state.newSessionSheet.stepFolderHighlight(delta: -1)
+                    state.markDirty()
+                    return
+                }
+                if event.keyCode == 36 || event.keyCode == 76 { // Enter commits highlighted folder
+                    state.newSessionSheet.commitHighlightedFolder()
+                    state.markDirty()
+                    return
+                }
+                if event.keyCode == 51 { // Backspace edits folder search
+                    var q = state.newSessionSheet.folderSearchQuery
+                    if !q.isEmpty {
+                        q.removeLast()
+                        state.newSessionSheet.updateFolderSearch(q)
+                        state.markDirty()
+                    }
+                    return
+                }
+                if !flags.contains(.command) && !flags.contains(.control),
+                   let typed = event.characters, !typed.isEmpty,
+                   typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                    state.newSessionSheet.updateFolderSearch(state.newSessionSheet.folderSearchQuery + typed)
+                    state.markDirty()
+                    return
+                }
+                return
+            }
             if event.keyCode == 53 { // Escape
                 controller.setFocus(.none)
                 return

@@ -264,7 +264,8 @@ public enum SettingsSurfaceView {
 
         // MARK: 3. Backdrop (Style + Environment + Agent-Editable Artifact Controls)
         do {
-            let styles = BackdropStyle.allCases
+            // Keep `Contours` shader intact in code for artifact compatibility, but surface only `Void | Aurora` in UI.
+            let styles: [BackdropStyle] = [.void, .aurora]
             let environments = BackdropEnvironment.allCases
             let blockH: Float = 154
 
@@ -279,7 +280,7 @@ public enum SettingsSurfaceView {
                     clipPx: slotClip
                 )
 
-                // Style segmented control: Contours / Void / Aurora
+                // Style segmented control: Void / Aurora
                 let selectedStyleIdx = styles.firstIndex(of: backdrop.style) ?? 0
                 let styleRects = UIPrimitives.drawSegmentedControl(
                     ctx: ctx,
