@@ -34,6 +34,7 @@ private final class WeakDisplayLinkProxy: NSObject {
 final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate {
     let metalLayer = CAMetalLayer()
     let osrBridge: ChromiumOSRBridge
+    let appWindowBridge: ScreenCaptureWindowBridge
     let terminalPTY = LocalTerminalPTY()
     let renderer: MetalRenderer
     let state: WorkspaceState
@@ -106,11 +107,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         let osr = ChromiumOSRBridge(device: device, commandQueue: queue)
         self.osrBridge = osr
+        let appBridge = ScreenCaptureWindowBridge(device: device)
+        self.appWindowBridge = appBridge
         let metalRenderer = try MetalRenderer(
             device: device,
             commandQueue: queue,
             webProvider: osr,
-            terminalProvider: self.terminalPTY
+            terminalProvider: self.terminalPTY,
+            appWindowProvider: appBridge
         )
         self.renderer = metalRenderer
         self.state = state
@@ -238,6 +242,80 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if self.state.hasWebSlotOpen {
                 self.requestRender()
             }
+        }
+        state.appWindowPermissionGranted = appBridge.permissionGranted
+        appWindowBridge.onFrameAvailable = { [weak self] in
+            guard let self else { return }
+            if self.state.hasAppWindowSlotOpen {
+                self.requestRender()
+            }
+        }
+        appWindowBridge.onStateChanged = { [weak self] in
+            guard let self else { return }
+            self.state.appWindowPermissionGranted = self.appWindowBridge.permissionGranted
+            if let captured = self.appWindowBridge.capturedWindow {
+                self.state.capturedAppWindow = captured
+                self.state.selectedAppWindowID = captured.windowID
+            } else if !self.appWindowBridge.isCapturing {
+                self.state.capturedAppWindow = nil
+            }
+            self.state.markDirty()
+            self.requestRender()
+        }
+        state.onRefreshAppWindows = { [weak self] in
+            guard let self else { return }
+            self.appWindowBridge.refreshAvailableWindows { [weak self] windows, granted in
+                guard let self else { return }
+                self.state.availableAppWindows = windows
+                self.state.appWindowPermissionGranted = granted
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+        state.onSelectAppWindow = { [weak self] windowID in
+            guard let self else { return }
+            let targetSize = self.targetAppWindowSlotSizePt()
+                ?? CGSize(width: max(480, self.bounds.width * 0.50), height: max(360, self.bounds.height - 60))
+            let scale = self.backingScaleOverride ?? self.window?.backingScaleFactor ?? self.metalLayer.contentsScale
+            self.state.selectedAppWindowID = windowID
+            self.appWindowBridge.startCapture(windowID: windowID, targetSizePt: targetSize, scale: scale) { [weak self] captured in
+                guard let self else { return }
+                self.state.capturedAppWindow = captured
+                self.state.selectedAppWindowID = captured?.windowID
+                self.state.appWindowPermissionGranted = self.appWindowBridge.permissionGranted
+                self.state.markDirty()
+                self.requestRender()
+            }
+            self.state.markDirty()
+            self.requestRender()
+        }
+        state.onRequestScreenCapturePermission = { [weak self] in
+            guard let self else { return }
+            self.appWindowBridge.requestPermission()
+            self.state.appWindowPermissionGranted = self.appWindowBridge.permissionGranted
+            self.state.markDirty()
+            self.requestRender()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self else { return }
+                if self.appWindowBridge.refreshPermissionState() {
+                    self.state.onRefreshAppWindows?()
+                } else {
+                    self.state.appWindowPermissionGranted = false
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
+        }
+        state.onFocusCapturedApp = { [weak self] in
+            self?.appWindowBridge.focusCapturedApp()
+        }
+        state.onStopAppWindowCapture = { [weak self] in
+            guard let self else { return }
+            self.appWindowBridge.stopCapture()
+            self.state.capturedAppWindow = nil
+            self.state.selectedAppWindowID = nil
+            self.state.markDirty()
+            self.requestRender()
         }
         terminalPTY.onOutput = { [weak self] in
             self?.requestRender()
@@ -403,6 +481,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let payload = state.composerEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = state.pendingAttachments
         guard !payload.isEmpty || !attachments.isEmpty else { return }
+
+        if attachments.isEmpty && handleAppWindowIntentIfMatched(for: payload) {
+            state.composerEditor.clear()
+            state.composerHeightPt = 44
+            resetCaretBlinkTimer()
+            state.markDirty()
+            requestRender()
+            return
+        }
+
         guard client.sendMessage(text: payload, attachments: attachments) else {
             // Durable enqueue failed or host has no active session — keep draft, undo stack, and attachments intact.
             state.markDirty()
@@ -415,6 +503,84 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.composerHeightPt = 44
         resetCaretBlinkTimer()
         state.markDirty()
+    }
+
+    /// Detects explicit voice/chat macOS app intents (e.g. `"open Signal"` or `"tell Alex on Signal ..."`),
+    /// immediately bringing the live macOS app window onto the Space stage via ScreenCaptureKit.
+    /// Returns `true` for pure open intents so we skip an unnecessary LLM roundtrip.
+    @discardableResult
+    private func handleAppWindowIntentIfMatched(for prompt: String) -> Bool {
+        guard let match = AppWindowIntentMatcher.match(
+            prompt: prompt,
+            availableWindows: state.availableAppWindows
+        ) else {
+            return false
+        }
+
+        if !inHarnessMode && state.presentationMode == .osPlane && !state.isSummonedTarget {
+            controller.handle(action: .toggleSpaceSummon)
+        }
+
+        let hadWeb = state.hasWebSlotOpen
+        if !state.companionSlots.contains(.appWindow) {
+            if state.companionSlots.isEmpty || (state.companionSlots == [.surface] && state.selectedArtifact == nil) {
+                state.setPrimarySlot(.appWindow)
+            } else if state.companionSlots.count < 2 {
+                state.toggleCompanionSlot(.appWindow)
+            } else {
+                state.setPrimarySlot(.appWindow)
+            }
+        }
+        if let appIdx = state.companionSlots.firstIndex(of: .appWindow) {
+            state.activeFullscreenSlotIndex = appIdx
+        }
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        syncOSRLifecycle()
+        syncTerminalLifecycle()
+
+        let targetSize = targetAppWindowSlotSizePt()
+            ?? CGSize(width: max(480, bounds.width * 0.50), height: max(360, bounds.height - 60))
+        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+
+        let hasPermission = appWindowBridge.refreshPermissionState()
+        state.appWindowPermissionGranted = hasPermission
+
+        if !hasPermission {
+            appWindowBridge.requestPermission()
+            state.composerStatusNote = "Allow Screen Recording to stream \(match.appName) in Space"
+            state.composerStatusExpiry = state.elapsedTime + 3.8
+        } else if let win = match.window {
+            state.selectedAppWindowID = win.windowID
+            state.capturedAppWindow = win
+            appWindowBridge.startCapture(windowID: win.windowID, targetSizePt: targetSize, scale: scale) { [weak self] captured in
+                guard let self else { return }
+                self.state.capturedAppWindow = captured
+                self.state.selectedAppWindowID = captured?.windowID
+                self.state.appWindowPermissionGranted = self.appWindowBridge.permissionGranted
+                self.state.markDirty()
+                self.requestRender()
+            }
+            state.composerStatusNote = "Opened \(match.appName) in Space"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+        } else {
+            appWindowBridge.openAppByName(match.appName, targetSizePt: targetSize, scale: scale) { [weak self] captured in
+                guard let self else { return }
+                self.state.availableAppWindows = self.appWindowBridge.availableWindowsSnapshot
+                self.state.capturedAppWindow = captured
+                self.state.selectedAppWindowID = captured?.windowID
+                self.state.appWindowPermissionGranted = self.appWindowBridge.permissionGranted
+                self.state.markDirty()
+                self.requestRender()
+            }
+            state.composerStatusNote = "Opened \(match.appName) in Space"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+        }
+
+        state.markDirty()
+        requestRender()
+        return match.isPureOpenIntent
     }
 
     func prefillComposer(_ text: String) {
@@ -628,6 +794,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             realtimeVoice.shutdown()
             voiceRecorder.cancel()
             osrBridge.stop()
+            appWindowBridge.stopCapture()
             terminalPTY.stop()
             remoteTerminal?.stop()
             remoteTerminal = nil
@@ -686,6 +853,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self, self.window != nil else { return }
             self.startDisplayLink()
             self.preSizeOSRForTargetLayout(immediate: true)
+            self.syncAppWindowTargetSize()
             self.state.markDirty()
         }
 
@@ -705,6 +873,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self else { return }
             self.isWindowLiveResizing = false
             self.preSizeOSRForTargetLayout(immediate: true)
+            self.syncAppWindowTargetSize()
             self.state.markDirty()
             self.requestRender()
         }
@@ -728,6 +897,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if !inHarnessMode {
             syncHoldToTalkMonitors()
             syncWakeWordStandby()
+            // Quietly pre-populate capturable macOS windows ONLY if permission is already granted
+            // (never triggers an unsolicited macOS Screen Recording prompt on launch).
+            if CGPreflightScreenCaptureAccess() {
+                state.appWindowPermissionGranted = true
+                state.onRefreshAppWindows?()
+            } else {
+                state.appWindowPermissionGranted = false
+            }
         }
     }
 
@@ -745,6 +922,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let scale = window?.backingScaleFactor {
             metalLayer.contentsScale = scale
             preSizeOSRForTargetLayout(immediate: true)
+            syncAppWindowTargetSize()
             state.markDirty()
         }
     }
@@ -752,6 +930,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         preSizeOSRForTargetLayout(immediate: !isWindowLiveResizing)
+        syncAppWindowTargetSize()
         state.markDirty()
     }
 
@@ -805,6 +984,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         realtimeVoice.shutdown()
         voiceRecorder.cancel()
         osrBridge.stopForProcessExit()
+        appWindowBridge.stopCapture()
         terminalPTY.stop()
         remoteTerminal?.stop()
         remoteTerminal = nil
@@ -813,19 +993,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         renderer.remoteTerminalStatusLabel = nil
     }
 
-    /// Computes the exact settled `.web` viewport size in points for the committed layout target
-    /// (`bounds.size` when fullscreen target is committed, or settled FlexLayout split rect otherwise).
-    /// Enables Frame-0 Target-Size Pre-Sizing so Chromium reflows asynchronously during the ~250ms
-    /// spring flight instead of waiting ~1s for `expansionSpring.isSettled`.
-    private func targetWebSlotSizePt() -> CGSize? {
+    private func targetSlotSizePt(for targetKind: CompanionSlotKind) -> CGSize? {
         let slots: [CompanionSlotKind] = state.companionSlots.isEmpty ? [.surface] : Array(state.companionSlots.prefix(2))
-        guard let webIdx = slots.firstIndex(of: .web) else { return nil }
+        guard let slotIdx = slots.firstIndex(of: targetKind) else { return nil }
 
         let W = Float(max(1, bounds.width))
         let H = Float(max(1, bounds.height))
         let fsIdx = max(0, min(state.activeFullscreenSlotIndex, slots.count - 1))
 
-        if state.expansionSpring.target >= 0.5 && fsIdx == webIdx {
+        if state.expansionSpring.target >= 0.5 && fsIdx == slotIdx {
             return CGSize(width: CGFloat(W), height: CGFloat(H))
         }
 
@@ -881,10 +1057,30 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             ]
         )
         let resolved = FlexLayout.compute(rootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
-        if let rect = resolved.rect(for: "slot-\(webIdx)") {
+        if let rect = resolved.rect(for: "slot-\(slotIdx)") {
             return CGSize(width: max(200, rect.width), height: max(200, rect.height))
         }
-        return renderer.lastScene?.webSlotRectPt?.size
+        return targetKind == .web
+            ? renderer.lastScene?.webSlotRectPt?.size
+            : renderer.lastScene?.appWindowSlotRectPt?.size
+    }
+
+    /// Computes the exact settled `.web` viewport size in points for the committed layout target
+    /// (`bounds.size` when fullscreen target is committed, or settled FlexLayout split rect otherwise).
+    /// Enables Frame-0 Target-Size Pre-Sizing so Chromium reflows asynchronously during the ~250ms
+    /// spring flight instead of waiting ~1s for `expansionSpring.isSettled`.
+    private func targetWebSlotSizePt() -> CGSize? {
+        targetSlotSizePt(for: .web)
+    }
+
+    private func targetAppWindowSlotSizePt() -> CGSize? {
+        targetSlotSizePt(for: .appWindow)
+    }
+
+    private func syncAppWindowTargetSize() {
+        guard appWindowBridge.isCapturing, state.hasAppWindowSlotOpen, let targetSize = targetAppWindowSlotSizePt() else { return }
+        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+        appWindowBridge.updateTargetSize(widthPt: targetSize.width, heightPt: targetSize.height, scale: scale)
     }
 
     private func preSizeOSRForTargetLayout(immediate: Bool) {
@@ -1151,6 +1347,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if abs(committedTarget - lastCommittedExpansionTarget) > 0.01 {
                 lastCommittedExpansionTarget = committedTarget
                 preSizeOSRForTargetLayout(immediate: true)
+                syncAppWindowTargetSize()
             }
         }
 
@@ -1175,7 +1372,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             windowW: Float(sizePt.width),
             windowH: Float(sizePt.height),
             scale: Float(scale),
-            useNativeOverlayComposer: false
+            useNativeOverlayComposer: false,
+            appWindowProvider: appWindowBridge
         )
 
         // Sync layout-derived scroll bounds, pure-Metal composer metrics & OS Space / Ambient click-through BEFORE GPU encode
@@ -1200,7 +1398,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 scene: scene,
                 state: state,
                 drawable: drawable,
-                captureToPNGPath: capturePath
+                captureToPNGPath: capturePath,
+                appWindowProvider: appWindowBridge
             )
         }
 
@@ -1256,6 +1455,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     immediate: false
                 )
             }
+            if appWindowBridge.isCapturing, let appRect = renderer.lastScene?.appWindowSlotRectPt {
+                let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+                appWindowBridge.updateTargetSize(widthPt: appRect.width, heightPt: appRect.height, scale: scale)
+            }
         case .ended, .cancelled:
             guard pinchActive else { return }
             pinchActive = false
@@ -1264,6 +1467,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             // Target-Size Pre-Sizing: immediately resize Chromium to exact final fullscreen/split viewport
             // on frame 0 of commit so it finishes reflowing right as the ~250ms spring lands!
             preSizeOSRForTargetLayout(immediate: true)
+            syncAppWindowTargetSize()
             if chosen > 0.5 {
                 state.skyCardsVisible = true
                 state.skyCardsSpring.animate(to: 1.0)
@@ -1452,6 +1656,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             updateFloatingResizeHandles(at: pt, dragging: divider)
             preSizeOSRForTargetLayout(immediate: false)
+            syncAppWindowTargetSize()
             return
         }
         if composerSelectionDragging {
@@ -1610,6 +1815,19 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 )
                 return
             }
+            if kind == .appWindow, appWindowBridge.isCapturing,
+               let appRect = renderer.lastScene?.appWindowSlotRectPt,
+               appRect.width > 1, appRect.height > 1 {
+                controller.setFocus(.none)
+                if state.presentationMode == .window && pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
+                    window?.performDrag(with: event)
+                    return
+                }
+                let nx = max(0.0, min(1.0, (pt.x - appRect.origin.x) / appRect.width))
+                let ny = max(0.0, min(1.0, (pt.y - appRect.origin.y) / appRect.height))
+                appWindowBridge.forwardClick(normalizedX: nx, normalizedY: ny, doubleClick: event.clickCount >= 2)
+                return
+            }
             if kind == .diffs {
                 if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
                     controller.setFocus(.none)
@@ -1653,6 +1871,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 )
                 return
             }
+            if hitSlot.kind == .appWindow, appWindowBridge.isCapturing,
+               hitSlot.rect.width > 1, hitSlot.rect.height > 1 {
+                controller.setFocus(.none)
+                let appRect = renderer.lastScene?.appWindowSlotRectPt ?? hitSlot.rect
+                let nx = max(0.0, min(1.0, (pt.x - appRect.origin.x) / max(1, appRect.width)))
+                let ny = max(0.0, min(1.0, (pt.y - appRect.origin.y) / max(1, appRect.height)))
+                appWindowBridge.forwardClick(normalizedX: nx, normalizedY: ny, doubleClick: event.clickCount >= 2)
+                return
+            }
             if hitSlot.kind == .diffs {
                 if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
                     controller.setFocus(.none)
@@ -1682,6 +1909,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             updateFloatingResizeHandles(at: pt, dragging: nil)
             // Snap Chromium immediately to exact 1pt dimensions on divider release
             preSizeOSRForTargetLayout(immediate: true)
+            syncAppWindowTargetSize()
         }
         if composerSelectionDragging {
             composerSelectionDragging = false
@@ -1814,6 +2042,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let chosen = state.expansionSpring.endGesture()
                 lastCommittedExpansionTarget = chosen
                 preSizeOSRForTargetLayout(immediate: true)
+                syncAppWindowTargetSize()
             }
             return
         }
@@ -1879,6 +2108,23 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let delta = -Double(event.scrollingDeltaY) * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.settingsScrollSpring, currentValue: &state.settingsScrollY, maxScroll: state.settingsMaxScrollY)
                 state.settingsScrollActivityTime = state.elapsedTime
+                return
+
+            case .appWindow:
+                if appWindowBridge.isCapturing {
+                    let appRect = renderer.lastScene?.appWindowSlotRectPt ?? hit.rect
+                    let nx = max(0.0, min(1.0, (pt.x - appRect.origin.x) / max(1, appRect.width)))
+                    let ny = max(0.0, min(1.0, (pt.y - appRect.origin.y) / max(1, appRect.height)))
+                    appWindowBridge.forwardScroll(
+                        normalizedX: nx,
+                        normalizedY: ny,
+                        deltaY: CGFloat(Double(event.scrollingDeltaY) * scrollScale)
+                    )
+                } else {
+                    let delta = -Float(event.scrollingDeltaY) * Float(scrollScale)
+                    state.appWindowScrollY = max(0, min(state.appWindowMaxScrollY, state.appWindowScrollY + delta))
+                    state.markDirty()
+                }
                 return
             }
         }
@@ -2161,9 +2407,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         if shouldAutoSend {
             state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
+            let noteBeforeSubmit = state.composerStatusNote
             submitComposer()
-            state.composerStatusNote = "Sent voice prompt"
-            state.composerStatusExpiry = state.elapsedTime + 2.5
+            if state.composerStatusNote == noteBeforeSubmit || state.composerStatusNote == nil {
+                state.composerStatusNote = "Sent voice prompt"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+            }
             state.syncAmbientPillSpring()
             state.markDirty()
             requestRender()

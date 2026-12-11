@@ -163,6 +163,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     case web
     case shader
     case settings
+    case appWindow
 
     public var label: String {
         switch self {
@@ -172,6 +173,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .web: return "Preview"
         case .shader: return "Shaders"
         case .settings: return "Settings"
+        case .appWindow: return "App"
         }
     }
 
@@ -183,12 +185,13 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .web: return "Preview"
         case .shader: return "Shaders"
         case .settings: return "Settings"
+        case .appWindow: return "App"
         }
     }
 
     public var isBoundedViewport: Bool {
         switch self {
-        case .terminal, .web, .shader: return true
+        case .terminal, .web, .shader, .appWindow: return true
         case .diffs, .surface, .settings: return false
         }
     }
@@ -795,6 +798,13 @@ public enum HitAction {
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
     case toggleCommandPalette
+
+    // Live macOS App Window Capture actions
+    case selectAppWindow(UInt32)
+    case refreshAppWindows
+    case requestScreenCapturePermission
+    case focusCapturedApp
+    case clearSelectedAppWindow
 }
 
 public struct HitRegion {
@@ -852,12 +862,15 @@ public struct RenderScene {
     public let terminalSlotRectPt: CGRect?
     public let diffsSlotRectPt: CGRect?
     public let surfaceSlotRectPt: CGRect?
+    public let appWindowSlotRectPt: CGRect?
+    public let appWindowSlotOpacity: Float
     public let slotRectsPt: [CGRect]
     public let activeArtifactRectPt: CGRect
     public let chatColumnRectPt: CGRect
     public let sidebarWidthPt: Float
     public let webSlotGeo: Pass0SlotGeometry?
     public let shaderSlotGeo: Pass0SlotGeometry?
+    public let appWindowSlotGeo: Pass0SlotGeometry?
     public let glassBandsPx: [CGRect]
     public let fullyCoveredByOpaqueSlot: Bool
     public let webSlotSizePt: CGSize?
@@ -867,6 +880,7 @@ public struct RenderScene {
     public let artifactMaxScrollY: Double?
     public let diffMaxScrollY: Double?
     public let settingsMaxScrollY: Double?
+    public let appWindowMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
     public let backdropAlpha: Float
@@ -896,12 +910,15 @@ public struct RenderScene {
         terminalSlotRectPt: CGRect?,
         diffsSlotRectPt: CGRect?,
         surfaceSlotRectPt: CGRect?,
+        appWindowSlotRectPt: CGRect? = nil,
+        appWindowSlotOpacity: Float = 0,
         slotRectsPt: [CGRect],
         activeArtifactRectPt: CGRect,
         chatColumnRectPt: CGRect,
         sidebarWidthPt: Float,
         webSlotGeo: Pass0SlotGeometry?,
         shaderSlotGeo: Pass0SlotGeometry?,
+        appWindowSlotGeo: Pass0SlotGeometry? = nil,
         glassBandsPx: [CGRect],
         fullyCoveredByOpaqueSlot: Bool,
         webSlotSizePt: CGSize?,
@@ -911,6 +928,7 @@ public struct RenderScene {
         artifactMaxScrollY: Double? = nil,
         diffMaxScrollY: Double? = nil,
         settingsMaxScrollY: Double? = nil,
+        appWindowMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
         backdropAlpha: Float = 1.0,
@@ -939,12 +957,15 @@ public struct RenderScene {
         self.terminalSlotRectPt = terminalSlotRectPt
         self.diffsSlotRectPt = diffsSlotRectPt
         self.surfaceSlotRectPt = surfaceSlotRectPt
+        self.appWindowSlotRectPt = appWindowSlotRectPt
+        self.appWindowSlotOpacity = appWindowSlotOpacity
         self.slotRectsPt = slotRectsPt
         self.activeArtifactRectPt = activeArtifactRectPt
         self.chatColumnRectPt = chatColumnRectPt
         self.sidebarWidthPt = sidebarWidthPt
         self.webSlotGeo = webSlotGeo
         self.shaderSlotGeo = shaderSlotGeo
+        self.appWindowSlotGeo = appWindowSlotGeo
         self.glassBandsPx = glassBandsPx
         self.fullyCoveredByOpaqueSlot = fullyCoveredByOpaqueSlot
         self.webSlotSizePt = webSlotSizePt
@@ -954,6 +975,7 @@ public struct RenderScene {
         self.artifactMaxScrollY = artifactMaxScrollY
         self.diffMaxScrollY = diffMaxScrollY
         self.settingsMaxScrollY = settingsMaxScrollY
+        self.appWindowMaxScrollY = appWindowMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
         self.backdropAlpha = backdropAlpha
@@ -1256,6 +1278,20 @@ public final class WorkspaceState: @unchecked Sendable {
     public var osrFramesReceived: UInt64 = 0
     public var osrStatusNote: String = ""
 
+    // Live macOS App Window Capture (ScreenCaptureKit IOSurface -> Metal Pass 0B)
+    public var availableAppWindows: [CapturedAppWindowInfo] = []
+    public var selectedAppWindowID: UInt32? = nil
+    public var capturedAppWindow: CapturedAppWindowInfo? = nil
+    public var appWindowPermissionGranted: Bool = true
+    public var appWindowScrollY: Float = 0
+    public var appWindowMaxScrollY: Float = 0
+    public var hasAppWindowSlotOpen: Bool { companionSlots.contains(.appWindow) }
+    public var onSelectAppWindow: ((UInt32) -> Void)?
+    public var onRefreshAppWindows: (() -> Void)?
+    public var onRequestScreenCapturePermission: (() -> Void)?
+    public var onFocusCapturedApp: (() -> Void)?
+    public var onStopAppWindowCapture: (() -> Void)?
+
     // Frame telemetry (for live HUD & benchmark report)
     public var lastFrameIntervalMs: Double = 8.33
     public var lastPresentedIntervalMs: Double = 8.33
@@ -1302,6 +1338,10 @@ public final class WorkspaceState: @unchecked Sendable {
         if let maxSettings = scene.settingsMaxScrollY {
             settingsMaxScrollY = maxSettings
             settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollY))
+        }
+        if let maxApp = scene.appWindowMaxScrollY {
+            appWindowMaxScrollY = Float(maxApp)
+            appWindowScrollY = max(0, min(appWindowMaxScrollY, appWindowScrollY))
         }
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll
@@ -1413,7 +1453,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if !sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .vivid
             }
-        case .diffs, .terminal, .settings:
+        case .diffs, .terminal, .settings, .appWindow:
             if sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .nativeSurface
             }

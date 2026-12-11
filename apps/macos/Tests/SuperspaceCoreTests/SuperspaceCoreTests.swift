@@ -2215,4 +2215,331 @@ final class SuperspaceCoreTests: XCTestCase {
         state.voiceListeningMode = .streaming
         XCTAssertFalse(state.canSuspendTo0Hz, "Active voice recording must keep 120Hz alive for audio-reactive orb")
     }
+
+    // MARK: - AppWindow Intent Matcher & Live App Window Slot Lifecycle
+
+    private final class StubWebProvider: WebTextureProvider {
+        var latestTexture: MTLTexture? = nil
+        var isAvailable: Bool = false
+        var isRunning: Bool = false
+        var frameCount: UInt64 = 0
+        var statusNote: String = ""
+    }
+
+    private final class StubTerminalProvider: TerminalSurfaceProvider {
+        private let emulator = TerminalEmulator(cols: 80, rows: 24)
+        var isRunning: Bool = false
+        var title: String = "Terminal"
+        func snapshot() -> TerminalSnapshot { emulator.snapshot() }
+        func resize(cols: Int, rows: Int) { emulator.resize(cols: cols, rows: rows) }
+    }
+
+    private final class MockAppWindowProvider: AppWindowTextureProvider {
+        var latestTexture: MTLTexture? = nil
+        var isCapturing: Bool = false
+        var permissionGranted: Bool = true
+        var capturedWindow: CapturedAppWindowInfo? = nil
+        var frameCount: UInt64 = 0
+        var statusNote: String = "Connecting to window…"
+    }
+
+    func testAppWindowIntentMatcherDistinguishesLiveAppIntentsFromCodingProse() {
+        let smallSignal = CapturedAppWindowInfo(
+            windowID: 101,
+            pid: 500,
+            appName: "Signal",
+            bundleID: "org.whispersystems.signal-desktop",
+            windowTitle: "Quick Reply",
+            widthPt: 420,
+            heightPt: 360
+        )
+        let mainSignal = CapturedAppWindowInfo(
+            windowID: 102,
+            pid: 500,
+            appName: "Signal",
+            bundleID: "org.whispersystems.signal-desktop",
+            windowTitle: "Alex Rivera",
+            widthPt: 1180,
+            heightPt: 820
+        )
+        let slackWin = CapturedAppWindowInfo(
+            windowID: 201,
+            pid: 610,
+            appName: "Slack",
+            bundleID: "com.tinyspeck.slackmacgap",
+            windowTitle: "#engineering — Acme",
+            widthPt: 1320,
+            heightPt: 900
+        )
+        let linearWin = CapturedAppWindowInfo(
+            windowID: 301,
+            pid: 720,
+            appName: "Linear",
+            bundleID: "com.linear",
+            windowTitle: "Linear",
+            widthPt: 1280,
+            heightPt: 840
+        )
+        let windows = [smallSignal, mainSignal, slackWin, linearWin]
+
+        // Display title formatting
+        XCTAssertEqual(mainSignal.displayTitle, "Signal — Alex Rivera")
+        XCTAssertEqual(linearWin.displayTitle, "Linear")
+
+        // 1. Pure open intents pick largest window of the matched app
+        let openSignal = AppWindowIntentMatcher.match(prompt: "open Signal", availableWindows: windows)
+        XCTAssertEqual(openSignal, AppWindowIntentMatch(appName: "Signal", window: mainSignal, isPureOpenIntent: true))
+
+        let bringUpLinear = AppWindowIntentMatcher.match(prompt: "Bring up Linear in the space.", availableWindows: windows)
+        XCTAssertEqual(bringUpLinear, AppWindowIntentMatch(appName: "Linear", window: linearWin, isPureOpenIntent: true))
+
+        let pullUpSlack = AppWindowIntentMatcher.match(prompt: "pull up Slack in superspace", availableWindows: windows)
+        XCTAssertEqual(pullUpSlack, AppWindowIntentMatch(appName: "Slack", window: slackWin, isPureOpenIntent: true))
+
+        let focusSafari = AppWindowIntentMatcher.match(prompt: "switch to Safari here", availableWindows: windows)
+        XCTAssertEqual(focusSafari, AppWindowIntentMatch(appName: "Safari", window: nil, isPureOpenIntent: true))
+
+        let viewFigma = AppWindowIntentMatcher.match(prompt: "view Figma", availableWindows: windows)
+        XCTAssertEqual(viewFigma, AppWindowIntentMatch(appName: "Figma", window: nil, isPureOpenIntent: true))
+
+        // 2. Action + channel intents (`isPureOpenIntent == false`)
+        let tellSignal = AppWindowIntentMatcher.match(
+            prompt: "tell Alex on Signal I'm running 5 min late",
+            availableWindows: windows
+        )
+        XCTAssertEqual(tellSignal, AppWindowIntentMatch(appName: "Signal", window: mainSignal, isPureOpenIntent: false))
+
+        let replySlack = AppWindowIntentMatcher.match(
+            prompt: "draft a reply to Sarah in Slack about the release",
+            availableWindows: windows
+        )
+        XCTAssertEqual(replySlack, AppWindowIntentMatch(appName: "Slack", window: slackWin, isPureOpenIntent: false))
+
+        let sendWhatsApp = AppWindowIntentMatcher.match(
+            prompt: "send the deploy link via WhatsApp",
+            availableWindows: windows
+        )
+        XCTAssertEqual(sendWhatsApp, AppWindowIntentMatch(appName: "WhatsApp", window: nil, isPureOpenIntent: false))
+
+        let checkDiscord = AppWindowIntentMatcher.match(
+            prompt: "check unread messages on Discord",
+            availableWindows: windows
+        )
+        XCTAssertEqual(checkDiscord, AppWindowIntentMatch(appName: "Discord", window: nil, isPureOpenIntent: false))
+
+        // 3. Ordinary coding prose MUST NOT false-trigger
+        XCTAssertNil(AppWindowIntentMatcher.match(prompt: "fix the signal handler in C", availableWindows: windows))
+        XCTAssertNil(AppWindowIntentMatcher.match(prompt: "check notes in the code", availableWindows: windows))
+        XCTAssertNil(AppWindowIntentMatcher.match(prompt: "check the race condition in signal.c", availableWindows: windows))
+        XCTAssertNil(AppWindowIntentMatcher.match(prompt: "read comments in notes.md", availableWindows: windows))
+        XCTAssertNil(AppWindowIntentMatcher.match(prompt: "send a SIGTERM signal to the child process", availableWindows: windows))
+        XCTAssertNil(AppWindowIntentMatcher.match(prompt: "open the failing test in src/notes", availableWindows: windows))
+        XCTAssertNil(AppWindowIntentMatcher.match(prompt: "check webhook payloads on slack-bot", availableWindows: windows))
+        XCTAssertNil(AppWindowIntentMatcher.match(prompt: "   ", availableWindows: windows))
+    }
+
+    func testAppWindowSlotToggleAndCaptureSelectionLifecycle() throws {
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let palette = CommandPaletteController()
+        let controller = WorkspaceController(state: state, commandPalette: palette)
+
+        let signalWin = CapturedAppWindowInfo(
+            windowID: 404,
+            pid: 888,
+            appName: "Signal",
+            bundleID: "org.whispersystems.signal-desktop",
+            windowTitle: "Alex Rivera",
+            widthPt: 1200,
+            heightPt: 800
+        )
+        let calendarWin = CapturedAppWindowInfo(
+            windowID: 505,
+            pid: 999,
+            appName: "Calendar",
+            bundleID: "com.apple.iCal",
+            windowTitle: "December 2026",
+            widthPt: 1120,
+            heightPt: 760
+        )
+        state.availableAppWindows = [signalWin, calendarWin]
+
+        var selectedIDs: [UInt32] = []
+        var refreshCount = 0
+        var permissionRequestCount = 0
+        var focusCount = 0
+        var stopCount = 0
+        state.onSelectAppWindow = { selectedIDs.append($0) }
+        state.onRefreshAppWindows = { refreshCount += 1 }
+        state.onRequestScreenCapturePermission = { permissionRequestCount += 1 }
+        state.onFocusCapturedApp = { focusCount += 1 }
+        state.onStopAppWindowCapture = { stopCount += 1 }
+
+        // 1. Command Palette surfaces both the App Window toggle and running macOS apps
+        palette.updateQuery("App Window", state: state)
+        XCTAssertTrue(
+            palette.results.contains(where: { $0.title == "App Window · Bring live macOS app into Space" && $0.action == .toggleAppWindowSlot }),
+            "Command palette must surface the App Window toggle entry"
+        )
+
+        palette.updateQuery("Signal", state: state)
+        let signalItem = palette.results.first(where: { $0.action == .captureAppWindow(signalWin.windowID) })
+        XCTAssertNotNil(signalItem)
+        XCTAssertEqual(signalItem?.title, "Signal")
+        XCTAssertEqual(signalItem?.subtitle, "Alex Rivera")
+        XCTAssertEqual(signalItem?.category, "App")
+
+        // 2. Toggle `.appWindow` slot on & off via palette / hit action
+        XCTAssertFalse(state.hasAppWindowSlotOpen)
+        controller.executePaletteCommand(.toggleAppWindowSlot)
+        XCTAssertTrue(state.hasAppWindowSlotOpen)
+        XCTAssertEqual(refreshCount, 1)
+
+        // 3. Selecting a running app via palette captures it and updates state
+        controller.executePaletteCommand(.captureAppWindow(signalWin.windowID))
+        XCTAssertTrue(state.hasAppWindowSlotOpen)
+        XCTAssertEqual(state.selectedAppWindowID, signalWin.windowID)
+        XCTAssertEqual(state.capturedAppWindow, signalWin)
+        XCTAssertEqual(selectedIDs, [signalWin.windowID])
+
+        // 4. Focus, permission request, and clear-selection lifecycle
+        controller.handle(action: .focusCapturedApp)
+        XCTAssertEqual(focusCount, 1)
+
+        controller.handle(action: .requestScreenCapturePermission)
+        XCTAssertEqual(permissionRequestCount, 1)
+
+        controller.handle(action: .clearSelectedAppWindow)
+        XCTAssertNil(state.selectedAppWindowID)
+        XCTAssertNil(state.capturedAppWindow)
+        XCTAssertEqual(stopCount, 1)
+        XCTAssertEqual(refreshCount, 2)
+
+        // 5. SceneBuilder + MetalRenderer Pass 0B geometry and AppWindowSlotView states
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to verify AppWindowSlotView & Pass 0B rendering")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let mockProvider = MockAppWindowProvider()
+        state.setPrimarySlot(.appWindow)
+        state.snapSpaceSlotTransitions()
+
+        // 5a. Permission-denied state emits Grant + Refresh hit actions, zero Pass 0B geo
+        state.appWindowPermissionGranted = false
+        let permScene = renderer.prepareScene(
+            state: state,
+            windowW: 1280,
+            windowH: 800,
+            scale: 2.0,
+            appWindowProvider: mockProvider
+        )
+        XCTAssertNil(permScene.appWindowSlotGeo)
+        XCTAssertNotNil(permScene.appWindowSlotRectPt)
+        XCTAssertTrue(permScene.hitRegions.contains(where: {
+            if case .requestScreenCapturePermission = $0.action { return true }
+            return false
+        }))
+        XCTAssertTrue(permScene.hitRegions.contains(where: {
+            if case .refreshAppWindows = $0.action { return true }
+            return false
+        }))
+
+        // 5b. Picker state emits `.selectAppWindow` hit actions for running windows
+        state.appWindowPermissionGranted = true
+        state.selectedAppWindowID = nil
+        let pickerScene = renderer.prepareScene(
+            state: state,
+            windowW: 1280,
+            windowH: 800,
+            scale: 2.0,
+            appWindowProvider: mockProvider
+        )
+        XCTAssertNil(pickerScene.appWindowSlotGeo)
+        XCTAssertTrue(pickerScene.hitRegions.contains(where: {
+            if case .selectAppWindow(let id) = $0.action { return id == signalWin.windowID }
+            return false
+        }))
+        XCTAssertTrue(pickerScene.hitRegions.contains(where: {
+            if case .selectAppWindow(let id) = $0.action { return id == calendarWin.windowID }
+            return false
+        }))
+
+        // 5c. Connecting state (selected ID, texture not yet arrived) emits Switch App button
+        state.selectedAppWindowID = signalWin.windowID
+        let connectingScene = renderer.prepareScene(
+            state: state,
+            windowW: 1280,
+            windowH: 800,
+            scale: 2.0,
+            appWindowProvider: mockProvider
+        )
+        XCTAssertNil(connectingScene.appWindowSlotGeo)
+        XCTAssertTrue(connectingScene.hitRegions.contains(where: {
+            if case .clearSelectedAppWindow = $0.action { return true }
+            return false
+        }))
+
+        // 5d. Live streaming state (texture present) emits Pass 0B `appWindowSlotGeo` + top ribbon Switch/Focus
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: 320,
+            height: 200,
+            mipmapped: false
+        )
+        texDesc.usage = [.shaderRead]
+        texDesc.storageMode = .shared
+        let liveTex = try XCTUnwrap(device.makeTexture(descriptor: texDesc))
+        mockProvider.latestTexture = liveTex
+        mockProvider.isCapturing = true
+        mockProvider.capturedWindow = signalWin
+        state.capturedAppWindow = signalWin
+        state.menuBarPinnedOpen = true
+        state.syncMenuBarSpring(immediate: true)
+
+        let splitLiveScene = renderer.prepareScene(
+            state: state,
+            windowW: 1280,
+            windowH: 800,
+            scale: 2.0,
+            appWindowProvider: mockProvider
+        )
+        XCTAssertNotNil(splitLiveScene.appWindowSlotGeo)
+        XCTAssertGreaterThan(splitLiveScene.appWindowSlotGeo?.radiusPx ?? 0, 0)
+        XCTAssertTrue(splitLiveScene.hitRegions.contains(where: {
+            if case .clearSelectedAppWindow = $0.action { return true }
+            return false
+        }))
+        XCTAssertTrue(splitLiveScene.hitRegions.contains(where: {
+            if case .focusCapturedApp = $0.action { return true }
+            return false
+        }))
+
+        // Fullscreen morph drops corner radius to 0 and marks opaque slot coverage
+        state.setFullscreen(true, immediate: true)
+        let fullLiveScene = renderer.prepareScene(
+            state: state,
+            windowW: 1280,
+            windowH: 800,
+            scale: 2.0,
+            appWindowProvider: mockProvider
+        )
+        XCTAssertEqual(fullLiveScene.appWindowSlotGeo?.radiusPx ?? -1, 0, accuracy: 0.01)
+        XCTAssertTrue(fullLiveScene.fullyCoveredByOpaqueSlot)
+
+        let rendered = renderer.encodeOffscreen(
+            scene: fullLiveScene,
+            state: state,
+            appWindowProvider: mockProvider
+        )
+        XCTAssertNotNil(rendered)
+
+        // Closing the `.appWindow` slot stops capture
+        state.companionSlots = [.surface, .appWindow]
+        controller.handle(action: .toggleSlot(.appWindow))
+        XCTAssertFalse(state.hasAppWindowSlotOpen)
+        XCTAssertEqual(stopCount, 2)
+    }
 }

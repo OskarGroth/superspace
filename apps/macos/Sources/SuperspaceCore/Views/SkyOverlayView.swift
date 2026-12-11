@@ -216,6 +216,8 @@ public enum SkyOverlayView {
         webSlotOpacity: Float,
         shaderSlotRectPt: CGRect?,
         shaderSlotOpacity: Float,
+        appWindowSlotRectPt: CGRect? = nil,
+        appWindowSlotOpacity: Float = 0,
         webProvider: WebTextureProvider,
         chatRect: CGRect,
         capsuleRect: CGRect,
@@ -422,17 +424,23 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // 6. Calm surface toggles (`Changes` / `Terminal`) on the right — pure typography + micro-light underline
-                let rightSurfaces: [CompanionSlotKind] = [.terminal, .diffs]
+                // 6. Calm surface toggles (`Changes` / `Terminal` / `App`) on the right — pure typography + micro-light underline
+                let rightSurfaces: [CompanionSlotKind] = [.appWindow, .terminal, .diffs]
                 rx -= 4
                 for kind in rightSurfaces {
                     let isActive = slots.contains(kind)
                     let role: FontRole = isActive ? .medium : .regular
-                    let w = Float(atlas.measureWidth(text: kind.shortLabel, role: role, sizePt: 12.0))
+                    let label: String = {
+                        if kind == .appWindow, let captured = state.capturedAppWindow, !captured.appName.isEmpty {
+                            return atlas.truncateSingleLine(text: captured.appName, role: role, sizePt: 12.0, maxWidthPt: 88)
+                        }
+                        return kind.shortLabel
+                    }()
+                    let w = Float(atlas.measureWidth(text: label, role: role, sizePt: 12.0))
                     if rx - 20 - w <= notchMaxX { break }
                     rx -= (20 + w)
                     ctx.drawLine(
-                        kind.shortLabel,
+                        label,
                         x: rx, y: textY,
                         role: role, sizePt: 12.0,
                         color: isActive ? activeTextCol : quietTextCol,
@@ -473,6 +481,7 @@ public enum SkyOverlayView {
                                 action: .toggleFullscreen
                             ))
                         }
+                        lx += splitW + 22
                     }
                 } else {
                     // Calm active workspace/project context (clicking opens `⌘K` Command Palette)
@@ -550,6 +559,32 @@ public enum SkyOverlayView {
                             ))
                         }
                         lx += pw + 16
+                    }
+                }
+
+                // When a live macOS app window (`.appWindow`) is actively streaming, surface quiet
+                // borderless `Switch` and `Focus` controls inside the hover top ribbon (zero chrome over app pixels!).
+                if appWindowSlotRectPt != nil && appWindowSlotOpacity > 0.3 && state.capturedAppWindow != nil {
+                    let appActions: [(label: String, action: HitAction)] = [
+                        ("Switch", .clearSelectedAppWindow),
+                        ("Focus", .focusCapturedApp)
+                    ]
+                    for item in appActions {
+                        let aw = Float(atlas.measureWidth(text: item.label, role: .medium, sizePt: 12.0))
+                        if lx + aw > leftMaxX { break }
+                        ctx.drawLine(
+                            item.label,
+                            x: lx, y: textY,
+                            role: .medium, sizePt: 12.0,
+                            color: quietTextCol, opacity: easeAlpha * 0.78
+                        )
+                        if canHit {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(aw + 16), height: CGFloat(hitH)),
+                                action: item.action
+                            ))
+                        }
+                        lx += aw + 18
                     }
                 }
             }

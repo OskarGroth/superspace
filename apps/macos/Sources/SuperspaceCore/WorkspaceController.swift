@@ -283,6 +283,7 @@ public final class WorkspaceController {
         state.settingsOpen = false
         setFocus(.settings)
         let hadWeb = state.hasWebSlotOpen
+        let hadAppWindow = state.hasAppWindowSlotOpen
         if !state.companionSlots.contains(.settings) {
             if state.companionSlots.count < 2 {
                 state.companionSlots.append(.settings)
@@ -298,9 +299,31 @@ public final class WorkspaceController {
         if hadWeb != state.hasWebSlotOpen {
             state.onWebContentChanged?()
         }
+        if hadAppWindow && !state.hasAppWindowSlotOpen {
+            state.onStopAppWindowCapture?()
+        }
         hostDelegate?.syncOSRLifecycle()
         hostDelegate?.syncTerminalLifecycle()
         state.markDirty()
+    }
+
+    private func openAppWindowSlotIfNeeded() {
+        let hadWeb = state.hasWebSlotOpen
+        if !state.companionSlots.contains(.appWindow) {
+            if state.companionSlots.count < 2 {
+                state.companionSlots.append(.appWindow)
+            } else {
+                state.companionSlots[1] = .appWindow
+            }
+        }
+        if let idx = state.companionSlots.firstIndex(of: .appWindow) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
     }
 
     private func closeSettingsSlot() {
@@ -405,9 +428,22 @@ public final class WorkspaceController {
             if state.focusTarget == .composer {
                 setFocus(.none)
             }
+            let hadAppWindow = state.hasAppWindowSlotOpen
             state.toggleCompanionSlot(kind)
             if kind == .diffs, let sid = activeSessionId {
                 client?.fetchChanges(sessionId: sid)
+            }
+            if kind == .appWindow {
+                if state.hasAppWindowSlotOpen {
+                    if let idx = state.companionSlots.firstIndex(of: .appWindow) {
+                        state.activeFullscreenSlotIndex = idx
+                    }
+                    state.onRefreshAppWindows?()
+                } else if hadAppWindow {
+                    state.onStopAppWindowCapture?()
+                }
+            } else if hadAppWindow && !state.hasAppWindowSlotOpen {
+                state.onStopAppWindowCapture?()
             }
             hostDelegate?.syncOSRLifecycle()
             hostDelegate?.syncTerminalLifecycle()
@@ -634,6 +670,38 @@ public final class WorkspaceController {
         case .toggleCommandPalette:
             toggleCommandPalette()
 
+        case .selectAppWindow(let windowID):
+            if state.focusTarget == .composer {
+                setFocus(.none)
+            }
+            openAppWindowSlotIfNeeded()
+            state.selectedAppWindowID = windowID
+            if let matched = state.availableAppWindows.first(where: { $0.windowID == windowID }) {
+                state.capturedAppWindow = matched
+            }
+            state.onSelectAppWindow?(windowID)
+            state.markDirty()
+
+        case .refreshAppWindows:
+            state.onRefreshAppWindows?()
+            state.markDirty()
+
+        case .requestScreenCapturePermission:
+            state.onRequestScreenCapturePermission?()
+            state.markDirty()
+
+        case .focusCapturedApp:
+            state.onFocusCapturedApp?()
+            state.markDirty()
+
+        case .clearSelectedAppWindow:
+            state.selectedAppWindowID = nil
+            state.capturedAppWindow = nil
+            state.appWindowScrollY = 0
+            state.onStopAppWindowCapture?()
+            state.onRefreshAppWindows?()
+            state.markDirty()
+
         case .focusSlot(let idx):
             if idx >= 0 && idx < state.companionSlots.count {
                 state.activeFullscreenSlotIndex = idx
@@ -809,6 +877,10 @@ public final class WorkspaceController {
         case .toggleOSPlane:
             let next: WindowPresentationMode = (state.presentationMode == .osPlane) ? .window : .osPlane
             handle(action: .setPresentationMode(next))
+        case .toggleAppWindowSlot:
+            handle(action: .toggleSlot(.appWindow))
+        case .captureAppWindow(let windowID):
+            handle(action: .selectAppWindow(windowID))
         case .loadChatStressTest:
             let payload = StressTestFixtures.makeHeavyChatThread(turnCount: 200)
             commandPalette.close()

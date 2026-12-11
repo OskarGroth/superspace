@@ -17,6 +17,7 @@ public final class MetalRenderer {
     public let commandPalette = CommandPaletteController()
     public let webProvider: WebTextureProvider
     public let terminalProvider: TerminalSurfaceProvider
+    public var appWindowProvider: AppWindowTextureProvider?
     public let imageCache: ChatImageTextureCache
     public let ctx: RenderContext
 
@@ -91,7 +92,8 @@ public final class MetalRenderer {
         device: MTLDevice,
         commandQueue: MTLCommandQueue? = nil,
         webProvider: WebTextureProvider,
-        terminalProvider: TerminalSurfaceProvider
+        terminalProvider: TerminalSurfaceProvider,
+        appWindowProvider: AppWindowTextureProvider? = nil
     ) throws {
         self.device = device
         guard let queue = commandQueue ?? device.makeCommandQueue() else {
@@ -101,6 +103,7 @@ public final class MetalRenderer {
         self.atlas = CoreTextAtlas(device: device)
         self.webProvider = webProvider
         self.terminalProvider = terminalProvider
+        self.appWindowProvider = appWindowProvider
         self.imageCache = ChatImageTextureCache(device: device)
         self.ctx = RenderContext(atlas: self.atlas, selection: self.selection)
 
@@ -244,13 +247,15 @@ public final class MetalRenderer {
         windowW: Float,
         windowH: Float,
         scale: Float,
-        useNativeOverlayComposer: Bool = false
+        useNativeOverlayComposer: Bool = false,
+        appWindowProvider: AppWindowTextureProvider? = nil
     ) -> RenderScene {
         // Proactively reset glyph atlas BEFORE frame geometry if nearly full (>80%)
         atlas.resetIfNearlyFull()
 
         ctx.clearFrameLists()
         let atlasResetBefore = atlas.resetCount
+        let effectiveAppWindowProvider = appWindowProvider ?? self.appWindowProvider
 
         var scene = SceneBuilder.build(
             ctx: ctx,
@@ -266,7 +271,8 @@ public final class MetalRenderer {
             windowH: windowH,
             scale: scale,
             useNativeOverlayComposer: useNativeOverlayComposer,
-            onRequestSessionImage: onRequestSessionImage
+            onRequestSessionImage: onRequestSessionImage,
+            appWindowProvider: effectiveAppWindowProvider
         )
 
         // If an emergency mid-frame atlas reset occurred, rebuild geometry ONCE on the fresh atlas
@@ -286,7 +292,8 @@ public final class MetalRenderer {
                 windowH: windowH,
                 scale: scale,
                 useNativeOverlayComposer: useNativeOverlayComposer,
-                onRequestSessionImage: onRequestSessionImage
+                onRequestSessionImage: onRequestSessionImage,
+                appWindowProvider: effectiveAppWindowProvider
             )
         }
 
@@ -305,7 +312,8 @@ public final class MetalRenderer {
         scene: RenderScene,
         state: WorkspaceState,
         drawable: CAMetalDrawable,
-        captureToPNGPath: String? = nil
+        captureToPNGPath: String? = nil,
+        appWindowProvider: AppWindowTextureProvider? = nil
     ) -> Bool {
         let pxW = max(4, drawable.texture.width)
         let pxH = max(4, drawable.texture.height)
@@ -333,7 +341,8 @@ public final class MetalRenderer {
             blurQuarter: blurQuarter,
             primaryDstTex: targetTex,
             secondaryPresentTex: wantCapture ? drawable.texture : nil,
-            forceContoursRefresh: wantCapture
+            forceContoursRefresh: wantCapture,
+            appWindowProvider: appWindowProvider ?? self.appWindowProvider
         )
 
         let presentedCb = self.onFramePresented
@@ -382,7 +391,8 @@ public final class MetalRenderer {
         state: WorkspaceState,
         widthPx: Int? = nil,
         heightPx: Int? = nil,
-        captureToPNGPath: String? = nil
+        captureToPNGPath: String? = nil,
+        appWindowProvider: AppWindowTextureProvider? = nil
     ) -> MTLTexture? {
         let pxW = max(4, widthPx ?? scene.windowSizePx.width)
         let pxH = max(4, heightPx ?? scene.windowSizePx.height)
@@ -408,7 +418,8 @@ public final class MetalRenderer {
             blurQuarter: blurQuarter,
             primaryDstTex: dstTex,
             secondaryPresentTex: nil,
-            forceContoursRefresh: true
+            forceContoursRefresh: true,
+            appWindowProvider: appWindowProvider ?? self.appWindowProvider
         )
 
         let sem = inflightSemaphore
@@ -434,7 +445,8 @@ public final class MetalRenderer {
         sizePt: CGSize,
         backingScale: CGFloat,
         useNativeOverlayComposer: Bool = false,
-        captureToPNGPath: String? = nil
+        captureToPNGPath: String? = nil,
+        appWindowProvider: AppWindowTextureProvider? = nil
     ) -> Bool {
         renderFrame(
             to: layer,
@@ -442,7 +454,8 @@ public final class MetalRenderer {
             sizePt: sizePt,
             backingScale: backingScale,
             useNativeOverlayComposer: useNativeOverlayComposer,
-            captureToPNGPath: captureToPNGPath
+            captureToPNGPath: captureToPNGPath,
+            appWindowProvider: appWindowProvider
         )
     }
 
@@ -453,7 +466,8 @@ public final class MetalRenderer {
         sizePt: CGSize,
         backingScale: CGFloat,
         useNativeOverlayComposer: Bool = false,
-        captureToPNGPath: String? = nil
+        captureToPNGPath: String? = nil,
+        appWindowProvider: AppWindowTextureProvider? = nil
     ) -> Bool {
         let pxW = max(4, Int((sizePt.width * backingScale).rounded()))
         let pxH = max(4, Int((sizePt.height * backingScale).rounded()))
@@ -466,7 +480,8 @@ public final class MetalRenderer {
             windowW: Float(sizePt.width),
             windowH: Float(sizePt.height),
             scale: Float(backingScale),
-            useNativeOverlayComposer: useNativeOverlayComposer
+            useNativeOverlayComposer: useNativeOverlayComposer,
+            appWindowProvider: appWindowProvider
         )
         guard let drawable = layer.nextDrawable() else {
             return false
@@ -475,7 +490,8 @@ public final class MetalRenderer {
             scene: scene,
             state: state,
             drawable: drawable,
-            captureToPNGPath: captureToPNGPath
+            captureToPNGPath: captureToPNGPath,
+            appWindowProvider: appWindowProvider
         )
     }
 
@@ -485,19 +501,22 @@ public final class MetalRenderer {
         sizePt: CGSize,
         backingScale: CGFloat,
         useNativeOverlayComposer: Bool = false,
-        captureToPNGPath: String? = nil
+        captureToPNGPath: String? = nil,
+        appWindowProvider: AppWindowTextureProvider? = nil
     ) -> MTLTexture? {
         let scene = prepareScene(
             state: state,
             windowW: Float(sizePt.width),
             windowH: Float(sizePt.height),
             scale: Float(backingScale),
-            useNativeOverlayComposer: useNativeOverlayComposer
+            useNativeOverlayComposer: useNativeOverlayComposer,
+            appWindowProvider: appWindowProvider
         )
         return encodeOffscreen(
             scene: scene,
             state: state,
-            captureToPNGPath: captureToPNGPath
+            captureToPNGPath: captureToPNGPath,
+            appWindowProvider: appWindowProvider
         )
     }
 
@@ -511,7 +530,8 @@ public final class MetalRenderer {
         blurQuarter: MTLTexture,
         primaryDstTex: MTLTexture,
         secondaryPresentTex: MTLTexture?,
-        forceContoursRefresh: Bool
+        forceContoursRefresh: Bool,
+        appWindowProvider: AppWindowTextureProvider?
     ) {
         let currentSlot = ringSlot
         ringSlot = (ringSlot + 1) % 3
@@ -630,6 +650,11 @@ public final class MetalRenderer {
                 } else {
                     drawArtifactQuad(ws, sceneMode: 2.0, texture: nil)
                 }
+            }
+
+            if let aw = scene.appWindowSlotGeo, aw.opacity > 0.01,
+               let awTex = appWindowProvider?.latestTexture {
+                drawArtifactQuad(aw, sceneMode: 4, texture: awTex)
             }
 
             if let ss = scene.shaderSlotGeo, ss.opacity > 0.01 {

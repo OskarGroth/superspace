@@ -44,6 +44,8 @@ let package = Package(
                 .linkedFramework("CoreText"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("IOSurface"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("ImageIO"),

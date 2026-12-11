@@ -19,7 +19,8 @@ public enum SceneBuilder {
         windowH: Float,
         scale: Float,
         useNativeOverlayComposer: Bool,
-        onRequestSessionImage: ((String, String) -> Void)?
+        onRequestSessionImage: ((String, String) -> Void)?,
+        appWindowProvider: AppWindowTextureProvider? = nil
     ) -> RenderScene {
         let W = max(1, windowW)
         let H = max(1, windowH)
@@ -158,15 +159,19 @@ public enum SceneBuilder {
         let fsRadiusPt = max(0, 14.0 * (1.0 - smoothstep(0.0, 0.96, expClamped)))
         var webSlotGeo: Pass0SlotGeometry? = nil
         var shaderSlotGeo: Pass0SlotGeometry? = nil
+        var appWindowSlotGeo: Pass0SlotGeometry? = nil
         var webSlotRectPt: CGRect? = nil
         var terminalSlotRectPt: CGRect? = nil
         var diffsSlotRectPt: CGRect? = nil
         var surfaceSlotRectPt: CGRect? = nil
+        var appWindowSlotRectPt: CGRect? = nil
+        var appWindowSlotOpacity: Float = 0
         var diffSlotClipPx: SIMD4<Float> = .zero
 
         var diffMaxScrollY: Double? = nil
         var artifactMaxScrollY: Double? = nil
         var settingsMaxScrollY: Double? = nil
+        var appWindowMaxScrollY: Double? = nil
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
         var clampedTerminalScrollLines: Int? = nil
 
@@ -275,6 +280,31 @@ public enum SceneBuilder {
                     ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .settingsSurfaceAction(hit.action)))
                 }
                 settingsMaxScrollY = settingsResult.maxScrollY
+            case .appWindow:
+                appWindowSlotRectPt = rectPt
+                appWindowSlotOpacity = slotAlpha
+                if appWindowProvider?.latestTexture != nil {
+                    appWindowSlotGeo = Pass0SlotGeometry(
+                        rectPt: rectPt,
+                        rectPx: slotRectPx,
+                        radiusPx: slotRadiusPt * scale,
+                        opacity: slotAlpha
+                    )
+                } else {
+                    let prevLayer = ctx.activeLayer
+                    ctx.activeLayer = .base
+                    appWindowMaxScrollY = AppWindowSlotView.render(
+                        ctx: ctx,
+                        state: state,
+                        appWindowProvider: appWindowProvider,
+                        rectPt: rectPt,
+                        isFullscreenSlot: isFS,
+                        expClamped: expClamped,
+                        safeTopInset: safeTopPt,
+                        alpha: slotAlpha
+                    )
+                    ctx.activeLayer = prevLayer
+                }
             }
         }
 
@@ -438,6 +468,8 @@ public enum SceneBuilder {
             webSlotOpacity: webSlotGeo?.opacity ?? 0,
             shaderSlotRectPt: shaderSlotGeo?.rectPt,
             shaderSlotOpacity: shaderSlotGeo?.opacity ?? 0,
+            appWindowSlotRectPt: appWindowSlotRectPt,
+            appWindowSlotOpacity: appWindowSlotOpacity,
             webProvider: webProvider,
             chatRect: chatRect,
             capsuleRect: capsuleRect,
@@ -510,6 +542,12 @@ public enum SceneBuilder {
                ss.radiusPx < 0.25 {
                 return true
             }
+            if let aw = appWindowSlotGeo, appWindowProvider?.latestTexture != nil,
+               aw.rectPx.x <= 0.5 && aw.rectPx.y <= 0.5 &&
+               aw.rectPx.z >= Float(pxW) - 0.5 && aw.rectPx.w >= Float(pxH) - 0.5 &&
+               aw.radiusPx < 0.25 {
+                return true
+            }
             return false
         }()
 
@@ -537,12 +575,15 @@ public enum SceneBuilder {
             terminalSlotRectPt: terminalSlotRectPt,
             diffsSlotRectPt: diffsSlotRectPt,
             surfaceSlotRectPt: surfaceSlotRectPt,
+            appWindowSlotRectPt: appWindowSlotRectPt,
+            appWindowSlotOpacity: appWindowSlotOpacity,
             slotRectsPt: slotRectsPt,
             activeArtifactRectPt: activeArtifactRectPt,
             chatColumnRectPt: chatRect,
             sidebarWidthPt: sidebarW,
             webSlotGeo: webSlotGeo,
             shaderSlotGeo: shaderSlotGeo,
+            appWindowSlotGeo: appWindowSlotGeo,
             glassBandsPx: glassBandsPx,
             fullyCoveredByOpaqueSlot: fullyCoveredByOpaqueSlot,
             webSlotSizePt: desiredWebSlotSizePt,
@@ -552,6 +593,7 @@ public enum SceneBuilder {
             artifactMaxScrollY: artifactMaxScrollY,
             diffMaxScrollY: diffMaxScrollY,
             settingsMaxScrollY: settingsMaxScrollY,
+            appWindowMaxScrollY: appWindowMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
             backdropConfig: state.backdropConfig,
             backdropAlpha: backdropAlpha,

@@ -23,6 +23,8 @@ public enum PaletteAction: Equatable {
     case retryOutbox
     case loadChatStressTest
     case toggleOSPlane
+    case toggleAppWindowSlot
+    case captureAppWindow(UInt32)
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -172,6 +174,7 @@ public final class CommandPaletteController {
         list.reserveCapacity(
             state.sessions.count +
             CompanionSlotKind.allCases.count +
+            state.availableAppWindows.count +
             state.spaceArtifacts.count +
             state.previewStatus.ports.count +
             10
@@ -208,21 +211,51 @@ public final class CommandPaletteController {
         // 2. Companion Canvas Surfaces (`CompanionSlotKind`)
         for (idx, slot) in CompanionSlotKind.allCases.enumerated() {
             let isVisible = state.companionSlots.contains(slot)
-            let subtitle = isVisible
-                ? "Visible on canvas · toggle off"
-                : "Open \(slot.label.lowercased()) surface beside chat"
+            let title = (slot == .appWindow)
+                ? "App Window · Bring live macOS app into Space"
+                : "Toggle \(slot.label)"
+            let subtitle: String
+            if slot == .appWindow {
+                subtitle = isVisible
+                    ? "Visible on canvas · toggle off"
+                    : "Stream a live macOS window inside your Space"
+            } else {
+                subtitle = isVisible
+                    ? "Visible on canvas · toggle off"
+                    : "Open \(slot.label.lowercased()) surface beside chat"
+            }
+            let action: PaletteAction = (slot == .appWindow) ? .toggleAppWindowSlot : .toggleSlot(slot)
             let item = PaletteItem(
                 id: "surface:\(slot.rawValue)",
-                title: "Toggle \(slot.label)",
+                title: title,
                 subtitle: subtitle,
                 category: "Surface",
                 shortcut: nil,
-                action: .toggleSlot(slot)
+                action: action
             )
             list.append(Candidate(
                 item: item,
                 keywords: keywordsForSlot(slot),
                 basePriority: 70 - idx
+            ))
+        }
+
+        // 2B. Live macOS App Windows (`ScreenCaptureKit`)
+        for (idx, win) in state.availableAppWindows.enumerated() {
+            let isCaptured = (state.capturedAppWindow?.windowID == win.windowID || state.selectedAppWindowID == win.windowID)
+            let item = PaletteItem(
+                id: "appWindow:\(win.windowID)",
+                title: win.appName,
+                subtitle: win.windowTitle,
+                category: "App",
+                shortcut: nil,
+                action: .captureAppWindow(win.windowID)
+            )
+            let keywords = "\(win.appName) \(win.windowTitle) \(win.bundleID) app window macos live"
+            list.append(Candidate(
+                item: item,
+                keywords: keywords,
+                basePriority: (isCaptured ? 76 : 64) - min(idx, 12)
             ))
         }
 
@@ -434,6 +467,7 @@ public final class CommandPaletteController {
         case .web: return "preview browser web chromium live iframe"
         case .shader: return "shader metal gpu vivid prism stress"
         case .settings: return "settings preferences appearance backdrop theme host approval"
+        case .appWindow: return "app window macos screen capture live stream signal slack messages"
         }
     }
 
