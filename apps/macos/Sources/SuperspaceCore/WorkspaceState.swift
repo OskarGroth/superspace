@@ -451,14 +451,24 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
     public let toolName: String?
     public let isError: Bool
     public let toolUseId: String?
+    public let imageKeys: [String]
 
-    public init(id: String, kind: String, text: String, toolName: String?, isError: Bool, toolUseId: String? = nil) {
+    public init(
+        id: String,
+        kind: String,
+        text: String,
+        toolName: String?,
+        isError: Bool,
+        toolUseId: String? = nil,
+        imageKeys: [String] = []
+    ) {
         self.id = id
         self.kind = kind
         self.text = text
         self.toolName = toolName
         self.isError = isError
         self.toolUseId = toolUseId
+        self.imageKeys = imageKeys
     }
 }
 
@@ -519,6 +529,8 @@ public enum HitAction {
     case closeSettings
     case shutdownOSR
     case startResizeDivider(String)
+    case modalSheetAction(ModalSheetHitAction)
+    case removePendingAttachment(String)
 }
 
 public struct HitRegion {
@@ -552,10 +564,15 @@ public final class WorkspaceState: @unchecked Sendable {
     public var livePendingCount: Int = 0
     public var activeToolNames: [String] = []
 
-    // Voice, Settings, Expandable Tools & Column Split Ratios
+    // Voice, Settings, Expandable Tools, Modal Sheets, Attachments & Column Split Ratios
     public var voiceRecording: Bool = false
     public var voiceAudioLevel: Float = 0
     public var settingsOpen: Bool = false
+    public var newSessionSheet = NewSessionSheetState()
+    public var pairHostSheet = PairHostSheetState()
+    public var pendingAttachments: [PendingAttachment] = []
+    public var activeResizeDivider: String? = nil
+    public var modalPromptRectPt: CGRect? = nil
     public var expandedToolIds: Set<String> = []
     public var sidebarWidthPt: Float = 228
     public var chatSplitRatio: Float = 0.44
@@ -754,6 +771,7 @@ public final class WorkspaceState: @unchecked Sendable {
         if !allSpringsSettled { return false }
         if livePhase == "working" { return false }
         if voiceRecording { return false }
+        if newSessionSheet.isOpen || pairHostSheet.isOpen { return false }
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
             return false
         }
@@ -1029,7 +1047,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public static let defaultNativeSurface = SpaceArtifact(
         id: "builtin-surface",
         kind: "surface",
-        title: "Superspace Metal Compositor · Live Telemetry",
+        title: "Workspace Overview",
         content: "",
         sessionId: nil,
         updatedAt: 0,

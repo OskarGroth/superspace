@@ -14,6 +14,15 @@ final class SkyComposerTextView: NSTextView {
     var onFocusChanged: ((Bool) -> Void)?
     var onActivity: (() -> Void)?
     var onMarkedTextChanged: (() -> Void)?
+    var onTryPasteAttachment: (() -> Bool)?
+
+    override func paste(_ sender: Any?) {
+        onActivity?()
+        if onTryPasteAttachment?() == true {
+            return
+        }
+        super.paste(sender)
+    }
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
@@ -80,7 +89,7 @@ final class SkyComposerTextView: NSTextView {
 /// - Native cross-block text selection & `⌘F` find-in-thread across Chat and Diffs
 /// - `NSMagnificationGestureRecognizer` continuous 1:1 trackpad pinch-to-fullscreen
 /// - Native transparent multi-line AppKit `NSTextView` overlay tracking the 120Hz Sky Capsule
-/// - Native `NSAlert` sheets for 6-digit Tailscale pairing (`⌘P`) and New Session (`⌘N`)
+/// - Floating Liquid Glass modal sheets for 6-digit Tailscale pairing (`⌘P`) and New Session (`⌘N`)
 final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     let metalLayer = CAMetalLayer()
     let osrBridge: ChromiumOSRBridge
@@ -103,6 +112,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     private var remoteTerminal: RemoteTerminalClient?
     private var remoteTerminalSessionId: String?
     private let voiceRecorder = NativeVoiceRecorder()
+    private let attentionNotifier = AttentionNotifier()
 
     // Native transparent multi-line AppKit composer overlay
     private let composerScrollView = NSScrollView()
@@ -111,7 +121,11 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     private var lastAppliedLightTone: CGFloat = -1
 
     // Harness & lifecycle flags
-    var inHarnessMode: Bool = false
+    var inHarnessMode: Bool = false {
+        didSet {
+            attentionNotifier.suppressNotifications = inHarnessMode
+        }
+    }
     var suppressOverlayComposer: Bool = false
     var isRecordingDemo: Bool = false
     var backingScaleOverride: CGFloat? = nil
@@ -150,7 +164,45 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         addGestureRecognizer(pinch)
 
+        registerForDraggedTypes(AttachmentDropHelper.supportedDragTypes)
+
         setupComposerOverlay()
+
+        // Wire macOS Dock badge & privacy-safe local approval notifications
+        attentionNotifier.suppressNotifications = inHarnessMode
+        attentionNotifier.onActivateSession = { [weak self] sessionId in
+            guard let self else { return }
+            self.window?.makeKeyAndOrderFront(nil)
+            if let sid = sessionId, !sid.isEmpty {
+                self.client.selectSession(sid)
+            }
+            self.state.markDirty()
+        }
+        client.onAttentionChanged = { [weak self] in
+            guard let self else { return }
+            self.attentionNotifier.updateAttention(
+                sessions: self.state.sessions,
+                activePendingCount: self.state.pendingRequests.count,
+                activeSessionId: self.state.activeSessionId
+            )
+        }
+
+        // Wire lazy authenticated inline chat image texture fetching
+        renderer.onRequestSessionImage = { [weak self] sessionId, imageKey in
+            guard let self, !sessionId.isEmpty, !imageKey.isEmpty else { return }
+            let cacheKey = "\(sessionId)/\(imageKey)"
+            guard self.renderer.imageCache.markFetchInFlight(cacheKey) else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.renderer.imageCache.finishFetch(cacheKey) }
+                if let data = await self.client.fetchSessionImage(sessionId: sessionId, imageKey: imageKey) {
+                    self.renderer.imageCache.insertImageData(data, forKey: cacheKey, maxDimension: 1024)
+                    DispatchQueue.main.async {
+                        self.state.markDirty()
+                    }
+                }
+            }
+        }
 
         // Wire reactive damage-driven wake hooks
         state.onNeedsDisplay = { [weak self] in
@@ -266,6 +318,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         composerTextView.onMarkedTextChanged = { [weak self] in
             self?.syncComposerStateFromTextView()
         }
+        composerTextView.onTryPasteAttachment = { [weak self] in
+            self?.tryPasteAttachmentsFromGeneralPasteboard() ?? false
+        }
 
         composerScrollView.documentView = composerTextView
         addSubview(composerScrollView)
@@ -297,14 +352,63 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
 
     private func submitComposer() {
         let payload = composerTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !payload.isEmpty else { return }
+        let attachments = state.pendingAttachments
+        guard !payload.isEmpty || !attachments.isEmpty else { return }
+        for att in attachments {
+            renderer.imageCache.remove(forKey: "pending/\(att.id)")
+        }
         composerTextView.string = ""
         state.composerText = ""
         state.markedText = ""
         state.composerHeightPt = 44
         composerTextView.undoManager?.removeAllActions()
-        client.sendMessage(text: payload)
+        client.sendMessage(text: payload, attachments: attachments)
         state.markDirty()
+    }
+
+    // MARK: - Multimodal Attachments (Paste & Drag-and-Drop)
+
+    private func addPendingAttachments(_ added: [PendingAttachment], error: String?) {
+        if !added.isEmpty {
+            state.pendingAttachments.append(contentsOf: added)
+            for att in added where att.isImage {
+                renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+            }
+        }
+        if let err = error, !err.isEmpty {
+            state.composerStatusNote = err
+            state.composerStatusExpiry = state.elapsedTime + 3.8
+        } else if !added.isEmpty {
+            state.composerStatusNote = added.count == 1
+                ? "Attached \(added[0].name)"
+                : "Attached \(added.count) files"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+        }
+        state.markDirty()
+    }
+
+    private func tryPasteAttachmentsFromGeneralPasteboard() -> Bool {
+        let res = AttachmentDropHelper.extractFromPasteboard(NSPasteboard.general, existing: state.pendingAttachments)
+        if !res.added.isEmpty || res.error != nil {
+            addPendingAttachments(res.added, error: res.error)
+            return true
+        }
+        return false
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if sender.draggingPasteboard.availableType(from: AttachmentDropHelper.supportedDragTypes) != nil {
+            return .copy
+        }
+        return []
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let res = AttachmentDropHelper.extractFromDraggingInfo(sender, existing: state.pendingAttachments)
+        if !res.added.isEmpty || res.error != nil {
+            addPendingAttachments(res.added, error: res.error)
+        }
+        return !res.added.isEmpty
     }
 
     private func syncComposerStateFromTextView() {
@@ -348,7 +452,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     }
 
     private func syncComposerOverlayGeometry() {
-        let shouldShow = !inHarnessMode && !suppressOverlayComposer && !renderer.commandPalette.isOpen && !state.settingsOpen && state.currentComposerInputRectPt.width >= 24 && state.currentComposerInputRectPt.height >= 18
+        let modalOpen = state.newSessionSheet.isOpen || state.pairHostSheet.isOpen
+        let shouldShow = !inHarnessMode && !suppressOverlayComposer && !renderer.commandPalette.isOpen && !state.settingsOpen && !modalOpen && state.currentComposerInputRectPt.width >= 24 && state.currentComposerInputRectPt.height >= 18
         if composerScrollView.isHidden != !shouldShow {
             composerScrollView.isHidden = !shouldShow
         }
@@ -463,6 +568,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             windowCloseObserver = nil
         }
         stopDisplayLink()
+        attentionNotifier.clearBadge()
         voiceRecorder.cancel()
         osrBridge.stop()
         terminalPTY.stop()
@@ -736,10 +842,18 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         requestRender()
 
         if activeResizeDivider == nil {
-            if let hit = topHitRegion(at: pt), case .startResizeDivider = hit.action {
+            if let hit = topHitRegion(at: pt), case .startResizeDivider(let which) = hit.action {
                 NSCursor.resizeLeftRight.set()
+                if state.activeResizeDivider != which {
+                    state.activeResizeDivider = which
+                    state.markDirty()
+                }
             } else {
                 NSCursor.arrow.set()
+                if state.activeResizeDivider != nil {
+                    state.activeResizeDivider = nil
+                    state.markDirty()
+                }
             }
         }
 
@@ -790,6 +904,17 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         let activeSid = state.activeSessionId ?? state.sessions.first?.id ?? "offline-1"
 
         // Hit test in reverse painter order (topmost interactive controls first)
+        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen {
+            if let region = topHitRegion(at: pt), case .modalSheetAction(let action) = region.action {
+                handleModalSheetAction(action)
+            } else {
+                state.newSessionSheet.isOpen = false
+                state.pairHostSheet.isOpen = false
+                state.markDirty()
+            }
+            return
+        }
+
         if let region = topHitRegion(at: pt) {
             // While `⌘K` Command Palette is open, only allow executing a palette item or clicking inside the card
             if renderer.commandPalette.isOpen {
@@ -866,7 +991,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
 
             case .promptPairing:
                 blurComposer()
-                presentPairingAlert()
+                openPairHostSheet()
                 return
 
             case .sendPrompt:
@@ -955,9 +1080,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 return
 
             case .cyclePermissionMode:
-                let order = ["default", "auto", "plan", "super"]
-                let normalized = state.activePermissionMode == "bypassPermissions" ? "super" : state.activePermissionMode
-                let nextIdx = ((order.firstIndex(of: normalized) ?? -1) + 1) % order.count
+                let order = ["default", "acceptEdits", "auto", "plan"]
+                let nextIdx = ((order.firstIndex(of: state.activePermissionMode) ?? -1) + 1) % order.count
                 client.setPermissionMode(sessionId: activeSid, mode: order[nextIdx])
                 return
 
@@ -967,7 +1091,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
 
             case .promptNewSession:
                 blurComposer()
-                presentNewSessionAlert()
+                openNewSessionSheet()
                 return
 
             case .archiveActiveSession:
@@ -1053,7 +1177,19 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             case .startResizeDivider(let which):
                 blurComposer()
                 activeResizeDivider = which
+                state.activeResizeDivider = which
                 NSCursor.resizeLeftRight.set()
+                state.markDirty()
+                return
+
+            case .modalSheetAction(let action):
+                handleModalSheetAction(action)
+                return
+
+            case .removePendingAttachment(let id):
+                state.pendingAttachments.removeAll { $0.id == id }
+                renderer.imageCache.remove(forKey: "pending/\(id)")
+                state.markDirty()
                 return
 
             case .focusSlot(let idx):
@@ -1180,6 +1316,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         let pt = convert(event.locationInWindow, from: nil)
         if activeResizeDivider != nil {
             activeResizeDivider = nil
+            state.activeResizeDivider = nil
             NSCursor.arrow.set()
         }
         if textSelectionDragging {
@@ -1288,6 +1425,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             return true
         case "k":
             state.settingsOpen = false
+            state.newSessionSheet.isOpen = false
+            state.pairHostSheet.isOpen = false
             renderer.commandPalette.toggle(state: state)
             if renderer.commandPalette.isOpen {
                 blurComposer()
@@ -1300,6 +1439,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             return true
         case "f":
             renderer.commandPalette.close()
+            state.newSessionSheet.isOpen = false
+            state.pairHostSheet.isOpen = false
             renderer.selection.searchOpen.toggle()
             if renderer.selection.searchOpen {
                 blurComposer()
@@ -1313,9 +1454,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             state.markDirty()
             return true
         case "n":
-            renderer.commandPalette.close()
-            blurComposer()
-            presentNewSessionAlert()
+            openNewSessionSheet()
             return true
         case "r":
             if let sid = state.activeSessionId ?? state.sessions.first?.id {
@@ -1349,9 +1488,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             state.markDirty()
             return true
         case "p":
-            renderer.commandPalette.close()
-            blurComposer()
-            presentPairingAlert()
+            openPairHostSheet()
             return true
         case "q":
             NSApp.terminate(nil)
@@ -1365,6 +1502,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         state.settingsOpen.toggle()
         if state.settingsOpen {
             renderer.commandPalette.close()
+            state.newSessionSheet.isOpen = false
+            state.pairHostSheet.isOpen = false
             renderer.selection.searchOpen = false
             blurComposer()
             state.terminalFocused = false
@@ -1445,8 +1584,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             syncOSRLifecycle()
             syncTerminalLifecycle()
         case .newSession:
-            blurComposer()
-            presentNewSessionAlert()
+            openNewSessionSheet()
         case .toggleFullscreen:
             state.toggleFullscreen()
         case .toggleTheme:
@@ -1463,12 +1601,10 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             webSlotFocused = false
             window?.makeFirstResponder(self)
         case .promptPairing:
-            blurComposer()
-            presentPairingAlert()
+            openPairHostSheet()
         case .cyclePermissionMode:
-            let order = ["default", "auto", "plan", "super"]
-            let normalized = state.activePermissionMode == "bypassPermissions" ? "super" : state.activePermissionMode
-            let nextIdx = ((order.firstIndex(of: normalized) ?? -1) + 1) % order.count
+            let order = ["default", "acceptEdits", "auto", "plan"]
+            let nextIdx = ((order.firstIndex(of: state.activePermissionMode) ?? -1) + 1) % order.count
             client.setPermissionMode(sessionId: activeSid, mode: order[nextIdx])
         case .interruptTurn:
             client.interruptSession(sessionId: activeSid)
@@ -1489,6 +1625,12 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     }
 
     private func handleEscapeAction() {
+        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen {
+            state.newSessionSheet.isOpen = false
+            state.pairHostSheet.isOpen = false
+            state.markDirty()
+            return
+        }
         if renderer.commandPalette.isOpen {
             renderer.commandPalette.close()
             state.markDirty()
@@ -1521,127 +1663,136 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
     }
 
-    func presentPairingAlert() {
+    func openPairHostSheet() {
+        renderer.commandPalette.close()
+        state.settingsOpen = false
+        state.newSessionSheet.isOpen = false
+        renderer.selection.searchOpen = false
+        blurComposer()
+        state.terminalFocused = false
+        webSlotFocused = false
+        state.pairHostSheet.reset()
+        state.pairHostSheet.isOpen = true
+        window?.makeFirstResponder(self)
         state.markDirty()
-        let alert = NSAlert()
-        alert.messageText = "Pair with Superspace Host"
-        alert.informativeText = "Enter the 6-digit pairing code shown on \(state.hostURL.absoluteString):"
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Pair")
-        alert.addButton(withTitle: "Cancel")
+    }
 
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 26))
-        field.placeholderString = "000000"
-        field.font = NSFont.monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
-        field.alignment = .center
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
+    func openNewSessionSheet() {
+        renderer.commandPalette.close()
+        state.settingsOpen = false
+        state.pairHostSheet.isOpen = false
+        renderer.selection.searchOpen = false
+        blurComposer()
+        state.terminalFocused = false
+        webSlotFocused = false
+        state.newSessionSheet.reset(folders: state.startOptions.folders, activeCwd: state.activeSessionCwd)
+        state.newSessionSheet.isOpen = true
+        window?.makeFirstResponder(self)
+        client.fetchStartOptions()
+        state.markDirty()
+    }
 
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
-            guard let self, resp == .alertFirstButtonReturn else { return }
-            let code = field.stringValue
-            Task { [weak self] in
-                guard let self else { return }
-                let result = await self.client.pairWithCode(code)
-                DispatchQueue.main.async {
-                    self.state.composerStatusNote = result.ok ? "Paired with \(self.state.hostURL.host ?? "host")" : "Pairing failed: \(result.message)"
-                    self.state.composerStatusExpiry = self.state.elapsedTime + 4.0
-                    self.state.markDirty()
-                }
-            }
-        }
-
-        if let win = window {
-            alert.beginSheetModal(for: win, completionHandler: handleResponse)
-        } else {
-            handleResponse(alert.runModal())
+    private func handleModalSheetAction(_ action: ModalSheetHitAction) {
+        switch action {
+        case .dismissSheet:
+            state.newSessionSheet.isOpen = false
+            state.pairHostSheet.isOpen = false
+            state.markDirty()
+        case .selectNewSessionFolder(let idx):
+            state.newSessionSheet.selectFolder(at: idx)
+            state.markDirty()
+        case .cycleNewSessionFolder(let delta):
+            state.newSessionSheet.cycleFolder(delta: delta)
+            state.markDirty()
+        case .selectNewSessionBackend(let idx):
+            state.newSessionSheet.selectBackend(at: idx)
+            state.markDirty()
+        case .selectNewSessionMode(let idx):
+            state.newSessionSheet.selectMode(at: idx)
+            state.markDirty()
+        case .focusNewSessionPrompt:
+            window?.makeFirstResponder(self)
+            state.markDirty()
+        case .submitNewSession:
+            submitNewSessionSheet()
+        case .focusPairCode:
+            window?.makeFirstResponder(self)
+            state.markDirty()
+        case .submitPairCode:
+            submitPairHostSheet()
         }
     }
 
-    func presentNewSessionAlert() {
+    private func submitNewSessionSheet() {
+        guard !state.newSessionSheet.isSubmitting else { return }
+        let prompt = state.newSessionSheet.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            state.newSessionSheet.errorMessage = "Enter a prompt to start the session"
+            state.markDirty()
+            return
+        }
+        let cwd = state.newSessionSheet.selectedFolder.isEmpty
+            ? FileManager.default.currentDirectoryPath
+            : state.newSessionSheet.selectedFolder
+        let backend = state.newSessionSheet.selectedBackendId
+        let mode = state.newSessionSheet.selectedModeId
+
+        state.newSessionSheet.isSubmitting = true
+        state.newSessionSheet.errorMessage = nil
         state.markDirty()
-        client.fetchStartOptions()
 
-        let alert = NSAlert()
-        alert.messageText = "New Superspace Session"
-        alert.informativeText = "Start an isolated agent session on \(state.hostURL.host ?? "localhost"):"
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Start Session")
-        alert.addButton(withTitle: "Cancel")
-
-        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 150))
-
-        func makeLabel(_ text: String, y: CGFloat) -> NSTextField {
-            let lbl = NSTextField(labelWithString: text)
-            lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-            lbl.frame = NSRect(x: 0, y: y, width: 76, height: 22)
-            return lbl
-        }
-
-        // Folder popup
-        accessory.addSubview(makeLabel("Folder:", y: 122))
-        let folderPopup = NSPopUpButton(frame: NSRect(x: 82, y: 120, width: 278, height: 26), pullsDown: false)
-        var folders = state.startOptions.folders
-        if let cwd = state.activeSessionCwd, !cwd.isEmpty, !folders.contains(cwd) {
-            folders.insert(cwd, at: 0)
-        }
-        if folders.isEmpty {
-            folders = [FileManager.default.currentDirectoryPath, NSHomeDirectory()]
-        }
-        for f in folders { folderPopup.addItem(withTitle: f) }
-        accessory.addSubview(folderPopup)
-
-        // Backend popup
-        accessory.addSubview(makeLabel("Backend:", y: 88))
-        let backendPopup = NSPopUpButton(frame: NSRect(x: 82, y: 86, width: 278, height: 26), pullsDown: false)
-        let backendChoices: [(label: String, id: String)] = [
-            ("Claude", "claude"),
-            ("Codex", "codex"),
-            ("Gemini (Antigravity)", "antigravity")
-        ]
-        for b in backendChoices { backendPopup.addItem(withTitle: b.label) }
-        accessory.addSubview(backendPopup)
-
-        // Permission Mode popup
-        accessory.addSubview(makeLabel("Mode:", y: 54))
-        let modePopup = NSPopUpButton(frame: NSRect(x: 82, y: 52, width: 278, height: 26), pullsDown: false)
-        let modeChoices: [(label: String, id: String)] = [
-            ("Ask (default)", "default"),
-            ("Accept edits", "acceptEdits"),
-            ("Auto", "auto"),
-            ("Plan", "plan")
-        ]
-        for m in modeChoices { modePopup.addItem(withTitle: m.label) }
-        accessory.addSubview(modePopup)
-
-        // Prompt text field
-        accessory.addSubview(makeLabel("Prompt:", y: 12))
-        let promptField = NSTextField(frame: NSRect(x: 82, y: 8, width: 278, height: 28))
-        promptField.placeholderString = "What should the agent work on?"
-        accessory.addSubview(promptField)
-
-        alert.accessoryView = accessory
-        alert.window.initialFirstResponder = promptField
-
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
-            guard let self, resp == .alertFirstButtonReturn else { return }
-            let cwd = folderPopup.selectedItem?.title ?? FileManager.default.currentDirectoryPath
-            let bIdx = max(0, min(backendChoices.count - 1, backendPopup.indexOfSelectedItem))
-            let mIdx = max(0, min(modeChoices.count - 1, modePopup.indexOfSelectedItem))
-            let prompt = promptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !prompt.isEmpty else { return }
-            self.client.createSession(
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await self.client.createSessionResult(
                 cwd: cwd,
-                backend: backendChoices[bIdx].id,
+                backend: backend,
                 prompt: prompt,
-                permissionMode: modeChoices[mIdx].id
+                permissionMode: mode
             )
+            DispatchQueue.main.async {
+                self.state.newSessionSheet.isSubmitting = false
+                if result.ok {
+                    self.state.newSessionSheet.isOpen = false
+                    self.state.newSessionSheet.promptText = ""
+                    self.state.newSessionSheet.errorMessage = nil
+                } else {
+                    self.state.newSessionSheet.errorMessage = result.message
+                }
+                self.state.markDirty()
+            }
         }
+    }
 
-        if let win = window {
-            alert.beginSheetModal(for: win, completionHandler: handleResponse)
-        } else {
-            handleResponse(alert.runModal())
+    private func submitPairHostSheet() {
+        guard !state.pairHostSheet.isSubmitting else { return }
+        guard state.pairHostSheet.isComplete else {
+            state.pairHostSheet.statusMessage = "Enter all 6 digits"
+            state.pairHostSheet.isError = true
+            state.markDirty()
+            return
+        }
+        let code = state.pairHostSheet.codeDigits
+        state.pairHostSheet.isSubmitting = true
+        state.pairHostSheet.statusMessage = "Pairing…"
+        state.pairHostSheet.isError = false
+        state.markDirty()
+
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await self.client.pairWithCode(code)
+            DispatchQueue.main.async {
+                self.state.pairHostSheet.isSubmitting = false
+                if result.ok {
+                    self.state.pairHostSheet.isOpen = false
+                    self.state.pairHostSheet.reset()
+                    self.state.composerStatusNote = "Paired with \(self.state.hostURL.host ?? "host")"
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.5
+                } else {
+                    self.state.pairHostSheet.statusMessage = result.message
+                    self.state.pairHostSheet.isError = true
+                }
+                self.state.markDirty()
+            }
         }
     }
 
@@ -1676,6 +1827,20 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             }
             if lower == "v" {
                 let pasteStr = NSPasteboard.general.string(forType: .string) ?? ""
+                if state.newSessionSheet.isOpen {
+                    if !pasteStr.isEmpty {
+                        state.newSessionSheet.appendPromptText(pasteStr)
+                        state.markDirty()
+                    }
+                    return
+                }
+                if state.pairHostSheet.isOpen {
+                    if !pasteStr.isEmpty {
+                        state.pairHostSheet.appendCharacter(pasteStr)
+                        state.markDirty()
+                    }
+                    return
+                }
                 if renderer.commandPalette.isOpen {
                     if !pasteStr.isEmpty {
                         let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
@@ -1703,6 +1868,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                     }
                     return
                 }
+                if tryPasteAttachmentsFromGeneralPasteboard() {
+                    return
+                }
                 focusComposer()
                 composerTextView.paste(nil)
                 syncComposerStateFromTextView()
@@ -1714,6 +1882,63 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 state.markDirty()
                 return
             }
+        }
+
+        // 0A. Active Floating Liquid Glass "New Session" sheet (`⌘N`)
+        if state.newSessionSheet.isOpen {
+            if event.keyCode == 53 { // Escape
+                state.newSessionSheet.isOpen = false
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+                submitNewSessionSheet()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                state.newSessionSheet.backspacePrompt()
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 48 { // Tab cycles folders
+                state.newSessionSheet.cycleFolder(delta: flags.contains(.shift) ? -1 : 1)
+                state.markDirty()
+                return
+            }
+            if !flags.contains(.command) && !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                state.newSessionSheet.appendPromptText(typed)
+                state.markDirty()
+                return
+            }
+            return
+        }
+
+        // 0B. Active Floating Liquid Glass "Pair Host" 6-digit code sheet (`⌘P`)
+        if state.pairHostSheet.isOpen {
+            if event.keyCode == 53 { // Escape
+                state.pairHostSheet.isOpen = false
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+                submitPairHostSheet()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                state.pairHostSheet.backspace()
+                state.markDirty()
+                return
+            }
+            if !flags.contains(.command) && !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                state.pairHostSheet.appendCharacter(typed)
+                state.markDirty()
+                return
+            }
+            return
         }
 
         // 0. Active Liquid Glass `⌘K` Command Palette typing & navigation

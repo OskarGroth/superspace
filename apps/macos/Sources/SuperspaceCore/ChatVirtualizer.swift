@@ -40,8 +40,9 @@ public enum VirtualBlockKind: Equatable, Sendable {
     case heading(level: Int, lines: [String])
     case paragraph(lines: [WrappedRichLine])
     case bullet(marker: String, lines: [WrappedRichLine])
-    case codeBlock(language: String, lines: [String], highlighted: [[SyntaxSpan]])
+    case codeBlock(language: String, lines: [String], fullCode: String, highlighted: [[SyntaxSpan]])
     case notice(text: String, isError: Bool)
+    case image(sessionId: String, imageKey: String)
 }
 
 /// A pre-measured, prefix-summed chat block positioned in content-space Y coordinates.
@@ -108,6 +109,7 @@ public final class ChatVirtualizer {
     // MARK: - Cached State
 
     private struct EntryCacheKey: Hashable {
+        let sessionId: String
         let entryId: String
         let kind: String
         let entryTextHash: UInt64
@@ -116,6 +118,7 @@ public final class ChatVirtualizer {
         let widthBucketPx: Int
         let isExpanded: Bool
         let outputHash: UInt64
+        let imageKeysHash: UInt64
     }
 
     public private(set) var blocks: [MeasuredBlock] = []
@@ -123,6 +126,7 @@ public final class ChatVirtualizer {
 
     private var entryCache: [EntryCacheKey: [MeasuredBlock]] = [:]
     private var lastEntries: [ChatEntry] = []
+    private var lastSessionId: String = ""
     private var lastWidthBucket: Int = -1
     private var lastLivePartialText: String? = nil
     private var lastExpandedToolIds: Set<String> = []
@@ -142,7 +146,8 @@ public final class ChatVirtualizer {
         maxWidthPt: CGFloat,
         atlas: CoreTextAtlas,
         expandedToolIds: Set<String> = [],
-        toolOutputsById: [String: String] = [:]
+        toolOutputsById: [String: String] = [:],
+        sessionId: String = ""
     ) {
         let clampedWidth = max(60, maxWidthPt)
         let widthBucket = max(1, Int(clampedWidth / 4))
@@ -153,10 +158,11 @@ public final class ChatVirtualizer {
         }()
 
         let toolsStateUnchanged = (expandedToolIds == lastExpandedToolIds && toolOutputsById.count == lastToolOutputsCount)
+        let sessionUnchanged = (sessionId == lastSessionId)
 
         // 1. O(1) fast path for steady 120Hz frames & streaming-only updates
         let settledUnchanged: Bool
-        if widthBucket == lastWidthBucket && toolsStateUnchanged {
+        if widthBucket == lastWidthBucket && toolsStateUnchanged && sessionUnchanged {
             if Self.sameArrayStorage(entries, lastEntries) || entries == lastEntries {
                 settledUnchanged = true
             } else {
@@ -178,6 +184,7 @@ public final class ChatVirtualizer {
         // 2. Append-only fast path (new message appended without mutating prior history)
         if widthBucket == lastWidthBucket &&
             toolsStateUnchanged &&
+            sessionUnchanged &&
             entries.count > lastEntries.count &&
             !lastEntries.isEmpty &&
             entries.prefix(lastEntries.count).elementsEqual(lastEntries) {
@@ -189,6 +196,7 @@ public final class ChatVirtualizer {
                 let entry = entries[idx]
                 let template = cachedOrBuildEntry(
                     entry: entry,
+                    sessionId: sessionId,
                     widthBucket: widthBucket,
                     maxWidthPt: bucketWidthPt,
                     atlas: atlas,
@@ -213,6 +221,7 @@ public final class ChatVirtualizer {
         for entry in entries {
             let template = cachedOrBuildEntry(
                 entry: entry,
+                sessionId: sessionId,
                 widthBucket: widthBucket,
                 maxWidthPt: bucketWidthPt,
                 atlas: atlas,
@@ -225,6 +234,7 @@ public final class ChatVirtualizer {
         settledBlockCount = blocks.count
         settledEndY = cursorY
         lastEntries = entries
+        lastSessionId = sessionId
         lastWidthBucket = widthBucket
         lastExpandedToolIds = expandedToolIds
         lastToolOutputsCount = toolOutputsById.count
@@ -279,6 +289,7 @@ public final class ChatVirtualizer {
         entryCache.removeAll(keepingCapacity: true)
         blocks.removeAll(keepingCapacity: true)
         lastEntries.removeAll(keepingCapacity: false)
+        lastSessionId = ""
         lastWidthBucket = -1
         lastLivePartialText = nil
         lastExpandedToolIds.removeAll(keepingCapacity: false)
@@ -609,6 +620,7 @@ public final class ChatVirtualizer {
 
     private func cachedOrBuildEntry(
         entry: ChatEntry,
+        sessionId: String,
         widthBucket: Int,
         maxWidthPt: CGFloat,
         atlas: CoreTextAtlas,
@@ -620,7 +632,11 @@ public final class ChatVirtualizer {
             ? (entry.toolUseId.flatMap { toolOutputsById[$0] } ?? toolOutputsById[entry.id])
             : nil
         let outputHash: UInt64 = (isExpanded && toolOutput != nil) ? Self.fnv1a64(toolOutput!, extra: nil) : 0
+        let imageKeysHash: UInt64 = entry.imageKeys.isEmpty
+            ? 0
+            : Self.fnv1a64(entry.imageKeys.joined(separator: "\u{1f}"), extra: sessionId)
         let key = EntryCacheKey(
+            sessionId: sessionId,
             entryId: entry.id,
             kind: entry.kind,
             entryTextHash: Self.fnv1a64(entry.text, extra: entry.toolName),
@@ -628,13 +644,15 @@ public final class ChatVirtualizer {
             isError: entry.isError,
             widthBucketPx: widthBucket,
             isExpanded: isExpanded,
-            outputHash: outputHash
+            outputHash: outputHash,
+            imageKeysHash: imageKeysHash
         )
         if let cached = entryCache[key] {
             return cached
         }
         let built = buildEntryBlocks(
             entry: entry,
+            sessionId: sessionId,
             maxWidthPt: maxWidthPt,
             atlas: atlas,
             isExpanded: isExpanded,
@@ -646,11 +664,13 @@ public final class ChatVirtualizer {
 
     private func buildEntryBlocks(
         entry: ChatEntry,
+        sessionId: String,
         maxWidthPt: CGFloat,
         atlas: CoreTextAtlas,
         isExpanded: Bool,
         toolOutput: String?
     ) -> [MeasuredBlock] {
+        var result: [MeasuredBlock]
         switch entry.kind {
         case "tool":
             let line = atlas.truncateSingleLine(
@@ -674,7 +694,7 @@ public final class ChatVirtualizer {
                 let drawerH = Float(outputLines.count) * 15.0 + 14.0
                 totalH = 28 + 4 + drawerH
             }
-            return [MeasuredBlock(
+            result = [MeasuredBlock(
                 id: entry.id,
                 entryId: entry.id,
                 kind: .tool(label: line, toolName: entry.toolName, isExpanded: isExpanded, outputLines: outputLines),
@@ -684,23 +704,27 @@ public final class ChatVirtualizer {
             )]
 
         case "user":
-            let wrapped = atlas.wrapLines(
-                text: entry.text,
-                role: .medium,
-                sizePt: Self.userFontSizePt,
-                maxWidthPt: max(40, maxWidthPt - 18),
-                maxLines: 24
-            )
-            let lines = wrapped.isEmpty ? [entry.text] : wrapped
-            let h = Float(max(1, lines.count)) * Self.bodyLineHeightPt + 18
-            return [MeasuredBlock(
-                id: entry.id,
-                entryId: entry.id,
-                kind: .user(lines: lines),
-                yOffset: 0,
-                height: h,
-                bottomSpacing: 12
-            )]
+            if entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !entry.imageKeys.isEmpty {
+                result = []
+            } else {
+                let wrapped = atlas.wrapLines(
+                    text: entry.text,
+                    role: .medium,
+                    sizePt: Self.userFontSizePt,
+                    maxWidthPt: max(40, maxWidthPt - 18),
+                    maxLines: 24
+                )
+                let lines = wrapped.isEmpty ? [entry.text] : wrapped
+                let h = Float(max(1, lines.count)) * Self.bodyLineHeightPt + 18
+                result = [MeasuredBlock(
+                    id: entry.id,
+                    entryId: entry.id,
+                    kind: .user(lines: lines),
+                    yOffset: 0,
+                    height: h,
+                    bottomSpacing: entry.imageKeys.isEmpty ? 12 : 8
+                )]
+            }
 
         case "notice":
             let clean = MarkdownParser.cleanInlineMarkdown(entry.text)
@@ -712,7 +736,7 @@ public final class ChatVirtualizer {
                 maxLines: 6
             )
             let h = Float(max(1, wrapped.count)) * 16.0 + 14
-            return [MeasuredBlock(
+            result = [MeasuredBlock(
                 id: entry.id,
                 entryId: entry.id,
                 kind: .notice(text: clean, isError: entry.isError),
@@ -733,7 +757,7 @@ public final class ChatVirtualizer {
                 sizePt: Self.noticeFontSizePt,
                 maxWidthPt: max(40, maxWidthPt - 24)
             )
-            return [MeasuredBlock(
+            result = [MeasuredBlock(
                 id: entry.id,
                 entryId: entry.id,
                 kind: .notice(text: truncated, isError: false),
@@ -743,14 +767,30 @@ public final class ChatVirtualizer {
             )]
 
         default:
-            return buildAssistantBlocks(
-                entryId: entry.id,
-                text: entry.text,
-                maxWidthPt: maxWidthPt,
-                atlas: atlas,
-                trailingEntryGap: 6
-            )
+            result = entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? []
+                : buildAssistantBlocks(
+                    entryId: entry.id,
+                    text: entry.text,
+                    maxWidthPt: maxWidthPt,
+                    atlas: atlas,
+                    trailingEntryGap: 6
+                )
         }
+
+        if !entry.imageKeys.isEmpty {
+            for (imgIdx, imageKey) in entry.imageKeys.enumerated() {
+                result.append(MeasuredBlock(
+                    id: "\(entry.id)-img-\(imgIdx)",
+                    entryId: entry.id,
+                    kind: .image(sessionId: sessionId, imageKey: imageKey),
+                    yOffset: 0,
+                    height: 164,
+                    bottomSpacing: 8
+                ))
+            }
+        }
+        return result
     }
 
     private func buildAssistantBlocks(
@@ -826,6 +866,7 @@ public final class ChatVirtualizer {
                 ))
 
             case .codeBlock(let lang, let rawLines):
+                let fullCode = rawLines.joined(separator: "\n")
                 let codeMaxW = max(40, maxWidthPt - 24)
                 let codeLines: [String] = rawLines.prefix(24).map {
                     atlas.truncateSingleLine(
@@ -842,7 +883,7 @@ public final class ChatVirtualizer {
                 out.append(MeasuredBlock(
                     id: bid,
                     entryId: entryId,
-                    kind: .codeBlock(language: lang, lines: codeLines, highlighted: highlighted),
+                    kind: .codeBlock(language: lang, lines: codeLines, fullCode: fullCode, highlighted: highlighted),
                     yOffset: 0,
                     height: h,
                     bottomSpacing: 10

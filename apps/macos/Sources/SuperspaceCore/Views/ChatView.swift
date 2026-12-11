@@ -15,7 +15,9 @@ public enum ChatView {
         windowH: Float,
         composerH: Float,
         expClamped: Float,
-        splitChatAlpha: Float
+        splitChatAlpha: Float,
+        imageCache: ChatImageTextureCache? = nil,
+        onRequestSessionImage: ((String, String) -> Void)? = nil
     ) -> SIMD4<Float> {
         guard splitChatAlpha > 0.01 else { return .zero }
 
@@ -39,10 +41,17 @@ public enum ChatView {
         // ContentBlurLayer behind top Chat header bar (leaves open middle below sharp!)
         ctx.addContentBlur(
             x: cx + 14, y: 6 + driftY * 0.25, w: max(40, cw - 28), h: 34,
-            radius: 12, falloff: 22, opacity: splitChatAlpha
+            radius: 12, falloff: 28, opacity: splitChatAlpha
         )
 
         // Interactive column splitter along the right edge of the Chat column
+        if state.activeResizeDivider == "chat" && splitChatAlpha > 0.3 {
+            let divCol = mixColor(SIMD4<Float>(1, 1, 1, 0.22), SIMD4<Float>(0.10, 0.20, 0.38, 0.22), light)
+            ctx.addSolidRect(
+                x: chatX + chatW + 1, y: 46, w: 1.5, h: max(60, windowH - 60),
+                radius: 0.75, fill: divCol, opacity: splitChatAlpha
+            )
+        }
         if splitChatAlpha > 0.5 {
             state.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(chatX + chatW - 3), y: 46, width: 10, height: CGFloat(max(60, windowH - 60))),
@@ -140,14 +149,15 @@ public enum ChatView {
         let threadClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, threadH * scale)
         let textMaxW = CGFloat(max(80, cw - 46))
 
-        // True O(log N) virtualized chat layout (cached per entry + width bucket; supports expandable tool drawers!)
+        // True O(log N) virtualized chat layout (cached per entry + width bucket; supports expandable tool drawers & inline images!)
         virtualizer.update(
             entries: state.entries,
             livePartialText: state.livePartialText,
             maxWidthPt: textMaxW,
             atlas: atlas,
             expandedToolIds: state.expandedToolIds,
-            toolOutputsById: state.toolOutputsById
+            toolOutputsById: state.toolOutputsById,
+            sessionId: state.activeSessionId ?? ""
         )
         let totalContentH = virtualizer.totalContentHeight
         state.threadMaxScrollY = Double(max(0, totalContentH - threadH + 16))
@@ -162,13 +172,17 @@ public enum ChatView {
         )
 
         // ContentBlurLayer hugging ONLY the actual visible chat message blocks (empty chat space stays 100% sharp!)
+        // Unclipped horizontally so optical blur dissolves gently across column margins; clipped vertically between header & composer.
         if let firstBlk = visibleBlocks.first, let lastBlk = visibleBlocks.last {
             let firstY = max(threadTop, startY + firstBlk.yOffset - ChatVirtualizer.topPaddingPt)
             let lastBottom = min(threadBottom, startY + lastBlk.yOffset - ChatVirtualizer.topPaddingPt + lastBlk.height)
             if lastBottom > firstY + 8 {
+                let blurClipTop: Float = 44 + driftY * 0.25
+                let blurClipBottom: Float = max(blurClipTop + 40, windowH - composerH - 24)
+                let blurVerticalClipPx = SIMD4<Float>(0, blurClipTop * scale, windowW * scale, (blurClipBottom - blurClipTop) * scale)
                 ctx.addContentBlur(
                     x: cx + 16, y: firstY, w: max(40, cw - 32), h: lastBottom - firstY,
-                    radius: 16, falloff: 26, opacity: splitChatAlpha, clipPx: threadClipPx
+                    radius: 16, falloff: 28, opacity: splitChatAlpha, clipPx: blurVerticalClipPx
                 )
             }
         }
@@ -283,10 +297,10 @@ public enum ChatView {
 
             switch blk.kind {
             case .user(let lines):
-                let pillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.065), SIMD4<Float>(0.08, 0.12, 0.22, 0.065), light)
+                let pillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.068), SIMD4<Float>(0.08, 0.12, 0.22, 0.060), light)
                 ctx.addSolidRect(
                     x: cx + 20, y: curY, w: cw - 40, h: h,
-                    radius: 12, fill: pillFill, border: pal.hairlineColor, borderWidth: 0.75,
+                    radius: 12, fill: pillFill, border: .zero, borderWidth: 0,
                     opacity: splitChatAlpha, clipPx: threadClipPx
                 )
                 var ly = curY + 9
@@ -386,7 +400,7 @@ public enum ChatView {
                 ctx.drawLine(marker, x: cx + 24, y: curY + 1, role: .semibold, sizePt: ChatVirtualizer.bodyFontSizePt, color: pal.accentBlue, opacity: splitChatAlpha, clipPx: threadClipPx)
                 renderRichLines(blockId: blk.id, lines: lines, baseX: cx + 40, startLineY: curY + 1)
 
-            case .codeBlock(let lang, let lines, let highlighted):
+            case .codeBlock(let lang, let lines, let fullCode, let highlighted):
                 let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.72), SIMD4<Float>(0.07, 0.10, 0.18, 0.065), light)
                 ctx.addSolidRect(
                     x: cx + 20, y: curY, w: cw - 40, h: h,
@@ -408,7 +422,7 @@ public enum ChatView {
                 if splitChatAlpha > 0.5 && copyY + copyH >= threadTop && copyY <= threadBottom {
                     state.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(copyX), y: CGFloat(copyY), width: CGFloat(copyW), height: CGFloat(copyH)),
-                        action: .copyText(lines.joined(separator: "\n"))
+                        action: .copyText(fullCode)
                     ))
                 }
 
@@ -470,6 +484,45 @@ public enum ChatView {
                         opacity: splitChatAlpha * 0.95, clipPx: threadClipPx
                     )
                     ly += 16.0
+                }
+
+            case .image(let sid, let imageKey):
+                let maxBoxW = max(48, min(cw - 40, 320))
+                let maxBoxH: Float = 156
+                let cacheKey = "\(sid)/\(imageKey)"
+                if let cached = imageCache?.texture(forKey: cacheKey) {
+                    let imgW = Float(max(1, cached.width))
+                    let imgH = Float(max(1, cached.height))
+                    let fitScale = min(maxBoxW / imgW, maxBoxH / imgH)
+                    let drawW = max(24, imgW * fitScale)
+                    let drawH = max(24, imgH * fitScale)
+                    ctx.addImageQuad(
+                        texture: cached.texture,
+                        x: cx + 20, y: curY, w: drawW, h: drawH,
+                        radius: 10, opacity: splitChatAlpha, clipPx: threadClipPx
+                    )
+                } else {
+                    if !sid.isEmpty && !imageKey.isEmpty {
+                        onRequestSessionImage?(sid, imageKey)
+                    }
+                    let phW = min(maxBoxW, 220)
+                    let phH: Float = 128
+                    let phFill = mixColor(SIMD4<Float>(1, 1, 1, 0.052), SIMD4<Float>(0.08, 0.12, 0.22, 0.050), light)
+                    ctx.addSolidRect(
+                        x: cx + 20, y: curY, w: phW, h: phH,
+                        radius: 10, fill: phFill, border: .zero, borderWidth: 0,
+                        opacity: splitChatAlpha, clipPx: threadClipPx
+                    )
+                    let label = "Loading image…"
+                    let lw = Float(atlas.measureWidth(text: label, role: .medium, sizePt: 11))
+                    ctx.drawLine(
+                        label,
+                        x: cx + 20 + (phW - lw) * 0.5,
+                        y: curY + (phH - 14) * 0.5,
+                        role: .medium, sizePt: 11,
+                        color: pal.textMuted, opacity: splitChatAlpha * 0.85,
+                        clipPx: threadClipPx
+                    )
                 }
             }
         }

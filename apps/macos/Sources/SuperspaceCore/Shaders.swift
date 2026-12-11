@@ -594,6 +594,18 @@ fragment float4 artifactTextureFragment(
         }
     }
     float4 texSample = webTex.sample(s, clamp(sampleUV, float2(0.0), float2(1.0)));
+
+    // Mode 5+: Inline chat image & attachment thumbnail quads (premultiplied BGRA8, opacity in pad.x, no web rim)
+    if (u.sceneMode > 4.5) {
+        float imgOpacity = clamp(u.pad.x, 0.0, 1.0);
+        float alpha = mask * texSample.a * imgOpacity;
+        if (alpha <= 0.001) {
+            discard_fragment();
+        }
+        float3 straightRGB = (texSample.a > 0.001) ? clamp(texSample.rgb / texSample.a, 0.0, 1.0) : texSample.rgb;
+        return float4(straightRGB, alpha);
+    }
+
     float3 sceneCol = texSample.rgb;
 
     // Subtle bounded-viewport crisp inner rim (fades out cleanly as expansion -> 1.0 full-bleed)
@@ -671,8 +683,14 @@ vertex UIVertexOut uiSurfaceVertex(
     constant float2 &resolution [[buffer(1)]]
 ) {
     UIInstance inst = instances[iid];
-    // Expand quad dynamically for soft Gaussian shadows (mode == 3) so falloff reaches zero well inside quad
-    float pad = (inst.params0.z > 2.5) ? max(inst.params0.y * 2.6, 36.0) : 2.0;
+    // Expand quad dynamically for soft Gaussian shadows (mode == 3), Sky Smoke halos (mode == 4),
+    // and feathered ContentBlurLayer (mode == 5) so falloff reaches exact 0.0 well inside the quad.
+    float pad = 2.0;
+    if (inst.params0.z > 4.5) {
+        pad = max(inst.params0.y * 2.8, 44.0);
+    } else if (inst.params0.z > 2.5) {
+        pad = max(inst.params0.y * 2.6, 36.0);
+    }
     float2 corner;
     switch (vid) {
         case 0: corner = float2(0.0, 0.0); break;
@@ -732,25 +750,27 @@ fragment float4 uiSurfaceFragment(
 
     float d = sdSquircle(in.localPos, halfSize, radius);
 
-    // Mode 5: Pure Optical ContentBlurLayer (matches web/src/construct/ContentBlurLayer.tsx)
-    // Softly defocuses the live Contours backdrop strictly behind actual drawn content blocks
-    // (Sidebar rows, Chat turns, Diffs, Native Surfaces) with a smooth Gaussian feather so empty
-    // negative space stays 100% razor-sharp — zero card box, zero border, zero gray mud.
+    // Mode 5: Pure Optical ContentBlurLayer (matches web/src/construct/orbitalHud.css `.content-blur-layer`)
+    // Pure neutral optical blur (0% solid tint/cushion) with exact luminance parity beside sharp Contours.
+    // Softly defocuses the live Contours backdrop strictly behind actual drawn content blocks with a smooth
+    // Gaussian feather so empty negative space stays 100% razor-sharp — zero card box, zero border, zero tint.
     if (mode == 5) {
-        float feather = max(borderW, 20.0);
+        float feather = max(borderW, 18.0);
         float dist = max(d, 0.0);
         float t = dist / feather;
-        if (t >= 2.25) discard_fragment();
-        float window = 1.0 - smoothstep(1.15, 2.25, t);
-        float blurMask = exp(-t * t * 1.95) * window * opacity;
+        if (t >= 2.35) discard_fragment();
+        float window = 1.0 - smoothstep(1.20, 2.35, t);
+        float blurMask = exp(-t * t * 1.75) * window * opacity;
         if (blurMask <= 0.002) discard_fragment();
 
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-        float lightMode = in.params1.x;
-        float3 col = blurTex.sample(s, in.screenUV).rgb;
-        // Whisper-subtle optical contrast cushion (no visible box — purely calms peak bright ridges behind ink)
-        float3 cushion = mix(float3(0.024, 0.032, 0.056), float3(0.955, 0.968, 0.990), lightMode);
-        col = mix(col, cushion, mix(0.14, 0.16, lightMode));
+        float2 uv = in.screenUV;
+        float2 dUV = float2(0.0028, 0.0044);
+        float3 col = blurTex.sample(s, uv).rgb * 0.36;
+        col += blurTex.sample(s, uv + float2( dUV.x,  dUV.y)).rgb * 0.16;
+        col += blurTex.sample(s, uv + float2(-dUV.x,  dUV.y)).rgb * 0.16;
+        col += blurTex.sample(s, uv + float2( dUV.x, -dUV.y)).rgb * 0.16;
+        col += blurTex.sample(s, uv + float2(-dUV.x, -dUV.y)).rgb * 0.16;
         col += (ignDither(in.pixelPos) - 0.5) * (1.2 / 255.0);
         return float4(clamp(col, 0.0, 1.0), blurMask);
     }

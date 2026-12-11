@@ -43,22 +43,28 @@ public enum SidebarView {
             contentBottomY = max(contentBottomY, simArtY)
         }
         ctx.addContentBlur(
-            x: 10 + sideShift, y: 36, w: max(40, sW - 20), h: max(40, contentBottomY - 36),
-            radius: 14, falloff: 26, opacity: splitChromeAlpha, clipPx: sideClip
+            x: 6 + sideShift, y: 32, w: max(48, sW - 12), h: max(48, (contentBottomY + 6) - 32),
+            radius: 16, falloff: 30, opacity: splitChromeAlpha
         )
 
-        // Whisper hairline separating Sidebar and Chat + interactive resize divider hit strip
+        // Invisible interactive resize splitter along the open Sidebar/Chat edge (visible only on hover/drag)
         let divX = sW + sideShift
-        ctx.addSolidRect(
-            x: divX, y: 12, w: 0.75, h: windowH - 24,
-            radius: 0, fill: pal.hairlineColor, opacity: splitChromeAlpha
-        )
+        if state.activeResizeDivider == "sidebar" && splitChromeAlpha > 0.3 {
+            let divCol = mixColor(SIMD4<Float>(1, 1, 1, 0.22), SIMD4<Float>(0.10, 0.20, 0.38, 0.22), pal.light)
+            ctx.addSolidRect(
+                x: divX, y: 12, w: 1.5, h: max(40, windowH - 24),
+                radius: 0.75, fill: divCol, opacity: splitChromeAlpha
+            )
+        }
         if splitChromeAlpha > 0.5 {
             state.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(divX - 4), y: 12, width: 9, height: CGFloat(max(40, windowH - 24))),
                 action: .startResizeDivider("sidebar")
             ))
         }
+
+        let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(1, 1, 1, 0.58), pal.light)
+        let quietChipFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(1, 1, 1, 0.52), pal.light)
 
         // Live status dot + `+ New` pill + compact Settings (`⌘,`) icon pill
         let dotCol: SIMD4<Float> = state.connected ? pal.goodGreen : pal.warnAmber
@@ -73,9 +79,9 @@ public enum SidebarView {
             x: Float(gearRect.minX), y: Float(gearRect.minY),
             w: gearW, h: 22,
             radius: 11,
-            fill: state.settingsOpen ? SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.22) : pal.activePillFill,
-            border: state.settingsOpen ? pal.accentBlue : pal.activePillBorder,
-            borderWidth: 0.75,
+            fill: state.settingsOpen ? SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.22) : quietChipFill,
+            border: state.settingsOpen ? pal.accentBlue : .zero,
+            borderWidth: state.settingsOpen ? 0.75 : 0,
             opacity: splitChromeAlpha
         )
         ctx.drawLine(
@@ -94,7 +100,7 @@ public enum SidebarView {
         ctx.addSolidRect(
             x: Float(newPillRect.minX), y: Float(newPillRect.minY),
             w: newPillW, h: 22,
-            radius: 11, fill: pal.activePillFill, border: pal.activePillBorder, borderWidth: 0.75,
+            radius: 11, fill: quietChipFill, border: .zero, borderWidth: 0,
             opacity: splitChromeAlpha
         )
         ctx.drawLine(
@@ -140,7 +146,7 @@ public enum SidebarView {
                 ctx.addSolidRect(
                     x: Float(rowRectPt.minX), y: Float(rowRectPt.minY),
                     w: Float(rowRectPt.width), h: Float(rowRectPt.height),
-                    radius: 10, fill: pal.activePillFill, border: pal.activePillBorder, borderWidth: 0.75,
+                    radius: 10, fill: softFrostedRowFill, border: .zero, borderWidth: 0,
                     opacity: splitChromeAlpha
                 )
             }
@@ -202,7 +208,7 @@ public enum SidebarView {
                     ctx.addSolidRect(
                         x: Float(aRect.minX), y: Float(aRect.minY),
                         w: Float(aRect.width), h: Float(aRect.height),
-                        radius: 8, fill: pal.activePillFill, border: pal.activePillBorder, borderWidth: 0.75,
+                        radius: 8, fill: softFrostedRowFill, border: .zero, borderWidth: 0,
                         opacity: splitChromeAlpha
                     )
                 }

@@ -185,7 +185,7 @@ public enum MarkdownParser {
                     let label = "[Live Superspace UI Artifact — switch to Web (5) to view]"
                     blocks.append(.paragraph(runs: [InlineRun(text: label, kind: .bold)], plainText: label))
                 } else {
-                    blocks.append(.codeBlock(language: lang.isEmpty ? "code" : lang, lines: Array(codeLines.prefix(64))))
+                    blocks.append(.codeBlock(language: lang.isEmpty ? "code" : lang, lines: codeLines))
                 }
                 continue
             }

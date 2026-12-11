@@ -23,14 +23,12 @@ public enum DiffsView {
         let ah = Float(rectPt.height)
         let clipPx = SIMD4<Float>(ax * scale, ay * scale, aw * scale, ah * scale)
 
-        // Open-canvas rule: no heavy enclosing box in split mode; subtle obsidian wash only when morphing fullscreen
+        // Open-canvas rule: zero permanent vertical column divider or enclosing box in split mode;
+        // subtle obsidian wash only when morphing fullscreen.
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.86
             let washBg = mixColor(SIMD4<Float>(0.028, 0.036, 0.060, 1.0), SIMD4<Float>(0.955, 0.968, 0.988, 1.0), pal.light)
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
-        } else {
-            // Whisper vertical divider on open canvas
-            ctx.addSolidRect(x: ax - 5, y: ay + 4, w: 0.75, h: ah - 8, radius: 0, fill: pal.hairlineColor, opacity: alpha)
         }
 
         let topPad: Float = (isFullscreenSlot && expClamped > 0.4) ? 52 : 6
@@ -47,8 +45,7 @@ public enum DiffsView {
         if !(isFullscreenSlot && expClamped > 0.55) {
             ctx.addContentBlur(
                 x: innerX - 4, y: ay + topPad, w: innerW + 8, h: estBodyH,
-                radius: 14, falloff: 26, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0)),
-                clipPx: clipPx
+                radius: 16, falloff: 28, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
             )
         }
 

@@ -41,6 +41,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Optional hook called on the main queue when `activatePreview(port:)` returns a live preview origin.
     public var onPreviewOriginActivated: ((String) -> Void)?
 
+    /// Optional hook called on the main queue whenever sessions or pending approvals update.
+    public var onAttentionChanged: (() -> Void)?
+
     private let stateLock = NSLock()
     private var _verifiedSecret: String?
     private var _streamedSessionId: String?
@@ -235,6 +238,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.scrollSpring.snap(to: 0)
             s.threadScrollY = 0
             s.markDirty()
+            self?.onAttentionChanged?()
         }
         sessionStreamTask?.cancel()
         if !sessionId.hasPrefix("offline-") {
@@ -245,9 +249,13 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    public func sendMessage(text: String) {
+    public func sendMessage(text: String, attachments: [PendingAttachment] = []) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+
+        let optimisticText = trimmed.isEmpty
+            ? attachments.map { "[\($0.name)]" }.joined(separator: " ")
+            : trimmed
 
         let applyOptimistic: () -> String? = { [weak self] in
             guard let s = self?.state else { return nil }
@@ -255,10 +263,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.entries.append(ChatEntry(
                 id: "opt-\(UUID().uuidString)",
                 kind: "user",
-                text: trimmed,
+                text: optimisticText,
                 toolName: nil,
                 isError: false
             ))
+            s.pendingAttachments.removeAll()
             s.scrollSpring.animate(to: 0)
             s.composerText = ""
             s.markedText = ""
@@ -293,10 +302,14 @@ public final class SuperspaceClient: @unchecked Sendable {
             guard let encodedId = Self.encodePathSegment(sid),
                   let url = URL(string: "/api/sessions/\(encodedId)/messages", relativeTo: self.baseURL) else { return }
 
-            let req = self.makeAuthenticatedPost(url: url, body: [
+            var body: [String: Any] = [
                 "text": trimmed,
                 "clientId": UUID().uuidString
-            ])
+            ]
+            if !attachments.isEmpty {
+                body["attachments"] = attachments.map { $0.apiPayload }
+            }
+            let req = self.makeAuthenticatedPost(url: url, body: body)
 
             do {
                 let (data, resp) = try await self.session.data(for: req)
@@ -317,6 +330,66 @@ public final class SuperspaceClient: @unchecked Sendable {
                 self.setStatusNote("Send failed (host unreachable)")
             }
         }
+    }
+
+    /// Strictly validates `imageKey` against `server/images.ts`'s `IMAGE_KEY` regex and fetches
+    /// authenticated image bytes from `GET /api/sessions/:id/images/:imageKey` (capped at 10 MiB).
+    public func fetchSessionImage(sessionId: String, imageKey: String) async -> Data? {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"),
+              Self.isValidImageKey(imageKey) else {
+            return nil
+        }
+        if verifiedSecret == nil {
+            await verifyPairingSecret()
+        }
+        guard let encodedSid = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encodedSid)/images/\(imageKey)", relativeTo: baseURL),
+              url.scheme?.lowercased() == baseURL.scheme?.lowercased(),
+              url.host?.lowercased() == baseURL.host?.lowercased(),
+              url.port == baseURL.port else {
+            return nil
+        }
+
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+
+        let maxBytes = 10 * 1024 * 1024
+        do {
+            let (bytes, resp) = try await session.bytes(for: req)
+            guard let http = resp as? HTTPURLResponse else { return nil }
+            if http.statusCode == 401 {
+                markNeedsPairing()
+                return nil
+            }
+            guard http.statusCode == 200 else { return nil }
+            if http.expectedContentLength > Int64(maxBytes) {
+                return nil
+            }
+            var data = Data()
+            if http.expectedContentLength > 0 {
+                data.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
+            }
+            for try await byte in bytes {
+                if data.count >= maxBytes {
+                    return nil
+                }
+                data.append(byte)
+            }
+            return data.isEmpty ? nil : data
+        } catch {
+            return nil
+        }
+    }
+
+    private static let imageKeyRegex = try? NSRegularExpression(
+        pattern: #"^[0-9a-f-]{36}\.\d{1,4}(?:\.\d{1,4})?$"#,
+        options: []
+    )
+
+    private static func isValidImageKey(_ key: String) -> Bool {
+        guard let regex = imageKeyRegex else { return false }
+        let range = NSRange(key.startIndex..<key.endIndex, in: key)
+        return regex.firstMatch(in: key, options: [], range: range) != nil
     }
 
     // MARK: - Approvals, Questions, Plans, Session Lifecycle, Diffs, Previews & Intents
@@ -355,6 +428,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.composerStatusNote = behavior == "deny" ? "Declined (demo)" : "Approved (demo)"
                 s.composerStatusExpiry = s.elapsedTime + 2.5
                 s.markDirty()
+                self?.onAttentionChanged?()
             }
             return
         }
@@ -447,6 +521,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
                 s.startOptions = model
+                if s.newSessionSheet.isOpen && !folders.isEmpty {
+                    for f in folders where !s.newSessionSheet.folders.contains(f) {
+                        s.newSessionSheet.folders.append(f)
+                    }
+                }
                 s.markDirty()
             }
         } catch {
@@ -456,37 +535,55 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Starts a new session (`POST /api/sessions`) and automatically selects the returned session id.
     public func createSession(cwd: String, backend: String, prompt: String, permissionMode: String) {
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty, !cwd.isEmpty else { return }
         Task { [weak self] in
-            guard let self else { return }
-            if self.verifiedSecret == nil {
-                await self.verifyPairingSecret()
+            _ = await self?.createSessionResult(cwd: cwd, backend: backend, prompt: prompt, permissionMode: permissionMode)
+        }
+    }
+
+    /// Starts a new session (`POST /api/sessions`) and returns `(ok, message)` for inline modal sheet feedback.
+    @discardableResult
+    public func createSessionResult(
+        cwd: String,
+        backend: String,
+        prompt: String,
+        permissionMode: String
+    ) async -> (ok: Bool, message: String) {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else { return (false, "Enter a prompt to start the session") }
+        let resolvedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !resolvedCwd.isEmpty else { return (false, "Select a workspace folder") }
+
+        if verifiedSecret == nil {
+            await verifyPairingSecret()
+        }
+        guard let url = URL(string: "/api/sessions", relativeTo: baseURL) else {
+            return (false, "Invalid host URL")
+        }
+        let body: [String: Any] = [
+            "cwd": resolvedCwd,
+            "backend": backend,
+            "prompt": trimmedPrompt,
+            "permissionMode": permissionMode,
+            "clientId": UUID().uuidString
+        ]
+        let req = makeAuthenticatedPost(url: url, body: body)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(status), let newId = obj?["id"] as? String, !newId.isEmpty {
+                setStatusNote("Started \(backend) session")
+                selectSession(newId)
+                return (true, "Started")
+            } else {
+                let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                if status == 401 { markNeedsPairing() }
+                setStatusNote("Host: \(errMsg)")
+                return (false, errMsg)
             }
-            guard let url = URL(string: "/api/sessions", relativeTo: self.baseURL) else { return }
-            let body: [String: Any] = [
-                "cwd": cwd,
-                "backend": backend,
-                "prompt": trimmedPrompt,
-                "permissionMode": permissionMode,
-                "clientId": UUID().uuidString
-            ]
-            let req = self.makeAuthenticatedPost(url: url, body: body)
-            do {
-                let (data, resp) = try await self.session.data(for: req)
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                if (200..<300).contains(status), let newId = obj?["id"] as? String, !newId.isEmpty {
-                    self.setStatusNote("Started \(backend) session")
-                    self.selectSession(newId)
-                } else {
-                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
-                    if status == 401 { self.markNeedsPairing() }
-                    self.setStatusNote("Host: \(errMsg)")
-                }
-            } catch {
-                self.setStatusNote("Create session failed")
-            }
+        } catch {
+            setStatusNote("Create session failed")
+            return (false, "Host unreachable")
         }
     }
 
@@ -1429,6 +1526,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                     }
                 }
                 s.markDirty()
+                self.onAttentionChanged?()
             }
         } else if name == "sessions-delta" {
             guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -1436,7 +1534,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             let removes = Set(obj["remove"] as? [String] ?? [])
             let upsertIds = Set(upserts.map(\.id))
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state else { return }
+                guard let self, let s = self.state else { return }
                 var next = s.sessions.filter { !removes.contains($0.id) && !upsertIds.contains($0.id) }
                 next.append(contentsOf: upserts)
                 next.sort { $0.lastActivity > $1.lastActivity }
@@ -1445,6 +1543,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                     s.activeSessionCwd = matched.cwd
                 }
                 s.markDirty()
+                self.onAttentionChanged?()
             }
         } else if name == "space" || name == "spaces" {
             Task { await self.fetchSpaceSnapshot() }
@@ -1606,6 +1705,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 let activeReqIds = Set(pendingModels.map(\.requestId))
                 s.questionDraftAnswers = s.questionDraftAnswers.filter { activeReqIds.contains($0.key) }
                 s.markDirty()
+                self.onAttentionChanged?()
 
                 if wasWorking && phase != "working" {
                     self.fetchChanges(sessionId: sessionId)
@@ -1619,8 +1719,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         switch kind {
         case "user":
             let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            return ChatEntry(id: id, kind: "user", text: text, toolName: nil, isError: false)
+            let imageKeys = (dict["imageKeys"] as? [String] ?? []).filter { !$0.isEmpty }
+            guard !text.isEmpty || !imageKeys.isEmpty else { return nil }
+            return ChatEntry(id: id, kind: "user", text: text, toolName: nil, isError: false, imageKeys: imageKeys)
         case "assistant":
             let raw = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !raw.isEmpty else { return nil }
@@ -1636,6 +1737,10 @@ public final class SuperspaceClient: @unchecked Sendable {
                 ?? ""
             let label = summary.isEmpty ? name : "\(name) · \(summary)"
             return ChatEntry(id: id, kind: "tool", text: label, toolName: name, isError: false, toolUseId: toolUseId)
+        case "tool-result", "tool_result":
+            let imageKeys = (dict["imageKeys"] as? [String] ?? []).filter { !$0.isEmpty }
+            guard !imageKeys.isEmpty else { return nil }
+            return ChatEntry(id: id, kind: "assistant", text: "", toolName: nil, isError: false, imageKeys: imageKeys)
         case "notice":
             let text = dict["text"] as? String ?? ""
             let isErr = (dict["tone"] as? String) == "error"

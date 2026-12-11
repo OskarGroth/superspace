@@ -17,10 +17,12 @@ public final class MetalRenderer {
     public let commandPalette = CommandPaletteController()
     public let webProvider: WebTextureProvider
     public let terminalProvider: TerminalSurfaceProvider
+    public let imageCache: ChatImageTextureCache
     public let ctx: RenderContext
 
     public var onTerminalResize: ((Int, Int) -> Void)?
     public var onWebViewportSizeChanged: ((Int, Int) -> Void)?
+    public var onRequestSessionImage: ((String, String) -> Void)?
     public var isRemoteTerminalConnected: Bool = false
     public var remoteTerminalStatusLabel: String? = nil
     public private(set) var lastCommandPaletteRectPt: CGRect = .zero
@@ -54,6 +56,7 @@ public final class MetalRenderer {
     private var blurQuarter: MTLTexture?
     private var blurEighth: MTLTexture?
     private var blurSixteenth: MTLTexture?
+    private var blur32nd: MTLTexture?
     private var captureTex: MTLTexture?
     private var cachedTexSize: (Int, Int) = (0, 0)
 
@@ -92,6 +95,7 @@ public final class MetalRenderer {
         self.atlas = CoreTextAtlas(device: device)
         self.webProvider = webProvider
         self.terminalProvider = terminalProvider
+        self.imageCache = ChatImageTextureCache(device: device)
         self.ctx = RenderContext(atlas: self.atlas, selection: self.selection)
 
         // Prefer precompiled Shaders.metallib beside executable (or inside .app Resources)
@@ -174,7 +178,7 @@ public final class MetalRenderer {
     private func ensureTargets(width: Int, height: Int, needCapture: Bool) {
         let w = max(width, 4)
         let h = max(height, 4)
-        if cachedTexSize.0 == w && cachedTexSize.1 == h && blurQuarter != nil && (!needCapture || captureTex != nil) {
+        if cachedTexSize.0 == w && cachedTexSize.1 == h && blurQuarter != nil && blur32nd != nil && (!needCapture || captureTex != nil) {
             return
         }
         cachedTexSize = (w, h)
@@ -196,6 +200,7 @@ public final class MetalRenderer {
         blurQuarter = makeTex(w / 4, h / 4)
         blurEighth = makeTex(w / 8, h / 8)
         blurSixteenth = makeTex(w / 16, h / 16)
+        blur32nd = makeTex(max(1, w / 32), max(1, h / 32))
         captureTex = needCapture ? makeTex(w, h, shared: true) : nil
         lastContoursSize = (0, 0)
     }
@@ -328,8 +333,9 @@ public final class MetalRenderer {
             lastContoursLightMode = lightMode
             lastContoursSize = (cTex.width, cTex.height)
 
-            // Pre-blur Contours at 12Hz into `contoursBlurTex` for zero-cost `ContentBlurLayer` behind Sidebar/Chat/Diffs/Surface!
-            if let cBlur = contoursBlurTex, let b8 = blurEighth, let b16 = blurSixteenth {
+            // Pre-blur Contours at 12Hz into `contoursBlurTex` via a 6-pass Dual-Kawase pyramid (~28pt / 56px Retina)
+            // matching `web/src/construct/orbitalHud.css` (`backdrop-filter: blur(28px)`) for zero-cost `ContentBlurLayer`!
+            if let cBlur = contoursBlurTex, let b8 = blurEighth, let b16 = blurSixteenth, let b32 = blur32nd {
                 func encodeFullKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) {
                     let krp = MTLRenderPassDescriptor()
                     krp.colorAttachments[0].texture = dst
@@ -346,15 +352,17 @@ public final class MetalRenderer {
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                     enc.endEncoding()
                 }
-                encodeFullKawase(pipeline: kawaseDownPipeline, src: cTex, dst: b8, offset: 1.8)
-                encodeFullKawase(pipeline: kawaseDownPipeline, src: b8, dst: b16, offset: 2.2)
-                encodeFullKawase(pipeline: kawaseUpPipeline, src: b16, dst: b8, offset: 2.2)
-                encodeFullKawase(pipeline: kawaseUpPipeline, src: b8, dst: cBlur, offset: 2.6)
+                encodeFullKawase(pipeline: kawaseDownPipeline, src: cTex, dst: b8, offset: 2.4)
+                encodeFullKawase(pipeline: kawaseDownPipeline, src: b8, dst: b16, offset: 2.8)
+                encodeFullKawase(pipeline: kawaseDownPipeline, src: b16, dst: b32, offset: 3.2)
+                encodeFullKawase(pipeline: kawaseUpPipeline, src: b32, dst: b16, offset: 2.8)
+                encodeFullKawase(pipeline: kawaseUpPipeline, src: b16, dst: b8, offset: 2.4)
+                encodeFullKawase(pipeline: kawaseUpPipeline, src: b8, dst: cBlur, offset: 2.2)
             }
         }
 
         // Shared Pass 0B backdrop encoder (Contours + Native Companion Slots + Web IOSurface + Shaders)
-        let encodeBackdropContent: (MTLRenderCommandEncoder) -> Void = { enc in
+        let encodeBackdropContent: (MTLRenderCommandEncoder, Int, Int, MTLScissorRect?) -> Void = { enc, targetW, targetH, restoreScissor in
             if !fullyCoveredByOpaqueSlot, let cTex = self.contoursHalfTex {
                 enc.setRenderPipelineState(self.blitPipeline)
                 enc.setFragmentTexture(cTex, index: 0)
@@ -368,7 +376,12 @@ public final class MetalRenderer {
                 ranges: batchRanges,
                 slot: currentSlot,
                 res: &res,
-                blurTex: self.contoursBlurTex ?? self.contoursHalfTex ?? self.fallbackGlassTex
+                blurTex: self.contoursBlurTex ?? self.contoursHalfTex ?? self.fallbackGlassTex,
+                targetW: targetW,
+                targetH: targetH,
+                restoreScissor: restoreScissor,
+                scale: scale,
+                lightMode: lightMode
             )
 
             func drawArtifactQuad(_ slotGeo: Pass0SlotGeometry, sceneMode: Float, texture: MTLTexture?) {
@@ -428,8 +441,9 @@ public final class MetalRenderer {
                     let y = max(0, min(blurQuarter.height - 1, Int(floor(band.minY * scaleY)) - pad))
                     let maxX = max(x + 1, min(blurQuarter.width, Int(ceil(band.maxX * scaleX)) + pad))
                     let maxY = max(y + 1, min(blurQuarter.height, Int(ceil(band.maxY * scaleY)) + pad))
-                    enc.setScissorRect(MTLScissorRect(x: x, y: y, width: max(1, maxX - x), height: max(1, maxY - y)))
-                    encodeBackdropContent(enc)
+                    let bandScissor = MTLScissorRect(x: x, y: y, width: max(1, maxX - x), height: max(1, maxY - y))
+                    enc.setScissorRect(bandScissor)
+                    encodeBackdropContent(enc, blurQuarter.width, blurQuarter.height, bandScissor)
                     var res = SIMD2<Float>(Float(pxW), Float(pxH))
                     encodeLayerDraw(
                         enc: enc,
@@ -437,7 +451,12 @@ public final class MetalRenderer {
                         ranges: batchRanges,
                         slot: currentSlot,
                         res: &res,
-                        blurTex: contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex
+                        blurTex: contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex,
+                        targetW: blurQuarter.width,
+                        targetH: blurQuarter.height,
+                        restoreScissor: bandScissor,
+                        scale: scale,
+                        lightMode: lightMode
                     )
                 }
                 enc.endEncoding()
@@ -486,6 +505,7 @@ public final class MetalRenderer {
             overlayBlurTex: activeBlurTex,
             pxW: Float(pxW),
             pxH: Float(pxH),
+            scale: scale,
             lightMode: lightMode,
             fullyCovered: fullyCoveredByOpaqueSlot,
             slot: currentSlot,
@@ -501,6 +521,7 @@ public final class MetalRenderer {
                 overlayBlurTex: activeBlurTex,
                 pxW: Float(pxW),
                 pxH: Float(pxH),
+                scale: scale,
                 lightMode: lightMode,
                 fullyCovered: fullyCoveredByOpaqueSlot,
                 slot: currentSlot,
@@ -701,7 +722,8 @@ public final class MetalRenderer {
         let composerH = Float(max(44, min(116, state.composerHeightPt)))
         let chatClipPx = ChatView.render(
             ctx: ctx, state: state, virtualizer: chatVirtualizer, chatRect: chatRect,
-            windowW: W, windowH: H, composerH: composerH, expClamped: expClamped, splitChatAlpha: splitChatAlpha
+            windowW: W, windowH: H, composerH: composerH, expClamped: expClamped, splitChatAlpha: splitChatAlpha,
+            imageCache: imageCache, onRequestSessionImage: onRequestSessionImage
         )
         ctx.renderSelectionAndSearchHighlights(chatClipPx: chatClipPx, diffSlotClipPx: diffSlotClipPx, splitChatAlpha: splitChatAlpha)
 
@@ -713,7 +735,7 @@ public final class MetalRenderer {
         state.currentCapsuleRectPt = capsuleRect
 
         // 4. Approval Card & Wallet Turn Deck (`.skyBack` / `.skyFront`)
-        var approvalTopY = Float(capsuleRect.minY)
+        var approvalTopY = Float(capsuleRect.minY) - (state.pendingAttachments.isEmpty ? 0 : 36)
         if let pendingReq = state.pendingRequests.first {
             approvalTopY = ApprovalCardView.render(ctx: ctx, req: pendingReq, state: state, capsuleRect: capsuleRect, windowW: W)
         }
@@ -726,17 +748,52 @@ public final class MetalRenderer {
             shaderSlotRectPt: shaderSlotGeo?.rectPt, shaderSlotOpacity: shaderSlotGeo?.opacity ?? 0,
             webProvider: webProvider, chatRect: chatRect, capsuleRect: capsuleRect,
             windowW: W, expClamped: expClamped, splitChatAlpha: splitChatAlpha,
-            useNativeOverlayComposer: useNativeOverlayComposer
+            useNativeOverlayComposer: useNativeOverlayComposer,
+            imageCache: imageCache
         )
 
-        // 5H. Liquid Glass `⌘K` Command Palette or `⌘,` Settings Sheet (Topmost in `.skyTop`)
-        if commandPalette.isOpen {
+        // 5H. Liquid Glass `⌘K` Command Palette, `⌘,` Settings Sheet, or Modal Sheets (`⌘N` / `⌘P`)
+        if state.newSessionSheet.isOpen {
+            lastCommandPaletteRectPt = .zero
+            lastSettingsSheetRectPt = .zero
+            let hostLabel = state.hostURL.host ?? "localhost"
+            let result = ModalSheetsView.renderNewSessionSheet(
+                ctx: ctx,
+                sheet: state.newSessionSheet,
+                hostLabel: hostLabel,
+                elapsedTime: state.elapsedTime,
+                windowW: W,
+                windowH: H
+            )
+            for hit in result.hitRegions {
+                state.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action)))
+            }
+            state.modalPromptRectPt = result.promptFieldRectPt
+        } else if state.pairHostSheet.isOpen {
+            lastCommandPaletteRectPt = .zero
+            lastSettingsSheetRectPt = .zero
+            let result = ModalSheetsView.renderPairHostSheet(
+                ctx: ctx,
+                sheet: state.pairHostSheet,
+                hostURLString: state.hostURL.absoluteString,
+                elapsedTime: state.elapsedTime,
+                windowW: W,
+                windowH: H
+            )
+            for hit in result.hitRegions {
+                state.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action)))
+            }
+            state.modalPromptRectPt = result.promptFieldRectPt
+        } else if commandPalette.isOpen {
+            state.modalPromptRectPt = nil
             lastCommandPaletteRectPt = CommandPaletteView.renderPalette(ctx: ctx, palette: commandPalette, state: state, windowW: W, windowH: H)
             lastSettingsSheetRectPt = .zero
         } else if state.settingsOpen {
+            state.modalPromptRectPt = nil
             lastCommandPaletteRectPt = .zero
             lastSettingsSheetRectPt = CommandPaletteView.renderSettingsSheet(ctx: ctx, state: state, webProvider: webProvider, windowW: W, windowH: H)
         } else {
+            state.modalPromptRectPt = nil
             lastCommandPaletteRectPt = .zero
             lastSettingsSheetRectPt = .zero
         }
@@ -838,7 +895,12 @@ public final class MetalRenderer {
         ranges: [LayerRange],
         slot: Int,
         res: inout SIMD2<Float>,
-        blurTex: MTLTexture
+        blurTex: MTLTexture,
+        targetW: Int,
+        targetH: Int,
+        restoreScissor: MTLScissorRect?,
+        scale: Float,
+        lightMode: Float
     ) {
         guard layerIndex < ranges.count, slot < uiBuffers.count, slot < textBuffers.count else { return }
         let r = ranges[layerIndex]
@@ -848,6 +910,52 @@ public final class MetalRenderer {
             enc.setVertexBytes(&res, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
             enc.setFragmentTexture(blurTex, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: r.uiCount)
+        }
+        if layerIndex < ctx.imageQuads.count && !ctx.imageQuads[layerIndex].isEmpty {
+            let quads = ctx.imageQuads[layerIndex]
+            let sx = Float(targetW) / max(1, res.x)
+            let sy = Float(targetH) / max(1, res.y)
+            let baseMinX = restoreScissor?.x ?? 0
+            let baseMinY = restoreScissor?.y ?? 0
+            let baseMaxX = restoreScissor.map { $0.x + $0.width } ?? targetW
+            let baseMaxY = restoreScissor.map { $0.y + $0.height } ?? targetH
+            var didModifyScissor = false
+
+            enc.setRenderPipelineState(artifactTexturePipeline)
+            for img in quads {
+                if img.clipPx.z > 0 && img.clipPx.w > 0 {
+                    let cx0 = max(baseMinX, Int(floor(img.clipPx.x * sx)))
+                    let cy0 = max(baseMinY, Int(floor(img.clipPx.y * sy)))
+                    let cx1 = min(baseMaxX, Int(ceil((img.clipPx.x + img.clipPx.z) * sx)))
+                    let cy1 = min(baseMaxY, Int(ceil((img.clipPx.y + img.clipPx.w) * sy)))
+                    guard cx1 > cx0 && cy1 > cy0 else { continue }
+                    enc.setScissorRect(MTLScissorRect(x: cx0, y: cy0, width: cx1 - cx0, height: cy1 - cy0))
+                    didModifyScissor = true
+                } else if didModifyScissor {
+                    enc.setScissorRect(restoreScissor ?? MTLScissorRect(x: 0, y: 0, width: targetW, height: targetH))
+                    didModifyScissor = false
+                }
+                var artU = ArtifactUniformsGPU(
+                    resolution: res,
+                    rectOrigin: SIMD2<Float>(img.rectPx.x, img.rectPx.y),
+                    rectSize: SIMD2<Float>(img.rectPx.z, img.rectPx.w),
+                    cornerRadius: img.radiusPx,
+                    time: 0,
+                    sceneMode: 5.0,
+                    lightMode: lightMode,
+                    expansion: 1.0,
+                    backingScale: scale,
+                    texSize: SIMD2<Float>(Float(img.texture.width), Float(img.texture.height)),
+                    pad: SIMD2<Float>(img.opacity, 0)
+                )
+                enc.setVertexBytes(&artU, length: MemoryLayout<ArtifactUniformsGPU>.stride, index: 0)
+                enc.setFragmentBytes(&artU, length: MemoryLayout<ArtifactUniformsGPU>.stride, index: 0)
+                enc.setFragmentTexture(img.texture, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            }
+            if didModifyScissor {
+                enc.setScissorRect(restoreScissor ?? MTLScissorRect(x: 0, y: 0, width: targetW, height: targetH))
+            }
         }
         if r.textCount > 0 {
             enc.setRenderPipelineState(textPipeline)
@@ -865,11 +973,12 @@ public final class MetalRenderer {
         overlayBlurTex: MTLTexture,
         pxW: Float,
         pxH: Float,
+        scale: Float,
         lightMode: Float,
         fullyCovered: Bool,
         slot: Int,
         ranges: [LayerRange],
-        encodeBackdrop: (MTLRenderCommandEncoder) -> Void
+        encodeBackdrop: (MTLRenderCommandEncoder, Int, Int, MTLScissorRect?) -> Void
     ) {
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = dstTex
@@ -880,7 +989,9 @@ public final class MetalRenderer {
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return }
 
-        encodeBackdrop(enc)
+        let dstW = dstTex.width
+        let dstH = dstTex.height
+        encodeBackdrop(enc, dstW, dstH, nil)
 
         var res = SIMD2<Float>(pxW, pxH)
         for layer in [RenderLayer.base, .skyBack, .skyFront, .skyTop] {
@@ -890,7 +1001,12 @@ public final class MetalRenderer {
                 ranges: ranges,
                 slot: slot,
                 res: &res,
-                blurTex: layer == .base ? baseBlurTex : overlayBlurTex
+                blurTex: layer == .base ? baseBlurTex : overlayBlurTex,
+                targetW: dstW,
+                targetH: dstH,
+                restoreScissor: nil,
+                scale: scale,
+                lightMode: lightMode
             )
         }
 

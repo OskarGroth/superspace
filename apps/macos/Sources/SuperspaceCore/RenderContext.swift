@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Metal
 import simd
 
 // MARK: - GPU Primitive & Pass Uniform Structs (Must match Shaders.swift 1:1)
@@ -91,6 +92,28 @@ public struct TextVertexGPU {
     }
 }
 
+public struct ImageQuadCommand {
+    public let texture: MTLTexture
+    public let rectPx: SIMD4<Float>
+    public let radiusPx: Float
+    public let opacity: Float
+    public let clipPx: SIMD4<Float>
+
+    public init(
+        texture: MTLTexture,
+        rectPx: SIMD4<Float>,
+        radiusPx: Float,
+        opacity: Float,
+        clipPx: SIMD4<Float>
+    ) {
+        self.texture = texture
+        self.rectPx = rectPx
+        self.radiusPx = radiusPx
+        self.opacity = opacity
+        self.clipPx = clipPx
+    }
+}
+
 /// Strict painter-order Z-layers drawn in Pass 0B (`nativeArtifact`) and Pass 3 (`base` -> `skyTop`)
 /// so floating Sky Glass cards cleanly occlude split chat text during 120Hz morphs with zero extra passes.
 public enum RenderLayer: Int, CaseIterable {
@@ -150,6 +173,7 @@ public final class RenderContext {
 
     public var layerUI: [[UIInstanceGPU]]
     public var layerText: [[TextVertexGPU]]
+    public var imageQuads: [[ImageQuadCommand]]
     public var glassRectsPx: [CGRect]
     public var activeLayer: RenderLayer = .base
 
@@ -162,10 +186,12 @@ public final class RenderContext {
         self.selection = selection
         self.layerUI = Array(repeating: [], count: RenderLayer.allCases.count)
         self.layerText = Array(repeating: [], count: RenderLayer.allCases.count)
+        self.imageQuads = Array(repeating: [], count: RenderLayer.allCases.count)
         self.glassRectsPx = []
         for i in 0..<layerUI.count {
             layerUI[i].reserveCapacity(512)
             layerText[i].reserveCapacity(8192)
+            imageQuads[i].reserveCapacity(16)
         }
         glassRectsPx.reserveCapacity(16)
     }
@@ -174,8 +200,13 @@ public final class RenderContext {
         for i in 0..<layerUI.count {
             layerUI[i].removeAll(keepingCapacity: true)
             layerText[i].removeAll(keepingCapacity: true)
+            imageQuads[i].removeAll(keepingCapacity: true)
         }
         glassRectsPx.removeAll(keepingCapacity: true)
+    }
+
+    public func reset() {
+        clearFrameLists()
     }
 
     public func beginFrame(scale: Float, light: Float) {
@@ -282,6 +313,23 @@ public final class RenderContext {
             borderColor: .zero,
             params0: SIMD4<Float>(radius * scale, feather * scale, 4, opacity),
             params1: SIMD4<Float>(light, smokeIntensity, 0, 0)
+        ))
+    }
+
+    public func addImageQuad(
+        texture: MTLTexture,
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float = 8,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        guard opacity > 0.005, w > 0.5, h > 0.5 else { return }
+        imageQuads[activeLayer.rawValue].append(ImageQuadCommand(
+            texture: texture,
+            rectPx: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            radiusPx: radius * scale,
+            opacity: opacity,
+            clipPx: clipPx
         ))
     }
 

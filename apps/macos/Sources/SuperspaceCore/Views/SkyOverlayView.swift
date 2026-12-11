@@ -151,7 +151,8 @@ public enum SkyOverlayView {
         windowW: Float,
         expClamped: Float,
         splitChatAlpha: Float,
-        useNativeOverlayComposer: Bool
+        useNativeOverlayComposer: Bool,
+        imageCache: ChatImageTextureCache? = nil
     ) {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -332,6 +333,83 @@ public enum SkyOverlayView {
             )
         }
 
+        // 5F-pre. Frosted Pending Attachment Chip Strip right above the Sky Capsule
+        if !state.pendingAttachments.isEmpty {
+            let chipH: Float = 28
+            let chipY = Float(capsuleRect.minY) - chipH - 8
+            let maxX = Float(capsuleRect.maxX) - 4
+            var chipX = Float(capsuleRect.minX) + 4
+            let closeBtnW: Float = 18
+
+            for att in state.pendingAttachments {
+                let thumbW: Float = att.isImage ? 20 : 14
+                let truncName = atlas.truncateSingleLine(
+                    text: att.name,
+                    role: .medium,
+                    sizePt: 10.8,
+                    maxWidthPt: 116
+                )
+                let nameW = Float(atlas.measureWidth(text: truncName, role: .medium, sizePt: 10.8))
+                let chipW = 6 + thumbW + 6 + nameW + 6 + closeBtnW + 4
+                if chipX + chipW > maxX && chipX > Float(capsuleRect.minX) + 8 {
+                    break
+                }
+                let clampedChipW = min(chipW, max(64, maxX - chipX))
+                let chipClip = SIMD4<Float>(chipX * scale, chipY * scale, clampedChipW * scale, chipH * scale)
+
+                ctx.addSkyGlassRect(
+                    x: chipX, y: chipY, w: clampedChipW, h: chipH, radius: 10,
+                    fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
+                    opacity: 0.96, glassStrength: 0.90
+                )
+
+                if att.isImage, let cached = imageCache?.texture(forKey: "pending/\(att.id)") {
+                    ctx.addImageQuad(
+                        texture: cached.texture,
+                        x: chipX + 4, y: chipY + 4, w: 20, h: 20,
+                        radius: 5, opacity: 1.0, clipPx: chipClip
+                    )
+                } else {
+                    let glyph = att.isImage ? "▣" : (att.mimeType == "application/pdf" ? "▤" : "≡")
+                    ctx.drawLine(
+                        glyph,
+                        x: chipX + 7, y: chipY + 7,
+                        role: .medium, sizePt: 11.5,
+                        color: pal.accentBlue, opacity: 0.92, clipPx: chipClip
+                    )
+                }
+
+                let textX = chipX + 6 + thumbW + 6
+                let availNameW = CGFloat(max(24, clampedChipW - (textX - chipX) - closeBtnW - 8))
+                let fittedName = atlas.truncateSingleLine(text: att.name, role: .medium, sizePt: 10.8, maxWidthPt: availNameW)
+                ctx.drawLine(
+                    fittedName,
+                    x: textX, y: chipY + 7.5,
+                    role: .medium, sizePt: 10.8,
+                    color: pal.skyTextPrimary, opacity: 0.95, clipPx: chipClip
+                )
+
+                let dismissX = chipX + clampedChipW - closeBtnW - 4
+                let dismissY = chipY + (chipH - 18) * 0.5
+                let dismissRect = CGRect(x: CGFloat(dismissX), y: CGFloat(dismissY), width: CGFloat(closeBtnW), height: 18)
+                let dismissBg = mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0.08, 0.12, 0.22, 0.10), light)
+                ctx.addSolidRect(
+                    x: dismissX, y: dismissY, w: closeBtnW, h: 18,
+                    radius: 9, fill: dismissBg, border: .zero, borderWidth: 0,
+                    opacity: 0.92, clipPx: chipClip
+                )
+                ctx.drawLine(
+                    "×",
+                    x: dismissX + 5.5, y: dismissY + 2,
+                    role: .semibold, sizePt: 11.5,
+                    color: pal.skyTextMuted, opacity: 0.95, clipPx: chipClip
+                )
+                state.hitRegions.append(HitRegion(rectPt: dismissRect, action: .removePendingAttachment(att.id)))
+
+                chipX += clampedChipW + 6
+            }
+        }
+
         // 5F. Morphing Sky Capsule / Composer Pill (Volumetric Pearl Sky Orb + Mic Toggle + Send/Badge)
         do {
             let cx = Float(capsuleRect.minX)
@@ -376,7 +454,7 @@ public enum SkyOverlayView {
                 state.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
             }
 
-            let hasDraft = !state.composerText.isEmpty || !state.markedText.isEmpty
+            let hasDraft = !state.composerText.isEmpty || !state.markedText.isEmpty || !state.pendingAttachments.isEmpty
             var rightEdge = cx + cw - 10
             let microBg = mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0.08, 0.12, 0.22, 0.08), light)
 

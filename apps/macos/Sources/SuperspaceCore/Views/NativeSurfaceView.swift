@@ -21,16 +21,15 @@ public enum NativeSurfaceView {
         let aw = Float(rectPt.width)
         let ah = Float(rectPt.height)
 
-        let innerCardBg = mixColor(SIMD4<Float>(1, 1, 1, 0.045), SIMD4<Float>(0.06, 0.10, 0.18, 0.045), pal.light)
+        let whisperWash = mixColor(SIMD4<Float>(1, 1, 1, 0.036), SIMD4<Float>(0.06, 0.10, 0.18, 0.038), pal.light)
         let artClip = SIMD4<Float>(ax * scale, ay * scale, aw * scale, ah * scale)
 
-        // Open-canvas rule: no heavy enclosing rounded box in split mode; whisper divider only!
+        // Open-canvas rule: zero permanent vertical column divider or enclosing box in split mode;
+        // subtle obsidian wash only when morphing fullscreen.
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.88
             let washBg = mixColor(SIMD4<Float>(0.032, 0.040, 0.066, 1.0), SIMD4<Float>(0.962, 0.974, 0.992, 1.0), pal.light)
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
-        } else {
-            ctx.addSolidRect(x: ax - 5, y: ay + 4, w: 0.75, h: ah - 8, radius: 0, fill: pal.hairlineColor, opacity: alpha)
         }
 
         let art = state.selectedArtifact ?? WorkspaceState.defaultNativeSurface
@@ -38,13 +37,18 @@ public enum NativeSurfaceView {
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? 56 : 12
 
-        // ContentBlurLayer hugging the Tier-1 Surface / Document content footprint (open margins stay 100% sharp!)
+        // ContentBlurLayer hugging the drawn Tier-1 Surface / Document height (open margins & empty bottom stay 100% sharp!)
+        var blurInstanceIndex: Int? = nil
         if !(isFullscreenSlot && expClamped > 0.55) {
-            ctx.addContentBlur(
-                x: leftX - 4, y: ay + topOffset, w: contentW + 8, h: max(80, ah - topOffset - 16),
-                radius: 16, falloff: 26, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0)),
-                clipPx: artClip
-            )
+            let blurOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+            let initialBlurH = max(80, ah - topOffset - 16)
+            if blurOpacity > 0.01 && (contentW + 8) > 4 && initialBlurH > 4 {
+                blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
+                ctx.addContentBlur(
+                    x: leftX - 4, y: ay + topOffset, w: contentW + 8, h: initialBlurH,
+                    radius: 16, falloff: 28, opacity: blurOpacity
+                )
+            }
         }
 
         var scrollVP = ScrollViewport(contentHeight: 0, viewportHeight: ah, scrollOffset: Float(state.artifactScrollY))
@@ -62,16 +66,15 @@ public enum NativeSurfaceView {
             }
         }
 
-        // Header
-        if scrollVP.isVisible(y: cursorY, height: 46) {
+        // Header (clean restrained title without ALL-CAPS eyebrow)
+        if scrollVP.isVisible(y: cursorY, height: 32) {
             let y = drawY(cursorY)
-            ctx.drawLine(art.kind.uppercased(), x: leftX, y: y, role: .semibold, sizePt: 10, color: pal.accentBlue, opacity: alpha, clipPx: artClip)
             ctx.drawLine(
                 atlas.truncateSingleLine(text: art.title, role: .semibold, sizePt: 18, maxWidthPt: CGFloat(contentW)),
-                x: leftX, y: y + 17, role: .semibold, sizePt: 18, color: pal.textPrimary, opacity: alpha, clipPx: artClip
+                x: leftX, y: y + 2, role: .semibold, sizePt: 18, color: pal.textPrimary, opacity: alpha, clipPx: artClip
             )
         }
-        cursorY += 44
+        cursorY += 32
 
         if let payload = art.surfacePayload {
             if let sub = payload.subtitle {
@@ -98,7 +101,7 @@ public enum NativeSurfaceView {
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         var by = drawY(cursorY)
                         if let t = title {
-                            ctx.drawLine(t.uppercased(), x: leftX, y: by, role: .semibold, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
+                            ctx.drawLine(t, x: leftX, y: by, role: .medium, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
                             by += 18
                         }
                         let rects = FlexLayout.computeGrid(
@@ -114,7 +117,7 @@ public enum NativeSurfaceView {
                             let ix = Float(r.minX)
                             let iy = Float(r.minY)
                             let iw = Float(r.width)
-                            ctx.addSolidRect(x: ix, y: iy, w: iw, h: itemH, radius: 12, fill: innerCardBg, border: pal.hairlineColor, borderWidth: 0.75, opacity: alpha, clipPx: artClip)
+                            ctx.addSolidRect(x: ix, y: iy, w: iw, h: itemH, radius: 10, fill: whisperWash, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
                             let deltaW: Float = it.delta != nil ? (Float(atlas.measureWidth(text: it.delta!, role: .monoMedium, sizePt: 10)) + 8) : 0
                             let labelMaxW = CGFloat(max(24, iw - 22 - deltaW))
                             ctx.drawLine(atlas.truncateSingleLine(text: it.label, role: .medium, sizePt: 10.5, maxWidthPt: labelMaxW), x: ix + 12, y: iy + 10, role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: alpha, clipPx: artClip)
@@ -128,54 +131,53 @@ public enum NativeSurfaceView {
                     cursorY += blockH
 
                 case .bars(let title, let items):
-                    let titleH: Float = title != nil ? 17 : 0
-                    let boxH = Float(items.count) * 28 + 14
+                    let titleH: Float = title != nil ? 20 : 0
+                    let boxH = Float(items.count) * 28 + 6
                     let blockH = titleH + boxH + 12
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         var cy = drawY(cursorY)
                         if let t = title {
-                            ctx.drawLine(t.uppercased(), x: leftX, y: cy, role: .semibold, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
-                            cy += 17
+                            ctx.drawLine(t, x: leftX, y: cy, role: .medium, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
+                            cy += 20
                         }
-                        ctx.addSolidRect(x: leftX, y: cy, w: contentW, h: boxH, radius: 12, fill: innerCardBg, border: pal.hairlineColor, borderWidth: 0.75, opacity: alpha, clipPx: artClip)
-                        var by = cy + 9
+                        ctx.addSolidRect(x: leftX, y: cy - 3, w: contentW, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: artClip)
+                        var by = cy + 4
                         for it in items {
-                            ctx.drawLine(atlas.truncateSingleLine(text: it.label, role: .medium, sizePt: 11.2, maxWidthPt: CGFloat(max(40, contentW - 96))), x: leftX + 14, y: by, role: .medium, sizePt: 11.2, color: pal.textPrimary, opacity: alpha * 0.94, clipPx: artClip)
+                            ctx.drawLine(atlas.truncateSingleLine(text: it.label, role: .medium, sizePt: 11.2, maxWidthPt: CGFloat(max(40, contentW - 76))), x: leftX, y: by, role: .medium, sizePt: 11.2, color: pal.textPrimary, opacity: alpha * 0.94, clipPx: artClip)
                             let valW = Float(atlas.measureWidth(text: it.display, role: .monoMedium, sizePt: 10.5))
-                            ctx.drawLine(it.display, x: leftX + contentW - valW - 14, y: by, role: .monoMedium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha * 0.9, clipPx: artClip)
-                            let trackW = contentW - 28
+                            ctx.drawLine(it.display, x: leftX + contentW - valW, y: by, role: .monoMedium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha * 0.9, clipPx: artClip)
+                            let trackW = contentW
                             let frac = Float(max(0.04, min(1.0, it.value / max(it.maxVal, 0.001))))
-                            ctx.addSolidRect(x: leftX + 14, y: by + 16, w: trackW, h: 4.5, radius: 2.25, fill: pal.hairlineColor, opacity: alpha, clipPx: artClip)
-                            ctx.addSolidRect(x: leftX + 14, y: by + 16, w: trackW * frac, h: 4.5, radius: 2.25, fill: toneColor(it.tone), opacity: alpha * 0.92, clipPx: artClip)
+                            ctx.addSolidRect(x: leftX, y: by + 16, w: trackW, h: 4.0, radius: 2.0, fill: pal.hairlineColor, opacity: alpha, clipPx: artClip)
+                            ctx.addSolidRect(x: leftX, y: by + 16, w: trackW * frac, h: 4.0, radius: 2.0, fill: toneColor(it.tone), opacity: alpha * 0.92, clipPx: artClip)
                             by += 28
                         }
                     }
                     cursorY += blockH
 
                 case .compare(let title, let cols, let rows):
-                    let titleH: Float = title != nil ? 17 : 0
-                    let boxH = 26 + Float(rows.count) * 25 + 6
+                    let titleH: Float = title != nil ? 20 : 0
+                    let boxH = 24 + Float(rows.count) * 25 + 4
                     let blockH = titleH + boxH + 12
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         var cy = drawY(cursorY)
                         if let t = title {
-                            ctx.drawLine(t.uppercased(), x: leftX, y: cy, role: .semibold, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
-                            cy += 17
+                            ctx.drawLine(t, x: leftX, y: cy, role: .medium, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
+                            cy += 20
                         }
-                        ctx.addSolidRect(x: leftX, y: cy, w: contentW, h: boxH, radius: 12, fill: innerCardBg, border: pal.hairlineColor, borderWidth: 0.75, opacity: alpha, clipPx: artClip)
                         let colCount = max(1, cols.count + 1)
-                        let colW = (contentW - 28) / Float(colCount)
-                        var ry = cy + 8
-                        ctx.drawLine("ITEM", x: leftX + 14, y: ry, role: .semibold, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
+                        let colW = contentW / Float(colCount)
+                        var ry = cy + 4
+                        ctx.drawLine("Item", x: leftX, y: ry, role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
                         for (ci, col) in cols.enumerated() {
-                            ctx.drawLine(atlas.truncateSingleLine(text: col.uppercased(), role: .semibold, sizePt: 9.5, maxWidthPt: CGFloat(max(20, colW - 6))), x: leftX + 14 + Float(ci + 1) * colW, y: ry, role: .semibold, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
+                            ctx.drawLine(atlas.truncateSingleLine(text: col, role: .medium, sizePt: 10.5, maxWidthPt: CGFloat(max(20, colW - 6))), x: leftX + Float(ci + 1) * colW, y: ry, role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
                         }
-                        ry += 19
+                        ry += 18
                         for row in rows {
-                            ctx.addSolidRect(x: leftX + 12, y: ry - 3, w: contentW - 24, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: artClip)
-                            ctx.drawLine(atlas.truncateSingleLine(text: row.label, role: .medium, sizePt: 11.2, maxWidthPt: CGFloat(max(20, colW - 8))), x: leftX + 14, y: ry + 2, role: .medium, sizePt: 11.2, color: pal.textPrimary, opacity: alpha * 0.95, clipPx: artClip)
+                            ctx.addSolidRect(x: leftX, y: ry - 3, w: contentW, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: artClip)
+                            ctx.drawLine(atlas.truncateSingleLine(text: row.label, role: .medium, sizePt: 11.2, maxWidthPt: CGFloat(max(20, colW - 8))), x: leftX, y: ry + 2, role: .medium, sizePt: 11.2, color: pal.textPrimary, opacity: alpha * 0.95, clipPx: artClip)
                             for (ci, cell) in row.cells.enumerated() {
-                                ctx.drawLine(atlas.truncateSingleLine(text: cell, role: .regular, sizePt: 11.2, maxWidthPt: CGFloat(max(20, colW - 8))), x: leftX + 14 + Float(ci + 1) * colW, y: ry + 2, role: .regular, sizePt: 11.2, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: artClip)
+                                ctx.drawLine(atlas.truncateSingleLine(text: cell, role: .regular, sizePt: 11.2, maxWidthPt: CGFloat(max(20, colW - 8))), x: leftX + Float(ci + 1) * colW, y: ry + 2, role: .regular, sizePt: 11.2, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: artClip)
                             }
                             ry += 25
                         }
@@ -189,7 +191,7 @@ public enum NativeSurfaceView {
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         var cy = drawY(cursorY)
                         if let t = title {
-                            ctx.drawLine(t.uppercased(), x: leftX, y: cy, role: .semibold, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
+                            ctx.drawLine(t, x: leftX, y: cy, role: .medium, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
                             cy += 17
                         }
                         for st in items {
@@ -211,10 +213,13 @@ public enum NativeSurfaceView {
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         var cy = drawY(cursorY)
                         if let t = title {
-                            ctx.drawLine(t.uppercased(), x: leftX, y: cy, role: .semibold, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
+                            ctx.drawLine(t, x: leftX, y: cy, role: .medium, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
                             cy += 18
                         }
-                        for kv in items {
+                        for (idx, kv) in items.enumerated() {
+                            if idx > 0 {
+                                ctx.addSolidRect(x: leftX, y: cy - 3, w: contentW, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: alpha * 0.85, clipPx: artClip)
+                            }
                             ctx.drawLine(kv.key, x: leftX, y: cy, role: .medium, sizePt: 12, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
                             ctx.drawLine(atlas.truncateSingleLine(text: kv.value, role: kv.mono ? .mono : .regular, sizePt: 12, maxWidthPt: CGFloat(max(40, contentW - 140))), x: leftX + 140, y: cy, role: kv.mono ? .mono : .regular, sizePt: 12, color: pal.textPrimary, opacity: alpha * 0.95, clipPx: artClip)
                             cy += 22
@@ -229,7 +234,8 @@ public enum NativeSurfaceView {
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         let y = drawY(cursorY)
                         let accent = toneColor(tone)
-                        ctx.addSolidRect(x: leftX, y: y, w: contentW, h: boxH, radius: 12, fill: innerCardBg, border: SIMD4<Float>(accent.x, accent.y, accent.z, 0.35), borderWidth: 0.85, opacity: alpha, clipPx: artClip)
+                        ctx.addSolidRect(x: leftX, y: y, w: contentW, h: boxH, radius: 10, fill: whisperWash, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
+                        ctx.addSolidRect(x: leftX, y: y + 6, w: 2.5, h: max(12, boxH - 12), radius: 1.25, fill: SIMD4<Float>(accent.x, accent.y, accent.z, 0.72), opacity: alpha, clipPx: artClip)
                         var cy = y + 10
                         if let t = title {
                             ctx.drawLine(t, x: leftX + 14, y: cy, role: .semibold, sizePt: 12, color: accent, opacity: alpha, clipPx: artClip)
@@ -250,11 +256,11 @@ public enum NativeSurfaceView {
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         var cy = drawY(cursorY)
                         if let t = title {
-                            ctx.drawLine(t.uppercased(), x: leftX, y: cy, role: .semibold, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
+                            ctx.drawLine(t, x: leftX, y: cy, role: .medium, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
                             cy += 18
                         }
-                        let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.72), SIMD4<Float>(0.07, 0.10, 0.18, 0.065), pal.light)
-                        ctx.addSolidRect(x: leftX, y: cy, w: contentW, h: boxH, radius: 10, fill: codeBg, border: pal.hairlineColor, borderWidth: 0.75, opacity: alpha, clipPx: artClip)
+                        let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.54), SIMD4<Float>(0.07, 0.10, 0.18, 0.055), pal.light)
+                        ctx.addSolidRect(x: leftX, y: cy, w: contentW, h: boxH, radius: 10, fill: codeBg, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
                         ctx.drawLine(language.uppercased(), x: leftX + 12, y: cy + 5.5, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
                         var ly = cy + 22
                         for ln in cappedLines {
@@ -271,7 +277,7 @@ public enum NativeSurfaceView {
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         var cy = drawY(cursorY)
                         if let t = title {
-                            ctx.drawLine(t.uppercased(), x: leftX, y: cy, role: .semibold, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
+                            ctx.drawLine(t, x: leftX, y: cy, role: .medium, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.9, clipPx: artClip)
                             cy += 18
                         }
                         var px = leftX
@@ -343,7 +349,8 @@ public enum NativeSurfaceView {
                     let blockH = boxH + 12
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
                         let y = drawY(cursorY)
-                        ctx.addSolidRect(x: leftX, y: y, w: contentW, h: boxH, radius: 10, fill: innerCardBg, border: pal.hairlineColor, borderWidth: 0.75, opacity: alpha, clipPx: artClip)
+                        let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.54), SIMD4<Float>(0.07, 0.10, 0.18, 0.055), pal.light)
+                        ctx.addSolidRect(x: leftX, y: y, w: contentW, h: boxH, radius: 10, fill: codeBg, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
                         ctx.drawLine(lang.uppercased(), x: leftX + 12, y: y + 6, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
                         var ly = y + 23
                         for ln in lines {
@@ -355,6 +362,11 @@ public enum NativeSurfaceView {
                     cursorY += blockH
                 }
             }
+        }
+
+        if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
+            let visibleContentH = max(60, min(ah - topOffset - 16, cursorY - topOffset - scrollVP.scrollOffset))
+            ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = visibleContentH * scale
         }
 
         scrollVP.contentHeight = cursorY + 84
