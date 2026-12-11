@@ -861,13 +861,13 @@ fragment float4 artifactTextureFragment(
     float2 sampleUV = in.localUV;
     if (u.texSize.x > 1.0 && u.texSize.y > 1.0) {
         if (u.sceneMode < 4.5) {
-            // Live OSR web & macOS app surfaces: keep 1:1 native pixel crispness while expanding
-            // (centered horizontally, top-aligned vertically, with clamp_to_edge extending the page's own
-            // background seamlessly) and smooth aspect-fit while shrinking — ZERO zoom-in/snap judder!
-            float fitScale = min(1.0, min(u.rectSize.x / u.texSize.x, u.rectSize.y / u.texSize.y));
+            // Live OSR web & macOS app surfaces: exact aspect-preserving contain across any DPR (1x or 2x),
+            // filling 100% edge-to-edge when settled and smoothly centering with clamp_to_edge background
+            // extension during 120Hz pinch transitions (zero 2x zoom-in, zero half-size DPR shrink).
+            float fitScale = min(u.rectSize.x / u.texSize.x, u.rectSize.y / u.texSize.y);
             float2 drawnSize = u.texSize * fitScale;
             float2 relPx = pixelPos - u.rectOrigin;
-            float2 originOffset = float2((u.rectSize.x - drawnSize.x) * 0.5, 0.0);
+            float2 originOffset = (u.rectSize - drawnSize) * 0.5;
             sampleUV = (relPx - originOffset) / max(drawnSize, float2(1.0));
         } else {
             // Inline chat images & thumbnails: aspect-fill inside rounded frame
