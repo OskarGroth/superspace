@@ -284,6 +284,39 @@ public final class ChatVirtualizer {
         return blocks[firstVisible..<endVisible]
     }
 
+    /// Computes the bottom-anchored `scrollSpring` target offset (`>= 0`, where `0` is pinned to the
+    /// bottom and positive values scroll upward) that centers/reveals the block (or a specific
+    /// vertical `withinBlockFraction` inside a tall block) for `entryId` inside a chat viewport
+    /// of `viewportHeight` points.
+    public func scrollOffsetToReveal(
+        entryId: String,
+        viewportHeight: Float,
+        blockIndex: Int? = nil,
+        withinBlockFraction: Float? = nil
+    ) -> Float? {
+        let matching = blocks.filter { $0.entryId == entryId }
+        guard !matching.isEmpty else { return nil }
+        let block: MeasuredBlock
+        if let idx = blockIndex, idx >= 0, idx < matching.count {
+            block = matching[idx]
+        } else {
+            block = matching[0]
+        }
+        guard viewportHeight > 0, totalContentHeight > viewportHeight else {
+            return 0
+        }
+        let maxScroll = max(0, totalContentHeight - viewportHeight + 16)
+        let targetContentY: Float
+        if let fraction = withinBlockFraction {
+            let clampedFraction = max(0, min(1, fraction))
+            targetContentY = block.yOffset + block.height * clampedFraction
+        } else {
+            targetContentY = block.yOffset + min(block.height, viewportHeight * 0.5) * 0.5
+        }
+        let rawOffset = totalContentHeight - viewportHeight * 0.5 + Self.topPaddingPt - targetContentY
+        return max(0, min(maxScroll, rawOffset))
+    }
+
     /// Clears all cached per-entry layouts and flattened blocks.
     public func invalidateAll() {
         entryCache.removeAll(keepingCapacity: true)
@@ -868,7 +901,9 @@ public final class ChatVirtualizer {
             case .codeBlock(let lang, let rawLines):
                 let fullCode = rawLines.joined(separator: "\n")
                 let codeMaxW = max(40, maxWidthPt - 24)
-                let codeLines: [String] = rawLines.prefix(24).map {
+                // ChatView culls lines outside the visible viewport, so keep up to 2000 lines
+                // without truncating tall blocks at 24 lines (ensures line-accurate ⌘F reveal).
+                let codeLines: [String] = rawLines.prefix(2000).map {
                     atlas.truncateSingleLine(
                         text: $0,
                         role: .mono,

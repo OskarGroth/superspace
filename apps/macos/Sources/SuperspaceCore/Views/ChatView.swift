@@ -5,7 +5,7 @@ import simd
 /// Stateless open-canvas Markdown Chat Thread view backed by O(log N) `ChatVirtualizer`,
 /// rich inline Markdown, syntax-highlighted code cards with `Copy`, and clickable expandable tool pills.
 public enum ChatView {
-    /// Renders the split chat thread and returns its pixel clip rect for selection/search highlights.
+    /// Renders the split chat thread and returns its pixel clip rect + computed max scroll offset.
     public static func render(
         ctx: RenderContext,
         state: WorkspaceState,
@@ -18,8 +18,8 @@ public enum ChatView {
         splitChatAlpha: Float,
         imageCache: ChatImageTextureCache? = nil,
         onRequestSessionImage: ((String, String) -> Void)? = nil
-    ) -> SIMD4<Float> {
-        guard splitChatAlpha > 0.01 else { return .zero }
+    ) -> (clipPx: SIMD4<Float>, maxScrollY: Double) {
+        guard splitChatAlpha > 0.01 else { return (.zero, state.threadMaxScrollY) }
 
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -53,7 +53,7 @@ public enum ChatView {
             )
         }
         if splitChatAlpha > 0.5 {
-            state.hitRegions.append(HitRegion(
+            ctx.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(chatX + chatW - 3), y: 46, width: 10, height: CGFloat(max(60, windowH - 60))),
                 action: .startResizeDivider("chat")
             ))
@@ -77,7 +77,7 @@ public enum ChatView {
             role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: splitChatAlpha
         )
         if splitChatAlpha > 0.5 {
-            state.hitRegions.append(HitRegion(rectPt: archRect, action: .archiveActiveSession))
+            ctx.hitRegions.append(HitRegion(rectPt: archRect, action: .archiveActiveSession))
         }
         headerRightX -= (archW + 5)
 
@@ -96,7 +96,7 @@ public enum ChatView {
                 role: .semibold, sizePt: 10.5, color: pal.badRose, opacity: splitChatAlpha
             )
             if splitChatAlpha > 0.5 {
-                state.hitRegions.append(HitRegion(rectPt: stopRect, action: .interruptTurn))
+                ctx.hitRegions.append(HitRegion(rectPt: stopRect, action: .interruptTurn))
             }
             headerRightX -= (stopW + 5)
         }
@@ -124,7 +124,7 @@ public enum ChatView {
             role: .medium, sizePt: 10.5, color: modeTextCol, opacity: splitChatAlpha
         )
         if splitChatAlpha > 0.5 {
-            state.hitRegions.append(HitRegion(rectPt: modeRect, action: .cyclePermissionMode))
+            ctx.hitRegions.append(HitRegion(rectPt: modeRect, action: .cyclePermissionMode))
         }
         headerRightX -= (modeW + 8)
 
@@ -160,7 +160,7 @@ public enum ChatView {
             sessionId: state.activeSessionId ?? ""
         )
         let totalContentH = virtualizer.totalContentHeight
-        state.threadMaxScrollY = Double(max(0, totalContentH - threadH + 16))
+        let computedMaxScrollY = Double(max(0, totalContentH - threadH + 16))
         let startY = threadTop + max(0, threadH - totalContentH) - Float(max(0, totalContentH - threadH)) + Float(state.threadScrollY) + driftY
 
         let viewportTopContentY = (threadTop - startY) + ChatVirtualizer.topPaddingPt
@@ -271,7 +271,7 @@ public enum ChatView {
                                 opacity: splitChatAlpha, clipPx: threadClipPx
                             )
                             if splitChatAlpha > 0.5 && ly + 18 >= threadTop && ly <= threadBottom {
-                                state.hitRegions.append(HitRegion(
+                                ctx.hitRegions.append(HitRegion(
                                     rectPt: CGRect(x: CGFloat(segX), y: CGFloat(ly), width: CGFloat(seg.widthPt), height: 18),
                                     action: .openURL(url)
                                 ))
@@ -341,7 +341,7 @@ public enum ChatView {
                 ctx.drawLine(chevron, x: cx + 22 + tw - 14, y: curY + 7, role: .medium, sizePt: 10.5, color: pal.textMuted, opacity: splitChatAlpha * 0.9, clipPx: threadClipPx)
 
                 if splitChatAlpha > 0.5 && curY + 26 >= threadTop && curY + 2 <= threadBottom {
-                    state.hitRegions.append(HitRegion(rectPt: pillRect, action: .toggleToolExpand(blk.entryId)))
+                    ctx.hitRegions.append(HitRegion(rectPt: pillRect, action: .toggleToolExpand(blk.entryId)))
                 }
 
                 // Expandable sleek monospace output drawer underneath the pill
@@ -420,7 +420,7 @@ public enum ChatView {
                 )
                 ctx.drawLine("Copy", x: copyX + 9, y: copyY + 2.5, role: .medium, sizePt: 9.5, color: pal.textSecondary, opacity: splitChatAlpha, clipPx: threadClipPx)
                 if splitChatAlpha > 0.5 && copyY + copyH >= threadTop && copyY <= threadBottom {
-                    state.hitRegions.append(HitRegion(
+                    ctx.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(copyX), y: CGFloat(copyY), width: CGFloat(copyW), height: CGFloat(copyH)),
                         action: .copyText(fullCode)
                     ))
@@ -527,6 +527,6 @@ public enum ChatView {
             }
         }
 
-        return threadClipPx
+        return (threadClipPx, computedMaxScrollY)
     }
 }

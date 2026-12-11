@@ -41,7 +41,10 @@ function isLoopbackHost(hostname) {
 
 function isRealTailnetHost(hostname) {
   const h = String(hostname || '').toLowerCase();
-  return h.length > 7 && h.endsWith('.ts.net') && h[h.length - 8] !== '.';
+  if (h.length <= 7 || !h.endsWith('.ts.net')) return false;
+  const prefix = h.slice(0, -7);
+  if (!prefix || prefix.startsWith('.') || prefix.endsWith('.')) return false;
+  return /^[a-z0-9.-]+$/.test(prefix);
 }
 
 function effectivePort(u) {
@@ -54,6 +57,7 @@ function allowedPreviewOriginFor(raw) {
   try {
     const u = new URL(raw);
     if (u.origin === 'null') return null;
+    if (u.username || u.password) return null;
     if (u.protocol === 'http:' && isLoopbackHost(u.hostname)) return u.origin;
     if (u.protocol === 'https:' && isRealTailnetHost(u.hostname)) return u.origin;
     return null;
@@ -120,9 +124,19 @@ app.whenReady().then(() => {
   let authenticated = false;
   let currentMode = 'html';
   let activeAllowedOrigin = '';
+  let pendingAllowedOrigin = '';
+  let stagedOriginNavEpoch = 0;
   let expectedDataUrl = '';
   let transitioningToBlank = false;
+  let surfaceCleared = true;
   let loadSeq = 0;
+  let originSeq = 0;
+  let currentNavEpoch = 0;
+  let activeLoadedNavEpoch = 0;
+  let loadingLoadSeq = 0;
+  let loadingNavEpoch = 0;
+  let frameSeqInNav = 0;
+  const NAV_EPOCH_STRIDE = 4294967296; // 2^32: packs (navEpoch << 32) | frameSeq inside exact 53-bit IEEE-754 integer
   let loadChain = Promise.resolve();
 
   const win = new BrowserWindow({
@@ -192,14 +206,108 @@ app.whenReady().then(() => {
     }
   });
 
-  let generation = 0;
   const pendingTextures = new Map();
   const MAX_INFLIGHT_TEXTURES = 3;
+
+  function stopActiveLoad() {
+    try {
+      if (!win.isDestroyed()) {
+        win.webContents.stop();
+      }
+    } catch {}
+  }
+
+  function resolveNextNavEpoch(requestedNavEpoch, { allowStagedEqual = false, forceAdvance = false } = {}) {
+    const n = Number(requestedNavEpoch);
+    if (Number.isSafeInteger(n) && n > 0) {
+      if (n > currentNavEpoch) return n;
+      if (allowStagedEqual && n === currentNavEpoch && stagedOriginNavEpoch === n) return n;
+      if (forceAdvance) return currentNavEpoch + 1;
+      return null;
+    }
+    return currentNavEpoch + 1;
+  }
+
+  function revokeAndClearSynchronously(nextNavEpoch, stagedOrigin = '', stagedNavEpoch = 0) {
+    currentNavEpoch = nextNavEpoch;
+    activeLoadedNavEpoch = 0;
+    loadingLoadSeq = 0;
+    loadingNavEpoch = 0;
+    currentMode = 'html';
+    activeAllowedOrigin = '';
+    pendingAllowedOrigin = stagedOrigin;
+    stagedOriginNavEpoch = stagedNavEpoch;
+    surfaceCleared = true;
+    expectedDataUrl = 'about:blank';
+    stopActiveLoad();
+  }
+
+  function markDocumentReady(seq, navEpoch, forceInvalidate = false) {
+    if (transitioningToBlank) return;
+    if (seq <= 0 || navEpoch <= 0) return;
+    if (seq !== loadSeq || navEpoch !== currentNavEpoch) return;
+    if (loadingLoadSeq !== seq || loadingNavEpoch !== navEpoch) return;
+    let curUrl = '';
+    try {
+      curUrl = win.isDestroyed() ? '' : (win.webContents.getURL() || '');
+    } catch {
+      curUrl = '';
+    }
+    if (currentMode === 'html') {
+      if (!curUrl.startsWith('data:text/html')) return;
+    } else {
+      if (!isAllowedURL(curUrl, activeAllowedOrigin)) return;
+    }
+    if (activeLoadedNavEpoch !== navEpoch) {
+      activeLoadedNavEpoch = navEpoch;
+      frameSeqInNav = 0;
+      surfaceCleared = false;
+      try {
+        if (!win.isDestroyed()) win.webContents.invalidate();
+      } catch {}
+    } else if (forceInvalidate) {
+      try {
+        if (!win.isDestroyed()) win.webContents.invalidate();
+      } catch {}
+    }
+  }
+
+  win.webContents.on('dom-ready', () => {
+    markDocumentReady(loadingLoadSeq, loadingNavEpoch, false);
+  });
+
+  win.webContents.on('did-finish-load', () => {
+    const seq = loadingLoadSeq;
+    const navEpoch = loadingNavEpoch;
+    markDocumentReady(seq, navEpoch, true);
+    if (loadingLoadSeq === seq && loadingNavEpoch === navEpoch) {
+      loadingLoadSeq = 0;
+      loadingNavEpoch = 0;
+    }
+  });
+
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || transitioningToBlank) return;
+    if (loadingLoadSeq > 0 && loadingLoadSeq === loadSeq && loadingNavEpoch === currentNavEpoch) {
+      loadingLoadSeq = 0;
+      loadingNavEpoch = 0;
+      surfaceCleared = true;
+      activeLoadedNavEpoch = 0;
+      emit({ type: 'error', message: `Load failed (${errorCode}): ${errorDescription || 'unknown error'}` });
+    }
+  });
 
   win.webContents.on('paint', (event) => {
     const tex = event.texture;
     if (!tex) return;
-    if (!authenticated || !tex.textureInfo?.handle?.ioSurface) {
+    if (
+      !authenticated ||
+      transitioningToBlank ||
+      surfaceCleared ||
+      currentNavEpoch === 0 ||
+      activeLoadedNavEpoch !== currentNavEpoch ||
+      !tex.textureInfo?.handle?.ioSurface
+    ) {
       try { tex.release(); } catch {}
       return;
     }
@@ -210,7 +318,8 @@ app.whenReady().then(() => {
       return;
     }
 
-    const gen = ++generation;
+    frameSeqInNav += 1;
+    const gen = activeLoadedNavEpoch * NAV_EPOCH_STRIDE + frameSeqInNav;
     const vis = tex.textureInfo.visibleRect;
     const coded = tex.textureInfo.codedSize;
     const w = (vis && vis.width > 0 ? vis.width : coded?.width) || cfg.width;
@@ -269,49 +378,173 @@ app.whenReady().then(() => {
         }
         break;
       }
-      case 'loadHTML': {
+      case 'clearOrigin': {
+        const targetNavEpoch = resolveNextNavEpoch(cmd.navEpoch, { forceAdvance: true });
         const seq = ++loadSeq;
-        const html = typeof cmd.html === 'string' ? cmd.html : '';
-        const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
+        originSeq++;
+        // Immediately & synchronously revoke origin, suppress paint, and abort any in-flight load.
+        revokeAndClearSynchronously(targetNavEpoch);
         loadChain = loadChain.then(async () => {
-          if (seq !== loadSeq) return;
-          const wasUrlMode = currentMode !== 'html';
-          currentMode = 'html';
-          activeAllowedOrigin = '';
-          if (wasUrlMode) {
+          if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+          transitioningToBlank = true;
+          expectedDataUrl = 'about:blank';
+          try { await win.loadURL('about:blank'); } catch {}
+          transitioningToBlank = false;
+        });
+        break;
+      }
+      case 'setAllowedOrigin': {
+        const nextOrigin = typeof cmd.origin === 'string' ? allowedPreviewOriginFor(cmd.origin) : null;
+        if (!nextOrigin) {
+          const targetNavEpoch = resolveNextNavEpoch(cmd.navEpoch, { forceAdvance: true });
+          const seq = ++loadSeq;
+          originSeq++;
+          revokeAndClearSynchronously(targetNavEpoch);
+          emit({ type: 'error', message: 'Blocked disallowed preview origin' });
+          loadChain = loadChain.then(async () => {
+            if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
             transitioningToBlank = true;
             expectedDataUrl = 'about:blank';
             try { await win.loadURL('about:blank'); } catch {}
             transitioningToBlank = false;
-            if (seq !== loadSeq) return;
+          });
+          break;
+        }
+        const targetNavEpoch = resolveNextNavEpoch(cmd.navEpoch);
+        if (targetNavEpoch === null) break;
+        // Fail closed immediately & synchronously on origin change: revoke active origin, suppress paint, abort in-flight load.
+        loadSeq++;
+        const myOriginSeq = ++originSeq;
+        revokeAndClearSynchronously(targetNavEpoch, nextOrigin, targetNavEpoch);
+        loadChain = loadChain.then(async () => {
+          if (myOriginSeq !== originSeq || targetNavEpoch !== currentNavEpoch) return;
+          transitioningToBlank = true;
+          expectedDataUrl = 'about:blank';
+          try { await win.loadURL('about:blank'); } catch {}
+          transitioningToBlank = false;
+        });
+        break;
+      }
+      case 'loadHTML': {
+        const targetNavEpoch = resolveNextNavEpoch(cmd.navEpoch);
+        if (targetNavEpoch === null) break;
+        const wasUrlMode = currentMode !== 'html';
+        const seq = ++loadSeq;
+        originSeq++;
+        // Synchronously revoke any prior URL origin, suppress paint, and stop any in-flight load.
+        revokeAndClearSynchronously(targetNavEpoch);
+        const html = typeof cmd.html === 'string' ? cmd.html : '';
+        const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
+        loadChain = loadChain.then(async () => {
+          if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+          let curUrl = '';
+          try {
+            curUrl = win.isDestroyed() ? '' : (win.webContents.getURL() || '');
+          } catch {}
+          if (wasUrlMode || curUrl.startsWith('http://') || curUrl.startsWith('https://')) {
+            transitioningToBlank = true;
+            expectedDataUrl = 'about:blank';
+            try { await win.loadURL('about:blank'); } catch {}
+            transitioningToBlank = false;
+            if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
           }
           expectedDataUrl = dataUrl;
-          try { await win.loadURL(dataUrl); } catch {}
+          loadingLoadSeq = seq;
+          loadingNavEpoch = targetNavEpoch;
+          try {
+            await win.loadURL(dataUrl);
+          } catch {
+            if (loadingLoadSeq === seq && loadingNavEpoch === targetNavEpoch) {
+              loadingLoadSeq = 0;
+              loadingNavEpoch = 0;
+              surfaceCleared = true;
+              activeLoadedNavEpoch = 0;
+            }
+            return;
+          }
+          markDocumentReady(seq, targetNavEpoch, true);
+          if (loadingLoadSeq === seq && loadingNavEpoch === targetNavEpoch) {
+            loadingLoadSeq = 0;
+            loadingNavEpoch = 0;
+          }
         });
         break;
       }
       case 'loadURL': {
         const targetOrigin = typeof cmd.url === 'string' ? allowedPreviewOriginFor(cmd.url) : null;
-        if (targetOrigin) {
+        const explicitOrigin = typeof cmd.allowedOrigin === 'string' ? allowedPreviewOriginFor(cmd.allowedOrigin) : null;
+        const originMatchesExplicit = !cmd.allowedOrigin || (explicitOrigin !== null && explicitOrigin === targetOrigin);
+        if (!targetOrigin || !originMatchesExplicit) {
+          const targetNavEpoch = resolveNextNavEpoch(cmd.navEpoch, { forceAdvance: true });
           const seq = ++loadSeq;
-          const targetUrl = cmd.url;
+          originSeq++;
+          revokeAndClearSynchronously(targetNavEpoch);
+          emit({ type: 'error', message: 'Blocked disallowed URL navigation' });
           loadChain = loadChain.then(async () => {
-            if (seq !== loadSeq) return;
-            // Unload previous document cleanly into about:blank while locked in 'html' mode
-            // so an untrusted HTML artifact can NEVER race into 'url' permissions!
-            currentMode = 'html';
-            activeAllowedOrigin = '';
+            if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
             transitioningToBlank = true;
             expectedDataUrl = 'about:blank';
             try { await win.loadURL('about:blank'); } catch {}
             transitioningToBlank = false;
-            if (seq !== loadSeq) return;
-            currentMode = 'url';
-            activeAllowedOrigin = targetOrigin;
-            expectedDataUrl = '';
-            try { await win.loadURL(targetUrl); } catch {}
           });
+          break;
         }
+        const targetNavEpoch = resolveNextNavEpoch(cmd.navEpoch, { allowStagedEqual: true });
+        if (targetNavEpoch === null) break;
+        const stagedOrigin = pendingAllowedOrigin;
+        if (stagedOrigin && stagedOrigin !== targetOrigin) {
+          const seq = ++loadSeq;
+          originSeq++;
+          revokeAndClearSynchronously(targetNavEpoch);
+          emit({ type: 'error', message: 'Origin mismatch during navigation' });
+          loadChain = loadChain.then(async () => {
+            if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+            transitioningToBlank = true;
+            expectedDataUrl = 'about:blank';
+            try { await win.loadURL('about:blank'); } catch {}
+            transitioningToBlank = false;
+          });
+          break;
+        }
+        const seq = ++loadSeq;
+        originSeq++;
+        // Immediately & synchronously revoke prior origin, suppress paint, and abort any slow in-flight load.
+        revokeAndClearSynchronously(targetNavEpoch);
+        const targetUrl = cmd.url;
+        loadChain = loadChain.then(async () => {
+          if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+          // Unload previous document cleanly into about:blank while locked in 'html' mode
+          // so an untrusted HTML artifact or prior origin can NEVER race into 'url' permissions!
+          currentMode = 'html';
+          activeAllowedOrigin = '';
+          transitioningToBlank = true;
+          expectedDataUrl = 'about:blank';
+          try { await win.loadURL('about:blank'); } catch {}
+          transitioningToBlank = false;
+          if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+          currentMode = 'url';
+          activeAllowedOrigin = targetOrigin;
+          pendingAllowedOrigin = '';
+          expectedDataUrl = '';
+          loadingLoadSeq = seq;
+          loadingNavEpoch = targetNavEpoch;
+          try {
+            await win.loadURL(targetUrl);
+          } catch {
+            if (loadingLoadSeq === seq && loadingNavEpoch === targetNavEpoch) {
+              loadingLoadSeq = 0;
+              loadingNavEpoch = 0;
+              surfaceCleared = true;
+              activeLoadedNavEpoch = 0;
+            }
+            return;
+          }
+          markDocumentReady(seq, targetNavEpoch, true);
+          if (loadingLoadSeq === seq && loadingNavEpoch === targetNavEpoch) {
+            loadingLoadSeq = 0;
+            loadingNavEpoch = 0;
+          }
+        });
         break;
       }
       case 'resize': {

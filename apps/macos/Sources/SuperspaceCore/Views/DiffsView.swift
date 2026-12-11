@@ -4,6 +4,7 @@ import simd
 
 /// Stateless open-canvas Native GPU Syntax-Highlighted Git Diff Viewer (`Changes` companion slot).
 public enum DiffsView {
+    @discardableResult
     public static func render(
         ctx: RenderContext,
         state: WorkspaceState,
@@ -11,7 +12,7 @@ public enum DiffsView {
         isFullscreenSlot: Bool,
         expClamped: Float,
         alpha: Float
-    ) {
+    ) -> Double {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let selection = ctx.selection
@@ -34,14 +35,58 @@ public enum DiffsView {
         let topPad: Float = (isFullscreenSlot && expClamped > 0.4) ? 52 : 6
         let innerX = ax + 14
         let innerW = max(120, aw - 28)
-        let changes = state.sessionChanges ?? WorkspaceState.offlineSyntheticChanges
+
+        let allowDemoFallback = state.demoMode || (state.activeSessionId?.hasPrefix("offline-") == true)
+        let resolvedChanges: SessionChangesModel? = state.sessionChanges
+            ?? (allowDemoFallback ? WorkspaceState.offlineSyntheticChanges : nil)
+
+        let headerY = ay + topPad
+        let refreshW: Float = 56
+        let refreshRect = CGRect(x: CGFloat(innerX + innerW - refreshW), y: CGFloat(headerY), width: CGFloat(refreshW), height: 22)
+
+        guard let changes = resolvedChanges else {
+            // Normal daily-driver mode while awaiting GET /api/sessions/:id/changes
+            if !(isFullscreenSlot && expClamped > 0.55) {
+                ctx.addContentBlur(
+                    x: innerX - 4, y: headerY, w: innerW + 8, h: 32,
+                    radius: 14, falloff: 22, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+                )
+            }
+            ctx.addSolidRect(
+                x: Float(refreshRect.minX), y: Float(refreshRect.minY), w: refreshW, h: 22,
+                radius: 11, fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.65,
+                opacity: alpha, clipPx: clipPx
+            )
+            ctx.drawLine("Refresh", x: Float(refreshRect.minX) + 8, y: Float(refreshRect.minY) + 4.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
+            if alpha > 0.5 {
+                ctx.hitRegions.append(HitRegion(rectPt: refreshRect, action: .refreshDiffs))
+            }
+            ctx.drawLine("Changes", x: innerX, y: headerY + 3.5, role: .semibold, sizePt: 12, color: pal.textPrimary, opacity: alpha, clipPx: clipPx)
+
+            let bodyTop = headerY + 32
+            ctx.addSolidRect(x: innerX, y: bodyTop - 4, w: innerW, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: clipPx)
+            let bodyH = max(60, (ay + ah) - bodyTop - 6)
+            let bodyClipPx = SIMD4<Float>(ax * scale, bodyTop * scale, aw * scale, bodyH * scale)
+
+            let loadingMsg = atlas.truncateSingleLine(
+                text: "Loading uncommitted changes…",
+                role: .regular, sizePt: 12.5, maxWidthPt: CGFloat(innerW)
+            )
+            let msgW = Float(atlas.measureWidth(text: loadingMsg, role: .regular, sizePt: 12.5))
+            let msgX = innerX + max(0, (innerW - msgW) * 0.5)
+            let msgY = bodyTop + max(18, (bodyH - 18) * 0.42)
+            ctx.drawLine(loadingMsg, x: msgX, y: msgY, role: .regular, sizePt: 12.5, color: pal.textMuted, opacity: alpha, clipPx: bodyClipPx)
+            return 0
+        }
 
         // ContentBlurLayer hugging actual diff header + hunk body (open space below short diffs stays 100% sharp!)
         let selectedForEstimate = (state.selectedDiffFilePath ?? changes.files.first?.path).flatMap { sel in
             changes.files.first(where: { $0.path == sel })
         } ?? changes.files.first
         let estLines = selectedForEstimate?.hunks.reduce(0) { $0 + 1 + $1.lines.count } ?? 0
-        let estBodyH = min(max(60, ah - topPad - 12), Float(estLines) * 18.0 + 116.0)
+        let estBodyH = changes.files.isEmpty
+            ? 32.0
+            : min(max(60, ah - topPad - 12), Float(estLines) * 18.0 + 116.0)
         if !(isFullscreenSlot && expClamped > 0.55) {
             ctx.addContentBlur(
                 x: innerX - 4, y: ay + topPad, w: innerW + 8, h: estBodyH,
@@ -54,9 +99,6 @@ public enum DiffsView {
         let branchStr = changes.branch ?? "working tree"
 
         // Header: `branch · N files · +A / -R` + Refresh button
-        let headerY = ay + topPad
-        let refreshW: Float = 56
-        let refreshRect = CGRect(x: CGFloat(innerX + innerW - refreshW), y: CGFloat(headerY), width: CGFloat(refreshW), height: 22)
         ctx.addSolidRect(
             x: Float(refreshRect.minX), y: Float(refreshRect.minY), w: refreshW, h: 22,
             radius: 11, fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.65,
@@ -64,7 +106,7 @@ public enum DiffsView {
         )
         ctx.drawLine("Refresh", x: Float(refreshRect.minX) + 8, y: Float(refreshRect.minY) + 4.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
         if alpha > 0.5 {
-            state.hitRegions.append(HitRegion(rectPt: refreshRect, action: .refreshDiffs))
+            ctx.hitRegions.append(HitRegion(rectPt: refreshRect, action: .refreshDiffs))
         }
 
         let headerSummary = "\(branchStr) · \(changes.files.count) \(changes.files.count == 1 ? "file" : "files")"
@@ -79,7 +121,7 @@ public enum DiffsView {
         ctx.drawLine(addLbl, x: statX, y: headerY + 4.5, role: .monoMedium, sizePt: 11, color: pal.goodGreen, opacity: alpha, clipPx: clipPx)
         ctx.drawLine("-\(totalRemoved)", x: statX + addW + 6, y: headerY + 4.5, role: .monoMedium, sizePt: 11, color: pal.badRose, opacity: alpha, clipPx: clipPx)
 
-        // Clickable file chips row
+        // Clickable file chips row (only when changed files exist)
         var chipX = innerX
         let chipY = headerY + 29
         let selectedPath = state.selectedDiffFilePath ?? changes.files.first?.path
@@ -105,13 +147,13 @@ public enum DiffsView {
                 opacity: alpha, clipPx: clipPx
             )
             if alpha > 0.5 {
-                state.hitRegions.append(HitRegion(rectPt: cRect, action: .selectDiffFile(f.path)))
+                ctx.hitRegions.append(HitRegion(rectPt: cRect, action: .selectDiffFile(f.path)))
             }
             chipX += chipW + 6
         }
 
         // Whisper hairline separating header from diff stream
-        let bodyTop = chipY + 30
+        let bodyTop = changes.files.isEmpty ? (headerY + 32) : (chipY + 30)
         ctx.addSolidRect(x: innerX, y: bodyTop - 4, w: innerW, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: clipPx)
 
         let bodyH = max(60, (ay + ah) - bodyTop - 6)
@@ -125,10 +167,13 @@ public enum DiffsView {
         }()
 
         if filesToRender.isEmpty {
-            let emptyMsg = changes.note ?? (changes.git ? "Working tree clean — no uncommitted diffs." : "No git repository detected.")
-            ctx.drawLine(emptyMsg, x: innerX, y: bodyTop + 14, role: .regular, sizePt: 12.5, color: pal.textMuted, opacity: alpha, clipPx: bodyClipPx)
-            state.diffMaxScrollY = 0
-            return
+            let rawEmptyMsg = changes.note ?? (changes.git ? "Working tree clean — no uncommitted changes" : "No git repository detected.")
+            let emptyMsg = atlas.truncateSingleLine(text: rawEmptyMsg, role: .regular, sizePt: 12.5, maxWidthPt: CGFloat(innerW))
+            let msgW = Float(atlas.measureWidth(text: emptyMsg, role: .regular, sizePt: 12.5))
+            let msgX = innerX + max(0, (innerW - msgW) * 0.5)
+            let msgY = bodyTop + max(18, (bodyH - 18) * 0.42)
+            ctx.drawLine(emptyMsg, x: msgX, y: msgY, role: .regular, sizePt: 12.5, color: pal.textMuted, opacity: alpha, clipPx: bodyClipPx)
+            return 0
         }
 
         let addTint = SIMD4<Float>(0.16, 0.72, 0.45, 0.14)
@@ -266,6 +311,6 @@ public enum DiffsView {
         }
 
         scrollVP.contentHeight = contentCursor + 24
-        state.diffMaxScrollY = Double(scrollVP.maxOffset)
+        return Double(scrollVP.maxOffset)
     }
 }

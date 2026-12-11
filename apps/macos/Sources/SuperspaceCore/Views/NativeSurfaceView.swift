@@ -4,6 +4,7 @@ import simd
 
 /// Stateless open-canvas Declarative Tier-1 Native Surface & Markdown Document view (`Surface` companion slot).
 public enum NativeSurfaceView {
+    @discardableResult
     public static func render(
         ctx: RenderContext,
         state: WorkspaceState,
@@ -11,7 +12,7 @@ public enum NativeSurfaceView {
         isFullscreenSlot: Bool,
         expClamped: Float,
         alpha: Float
-    ) {
+    ) -> Double {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let scale = ctx.scale
@@ -32,10 +33,58 @@ public enum NativeSurfaceView {
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
-        let art = state.selectedArtifact ?? WorkspaceState.defaultNativeSurface
+        let resolvedArtifact: SpaceArtifact? = state.selectedArtifact ?? (state.demoMode ? WorkspaceState.defaultNativeSurface : nil)
         let contentW = min(max(180, aw - 36), 760)
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? 56 : 12
+
+        guard let art = resolvedArtifact else {
+            // Calm, borderless, quiet obsidian empty state in production mode (zero fake telemetry).
+            let emptyH: Float = 72
+            let emptyY = ay + max(topOffset + 12, (ah - emptyH) * 0.42)
+            let blurOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+            if !(isFullscreenSlot && expClamped > 0.55) && blurOpacity > 0.01 && (contentW + 8) > 4 {
+                ctx.addContentBlur(
+                    x: leftX - 4, y: emptyY - 12, w: contentW + 8, h: emptyH + 24,
+                    radius: 16, falloff: 28, opacity: blurOpacity
+                )
+            }
+            let titleText = atlas.truncateSingleLine(
+                text: "No active surface yet",
+                role: .medium,
+                sizePt: 15,
+                maxWidthPt: CGFloat(contentW)
+            )
+            let subtitleText = atlas.truncateSingleLine(
+                text: "Ask an agent to materialize a surface or artifact.",
+                role: .regular,
+                sizePt: 12,
+                maxWidthPt: CGFloat(contentW)
+            )
+            let titleW = Float(atlas.measureWidth(text: titleText, role: .medium, sizePt: 15))
+            let subtitleW = Float(atlas.measureWidth(text: subtitleText, role: .regular, sizePt: 12))
+            ctx.drawLine(
+                titleText,
+                x: leftX + max(0, (contentW - titleW) * 0.5),
+                y: emptyY + 12,
+                role: .medium,
+                sizePt: 15,
+                color: pal.textSecondary,
+                opacity: alpha * 0.92,
+                clipPx: artClip
+            )
+            ctx.drawLine(
+                subtitleText,
+                x: leftX + max(0, (contentW - subtitleW) * 0.5),
+                y: emptyY + 38,
+                role: .regular,
+                sizePt: 12,
+                color: pal.textMuted,
+                opacity: alpha * 0.85,
+                clipPx: artClip
+            )
+            return 0
+        }
 
         // ContentBlurLayer hugging the drawn Tier-1 Surface / Document height (open margins & empty bottom stay 100% sharp!)
         var blurInstanceIndex: Int? = nil
@@ -295,7 +344,7 @@ public enum NativeSurfaceView {
                             ctx.addSolidRect(x: px, y: cy, w: pw, h: 28, radius: 14, fill: pillFill, border: pillBorder, borderWidth: 0.85, opacity: alpha, clipPx: artClip)
                             ctx.drawLine(item.label, x: px + 11, y: cy + 7, role: .medium, sizePt: 11.5, color: pal.textPrimary, opacity: alpha, clipPx: artClip)
                             if alpha > 0.5 && cy + 28 >= ay && cy <= ay + ah {
-                                state.hitRegions.append(HitRegion(rectPt: rect, action: .triggerSurfaceAction(action: item.action, label: item.label)))
+                                ctx.hitRegions.append(HitRegion(rectPt: rect, action: .triggerSurfaceAction(action: item.action, label: item.label)))
                             }
                             px += pw + 8
                         }
@@ -370,6 +419,6 @@ public enum NativeSurfaceView {
         }
 
         scrollVP.contentHeight = cursorY + 84
-        state.artifactMaxScrollY = Double(scrollVP.maxOffset)
+        return Double(scrollVP.maxOffset)
     }
 }

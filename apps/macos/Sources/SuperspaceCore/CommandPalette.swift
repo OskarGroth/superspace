@@ -20,7 +20,10 @@ public enum PaletteAction: Equatable {
     case activatePreviewPort(Int)
     case openSettings
     case toggleVoice
+    case retryOutbox
 }
+
+public typealias PaletteCommandID = PaletteAction
 
 /// Single displayable row in the `⌘K` Command Palette results list.
 public struct PaletteItem: Identifiable, Equatable {
@@ -304,6 +307,15 @@ public final class CommandPaletteController {
                 .refreshDiffs,
                 "git diff changes reload status hunks",
                 76
+            ),
+            (
+                "cmd:retry-outbox",
+                "Retry Failed Messages",
+                "Retry any unsent outbox messages in the active session",
+                "⌘R",
+                .retryOutbox,
+                "retry resend outbox failed message send queue",
+                66
             ),
             (
                 "cmd:cycle-permission",

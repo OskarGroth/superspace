@@ -531,6 +531,7 @@ public enum HitAction {
     case startResizeDivider(String)
     case modalSheetAction(ModalSheetHitAction)
     case removePendingAttachment(String)
+    case retryOutbox
 }
 
 public struct HitRegion {
@@ -543,14 +544,176 @@ public struct HitRegion {
     }
 }
 
+/// Strictly mutually exclusive focus target across the native Metal workspace.
+public enum FocusTarget: Equatable, Sendable {
+    case none
+    case composer
+    case terminal
+    case webPreview
+    case commandPalette
+    case findBar
+    case newSessionSheet
+    case pairHostSheet
+    case settings
+}
+
+/// GPU slot geometry computed during CPU scene layout for Pass 0B web IOSurface / shader rendering.
+public struct Pass0SlotGeometry: Equatable, Sendable {
+    public let rectPt: CGRect
+    public let rectPx: SIMD4<Float>
+    public let radiusPx: Float
+    public let opacity: Float
+
+    public init(rectPt: CGRect, rectPx: SIMD4<Float>, radiusPx: Float, opacity: Float) {
+        self.rectPt = rectPt
+        self.rectPx = rectPx
+        self.radiusPx = radiusPx
+        self.opacity = opacity
+    }
+}
+
+/// Immutable per-frame output of `SceneBuilder.build(...)`.
+/// Guarantees `MetalRenderer.encode(scene:...)` is strictly read-only with zero mutations back to `WorkspaceState`.
+public struct RenderScene {
+    public let hitRegions: [HitRegion]
+    public let composerRectPt: CGRect
+    public let capsuleRectPt: CGRect
+    public let modalPromptRectPt: CGRect?
+    public let commandPaletteRectPt: CGRect
+    public let settingsSheetRectPt: CGRect
+    public let webSlotRectPt: CGRect?
+    public let terminalSlotRectPt: CGRect?
+    public let diffsSlotRectPt: CGRect?
+    public let surfaceSlotRectPt: CGRect?
+    public let slotRectsPt: [CGRect]
+    public let activeArtifactRectPt: CGRect
+    public let chatColumnRectPt: CGRect
+    public let sidebarWidthPt: Float
+    public let webSlotGeo: Pass0SlotGeometry?
+    public let shaderSlotGeo: Pass0SlotGeometry?
+    public let glassBandsPx: [CGRect]
+    public let fullyCoveredByOpaqueSlot: Bool
+    public let webSlotSizePt: CGSize?
+    public let terminalGridSize: (cols: Int, rows: Int)?
+    public let threadMaxScrollY: Double?
+    public let artifactMaxScrollY: Double?
+    public let diffMaxScrollY: Double?
+    public let clampedTerminalScrollLines: Int?
+    public let windowSizePx: (width: Int, height: Int)
+    public let scale: Float
+    public let lightMode: Float
+    public let expansion: Float
+    public let elapsedTime: Double
+    public let isWorking: Bool
+    public let shaderSceneIndex: Float
+
+    public init(
+        hitRegions: [HitRegion],
+        composerRectPt: CGRect,
+        capsuleRectPt: CGRect,
+        modalPromptRectPt: CGRect?,
+        commandPaletteRectPt: CGRect = .zero,
+        settingsSheetRectPt: CGRect = .zero,
+        webSlotRectPt: CGRect?,
+        terminalSlotRectPt: CGRect?,
+        diffsSlotRectPt: CGRect?,
+        surfaceSlotRectPt: CGRect?,
+        slotRectsPt: [CGRect],
+        activeArtifactRectPt: CGRect,
+        chatColumnRectPt: CGRect,
+        sidebarWidthPt: Float,
+        webSlotGeo: Pass0SlotGeometry?,
+        shaderSlotGeo: Pass0SlotGeometry?,
+        glassBandsPx: [CGRect],
+        fullyCoveredByOpaqueSlot: Bool,
+        webSlotSizePt: CGSize?,
+        terminalGridSize: (cols: Int, rows: Int)?,
+        threadMaxScrollY: Double? = nil,
+        artifactMaxScrollY: Double? = nil,
+        diffMaxScrollY: Double? = nil,
+        clampedTerminalScrollLines: Int? = nil,
+        windowSizePx: (width: Int, height: Int) = (4, 4),
+        scale: Float = 2.0,
+        lightMode: Float = 0.0,
+        expansion: Float = 0.0,
+        elapsedTime: Double = 0.0,
+        isWorking: Bool = false,
+        shaderSceneIndex: Float = 0.0
+    ) {
+        self.hitRegions = hitRegions
+        self.composerRectPt = composerRectPt
+        self.capsuleRectPt = capsuleRectPt
+        self.modalPromptRectPt = modalPromptRectPt
+        self.commandPaletteRectPt = commandPaletteRectPt
+        self.settingsSheetRectPt = settingsSheetRectPt
+        self.webSlotRectPt = webSlotRectPt
+        self.terminalSlotRectPt = terminalSlotRectPt
+        self.diffsSlotRectPt = diffsSlotRectPt
+        self.surfaceSlotRectPt = surfaceSlotRectPt
+        self.slotRectsPt = slotRectsPt
+        self.activeArtifactRectPt = activeArtifactRectPt
+        self.chatColumnRectPt = chatColumnRectPt
+        self.sidebarWidthPt = sidebarWidthPt
+        self.webSlotGeo = webSlotGeo
+        self.shaderSlotGeo = shaderSlotGeo
+        self.glassBandsPx = glassBandsPx
+        self.fullyCoveredByOpaqueSlot = fullyCoveredByOpaqueSlot
+        self.webSlotSizePt = webSlotSizePt
+        self.terminalGridSize = terminalGridSize
+        self.threadMaxScrollY = threadMaxScrollY
+        self.artifactMaxScrollY = artifactMaxScrollY
+        self.diffMaxScrollY = diffMaxScrollY
+        self.clampedTerminalScrollLines = clampedTerminalScrollLines
+        self.windowSizePx = windowSizePx
+        self.scale = scale
+        self.lightMode = lightMode
+        self.expansion = expansion
+        self.elapsedTime = elapsedTime
+        self.isWorking = isWorking
+        self.shaderSceneIndex = shaderSceneIndex
+    }
+
+    public func topHitRegion(at pt: CGPoint) -> HitRegion? {
+        for region in hitRegions.reversed() {
+            if region.rectPt.contains(pt) {
+                return region
+            }
+        }
+        return nil
+    }
+
+    public func slotKindAndRect(
+        at pt: CGPoint,
+        slots: [CompanionSlotKind],
+        activeFullscreenSlotIndex: Int
+    ) -> (index: Int, kind: CompanionSlotKind, rect: CGRect)? {
+        let count = min(slots.count, slotRectsPt.count)
+        guard count > 0 else { return nil }
+        let fsIdx = max(0, min(activeFullscreenSlotIndex, count - 1))
+        if slotRectsPt[fsIdx].contains(pt) {
+            return (fsIdx, slots[fsIdx], slotRectsPt[fsIdx])
+        }
+        for i in 0..<count where i != fsIdx {
+            if slotRectsPt[i].contains(pt) {
+                return (i, slots[i], slotRectsPt[i])
+            }
+        }
+        return nil
+    }
+}
+
 /// Complete reactive state for the 120Hz native Metal workspace.
 public final class WorkspaceState: @unchecked Sendable {
     // Connection & data
     public var hostURL: URL
+    public var demoMode: Bool = SuperspaceClient.cliRequestsDemoMode()
     public var connected: Bool = false
     public var paired: Bool = false
     public var statusLabel: String = "Connecting…"
     public var needsPairing: Bool = false
+
+    // Strictly mutually exclusive keyboard/surface focus target
+    public var focusTarget: FocusTarget = .none
 
     public var sessions: [SessionItem] = []
     public var activeSessionId: String? = nil
@@ -588,7 +751,26 @@ public final class WorkspaceState: @unchecked Sendable {
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
     public var terminalScrollLines: Int = 0
-    public var terminalFocused: Bool = false
+    public var terminalFocused: Bool {
+        get { focusTarget == .terminal }
+        set {
+            if newValue {
+                focusTarget = .terminal
+            } else if focusTarget == .terminal {
+                focusTarget = .none
+            }
+        }
+    }
+    public var webSlotFocused: Bool {
+        get { focusTarget == .webPreview }
+        set {
+            if newValue {
+                focusTarget = .webPreview
+            } else if focusTarget == .webPreview {
+                focusTarget = .none
+            }
+        }
+    }
     public var previewStatus: PreviewStatusModel = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
     public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [])
 
@@ -605,7 +787,16 @@ public final class WorkspaceState: @unchecked Sendable {
     // Composer text input state (synced with native multi-line AppKit NSTextView overlay)
     public var composerText: String = ""
     public var markedText: String = ""
-    public var composerFocused: Bool = false
+    public var composerFocused: Bool {
+        get { focusTarget == .composer }
+        set {
+            if newValue {
+                focusTarget = .composer
+            } else if focusTarget == .composer {
+                focusTarget = .none
+            }
+        }
+    }
     public var composerHeightPt: CGFloat = 44
     public var composerStatusNote: String? = nil
     public var composerStatusExpiry: Double = 0
@@ -664,11 +855,42 @@ public final class WorkspaceState: @unchecked Sendable {
     public var recentPresentedIntervalsMs: [Double] = []
     public var recentGpuTimesMs: [Double] = []
 
-    public init(hostURL: URL) {
+    public init(hostURL: URL, demoMode: Bool = SuperspaceClient.cliRequestsDemoMode()) {
         self.hostURL = hostURL
+        self.demoMode = demoMode
         self.recentFrameIntervalsMs.reserveCapacity(1024)
         self.recentPresentedIntervalsMs.reserveCapacity(1024)
         self.recentGpuTimesMs.reserveCapacity(1024)
+    }
+
+    /// Synchronizes layout-derived scroll bounds from the latest immutable `RenderScene`.
+    /// Called by the host between `prepareScene` and `encode` (never inside `SceneBuilder` or GPU encoding).
+    public func applyScrollMetrics(from scene: RenderScene) {
+        if let maxThread = scene.threadMaxScrollY {
+            threadMaxScrollY = maxThread
+            threadScrollY = max(0, min(threadMaxScrollY, threadScrollY))
+        }
+        if let maxArt = scene.artifactMaxScrollY {
+            artifactMaxScrollY = maxArt
+            artifactScrollY = max(0, min(artifactMaxScrollY, artifactScrollY))
+        }
+        if let maxDiff = scene.diffMaxScrollY {
+            diffMaxScrollY = maxDiff
+            diffScrollY = max(0, min(diffMaxScrollY, diffScrollY))
+        }
+        if let clampedTermScroll = scene.clampedTerminalScrollLines {
+            terminalScrollLines = clampedTermScroll
+        }
+    }
+
+    public func recordGpuTime(_ gpuMs: Double) {
+        lastGpuTimeMs = gpuMs
+        if gpuMs > 0 {
+            recentGpuTimesMs.append(gpuMs)
+            if recentGpuTimesMs.count > 720 {
+                recentGpuTimesMs.removeFirst(recentGpuTimesMs.count - 720)
+            }
+        }
     }
 
     public func markDirty() {
@@ -1002,6 +1224,7 @@ public final class WorkspaceState: @unchecked Sendable {
         }
 
         if turns.isEmpty {
+            guard demoMode else { return [] }
             return [
                 SkyTurnCardModel(
                     id: "demo-prev",

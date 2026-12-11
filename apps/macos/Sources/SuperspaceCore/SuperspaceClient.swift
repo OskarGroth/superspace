@@ -25,6 +25,189 @@ private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate
     }
 }
 
+/// Durable per-session outbox record preserving a stable `clientId`, pre-send server entry snapshot,
+/// and delivery confirmation across retries, SSE reconnects, and app restarts.
+public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
+    public enum DeliveryStatus: Equatable, Sendable, Codable {
+        case sending
+        case failed(String)
+
+        private enum CodingKeys: String, CodingKey {
+            case kind
+            case reason
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let kind = try c.decode(String.self, forKey: .kind)
+            if kind == "failed" {
+                let reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+                self = .failed(reason)
+            } else {
+                self = .sending
+            }
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            switch self {
+            case .sending:
+                try c.encode("sending", forKey: .kind)
+            case .failed(let reason):
+                try c.encode("failed", forKey: .kind)
+                try c.encode(reason, forKey: .reason)
+            }
+        }
+    }
+
+    private struct PersistedAttachment: Codable {
+        let id: String
+        let name: String
+        let mimeType: String
+        let base64Data: String
+        let byteSize: Int
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let isImage: Bool
+
+        init(from attachment: PendingAttachment) {
+            self.id = attachment.id
+            self.name = attachment.name
+            self.mimeType = attachment.mimeType
+            self.base64Data = attachment.base64Data
+            self.byteSize = attachment.byteSize
+            self.pixelWidth = attachment.pixelWidth
+            self.pixelHeight = attachment.pixelHeight
+            self.isImage = attachment.isImage
+        }
+
+        func toPendingAttachment() -> PendingAttachment {
+            let raw = Data(base64Encoded: base64Data) ?? Data()
+            return PendingAttachment(
+                id: id,
+                name: name,
+                mimeType: mimeType,
+                rawData: raw,
+                base64Data: base64Data,
+                byteSize: byteSize > 0 ? byteSize : raw.count,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                isImage: isImage
+            )
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case clientId
+        case sessionId
+        case text
+        case attachments
+        case status
+        case createdAt
+        case preSendServerEntryIds
+        case postConfirmed
+    }
+
+    public var id: String { clientId }
+    public let clientId: String
+    public let sessionId: String
+    public let text: String
+    public let attachments: [PendingAttachment]
+    public var status: DeliveryStatus
+    public let createdAt: Date
+    public var preSendServerEntryIds: Set<String>
+    public var postConfirmed: Bool
+
+    public init(
+        clientId: String,
+        sessionId: String,
+        text: String,
+        attachments: [PendingAttachment] = [],
+        status: DeliveryStatus = .sending,
+        createdAt: Date = Date(),
+        preSendServerEntryIds: Set<String> = [],
+        postConfirmed: Bool = false
+    ) {
+        self.clientId = clientId
+        self.sessionId = sessionId
+        self.text = text
+        self.attachments = attachments
+        self.status = status
+        self.createdAt = createdAt
+        self.preSendServerEntryIds = preSendServerEntryIds
+        self.postConfirmed = postConfirmed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.clientId = try c.decode(String.self, forKey: .clientId)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.text = try c.decode(String.self, forKey: .text)
+        let persisted = try c.decodeIfPresent([PersistedAttachment].self, forKey: .attachments) ?? []
+        self.attachments = persisted.map { $0.toPendingAttachment() }
+        self.status = try c.decode(DeliveryStatus.self, forKey: .status)
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.preSendServerEntryIds = try c.decodeIfPresent(Set<String>.self, forKey: .preSendServerEntryIds) ?? []
+        self.postConfirmed = try c.decodeIfPresent(Bool.self, forKey: .postConfirmed) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(clientId, forKey: .clientId)
+        try c.encode(sessionId, forKey: .sessionId)
+        try c.encode(text, forKey: .text)
+        try c.encode(attachments.map(PersistedAttachment.init(from:)), forKey: .attachments)
+        try c.encode(status, forKey: .status)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(preSendServerEntryIds, forKey: .preSendServerEntryIds)
+        try c.encode(postConfirmed, forKey: .postConfirmed)
+    }
+
+    public var optimisticDisplayText: String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return attachments.map { "[\($0.name)]" }.joined(separator: " ")
+    }
+
+    public func toChatEntry() -> ChatEntry {
+        let base = optimisticDisplayText
+        switch status {
+        case .sending:
+            return ChatEntry(
+                id: "outbox-\(clientId)",
+                kind: "user",
+                text: base,
+                toolName: nil,
+                isError: false
+            )
+        case .failed(let reason):
+            let detail = reason.isEmpty ? "" : " (\(reason))"
+            return ChatEntry(
+                id: "outbox-\(clientId)",
+                kind: "user",
+                text: "[Not sent — tap ⌘R / retry\(detail)] \(base)",
+                toolName: nil,
+                isError: true
+            )
+        }
+    }
+}
+
+/// Durable on-disk envelope storing both unreconciled per-session outbox items and
+/// per-session confirmed server entry IDs so 1-to-1 echo reconciliation survives full restarts.
+public struct PersistedOutboxEnvelope: Equatable, Sendable, Codable {
+    public let outboxBySession: [String: [OutboxMessage]]
+    public let confirmedEntryIdsBySession: [String: Set<String>]
+
+    public init(
+        outboxBySession: [String: [OutboxMessage]] = [:],
+        confirmedEntryIdsBySession: [String: Set<String>] = [:]
+    ) {
+        self.outboxBySession = outboxBySession
+        self.confirmedEntryIdsBySession = confirmedEntryIdsBySession
+    }
+}
+
 /// Strictly local-first HTTP + SSE client for Superspace's host API.
 /// Enforces AGENTS.md hard limits:
 /// - Connects ONLY to `http://localhost:*`, `http://127.0.0.1:*`, or `https://*.ts.net`.
@@ -38,6 +221,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     public let stateDir: String?
     private weak var state: WorkspaceState?
 
+    /// Thread-safe accessor for the configured host URL.
+    public var currentHostURL: URL { baseURL }
+
     /// Optional hook called on the main queue when `activatePreview(port:)` returns a live preview origin.
     public var onPreviewOriginActivated: ((String) -> Void)?
 
@@ -45,8 +231,50 @@ public final class SuperspaceClient: @unchecked Sendable {
     public var onAttentionChanged: (() -> Void)?
 
     private let stateLock = NSLock()
+    private let outboxPersistQueue = DispatchQueue(label: "dev.superspace.outbox-persist", qos: .utility)
     private var _verifiedSecret: String?
     private var _streamedSessionId: String?
+    private var _activeSessionId: String?
+    private var _firstSessionId: String?
+    private var _allowDemoFallback: Bool = false
+    private var _endedRequestIds: Set<String> = []
+    private var sessionSelectionGen: UInt64 = 0
+    private var outboxBySession: [String: [OutboxMessage]] = [:]
+    private var confirmedServerEntryIdsBySession: [String: Set<String>] = [:]
+
+    /// Explicitly gates synthetic offline demo sessions, fake approvals, and fake replies.
+    /// Defaults to `false` in daily-driver runs; auto-enabled ONLY when CLI arguments include
+    /// `--benchmark`, `--capture-dir`, `--record-demo`, `--demo`, or `--demo-approval`.
+    public var allowDemoFallback: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _allowDemoFallback
+        }
+        set {
+            stateLock.lock()
+            _allowDemoFallback = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// Thread-safe read of the client's currently selected active session ID.
+    public var currentActiveSessionId: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _activeSessionId
+    }
+
+    /// Returns true ONLY when explicit benchmark, capture, or demo CLI flags are present.
+    public static func cliRequestsDemoMode(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        let demoFlags: Set<String> = ["--benchmark", "--capture-dir", "--record-demo", "--demo", "--demo-approval"]
+        return arguments.contains { arg in
+            demoFlags.contains(arg) ||
+            arg.hasPrefix("--capture-dir=") ||
+            arg.hasPrefix("--record-demo=") ||
+            arg.hasPrefix("--benchmark=")
+        }
+    }
 
     private var verifiedSecret: String? {
         get {
@@ -97,8 +325,18 @@ public final class SuperspaceClient: @unchecked Sendable {
         self.baseURL = baseURL
         self.stateDir = stateDir
         self.state = state
+        self._allowDemoFallback = Self.cliRequestsDemoMode()
+        if Thread.isMainThread {
+            self._activeSessionId = state.activeSessionId
+            self._firstSessionId = state.sessions.first?.id
+        }
 
         let origin = baseURL.port != nil ? "\(scheme)://\(host):\(baseURL.port!)" : "\(scheme)://\(host)"
+        if !self._allowDemoFallback {
+            let loaded = Self.loadPersistedOutboxEnvelope(from: Self.outboxStoreURL(forOrigin: origin))
+            self.outboxBySession = loaded.outboxBySession
+            self.confirmedServerEntryIdsBySession = loaded.confirmedEntryIdsBySession
+        }
         let del = SameOriginRedirectDelegate(allowedOrigin: origin)
         self.redirectDelegate = del
 
@@ -130,9 +368,16 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     public func start(initialPairCode: String? = nil) {
-        eventsTask?.cancel()
-        spacesTask?.cancel()
-        eventsTask = Task { [weak self] in
+        stateLock.lock()
+        let prevEvents = eventsTask
+        let prevSpaces = spacesTask
+        eventsTask = nil
+        spacesTask = nil
+        stateLock.unlock()
+        prevEvents?.cancel()
+        prevSpaces?.cancel()
+
+        let task = Task { [weak self] in
             guard let self else { return }
             if let code = initialPairCode, !code.isEmpty {
                 _ = await self.pairWithCode(code)
@@ -145,15 +390,24 @@ public final class SuperspaceClient: @unchecked Sendable {
             async let sp: () = self.runSpacesRefreshLoop()
             _ = await (opts, prevs, ev, sp)
         }
+        stateLock.lock()
+        eventsTask = task
+        stateLock.unlock()
     }
 
     public func stop() {
-        eventsTask?.cancel()
-        sessionStreamTask?.cancel()
-        spacesTask?.cancel()
+        stateLock.lock()
+        sessionSelectionGen &+= 1
+        let prevEvents = eventsTask
+        let prevSession = sessionStreamTask
+        let prevSpaces = spacesTask
         eventsTask = nil
         sessionStreamTask = nil
         spacesTask = nil
+        stateLock.unlock()
+        prevEvents?.cancel()
+        prevSession?.cancel()
+        prevSpaces?.cancel()
         session.invalidateAndCancel()
     }
 
@@ -202,86 +456,188 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    public func selectSession(_ sessionId: String) {
+    private func currentSelectionGeneration() -> UInt64 {
         stateLock.lock()
-        let unchanged = (_streamedSessionId == sessionId)
-        if !unchanged {
-            _streamedSessionId = sessionId
+        defer { stateLock.unlock() }
+        return sessionSelectionGen
+    }
+
+    private func isCurrentSelection(generation: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return sessionSelectionGen == generation
+    }
+
+    public func selectSession(_ sessionId: String, expectedGeneration: UInt64? = nil) {
+        stateLock.lock()
+        if let expected = expectedGeneration, sessionSelectionGen != expected {
+            stateLock.unlock()
+            return
         }
+        let unchanged = (_streamedSessionId == sessionId && _activeSessionId == sessionId)
+        guard !unchanged else {
+            stateLock.unlock()
+            return
+        }
+        sessionSelectionGen &+= 1
+        let myGen = sessionSelectionGen
+        _streamedSessionId = sessionId
+        _activeSessionId = sessionId
+        _endedRequestIds.removeAll()
+        let prevStream = sessionStreamTask
+        sessionStreamTask = nil
         stateLock.unlock()
-        guard !unchanged else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let s = self?.state else { return }
-            s.activeSessionId = sessionId
-            let matchedCwd = s.sessions.first(where: { $0.id == sessionId })?.cwd
-            s.activeSessionCwd = (matchedCwd?.isEmpty == false) ? matchedCwd : nil
-            s.currentStreamId = nil
-            s.earlierCursor = nil
-            s.loadingEarlier = false
-            s.entries = []
-            s.toolOutputsById = [:]
-            s.expandedToolIds = []
-            s.livePartialText = nil
-            s.livePhase = "idle"
-            s.livePendingCount = 0
-            s.activeToolNames = []
-            s.pendingRequests = []
-            s.questionDraftAnswers = [:]
-            s.activePermissionMode = "default"
-            if !sessionId.hasPrefix("offline-") {
-                s.sessionChanges = nil
-                s.selectedDiffFilePath = nil
-                s.diffScrollSpring.snap(to: 0)
-                s.diffScrollY = 0
+
+        prevStream?.cancel()
+
+        // Synchronously apply on main thread so calling `sendMessage` in the same runloop turn
+        // always observes the newly selected `state.activeSessionId`.
+        if Thread.isMainThread {
+            applySessionSelectionOnMain(sessionId: sessionId, generation: myGen)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.applySessionSelectionOnMain(sessionId: sessionId, generation: myGen)
             }
-            s.inlineVisualHTML = nil
-            s.scrollSpring.snap(to: 0)
-            s.threadScrollY = 0
-            s.markDirty()
-            self?.onAttentionChanged?()
         }
-        sessionStreamTask?.cancel()
+
         if !sessionId.hasPrefix("offline-") {
             fetchChanges(sessionId: sessionId)
-            sessionStreamTask = Task { [weak self] in
-                await self?.runConversationStreamLoop(sessionId: sessionId)
+            let newTask = Task<Void, Never> { [weak self] in
+                guard let self else { return }
+                await self.runConversationStreamLoop(sessionId: sessionId, generation: myGen)
+            }
+            var shouldCancelNewTask = false
+            stateLock.lock()
+            if sessionSelectionGen == myGen {
+                sessionStreamTask = newTask
+            } else {
+                shouldCancelNewTask = true
+            }
+            stateLock.unlock()
+            if shouldCancelNewTask {
+                newTask.cancel()
             }
         }
     }
 
-    public func sendMessage(text: String, attachments: [PendingAttachment] = []) {
+    private func applySessionSelectionOnMain(sessionId: String, generation: UInt64) {
+        guard let s = self.state else { return }
+        guard self.isCurrentSelection(generation: generation),
+              self.currentActiveSessionId == sessionId else { return }
+        s.activeSessionId = sessionId
+        let matchedCwd = s.sessions.first(where: { $0.id == sessionId })?.cwd
+        s.activeSessionCwd = (matchedCwd?.isEmpty == false) ? matchedCwd : nil
+        s.currentStreamId = nil
+        s.earlierCursor = nil
+        s.loadingEarlier = false
+        s.entries = self.outboxChatEntries(for: sessionId)
+        s.toolOutputsById = [:]
+        s.expandedToolIds = []
+        s.livePartialText = nil
+        s.livePhase = "idle"
+        s.livePendingCount = 0
+        s.activeToolNames = []
+        s.pendingRequests = []
+        s.questionDraftAnswers = [:]
+        s.activePermissionMode = "default"
+        if !sessionId.hasPrefix("offline-") {
+            s.sessionChanges = nil
+            s.selectedDiffFilePath = nil
+            s.diffScrollSpring.snap(to: 0)
+            s.diffScrollY = 0
+        }
+        s.inlineVisualHTML = nil
+        s.scrollSpring.snap(to: 0)
+        s.threadScrollY = 0
+        s.markDirty()
+        self.onAttentionChanged?()
+    }
+
+    /// Thread-safe snapshot of pending/failed outbox messages for a session.
+    public func pendingOutbox(for sessionId: String) -> [OutboxMessage] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return outboxBySession[sessionId] ?? []
+    }
+
+    private func outboxChatEntries(for sessionId: String) -> [ChatEntry] {
+        pendingOutbox(for: sessionId).map { $0.toChatEntry() }
+    }
+
+    @discardableResult
+    public func sendMessage(text: String, attachments: [PendingAttachment] = []) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
-        let optimisticText = trimmed.isEmpty
-            ? attachments.map { "[\($0.name)]" }.joined(separator: " ")
-            : trimmed
+        // Resolve target session synchronously without `DispatchQueue.main.sync`.
+        // Client-owned `_activeSessionId` is updated synchronously in `selectSession(_:)`,
+        // eliminating same-turn races with `state.activeSessionId`.
+        let targetSessionId: String? = {
+            stateLock.lock()
+            let lockedActive = _activeSessionId
+            let lockedFirst = _firstSessionId
+            stateLock.unlock()
 
-        let applyOptimistic: () -> String? = { [weak self] in
-            guard let s = self?.state else { return nil }
-            let sid = s.activeSessionId ?? s.sessions.first?.id
-            s.entries.append(ChatEntry(
-                id: "opt-\(UUID().uuidString)",
-                kind: "user",
-                text: optimisticText,
-                toolName: nil,
-                isError: false
-            ))
-            s.pendingAttachments.removeAll()
-            s.scrollSpring.animate(to: 0)
-            s.composerText = ""
-            s.markedText = ""
-            s.markDirty()
-            return sid
+            if let lockedActive {
+                return lockedActive
+            }
+            if Thread.isMainThread, let s = self.state {
+                let resolved = s.activeSessionId ?? s.sessions.first?.id
+                if let resolved {
+                    stateLock.lock()
+                    if _activeSessionId == nil {
+                        _activeSessionId = resolved
+                    }
+                    stateLock.unlock()
+                }
+                return resolved
+            }
+            return lockedFirst
+        }()
+
+        guard let sid = targetSessionId, !sid.isEmpty else {
+            let restoreIfEmpty = { [weak self] in
+                guard let s = self?.state else { return }
+                if s.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && s.pendingAttachments.isEmpty {
+                    s.composerText = trimmed
+                    s.pendingAttachments = attachments
+                }
+                s.composerStatusNote = "Host offline — no active session"
+                s.composerStatusExpiry = s.elapsedTime + 3.2
+                s.markDirty()
+            }
+            if Thread.isMainThread { restoreIfEmpty() } else { DispatchQueue.main.async(execute: restoreIfEmpty) }
+            return false
         }
 
-        let targetSessionId: String? = Thread.isMainThread
-            ? applyOptimistic()
-            : DispatchQueue.main.sync(execute: applyOptimistic)
+        if sid.hasPrefix("offline-") {
+            guard self.allowDemoFallback else {
+                let restoreIfEmpty = { [weak self] in
+                    guard let s = self?.state else { return }
+                    if s.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && s.pendingAttachments.isEmpty {
+                        s.composerText = trimmed
+                        s.pendingAttachments = attachments
+                    }
+                    s.composerStatusNote = "Host offline — reconnect to send"
+                    s.composerStatusExpiry = s.elapsedTime + 3.2
+                    s.markDirty()
+                }
+                if Thread.isMainThread { restoreIfEmpty() } else { DispatchQueue.main.async(execute: restoreIfEmpty) }
+                return false
+            }
 
-        guard let sid = targetSessionId, !sid.hasPrefix("offline-") else {
-            DispatchQueue.main.async { [weak self] in
+            let optimisticText = trimmed.isEmpty
+                ? attachments.map { "[\($0.name)]" }.joined(separator: " ")
+                : trimmed
+            let applyDemo = { [weak self] in
                 guard let s = self?.state else { return }
+                s.entries.append(ChatEntry(
+                    id: "outbox-\(UUID().uuidString)",
+                    kind: "user",
+                    text: optimisticText,
+                    toolName: nil,
+                    isError: false
+                ))
                 s.entries.append(ChatEntry(
                     id: "opt-reply-\(UUID().uuidString)",
                     kind: "assistant",
@@ -289,46 +645,246 @@ public final class SuperspaceClient: @unchecked Sendable {
                     toolName: nil,
                     isError: false
                 ))
+                s.pendingAttachments.removeAll()
+                s.scrollSpring.animate(to: 0)
+                s.composerText = ""
+                s.markedText = ""
                 s.markDirty()
             }
+            if Thread.isMainThread { applyDemo() } else { DispatchQueue.main.async(execute: applyDemo) }
+            return true
+        }
+
+        // 1. Durably enqueue into per-session outbox with a stable `clientId` and pre-send server entry
+        //    ID snapshot, then synchronously fsync to disk (`0600`) BEFORE clearing composer or launching delivery.
+        var preSendIds: Set<String> = []
+        if Thread.isMainThread, let s = self.state, s.activeSessionId == sid {
+            for entry in s.entries where !entry.id.hasPrefix("outbox-") && !entry.id.hasPrefix("opt-") {
+                preSendIds.insert(entry.id)
+            }
+        }
+        let clientId = UUID().uuidString
+        let shouldPersistToDisk: Bool
+        let outboxMessage: OutboxMessage
+        stateLock.lock()
+        if let confirmed = confirmedServerEntryIdsBySession[sid] {
+            preSendIds.formUnion(confirmed)
+        }
+        outboxMessage = OutboxMessage(
+            clientId: clientId,
+            sessionId: sid,
+            text: trimmed,
+            attachments: attachments,
+            status: .sending,
+            createdAt: Date(),
+            preSendServerEntryIds: preSendIds,
+            postConfirmed: false
+        )
+        outboxBySession[sid, default: []].append(outboxMessage)
+        shouldPersistToDisk = !_allowDemoFallback
+        stateLock.unlock()
+
+        if shouldPersistToDisk {
+            guard persistOutboxSynchronously() else {
+                stateLock.lock()
+                if var list = outboxBySession[sid] {
+                    list.removeAll { $0.clientId == clientId }
+                    if list.isEmpty {
+                        outboxBySession.removeValue(forKey: sid)
+                    } else {
+                        outboxBySession[sid] = list
+                    }
+                }
+                stateLock.unlock()
+                let reportPersistError = { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.composerStatusNote = "Could not save draft locally — message kept in composer"
+                    s.composerStatusExpiry = s.elapsedTime + 3.5
+                    s.markDirty()
+                }
+                if Thread.isMainThread {
+                    reportPersistError()
+                } else {
+                    DispatchQueue.main.async(execute: reportPersistError)
+                }
+                return false
+            }
+        }
+
+        // 2. Append optimistic entry and clear composer only after durable outbox insertion.
+        let optimisticEntry = outboxMessage.toChatEntry()
+        let applyOptimisticUI = { [weak self] in
+            guard let s = self?.state else { return }
+            if s.activeSessionId == sid {
+                if !s.entries.contains(where: { $0.id == optimisticEntry.id }) {
+                    s.entries.append(optimisticEntry)
+                }
+                s.scrollSpring.animate(to: 0)
+            }
+            s.pendingAttachments.removeAll()
+            s.composerText = ""
+            s.markedText = ""
+            s.markDirty()
+        }
+        if Thread.isMainThread {
+            applyOptimisticUI()
+        } else {
+            DispatchQueue.main.async(execute: applyOptimisticUI)
+        }
+
+        // 3. Deliver asynchronously with stable `clientId`.
+        Task { [weak self] in
+            await self?.deliverOutboxMessage(outboxMessage)
+        }
+        return true
+    }
+
+    /// Retries all failed outbox messages for `sessionId` reusing their original stable `clientId`s.
+    public func retryOutbox(sessionId: String) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+
+        var toRetry: [OutboxMessage] = []
+        stateLock.lock()
+        if var list = outboxBySession[sessionId] {
+            for idx in list.indices {
+                if case .failed = list[idx].status {
+                    list[idx].status = .sending
+                    toRetry.append(list[idx])
+                }
+            }
+            outboxBySession[sessionId] = list
+            if !toRetry.isEmpty {
+                schedulePersistOutboxLocked()
+            }
+        }
+        stateLock.unlock()
+
+        guard !toRetry.isEmpty else { return }
+
+        let updateUI = { [weak self] in
+            guard let s = self?.state, s.activeSessionId == sessionId else { return }
+            for msg in toRetry {
+                let entry = msg.toChatEntry()
+                if let existingIdx = s.entries.firstIndex(where: { $0.id == entry.id }) {
+                    s.entries[existingIdx] = entry
+                } else {
+                    s.entries.append(entry)
+                }
+                // Clear auto-restored draft if the user hasn't modified it before retrying.
+                if s.composerText == msg.text && s.pendingAttachments == msg.attachments {
+                    s.composerText = ""
+                    s.markedText = ""
+                    s.pendingAttachments = []
+                }
+            }
+            s.composerStatusNote = toRetry.count == 1 ? "Retrying message…" : "Retrying \(toRetry.count) messages…"
+            s.composerStatusExpiry = s.elapsedTime + 2.5
+            s.markDirty()
+        }
+        if Thread.isMainThread {
+            updateUI()
+        } else {
+            DispatchQueue.main.async(execute: updateUI)
+        }
+
+        for msg in toRetry {
+            Task { [weak self] in
+                await self?.deliverOutboxMessage(msg)
+            }
+        }
+    }
+
+    private func deliverOutboxMessage(_ message: OutboxMessage) async {
+        if self.verifiedSecret == nil {
+            await self.verifyPairingSecret()
+        }
+        guard let encodedId = Self.encodePathSegment(message.sessionId),
+              let url = URL(string: "/api/sessions/\(encodedId)/messages", relativeTo: self.baseURL) else {
+            self.markOutboxMessageFailed(
+                sessionId: message.sessionId,
+                clientId: message.clientId,
+                reason: "invalid session URL"
+            )
+            self.setStatusNote("Send failed (invalid session URL)")
             return
         }
 
-        Task { [weak self] in
-            guard let self else { return }
-            if self.verifiedSecret == nil {
-                await self.verifyPairingSecret()
-            }
-            guard let encodedId = Self.encodePathSegment(sid),
-                  let url = URL(string: "/api/sessions/\(encodedId)/messages", relativeTo: self.baseURL) else { return }
+        var body: [String: Any] = [
+            "text": message.text,
+            "clientId": message.clientId
+        ]
+        if !message.attachments.isEmpty {
+            body["attachments"] = message.attachments.map { $0.apiPayload }
+        }
+        let req = self.makeAuthenticatedPost(url: url, body: body)
 
-            var body: [String: Any] = [
-                "text": trimmed,
-                "clientId": UUID().uuidString
-            ]
-            if !attachments.isEmpty {
-                body["attachments"] = attachments.map { $0.apiPayload }
-            }
-            let req = self.makeAuthenticatedPost(url: url, body: body)
-
-            do {
-                let (data, resp) = try await self.session.data(for: req)
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                let note: String
-                if (200..<300).contains(status) {
-                    note = "Delivered to host"
-                } else {
-                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
-                    note = "Host: \(errMsg)"
-                    if status == 401 {
-                        self.markNeedsPairing()
+        do {
+            let (data, resp) = try await self.session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(status) {
+                // Mark POST-confirmed and keep in outbox as `.sending` until SSE echo reconciles it cleanly.
+                self.stateLock.withLock {
+                    if var list = self.outboxBySession[message.sessionId],
+                       let idx = list.firstIndex(where: { $0.clientId == message.clientId }) {
+                        list[idx].postConfirmed = true
+                        self.outboxBySession[message.sessionId] = list
+                        self.schedulePersistOutboxLocked()
                     }
                 }
-                self.setStatusNote(note)
-            } catch {
-                self.setStatusNote("Send failed (host unreachable)")
+                self.setStatusNote("Delivered to host")
+            } else {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                if status == 401 {
+                    self.markNeedsPairing()
+                }
+                self.markOutboxMessageFailed(
+                    sessionId: message.sessionId,
+                    clientId: message.clientId,
+                    reason: errMsg
+                )
+                self.setStatusNote("Host: \(errMsg)")
             }
+        } catch {
+            self.markOutboxMessageFailed(
+                sessionId: message.sessionId,
+                clientId: message.clientId,
+                reason: "host unreachable"
+            )
+            self.setStatusNote("Send failed (host unreachable)")
+        }
+    }
+
+    private func markOutboxMessageFailed(sessionId: String, clientId: String, reason: String) {
+        var failedMessage: OutboxMessage?
+        stateLock.lock()
+        if var list = outboxBySession[sessionId],
+           let idx = list.firstIndex(where: { $0.clientId == clientId }) {
+            list[idx].status = .failed(reason)
+            failedMessage = list[idx]
+            outboxBySession[sessionId] = list
+            schedulePersistOutboxLocked()
+        }
+        stateLock.unlock()
+
+        guard let updated = failedMessage else { return }
+        let updatedEntry = updated.toChatEntry()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self?.state, s.activeSessionId == sessionId else { return }
+            if let idx = s.entries.firstIndex(where: { $0.id == updatedEntry.id }) {
+                s.entries[idx] = updatedEntry
+            } else {
+                s.entries.append(updatedEntry)
+            }
+            // Restore failed text & attachments into composer if the user hasn't started typing a new message.
+            if s.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               s.markedText.isEmpty,
+               s.pendingAttachments.isEmpty {
+                s.composerText = updated.text
+                s.pendingAttachments = updated.attachments
+            }
+            s.markDirty()
         }
     }
 
@@ -408,20 +964,44 @@ public final class SuperspaceClient: @unchecked Sendable {
         expectedRevision: String? = nil,
         ended: Bool? = nil
     ) {
-        let liveEnded: Bool = {
-            let lookup: () -> Bool = { [weak self] in
-                self?.state?.pendingRequests.first(where: { $0.requestId == requestId })?.ended ?? false
-            }
-            return Thread.isMainThread ? lookup() : DispatchQueue.main.sync(execute: lookup)
-        }()
-        if (ended == true || liveEnded) && (behavior == "allow" || behavior == "answer") {
+        let isAllowOrAnswer = (behavior == "allow" || behavior == "answer")
+        if ended == true && isAllowOrAnswer {
             self.setStatusNote("Request ended — can only dismiss")
             return
         }
 
-        guard !sessionId.hasPrefix("offline-") else {
+        let cachedEnded: Bool = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _endedRequestIds.contains(requestId)
+        }()
+        if cachedEnded && isAllowOrAnswer {
+            self.setStatusNote("Request ended — can only dismiss")
+            return
+        }
+
+        if Thread.isMainThread, isAllowOrAnswer {
+            let liveEnded = self.state?.pendingRequests.first(where: { $0.requestId == requestId })?.ended ?? false
+            if liveEnded {
+                self.setStatusNote("Request ended — can only dismiss")
+                return
+            }
+        }
+
+        if sessionId.hasPrefix("offline-") {
+            guard self.allowDemoFallback else {
+                self.setStatusNote("Host offline — cannot answer request")
+                return
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
+                if isAllowOrAnswer,
+                   s.pendingRequests.first(where: { $0.requestId == requestId })?.ended == true {
+                    s.composerStatusNote = "Request ended — can only dismiss"
+                    s.composerStatusExpiry = s.elapsedTime + 3.2
+                    s.markDirty()
+                    return
+                }
                 s.pendingRequests.removeAll { $0.requestId == requestId }
                 s.questionDraftAnswers.removeValue(forKey: requestId)
                 s.livePendingCount = s.pendingRequests.count
@@ -438,6 +1018,15 @@ public final class SuperspaceClient: @unchecked Sendable {
 
         Task { [weak self] in
             guard let self else { return }
+            if isAllowOrAnswer {
+                let liveEnded = await MainActor.run { [weak self] in
+                    self?.state?.pendingRequests.first(where: { $0.requestId == requestId })?.ended ?? false
+                }
+                if liveEnded {
+                    self.setStatusNote("Request ended — can only dismiss")
+                    return
+                }
+            }
             if self.verifiedSecret == nil {
                 await self.verifyPairingSecret()
             }
@@ -589,7 +1178,11 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Updates a session's permission mode (`POST /api/sessions/:id/settings`).
     public func setPermissionMode(sessionId: String, mode: String) {
-        guard !sessionId.hasPrefix("offline-") else {
+        if sessionId.hasPrefix("offline-") {
+            guard self.allowDemoFallback else {
+                self.setStatusNote("Host offline — cannot change mode")
+                return
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
                 s.activePermissionMode = mode
@@ -634,8 +1227,12 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Interrupts the active turn (`POST /api/sessions/:id/interrupt`).
     public func interruptSession(sessionId: String) {
-        guard !sessionId.hasPrefix("offline-") else {
-            self.setStatusNote("Interrupted (demo)")
+        if sessionId.hasPrefix("offline-") {
+            if self.allowDemoFallback {
+                self.setStatusNote("Interrupted (demo)")
+            } else {
+                self.setStatusNote("Host offline — cannot interrupt")
+            }
             return
         }
         Task { [weak self] in
@@ -665,13 +1262,22 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Archives a session (`POST /api/sessions/:id/archive` with `["archived": true]`).
     public func archiveSession(sessionId: String) {
-        guard !sessionId.hasPrefix("offline-") else {
+        if sessionId.hasPrefix("offline-") {
+            guard self.allowDemoFallback else {
+                self.setStatusNote("Host offline — cannot archive")
+                return
+            }
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state else { return }
+                guard let self, let s = self.state else { return }
                 s.sessions.removeAll { $0.id == sessionId }
                 if s.activeSessionId == sessionId {
                     s.activeSessionId = s.sessions.first?.id
                     s.activeSessionCwd = s.sessions.first?.cwd
+                    self.stateLock.lock()
+                    self._activeSessionId = s.activeSessionId
+                    self._streamedSessionId = s.activeSessionId
+                    self._firstSessionId = s.sessions.first?.id
+                    self.stateLock.unlock()
                 }
                 s.composerStatusNote = "Archived (demo)"
                 s.composerStatusExpiry = s.elapsedTime + 2.5
@@ -691,13 +1297,29 @@ public final class SuperspaceClient: @unchecked Sendable {
                 let (data, resp) = try await self.session.data(for: req)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if (200..<300).contains(status) {
+                    self.clearSessionTracking(sessionId: sessionId)
                     DispatchQueue.main.async { [weak self] in
                         guard let self, let s = self.state else { return }
                         s.sessions.removeAll { $0.id == sessionId }
+                        self.stateLock.lock()
+                        self._firstSessionId = s.sessions.first?.id
+                        self.stateLock.unlock()
                         s.composerStatusNote = "Session archived"
                         s.composerStatusExpiry = s.elapsedTime + 2.8
                         if s.activeSessionId == sessionId, let next = s.sessions.first {
                             self.selectSession(next.id)
+                        } else if s.activeSessionId == sessionId {
+                            s.activeSessionId = nil
+                            s.activeSessionCwd = nil
+                            self.stateLock.lock()
+                            self.sessionSelectionGen &+= 1
+                            self._activeSessionId = nil
+                            self._streamedSessionId = nil
+                            let prev = self.sessionStreamTask
+                            self.sessionStreamTask = nil
+                            self.stateLock.unlock()
+                            prev?.cancel()
+                            s.markDirty()
                         } else {
                             s.markDirty()
                         }
@@ -859,109 +1481,136 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Lazily fetches an earlier page of conversation history (`GET /api/sessions/:id/earlier?stream=...&cursor=...`),
     /// prepending unique older entries without duplicating IDs while preserving the user's scroll position.
     public func loadEarlierEntries() {
-        let params: (sessionId: String, streamId: String, cursor: String)? = {
-            let fetch: () -> (String, String, String)? = { [weak self] in
-                guard let s = self?.state,
-                      !s.loadingEarlier,
-                      let sid = s.activeSessionId, !sid.hasPrefix("offline-"),
-                      let streamId = s.currentStreamId, !streamId.isEmpty,
-                      let cursor = s.earlierCursor, !cursor.isEmpty else {
-                    return nil
-                }
-                s.loadingEarlier = true
-                s.markDirty()
-                return (sid, streamId, cursor)
+        if Thread.isMainThread {
+            guard let params = beginLoadEarlierOnMain() else { return }
+            Task { [weak self] in
+                await self?.performLoadEarlierEntries(
+                    sessionId: params.sessionId,
+                    streamId: params.streamId,
+                    cursor: params.cursor
+                )
             }
-            return Thread.isMainThread ? fetch() : DispatchQueue.main.sync(execute: fetch)
-        }()
+        } else {
+            Task { [weak self] in
+                guard let self else { return }
+                let params = await MainActor.run { [weak self] in
+                    self?.beginLoadEarlierOnMain()
+                }
+                guard let params else { return }
+                await self.performLoadEarlierEntries(
+                    sessionId: params.sessionId,
+                    streamId: params.streamId,
+                    cursor: params.cursor
+                )
+            }
+        }
+    }
 
-        guard let (sessionId, streamId, cursor) = params else { return }
+    private func beginLoadEarlierOnMain() -> (sessionId: String, streamId: String, cursor: String)? {
+        guard let s = self.state,
+              !s.loadingEarlier,
+              let sid = s.activeSessionId, !sid.hasPrefix("offline-"),
+              let streamId = s.currentStreamId, !streamId.isEmpty,
+              let cursor = s.earlierCursor, !cursor.isEmpty else {
+            return nil
+        }
+        s.loadingEarlier = true
+        s.markDirty()
+        return (sid, streamId, cursor)
+    }
 
-        Task { [weak self] in
-            guard let self else { return }
-            defer {
-                DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state, s.activeSessionId == sessionId else { return }
-                    if s.loadingEarlier {
+    private func performLoadEarlierEntries(sessionId: String, streamId: String, cursor: String) async {
+        defer {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                if s.loadingEarlier {
+                    s.loadingEarlier = false
+                    s.markDirty()
+                }
+            }
+        }
+
+        if self.verifiedSecret == nil {
+            await self.verifyPairingSecret()
+        }
+        guard let encodedSid = Self.encodePathSegment(sessionId),
+              var comps = URLComponents(url: self.baseURL, resolvingAgainstBaseURL: false) else {
+            return
+        }
+        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/earlier"
+        comps.queryItems = [
+            URLQueryItem(name: "stream", value: streamId),
+            URLQueryItem(name: "cursor", value: cursor)
+        ]
+        guard let url = comps.url else { return }
+
+        var req = URLRequest(url: url)
+        self.applyAuthHeaders(to: &req)
+
+        do {
+            let (data, resp) = try await self.session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401 {
+                self.markNeedsPairing()
+                return
+            }
+            guard status == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                if status == 404 {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                        s.earlierCursor = nil
                         s.loadingEarlier = false
                         s.markDirty()
                     }
                 }
-            }
-
-            if self.verifiedSecret == nil {
-                await self.verifyPairingSecret()
-            }
-            guard let encodedSid = Self.encodePathSegment(sessionId),
-                  var comps = URLComponents(url: self.baseURL, resolvingAgainstBaseURL: false) else {
                 return
             }
-            comps.percentEncodedPath = "/api/sessions/\(encodedSid)/earlier"
-            comps.queryItems = [
-                URLQueryItem(name: "stream", value: streamId),
-                URLQueryItem(name: "cursor", value: cursor)
-            ]
-            guard let url = comps.url else { return }
 
-            var req = URLRequest(url: url)
-            self.applyAuthHeaders(to: &req)
-
-            do {
-                let (data, resp) = try await self.session.data(for: req)
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if status == 401 {
-                    self.markNeedsPairing()
-                    return
+            let rawEntries = obj["entries"] as? [[String: Any]] ?? []
+            var toolOutputs: [String: String] = [:]
+            for raw in rawEntries {
+                if let (tid, outText) = self.parseToolResult(raw) {
+                    toolOutputs[tid] = outText
                 }
-                guard status == 200,
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    if status == 404 {
-                        DispatchQueue.main.async { [weak self] in
-                            guard let s = self?.state, s.activeSessionId == sessionId else { return }
-                            s.earlierCursor = nil
-                            s.loadingEarlier = false
-                            s.markDirty()
-                        }
-                    }
-                    return
-                }
-
-                let rawEntries = obj["entries"] as? [[String: Any]] ?? []
-                var toolOutputs: [String: String] = [:]
-                for raw in rawEntries {
-                    if let (tid, outText) = self.parseToolResult(raw) {
-                        toolOutputs[tid] = outText
-                    }
-                }
-                let parsed = rawEntries.compactMap { self.parseEntry($0) }
-                let rawNextCursor = obj["cursor"] as? String
-                let nextCursor = (rawNextCursor?.isEmpty == false) ? rawNextCursor : nil
-
-                DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state,
-                          s.activeSessionId == sessionId,
-                          s.currentStreamId == streamId else { return }
-                    for (tid, outText) in toolOutputs {
-                        s.toolOutputsById[tid] = outText
-                    }
-                    let existingIds = Set(s.entries.map(\.id))
-                    var seenBatch = Set<String>()
-                    let uniqueEarlier = parsed.filter { entry in
-                        !existingIds.contains(entry.id) && seenBatch.insert(entry.id).inserted
-                    }
-                    if !uniqueEarlier.isEmpty {
-                        // Because `threadScrollY` is anchored from the bottom (`0 = bottom`),
-                        // prepending older blocks above preserves the user's visual scroll position cleanly.
-                        s.entries.insert(contentsOf: uniqueEarlier, at: 0)
-                    }
-                    // Stop pagination once history is exhausted or cap reached
-                    s.earlierCursor = (s.entries.count >= 2500) ? nil : nextCursor
-                    s.loadingEarlier = false
-                    s.markDirty()
-                }
-            } catch {
-                // Network hiccup; defer clears loadingEarlier so user can retry on next scroll
             }
+            let parsed = rawEntries.compactMap { self.parseEntry($0) }
+            if !parsed.isEmpty {
+                self.stateLock.withLock {
+                    var known = self.confirmedServerEntryIdsBySession[sessionId] ?? []
+                    for entry in parsed {
+                        known.insert(entry.id)
+                    }
+                    self.confirmedServerEntryIdsBySession[sessionId] = known
+                }
+            }
+            let rawNextCursor = obj["cursor"] as? String
+            let nextCursor = (rawNextCursor?.isEmpty == false) ? rawNextCursor : nil
+
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state,
+                      s.activeSessionId == sessionId,
+                      s.currentStreamId == streamId else { return }
+                for (tid, outText) in toolOutputs {
+                    s.toolOutputsById[tid] = outText
+                }
+                let existingIds = Set(s.entries.map(\.id))
+                var seenBatch = Set<String>()
+                let uniqueEarlier = parsed.filter { entry in
+                    !existingIds.contains(entry.id) && seenBatch.insert(entry.id).inserted
+                }
+                if !uniqueEarlier.isEmpty {
+                    // Because `threadScrollY` is anchored from the bottom (`0 = bottom`),
+                    // prepending older blocks above preserves the user's visual scroll position cleanly.
+                    s.entries.insert(contentsOf: uniqueEarlier, at: 0)
+                }
+                // Stop pagination once history is exhausted or cap reached
+                s.earlierCursor = (s.entries.count >= 2500) ? nil : nextCursor
+                s.loadingEarlier = false
+                s.markDirty()
+            }
+        } catch {
+            // Network hiccup; defer clears loadingEarlier so user can retry on next scroll
         }
     }
 
@@ -1004,6 +1653,181 @@ public final class SuperspaceClient: @unchecked Sendable {
         appSupportBaseURL
             .appendingPathComponent("SuperspaceMetal", isDirectory: true)
             .appendingPathComponent("hosts.json")
+    }
+
+    private static func originHash(for origin: String) -> String {
+        let digest = SHA256.hash(data: Data(origin.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Per-origin disk persistence path for durable outbox records (`0600` permissions).
+    public static func outboxStoreURL(forOrigin origin: String) -> URL {
+        appSupportBaseURL
+            .appendingPathComponent("Superspace", isDirectory: true)
+            .appendingPathComponent("outbox.\(originHash(for: origin)).json")
+    }
+
+    /// Loads persisted outbox envelope (both unreconciled messages and confirmed server entry IDs)
+    /// from `url`, marking any previously `.sending` items from an interrupted/crashed run as
+    /// `.failed("Interrupted — retry")` so the user can retry cleanly. Decodes legacy plain
+    /// `[String: [OutboxMessage]]` payloads seamlessly if present.
+    public static func loadPersistedOutboxEnvelope(from url: URL) -> PersistedOutboxEnvelope {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            return PersistedOutboxEnvelope()
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        let rawOutbox: [String: [OutboxMessage]]
+        let rawConfirmed: [String: Set<String>]
+        if let envelope = try? decoder.decode(PersistedOutboxEnvelope.self, from: data) {
+            rawOutbox = envelope.outboxBySession
+            rawConfirmed = envelope.confirmedEntryIdsBySession
+        } else if let legacy = try? decoder.decode([String: [OutboxMessage]].self, from: data) {
+            rawOutbox = legacy
+            rawConfirmed = [:]
+        } else {
+            return PersistedOutboxEnvelope()
+        }
+
+        var recovered: [String: [OutboxMessage]] = [:]
+        for (sid, msgs) in rawOutbox where !msgs.isEmpty {
+            recovered[sid] = msgs.map { msg in
+                var copy = msg
+                if case .sending = copy.status {
+                    copy.status = .failed("Interrupted — retry")
+                }
+                return copy
+            }
+        }
+        let nonEmptyConfirmed = rawConfirmed.filter { !$0.value.isEmpty }
+        return PersistedOutboxEnvelope(
+            outboxBySession: recovered,
+            confirmedEntryIdsBySession: nonEmptyConfirmed
+        )
+    }
+
+    /// Loads persisted outbox records from `url`, marking any previously `.sending` items
+    /// from an interrupted/crashed run as `.failed("Interrupted — retry")` so the user can retry cleanly.
+    public static func loadPersistedOutbox(from url: URL) -> [String: [OutboxMessage]] {
+        loadPersistedOutboxEnvelope(from: url).outboxBySession
+    }
+
+    /// Atomically persists the full outbox envelope (`outboxBySession` + `confirmedEntryIdsBySession`)
+    /// to `url` with `0600` permissions (`O_NOFOLLOW | O_CLOEXEC` temp file + `fsync` + `rename`),
+    /// deleting the file when `snapshot` is empty. Never strips or mutates attachments.
+    /// Returns `true` on durable success and `false` on any encoding or I/O failure.
+    @discardableResult
+    public static func writePersistedOutbox(
+        _ snapshot: [String: [OutboxMessage]],
+        confirmedEntryIdsBySession: [String: Set<String>] = [:],
+        to url: URL
+    ) -> Bool {
+        let fm = FileManager.default
+        let nonEmpty = snapshot.filter { !$0.value.isEmpty }
+        if nonEmpty.isEmpty {
+            if fm.fileExists(atPath: url.path) {
+                do {
+                    try fm.removeItem(at: url)
+                } catch {
+                    return false
+                }
+            }
+            return true
+        }
+
+        let dir = url.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        } catch {
+            return false
+        }
+
+        var scopedConfirmed: [String: Set<String>] = [:]
+        for sid in nonEmpty.keys {
+            if let ids = confirmedEntryIdsBySession[sid], !ids.isEmpty {
+                scopedConfirmed[sid] = ids
+            }
+        }
+        let envelope = PersistedOutboxEnvelope(
+            outboxBySession: nonEmpty,
+            confirmedEntryIdsBySession: scopedConfirmed
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        guard let out = try? encoder.encode(envelope) else {
+            return false
+        }
+
+        let tmpPath = dir.appendingPathComponent(".outbox.\(UUID().uuidString).tmp").path
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+        let wroteAll: Bool = out.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return out.isEmpty }
+            var total = 0
+            while total < out.count {
+                let n = Darwin.write(fd, base.advanced(by: total), out.count - total)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                total += n
+            }
+            return true
+        }
+        let synced = wroteAll && (Darwin.fsync(fd) == 0)
+        let closed = (Darwin.close(fd) == 0)
+        guard synced && closed else {
+            Darwin.unlink(tmpPath)
+            return false
+        }
+        guard Darwin.rename(tmpPath, url.path) == 0 else {
+            Darwin.unlink(tmpPath)
+            return false
+        }
+        return true
+    }
+
+    /// Synchronously persists the latest outbox envelope on `outboxPersistQueue` with `fsync` + atomic `rename`.
+    /// Must NOT be called while holding `stateLock`.
+    private func persistOutboxSynchronously() -> Bool {
+        let url = Self.outboxStoreURL(forOrigin: originString)
+        return outboxPersistQueue.sync {
+            let (snapshot, confirmed, demoMode): ([String: [OutboxMessage]], [String: Set<String>], Bool) = self.stateLock.withLock {
+                (self.outboxBySession, self.confirmedServerEntryIdsBySession, self._allowDemoFallback)
+            }
+            guard !demoMode else { return true }
+            return Self.writePersistedOutbox(snapshot, confirmedEntryIdsBySession: confirmed, to: url)
+        }
+    }
+
+    /// Must be called while holding `stateLock`. Enqueues an ordered atomic `0600` write off-thread,
+    /// strictly skipped when `allowDemoFallback == true`.
+    private func schedulePersistOutboxLocked() {
+        guard !_allowDemoFallback else { return }
+        let fallbackSnapshot = outboxBySession
+        let fallbackConfirmed = confirmedServerEntryIdsBySession
+        let url = Self.outboxStoreURL(forOrigin: originString)
+        outboxPersistQueue.async { [weak self] in
+            let snapshot: [String: [OutboxMessage]]
+            let confirmed: [String: Set<String>]
+            if let self {
+                let latest: ([String: [OutboxMessage]], [String: Set<String>], Bool) = self.stateLock.withLock {
+                    (self.outboxBySession, self.confirmedServerEntryIdsBySession, self._allowDemoFallback)
+                }
+                guard !latest.2 else { return }
+                snapshot = latest.0
+                confirmed = latest.1
+            } else {
+                snapshot = fallbackSnapshot
+                confirmed = fallbackConfirmed
+            }
+            _ = Self.writePersistedOutbox(snapshot, confirmedEntryIdsBySession: confirmed, to: url)
+        }
     }
 
     private func loadStoredKey(forOrigin origin: String) -> String? {
@@ -1198,9 +2022,14 @@ public final class SuperspaceClient: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
                 if parsed.isEmpty {
-                    if s.spaceArtifacts.isEmpty {
-                        s.spaceArtifacts = [WorkspaceState.defaultNativeSurface]
-                        s.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                    if s.demoMode {
+                        if s.spaceArtifacts.isEmpty {
+                            s.spaceArtifacts = [WorkspaceState.defaultNativeSurface]
+                            s.selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                        }
+                    } else {
+                        s.spaceArtifacts = []
+                        s.selectedArtifactId = nil
                     }
                 } else {
                     s.spaceArtifacts = parsed
@@ -1457,12 +2286,18 @@ public final class SuperspaceClient: @unchecked Sendable {
                 let (bytes, resp) = try await session.bytes(for: req)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if status == 401 {
+                    let allowDemo = self.allowDemoFallback
                     DispatchQueue.main.async { [weak self] in
-                        guard let s = self?.state else { return }
+                        guard let self, let s = self.state else { return }
                         s.connected = false
                         s.needsPairing = true
                         s.statusLabel = "Pairing required (⌘P)"
-                        s.populateOfflineFallbackIfEmpty()
+                        if allowDemo {
+                            s.populateOfflineFallbackIfEmpty()
+                            self.syncShadowSessionIds(from: s)
+                        } else {
+                            s.markDirty()
+                        }
                     }
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     continue
@@ -1490,12 +2325,23 @@ public final class SuperspaceClient: @unchecked Sendable {
             } catch {
                 failCount += 1
                 let currentFails = failCount
+                let allowDemo = self.allowDemoFallback
                 DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state else { return }
+                    guard let self, let s = self.state else { return }
                     s.connected = false
-                    s.statusLabel = "Demo Mode (offline)"
-                    if currentFails >= 1 {
-                        s.populateOfflineFallbackIfEmpty()
+                    if allowDemo {
+                        s.statusLabel = "Demo Mode (offline)"
+                        if currentFails >= 1 {
+                            s.populateOfflineFallbackIfEmpty()
+                            self.syncShadowSessionIds(from: s)
+                        } else {
+                            s.markDirty()
+                        }
+                    } else {
+                        let portPart = self.baseURL.port.map { ":\($0)" } ?? ""
+                        let hostDisplay = "\(self.baseURL.host ?? "localhost")\(portPart)"
+                        s.statusLabel = "Offline · \(hostDisplay)"
+                        s.markDirty()
                     }
                 }
             }
@@ -1504,25 +2350,98 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    private func syncShadowSessionIds(from state: WorkspaceState) {
+        stateLock.lock()
+        _firstSessionId = state.sessions.first?.id
+        if _activeSessionId == nil, let active = state.activeSessionId {
+            _activeSessionId = active
+        }
+        stateLock.unlock()
+    }
+
+    private func clearSessionTracking(sessionId: String) {
+        stateLock.lock()
+        let hadOutbox = outboxBySession.removeValue(forKey: sessionId) != nil
+        confirmedServerEntryIdsBySession.removeValue(forKey: sessionId)
+        if hadOutbox {
+            schedulePersistOutboxLocked()
+        }
+        stateLock.unlock()
+    }
+
     private func handleListEvent(name: String, payload: String) {
         guard let data = payload.data(using: .utf8) else { return }
         if name == "sessions" {
             guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
             let parsed = arr.compactMap(parseSessionSummary).sorted { $0.lastActivity > $1.lastActivity }
+            let startGen = currentSelectionGeneration()
+            stateLock.lock()
+            _firstSessionId = parsed.first?.id
+            stateLock.unlock()
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state else { return }
                 s.sessions = parsed
-                if let activeId = s.activeSessionId, let matched = parsed.first(where: { $0.id == activeId }) {
-                    if !matched.cwd.isEmpty {
+
+                let (lockedActive, currentGen): (String?, UInt64) = self.stateLock.withLock {
+                    (self._activeSessionId, self.sessionSelectionGen)
+                }
+                let effectiveActive: String? = {
+                    if let locked = lockedActive, parsed.contains(where: { $0.id == locked }) {
+                        return locked
+                    }
+                    if currentGen == startGen,
+                       let uiActive = s.activeSessionId,
+                       parsed.contains(where: { $0.id == uiActive }) {
+                        return uiActive
+                    }
+                    return nil
+                }()
+
+                if let activeId = effectiveActive {
+                    if s.activeSessionId != activeId {
+                        s.activeSessionId = activeId
+                    }
+                    if let matched = parsed.first(where: { $0.id == activeId }), !matched.cwd.isEmpty {
                         s.activeSessionCwd = matched.cwd
                     }
-                }
-                if s.activeSessionId == nil || !parsed.contains(where: { $0.id == s.activeSessionId }) {
+                    self.stateLock.withLock {
+                        self._firstSessionId = parsed.first?.id
+                        if self._activeSessionId == nil && self.sessionSelectionGen == currentGen {
+                            self._activeSessionId = activeId
+                        }
+                    }
+                } else if let locked = lockedActive, currentGen != startGen {
+                    // A newer `selectSession` ran while this list event was in flight; never clobber `_activeSessionId`.
+                    self.stateLock.withLock {
+                        self._firstSessionId = parsed.first?.id
+                    }
+                    if let matched = parsed.first(where: { $0.id == locked }), !matched.cwd.isEmpty {
+                        s.activeSessionCwd = matched.cwd
+                    }
+                } else {
                     let preferred = parsed.first(where: { $0.status == "working" })
                         ?? parsed.first(where: { $0.status == "waiting" })
                         ?? parsed.first
                     if let pick = preferred {
-                        self.selectSession(pick.id)
+                        self.selectSession(pick.id, expectedGeneration: currentGen)
+                    } else {
+                        var cleared = false
+                        var prev: Task<Void, Never>?
+                        self.stateLock.withLock {
+                            if self.sessionSelectionGen == currentGen {
+                                self.sessionSelectionGen &+= 1
+                                self._activeSessionId = nil
+                                self._streamedSessionId = nil
+                                prev = self.sessionStreamTask
+                                self.sessionStreamTask = nil
+                                cleared = true
+                            }
+                        }
+                        prev?.cancel()
+                        if cleared {
+                            s.activeSessionId = nil
+                            s.activeSessionCwd = nil
+                        }
                     }
                 }
                 s.markDirty()
@@ -1539,6 +2458,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 next.append(contentsOf: upserts)
                 next.sort { $0.lastActivity > $1.lastActivity }
                 s.sessions = next
+                self.stateLock.lock()
+                self._firstSessionId = next.first?.id
+                self.stateLock.unlock()
                 if let activeId = s.activeSessionId, let matched = next.first(where: { $0.id == activeId }), !matched.cwd.isEmpty {
                     s.activeSessionCwd = matched.cwd
                 }
@@ -1575,8 +2497,8 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     // MARK: - Conversation SSE Stream (`/api/sessions/:id/stream`)
 
-    private func runConversationStreamLoop(sessionId: String) async {
-        while !Task.isCancelled {
+    private func runConversationStreamLoop(sessionId: String, generation: UInt64) async {
+        while !Task.isCancelled && self.isCurrentSelection(generation: generation) {
             guard let encodedId = Self.encodePathSegment(sessionId),
                   let url = URL(string: "/api/sessions/\(encodedId)/stream", relativeTo: baseURL) else { return }
 
@@ -1587,21 +2509,28 @@ public final class SuperspaceClient: @unchecked Sendable {
 
             do {
                 let (bytes, resp) = try await session.bytes(for: req)
+                guard self.isCurrentSelection(generation: generation) else { break }
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                     throw URLError(.badServerResponse)
                 }
 
                 try await consumeSSE(bytes: bytes) { [weak self] eventName, payload in
+                    guard let self, self.isCurrentSelection(generation: generation) else { return }
                     if eventName == "conversation" {
-                        self?.handleConversationEvent(sessionId: sessionId, payload: payload)
+                        self.handleConversationEvent(sessionId: sessionId, payload: payload)
                     }
                 }
             } catch {
-                if Task.isCancelled { break }
+                if Task.isCancelled || !self.isCurrentSelection(generation: generation) { break }
             }
 
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
+    }
+
+    private struct ParsedServerEntry {
+        let entry: ChatEntry
+        let clientId: String?
     }
 
     private func handleConversationEvent(sessionId: String, payload: String) {
@@ -1616,68 +2545,49 @@ public final class SuperspaceClient: @unchecked Sendable {
             let cursor = (rawCursor?.isEmpty == false) ? rawCursor : nil
             var inlineVis: (title: String, html: String)? = nil
             var toolOutputs: [String: String] = [:]
-            let parsed = rawEntries.compactMap { raw -> ChatEntry? in
+            let parsedItems = rawEntries.compactMap { raw -> ParsedServerEntry? in
                 if let (tid, outText) = parseToolResult(raw) {
                     toolOutputs[tid] = outText
                 }
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
                     inlineVis = extracted
                 }
-                return parseEntry(raw)
+                guard let entry = parseEntry(raw) else { return nil }
+                let cid = (raw["clientId"] as? String) ?? (raw["cid"] as? String)
+                return ParsedServerEntry(entry: entry, clientId: cid)
             }
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state, s.activeSessionId == sessionId else { return }
-                s.currentStreamId = streamId
-                s.earlierCursor = cursor
-                s.loadingEarlier = false
-                s.entries = Array(parsed.suffix(2500))
-                s.toolOutputsById = toolOutputs
-                if let vis = inlineVis {
-                    s.inlineVisualHTML = vis
-                    s.onWebContentChanged?()
-                }
-                s.markDirty()
+                self?.applyTranscriptSnapshot(
+                    sessionId: sessionId,
+                    streamId: streamId,
+                    cursor: cursor,
+                    parsedItems: parsedItems,
+                    toolOutputs: toolOutputs,
+                    inlineVis: inlineVis
+                )
             }
         } else if type == "append" {
             let rawEntries = (obj["entries"] as? [[String: Any]] ?? [])
             var inlineVis: (title: String, html: String)? = nil
             var toolOutputs: [String: String] = [:]
-            let parsed = rawEntries.compactMap { raw -> ChatEntry? in
+            let parsedItems = rawEntries.compactMap { raw -> ParsedServerEntry? in
                 if let (tid, outText) = parseToolResult(raw) {
                     toolOutputs[tid] = outText
                 }
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
                     inlineVis = extracted
                 }
-                return parseEntry(raw)
+                guard let entry = parseEntry(raw) else { return nil }
+                let cid = (raw["clientId"] as? String) ?? (raw["cid"] as? String)
+                return ParsedServerEntry(entry: entry, clientId: cid)
             }
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state, s.activeSessionId == sessionId else { return }
-                var changed = false
-                if !toolOutputs.isEmpty {
-                    for (tid, outText) in toolOutputs {
-                        s.toolOutputsById[tid] = outText
-                    }
-                    changed = true
-                }
-                let existing = Set(s.entries.map(\.id))
-                let fresh = parsed.filter { !existing.contains($0.id) }
-                if !fresh.isEmpty {
-                    let freshUserTexts = Set(fresh.filter { $0.kind == "user" }.map(\.text))
-                    s.entries.removeAll { $0.id.hasPrefix("opt-") && freshUserTexts.contains($0.text) }
-                    s.entries.append(contentsOf: fresh)
-                    if s.entries.count > 2500 {
-                        s.entries.removeFirst(s.entries.count - 2500)
-                    }
-                    if let vis = inlineVis {
-                        s.inlineVisualHTML = vis
-                        s.onWebContentChanged?()
-                    }
-                    changed = true
-                }
-                if changed {
-                    s.markDirty()
-                }
+                self?.applyEntryUpdate(
+                    sessionId: sessionId,
+                    parsedItems: parsedItems,
+                    toolOutputs: toolOutputs,
+                    inlineVis: inlineVis
+                )
             }
         } else if type == "live" {
             let live = obj["live"] as? [String: Any]
@@ -1689,6 +2599,12 @@ public final class SuperspaceClient: @unchecked Sendable {
             let tools = (live?["activeTools"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
             let settingsObj = live?["settings"] as? [String: Any]
             let permissionMode = (live?["permissionMode"] as? String) ?? (settingsObj?["permissionMode"] as? String)
+
+            stateLock.lock()
+            if _activeSessionId == sessionId {
+                _endedRequestIds = Set(pendingModels.filter(\.ended).map(\.requestId))
+            }
+            stateLock.unlock()
 
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
@@ -1711,6 +2627,204 @@ public final class SuperspaceClient: @unchecked Sendable {
                     self.fetchChanges(sessionId: sessionId)
                 }
             }
+        }
+    }
+
+    /// Pure, deterministic outbox reconciliation:
+    /// 1. Exact `clientId` match (via `serverClientIds[entry.id]`) always reconciles that exact
+    ///    `OutboxMessage` (whether `.sending` or `.failed`).
+    /// 2. Text / attachment fallback ONLY considers server `user` entries whose `entry.id` is NOT in
+    ///    `confirmedEntryIds` (prior to this batch) AND NOT in `msg.preSendServerEntryIds`, making it
+    ///    impossible for an older historical message (e.g. `"Continue"`) to swallow a newly queued send.
+    /// 3. Fallback reconciles BOTH `.sending` AND `.failed` messages 1-to-1 (oldest matching outbox item
+    ///    first) against brand-new unseen server echoes, so sends whose HTTP response dropped still
+    ///    reconcile cleanly when SSE delivers their echo.
+    public static func reconcileOutbox(
+        sessionId: String,
+        serverEntries: [ChatEntry],
+        serverClientIds: [String: String] = [:],
+        outbox: [OutboxMessage],
+        confirmedEntryIds: inout Set<String>
+    ) -> [OutboxMessage] {
+        _ = sessionId
+        let previousConfirmed = confirmedEntryIds
+        var remaining = outbox
+
+        if !remaining.isEmpty {
+            let userEntries = serverEntries.filter { $0.kind == "user" }
+            var matchedServerIds = Set<String>()
+
+            // Pass 1: Exact `clientId` match across all echoed user entries (`.sending` or `.failed`).
+            for entry in userEntries {
+                guard !matchedServerIds.contains(entry.id) else { continue }
+                if let cid = serverClientIds[entry.id], !cid.isEmpty,
+                   let idx = remaining.firstIndex(where: { $0.clientId == cid }) {
+                    remaining.remove(at: idx)
+                    matchedServerIds.insert(entry.id)
+                }
+            }
+
+            // Pass 2: 1-to-1 text / attachment fallback strictly against unseen server user entries
+            // whose ID was neither previously confirmed nor present before the outbox item was queued.
+            if !remaining.isEmpty {
+                let unseenUserEntries = userEntries.filter {
+                    !matchedServerIds.contains($0.id) && !previousConfirmed.contains($0.id)
+                }
+
+                for entry in unseenUserEntries {
+                    guard !matchedServerIds.contains(entry.id) else { continue }
+                    let serverText = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let matchIndex: Int?
+                    if !serverText.isEmpty {
+                        matchIndex = remaining.firstIndex { msg in
+                            !msg.preSendServerEntryIds.contains(entry.id) &&
+                            msg.text.trimmingCharacters(in: .whitespacesAndNewlines) == serverText
+                        }
+                    } else if !entry.imageKeys.isEmpty {
+                        matchIndex = remaining.firstIndex { msg in
+                            !msg.preSendServerEntryIds.contains(entry.id) &&
+                            msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                            !msg.attachments.isEmpty
+                        }
+                    } else {
+                        matchIndex = nil
+                    }
+
+                    if let idx = matchIndex {
+                        remaining.remove(at: idx)
+                        matchedServerIds.insert(entry.id)
+                    }
+                }
+            }
+
+            // Record every consumed echo `entry.id` in all remaining outbox items' `preSendServerEntryIds`
+            // so even after a full app restart, replaying an already-consumed echo can NEVER consume a
+            // second remaining identical outbox message.
+            if !matchedServerIds.isEmpty && !remaining.isEmpty {
+                for idx in remaining.indices {
+                    remaining[idx].preSendServerEntryIds.formUnion(matchedServerIds)
+                }
+            }
+        }
+
+        for entry in serverEntries {
+            confirmedEntryIds.insert(entry.id)
+        }
+
+        return remaining
+    }
+
+    private func reconcileOutbox(
+        sessionId: String,
+        parsedItems: [ParsedServerEntry],
+        isSnapshot: Bool
+    ) -> [OutboxMessage] {
+        _ = isSnapshot
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        let serverEntries = parsedItems.map(\.entry)
+        var serverClientIds: [String: String] = [:]
+        for item in parsedItems {
+            if let cid = item.clientId, !cid.isEmpty {
+                serverClientIds[item.entry.id] = cid
+            }
+        }
+
+        let beforeOutbox = outboxBySession[sessionId] ?? []
+        let beforeConfirmed = confirmedServerEntryIdsBySession[sessionId] ?? []
+        var confirmed = beforeConfirmed
+        let remaining = Self.reconcileOutbox(
+            sessionId: sessionId,
+            serverEntries: serverEntries,
+            serverClientIds: serverClientIds,
+            outbox: beforeOutbox,
+            confirmedEntryIds: &confirmed
+        )
+
+        confirmedServerEntryIdsBySession[sessionId] = confirmed
+        let outboxChanged = (remaining != beforeOutbox)
+        let confirmedChangedForActiveOutbox = !remaining.isEmpty && confirmed != beforeConfirmed
+        if outboxChanged {
+            if remaining.isEmpty {
+                outboxBySession.removeValue(forKey: sessionId)
+            } else {
+                outboxBySession[sessionId] = remaining
+            }
+        }
+        if outboxChanged || confirmedChangedForActiveOutbox {
+            schedulePersistOutboxLocked()
+        }
+
+        return remaining
+    }
+
+    private func applyTranscriptSnapshot(
+        sessionId: String,
+        streamId: String?,
+        cursor: String?,
+        parsedItems: [ParsedServerEntry],
+        toolOutputs: [String: String],
+        inlineVis: (title: String, html: String)?
+    ) {
+        let remainingOutbox = reconcileOutbox(sessionId: sessionId, parsedItems: parsedItems, isSnapshot: true)
+
+        guard let s = self.state, s.activeSessionId == sessionId else { return }
+        s.currentStreamId = streamId
+        s.earlierCursor = cursor
+        s.loadingEarlier = false
+        var nextEntries = Array(parsedItems.map(\.entry).suffix(2500))
+        if !remainingOutbox.isEmpty {
+            nextEntries.append(contentsOf: remainingOutbox.map { $0.toChatEntry() })
+        }
+        s.entries = nextEntries
+        s.toolOutputsById = toolOutputs
+        if let vis = inlineVis {
+            s.inlineVisualHTML = vis
+            s.onWebContentChanged?()
+        }
+        s.markDirty()
+    }
+
+    private func applyEntryUpdate(
+        sessionId: String,
+        parsedItems: [ParsedServerEntry],
+        toolOutputs: [String: String],
+        inlineVis: (title: String, html: String)?
+    ) {
+        let remainingOutbox = reconcileOutbox(sessionId: sessionId, parsedItems: parsedItems, isSnapshot: false)
+
+        guard let s = self.state, s.activeSessionId == sessionId else { return }
+        var changed = false
+        if !toolOutputs.isEmpty {
+            for (tid, outText) in toolOutputs {
+                s.toolOutputsById[tid] = outText
+            }
+            changed = true
+        }
+
+        let existingServerEntries = s.entries.filter { !$0.id.hasPrefix("outbox-") && !$0.id.hasPrefix("opt-") }
+        let existingServerIds = Set(existingServerEntries.map(\.id))
+        let fresh = parsedItems.map(\.entry).filter { !existingServerIds.contains($0.id) }
+        let nextOutboxEntries = remainingOutbox.map { $0.toChatEntry() }
+        let currentOutboxEntries = s.entries.filter { $0.id.hasPrefix("outbox-") || $0.id.hasPrefix("opt-") }
+
+        if !fresh.isEmpty || nextOutboxEntries != currentOutboxEntries {
+            var merged = existingServerEntries
+            merged.append(contentsOf: fresh)
+            if merged.count > 2500 {
+                merged.removeFirst(merged.count - 2500)
+            }
+            merged.append(contentsOf: nextOutboxEntries)
+            s.entries = merged
+            if !fresh.isEmpty, let vis = inlineVis {
+                s.inlineVisualHTML = vis
+                s.onWebContentChanged?()
+            }
+            changed = true
+        }
+        if changed {
+            s.markDirty()
         }
     }
 

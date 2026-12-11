@@ -146,7 +146,7 @@ public enum ApprovalCardView {
                     )
                     ctx.drawLine(opt.label, x: ox + 9, y: cy + 7.5, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip)
                     if !req.ended {
-                        state.hitRegions.append(HitRegion(rectPt: oRect, action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label)))
+                        ctx.hitRegions.append(HitRegion(rectPt: oRect, action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label)))
                     }
                     ox += ow + 6
                 }
@@ -165,7 +165,7 @@ public enum ApprovalCardView {
             let rect = CGRect(x: CGFloat(bx), y: CGFloat(btnY), width: CGFloat(bw), height: CGFloat(btnH))
             ctx.addSolidRect(x: bx, y: btnY, w: bw, h: btnH, radius: 13, fill: fill, border: border, borderWidth: 0.9, opacity: 1.0, clipPx: cardClip)
             ctx.drawLine(label, x: bx + 10, y: btnY + 6, role: .semibold, sizePt: 11.5, color: textColor, opacity: 1.0, clipPx: cardClip)
-            state.hitRegions.append(HitRegion(rectPt: rect, action: action))
+            ctx.hitRegions.append(HitRegion(rectPt: rect, action: action))
             bx += bw + 7
         }
 

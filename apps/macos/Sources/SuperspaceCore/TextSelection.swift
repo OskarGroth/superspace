@@ -71,6 +71,30 @@ public struct SearchMatch: Equatable {
     }
 }
 
+/// Full-document search match across an entire untruncated thread (including off-screen entries
+/// and lines beyond visual preview caps). `range` is always a valid index range into `snippet`.
+public struct DocumentSearchMatch: Equatable, Sendable {
+    public let entryId: String
+    public let blockIndex: Int
+    public let snippet: String
+    public let range: Range<String.Index>
+    public let withinBlockFraction: Float
+
+    public init(
+        entryId: String,
+        blockIndex: Int,
+        snippet: String,
+        range: Range<String.Index>,
+        withinBlockFraction: Float = 0
+    ) {
+        self.entryId = entryId
+        self.blockIndex = blockIndex
+        self.snippet = snippet
+        self.range = range
+        self.withinBlockFraction = max(0, min(1, withinBlockFraction))
+    }
+}
+
 /// Native cross-block text selection & ⌘F find-in-thread controller for Metal surfaces.
 public final class NativeTextSelectionController {
     public var lines: [SelectableLine] = []
@@ -85,6 +109,8 @@ public final class NativeTextSelectionController {
     public var searchQuery: String = ""
     public var searchMatches: [SearchMatch] = []
     public var activeSearchMatchIndex: Int = 0
+    public var documentSearchMatches: [DocumentSearchMatch] = []
+    public var activeDocumentSearchMatchIndex: Int = 0
 
     public init() {}
 
@@ -100,6 +126,15 @@ public final class NativeTextSelectionController {
             return nil
         }
         return searchMatches[activeSearchMatchIndex]
+    }
+
+    public var activeDocumentSearchMatch: DocumentSearchMatch? {
+        guard !documentSearchMatches.isEmpty,
+              activeDocumentSearchMatchIndex >= 0,
+              activeDocumentSearchMatchIndex < documentSearchMatches.count else {
+            return nil
+        }
+        return documentSearchMatches[activeDocumentSearchMatchIndex]
     }
 
     public func beginFrame() {
@@ -339,6 +374,160 @@ public final class NativeTextSelectionController {
             return
         }
         activeSearchMatchIndex = (activeSearchMatchIndex - 1 + searchMatches.count) % searchMatches.count
+    }
+
+    /// Searches the entire untruncated thread (`entries`) case-insensitively across all entries and
+    /// parsed blocks (including off-screen messages and full code blocks beyond visible viewport lines).
+    @discardableResult
+    public func searchDocument(query: String, entries: [ChatEntry]) -> [DocumentSearchMatch] {
+        guard !query.isEmpty else {
+            documentSearchMatches.removeAll(keepingCapacity: true)
+            activeDocumentSearchMatchIndex = 0
+            return []
+        }
+
+        var matches: [DocumentSearchMatch] = []
+        let contextChars = 48
+
+        for entry in entries {
+            let blocks = Self.searchableBlocks(for: entry)
+            for block in blocks {
+                let blockText = block.text
+                guard !blockText.isEmpty else { continue }
+                let totalLines: Int = block.isCodeBlock
+                    ? max(1, blockText.utf8.reduce(1) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 })
+                    : 1
+                let totalUtf8Length = max(1, blockText.utf8.count)
+                var lineCursor = blockText.startIndex
+                var matchedLineIndex = 0
+                var searchStart = blockText.startIndex
+                let end = blockText.endIndex
+
+                while searchStart < end,
+                      let found = blockText.range(of: query, options: [.caseInsensitive], range: searchStart..<end) {
+                    if found.isEmpty { break }
+
+                    let withinFraction: Float
+                    if block.isCodeBlock {
+                        for byte in blockText[lineCursor..<found.lowerBound].utf8 where byte == UInt8(ascii: "\n") {
+                            matchedLineIndex += 1
+                        }
+                        lineCursor = found.lowerBound
+                        withinFraction = Float(matchedLineIndex) / Float(totalLines)
+                    } else {
+                        let matchUtf8Offset = blockText.utf8.distance(from: blockText.startIndex, to: found.lowerBound)
+                        withinFraction = Float(matchUtf8Offset) / Float(totalUtf8Length)
+                    }
+
+                    let (snippet, snippetRange) = Self.makeSnippet(
+                        in: blockText,
+                        matchRange: found,
+                        contextChars: contextChars
+                    )
+                    matches.append(DocumentSearchMatch(
+                        entryId: entry.id,
+                        blockIndex: block.blockIndex,
+                        snippet: snippet,
+                        range: snippetRange,
+                        withinBlockFraction: withinFraction
+                    ))
+                    searchStart = found.upperBound
+                }
+            }
+        }
+
+        documentSearchMatches = matches
+        if matches.isEmpty || activeDocumentSearchMatchIndex < 0 || activeDocumentSearchMatchIndex >= matches.count {
+            activeDocumentSearchMatchIndex = 0
+        }
+        return matches
+    }
+
+    public func nextDocumentSearchMatch() {
+        guard !documentSearchMatches.isEmpty else {
+            activeDocumentSearchMatchIndex = 0
+            return
+        }
+        activeDocumentSearchMatchIndex = (activeDocumentSearchMatchIndex + 1) % documentSearchMatches.count
+    }
+
+    public func prevDocumentSearchMatch() {
+        guard !documentSearchMatches.isEmpty else {
+            activeDocumentSearchMatchIndex = 0
+            return
+        }
+        activeDocumentSearchMatchIndex = (activeDocumentSearchMatchIndex - 1 + documentSearchMatches.count) % documentSearchMatches.count
+    }
+
+    private struct SearchableBlock {
+        let blockIndex: Int
+        let text: String
+        let isCodeBlock: Bool
+    }
+
+    private static func searchableBlocks(for entry: ChatEntry) -> [SearchableBlock] {
+        guard !entry.text.isEmpty else { return [] }
+        switch entry.kind {
+        case "user", "tool", "notice", "thinking":
+            return [SearchableBlock(blockIndex: 0, text: entry.text, isCodeBlock: false)]
+        default:
+            let richBlocks = MarkdownParser.parseRich(entry.text)
+            if richBlocks.isEmpty {
+                return [SearchableBlock(blockIndex: 0, text: entry.text, isCodeBlock: false)]
+            }
+            var out: [SearchableBlock] = []
+            out.reserveCapacity(richBlocks.count)
+            for (idx, block) in richBlocks.enumerated() {
+                switch block {
+                case .heading(_, _, let plainText):
+                    out.append(SearchableBlock(blockIndex: idx, text: plainText, isCodeBlock: false))
+                case .paragraph(_, let plainText):
+                    out.append(SearchableBlock(blockIndex: idx, text: plainText, isCodeBlock: false))
+                case .bullet(_, _, let plainText):
+                    out.append(SearchableBlock(blockIndex: idx, text: plainText, isCodeBlock: false))
+                case .codeBlock(_, let codeLines):
+                    out.append(SearchableBlock(blockIndex: idx, text: codeLines.joined(separator: "\n"), isCodeBlock: true))
+                case .thinking(_, let thinkLines):
+                    out.append(SearchableBlock(blockIndex: idx, text: thinkLines.joined(separator: "\n"), isCodeBlock: false))
+                }
+            }
+            return out
+        }
+    }
+
+    private static func makeSnippet(
+        in text: String,
+        matchRange: Range<String.Index>,
+        contextChars: Int
+    ) -> (snippet: String, range: Range<String.Index>) {
+        let snippetStart = text.index(matchRange.lowerBound, offsetBy: -contextChars, limitedBy: text.startIndex) ?? text.startIndex
+        let snippetEnd = text.index(matchRange.upperBound, offsetBy: contextChars, limitedBy: text.endIndex) ?? text.endIndex
+
+        let before = String(text[snippetStart..<matchRange.lowerBound])
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        let matched = String(text[matchRange])
+        let after = String(text[matchRange.upperBound..<snippetEnd])
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+
+        var snippet = ""
+        snippet.reserveCapacity(before.count + matched.count + after.count + 2)
+        if snippetStart > text.startIndex {
+            snippet.append("…")
+        }
+        snippet.append(before)
+        let matchUTF8Start = snippet.utf8.count
+        snippet.append(matched)
+        let matchUTF8End = snippet.utf8.count
+        snippet.append(after)
+        if snippetEnd < text.endIndex {
+            snippet.append("…")
+        }
+
+        let lower = snippet.utf8.index(snippet.startIndex, offsetBy: matchUTF8Start)
+        let upper = snippet.utf8.index(snippet.startIndex, offsetBy: matchUTF8End)
+        return (snippet, lower..<upper)
     }
 
     // MARK: - Private helpers

@@ -4,18 +4,17 @@ import simd
 
 /// Stateless bounded-viewport 120Hz GPU Terminal view reading `TerminalSurfaceProvider.snapshot()`.
 public enum TerminalView {
+    @discardableResult
     public static func render(
         ctx: RenderContext,
         state: WorkspaceState,
         terminalProvider: TerminalSurfaceProvider,
         isRemoteConnected: Bool,
         remoteStatusLabel: String?,
-        lastGridSize: inout (cols: Int, rows: Int),
-        onTerminalResize: ((Int, Int) -> Void)?,
         rectPt: CGRect,
         radiusPt: Float,
         alpha: Float
-    ) {
+    ) -> (gridSize: (cols: Int, rows: Int), clampedScrollLines: Int) {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let scale = ctx.scale
@@ -39,7 +38,7 @@ public enum TerminalView {
         )
 
         if alpha > 0.5 {
-            state.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusTerminal))
+            ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusTerminal))
         }
 
         let headerH: Float = 26
@@ -66,13 +65,6 @@ public enum TerminalView {
         let fitCols = max(20, min(220, Int(floor(usableW / max(1, cellW)))))
         let fitRows = max(6, min(96, Int(floor(usableH / max(1, cellH)))))
 
-        if state.expansionSpring.isSettled && isTermActive &&
-            (fitCols != lastGridSize.cols || fitRows != lastGridSize.rows) {
-            lastGridSize = (fitCols, fitRows)
-            terminalProvider.resize(cols: fitCols, rows: fitRows)
-            onTerminalResize?(fitCols, fitRows)
-        }
-
         let baseTermTitle = remoteStatusLabel ?? terminalProvider.title
         let headerTitle = "\(baseTermTitle) · \(fitCols)×\(fitRows)"
         ctx.drawLine(
@@ -95,7 +87,6 @@ public enum TerminalView {
         // Render VT100 TerminalSnapshot grouping contiguous same-style cells per row!
         let snap = terminalProvider.snapshot()
         let clampedScroll = max(0, min(snap.scrollbackCount, state.terminalScrollLines))
-        state.terminalScrollLines = clampedScroll
 
         let totalLines = snap.lines.count
         let visibleRowCount = min(fitRows, snap.rows)
@@ -196,5 +187,7 @@ public enum TerminalView {
                 }
             }
         }
+
+        return (gridSize: (cols: fitCols, rows: fitRows), clampedScrollLines: clampedScroll)
     }
 }

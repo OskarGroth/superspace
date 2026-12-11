@@ -1,0 +1,395 @@
+import Foundation
+import CoreGraphics
+import simd
+
+/// Pure CPU layout + view-building pass (`Store -> SceneBuilder -> RenderScene`).
+/// Strictly AppKit-free and guarantees ZERO mutations to `WorkspaceState` and ZERO OSR/PTY resize side effects.
+public enum SceneBuilder {
+    public static func build(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        chatVirtualizer: ChatVirtualizer,
+        commandPalette: CommandPaletteController,
+        webProvider: WebTextureProvider,
+        terminalProvider: TerminalSurfaceProvider,
+        imageCache: ChatImageTextureCache,
+        isRemoteTerminalConnected: Bool,
+        remoteTerminalStatusLabel: String?,
+        windowW: Float,
+        windowH: Float,
+        scale: Float,
+        useNativeOverlayComposer: Bool,
+        onRequestSessionImage: ((String, String) -> Void)?
+    ) -> RenderScene {
+        let W = max(1, windowW)
+        let H = max(1, windowH)
+        let pxW = max(4, Int((CGFloat(W) * CGFloat(scale)).rounded()))
+        let pxH = max(4, Int((CGFloat(H) * CGFloat(scale)).rounded()))
+        let light = Float(clamp01(state.themeSpring.position))
+        let expRaw = Float(state.expansionSpring.position)
+        let expClamped = Float(clamp01(state.expansionSpring.position))
+
+        ctx.beginFrame(scale: scale, light: light)
+
+        let slots: [CompanionSlotKind] = state.companionSlots.isEmpty ? [.surface] : Array(state.companionSlots.prefix(2))
+        let slotCount = slots.count
+        let fsIdx = max(0, min(state.activeFullscreenSlotIndex, slotCount - 1))
+
+        // Responsive FlexLayout honoring interactive column splitter widths (`sidebarWidthPt` & `chatSplitRatio`)
+        let sidebarW = max(168, min(state.sidebarWidthPt, W * 0.28))
+        let remainingW = max(520, W - sidebarW)
+        let ratio = max(0.26, min(0.62, state.chatSplitRatio))
+        let chatTargetW = max(290, min(remainingW - (slotCount == 1 ? 260 : 480), remainingW * ratio))
+
+        var companionBoxes: [LayoutBox] = []
+        companionBoxes.reserveCapacity(slotCount)
+        for i in 0..<slotCount {
+            companionBoxes.append(LayoutBox(id: "slot-\(i)", minWidth: 230, flexGrow: 1.0, flexShrink: 1.0))
+        }
+
+        let rootBox = LayoutBox(
+            id: "root",
+            axis: .horizontal,
+            gap: 0,
+            align: .stretch,
+            children: [
+                LayoutBox(id: "sidebar", width: sidebarW, minWidth: 168, flexGrow: 0, flexShrink: 0),
+                LayoutBox(
+                    id: "chat",
+                    width: chatTargetW,
+                    minWidth: 290,
+                    maxWidth: max(320, remainingW - 260),
+                    flexGrow: 0,
+                    flexShrink: 1.0
+                ),
+                LayoutBox(
+                    id: "companions",
+                    axis: .horizontal,
+                    gap: 12,
+                    padding: EdgeInsets(top: 46, right: 14, bottom: 14, left: 10),
+                    align: .stretch,
+                    minWidth: 250,
+                    flexGrow: 1.0,
+                    flexShrink: 1.0,
+                    children: companionBoxes
+                )
+            ]
+        )
+        let resolved = FlexLayout.compute(rootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
+        let sidebarRect = resolved.rect(for: "sidebar") ?? CGRect(x: 0, y: 0, width: CGFloat(sidebarW), height: CGFloat(H))
+        let chatRect = resolved.rect(for: "chat") ?? CGRect(x: CGFloat(sidebarW), y: 0, width: 380, height: CGFloat(H))
+
+        let splitChromeAlpha = 1.0 - smoothstep(0.04, 0.48, expClamped)
+        let splitChatAlpha = 1.0 - smoothstep(0.08, 0.56, expClamped)
+
+        // Compute morphed rects for each companion slot
+        var slotRectsPt: [CGRect] = []
+        slotRectsPt.reserveCapacity(slotCount)
+        let fullWindowRect = CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H))
+        for i in 0..<slotCount {
+            let baseSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: chatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
+            if i == fsIdx {
+                let morphed = lerpRect(baseSlotRect, fullWindowRect, t: CGFloat(expRaw))
+                slotRectsPt.append(CGRect(
+                    x: max(0, morphed.origin.x),
+                    y: max(0, morphed.origin.y),
+                    width: min(CGFloat(W), max(120, morphed.width)),
+                    height: min(CGFloat(H), max(120, morphed.height))
+                ))
+            } else {
+                slotRectsPt.append(baseSlotRect)
+            }
+        }
+        let activeArtifactRectPt = slotRectsPt[fsIdx]
+
+        let fsRadiusPt = max(0, 14.0 * (1.0 - smoothstep(0.0, 0.96, expClamped)))
+        var webSlotGeo: Pass0SlotGeometry? = nil
+        var shaderSlotGeo: Pass0SlotGeometry? = nil
+        var webSlotRectPt: CGRect? = nil
+        var terminalSlotRectPt: CGRect? = nil
+        var diffsSlotRectPt: CGRect? = nil
+        var surfaceSlotRectPt: CGRect? = nil
+        var diffSlotClipPx: SIMD4<Float> = .zero
+
+        var diffMaxScrollY: Double? = nil
+        var artifactMaxScrollY: Double? = nil
+        var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
+        var clampedTerminalScrollLines: Int? = nil
+
+        // 0. Companion Slots (Pass 0B: Diffs / Terminal / Surface / Web / Shader)
+        ctx.activeLayer = .nativeArtifact
+        var drawOrder: [Int] = []
+        for i in 0..<slotCount where i != fsIdx { drawOrder.append(i) }
+        drawOrder.append(fsIdx)
+
+        for idx in drawOrder {
+            let kind = slots[idx]
+            let rectPt = slotRectsPt[idx]
+            let isFS = (idx == fsIdx)
+            let slotAlpha: Float = isFS ? 1.0 : splitChromeAlpha
+            if slotAlpha <= 0.01 { continue }
+
+            let slotRadiusPt: Float = isFS ? fsRadiusPt : 14.0
+            let slotRectPx = SIMD4<Float>(
+                Float(rectPt.minX) * scale,
+                Float(rectPt.minY) * scale,
+                Float(rectPt.width) * scale,
+                Float(rectPt.height) * scale
+            )
+
+            ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusSlot(idx)))
+            if isFS {
+                ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .artifactArea))
+            }
+
+            switch kind {
+            case .diffs:
+                diffsSlotRectPt = rectPt
+                diffSlotClipPx = slotRectPx
+                diffMaxScrollY = DiffsView.render(
+                    ctx: ctx,
+                    state: state,
+                    rectPt: rectPt,
+                    isFullscreenSlot: isFS,
+                    expClamped: expClamped,
+                    alpha: slotAlpha
+                )
+            case .terminal:
+                terminalSlotRectPt = rectPt
+                let termMetrics = TerminalView.render(
+                    ctx: ctx,
+                    state: state,
+                    terminalProvider: terminalProvider,
+                    isRemoteConnected: isRemoteTerminalConnected,
+                    remoteStatusLabel: remoteTerminalStatusLabel,
+                    rectPt: rectPt,
+                    radiusPt: slotRadiusPt,
+                    alpha: slotAlpha
+                )
+                clampedTerminalScrollLines = termMetrics.clampedScrollLines
+                if state.expansionSpring.isSettled {
+                    desiredTerminalGrid = termMetrics.gridSize
+                }
+            case .surface:
+                surfaceSlotRectPt = rectPt
+                artifactMaxScrollY = NativeSurfaceView.render(
+                    ctx: ctx,
+                    state: state,
+                    rectPt: rectPt,
+                    isFullscreenSlot: isFS,
+                    expClamped: expClamped,
+                    alpha: slotAlpha
+                )
+            case .web:
+                webSlotRectPt = rectPt
+                webSlotGeo = Pass0SlotGeometry(
+                    rectPt: rectPt,
+                    rectPx: slotRectPx,
+                    radiusPx: slotRadiusPt * scale,
+                    opacity: slotAlpha
+                )
+            case .shader:
+                shaderSlotGeo = Pass0SlotGeometry(
+                    rectPt: rectPt,
+                    rectPx: slotRectPx,
+                    radiusPx: slotRadiusPt * scale,
+                    opacity: slotAlpha
+                )
+            }
+        }
+
+        // 1. Sidebar & 2. Split Chat Thread (`.base`)
+        SidebarView.render(
+            ctx: ctx,
+            state: state,
+            sidebarRect: sidebarRect,
+            windowH: H,
+            expClamped: expClamped,
+            splitChromeAlpha: splitChromeAlpha
+        )
+
+        let composerH = Float(max(44, min(116, state.composerHeightPt)))
+        let chatResult = ChatView.render(
+            ctx: ctx,
+            state: state,
+            virtualizer: chatVirtualizer,
+            chatRect: chatRect,
+            windowW: W,
+            windowH: H,
+            composerH: composerH,
+            expClamped: expClamped,
+            splitChatAlpha: splitChatAlpha,
+            imageCache: imageCache,
+            onRequestSessionImage: onRequestSessionImage
+        )
+        ctx.renderSelectionAndSearchHighlights(
+            chatClipPx: chatResult.clipPx,
+            diffSlotClipPx: diffSlotClipPx,
+            splitChatAlpha: splitChatAlpha
+        )
+
+        // 3. Morphing Composer Anchor Rect
+        let splitCompRect = CGRect(
+            x: chatRect.minX + 16,
+            y: CGFloat(H - composerH - 18),
+            width: chatRect.width - 32,
+            height: CGFloat(composerH)
+        )
+        let skyCapsuleW: CGFloat = min(520, CGFloat(W) - 48)
+        let skyCompRect = CGRect(
+            x: (CGFloat(W) - skyCapsuleW) * 0.5,
+            y: CGFloat(H - composerH - 24),
+            width: skyCapsuleW,
+            height: CGFloat(composerH)
+        )
+        let capsuleRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expRaw))
+
+        // 4. Approval Card & Wallet Turn Deck (`.skyBack` / `.skyFront`)
+        var approvalTopY = Float(capsuleRect.minY) - (state.pendingAttachments.isEmpty ? 0 : 36)
+        if let pendingReq = state.pendingRequests.first {
+            approvalTopY = ApprovalCardView.render(
+                ctx: ctx,
+                req: pendingReq,
+                state: state,
+                capsuleRect: capsuleRect,
+                windowW: W
+            )
+        }
+        SkyOverlayView.renderTurnDeck(
+            ctx: ctx,
+            state: state,
+            capsuleRect: capsuleRect,
+            approvalTopY: approvalTopY,
+            expClamped: expClamped
+        )
+
+        // 5. Top Chrome, Stage Bar, Port/Shader Pills, Search Bar, Morphing Sky Capsule & HUD (`.skyTop`)
+        let composerInputRectPt = SkyOverlayView.renderTopChromeAndCapsule(
+            ctx: ctx,
+            state: state,
+            slots: slots,
+            fsIdx: fsIdx,
+            webSlotRectPt: webSlotGeo?.rectPt,
+            webSlotOpacity: webSlotGeo?.opacity ?? 0,
+            shaderSlotRectPt: shaderSlotGeo?.rectPt,
+            shaderSlotOpacity: shaderSlotGeo?.opacity ?? 0,
+            webProvider: webProvider,
+            chatRect: chatRect,
+            capsuleRect: capsuleRect,
+            windowW: W,
+            expClamped: expClamped,
+            splitChatAlpha: splitChatAlpha,
+            useNativeOverlayComposer: useNativeOverlayComposer,
+            imageCache: imageCache
+        )
+
+        // 5H. Liquid Glass `⌘K` Command Palette, `⌘,` Settings Sheet, or Modal Sheets (`⌘N` / `⌘P`)
+        var modalPromptRectPt: CGRect? = nil
+        var commandPaletteRectPt: CGRect = .zero
+        var settingsSheetRectPt: CGRect = .zero
+
+        if state.newSessionSheet.isOpen {
+            let hostLabel = state.hostURL.host ?? "localhost"
+            let result = ModalSheetsView.renderNewSessionSheet(
+                ctx: ctx,
+                sheet: state.newSessionSheet,
+                hostLabel: hostLabel,
+                elapsedTime: state.elapsedTime,
+                windowW: W,
+                windowH: H
+            )
+            for hit in result.hitRegions {
+                ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action)))
+            }
+            modalPromptRectPt = result.promptFieldRectPt
+        } else if state.pairHostSheet.isOpen {
+            let result = ModalSheetsView.renderPairHostSheet(
+                ctx: ctx,
+                sheet: state.pairHostSheet,
+                hostURLString: state.hostURL.absoluteString,
+                elapsedTime: state.elapsedTime,
+                windowW: W,
+                windowH: H
+            )
+            for hit in result.hitRegions {
+                ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action)))
+            }
+            modalPromptRectPt = result.promptFieldRectPt
+        } else if commandPalette.isOpen {
+            commandPaletteRectPt = CommandPaletteView.renderPalette(
+                ctx: ctx,
+                palette: commandPalette,
+                state: state,
+                windowW: W,
+                windowH: H
+            )
+        } else if state.settingsOpen {
+            settingsSheetRectPt = CommandPaletteView.renderSettingsSheet(
+                ctx: ctx,
+                state: state,
+                webProvider: webProvider,
+                windowW: W,
+                windowH: H
+            )
+        }
+
+        let glassBandsPx = ctx.mergedGlassBands(pxW: pxW, pxH: pxH)
+
+        let fullyCoveredByOpaqueSlot: Bool = {
+            if let ws = webSlotGeo, webProvider.latestTexture != nil,
+               ws.rectPx.x <= 0.5 && ws.rectPx.y <= 0.5 &&
+               ws.rectPx.z >= Float(pxW) - 0.5 && ws.rectPx.w >= Float(pxH) - 0.5 &&
+               ws.radiusPx < 0.25 {
+                return true
+            }
+            if let ss = shaderSlotGeo,
+               ss.rectPx.x <= 0.5 && ss.rectPx.y <= 0.5 &&
+               ss.rectPx.z >= Float(pxW) - 0.5 && ss.rectPx.w >= Float(pxH) - 0.5 &&
+               ss.radiusPx < 0.25 {
+                return true
+            }
+            return false
+        }()
+
+        let desiredWebSlotSizePt: CGSize? = {
+            guard let ws = webSlotGeo, state.expansionSpring.isSettled else { return nil }
+            return ws.rectPt.size
+        }()
+
+        let shaderIdx: Float = state.sceneMode.isContinuouslyAnimatedShader ? Float(state.sceneMode.rawValue) : 0.0
+
+        return RenderScene(
+            hitRegions: ctx.hitRegions,
+            composerRectPt: composerInputRectPt,
+            capsuleRectPt: capsuleRect,
+            modalPromptRectPt: modalPromptRectPt,
+            commandPaletteRectPt: commandPaletteRectPt,
+            settingsSheetRectPt: settingsSheetRectPt,
+            webSlotRectPt: webSlotRectPt,
+            terminalSlotRectPt: terminalSlotRectPt,
+            diffsSlotRectPt: diffsSlotRectPt,
+            surfaceSlotRectPt: surfaceSlotRectPt,
+            slotRectsPt: slotRectsPt,
+            activeArtifactRectPt: activeArtifactRectPt,
+            chatColumnRectPt: chatRect,
+            sidebarWidthPt: sidebarW,
+            webSlotGeo: webSlotGeo,
+            shaderSlotGeo: shaderSlotGeo,
+            glassBandsPx: glassBandsPx,
+            fullyCoveredByOpaqueSlot: fullyCoveredByOpaqueSlot,
+            webSlotSizePt: desiredWebSlotSizePt,
+            terminalGridSize: desiredTerminalGrid,
+            threadMaxScrollY: splitChatAlpha > 0.01 ? chatResult.maxScrollY : nil,
+            artifactMaxScrollY: artifactMaxScrollY,
+            diffMaxScrollY: diffMaxScrollY,
+            clampedTerminalScrollLines: clampedTerminalScrollLines,
+            windowSizePx: (width: pxW, height: pxH),
+            scale: scale,
+            lightMode: light,
+            expansion: expClamped,
+            elapsedTime: state.elapsedTime,
+            isWorking: state.livePhase == "working",
+            shaderSceneIndex: shaderIdx
+        )
+    }
+}

@@ -6,7 +6,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import simd
 
-// MARK: - High-Efficiency 120Hz Metal Compositor
+// MARK: - High-Efficiency 120Hz Metal Compositor (Strictly Read-Only GPU Encoder)
 
 public final class MetalRenderer {
     public let device: MTLDevice
@@ -20,11 +20,13 @@ public final class MetalRenderer {
     public let imageCache: ChatImageTextureCache
     public let ctx: RenderContext
 
-    public var onTerminalResize: ((Int, Int) -> Void)?
-    public var onWebViewportSizeChanged: ((Int, Int) -> Void)?
     public var onRequestSessionImage: ((String, String) -> Void)?
+    public var onFramePresented: ((Double) -> Void)?
+    public var onGpuCompleted: ((Double) -> Void)?
     public var isRemoteTerminalConnected: Bool = false
     public var remoteTerminalStatusLabel: String? = nil
+
+    public private(set) var lastScene: RenderScene?
     public private(set) var lastCommandPaletteRectPt: CGRect = .zero
     public private(set) var lastSettingsSheetRectPt: CGRect = .zero
 
@@ -66,20 +68,13 @@ public final class MetalRenderer {
         var pad: Float = 0
     }
 
-    // Cached Contours state
+    // Cached Contours state (GPU-private, never mutates WorkspaceState)
     private var lastContoursRenderTime: Double = -10.0
     private var lastContoursLightMode: Float = -1.0
     private var lastContoursSize: (Int, Int) = (0, 0)
 
     // Real compositor presentation timestamp tracking
     private var lastPresentedHostTime: CFTimeInterval = 0
-
-    // Settled terminal grid size tracking so PTY resize happens cleanly without churn
-    private var lastTerminalGridSize: (cols: Int, rows: Int) = (0, 0)
-
-    public var currentTerminalGridSize: (cols: Int, rows: Int) {
-        (lastTerminalGridSize.cols > 0 && lastTerminalGridSize.rows > 0) ? lastTerminalGridSize : (100, 28)
-    }
 
     public init(
         device: MTLDevice,
@@ -205,7 +200,196 @@ public final class MetalRenderer {
         lastContoursSize = (0, 0)
     }
 
-    // MARK: - Main Frame Render Entrypoint
+    // MARK: - Phase 1: Pure CPU Scene Preparation (`Store -> SceneBuilder -> RenderScene`)
+
+    /// Builds the complete immutable `RenderScene` and populates `ctx` draw lists.
+    /// Strictly ZERO mutations to `state`, ZERO OSR/PTY resize side effects.
+    @discardableResult
+    public func prepareScene(
+        state: WorkspaceState,
+        windowW: Float,
+        windowH: Float,
+        scale: Float,
+        useNativeOverlayComposer: Bool = false
+    ) -> RenderScene {
+        // Proactively reset glyph atlas BEFORE frame geometry if nearly full (>80%)
+        atlas.resetIfNearlyFull()
+
+        ctx.clearFrameLists()
+        let atlasResetBefore = atlas.resetCount
+
+        var scene = SceneBuilder.build(
+            ctx: ctx,
+            state: state,
+            chatVirtualizer: chatVirtualizer,
+            commandPalette: commandPalette,
+            webProvider: webProvider,
+            terminalProvider: terminalProvider,
+            imageCache: imageCache,
+            isRemoteTerminalConnected: isRemoteTerminalConnected,
+            remoteTerminalStatusLabel: remoteTerminalStatusLabel,
+            windowW: windowW,
+            windowH: windowH,
+            scale: scale,
+            useNativeOverlayComposer: useNativeOverlayComposer,
+            onRequestSessionImage: onRequestSessionImage
+        )
+
+        // If an emergency mid-frame atlas reset occurred, rebuild geometry ONCE on the fresh atlas
+        if atlas.resetCount != atlasResetBefore {
+            ctx.clearFrameLists()
+            scene = SceneBuilder.build(
+                ctx: ctx,
+                state: state,
+                chatVirtualizer: chatVirtualizer,
+                commandPalette: commandPalette,
+                webProvider: webProvider,
+                terminalProvider: terminalProvider,
+                imageCache: imageCache,
+                isRemoteTerminalConnected: isRemoteTerminalConnected,
+                remoteTerminalStatusLabel: remoteTerminalStatusLabel,
+                windowW: windowW,
+                windowH: windowH,
+                scale: scale,
+                useNativeOverlayComposer: useNativeOverlayComposer,
+                onRequestSessionImage: onRequestSessionImage
+            )
+        }
+
+        self.lastScene = scene
+        self.lastCommandPaletteRectPt = scene.commandPaletteRectPt
+        self.lastSettingsSheetRectPt = scene.settingsSheetRectPt
+        return scene
+    }
+
+    // MARK: - Phase 2: Strictly Read-Only GPU Command Encoding
+
+    /// Encodes the prepared `RenderScene` into `drawable`.
+    /// Strictly read-only: ZERO writes back to `state`, ZERO resize callbacks fired mid-encode.
+    @discardableResult
+    public func encode(
+        scene: RenderScene,
+        state: WorkspaceState,
+        drawable: CAMetalDrawable,
+        captureToPNGPath: String? = nil
+    ) -> Bool {
+        let pxW = max(4, drawable.texture.width)
+        let pxH = max(4, drawable.texture.height)
+        let wantCapture = captureToPNGPath != nil
+        ensureTargets(width: pxW, height: pxH, needCapture: wantCapture)
+
+        guard inflightSemaphore.wait(timeout: .now() + .milliseconds(16)) == .success else {
+            return false
+        }
+
+        guard let cmdBuf = commandQueue.makeCommandBuffer(),
+              let blurQuarter = blurQuarter else {
+            inflightSemaphore.signal()
+            return false
+        }
+
+        let targetTex: MTLTexture = (wantCapture ? captureTex : nil) ?? drawable.texture
+
+        encodeAllPasses(
+            cmdBuf: cmdBuf,
+            scene: scene,
+            pxW: pxW,
+            pxH: pxH,
+            blurQuarter: blurQuarter,
+            primaryDstTex: targetTex,
+            secondaryPresentTex: wantCapture ? drawable.texture : nil,
+            forceContoursRefresh: wantCapture
+        )
+
+        let presentedCb = self.onFramePresented
+        drawable.addPresentedHandler { [weak self] presentedDrawable in
+            let t = presentedDrawable.presentedTime
+            guard t > 0 else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let prev = self.lastPresentedHostTime
+                self.lastPresentedHostTime = t
+                if prev > 0 && t > prev {
+                    presentedCb?((t - prev) * 1000.0)
+                }
+            }
+        }
+
+        cmdBuf.present(drawable)
+
+        let sem = inflightSemaphore
+        let gpuCb = self.onGpuCompleted
+        cmdBuf.addCompletedHandler { cb in
+            let gpuMs = (cb.gpuEndTime > cb.gpuStartTime) ? (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 : 0.0
+            if let gpuCb {
+                DispatchQueue.main.async {
+                    gpuCb(gpuMs)
+                }
+            }
+            sem.signal()
+        }
+
+        cmdBuf.commit()
+
+        if let outPath = captureToPNGPath, let cap = captureTex {
+            cmdBuf.waitUntilCompleted()
+            saveBGRA8TextureToPNG(texture: cap, path: outPath)
+        }
+
+        return true
+    }
+
+    /// Encodes the prepared `RenderScene` strictly offscreen (for captures, demo recording, or headless tests).
+    /// Strictly read-only: ZERO writes back to `state`.
+    @discardableResult
+    public func encodeOffscreen(
+        scene: RenderScene,
+        state: WorkspaceState,
+        widthPx: Int? = nil,
+        heightPx: Int? = nil,
+        captureToPNGPath: String? = nil
+    ) -> MTLTexture? {
+        let pxW = max(4, widthPx ?? scene.windowSizePx.width)
+        let pxH = max(4, heightPx ?? scene.windowSizePx.height)
+        ensureTargets(width: pxW, height: pxH, needCapture: true)
+
+        guard inflightSemaphore.wait(timeout: .now() + .milliseconds(32)) == .success else {
+            return nil
+        }
+
+        guard let cmdBuf = commandQueue.makeCommandBuffer(),
+              let blurQuarter = blurQuarter,
+              let dstTex = captureTex else {
+            inflightSemaphore.signal()
+            return nil
+        }
+
+        encodeAllPasses(
+            cmdBuf: cmdBuf,
+            scene: scene,
+            pxW: pxW,
+            pxH: pxH,
+            blurQuarter: blurQuarter,
+            primaryDstTex: dstTex,
+            secondaryPresentTex: nil,
+            forceContoursRefresh: true
+        )
+
+        let sem = inflightSemaphore
+        cmdBuf.addCompletedHandler { _ in
+            sem.signal()
+        }
+
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        if let outPath = captureToPNGPath {
+            saveBGRA8TextureToPNG(texture: dstTex, path: outPath)
+        }
+        return dstTex
+    }
+
+    // MARK: - Convenience Legacy / Harness Entrypoints (Delegate to prepareScene + encode)
 
     @discardableResult
     public func render(
@@ -216,101 +400,99 @@ public final class MetalRenderer {
         useNativeOverlayComposer: Bool = false,
         captureToPNGPath: String? = nil
     ) -> Bool {
+        renderFrame(
+            to: layer,
+            state: state,
+            sizePt: sizePt,
+            backingScale: backingScale,
+            useNativeOverlayComposer: useNativeOverlayComposer,
+            captureToPNGPath: captureToPNGPath
+        )
+    }
+
+    @discardableResult
+    public func renderFrame(
+        to layer: CAMetalLayer,
+        state: WorkspaceState,
+        sizePt: CGSize,
+        backingScale: CGFloat,
+        useNativeOverlayComposer: Bool = false,
+        captureToPNGPath: String? = nil
+    ) -> Bool {
         let pxW = max(4, Int((sizePt.width * backingScale).rounded()))
         let pxH = max(4, Int((sizePt.height * backingScale).rounded()))
-        let wantCapture = captureToPNGPath != nil
-        ensureTargets(width: pxW, height: pxH, needCapture: wantCapture)
-
         if Int(layer.drawableSize.width) != pxW || Int(layer.drawableSize.height) != pxH {
             layer.drawableSize = CGSize(width: pxW, height: pxH)
         }
 
-        guard inflightSemaphore.wait(timeout: .now() + .milliseconds(16)) == .success else {
-            return false
-        }
-
-        guard let drawable = layer.nextDrawable(),
-              let cmdBuf = commandQueue.makeCommandBuffer(),
-              let blurQuarter = blurQuarter else {
-            inflightSemaphore.signal()
-            return false
-        }
-
-        let targetTex: MTLTexture = (wantCapture ? captureTex : nil) ?? drawable.texture
-
-        // Proactively reset glyph atlas BEFORE frame geometry if nearly full (>80%)
-        atlas.resetIfNearlyFull()
-
-        let clearPerFrameLists = {
-            self.ctx.clearFrameLists()
-            state.hitRegions.removeAll(keepingCapacity: true)
-        }
-
-        clearPerFrameLists()
-
-        // Update web provider status snapshot on state
-        state.osrAvailable = webProvider.isAvailable
-        state.osrFramesReceived = webProvider.frameCount
-        state.osrStatusNote = webProvider.statusNote
-
-        let scale = Float(backingScale)
-        let atlasResetBefore = atlas.resetCount
-        var layoutInfo = buildFrameGeometry(
+        let scene = prepareScene(
             state: state,
-            sizePt: sizePt,
-            scale: scale,
+            windowW: Float(sizePt.width),
+            windowH: Float(sizePt.height),
+            scale: Float(backingScale),
             useNativeOverlayComposer: useNativeOverlayComposer
         )
-        // If an emergency mid-frame atlas reset occurred, rebuild geometry ONCE on the fresh atlas
-        if atlas.resetCount != atlasResetBefore {
-            clearPerFrameLists()
-            layoutInfo = buildFrameGeometry(
-                state: state,
-                sizePt: sizePt,
-                scale: scale,
-                useNativeOverlayComposer: useNativeOverlayComposer
-            )
+        guard let drawable = layer.nextDrawable() else {
+            return false
         }
+        return encode(
+            scene: scene,
+            state: state,
+            drawable: drawable,
+            captureToPNGPath: captureToPNGPath
+        )
+    }
 
-        // Notify host when `.web` slot viewport size settles
-        if let webSlot = layoutInfo.webSlot, webProvider.isRunning && state.expansionSpring.isSettled {
-            onWebViewportSizeChanged?(
-                Int(webSlot.rectPt.width.rounded()),
-                Int(webSlot.rectPt.height.rounded())
-            )
-        }
+    @discardableResult
+    public func renderToTexture(
+        state: WorkspaceState,
+        sizePt: CGSize,
+        backingScale: CGFloat,
+        useNativeOverlayComposer: Bool = false,
+        captureToPNGPath: String? = nil
+    ) -> MTLTexture? {
+        let scene = prepareScene(
+            state: state,
+            windowW: Float(sizePt.width),
+            windowH: Float(sizePt.height),
+            scale: Float(backingScale),
+            useNativeOverlayComposer: useNativeOverlayComposer
+        )
+        return encodeOffscreen(
+            scene: scene,
+            state: state,
+            captureToPNGPath: captureToPNGPath
+        )
+    }
 
+    // MARK: - Internal Multi-Pass GPU Encoding (Pass 0A -> Pass 1/2 -> Pass 3)
+
+    private func encodeAllPasses(
+        cmdBuf: MTLCommandBuffer,
+        scene: RenderScene,
+        pxW: Int,
+        pxH: Int,
+        blurQuarter: MTLTexture,
+        primaryDstTex: MTLTexture,
+        secondaryPresentTex: MTLTexture?,
+        forceContoursRefresh: Bool
+    ) {
         let currentSlot = ringSlot
         ringSlot = (ringSlot + 1) % 3
 
         let batchRanges = uploadLayerBuffers(slot: currentSlot)
-        let glassBandsPx = ctx.mergedGlassBands(pxW: pxW, pxH: pxH)
+        let glassBandsPx = scene.glassBandsPx
+        let scale = scene.scale
+        let expClamped = scene.expansion
+        let lightMode = scene.lightMode
+        let fullyCoveredByOpaqueSlot = scene.fullyCoveredByOpaqueSlot
 
         // === PASS 0A: Cached Quarter-Res Contours Atmosphere ===
-        let expClamped = Float(clamp01(state.expansionSpring.position))
-        let lightMode = Float(state.themeSpring.position)
-
-        let fullyCoveredByOpaqueSlot: Bool = {
-            if let ws = layoutInfo.webSlot, webProvider.latestTexture != nil,
-               ws.rectPx.x <= 0.5 && ws.rectPx.y <= 0.5 &&
-               ws.rectPx.z >= Float(pxW) - 0.5 && ws.rectPx.w >= Float(pxH) - 0.5 &&
-               ws.radiusPx < 0.25 {
-                return true
-            }
-            if let ss = layoutInfo.shaderSlot,
-               ss.rectPx.x <= 0.5 && ss.rectPx.y <= 0.5 &&
-               ss.rectPx.z >= Float(pxW) - 0.5 && ss.rectPx.w >= Float(pxH) - 0.5 &&
-               ss.radiusPx < 0.25 {
-                return true
-            }
-            return false
-        }()
-
         let didContours = !fullyCoveredByOpaqueSlot && contoursHalfTex != nil && (
             (lastContoursSize.0 != contoursHalfTex!.width || lastContoursSize.1 != contoursHalfTex!.height) ||
             abs(lightMode - lastContoursLightMode) > 0.025 ||
-            (state.elapsedTime - lastContoursRenderTime) >= (1.0 / 12.0) ||
-            wantCapture
+            (scene.elapsedTime - lastContoursRenderTime) >= (1.0 / 12.0) ||
+            forceContoursRefresh
         )
         if didContours, let cTex = contoursHalfTex {
             let crp = MTLRenderPassDescriptor()
@@ -320,21 +502,20 @@ public final class MetalRenderer {
             if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: crp) {
                 var contoursU = ContoursUniformsGPU.make(
                     pxW: Float(cTex.width), pxH: Float(cTex.height),
-                    time: Float(state.elapsedTime) * 0.22,
+                    time: Float(scene.elapsedTime) * 0.22,
                     lightMode: lightMode,
-                    pulse: state.livePhase == "working" ? 0.85 : 0.25
+                    pulse: scene.isWorking ? 0.85 : 0.25
                 )
                 enc.setRenderPipelineState(contoursPipeline)
                 enc.setFragmentBytes(&contoursU, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 enc.endEncoding()
             }
-            lastContoursRenderTime = state.elapsedTime
+            lastContoursRenderTime = scene.elapsedTime
             lastContoursLightMode = lightMode
             lastContoursSize = (cTex.width, cTex.height)
 
             // Pre-blur Contours at 12Hz into `contoursBlurTex` via a 6-pass Dual-Kawase pyramid (~28pt / 56px Retina)
-            // matching `web/src/construct/orbitalHud.css` (`backdrop-filter: blur(28px)`) for zero-cost `ContentBlurLayer`!
             if let cBlur = contoursBlurTex, let b8 = blurEighth, let b16 = blurSixteenth, let b32 = blur32nd {
                 func encodeFullKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) {
                     let krp = MTLRenderPassDescriptor()
@@ -390,7 +571,7 @@ public final class MetalRenderer {
                     rectOrigin: SIMD2<Float>(slotGeo.rectPx.x, slotGeo.rectPx.y),
                     rectSize: SIMD2<Float>(slotGeo.rectPx.z, slotGeo.rectPx.w),
                     cornerRadius: slotGeo.radiusPx,
-                    time: Float(state.elapsedTime),
+                    time: Float(scene.elapsedTime),
                     sceneMode: sceneMode,
                     lightMode: lightMode,
                     expansion: expClamped,
@@ -404,7 +585,7 @@ public final class MetalRenderer {
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
             }
 
-            if let ws = layoutInfo.webSlot, ws.opacity > 0.01 {
+            if let ws = scene.webSlotGeo, ws.opacity > 0.01 {
                 if let wTex = self.webProvider.latestTexture {
                     drawArtifactQuad(ws, sceneMode: 4, texture: wTex)
                 } else {
@@ -412,19 +593,14 @@ public final class MetalRenderer {
                 }
             }
 
-            if let ss = layoutInfo.shaderSlot, ss.opacity > 0.01 {
-                let shaderIdx: Float = state.sceneMode.isContinuouslyAnimatedShader ? Float(state.sceneMode.rawValue) : 0.0
-                drawArtifactQuad(ss, sceneMode: shaderIdx, texture: nil)
+            if let ss = scene.shaderSlotGeo, ss.opacity > 0.01 {
+                drawArtifactQuad(ss, sceneMode: scene.shaderSceneIndex, texture: nil)
             }
         }
 
         // === PASS 1 & 2: Scissored Multi-Pass Dual-Kawase Frosted Sky Smoke Blur ===
-        // Renders actual behind-glass content (Contours + Companion Slots + Web IOSurface + Base Chat)
-        // into `blurQuarter`, then runs 4 scissored Dual-Kawase passes (Quarter -> Eighth -> Sixteenth
-        // -> Eighth -> Quarter) for silky ~56px frosted optical smoke with zero doubled-text ghosting!
         var activeBlurTex: MTLTexture = contoursHalfTex ?? fallbackGlassTex
         if !glassBandsPx.isEmpty, let blurEighth = blurEighth, let blurSixteenth = blurSixteenth {
-            // Pass 1A: Capture real behind-glass content into scissored quarter-res target
             let brp = MTLRenderPassDescriptor()
             brp.colorAttachments[0].texture = blurQuarter
             brp.colorAttachments[0].loadAction = .clear
@@ -488,7 +664,6 @@ public final class MetalRenderer {
                 enc.endEncoding()
             }
 
-            // Pass 1B..1E: 4-pass scissored Dual-Kawase pyramid (Quarter -> Eighth -> Sixteenth -> Eighth -> Quarter)
             encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurQuarter, dst: blurEighth, offset: 1.6, padTexels: 14)
             encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurEighth, dst: blurSixteenth, offset: 2.0, padTexels: 6)
             encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurSixteenth, dst: blurEighth, offset: 2.0, padTexels: 8)
@@ -500,7 +675,7 @@ public final class MetalRenderer {
         let baseContentBlurTex = contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex
         encodeUnifiedCompositePass(
             cmdBuf: cmdBuf,
-            dstTex: targetTex,
+            dstTex: primaryDstTex,
             baseBlurTex: baseContentBlurTex,
             overlayBlurTex: activeBlurTex,
             pxW: Float(pxW),
@@ -513,10 +688,10 @@ public final class MetalRenderer {
             encodeBackdrop: encodeBackdropContent
         )
 
-        if wantCapture {
+        if let presentTex = secondaryPresentTex {
             encodeUnifiedCompositePass(
                 cmdBuf: cmdBuf,
-                dstTex: drawable.texture,
+                dstTex: presentTex,
                 baseBlurTex: baseContentBlurTex,
                 overlayBlurTex: activeBlurTex,
                 pxW: Float(pxW),
@@ -529,276 +704,6 @@ public final class MetalRenderer {
                 encodeBackdrop: encodeBackdropContent
             )
         }
-
-        // Real compositor presentation timing
-        let weakState = state
-        drawable.addPresentedHandler { [weak self] presentedDrawable in
-            let t = presentedDrawable.presentedTime
-            guard t > 0 else { return }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let prev = self.lastPresentedHostTime
-                self.lastPresentedHostTime = t
-                if prev > 0 && t > prev {
-                    weakState.recordPresentedInterval((t - prev) * 1000.0)
-                }
-            }
-        }
-
-        cmdBuf.present(drawable)
-
-        let sem = inflightSemaphore
-        cmdBuf.addCompletedHandler { cb in
-            let gpuMs = (cb.gpuEndTime > cb.gpuStartTime) ? (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 : 0.0
-            DispatchQueue.main.async {
-                weakState.lastGpuTimeMs = gpuMs
-                if gpuMs > 0 {
-                    weakState.recentGpuTimesMs.append(gpuMs)
-                    if weakState.recentGpuTimesMs.count > 720 {
-                        weakState.recentGpuTimesMs.removeFirst(weakState.recentGpuTimesMs.count - 720)
-                    }
-                }
-            }
-            sem.signal()
-        }
-
-        cmdBuf.commit()
-
-        if let outPath = captureToPNGPath, let cap = captureTex {
-            cmdBuf.waitUntilCompleted()
-            saveBGRA8TextureToPNG(texture: cap, path: outPath)
-        }
-
-        return true
-    }
-
-    // MARK: - Stateless View Orchestration
-
-    private struct Pass0SlotGeometry {
-        let rectPt: CGRect
-        let rectPx: SIMD4<Float>
-        let radiusPx: Float
-        let opacity: Float
-    }
-
-    private struct FrameLayoutInfo {
-        let webSlot: Pass0SlotGeometry?
-        let shaderSlot: Pass0SlotGeometry?
-    }
-
-    private func buildFrameGeometry(
-        state: WorkspaceState,
-        sizePt: CGSize,
-        scale: Float,
-        useNativeOverlayComposer: Bool
-    ) -> FrameLayoutInfo {
-        let W = Float(sizePt.width)
-        let H = Float(sizePt.height)
-        let light = Float(clamp01(state.themeSpring.position))
-        let expRaw = Float(state.expansionSpring.position)
-        let expClamped = Float(clamp01(state.expansionSpring.position))
-
-        ctx.beginFrame(scale: scale, light: light)
-
-        let slots: [CompanionSlotKind] = state.companionSlots.isEmpty ? [.surface] : Array(state.companionSlots.prefix(2))
-        let slotCount = slots.count
-        let fsIdx = max(0, min(state.activeFullscreenSlotIndex, slotCount - 1))
-
-        // Responsive FlexLayout honoring interactive column splitter widths (`sidebarWidthPt` & `chatSplitRatio`)
-        let sidebarW = max(168, min(state.sidebarWidthPt, W * 0.28))
-        let remainingW = max(520, W - sidebarW)
-        let ratio = max(0.26, min(0.62, state.chatSplitRatio))
-        let chatTargetW = max(290, min(remainingW - (slotCount == 1 ? 260 : 480), remainingW * ratio))
-
-        var companionBoxes: [LayoutBox] = []
-        companionBoxes.reserveCapacity(slotCount)
-        for i in 0..<slotCount {
-            companionBoxes.append(LayoutBox(id: "slot-\(i)", minWidth: 230, flexGrow: 1.0, flexShrink: 1.0))
-        }
-
-        let rootBox = LayoutBox(
-            id: "root",
-            axis: .horizontal,
-            gap: 0,
-            align: .stretch,
-            children: [
-                LayoutBox(id: "sidebar", width: sidebarW, minWidth: 168, flexGrow: 0, flexShrink: 0),
-                LayoutBox(
-                    id: "chat",
-                    width: chatTargetW,
-                    minWidth: 290,
-                    maxWidth: max(320, remainingW - 260),
-                    flexGrow: 0,
-                    flexShrink: 1.0
-                ),
-                LayoutBox(
-                    id: "companions",
-                    axis: .horizontal,
-                    gap: 12,
-                    padding: EdgeInsets(top: 46, right: 14, bottom: 14, left: 10),
-                    align: .stretch,
-                    minWidth: 250,
-                    flexGrow: 1.0,
-                    flexShrink: 1.0,
-                    children: companionBoxes
-                )
-            ]
-        )
-        let resolved = FlexLayout.compute(rootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
-        let sidebarRect = resolved.rect(for: "sidebar") ?? CGRect(x: 0, y: 0, width: CGFloat(sidebarW), height: CGFloat(H))
-        let chatRect = resolved.rect(for: "chat") ?? CGRect(x: CGFloat(sidebarW), y: 0, width: 380, height: CGFloat(H))
-
-        let splitChromeAlpha = 1.0 - smoothstep(0.04, 0.48, expClamped)
-        let splitChatAlpha = 1.0 - smoothstep(0.08, 0.56, expClamped)
-
-        // Compute morphed rects for each companion slot
-        var slotRectsPt: [CGRect] = []
-        slotRectsPt.reserveCapacity(slotCount)
-        let fullWindowRect = CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H))
-        for i in 0..<slotCount {
-            let baseSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: chatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
-            if i == fsIdx {
-                let morphed = lerpRect(baseSlotRect, fullWindowRect, t: CGFloat(expRaw))
-                slotRectsPt.append(CGRect(
-                    x: max(0, morphed.origin.x),
-                    y: max(0, morphed.origin.y),
-                    width: min(CGFloat(W), max(120, morphed.width)),
-                    height: min(CGFloat(H), max(120, morphed.height))
-                ))
-            } else {
-                slotRectsPt.append(baseSlotRect)
-            }
-        }
-        state.currentSlotRectsPt = slotRectsPt
-        state.currentArtifactRectPt = slotRectsPt[fsIdx]
-
-        let fsRadiusPt = max(0, 14.0 * (1.0 - smoothstep(0.0, 0.96, expClamped)))
-        var webSlotGeo: Pass0SlotGeometry? = nil
-        var shaderSlotGeo: Pass0SlotGeometry? = nil
-        var diffSlotClipPx: SIMD4<Float> = .zero
-
-        // 0. Companion Slots (Pass 0B: Diffs / Terminal / Surface / Web / Shader)
-        ctx.activeLayer = .nativeArtifact
-        var drawOrder: [Int] = []
-        for i in 0..<slotCount where i != fsIdx { drawOrder.append(i) }
-        drawOrder.append(fsIdx)
-
-        for idx in drawOrder {
-            let kind = slots[idx]
-            let rectPt = slotRectsPt[idx]
-            let isFS = (idx == fsIdx)
-            let slotAlpha: Float = isFS ? 1.0 : splitChromeAlpha
-            if slotAlpha <= 0.01 { continue }
-
-            let slotRadiusPt: Float = isFS ? fsRadiusPt : 14.0
-            let slotRectPx = SIMD4<Float>(Float(rectPt.minX) * scale, Float(rectPt.minY) * scale, Float(rectPt.width) * scale, Float(rectPt.height) * scale)
-
-            state.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusSlot(idx)))
-            if isFS { state.hitRegions.append(HitRegion(rectPt: rectPt, action: .artifactArea)) }
-
-            switch kind {
-            case .diffs:
-                diffSlotClipPx = slotRectPx
-                DiffsView.render(ctx: ctx, state: state, rectPt: rectPt, isFullscreenSlot: isFS, expClamped: expClamped, alpha: slotAlpha)
-            case .terminal:
-                TerminalView.render(
-                    ctx: ctx, state: state, terminalProvider: terminalProvider,
-                    isRemoteConnected: isRemoteTerminalConnected, remoteStatusLabel: remoteTerminalStatusLabel,
-                    lastGridSize: &lastTerminalGridSize, onTerminalResize: onTerminalResize,
-                    rectPt: rectPt, radiusPt: slotRadiusPt, alpha: slotAlpha
-                )
-            case .surface:
-                NativeSurfaceView.render(ctx: ctx, state: state, rectPt: rectPt, isFullscreenSlot: isFS, expClamped: expClamped, alpha: slotAlpha)
-            case .web:
-                webSlotGeo = Pass0SlotGeometry(rectPt: rectPt, rectPx: slotRectPx, radiusPx: slotRadiusPt * scale, opacity: slotAlpha)
-            case .shader:
-                shaderSlotGeo = Pass0SlotGeometry(rectPt: rectPt, rectPx: slotRectPx, radiusPx: slotRadiusPt * scale, opacity: slotAlpha)
-            }
-        }
-
-        // 1. Sidebar & 2. Split Chat Thread (`.base`)
-        SidebarView.render(ctx: ctx, state: state, sidebarRect: sidebarRect, windowH: H, expClamped: expClamped, splitChromeAlpha: splitChromeAlpha)
-
-        let composerH = Float(max(44, min(116, state.composerHeightPt)))
-        let chatClipPx = ChatView.render(
-            ctx: ctx, state: state, virtualizer: chatVirtualizer, chatRect: chatRect,
-            windowW: W, windowH: H, composerH: composerH, expClamped: expClamped, splitChatAlpha: splitChatAlpha,
-            imageCache: imageCache, onRequestSessionImage: onRequestSessionImage
-        )
-        ctx.renderSelectionAndSearchHighlights(chatClipPx: chatClipPx, diffSlotClipPx: diffSlotClipPx, splitChatAlpha: splitChatAlpha)
-
-        // 3. Morphing Composer Anchor Rect
-        let splitCompRect = CGRect(x: chatRect.minX + 16, y: CGFloat(H - composerH - 18), width: chatRect.width - 32, height: CGFloat(composerH))
-        let skyCapsuleW: CGFloat = min(520, CGFloat(W) - 48)
-        let skyCompRect = CGRect(x: (CGFloat(W) - skyCapsuleW) * 0.5, y: CGFloat(H - composerH - 24), width: skyCapsuleW, height: CGFloat(composerH))
-        let capsuleRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expRaw))
-        state.currentCapsuleRectPt = capsuleRect
-
-        // 4. Approval Card & Wallet Turn Deck (`.skyBack` / `.skyFront`)
-        var approvalTopY = Float(capsuleRect.minY) - (state.pendingAttachments.isEmpty ? 0 : 36)
-        if let pendingReq = state.pendingRequests.first {
-            approvalTopY = ApprovalCardView.render(ctx: ctx, req: pendingReq, state: state, capsuleRect: capsuleRect, windowW: W)
-        }
-        SkyOverlayView.renderTurnDeck(ctx: ctx, state: state, capsuleRect: capsuleRect, approvalTopY: approvalTopY, expClamped: expClamped)
-
-        // 5. Top Chrome, Stage Bar, Port/Shader Pills, Search Bar, Morphing Sky Capsule & HUD (`.skyTop`)
-        SkyOverlayView.renderTopChromeAndCapsule(
-            ctx: ctx, state: state, slots: slots, fsIdx: fsIdx,
-            webSlotRectPt: webSlotGeo?.rectPt, webSlotOpacity: webSlotGeo?.opacity ?? 0,
-            shaderSlotRectPt: shaderSlotGeo?.rectPt, shaderSlotOpacity: shaderSlotGeo?.opacity ?? 0,
-            webProvider: webProvider, chatRect: chatRect, capsuleRect: capsuleRect,
-            windowW: W, expClamped: expClamped, splitChatAlpha: splitChatAlpha,
-            useNativeOverlayComposer: useNativeOverlayComposer,
-            imageCache: imageCache
-        )
-
-        // 5H. Liquid Glass `⌘K` Command Palette, `⌘,` Settings Sheet, or Modal Sheets (`⌘N` / `⌘P`)
-        if state.newSessionSheet.isOpen {
-            lastCommandPaletteRectPt = .zero
-            lastSettingsSheetRectPt = .zero
-            let hostLabel = state.hostURL.host ?? "localhost"
-            let result = ModalSheetsView.renderNewSessionSheet(
-                ctx: ctx,
-                sheet: state.newSessionSheet,
-                hostLabel: hostLabel,
-                elapsedTime: state.elapsedTime,
-                windowW: W,
-                windowH: H
-            )
-            for hit in result.hitRegions {
-                state.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action)))
-            }
-            state.modalPromptRectPt = result.promptFieldRectPt
-        } else if state.pairHostSheet.isOpen {
-            lastCommandPaletteRectPt = .zero
-            lastSettingsSheetRectPt = .zero
-            let result = ModalSheetsView.renderPairHostSheet(
-                ctx: ctx,
-                sheet: state.pairHostSheet,
-                hostURLString: state.hostURL.absoluteString,
-                elapsedTime: state.elapsedTime,
-                windowW: W,
-                windowH: H
-            )
-            for hit in result.hitRegions {
-                state.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action)))
-            }
-            state.modalPromptRectPt = result.promptFieldRectPt
-        } else if commandPalette.isOpen {
-            state.modalPromptRectPt = nil
-            lastCommandPaletteRectPt = CommandPaletteView.renderPalette(ctx: ctx, palette: commandPalette, state: state, windowW: W, windowH: H)
-            lastSettingsSheetRectPt = .zero
-        } else if state.settingsOpen {
-            state.modalPromptRectPt = nil
-            lastCommandPaletteRectPt = .zero
-            lastSettingsSheetRectPt = CommandPaletteView.renderSettingsSheet(ctx: ctx, state: state, webProvider: webProvider, windowW: W, windowH: H)
-        } else {
-            state.modalPromptRectPt = nil
-            lastCommandPaletteRectPt = .zero
-            lastSettingsSheetRectPt = .zero
-        }
-
-        return FrameLayoutInfo(webSlot: webSlotGeo, shaderSlot: shaderSlotGeo)
     }
 
     // MARK: - Triple-Buffered GPU Ring Upload & Encoding

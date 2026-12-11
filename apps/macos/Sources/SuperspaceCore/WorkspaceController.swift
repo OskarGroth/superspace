@@ -1,0 +1,597 @@
+import Foundation
+import CoreGraphics
+
+/// Platform hooks implemented by the native host shell (`MetalWorkspaceView` on macOS).
+/// Strictly AppKit-free so `WorkspaceController` stays 100% testable and portable across Apple platforms.
+public protocol WorkspaceHostDelegate: AnyObject {
+    func focusComposer()
+    func blurComposer()
+    func copyToClipboard(_ text: String)
+    func openExternalURL(_ url: URL)
+    func toggleVoiceRecording()
+    func syncOSRLifecycle()
+    func shutdownOSR()
+    func selectPreviewURL(_ url: URL)
+    func notifyWebSlotResized(_ size: CGSize)
+    func notifyTerminalGridResized(cols: Int, rows: Int)
+    func resetTerminalSession()
+    func openPairingSheet()
+    func openNewSessionSheet()
+
+    // Optional platform helpers with safe defaults
+    func submitComposer()
+    func syncWebContent()
+    func syncTerminalLifecycle()
+    func startResizeDivider(_ divider: String)
+    func removePendingAttachment(id: String)
+    func handleModalSheetAction(_ action: ModalSheetHitAction)
+    func makeWorkspaceFirstResponder()
+    func chatViewportHeightPt() -> Float
+}
+
+public extension WorkspaceHostDelegate {
+    func submitComposer() {}
+    func syncWebContent() {}
+    func syncTerminalLifecycle() {}
+    func startResizeDivider(_ divider: String) {}
+    func removePendingAttachment(id: String) {}
+    func handleModalSheetAction(_ action: ModalSheetHitAction) {}
+    func makeWorkspaceFirstResponder() {}
+    func chatViewportHeightPt() -> Float { 0 }
+}
+
+/// Single canonical action & focus coordinator for the Superspace native workspace.
+/// Owns mutually exclusive `FocusTarget` transitions, safe permission-mode cycling,
+/// session-switch terminal reset, outbox retry, and unified `HitAction` / `PaletteCommandID` dispatch.
+public final class WorkspaceController {
+    /// Strict safe permission mode cycle order — NEVER cycles into `"super"` / `"bypassPermissions"`.
+    public static let safePermissionModes: [String] = ["default", "acceptEdits", "auto", "plan"]
+
+    public let state: WorkspaceState
+    public let client: SuperspaceClient?
+    public let selection: NativeTextSelectionController
+    public let commandPalette: CommandPaletteController
+    public let chatVirtualizer: ChatVirtualizer?
+    public weak var hostDelegate: WorkspaceHostDelegate?
+
+    private var lastNotifiedTerminalGrid: (cols: Int, rows: Int) = (0, 0)
+    private var lastChatViewportHeightPt: Float = 0
+
+    public var currentTerminalGridSize: (cols: Int, rows: Int) {
+        (lastNotifiedTerminalGrid.cols > 0 && lastNotifiedTerminalGrid.rows > 0)
+            ? lastNotifiedTerminalGrid
+            : (100, 28)
+    }
+
+    public init(
+        state: WorkspaceState,
+        client: SuperspaceClient? = nil,
+        selection: NativeTextSelectionController = NativeTextSelectionController(),
+        commandPalette: CommandPaletteController = CommandPaletteController(),
+        chatVirtualizer: ChatVirtualizer? = nil,
+        hostDelegate: WorkspaceHostDelegate? = nil
+    ) {
+        self.state = state
+        self.client = client
+        self.selection = selection
+        self.commandPalette = commandPalette
+        self.chatVirtualizer = chatVirtualizer
+        self.hostDelegate = hostDelegate
+    }
+
+    // MARK: - Active Session Helper
+
+    private var activeSessionId: String? {
+        state.activeSessionId ?? state.sessions.first?.id
+    }
+
+    // MARK: - Centralized Mutually Exclusive Focus Transitions
+
+    public func setFocus(_ target: FocusTarget) {
+        let previous = state.focusTarget
+
+        // Close competing modal/overlay states when focus moves away
+        if target != .commandPalette && commandPalette.isOpen {
+            commandPalette.close()
+        }
+        if target != .settings && state.settingsOpen {
+            state.settingsOpen = false
+        }
+        if target != .newSessionSheet && state.newSessionSheet.isOpen {
+            state.newSessionSheet.isOpen = false
+        }
+        if target != .pairHostSheet && state.pairHostSheet.isOpen {
+            state.pairHostSheet.isOpen = false
+        }
+        if target != .findBar && selection.searchOpen {
+            clearFindBarState()
+        }
+
+        // Update focus target BEFORE calling `blurComposer()` so any AppKit `resignFirstResponder`
+        // callback sees the new target and never overwrites it with `.none`.
+        state.focusTarget = target
+
+        if previous == .composer && target != .composer {
+            hostDelegate?.blurComposer()
+        }
+
+        switch target {
+        case .composer:
+            selection.clearSelection()
+            hostDelegate?.focusComposer()
+        case .terminal:
+            selection.clearSelection()
+            if let tIdx = state.companionSlots.firstIndex(of: .terminal) {
+                state.activeFullscreenSlotIndex = tIdx
+            }
+            hostDelegate?.syncTerminalLifecycle()
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .webPreview:
+            selection.clearSelection()
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .commandPalette, .findBar, .newSessionSheet, .pairHostSheet, .settings:
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .none:
+            break
+        }
+
+        state.markDirty()
+    }
+
+    // MARK: - Safe Permission Mode Cycling
+
+    public static func nextSafePermissionMode(after current: String) -> String {
+        let order = safePermissionModes
+        let nextIdx = ((order.firstIndex(of: current) ?? -1) + 1) % order.count
+        return order[nextIdx]
+    }
+
+    // MARK: - Scene Layout Side-Effect Dispatch (Outside GPU Encode)
+
+    /// Dispatches settled OSR viewport and PTY grid resize notifications strictly AFTER `prepareScene`
+    /// and OUTSIDE `MetalRenderer.encode(...)`.
+    public func notifySceneLayoutIfNeeded(
+        _ scene: RenderScene,
+        osrRunning: Bool,
+        terminalActive: Bool
+    ) {
+        let chatH = Float(scene.chatColumnRectPt.height)
+        if chatH > 80 {
+            lastChatViewportHeightPt = max(80, chatH - Float(state.composerHeightPt) - 88)
+        }
+        if let webSize = scene.webSlotSizePt, osrRunning {
+            hostDelegate?.notifyWebSlotResized(webSize)
+        }
+        if let grid = scene.terminalGridSize, terminalActive,
+           (grid.cols != lastNotifiedTerminalGrid.cols || grid.rows != lastNotifiedTerminalGrid.rows) {
+            lastNotifiedTerminalGrid = grid
+            hostDelegate?.notifyTerminalGridResized(cols: grid.cols, rows: grid.rows)
+        }
+    }
+
+    // MARK: - Find-in-Thread Helpers
+
+    public func toggleFindBar() {
+        if selection.searchOpen {
+            setFocus(.none)
+        } else {
+            selection.searchOpen = true
+            setFocus(.findBar)
+            if !selection.searchQuery.isEmpty {
+                selection.searchDocument(query: selection.searchQuery, entries: state.entries)
+                revealActiveFindMatch()
+            }
+        }
+    }
+
+    public func updateFindQuery(_ query: String) {
+        selection.searchQuery = query
+        if query.isEmpty {
+            selection.searchMatches.removeAll(keepingCapacity: true)
+            selection.documentSearchMatches.removeAll(keepingCapacity: true)
+            selection.activeSearchMatchIndex = 0
+            selection.activeDocumentSearchMatchIndex = 0
+        } else {
+            selection.searchDocument(query: query, entries: state.entries)
+            revealActiveFindMatch()
+        }
+        state.markDirty()
+    }
+
+    public func nextFindMatch() {
+        stepFindMatch(delta: 1)
+    }
+
+    public func prevFindMatch() {
+        stepFindMatch(delta: -1)
+    }
+
+    public func stepFindMatch(delta: Int) {
+        if delta < 0 {
+            selection.prevSearchMatch()
+            selection.prevDocumentSearchMatch()
+        } else {
+            selection.nextSearchMatch()
+            selection.nextDocumentSearchMatch()
+        }
+        revealActiveFindMatch()
+        state.markDirty()
+    }
+
+    /// Animates `state.scrollSpring` so the active full-document `⌘F` match scrolls smoothly into view.
+    public func revealActiveFindMatch(viewportHeight: Float? = nil) {
+        guard let match = selection.activeDocumentSearchMatch,
+              let virtualizer = chatVirtualizer else {
+            return
+        }
+        let resolvedViewportH: Float = {
+            if let vp = viewportHeight, vp > 0 { return vp }
+            if let hostVP = hostDelegate?.chatViewportHeightPt(), hostVP > 0 { return hostVP }
+            if lastChatViewportHeightPt > 0 { return lastChatViewportHeightPt }
+            return 520
+        }()
+        if let targetOffset = virtualizer.scrollOffsetToReveal(
+            entryId: match.entryId,
+            viewportHeight: resolvedViewportH,
+            blockIndex: match.blockIndex,
+            withinBlockFraction: match.withinBlockFraction
+        ) {
+            state.scrollSpring.animate(to: Double(targetOffset))
+            state.markDirty()
+        }
+    }
+
+    private func clearFindBarState() {
+        selection.searchOpen = false
+        selection.searchQuery = ""
+        selection.searchMatches = []
+        selection.documentSearchMatches = []
+        selection.activeSearchMatchIndex = 0
+        selection.activeDocumentSearchMatchIndex = 0
+    }
+
+    // MARK: - Command Palette & Settings Sheet Helpers
+
+    public func toggleCommandPalette() {
+        if commandPalette.isOpen {
+            setFocus(.none)
+        } else {
+            setFocus(.commandPalette)
+            commandPalette.open(state: state)
+            state.markDirty()
+        }
+    }
+
+    public func toggleSettingsSheet() {
+        if state.settingsOpen {
+            setFocus(.none)
+        } else {
+            setFocus(.settings)
+            state.settingsOpen = true
+            state.markDirty()
+        }
+    }
+
+    public func openNewSessionSheet() {
+        setFocus(.newSessionSheet)
+        state.newSessionSheet.reset(folders: state.startOptions.folders, activeCwd: state.activeSessionCwd)
+        state.newSessionSheet.isOpen = true
+        client?.fetchStartOptions()
+        hostDelegate?.openNewSessionSheet()
+        state.markDirty()
+    }
+
+    public func openPairHostSheet() {
+        setFocus(.pairHostSheet)
+        state.pairHostSheet.reset()
+        state.pairHostSheet.isOpen = true
+        hostDelegate?.openPairingSheet()
+        state.markDirty()
+    }
+
+    public func retryOutbox() {
+        guard let sid = activeSessionId, !sid.isEmpty else { return }
+        client?.retryOutbox(sessionId: sid)
+        state.markDirty()
+    }
+
+    // MARK: - Canonical HitAction Dispatcher
+
+    public func handle(action: HitAction) {
+        switch action {
+        case .selectSession(let sid):
+            setFocus(.none)
+            selection.clearSelection()
+            if let client {
+                client.selectSession(sid)
+            } else {
+                state.activeSessionId = sid
+                if let matched = state.sessions.first(where: { $0.id == sid }), !matched.cwd.isEmpty {
+                    state.activeSessionCwd = matched.cwd
+                }
+            }
+            hostDelegate?.resetTerminalSession()
+            state.markDirty()
+
+        case .selectArtifact(let aid):
+            setFocus(.none)
+            state.selectArtifact(aid)
+            hostDelegate?.syncOSRLifecycle()
+
+        case .focusComposer:
+            setFocus(.composer)
+
+        case .selectScene(let mode):
+            setFocus(.none)
+            state.selectScene(mode)
+            hostDelegate?.syncOSRLifecycle()
+
+        case .toggleFullscreen:
+            state.toggleFullscreen()
+
+        case .toggleTheme:
+            state.toggleTheme()
+            if state.hasWebSlotOpen {
+                hostDelegate?.syncWebContent()
+            }
+
+        case .toggleDeckFan:
+            state.toggleDeckFan()
+
+        case .toggleSkyCards:
+            state.toggleSkyCards()
+
+        case .promptPairing:
+            openPairHostSheet()
+
+        case .sendPrompt:
+            hostDelegate?.submitComposer()
+
+        case .toggleSlot(let kind):
+            if state.focusTarget == .composer {
+                setFocus(.none)
+            }
+            state.toggleCompanionSlot(kind)
+            if kind == .diffs, let sid = activeSessionId {
+                client?.fetchChanges(sessionId: sid)
+            }
+            hostDelegate?.syncOSRLifecycle()
+            hostDelegate?.syncTerminalLifecycle()
+
+        case .approveRequest(let reqId, let remember, let mode, let revision, let ended):
+            let isEnded = ended || (state.pendingRequests.first(where: { $0.requestId == reqId })?.ended ?? false)
+            guard !isEnded else {
+                state.composerStatusNote = "Request ended — can only dismiss"
+                state.composerStatusExpiry = state.elapsedTime + 3.0
+                state.markDirty()
+                return
+            }
+            guard let sid = activeSessionId else { return }
+            client?.answerRequest(
+                sessionId: sid,
+                requestId: reqId,
+                behavior: "allow",
+                remember: remember,
+                mode: mode,
+                expectedRevision: revision,
+                ended: ended
+            )
+
+        case .denyRequest(let reqId, let cancel, let revision, let ended):
+            guard let sid = activeSessionId else { return }
+            client?.answerRequest(
+                sessionId: sid,
+                requestId: reqId,
+                behavior: "deny",
+                cancel: cancel,
+                expectedRevision: revision,
+                ended: ended
+            )
+
+        case .selectQuestionOption(let reqId, let question, let option):
+            if state.pendingRequests.first(where: { $0.requestId == reqId })?.ended == true {
+                return
+            }
+            state.selectQuestionOption(requestId: reqId, question: question, option: option)
+
+        case .submitQuestionAnswers(let reqId, let revision, let ended):
+            let isEnded = ended || (state.pendingRequests.first(where: { $0.requestId == reqId })?.ended ?? false)
+            guard !isEnded else {
+                state.composerStatusNote = "Request ended — can only dismiss"
+                state.composerStatusExpiry = state.elapsedTime + 3.0
+                state.markDirty()
+                return
+            }
+            guard let sid = activeSessionId else { return }
+            let answers = state.questionDraftAnswers[reqId] ?? [:]
+            client?.answerRequest(
+                sessionId: sid,
+                requestId: reqId,
+                behavior: "answer",
+                answers: answers,
+                expectedRevision: revision,
+                ended: ended
+            )
+
+        case .selectDiffFile(let path):
+            state.selectedDiffFilePath = path
+            state.diffScrollSpring.snap(to: 0)
+            state.diffScrollY = 0
+            if let sid = activeSessionId,
+               let file = state.sessionChanges?.files.first(where: { $0.path == path }),
+               file.hunks.isEmpty && !file.binary {
+                client?.fetchChanges(sessionId: sid, file: path)
+            }
+            state.markDirty()
+
+        case .refreshDiffs:
+            if let sid = activeSessionId {
+                client?.fetchChanges(sessionId: sid)
+            }
+
+        case .cyclePermissionMode:
+            let nextMode = Self.nextSafePermissionMode(after: state.activePermissionMode)
+            if let client, let sid = activeSessionId {
+                client.setPermissionMode(sessionId: sid, mode: nextMode)
+            } else {
+                state.activePermissionMode = nextMode
+                state.composerStatusNote = "Mode: \(permissionModeLabel(nextMode))"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+                state.markDirty()
+            }
+
+        case .interruptTurn:
+            if let sid = activeSessionId {
+                client?.interruptSession(sessionId: sid)
+            }
+
+        case .promptNewSession:
+            openNewSessionSheet()
+
+        case .archiveActiveSession:
+            if let sid = activeSessionId {
+                client?.archiveSession(sessionId: sid)
+            }
+
+        case .activatePreviewPort(let port):
+            if let client {
+                client.activatePreview(port: port)
+            } else if let url = URL(string: "http://localhost:\(port)") {
+                hostDelegate?.selectPreviewURL(url)
+            }
+
+        case .triggerSurfaceAction(let action, let label):
+            client?.sendSurfaceIntent(action: action, label: label)
+
+        case .focusTerminal:
+            setFocus(.terminal)
+
+        case .copyText(let str):
+            hostDelegate?.copyToClipboard(str)
+            state.composerStatusNote = "Copied to clipboard"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
+
+        case .openURL(let urlStr):
+            if let url = URL(string: urlStr),
+               let scheme = url.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https") {
+                hostDelegate?.openExternalURL(url)
+            } else {
+                state.composerStatusNote = "Blocked non-HTTP URL"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+                state.markDirty()
+            }
+
+        case .executePaletteItem(let cmd):
+            executePaletteCommand(cmd)
+
+        case .toggleToolExpand(let entryId):
+            if state.expandedToolIds.contains(entryId) {
+                state.expandedToolIds.remove(entryId)
+            } else {
+                state.expandedToolIds.insert(entryId)
+            }
+            state.markDirty()
+
+        case .toggleVoice:
+            hostDelegate?.toggleVoiceRecording()
+
+        case .toggleSettings:
+            toggleSettingsSheet()
+
+        case .closeSettings:
+            if state.settingsOpen {
+                setFocus(.none)
+            }
+
+        case .shutdownOSR:
+            hostDelegate?.shutdownOSR()
+            state.composerStatusNote = "Chromium OSR shut down (0 MB)"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+            state.markDirty()
+
+        case .startResizeDivider(let which):
+            setFocus(.none)
+            state.activeResizeDivider = which
+            hostDelegate?.startResizeDivider(which)
+            state.markDirty()
+
+        case .modalSheetAction(let action):
+            hostDelegate?.handleModalSheetAction(action)
+
+        case .removePendingAttachment(let id):
+            state.pendingAttachments.removeAll { $0.id == id }
+            hostDelegate?.removePendingAttachment(id: id)
+            state.markDirty()
+
+        case .retryOutbox:
+            retryOutbox()
+
+        case .focusSlot(let idx):
+            if idx >= 0 && idx < state.companionSlots.count {
+                state.activeFullscreenSlotIndex = idx
+                state.markDirty()
+            }
+
+        case .artifactArea:
+            break
+        }
+    }
+
+    // MARK: - Canonical Command Palette Dispatcher (Zero Duplication!)
+
+    public func executePaletteCommand(_ id: PaletteCommandID) {
+        if commandPalette.isOpen {
+            commandPalette.close()
+            if state.focusTarget == .commandPalette {
+                state.focusTarget = .none
+            }
+        }
+
+        switch id {
+        case .selectSession(let sid):
+            handle(action: .selectSession(sid))
+        case .selectArtifact(let aid):
+            handle(action: .selectArtifact(aid))
+        case .toggleSlot(let kind):
+            handle(action: .toggleSlot(kind))
+        case .newSession:
+            handle(action: .promptNewSession)
+        case .toggleFullscreen:
+            handle(action: .toggleFullscreen)
+        case .toggleTheme:
+            handle(action: .toggleTheme)
+        case .toggleHud:
+            state.showHud.toggle()
+            state.markDirty()
+        case .openSearch:
+            selection.searchOpen = true
+            setFocus(.findBar)
+            if !selection.searchQuery.isEmpty {
+                selection.searchDocument(query: selection.searchQuery, entries: state.entries)
+                revealActiveFindMatch()
+            }
+        case .promptPairing:
+            handle(action: .promptPairing)
+        case .cyclePermissionMode:
+            handle(action: .cyclePermissionMode)
+        case .interruptTurn:
+            handle(action: .interruptTurn)
+        case .archiveActiveSession:
+            handle(action: .archiveActiveSession)
+        case .refreshDiffs:
+            handle(action: .refreshDiffs)
+        case .activatePreviewPort(let port):
+            handle(action: .activatePreviewPort(port))
+        case .openSettings:
+            if !state.settingsOpen {
+                toggleSettingsSheet()
+            }
+        case .toggleVoice:
+            handle(action: .toggleVoice)
+        case .retryOutbox:
+            handle(action: .retryOutbox)
+        }
+    }
+}

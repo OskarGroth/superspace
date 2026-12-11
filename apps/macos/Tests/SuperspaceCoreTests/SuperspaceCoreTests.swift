@@ -1,0 +1,1085 @@
+import XCTest
+import Foundation
+import CoreGraphics
+import Metal
+import simd
+import SuperspaceCore
+
+final class SuperspaceCoreTests: XCTestCase {
+
+    // MARK: - MarkdownParser & ChatVirtualizer
+
+    func testMarkdownParserPreservesFullFortyLineCodeBlockAndParsesInlineRuns() throws {
+        let codeLines = (1...40).map { "let value\($0) = \($0) * 2" }
+        let markdown = """
+        # Architecture Overview
+
+        Read **important** notes with `inline_code()` and [docs](https://superspace.local/docs).
+
+        ```swift
+        \(codeLines.joined(separator: "\n"))
+        ```
+        """
+
+        let richBlocks = MarkdownParser.parseRich(markdown)
+        XCTAssertEqual(richBlocks.count, 3)
+
+        if case .heading(let level, _, let plainText) = richBlocks[0] {
+            XCTAssertEqual(level, 1)
+            XCTAssertEqual(plainText, "Architecture Overview")
+        } else {
+            XCTFail("Expected heading block at index 0")
+        }
+
+        if case .paragraph(let runs, let plainText) = richBlocks[1] {
+            XCTAssertEqual(plainText, "Read important notes with inline_code() and docs.")
+            XCTAssertTrue(runs.contains(InlineRun(text: "important", kind: .bold)))
+            XCTAssertTrue(runs.contains(InlineRun(text: "inline_code()", kind: .code)))
+            XCTAssertTrue(runs.contains(InlineRun(text: "docs", kind: .link(url: "https://superspace.local/docs"))))
+        } else {
+            XCTFail("Expected paragraph block at index 1")
+        }
+
+        if case .codeBlock(let language, let parsedLines) = richBlocks[2] {
+            XCTAssertEqual(language, "swift")
+            XCTAssertEqual(parsedLines.count, 40)
+            XCTAssertEqual(parsedLines.first, "let value1 = 1 * 2")
+            XCTAssertEqual(parsedLines.last, "let value40 = 40 * 2")
+        } else {
+            XCTFail("Expected codeBlock at index 2")
+        }
+
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to instantiate CoreTextAtlas")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virtualizer = ChatVirtualizer()
+        let entry = ChatEntry(
+            id: "assistant-1",
+            kind: "assistant",
+            text: markdown,
+            toolName: nil,
+            isError: false
+        )
+
+        virtualizer.update(
+            entries: [entry],
+            livePartialText: nil,
+            maxWidthPt: 520,
+            atlas: atlas
+        )
+
+        let codeBlock = virtualizer.blocks.first { block in
+            if case .codeBlock = block.kind { return true }
+            return false
+        }
+        guard let codeBlock,
+              case .codeBlock(let lang, let previewLines, let fullCode, _) = codeBlock.kind else {
+            XCTFail("Expected virtualized codeBlock")
+            return
+        }
+
+        XCTAssertEqual(lang, "swift")
+        XCTAssertEqual(previewLines.count, 40, "All 40 code lines are available for viewport-culled rendering and ⌘F reveal")
+        let fullLines = fullCode.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertEqual(fullLines.count, 40, "fullCode must preserve all 40 lines untruncated")
+        XCTAssertEqual(fullLines.first, "let value1 = 1 * 2")
+        XCTAssertEqual(fullLines.last, "let value40 = 40 * 2")
+    }
+
+    // MARK: - AttachmentValidator
+
+    func testAttachmentValidatorMagicSniffingMimeRulesCapsAndSanitization() {
+        // 1. Magic-byte sniffing for PNG, JPEG, PDF
+        let pngMagic = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        let jpegMagic = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let pdfMagic = Data("%PDF-1.7\n1 0 obj\n".utf8)
+        XCTAssertEqual(AttachmentValidator.sniffMimeType(from: pngMagic), "image/png")
+        XCTAssertEqual(AttachmentValidator.sniffMimeType(from: jpegMagic), "image/jpeg")
+        XCTAssertEqual(AttachmentValidator.sniffMimeType(from: pdfMagic), "application/pdf")
+
+        // 2. `.ts` treated as text/TypeScript, never video/mp2t
+        let tsMime = AttachmentValidator.mimeType(forFilenameExtension: "ts")
+        XCTAssertEqual(tsMime, "application/typescript")
+        XCTAssertNotEqual(tsMime, "video/mp2t")
+
+        let tsResult = AttachmentValidator.validateAndCreate(
+            name: "index.ts",
+            mimeType: nil,
+            data: Data("export const answer: number = 42;\n".utf8),
+            existing: []
+        )
+        switch tsResult {
+        case .success(let attachment):
+            XCTAssertEqual(attachment.mimeType, "application/typescript")
+            XCTAssertFalse(attachment.isImage)
+            XCTAssertEqual(attachment.name, "index.ts")
+        case .failure(let error):
+            XCTFail("Expected .ts file to be accepted as text, got error: \(error)")
+        }
+
+        // 3. 5 MiB image cap
+        var oversizedPng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        oversizedPng.append(Data(repeating: 0xAA, count: AttachmentValidator.maxImageBytes))
+        let imageCapResult = AttachmentValidator.validateAndCreate(
+            name: "huge.png",
+            mimeType: "image/png",
+            data: oversizedPng,
+            existing: []
+        )
+        XCTAssertEqual(
+            imageCapResult,
+            .failure(.imageTooLarge(name: "huge.png", maxBytes: AttachmentValidator.maxImageBytes))
+        )
+
+        // 4. 10-attachment cap
+        let tenExisting = (0..<AttachmentValidator.maxAttachments).map { idx in
+            PendingAttachment(
+                id: "att-\(idx)",
+                name: "file\(idx).txt",
+                mimeType: "text/plain",
+                rawData: Data("ok".utf8),
+                base64Data: "b2s=",
+                byteSize: 2,
+                pixelWidth: 0,
+                pixelHeight: 0,
+                isImage: false
+            )
+        }
+        let countCapResult = AttachmentValidator.validateAndCreate(
+            name: "eleventh.txt",
+            mimeType: "text/plain",
+            data: Data("hi".utf8),
+            existing: tenExisting
+        )
+        XCTAssertEqual(countCapResult, .failure(.tooManyAttachments(max: 10)))
+
+        // 5. 24 MiB total cap
+        let twoLargePDFs = [
+            PendingAttachment(
+                id: "pdf-1",
+                name: "a.pdf",
+                mimeType: "application/pdf",
+                rawData: Data(),
+                base64Data: "",
+                byteSize: 12 * 1024 * 1024,
+                pixelWidth: 0,
+                pixelHeight: 0,
+                isImage: false
+            ),
+            PendingAttachment(
+                id: "pdf-2",
+                name: "b.pdf",
+                mimeType: "application/pdf",
+                rawData: Data(),
+                base64Data: "",
+                byteSize: 12 * 1024 * 1024,
+                pixelWidth: 0,
+                pixelHeight: 0,
+                isImage: false
+            )
+        ]
+        let totalCapResult = AttachmentValidator.validateAndCreate(
+            name: "overflow.txt",
+            mimeType: "text/plain",
+            data: Data("x".utf8),
+            existing: twoLargePDFs
+        )
+        XCTAssertEqual(
+            totalCapResult,
+            .failure(.totalTooLarge(maxBytes: AttachmentValidator.maxTotalBytes))
+        )
+
+        // 6. NUL-byte text rejection
+        let nulData = Data([0x68, 0x65, 0x6C, 0x00, 0x6F])
+        let nulResult = AttachmentValidator.validateAndCreate(
+            name: "corrupt.txt",
+            mimeType: "text/plain",
+            data: nulData,
+            existing: []
+        )
+        XCTAssertEqual(nulResult, .failure(.notTextFile(name: "corrupt.txt")))
+
+        // 7. Filename control-character sanitization & length cap
+        XCTAssertEqual(
+            AttachmentValidator.sanitizeName("  hello\r\n\t\u{0007}world\u{007F}  "),
+            "hello world"
+        )
+        XCTAssertEqual(
+            AttachmentValidator.sanitizeName("\u{0000}\u{001B}\n\t  "),
+            "attachment"
+        )
+        let longName = String(repeating: "a", count: 260) + ".txt"
+        XCTAssertEqual(AttachmentValidator.sanitizeName(longName).utf16.count, 200)
+    }
+
+    // MARK: - TerminalEmulator
+
+    func testTerminalEmulatorSGRColorsCombiningMarksCJKWideCharsAltScreenAndReset() {
+        // 1. Unicode displayWidth helper checks
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "A"), 1)
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "\u{2500}"), 1) // Box drawing ─
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "\u{0301}"), 0) // Combining acute accent (Mn)
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "\u{200D}"), 0) // ZWJ (Cf)
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "\u{FE0F}"), 0) // Variation Selector-16
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "日"), 2)       // CJK Unified Ideograph
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "あ"), 2)       // Hiragana
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "ア"), 2)       // Katakana
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "한"), 2)       // Hangul Syllable
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "\u{FF21}"), 2) // Fullwidth A
+        XCTAssertEqual(TerminalEmulator.displayWidth(of: "\u{1F680}"), 2) // Rocket emoji 🚀
+
+        // 2. ASCII + ANSI 256-color + 24-bit TrueColor SGR
+        let emu = TerminalEmulator(cols: 12, rows: 4, maxScrollback: 50)
+        emu.feed(Data("\u{1B}[38;5;196mR\u{1B}[1;4;38;2;12;34;56;48;2;200;100;50mT\u{1B}[0mN".utf8))
+        let sgrSnap = emu.snapshot()
+        let row0 = sgrSnap.lines[0]
+
+        XCTAssertEqual(row0[0].char, "R")
+        XCTAssertEqual(row0[0].fg.x, 1.0, accuracy: 0.005)
+        XCTAssertEqual(row0[0].fg.y, 0.0, accuracy: 0.005)
+        XCTAssertEqual(row0[0].fg.z, 0.0, accuracy: 0.005)
+
+        XCTAssertEqual(row0[1].char, "T")
+        XCTAssertTrue(row0[1].bold)
+        XCTAssertTrue(row0[1].underline)
+        XCTAssertEqual(row0[1].fg.x, 12.0 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(row0[1].fg.y, 34.0 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(row0[1].fg.z, 56.0 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(row0[1].bg.x, 200.0 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(row0[1].bg.y, 100.0 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(row0[1].bg.z, 50.0 / 255.0, accuracy: 0.005)
+
+        XCTAssertEqual(row0[2].char, "N")
+        XCTAssertFalse(row0[2].bold)
+        XCTAssertFalse(row0[2].underline)
+        XCTAssertEqual(row0[2].fg, TermCell.defaultFg)
+        XCTAssertEqual(row0[2].bg, TermCell.defaultBg)
+
+        // 3. Combining marks attach to previous cell without advancing cursor
+        emu.reset()
+        emu.feed(Data("e\u{0301}x".utf8))
+        let combSnap = emu.snapshot()
+        XCTAssertEqual(combSnap.lines[0][0].char.unicodeScalars.map(\.value), [0x65, 0x0301])
+        XCTAssertEqual(combSnap.lines[0][1].char, "x")
+        XCTAssertEqual(combSnap.cursorCol, 2)
+
+        // 4. CJK double-width chars advance 2 columns with continuation cell & wrap cleanly at last column
+        let wideEmu = TerminalEmulator(cols: 5, rows: 3, maxScrollback: 20)
+        wideEmu.feed(Data("\u{1B}[38;2;10;20;30m日本A".utf8))
+        let wideSnap = wideEmu.snapshot()
+        XCTAssertEqual(wideSnap.lines[0][0].char, "日")
+        XCTAssertFalse(wideSnap.lines[0][0].isContinuation)
+        XCTAssertEqual(wideSnap.lines[0][1].char, "")
+        XCTAssertTrue(wideSnap.lines[0][1].isContinuation)
+        XCTAssertEqual(wideSnap.lines[0][1].fg, wideSnap.lines[0][0].fg)
+        XCTAssertEqual(wideSnap.lines[0][1].bg, wideSnap.lines[0][0].bg)
+        XCTAssertEqual(wideSnap.lines[0][2].char, "本")
+        XCTAssertFalse(wideSnap.lines[0][2].isContinuation)
+        XCTAssertEqual(wideSnap.lines[0][3].char, "")
+        XCTAssertTrue(wideSnap.lines[0][3].isContinuation)
+        XCTAssertEqual(wideSnap.lines[0][4].char, "A")
+        XCTAssertEqual(wideEmu.plainText(startRow: 0, endRow: 0), "日本A")
+
+        // Wide char at last column (col 4 of 5) wraps cleanly to row 1 col 0..1
+        wideEmu.reset()
+        wideEmu.feed(Data("ABCD日".utf8))
+        let wrapSnap = wideEmu.snapshot()
+        XCTAssertEqual(wideEmu.plainText(startRow: 0, endRow: 0), "ABCD")
+        XCTAssertEqual(wrapSnap.lines[1][0].char, "日")
+        XCTAssertFalse(wrapSnap.lines[1][0].isContinuation)
+        XCTAssertEqual(wrapSnap.lines[1][1].char, "")
+        XCTAssertTrue(wrapSnap.lines[1][1].isContinuation)
+        XCTAssertEqual(wrapSnap.cursorRow, 1)
+        XCTAssertEqual(wrapSnap.cursorCol, 2)
+
+        // 5. Alt-screen enter/exit + resize bounds safety
+        let altEmu = TerminalEmulator(cols: 20, rows: 6, maxScrollback: 20)
+        altEmu.feed(Data("PrimaryLine0\r\nPrimaryLine1".utf8))
+        altEmu.feed(Data("\u{1B}[?1049h\u{1B}[5;10HAltScreen".utf8))
+        XCTAssertTrue(altEmu.plainText(startRow: 0, endRow: 5).contains("AltScreen"))
+
+        altEmu.resize(cols: 8, rows: 3)
+        let resizedAlt = altEmu.snapshot()
+        XCTAssertEqual(resizedAlt.cols, 8)
+        XCTAssertEqual(resizedAlt.rows, 3)
+        XCTAssertEqual(resizedAlt.lines.count, 3)
+        XCTAssertGreaterThanOrEqual(resizedAlt.cursorRow, 0)
+        XCTAssertLessThan(resizedAlt.cursorRow, 3)
+        XCTAssertGreaterThanOrEqual(resizedAlt.cursorCol, 0)
+        XCTAssertLessThan(resizedAlt.cursorCol, 8)
+
+        altEmu.feed(Data("\u{1B}[?1049l".utf8))
+        let restoredPrimary = altEmu.snapshot()
+        XCTAssertEqual(restoredPrimary.cols, 8)
+        XCTAssertEqual(restoredPrimary.rows, 3)
+        XCTAssertLessThan(restoredPrimary.cursorRow, 3)
+        XCTAssertLessThan(restoredPrimary.cursorCol, 8)
+        XCTAssertTrue(altEmu.plainText(startRow: 0, endRow: 2).contains("PrimaryL"))
+
+        // 6. reset() clears screen, alt screen, scrollback, title, cursor, and SGR
+        altEmu.feed(Data("\u{1B}]2;BuildShell\u{07}\u{1B}[31mLine1\r\nLine2\r\nLine3\r\nLine4\r\nLine5\u{1B}[?1049hAlt".utf8))
+        XCTAssertEqual(altEmu.title, "BuildShell")
+        altEmu.reset()
+
+        let resetSnap = altEmu.snapshot()
+        XCTAssertEqual(resetSnap.scrollbackCount, 0)
+        XCTAssertEqual(resetSnap.cursorRow, 0)
+        XCTAssertEqual(resetSnap.cursorCol, 0)
+        XCTAssertEqual(resetSnap.title, "")
+        XCTAssertEqual(altEmu.plainText(startRow: 0, endRow: 2), "\n\n")
+
+        altEmu.feed(Data("Z".utf8))
+        let afterResetSnap = altEmu.snapshot()
+        XCTAssertEqual(afterResetSnap.lines[0][0].char, "Z")
+        XCTAssertEqual(afterResetSnap.lines[0][0].fg, TermCell.defaultFg)
+        XCTAssertEqual(afterResetSnap.lines[0][0].bg, TermCell.defaultBg)
+    }
+
+    private func assertNoOrphanedWideCells(_ row: [TermCell], file: StaticString = #filePath, line: UInt = #line) {
+        for c in 0..<row.count {
+            let cell = row[c]
+            if cell.isContinuation {
+                XCTAssertGreaterThan(c, 0, "Orphaned continuation cell at col 0", file: file, line: line)
+                if c > 0 {
+                    let prev = row[c - 1]
+                    XCTAssertFalse(prev.isContinuation, "Back-to-back continuation cells at col \(c)", file: file, line: line)
+                    let prevWidth = prev.char.unicodeScalars.first.map(TerminalEmulator.displayWidth(of:)) ?? 1
+                    XCTAssertEqual(prevWidth, 2, "Continuation cell at col \(c) lacks wide lead at col \(c - 1)", file: file, line: line)
+                }
+            } else if let scalar = cell.char.unicodeScalars.first,
+                      TerminalEmulator.displayWidth(of: scalar) == 2,
+                      row.count > 1 {
+                XCTAssertLessThan(c + 1, row.count, "Orphaned wide lead '\(cell.char)' at final col \(c)", file: file, line: line)
+                if c + 1 < row.count {
+                    XCTAssertTrue(row[c + 1].isContinuation, "Wide lead '\(cell.char)' at col \(c) missing continuation at col \(c + 1)", file: file, line: line)
+                }
+            }
+        }
+    }
+
+    func testTerminalEmulatorCJKWideCharsSurviveInsertDeleteAndEraseCharsWithoutOrphans() {
+        // 1. Insert 1 char at col 0 pushes trailing CJK pair off right edge:
+        //    [A, B, 日, cont, 本, cont] -> [' ', A, B, 日, cont, ' '] (no orphaned '本' at col 5!)
+        let emu1 = TerminalEmulator(cols: 6, rows: 2, maxScrollback: 10)
+        emu1.feed(Data("AB日本".utf8))
+        emu1.feed(Data("\u{1B}[1;1H\u{1B}[1@".utf8)) // CUP(1,1) + ICH(1)
+        let row1 = emu1.snapshot().lines[0]
+        assertNoOrphanedWideCells(row1)
+        XCTAssertEqual(row1[0].char, " ")
+        XCTAssertEqual(row1[1].char, "A")
+        XCTAssertEqual(row1[2].char, "B")
+        XCTAssertEqual(row1[3].char, "日")
+        XCTAssertTrue(row1[4].isContinuation)
+        XCTAssertEqual(row1[5].char, " ")
+        XCTAssertFalse(row1[5].isContinuation)
+
+        // 2. Insert 1 char in the middle of a wide pair (col 1 = continuation of '日'):
+        //    clears broken '日' pair cleanly without leaving orphaned continuation; '本' shifts intact!
+        let emu2 = TerminalEmulator(cols: 6, rows: 2, maxScrollback: 10)
+        emu2.feed(Data("日本AB".utf8))
+        emu2.feed(Data("\u{1B}[1;2H\u{1B}[1@".utf8)) // CUP(1,2) (col 1) + ICH(1)
+        let row2 = emu2.snapshot().lines[0]
+        assertNoOrphanedWideCells(row2)
+        XCTAssertEqual(row2[0].char, " ")
+        XCTAssertEqual(row2[1].char, " ")
+        XCTAssertEqual(row2[2].char, " ")
+        XCTAssertEqual(row2[3].char, "本")
+        XCTAssertTrue(row2[4].isContinuation)
+        XCTAssertEqual(row2[5].char, "A")
+
+        // 3. Delete 1 char at col 0 (deletes lead '日' only) -> orphaned continuation cleared, '本' survives!
+        let emu3 = TerminalEmulator(cols: 6, rows: 2, maxScrollback: 10)
+        emu3.feed(Data("日本AB".utf8))
+        emu3.feed(Data("\u{1B}[1;1H\u{1B}[1P".utf8)) // CUP(1,1) + DCH(1)
+        let row3 = emu3.snapshot().lines[0]
+        assertNoOrphanedWideCells(row3)
+        XCTAssertEqual(row3[0].char, " ")
+        XCTAssertEqual(row3[1].char, "本")
+        XCTAssertTrue(row3[2].isContinuation)
+        XCTAssertEqual(row3[3].char, "A")
+        XCTAssertEqual(row3[4].char, "B")
+
+        // 4. Delete 2 chars starting at col 1 (straddling BOTH '日' continuation and '本' lead):
+        //    must NEVER glue '日' onto '本''s continuation cell!
+        let emu4 = TerminalEmulator(cols: 6, rows: 2, maxScrollback: 10)
+        emu4.feed(Data("日本AB".utf8))
+        emu4.feed(Data("\u{1B}[1;2H\u{1B}[2P".utf8)) // CUP(1,2) (col 1) + DCH(2)
+        let row4 = emu4.snapshot().lines[0]
+        assertNoOrphanedWideCells(row4)
+        XCTAssertEqual(row4[0].char, " ")
+        XCTAssertEqual(row4[1].char, " ")
+        XCTAssertEqual(row4[2].char, "A")
+        XCTAssertEqual(row4[3].char, "B")
+
+        // 5. Erase 1 char (`CSI 1 X`) at col 1 (continuation of '日') clears both halves cleanly.
+        let emu5 = TerminalEmulator(cols: 6, rows: 2, maxScrollback: 10)
+        emu5.feed(Data("日本AB".utf8))
+        emu5.feed(Data("\u{1B}[1;2H\u{1B}[1X".utf8)) // CUP(1,2) (col 1) + ECH(1)
+        let row5 = emu5.snapshot().lines[0]
+        assertNoOrphanedWideCells(row5)
+        XCTAssertEqual(row5[0].char, " ")
+        XCTAssertEqual(row5[1].char, " ")
+        XCTAssertEqual(row5[2].char, "本")
+        XCTAssertTrue(row5[3].isContinuation)
+        XCTAssertEqual(row5[4].char, "A")
+        XCTAssertEqual(row5[5].char, "B")
+    }
+
+    // MARK: - TextSelection (Off-Screen Full-Thread Search & Visible Line Copy)
+
+    func testTextSelectionOffScreenDocumentSearchAndVisibleLineCopy() {
+        let controller = NativeTextSelectionController()
+
+        // Build a 40-line code block whose match sits on line 38 (past 24-line preview cap)
+        var longCodeLines = (1...40).map { "func step\($0)() {}" }
+        longCodeLines[37] = "func findHiddenNeedle() { return }"
+
+        let entries: [ChatEntry] = [
+            ChatEntry(id: "e-0", kind: "user", text: "Please locate the needle in this thread.", toolName: nil, isError: false),
+            ChatEntry(id: "e-1", kind: "assistant", text: "Unrelated middle message.", toolName: nil, isError: false),
+            ChatEntry(
+                id: "e-2",
+                kind: "assistant",
+                text: "Summary paragraph.\n\n```swift\n\(longCodeLines.joined(separator: "\n"))\n```",
+                toolName: nil,
+                isError: false
+            )
+        ]
+
+        // Register ONLY the middle visible viewport lines (entries e-0 and e-2 are off-screen!)
+        controller.beginFrame()
+        controller.registerLine(
+            surface: "chat",
+            blockId: "e-1-0",
+            text: "Unrelated middle message.",
+            rectPt: CGRect(x: 20, y: 100, width: 300, height: 18),
+            role: .regular,
+            sizePt: 13
+        )
+        controller.registerLine(
+            surface: "chat",
+            blockId: "e-1-0",
+            text: "Second visible line for selection.",
+            rectPt: CGRect(x: 20, y: 120, width: 300, height: 18),
+            role: .regular,
+            sizePt: 13
+        )
+
+        // Full-document search must find both off-screen matches (case-insensitive)
+        let matches = controller.searchDocument(query: "NEEDLE", entries: entries)
+        XCTAssertEqual(matches.count, 2)
+        XCTAssertEqual(matches[0].entryId, "e-0")
+        XCTAssertEqual(matches[0].blockIndex, 0)
+        XCTAssertEqual(String(matches[0].snippet[matches[0].range]).lowercased(), "needle")
+
+        XCTAssertEqual(matches[1].entryId, "e-2")
+        XCTAssertEqual(matches[1].blockIndex, 1)
+        XCTAssertEqual(String(matches[1].snippet[matches[1].range]).lowercased(), "needle")
+        XCTAssertTrue(matches[1].snippet.contains("findHiddenNeedle"))
+
+        // Visible line selection copy
+        controller.activeSurface = "chat"
+        controller.anchor = SelectionAnchor(surface: "chat", blockId: "e-1-0", lineOrdinal: 0, utf16Offset: 10)
+        controller.focus = SelectionAnchor(surface: "chat", blockId: "e-1-0", lineOrdinal: 1, utf16Offset: 14)
+        XCTAssertTrue(controller.hasSelection)
+        XCTAssertEqual(controller.selectedText(), "middle message.\nSecond visible")
+
+        controller.selectAll(inSurface: "chat")
+        XCTAssertEqual(
+            controller.selectedText(),
+            "Unrelated middle message.\nSecond visible line for selection."
+        )
+    }
+
+    func testFindInThreadScrollsOffScreenMatchIntoView() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to instantiate CoreTextAtlas")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virtualizer = ChatVirtualizer()
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+
+        // Build a long thread where entry 0 ("needleTop") is far off-screen above and entry 24 ("needleBottom") is at bottom
+        var entries: [ChatEntry] = []
+        entries.append(ChatEntry(id: "e-top", kind: "user", text: "Locate needleToken at the very top.", toolName: nil, isError: false))
+        for i in 1...23 {
+            entries.append(ChatEntry(
+                id: "e-mid-\(i)",
+                kind: "assistant",
+                text: "Filler paragraph \(i) with enough lines to push earlier messages well above the visible chat viewport window.",
+                toolName: nil,
+                isError: false
+            ))
+        }
+        entries.append(ChatEntry(id: "e-bottom", kind: "user", text: "Locate needleToken at the very bottom.", toolName: nil, isError: false))
+        state.entries = entries
+
+        virtualizer.update(entries: entries, livePartialText: nil, maxWidthPt: 340, atlas: atlas)
+        XCTAssertGreaterThan(virtualizer.totalContentHeight, 400)
+
+        let viewportDelegate = MockWorkspaceHostDelegate()
+        viewportDelegate.viewportHeightPt = 400
+        let workspaceController = WorkspaceController(
+            state: state,
+            selection: NativeTextSelectionController(),
+            chatVirtualizer: virtualizer
+        )
+        workspaceController.hostDelegate = viewportDelegate
+        workspaceController.state.scrollSpring.snap(to: 0)
+
+        // Searching for "needleToken" selects match 0 ("e-top") and animates scrollSpring upward (> 0)
+        workspaceController.updateFindQuery("needleToken")
+        XCTAssertEqual(workspaceController.selection.documentSearchMatches.count, 2)
+        XCTAssertEqual(workspaceController.selection.activeDocumentSearchMatch?.entryId, "e-top")
+        let topTarget = workspaceController.state.scrollSpring.target
+        XCTAssertGreaterThan(topTarget, 100, "Off-screen top match must scroll thread upward")
+
+        // Stepping to match 1 ("e-bottom") animates scrollSpring back down toward 0
+        workspaceController.nextFindMatch()
+        XCTAssertEqual(workspaceController.selection.activeDocumentSearchMatch?.entryId, "e-bottom")
+        let bottomTarget = workspaceController.state.scrollSpring.target
+        XCTAssertLessThan(bottomTarget, topTarget, "Stepping to bottom match must scroll back toward bottom")
+
+        // Stepping backward returns to the top match target
+        workspaceController.prevFindMatch()
+        XCTAssertEqual(workspaceController.selection.activeDocumentSearchMatch?.entryId, "e-top")
+        XCTAssertEqual(workspaceController.state.scrollSpring.target, topTarget, accuracy: 0.5)
+
+        // Tall 40-line code block with a match near the top (line 3) and a match near the bottom (line 35):
+        // stepping between them inside the SAME block must scroll to strictly different vertical offsets.
+        var codeLines: [String] = []
+        for lineNum in 1...40 {
+            if lineNum == 3 {
+                codeLines.append("let topHit = tallNeedle // line 3")
+            } else if lineNum == 35 {
+                codeLines.append("let bottomHit = tallNeedle // line 35")
+            } else {
+                codeLines.append("let fillerLine\(lineNum) = \(lineNum) * 2")
+            }
+        }
+        let tallCodeEntry = ChatEntry(
+            id: "e-tall-code",
+            kind: "assistant",
+            text: "```swift\n" + codeLines.joined(separator: "\n") + "\n```",
+            toolName: nil,
+            isError: false
+        )
+        entries.insert(tallCodeEntry, at: 12)
+        state.entries = entries
+        virtualizer.update(entries: entries, livePartialText: nil, maxWidthPt: 340, atlas: atlas)
+
+        workspaceController.updateFindQuery("tallNeedle")
+        XCTAssertEqual(workspaceController.selection.documentSearchMatches.count, 2)
+        let firstTallMatch = try XCTUnwrap(workspaceController.selection.activeDocumentSearchMatch)
+        XCTAssertEqual(firstTallMatch.entryId, "e-tall-code")
+        XCTAssertEqual(firstTallMatch.blockIndex, 0)
+        XCTAssertLessThan(firstTallMatch.withinBlockFraction, 0.2)
+        let tallTopScroll = workspaceController.state.scrollSpring.target
+
+        workspaceController.nextFindMatch()
+        let secondTallMatch = try XCTUnwrap(workspaceController.selection.activeDocumentSearchMatch)
+        XCTAssertEqual(secondTallMatch.entryId, "e-tall-code")
+        XCTAssertEqual(secondTallMatch.blockIndex, firstTallMatch.blockIndex)
+        XCTAssertGreaterThan(secondTallMatch.withinBlockFraction, 0.7)
+        let tallBottomScroll = workspaceController.state.scrollSpring.target
+
+        XCTAssertLessThan(
+            tallBottomScroll,
+            tallTopScroll - 10,
+            "Stepping from line 3 to line 35 inside a tall 40-line block must scroll further down to reveal the bottom match"
+        )
+
+        // Verify line 35 is actually rendered in the virtualized block (not truncated at 24 lines)
+        // and lands strictly inside the visible 400pt viewport at `tallBottomScroll`.
+        let tallBlock = try XCTUnwrap(virtualizer.blocks.first(where: { $0.entryId == "e-tall-code" }))
+        guard case .codeBlock(_, let renderedCodeLines, _, _) = tallBlock.kind else {
+            XCTFail("Expected .codeBlock for e-tall-code")
+            return
+        }
+        XCTAssertEqual(renderedCodeLines.count, 40)
+        XCTAssertTrue(renderedCodeLines[34].contains("line 35"))
+        let viewportTop = max(0, virtualizer.totalContentHeight - 400 + ChatVirtualizer.topPaddingPt - Float(tallBottomScroll))
+        let viewportBottom = viewportTop + 400
+        let line35Y = tallBlock.yOffset + 23 + Float(34) * ChatVirtualizer.codeLineHeightPt
+        XCTAssertGreaterThan(line35Y, viewportTop, "Line 35 must sit strictly below the scrolled 400pt viewport top")
+        XCTAssertLessThan(line35Y + ChatVirtualizer.codeLineHeightPt, viewportBottom, "Line 35 bottom must sit strictly inside the scrolled 400pt viewport")
+        _ = viewportDelegate
+    }
+
+    // MARK: - LayoutEngine
+
+    func testLayoutEngineHorizontalSplitVerticalStackGridAndHitTesting() {
+        // Horizontal flex split with nested vertical stack
+        let root = LayoutBox(
+            id: "root",
+            axis: .horizontal,
+            gap: 10,
+            children: [
+                LayoutBox(id: "sidebar", width: 100, flexGrow: 0),
+                LayoutBox(
+                    id: "main",
+                    axis: .vertical,
+                    gap: 8,
+                    padding: .all(10),
+                    flexGrow: 1,
+                    children: [
+                        LayoutBox(id: "header", height: 30),
+                        LayoutBox(id: "body", flexGrow: 1)
+                    ]
+                )
+            ]
+        )
+
+        let resolved = FlexLayout.compute(root, in: CGRect(x: 0, y: 0, width: 410, height: 200))
+        let sidebarRect = resolved.rect(for: "sidebar")
+        let mainRect = resolved.rect(for: "main")
+        let headerRect = resolved.rect(for: "header")
+        let bodyRect = resolved.rect(for: "body")
+
+        XCTAssertEqual(sidebarRect, CGRect(x: 0, y: 0, width: 100, height: 200))
+        XCTAssertEqual(mainRect, CGRect(x: 110, y: 0, width: 300, height: 200))
+        XCTAssertEqual(headerRect, CGRect(x: 120, y: 10, width: 280, height: 30))
+        XCTAssertEqual(bodyRect, CGRect(x: 120, y: 48, width: 280, height: 142))
+
+        // Hit-testing coordinates
+        XCTAssertEqual(sidebarRect?.contains(CGPoint(x: 50, y: 100)), true)
+        XCTAssertEqual(mainRect?.contains(CGPoint(x: 50, y: 100)), false)
+        XCTAssertEqual(bodyRect?.contains(CGPoint(x: 200, y: 120)), true)
+        XCTAssertEqual(headerRect?.contains(CGPoint(x: 200, y: 120)), false)
+
+        // Grid layout
+        let grid = FlexLayout.computeGrid(
+            itemCount: 5,
+            columns: 2,
+            gapX: 10,
+            gapY: 12,
+            itemHeight: 40,
+            in: CGRect(x: 20, y: 30, width: 210, height: 300)
+        )
+        XCTAssertEqual(grid.count, 5)
+        XCTAssertEqual(grid[0], CGRect(x: 20, y: 30, width: 100, height: 40))
+        XCTAssertEqual(grid[1], CGRect(x: 130, y: 30, width: 100, height: 40))
+        XCTAssertEqual(grid[2], CGRect(x: 20, y: 82, width: 100, height: 40))
+        XCTAssertEqual(grid[4], CGRect(x: 20, y: 134, width: 100, height: 40))
+    }
+
+    // MARK: - ModalSheetsState
+
+    func testModalSheetsStateFolderCyclingResetAndSixDigitPairSanitization() {
+        var newSession = NewSessionSheetState()
+        newSession.promptText = "stale"
+        newSession.errorMessage = "previous error"
+        newSession.reset(
+            folders: ["/repos/alpha", "/repos/beta", "/repos/alpha", "   "],
+            activeCwd: "/repos/beta"
+        )
+
+        XCTAssertEqual(newSession.folders, ["/repos/beta", "/repos/alpha"])
+        XCTAssertEqual(newSession.selectedFolder, "/repos/beta")
+        XCTAssertEqual(newSession.promptText, "")
+        XCTAssertNil(newSession.errorMessage)
+        XCTAssertFalse(newSession.canSubmit)
+
+        newSession.cycleFolder(delta: 1)
+        XCTAssertEqual(newSession.selectedFolder, "/repos/alpha")
+        newSession.cycleFolder(delta: 1)
+        XCTAssertEqual(newSession.selectedFolder, "/repos/beta")
+        newSession.cycleFolder(delta: -1)
+        XCTAssertEqual(newSession.selectedFolder, "/repos/alpha")
+
+        newSession.appendPromptText("   ")
+        XCTAssertFalse(newSession.canSubmit)
+        newSession.appendPromptText("Ship it")
+        XCTAssertTrue(newSession.canSubmit)
+        newSession.backspacePrompt()
+        XCTAssertEqual(newSession.promptText, "   Ship i")
+
+        // PairHostSheetState 6-digit sanitization & backspace
+        var pairSheet = PairHostSheetState(statusMessage: "Invalid code", isError: true)
+        pairSheet.appendCharacter("12a-34b 56789")
+        XCTAssertEqual(pairSheet.codeDigits, "123456")
+        XCTAssertTrue(pairSheet.isComplete)
+        XCTAssertTrue(pairSheet.canSubmit)
+        XCTAssertFalse(pairSheet.isError)
+        XCTAssertNil(pairSheet.statusMessage)
+
+        pairSheet.isError = true
+        pairSheet.statusMessage = "Expired"
+        pairSheet.backspace()
+        XCTAssertEqual(pairSheet.codeDigits, "12345")
+        XCTAssertFalse(pairSheet.isComplete)
+        XCTAssertFalse(pairSheet.canSubmit)
+        XCTAssertFalse(pairSheet.isError)
+        XCTAssertNil(pairSheet.statusMessage)
+
+        pairSheet.reset()
+        XCTAssertEqual(pairSheet.codeDigits, "")
+    }
+
+    // MARK: - WorkspaceController (Safe Permission Mode Cycling, FocusTarget Exclusivity & Terminal Reset)
+
+    private final class MockWorkspaceHostDelegate: WorkspaceHostDelegate {
+        var focusComposerCount = 0
+        var blurComposerCount = 0
+        var resetTerminalCount = 0
+        var copiedTexts: [String] = []
+        var openedURLs: [URL] = []
+        var resizedWebSizes: [CGSize] = []
+        var resizedTerminalGrids: [(cols: Int, rows: Int)] = []
+        var viewportHeightPt: Float = 520
+
+        func chatViewportHeightPt() -> Float { viewportHeightPt }
+        func focusComposer() { focusComposerCount += 1 }
+        func blurComposer() { blurComposerCount += 1 }
+        func copyToClipboard(_ text: String) { copiedTexts.append(text) }
+        func openExternalURL(_ url: URL) { openedURLs.append(url) }
+        func toggleVoiceRecording() {}
+        func syncOSRLifecycle() {}
+        func shutdownOSR() {}
+        func selectPreviewURL(_ url: URL) {}
+        func notifyWebSlotResized(_ size: CGSize) { resizedWebSizes.append(size) }
+        func notifyTerminalGridResized(cols: Int, rows: Int) { resizedTerminalGrids.append((cols, rows)) }
+        func resetTerminalSession() { resetTerminalCount += 1 }
+        func openPairingSheet() {}
+        func openNewSessionSheet() {}
+    }
+
+    func testWorkspaceControllerPermissionModeCycleFocusExclusivityAndTerminalReset() {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let spy = MockWorkspaceHostDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+
+        // 1. Safe permission mode cycling strictly cycles default -> acceptEdits -> auto -> plan -> default (NEVER "super")
+        XCTAssertEqual(state.activePermissionMode, "default")
+        let expectedCycle = ["acceptEdits", "auto", "plan", "default", "acceptEdits"]
+        for expected in expectedCycle {
+            controller.handle(action: .cyclePermissionMode)
+            XCTAssertEqual(state.activePermissionMode, expected)
+            XCTAssertNotEqual(state.activePermissionMode, "super")
+            XCTAssertNotEqual(state.activePermissionMode, "bypassPermissions")
+        }
+
+        // Even if externally set to "super", cycling immediately returns to "default"
+        state.activePermissionMode = "super"
+        controller.handle(action: .cyclePermissionMode)
+        XCTAssertEqual(state.activePermissionMode, "default")
+
+        // 2. FocusTarget transitions stay strictly mutually exclusive
+        XCTAssertEqual(state.focusTarget, .none)
+        XCTAssertFalse(state.composerFocused)
+        XCTAssertFalse(state.terminalFocused)
+        XCTAssertFalse(state.webSlotFocused)
+
+        controller.setFocus(.composer)
+        XCTAssertEqual(state.focusTarget, .composer)
+        XCTAssertTrue(state.composerFocused)
+        XCTAssertFalse(state.terminalFocused)
+        XCTAssertFalse(state.webSlotFocused)
+        XCTAssertEqual(spy.focusComposerCount, 1)
+
+        controller.setFocus(.terminal)
+        XCTAssertEqual(state.focusTarget, .terminal)
+        XCTAssertFalse(state.composerFocused)
+        XCTAssertTrue(state.terminalFocused)
+        XCTAssertFalse(state.webSlotFocused)
+        XCTAssertEqual(spy.blurComposerCount, 1)
+
+        controller.setFocus(.webPreview)
+        XCTAssertEqual(state.focusTarget, .webPreview)
+        XCTAssertFalse(state.composerFocused)
+        XCTAssertFalse(state.terminalFocused)
+        XCTAssertTrue(state.webSlotFocused)
+
+        controller.toggleCommandPalette()
+        XCTAssertEqual(state.focusTarget, .commandPalette)
+        XCTAssertTrue(controller.commandPalette.isOpen)
+        XCTAssertFalse(state.webSlotFocused)
+
+        controller.toggleSettingsSheet()
+        XCTAssertEqual(state.focusTarget, .settings)
+        XCTAssertTrue(state.settingsOpen)
+        XCTAssertFalse(controller.commandPalette.isOpen)
+
+        controller.openNewSessionSheet()
+        XCTAssertEqual(state.focusTarget, .newSessionSheet)
+        XCTAssertTrue(state.newSessionSheet.isOpen)
+        XCTAssertFalse(state.settingsOpen)
+
+        controller.openPairHostSheet()
+        XCTAssertEqual(state.focusTarget, .pairHostSheet)
+        XCTAssertTrue(state.pairHostSheet.isOpen)
+        XCTAssertFalse(state.newSessionSheet.isOpen)
+
+        controller.toggleFindBar()
+        XCTAssertEqual(state.focusTarget, .findBar)
+        XCTAssertTrue(controller.selection.searchOpen)
+        XCTAssertFalse(state.pairHostSheet.isOpen)
+
+        controller.setFocus(.none)
+        XCTAssertEqual(state.focusTarget, .none)
+        XCTAssertFalse(controller.selection.searchOpen)
+
+        // 3. Selecting a session resets terminal session to prevent cross-session bleed
+        controller.handle(action: .selectSession("sess-42"))
+        XCTAssertEqual(state.activeSessionId, "sess-42")
+        XCTAssertEqual(spy.resetTerminalCount, 1)
+
+        // 4. Layout resize side effects dispatch outside encode and deduplicate terminal grid
+        let sampleScene = RenderScene(
+            hitRegions: [],
+            composerRectPt: CGRect(x: 20, y: 700, width: 320, height: 32),
+            capsuleRectPt: CGRect(x: 10, y: 690, width: 360, height: 44),
+            modalPromptRectPt: nil,
+            webSlotRectPt: CGRect(x: 500, y: 46, width: 640, height: 700),
+            terminalSlotRectPt: CGRect(x: 500, y: 46, width: 640, height: 700),
+            diffsSlotRectPt: nil,
+            surfaceSlotRectPt: nil,
+            slotRectsPt: [CGRect(x: 500, y: 46, width: 640, height: 700)],
+            activeArtifactRectPt: CGRect(x: 500, y: 46, width: 640, height: 700),
+            chatColumnRectPt: CGRect(x: 228, y: 0, width: 380, height: 800),
+            sidebarWidthPt: 228,
+            webSlotGeo: nil,
+            shaderSlotGeo: nil,
+            glassBandsPx: [],
+            fullyCoveredByOpaqueSlot: false,
+            webSlotSizePt: CGSize(width: 640, height: 700),
+            terminalGridSize: (cols: 88, rows: 34)
+        )
+        controller.notifySceneLayoutIfNeeded(sampleScene, osrRunning: true, terminalActive: true)
+        controller.notifySceneLayoutIfNeeded(sampleScene, osrRunning: true, terminalActive: true)
+        XCTAssertEqual(spy.resizedWebSizes.count, 2)
+        XCTAssertEqual(spy.resizedTerminalGrids.count, 1)
+        XCTAssertEqual(spy.resizedTerminalGrids.first?.cols, 88)
+        XCTAssertEqual(spy.resizedTerminalGrids.first?.rows, 34)
+    }
+
+    // MARK: - WorkspaceState (Zero Fake-Data Leak in Production Mode)
+
+    func testWorkspaceStateSkyTurnCardsEmptyInProductionModeAndPopulatedInDemoMode() {
+        let hostURL = URL(string: "http://localhost:4317")!
+
+        let prodState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        XCTAssertFalse(prodState.demoMode)
+        XCTAssertTrue(prodState.entries.isEmpty)
+        XCTAssertTrue(prodState.sessions.isEmpty)
+        XCTAssertEqual(prodState.skyTurnCards(), [], "Production mode must never fabricate demo placeholder cards")
+
+        let demoState = WorkspaceState(hostURL: hostURL, demoMode: true)
+        XCTAssertTrue(demoState.demoMode)
+        XCTAssertEqual(demoState.skyTurnCards().count, 2, "Demo mode returns the 2 placeholder Sky cards when empty")
+    }
+
+    // MARK: - SuperspaceClient Outbox & CLI Demo Mode Gate
+
+    func testSuperspaceClientOutboxModelAndCLIDemoModeDefaultsFalse() {
+        // Default CLI arguments must NEVER enable demo mode
+        XCTAssertFalse(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal"]))
+        XCTAssertFalse(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--url", "http://localhost:4317"]))
+        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--demo"]))
+        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--benchmark"]))
+        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--capture-dir=/tmp/cap"]))
+        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--record-demo", "/tmp/rec"]))
+
+        // OutboxMessage sending & failed state rendering
+        var msg = OutboxMessage(
+            clientId: "cid-123",
+            sessionId: "sess-1",
+            text: "  Run tests please  ",
+            attachments: [],
+            status: .sending
+        )
+        XCTAssertEqual(msg.id, "cid-123")
+        XCTAssertEqual(msg.optimisticDisplayText, "Run tests please")
+
+        let sendingEntry = msg.toChatEntry()
+        XCTAssertEqual(sendingEntry.id, "outbox-cid-123")
+        XCTAssertEqual(sendingEntry.kind, "user")
+        XCTAssertEqual(sendingEntry.text, "Run tests please")
+        XCTAssertFalse(sendingEntry.isError)
+
+        msg.status = .failed("host unreachable")
+        let failedEntry = msg.toChatEntry()
+        XCTAssertEqual(failedEntry.id, "outbox-cid-123")
+        XCTAssertTrue(failedEntry.isError)
+        XCTAssertTrue(failedEntry.text.contains("host unreachable"))
+        XCTAssertTrue(failedEntry.text.contains("Run tests please"))
+
+        // Attachment-only outbox message uses filename fallback
+        let att = PendingAttachment(
+            id: "a1",
+            name: "diagram.png",
+            mimeType: "image/png",
+            rawData: Data([0x89, 0x50, 0x4E, 0x47]),
+            base64Data: "iVBORw==",
+            byteSize: 4,
+            pixelWidth: 1,
+            pixelHeight: 1,
+            isImage: true
+        )
+        let attMsg = OutboxMessage(clientId: "cid-att", sessionId: "sess-1", text: "   ", attachments: [att])
+        XCTAssertEqual(attMsg.optimisticDisplayText, "[diagram.png]")
+    }
+
+    func testSuperspaceClientOutboxReconciliationAndDiskPersistence() throws {
+        // 1. A newly queued "Continue" MUST NOT be falsely swallowed by an older historical "Continue"
+        //    that existed in `preSendServerEntryIds` (even on initial snapshot / reconnect with empty confirmed set).
+        let historicalContinue = ChatEntry(id: "srv-old-1", kind: "user", text: "Continue", toolName: nil, isError: false)
+        let queuedContinue1 = OutboxMessage(
+            clientId: "cid-new-1",
+            sessionId: "sess-1",
+            text: "Continue",
+            status: .sending,
+            preSendServerEntryIds: ["srv-old-1"]
+        )
+        let queuedContinue2 = OutboxMessage(
+            clientId: "cid-new-2",
+            sessionId: "sess-1",
+            text: "Continue",
+            status: .sending,
+            preSendServerEntryIds: ["srv-old-1"]
+        )
+
+        var confirmed = Set<String>()
+        let afterInitialSnapshot = SuperspaceClient.reconcileOutbox(
+            sessionId: "sess-1",
+            serverEntries: [historicalContinue],
+            outbox: [queuedContinue1, queuedContinue2],
+            confirmedEntryIds: &confirmed
+        )
+        XCTAssertEqual(afterInitialSnapshot.map(\.clientId), ["cid-new-1", "cid-new-2"])
+        XCTAssertTrue(confirmed.contains("srv-old-1"))
+
+        // 2. A single fresh unseen server echo "Continue" reconciles ONLY ONE of the two queued
+        //    "Continue" messages (strict 1-to-1, oldest outbox message first).
+        let freshEcho1 = ChatEntry(id: "srv-new-1", kind: "user", text: "Continue", toolName: nil, isError: false)
+        let afterFirstEcho = SuperspaceClient.reconcileOutbox(
+            sessionId: "sess-1",
+            serverEntries: [historicalContinue, freshEcho1],
+            outbox: afterInitialSnapshot,
+            confirmedEntryIds: &confirmed
+        )
+        XCTAssertEqual(afterFirstEcho.map(\.clientId), ["cid-new-2"])
+        XCTAssertTrue(confirmed.contains("srv-new-1"))
+
+        // Re-delivering the same snapshot again must NOT consume the second queued "Continue"
+        let afterRepeatSnapshot = SuperspaceClient.reconcileOutbox(
+            sessionId: "sess-1",
+            serverEntries: [historicalContinue, freshEcho1],
+            outbox: afterFirstEcho,
+            confirmedEntryIds: &confirmed
+        )
+        XCTAssertEqual(afterRepeatSnapshot.map(\.clientId), ["cid-new-2"])
+
+        // 3. A `.failed` outbox message (ambiguous transport drop) DOES reconcile cleanly when a
+        //    fresh unseen server echo arrives.
+        var failedDropped = afterRepeatSnapshot[0]
+        failedDropped.status = .failed("host unreachable")
+        let freshEcho2 = ChatEntry(id: "srv-new-2", kind: "user", text: "Continue", toolName: nil, isError: false)
+        let afterSecondEcho = SuperspaceClient.reconcileOutbox(
+            sessionId: "sess-1",
+            serverEntries: [freshEcho2],
+            outbox: [failedDropped],
+            confirmedEntryIds: &confirmed
+        )
+        XCTAssertTrue(afterSecondEcho.isEmpty, "Ambiguous .failed message must reconcile on fresh unseen SSE echo")
+
+        // 4. Exact `clientId` match reconciles that specific item regardless of status.
+        let cidMsgA = OutboxMessage(clientId: "cid-A", sessionId: "sess-1", text: "Ping", status: .failed("timeout"), preSendServerEntryIds: ["srv-old-1"])
+        let cidMsgB = OutboxMessage(clientId: "cid-B", sessionId: "sess-1", text: "Ping", status: .sending, preSendServerEntryIds: ["srv-old-1"])
+        let echoForB = ChatEntry(id: "srv-cid-b", kind: "user", text: "Ping", toolName: nil, isError: false)
+        let afterClientIdMatch = SuperspaceClient.reconcileOutbox(
+            sessionId: "sess-1",
+            serverEntries: [echoForB],
+            serverClientIds: ["srv-cid-b": "cid-B"],
+            outbox: [cidMsgA, cidMsgB],
+            confirmedEntryIds: &confirmed
+        )
+        XCTAssertEqual(afterClientIdMatch.map(\.clientId), ["cid-A"])
+
+        // 5. Real disk persistence round-trip (`0600` permissions + `.sending` -> `.failed("Interrupted — retry")` on reload)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("superspace-outbox-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let outboxFile = tempDir.appendingPathComponent("outbox.test.json")
+
+        let persistedSending = OutboxMessage(
+            clientId: "cid-disk-1",
+            sessionId: "sess-disk",
+            text: "Survive restart",
+            status: .sending,
+            preSendServerEntryIds: ["srv-pre-1", "srv-pre-2"],
+            postConfirmed: true
+        )
+        let persistedFailed = OutboxMessage(
+            clientId: "cid-disk-2",
+            sessionId: "sess-disk",
+            text: "Keep failure reason",
+            status: .failed("HTTP 503"),
+            preSendServerEntryIds: ["srv-pre-1"],
+            postConfirmed: false
+        )
+        let wroteOk = SuperspaceClient.writePersistedOutbox(
+            ["sess-disk": [persistedSending, persistedFailed]],
+            confirmedEntryIdsBySession: ["sess-disk": ["srv-pre-1", "srv-pre-2"]],
+            to: outboxFile
+        )
+        XCTAssertTrue(wroteOk)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: outboxFile.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(perms & 0o777, 0o600, "Persisted outbox must enforce 0600 permissions")
+
+        let reloadedEnvelope = SuperspaceClient.loadPersistedOutboxEnvelope(from: outboxFile)
+        XCTAssertEqual(reloadedEnvelope.confirmedEntryIdsBySession["sess-disk"], ["srv-pre-1", "srv-pre-2"])
+        let reloaded = reloadedEnvelope.outboxBySession
+        XCTAssertEqual(reloaded["sess-disk"]?.count, 2)
+        XCTAssertEqual(reloaded["sess-disk"]?[0].clientId, "cid-disk-1")
+        XCTAssertEqual(reloaded["sess-disk"]?[0].status, .failed("Interrupted — retry"))
+        XCTAssertEqual(reloaded["sess-disk"]?[0].preSendServerEntryIds, ["srv-pre-1", "srv-pre-2"])
+        XCTAssertEqual(reloaded["sess-disk"]?[0].postConfirmed, true)
+        XCTAssertEqual(reloaded["sess-disk"]?[1].status, .failed("HTTP 503"))
+
+        // 6. Restart-after-partial-echo: queue two identical "Continue" messages, reconcile the first
+        //    against "srv-echo-1", persist to disk + reload into a fresh dictionary, then replay
+        //    "srv-echo-1" on restart -> second "Continue" MUST still be preserved (NOT falsely consumed).
+        let restartContinue1 = OutboxMessage(clientId: "cid-r1", sessionId: "sess-restart", text: "Continue", status: .sending)
+        let restartContinue2 = OutboxMessage(clientId: "cid-r2", sessionId: "sess-restart", text: "Continue", status: .sending)
+        let srvEcho1 = ChatEntry(id: "srv-echo-1", kind: "user", text: "Continue", toolName: nil, isError: false)
+        var preRestartConfirmed = Set<String>()
+        let afterPartialEcho = SuperspaceClient.reconcileOutbox(
+            sessionId: "sess-restart",
+            serverEntries: [srvEcho1],
+            outbox: [restartContinue1, restartContinue2],
+            confirmedEntryIds: &preRestartConfirmed
+        )
+        XCTAssertEqual(afterPartialEcho.map(\.clientId), ["cid-r2"])
+        XCTAssertTrue(afterPartialEcho[0].preSendServerEntryIds.contains("srv-echo-1"))
+
+        let restartFile = tempDir.appendingPathComponent("outbox.restart.json")
+        XCTAssertTrue(SuperspaceClient.writePersistedOutbox(
+            ["sess-restart": afterPartialEcho],
+            confirmedEntryIdsBySession: ["sess-restart": preRestartConfirmed],
+            to: restartFile
+        ))
+
+        // Simulate full process restart: reload fresh outbox dictionary with brand-new empty confirmed set
+        let restartedOutbox = SuperspaceClient.loadPersistedOutbox(from: restartFile)
+        var freshConfirmed = Set<String>()
+        let afterRestartReplay = SuperspaceClient.reconcileOutbox(
+            sessionId: "sess-restart",
+            serverEntries: [srvEcho1],
+            outbox: restartedOutbox["sess-restart"] ?? [],
+            confirmedEntryIds: &freshConfirmed
+        )
+        XCTAssertEqual(
+            afterRestartReplay.map(\.clientId),
+            ["cid-r2"],
+            "Replaying already-consumed echo srv-echo-1 after restart must NEVER consume the second queued Continue"
+        )
+
+        // Writing an empty outbox deletes the persisted file cleanly
+        XCTAssertTrue(SuperspaceClient.writePersistedOutbox([:], to: outboxFile))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outboxFile.path))
+    }
+}

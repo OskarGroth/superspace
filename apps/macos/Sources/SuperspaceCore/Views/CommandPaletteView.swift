@@ -173,7 +173,7 @@ public enum CommandPaletteView {
                     clipPx: palClip
                 )
 
-                state.hitRegions.append(HitRegion(rectPt: rowRect, action: .executePaletteItem(item.action)))
+                ctx.hitRegions.append(HitRegion(rectPt: rowRect, action: .executePaletteItem(item.action)))
             }
         }
 
@@ -241,7 +241,7 @@ public enum CommandPaletteView {
             opacity: 1.0, clipPx: sheetClip
         )
         ctx.drawLine("Done", x: Float(closeRect.minX) + 12, y: Float(closeRect.minY) + 5.5, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: 0.95, clipPx: sheetClip)
-        state.hitRegions.append(HitRegion(rectPt: closeRect, action: .closeSettings))
+        ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .closeSettings))
 
         ctx.addSolidRect(x: sheetX + 14, y: sheetY + 48, w: sheetW - 28, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip)
 
@@ -279,7 +279,7 @@ public enum CommandPaletteView {
             ctx.addSolidRect(x: btnX, y: btnY, w: btnW, h: 26, radius: 13, fill: fill, border: border, borderWidth: 0.75, opacity: 1.0, clipPx: sheetClip)
             let lw = Float(atlas.measureWidth(text: buttonLabel, role: .medium, sizePt: 11))
             ctx.drawLine(buttonLabel, x: btnX + (btnW - lw) * 0.5, y: btnY + 6.5, role: .medium, sizePt: 11, color: txtCol, opacity: 0.96, clipPx: sheetClip)
-            state.hitRegions.append(HitRegion(rectPt: btnRect, action: action))
+            ctx.hitRegions.append(HitRegion(rectPt: btnRect, action: action))
 
             rowY += rowH
             ctx.addSolidRect(x: sheetX + 18, y: rowY - 3, w: sheetW - 36, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: 0.75, clipPx: sheetClip)

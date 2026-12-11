@@ -78,7 +78,7 @@ public enum SkyOverlayView {
             }
 
             if cardsReveal > 0.6 {
-                state.hitRegions.append(HitRegion(
+                ctx.hitRegions.append(HitRegion(
                     rectPt: CGRect(x: CGFloat(backX), y: CGFloat(backY), width: CGFloat(backW), height: CGFloat(max(26, backH))),
                     action: .toggleDeckFan
                 ))
@@ -136,6 +136,7 @@ public enum SkyOverlayView {
         }
     }
 
+    @discardableResult
     public static func renderTopChromeAndCapsule(
         ctx: RenderContext,
         state: WorkspaceState,
@@ -153,7 +154,7 @@ public enum SkyOverlayView {
         splitChatAlpha: Float,
         useNativeOverlayComposer: Bool,
         imageCache: ChatImageTextureCache? = nil
-    ) {
+    ) -> CGRect {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let selection = ctx.selection
@@ -200,7 +201,7 @@ public enum SkyOverlayView {
                     color: isActive ? pal.skyTextPrimary : pal.skyTextMuted,
                     opacity: 1.0
                 )
-                state.hitRegions.append(HitRegion(rectPt: rect, action: .toggleSlot(kind)))
+                ctx.hitRegions.append(HitRegion(rectPt: rect, action: .toggleSlot(kind)))
                 px += w + gap
             }
 
@@ -211,7 +212,7 @@ public enum SkyOverlayView {
                 opacity: 0.92, glassStrength: 0.90
             )
             ctx.drawLine(expandLabel, x: px + 8, y: barY + 6, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: 0.95)
-            state.hitRegions.append(HitRegion(rectPt: expRect, action: .toggleFullscreen))
+            ctx.hitRegions.append(HitRegion(rectPt: expRect, action: .toggleFullscreen))
             px += expandW + gap
 
             let thRect = CGRect(x: CGFloat(px), y: CGFloat(barY), width: CGFloat(themeW), height: CGFloat(pillH))
@@ -221,7 +222,7 @@ public enum SkyOverlayView {
                 opacity: 0.92, glassStrength: 0.90
             )
             ctx.drawLine(themeLabel, x: px + 8, y: barY + 6, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: 0.95)
-            state.hitRegions.append(HitRegion(rectPt: thRect, action: .toggleTheme))
+            ctx.hitRegions.append(HitRegion(rectPt: thRect, action: .toggleTheme))
         }
 
         // 5B. Compact Detected-Port Pill Bar over `.web` slot when local dev servers are detected
@@ -245,7 +246,7 @@ public enum SkyOverlayView {
                         opacity: 0.94 * webSlotOpacity, glassStrength: 0.95
                     )
                     ctx.drawLine(shortLbl, x: px + 9, y: py + 5.5, role: .monoMedium, sizePt: 10.5, color: isAct ? pal.goodGreen : pal.skyTextPrimary, opacity: webSlotOpacity)
-                    state.hitRegions.append(HitRegion(rectPt: pRect, action: .activatePreviewPort(p.port)))
+                    ctx.hitRegions.append(HitRegion(rectPt: pRect, action: .activatePreviewPort(p.port)))
                     px += pw + 6
                 }
             }
@@ -277,7 +278,7 @@ public enum SkyOverlayView {
                     glassStrength: 0.92
                 )
                 ctx.drawLine(mode.shortLabel, x: px + 8, y: py + 5.5, role: isSel ? .semibold : .medium, sizePt: 10.5, color: isSel ? pal.skyTextPrimary : pal.skyTextMuted, opacity: shaderSlotOpacity)
-                state.hitRegions.append(HitRegion(rectPt: mRect, action: .selectScene(mode)))
+                ctx.hitRegions.append(HitRegion(rectPt: mRect, action: .selectScene(mode)))
                 px += w + 5
             }
         }
@@ -298,7 +299,7 @@ public enum SkyOverlayView {
             )
             ctx.drawLine(exitTitle, x: 96, y: exitY + 6.5, role: .medium, sizePt: 11.5, color: pal.skyTextPrimary, opacity: skyAlpha)
             if skyAlpha > 0.5 {
-                state.hitRegions.append(HitRegion(rectPt: exitRect, action: .toggleFullscreen))
+                ctx.hitRegions.append(HitRegion(rectPt: exitRect, action: .toggleFullscreen))
             }
         }
 
@@ -316,9 +317,22 @@ public enum SkyOverlayView {
                 fill: pal.glassFill, border: pal.accentBlue, borderWidth: 0.9,
                 opacity: splitChatAlpha, glassStrength: 0.95
             )
-            let countStr = selection.searchMatches.isEmpty
-                ? "0 / 0"
-                : "\(selection.activeSearchMatchIndex + 1) / \(selection.searchMatches.count)"
+            let docCount = selection.documentSearchMatches.count
+            let visCount = selection.searchMatches.count
+            let countStr: String
+            if docCount > 0 {
+                if visCount > 0 && docCount > visCount {
+                    countStr = "\(selection.activeSearchMatchIndex + 1)/\(visCount) (\(docCount))"
+                } else if visCount > 0 {
+                    countStr = "\(selection.activeSearchMatchIndex + 1) / \(visCount)"
+                } else {
+                    countStr = "\(selection.activeDocumentSearchMatchIndex + 1) / \(docCount)"
+                }
+            } else if visCount > 0 {
+                countStr = "\(selection.activeSearchMatchIndex + 1) / \(visCount)"
+            } else {
+                countStr = "0 / 0"
+            }
             let countW = Float(atlas.measureWidth(text: countStr, role: .monoMedium, sizePt: 10.5))
             ctx.drawLine(countStr, x: bx + barW - countW - 10, y: by + 8.5, role: .monoMedium, sizePt: 10.5, color: pal.skyTextMuted, opacity: splitChatAlpha)
 
@@ -404,13 +418,14 @@ public enum SkyOverlayView {
                     role: .semibold, sizePt: 11.5,
                     color: pal.skyTextMuted, opacity: 0.95, clipPx: chipClip
                 )
-                state.hitRegions.append(HitRegion(rectPt: dismissRect, action: .removePendingAttachment(att.id)))
+                ctx.hitRegions.append(HitRegion(rectPt: dismissRect, action: .removePendingAttachment(att.id)))
 
                 chipX += clampedChipW + 6
             }
         }
 
         // 5F. Morphing Sky Capsule / Composer Pill (Volumetric Pearl Sky Orb + Mic Toggle + Send/Badge)
+        var computedComposerInputRectPt: CGRect = .zero
         do {
             let cx = Float(capsuleRect.minX)
             let cy = Float(capsuleRect.minY)
@@ -451,7 +466,7 @@ public enum SkyOverlayView {
                 opacity: 1.0
             )
             if expClamped > 0.5 {
-                state.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
+                ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
             }
 
             let hasDraft = !state.composerText.isEmpty || !state.markedText.isEmpty || !state.pendingAttachments.isEmpty
@@ -466,7 +481,7 @@ public enum SkyOverlayView {
                     border: SIMD4<Float>(1, 1, 1, 0.35), borderWidth: 0.75, opacity: 1.0
                 )
                 ctx.drawLine("↑", x: Float(sendRect.minX) + 9, y: Float(sendRect.minY) + 5, role: .semibold, sizePt: 13, color: SIMD4<Float>(1, 1, 1, 0.98), opacity: 1.0)
-                state.hitRegions.append(HitRegion(rectPt: sendRect, action: .sendPrompt))
+                ctx.hitRegions.append(HitRegion(rectPt: sendRect, action: .sendPrompt))
                 rightEdge -= 32
             } else {
                 let badge = state.activeSession?.backendBadge ?? "Claude"
@@ -488,7 +503,7 @@ public enum SkyOverlayView {
                         radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92
                     )
                     ctx.drawLine(cardsLbl, x: Float(cRect.minX) + 8, y: Float(cRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9)
-                    state.hitRegions.append(HitRegion(
+                    ctx.hitRegions.append(HitRegion(
                         rectPt: cRect,
                         action: state.skyCardsVisible ? .toggleDeckFan : .toggleSkyCards
                     ))
@@ -517,13 +532,13 @@ public enum SkyOverlayView {
                 x: Float(micRect.minX) + 6.5, y: Float(micRect.minY) + 4.0,
                 role: .medium, sizePt: 11, color: micCol, opacity: 0.96
             )
-            state.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))
+            ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))
             rightEdge -= (micW + 6)
 
             let inputLeft = cx + 42
             let inputMaxW = max(60, rightEdge - inputLeft - 4)
             let inputRectPt = CGRect(x: CGFloat(inputLeft), y: CGFloat(cy + 10), width: CGFloat(inputMaxW), height: CGFloat(ch - 18))
-            state.currentComposerInputRectPt = inputRectPt
+            computedComposerInputRectPt = inputRectPt
 
             let fullDraft = state.composerText + state.markedText
             if fullDraft.isEmpty {
@@ -549,7 +564,7 @@ public enum SkyOverlayView {
                 ctx.drawLine(fullDraft, x: inputLeft, y: cy + 13, role: .regular, sizePt: 13.5, color: pal.skyTextPrimary, opacity: 1.0, clipPx: inputClip)
             }
 
-            state.hitRegions.append(HitRegion(
+            ctx.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(inputLeft - 4), y: CGFloat(cy), width: CGFloat(inputMaxW + 8), height: CGFloat(ch)),
                 action: .focusComposer
             ))
@@ -570,5 +585,7 @@ public enum SkyOverlayView {
             )
             ctx.drawLine(hudText, x: hudX + 10, y: hudY + 5, role: .mono, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92)
         }
+
+        return computedComposerInputRectPt
     }
 }

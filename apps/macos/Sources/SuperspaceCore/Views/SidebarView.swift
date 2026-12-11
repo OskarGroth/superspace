@@ -57,7 +57,7 @@ public enum SidebarView {
             )
         }
         if splitChromeAlpha > 0.5 {
-            state.hitRegions.append(HitRegion(
+            ctx.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(divX - 4), y: 12, width: 9, height: CGFloat(max(40, windowH - 24))),
                 action: .startResizeDivider("sidebar")
             ))
@@ -92,7 +92,7 @@ public enum SidebarView {
             opacity: splitChromeAlpha * 0.95, clipPx: sideClip
         )
         if splitChromeAlpha > 0.5 {
-            state.hitRegions.append(HitRegion(rectPt: gearRect, action: .toggleSettings))
+            ctx.hitRegions.append(HitRegion(rectPt: gearRect, action: .toggleSettings))
         }
 
         let newPillW: Float = 48
@@ -110,7 +110,7 @@ public enum SidebarView {
             color: pal.textPrimary, opacity: splitChromeAlpha * 0.92, clipPx: sideClip
         )
         if splitChromeAlpha > 0.5 {
-            state.hitRegions.append(HitRegion(rectPt: newPillRect, action: .promptNewSession))
+            ctx.hitRegions.append(HitRegion(rectPt: newPillRect, action: .promptNewSession))
         }
 
         let statusMaxW = CGFloat(max(32, Float(newPillRect.minX) - (28 + sideShift) - 6))
@@ -121,7 +121,7 @@ public enum SidebarView {
             color: pal.textMuted, opacity: splitChromeAlpha, clipPx: sideClip
         )
         if splitChromeAlpha > 0.5 && state.needsPairing {
-            state.hitRegions.append(HitRegion(
+            ctx.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(12 + sideShift), y: 38, width: CGFloat(max(40, Float(newPillRect.minX) - (12 + sideShift) - 4)), height: 22),
                 action: .promptPairing
             ))
@@ -185,7 +185,7 @@ public enum SidebarView {
             )
 
             if splitChromeAlpha > 0.5 {
-                state.hitRegions.append(HitRegion(rectPt: rowRectPt, action: .selectSession(session.id)))
+                ctx.hitRegions.append(HitRegion(rectPt: rowRectPt, action: .selectSession(session.id)))
             }
             rowY += 48
         }
@@ -225,7 +225,7 @@ public enum SidebarView {
                     opacity: splitChromeAlpha, clipPx: sideClip
                 )
                 if splitChromeAlpha > 0.5 {
-                    state.hitRegions.append(HitRegion(rectPt: aRect, action: .selectArtifact(art.id)))
+                    ctx.hitRegions.append(HitRegion(rectPt: aRect, action: .selectArtifact(art.id)))
                 }
                 rowY += 33
             }

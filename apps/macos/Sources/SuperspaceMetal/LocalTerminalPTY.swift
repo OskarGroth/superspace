@@ -42,6 +42,7 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "dev.superspace.metal.pty.io", qos: .userInteractive)
 
     private var masterFD: Int32 = -1
+    private var generation: UInt64 = 0
     private var childPID: pid_t = -1
     private var readSource: DispatchSourceRead?
     private var _isRunning: Bool = false
@@ -188,14 +189,15 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
         let source = DispatchSource.makeReadSource(fileDescriptor: master, queue: ioQueue)
         let capturedFD = master
 
+        stateLock.lock()
+        self.generation &+= 1
+        let activeGen = self.generation
         source.setEventHandler { [weak self] in
-            self?.drainMasterFD(capturedFD)
+            self?.drainMasterFD(capturedFD, generation: activeGen)
         }
         source.setCancelHandler {
             _ = Darwin.close(capturedFD)
         }
-
-        stateLock.lock()
         self.masterFD = master
         self.childPID = pid
         self.readSource = source
@@ -228,14 +230,22 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
     }
 
     /// Writes raw bytes into the PTY master file descriptor without blocking the caller.
+    /// Captures `(fd, generation)` at enqueue time and re-verifies both under `stateLock` on `ioQueue`
+    /// so stale writes can never hit a recycled file descriptor after a shell restart.
     func writeBytes(_ data: Data) {
         guard !data.isEmpty else { return }
+        stateLock.lock()
+        let fd = masterFD
+        let gen = generation
+        stateLock.unlock()
+        guard fd >= 0 else { return }
+
         ioQueue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
-            let fd = self.masterFD
+            let isCurrent = (self.generation == gen && self.masterFD == fd)
             self.stateLock.unlock()
-            guard fd >= 0 else { return }
+            guard isCurrent else { return }
 
             data.withUnsafeBytes { rawBuf in
                 guard let base = rawBuf.baseAddress else { return }
@@ -244,6 +254,11 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
                 var retries = 0
 
                 while offset < total {
+                    self.stateLock.lock()
+                    let stillCurrent = (self.generation == gen && self.masterFD == fd)
+                    self.stateLock.unlock()
+                    guard stillCurrent else { return }
+
                     let written = Darwin.write(fd, base.advanced(by: offset), total - offset)
                     if written > 0 {
                         offset += written
@@ -276,26 +291,30 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
         stateLock.lock()
         _cols = targetCols
         _rows = targetRows
+        let fd = masterFD
+        let gen = generation
         stateLock.unlock()
 
         emulator.resize(cols: targetCols, rows: targetRows)
 
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
-            let fd = self.masterFD
-            let latestCols = self._cols
-            let latestRows = self._rows
-            self.stateLock.unlock()
-            guard fd >= 0 else { return }
+        if fd >= 0 {
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let isCurrent = (self.generation == gen && self.masterFD == fd)
+                let latestCols = self._cols
+                let latestRows = self._rows
+                self.stateLock.unlock()
+                guard isCurrent else { return }
 
-            var ws = winsize(
-                ws_row: UInt16(clamping: latestRows),
-                ws_col: UInt16(clamping: latestCols),
-                ws_xpixel: 0,
-                ws_ypixel: 0
-            )
-            _ = ioctl(fd, TIOCSWINSZ, &ws)
+                var ws = winsize(
+                    ws_row: UInt16(clamping: latestRows),
+                    ws_col: UInt16(clamping: latestCols),
+                    ws_xpixel: 0,
+                    ws_ypixel: 0
+                )
+                _ = ioctl(fd, TIOCSWINSZ, &ws)
+            }
         }
         scheduleOutputNotification()
     }
@@ -304,6 +323,7 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
     /// and reaps the child shell via `waitpid(..., WNOHANG)` with a non-blocking fallback.
     func stop() {
         stateLock.lock()
+        self.generation &+= 1
         let pid = childPID
         let source = readSource
         let fd = masterFD
@@ -503,7 +523,12 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
 
     // MARK: - Internal PTY I/O & Process Helpers
 
-    private func drainMasterFD(_ fd: Int32) {
+    private func drainMasterFD(_ fd: Int32, generation gen: UInt64) {
+        stateLock.lock()
+        let isCurrent = (self.generation == gen && self.masterFD == fd)
+        stateLock.unlock()
+        guard isCurrent else { return }
+
         var buffer = [UInt8](repeating: 0, count: 16_384)
         var receivedAny = false
         var hitEOF = false
@@ -536,19 +561,20 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
         }
 
         if hitEOF {
-            handleRemoteEOF(fd: fd)
+            handleRemoteEOF(fd: fd, generation: gen)
         }
         if receivedAny || hitEOF {
             scheduleOutputNotification()
         }
     }
 
-    private func handleRemoteEOF(fd: Int32) {
+    private func handleRemoteEOF(fd: Int32, generation gen: UInt64) {
         stateLock.lock()
-        guard masterFD == fd else {
+        guard self.generation == gen && self.masterFD == fd else {
             stateLock.unlock()
             return
         }
+        self.generation &+= 1
         let pid = childPID
         let source = readSource
         childPID = -1

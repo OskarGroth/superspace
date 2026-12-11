@@ -82,21 +82,41 @@ final class SkyComposerTextView: NSTextView {
     }
 }
 
+/// Breaks `CADisplayLink`'s strong target retention so `MetalWorkspaceView.deinit` always runs cleanly.
+private final class WeakDisplayLinkProxy: NSObject {
+    weak var target: MetalWorkspaceView?
+
+    init(target: MetalWorkspaceView) {
+        self.target = target
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let target else {
+            link.invalidate()
+            return
+        }
+        target.drawFrame(link)
+    }
+}
+
 /// Native AppKit + Metal view implementing:
 /// - 120Hz ProMotion `CADisplayLink` frame loop with true damage-driven **0Hz idle suspension**
+/// - Zero-lag two-phase frame pipeline: `prepareScene -> sync NSTextView + OSR/PTY resize -> read-only encode`
+/// - Unified `WorkspaceController` action & mutually-exclusive `FocusTarget` coordinator
 /// - Strictly on-demand Zero-Copy Chromium GPU `IOSurface -> MTLTexture` lifecycle (0 MB when no `.web` slot is open)
 /// - Strictly on-demand Native `forkpty` Terminal PTY with full VT100 keyboard & paste forwarding
-/// - Native cross-block text selection & `⌘F` find-in-thread across Chat and Diffs
+/// - Native cross-block text selection & full-document `⌘F` find-in-thread across Chat and Diffs
 /// - `NSMagnificationGestureRecognizer` continuous 1:1 trackpad pinch-to-fullscreen
 /// - Native transparent multi-line AppKit `NSTextView` overlay tracking the 120Hz Sky Capsule
 /// - Floating Liquid Glass modal sheets for 6-digit Tailscale pairing (`⌘P`) and New Session (`⌘N`)
-final class MetalWorkspaceView: NSView, NSTextViewDelegate {
+final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegate {
     let metalLayer = CAMetalLayer()
     let osrBridge: ChromiumOSRBridge
     let terminalPTY = LocalTerminalPTY()
     let renderer: MetalRenderer
     let state: WorkspaceState
     let client: SuperspaceClient
+    let controller: WorkspaceController
 
     private var displayLink: CADisplayLink?
     private var lastFrameTimestamp: CFTimeInterval = 0
@@ -106,7 +126,6 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     private var osrMouseDownActive: Bool = false
     private var textSelectionDragging: Bool = false
     private var activeResizeDivider: String? = nil
-    private var webSlotFocused: Bool = false
     private var trackingAreaRef: NSTrackingArea?
     private var windowCloseObserver: NSObjectProtocol?
     private var remoteTerminal: RemoteTerminalClient?
@@ -141,15 +160,24 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
         let osr = ChromiumOSRBridge(device: device, commandQueue: queue)
         self.osrBridge = osr
-        self.renderer = try MetalRenderer(
+        let metalRenderer = try MetalRenderer(
             device: device,
             commandQueue: queue,
             webProvider: osr,
             terminalProvider: self.terminalPTY
         )
+        self.renderer = metalRenderer
         self.state = state
         self.client = client
+        self.controller = WorkspaceController(
+            state: state,
+            client: client,
+            selection: metalRenderer.selection,
+            commandPalette: metalRenderer.commandPalette,
+            chatVirtualizer: metalRenderer.chatVirtualizer
+        )
         super.init(frame: frame)
+        self.controller.hostDelegate = self
 
         wantsLayer = true
         metalLayer.device = device
@@ -174,7 +202,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             guard let self else { return }
             self.window?.makeKeyAndOrderFront(nil)
             if let sid = sessionId, !sid.isEmpty {
-                self.client.selectSession(sid)
+                self.controller.handle(action: .selectSession(sid))
             }
             self.state.markDirty()
         }
@@ -185,6 +213,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 activePendingCount: self.state.pendingRequests.count,
                 activeSessionId: self.state.activeSessionId
             )
+        }
+
+        // Wire GPU presentation & completion telemetry callbacks cleanly outside `encode`
+        renderer.onFramePresented = { [weak self] intervalMs in
+            self?.state.recordPresentedInterval(intervalMs)
+        }
+        renderer.onGpuCompleted = { [weak self] gpuMs in
+            self?.state.recordGpuTime(gpuMs)
         }
 
         // Wire lazy authenticated inline chat image texture fetching
@@ -211,8 +247,13 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         state.onWebContentChanged = { [weak self] in
             self?.syncOSRLifecycle()
         }
-        client.onPreviewOriginActivated = { [weak self] _ in
-            self?.syncOSRLifecycle()
+        client.onPreviewOriginActivated = { [weak self] origin in
+            guard let self else { return }
+            if let url = URL(string: origin) {
+                self.selectPreviewURL(url)
+            } else {
+                self.syncOSRLifecycle()
+            }
         }
         osrBridge.onNewFrame = { [weak self] in
             guard let self else { return }
@@ -222,13 +263,6 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
         terminalPTY.onOutput = { [weak self] in
             self?.requestRender()
-        }
-        renderer.onTerminalResize = { [weak self] cols, rows in
-            guard let self, self.client.isTailnetHost else { return }
-            self.remoteTerminal?.resize(cols: cols, rows: rows)
-        }
-        renderer.onWebViewportSizeChanged = { [weak self] widthPt, heightPt in
-            self?.osrBridge.updateViewportSize(widthPt: widthPt, heightPt: heightPt)
         }
         voiceRecorder.onAudioLevel = { [weak self] level in
             guard let self else { return }
@@ -305,12 +339,15 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
         composerTextView.onFocusChanged = { [weak self] focused in
             guard let self else { return }
-            self.state.composerFocused = focused
             if focused {
-                self.state.terminalFocused = false
-                self.webSlotFocused = false
+                if self.state.focusTarget != .composer {
+                    self.controller.setFocus(.composer)
+                }
+            } else {
+                // Only clear focus if composer is still the active focus target (never clobber a new target).
+                self.state.composerFocused = false
+                self.state.markDirty()
             }
-            self.state.markDirty()
         }
         composerTextView.onActivity = { [weak self] in
             self?.state.markDirty()
@@ -326,34 +363,43 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         addSubview(composerScrollView)
     }
 
-    private func focusComposer() {
-        state.terminalFocused = false
-        webSlotFocused = false
+    // MARK: - WorkspaceHostDelegate Platform Hooks
+
+    func focusComposer() {
         guard !inHarnessMode && !suppressOverlayComposer else {
             state.composerFocused = true
             state.markDirty()
             return
         }
-        if composerScrollView.isHidden && state.currentComposerInputRectPt.width >= 20 {
-            syncComposerOverlayGeometry()
+        if composerScrollView.isHidden, let sceneRect = renderer.lastScene?.composerRectPt, sceneRect.width >= 20 {
+            syncComposerOverlayGeometry(composerRectPt: sceneRect)
         }
-        window?.makeFirstResponder(composerTextView)
+        if window?.firstResponder !== composerTextView {
+            window?.makeFirstResponder(composerTextView)
+        }
         state.composerFocused = true
         state.markDirty()
     }
 
-    private func blurComposer() {
+    func blurComposer() {
         if window?.firstResponder === composerTextView {
             window?.makeFirstResponder(self)
         }
-        state.composerFocused = false
+        if state.focusTarget == .composer {
+            state.focusTarget = .none
+        }
         state.markDirty()
     }
 
-    private func submitComposer() {
+    func submitComposer() {
         let payload = composerTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = state.pendingAttachments
         guard !payload.isEmpty || !attachments.isEmpty else { return }
+        guard client.sendMessage(text: payload, attachments: attachments) else {
+            // Durable enqueue failed or host has no active session — keep native draft, undo stack, and attachments intact.
+            state.markDirty()
+            return
+        }
         for att in attachments {
             renderer.imageCache.remove(forKey: "pending/\(att.id)")
         }
@@ -362,8 +408,95 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         state.markedText = ""
         state.composerHeightPt = 44
         composerTextView.undoManager?.removeAllActions()
-        client.sendMessage(text: payload, attachments: attachments)
         state.markDirty()
+    }
+
+    func copyToClipboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func openExternalURL(_ url: URL) {
+        NSWorkspace.shared.open(url)
+    }
+
+    func toggleVoiceRecording() {
+        toggleVoiceDictation()
+    }
+
+    func shutdownOSR() {
+        // Non-blocking teardown when the user explicitly toggles OSR off.
+        osrBridge.stop()
+    }
+
+    func selectPreviewURL(_ url: URL) {
+        syncOSRLifecycle()
+        if osrBridge.isRunning {
+            osrBridge.loadURL(url.absoluteString, contentKey: "preview:\(url.absoluteString)")
+        }
+    }
+
+    func notifyWebSlotResized(_ size: CGSize) {
+        osrBridge.updateViewportSize(
+            widthPt: Int(size.width.rounded()),
+            heightPt: Int(size.height.rounded())
+        )
+    }
+
+    func notifyTerminalGridResized(cols: Int, rows: Int) {
+        terminalPTY.resize(cols: cols, rows: rows)
+        if client.isTailnetHost {
+            remoteTerminal?.resize(cols: cols, rows: rows)
+        }
+    }
+
+    func resetTerminalSession() {
+        state.terminalScrollLines = 0
+        if client.isTailnetHost {
+            remoteTerminal?.close()
+            remoteTerminalSessionId = nil
+            renderer.isRemoteTerminalConnected = false
+            renderer.remoteTerminalStatusLabel = nil
+            terminalPTY.emulator.reset()
+            if state.companionSlots.contains(.terminal) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncTerminalLifecycle()
+                }
+            }
+        } else if terminalPTY.isRunning {
+            let cwd = state.activeSessionCwd ?? NSHomeDirectory()
+            terminalPTY.restart(cwd: cwd)
+        } else {
+            terminalPTY.emulator.reset()
+        }
+    }
+
+    func openPairingSheet() {
+        window?.makeFirstResponder(self)
+    }
+
+    func openNewSessionSheet() {
+        window?.makeFirstResponder(self)
+    }
+
+    func startResizeDivider(_ divider: String) {
+        activeResizeDivider = divider
+        NSCursor.resizeLeftRight.set()
+    }
+
+    func removePendingAttachment(id: String) {
+        renderer.imageCache.remove(forKey: "pending/\(id)")
+    }
+
+    func makeWorkspaceFirstResponder() {
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+    }
+
+    func chatViewportHeightPt() -> Float {
+        let colH = Float(renderer.lastScene?.chatColumnRectPt.height ?? bounds.height)
+        return max(80, colH - Float(state.composerHeightPt) - 88)
     }
 
     // MARK: - Multimodal Attachments (Paste & Drag-and-Drop)
@@ -451,15 +584,14 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         state.markDirty()
     }
 
-    private func syncComposerOverlayGeometry() {
+    private func syncComposerOverlayGeometry(composerRectPt targetRect: CGRect) {
         let modalOpen = state.newSessionSheet.isOpen || state.pairHostSheet.isOpen
-        let shouldShow = !inHarnessMode && !suppressOverlayComposer && !renderer.commandPalette.isOpen && !state.settingsOpen && !modalOpen && state.currentComposerInputRectPt.width >= 24 && state.currentComposerInputRectPt.height >= 18
+        let shouldShow = !inHarnessMode && !suppressOverlayComposer && !renderer.commandPalette.isOpen && !state.settingsOpen && !modalOpen && targetRect.width >= 24 && targetRect.height >= 18
         if composerScrollView.isHidden != !shouldShow {
             composerScrollView.isHidden = !shouldShow
         }
         guard shouldShow else { return }
 
-        let targetRect = state.currentComposerInputRectPt
         let frameMoved =
             abs(targetRect.origin.x - lastAppliedComposerFrame.origin.x) > 0.1 ||
             abs(targetRect.origin.y - lastAppliedComposerFrame.origin.y) > 0.1 ||
@@ -570,7 +702,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         stopDisplayLink()
         attentionNotifier.clearBadge()
         voiceRecorder.cancel()
-        osrBridge.stop()
+        osrBridge.stopForProcessExit()
         terminalPTY.stop()
         remoteTerminal?.stop()
         remoteTerminal = nil
@@ -582,13 +714,13 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     /// Starts Chromium OSR lazily ONLY when a `.web` companion slot is open; schedules 20s idle teardown otherwise.
     func syncOSRLifecycle() {
         if state.hasWebSlotOpen {
-            let rect = webSlotRectPt()
+            let rect = renderer.lastScene?.webSlotRectPt
             let initW = max(320, Int((rect?.width ?? bounds.width * 0.50).rounded()))
             let initH = max(280, Int((rect?.height ?? (bounds.height - 60)).rounded()))
             osrBridge.ensureStarted(widthPt: initW, heightPt: initH)
             syncWebContent()
         } else {
-            webSlotFocused = false
+            state.webSlotFocused = false
             osrBridge.scheduleIdleShutdown(afterSeconds: 20.0)
         }
     }
@@ -621,7 +753,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 }
                 let desiredSid = state.activeSessionId
                 if remoteTerminalSessionId != desiredSid || remoteTerminal?.activeTerminalId == nil {
-                    let grid = renderer.currentTerminalGridSize
+                    let grid = controller.currentTerminalGridSize
                     remoteTerminalSessionId = desiredSid
                     remoteTerminal?.open(sessionId: desiredSid, cols: grid.cols, rows: grid.rows)
                 }
@@ -677,31 +809,23 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     }
 
     private func webSlotRectPt() -> CGRect? {
-        guard let idx = state.companionSlots.firstIndex(of: .web),
-              idx < state.currentSlotRectsPt.count else { return nil }
-        return state.currentSlotRectsPt[idx]
+        renderer.lastScene?.webSlotRectPt
     }
 
     private func slotKindAndRect(at pt: CGPoint) -> (index: Int, kind: CompanionSlotKind, rect: CGRect)? {
-        let count = min(state.companionSlots.count, state.currentSlotRectsPt.count)
-        let fsIdx = max(0, min(state.activeFullscreenSlotIndex, max(0, count - 1)))
-        // Check active fullscreen slot first so it wins during expansion morph
-        if fsIdx < count && state.currentSlotRectsPt[fsIdx].contains(pt) {
-            return (fsIdx, state.companionSlots[fsIdx], state.currentSlotRectsPt[fsIdx])
-        }
-        for i in 0..<count where i != fsIdx {
-            if state.currentSlotRectsPt[i].contains(pt) {
-                return (i, state.companionSlots[i], state.currentSlotRectsPt[i])
-            }
-        }
-        return nil
+        renderer.lastScene?.slotKindAndRect(
+            at: pt,
+            slots: state.companionSlots,
+            activeFullscreenSlotIndex: state.activeFullscreenSlotIndex
+        )
     }
 
     // MARK: - 120Hz ProMotion DisplayLink & True Damage-Driven 0Hz Idle Suspension
 
     func startDisplayLink() {
         stopDisplayLink()
-        let link = self.displayLink(target: self, selector: #selector(displayLinkTick(_:)))
+        let proxy = WeakDisplayLinkProxy(target: self)
+        let link = self.displayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.displayLink = link
@@ -739,7 +863,12 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
     }
 
-    @objc private func displayLinkTick(_ link: CADisplayLink) {
+    /// Zero-lag two-phase 120Hz frame loop:
+    /// 1. `renderer.prepareScene(...)` builds the immutable `RenderScene` (pure CPU, 0 state writes).
+    /// 2. Sync floating `NSTextView` composer overlay frame from `scene.composerRectPt` BEFORE GPU encode.
+    /// 3. Fire debounced OSR / PTY resize notifications cleanly outside GPU encoding.
+    /// 4. `renderer.encode(scene: ...)` submits read-only Metal commands.
+    func drawFrame(_ link: CADisplayLink) {
         let now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime()
         let dt = lastFrameTimestamp > 0 ? (now - lastFrameTimestamp) : (1.0 / 120.0)
         lastFrameTimestamp = now
@@ -756,18 +885,48 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
         let useOverlay = !inHarnessMode && !suppressOverlayComposer
 
-        let presented = autoreleasepool {
-            renderer.render(
-                to: metalLayer,
+        // Update web provider status snapshot on state BEFORE pure `prepareScene`
+        state.osrAvailable = osrBridge.isAvailable
+        state.osrFramesReceived = osrBridge.frameCount
+        state.osrStatusNote = osrBridge.statusNote
+
+        let sizePt = bounds.size
+        let pxW = max(4, Int((sizePt.width * scale).rounded()))
+        let pxH = max(4, Int((sizePt.height * scale).rounded()))
+        if Int(metalLayer.drawableSize.width) != pxW || Int(metalLayer.drawableSize.height) != pxH {
+            metalLayer.drawableSize = CGSize(width: pxW, height: pxH)
+        }
+
+        // Phase 1: Pure CPU scene preparation
+        let scene = renderer.prepareScene(
+            state: state,
+            windowW: Float(sizePt.width),
+            windowH: Float(sizePt.height),
+            scale: Float(scale),
+            useNativeOverlayComposer: useOverlay
+        )
+
+        // Sync layout-derived scroll bounds & floating NSTextView composer frame BEFORE GPU encode (0-frame lag!)
+        state.applyScrollMetrics(from: scene)
+        syncComposerOverlayGeometry(composerRectPt: scene.composerRectPt)
+
+        // Dispatch debounced OSR / PTY resize notifications cleanly outside GPU encoding
+        controller.notifySceneLayoutIfNeeded(
+            scene,
+            osrRunning: osrBridge.isRunning,
+            terminalActive: terminalPTY.isRunning || renderer.isRemoteTerminalConnected
+        )
+
+        // Phase 2: Read-only GPU command encoding
+        let presented: Bool = autoreleasepool {
+            guard let drawable = metalLayer.nextDrawable() else { return false }
+            return renderer.encode(
+                scene: scene,
                 state: state,
-                sizePt: bounds.size,
-                backingScale: scale,
-                useNativeOverlayComposer: useOverlay,
+                drawable: drawable,
                 captureToPNGPath: capturePath
             )
         }
-
-        syncComposerOverlayGeometry()
 
         if presented && !firstFrameReported {
             firstFrameReported = true
@@ -798,7 +957,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 pinchActive = true
                 lastMagnification = rec.magnification
                 state.expansionSpring.beginGesture(timestamp: now)
-            } else if state.currentArtifactRectPt.contains(loc) || state.expansionSpring.position > 0.15 {
+            } else if (renderer.lastScene?.activeArtifactRectPt.contains(loc) == true) || state.expansionSpring.position > 0.15 {
                 pinchActive = true
                 lastMagnification = rec.magnification
                 state.expansionSpring.beginGesture(timestamp: now)
@@ -829,12 +988,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     // MARK: - Pointer, Text Selection, Terminal & Chromium OSR Forwarding
 
     private func topHitRegion(at pt: CGPoint) -> HitRegion? {
-        for region in state.hitRegions.reversed() {
-            if region.rectPt.contains(pt) {
-                return region
-            }
-        }
-        return nil
+        renderer.lastScene?.topHitRegion(at: pt)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -901,412 +1055,149 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
     override func mouseDown(with event: NSEvent) {
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
-        let activeSid = state.activeSessionId ?? state.sessions.first?.id ?? "offline-1"
 
-        // Hit test in reverse painter order (topmost interactive controls first)
+        // Modal sheets (`⌘N` / `⌘P`) capture all clicks until dismissed
         if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen {
             if let region = topHitRegion(at: pt), case .modalSheetAction(let action) = region.action {
                 handleModalSheetAction(action)
             } else {
-                state.newSessionSheet.isOpen = false
-                state.pairHostSheet.isOpen = false
-                state.markDirty()
+                controller.setFocus(.none)
             }
             return
         }
 
+        let paletteRect = renderer.lastScene?.commandPaletteRectPt ?? .zero
+        let settingsRect = renderer.lastScene?.settingsSheetRectPt ?? .zero
+
         if let region = topHitRegion(at: pt) {
             // While `⌘K` Command Palette is open, only allow executing a palette item or clicking inside the card
             if renderer.commandPalette.isOpen {
-                if case .executePaletteItem(let action) = region.action {
-                    renderer.commandPalette.close()
-                    executePaletteAction(action)
-                    state.markDirty()
+                if case .executePaletteItem(let cmd) = region.action {
+                    controller.executePaletteCommand(cmd)
                     return
                 }
-                if !renderer.lastCommandPaletteRectPt.contains(pt) {
-                    renderer.commandPalette.close()
-                    state.markDirty()
+                if !paletteRect.contains(pt) {
+                    controller.setFocus(.none)
                 }
                 return
             }
 
             // While `⌘,` Settings Sheet is open, clicks outside dismiss it cleanly
-            if state.settingsOpen && !renderer.lastSettingsSheetRectPt.contains(pt) {
-                state.settingsOpen = false
-                state.markDirty()
+            if state.settingsOpen && !settingsRect.contains(pt) {
+                controller.setFocus(.none)
                 return
             }
 
+            // Platform-specific pointer interactions (OSR forwarding, drag-selection, frameless window drag)
             switch region.action {
-            case .selectSession(let sid):
-                blurComposer()
-                state.terminalFocused = false
-                webSlotFocused = false
-                renderer.selection.clearSelection()
-                client.selectSession(sid)
-                if client.isTailnetHost && state.companionSlots.contains(.terminal) {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.syncTerminalLifecycle()
-                    }
-                }
-                return
-
-            case .selectArtifact(let aid):
-                blurComposer()
-                state.terminalFocused = false
-                state.selectArtifact(aid)
-                syncOSRLifecycle()
-                return
-
-            case .focusComposer:
-                renderer.selection.clearSelection()
-                focusComposer()
-                return
-
-            case .selectScene(let mode):
-                blurComposer()
-                state.selectScene(mode)
-                syncOSRLifecycle()
-                return
-
-            case .toggleFullscreen:
-                state.toggleFullscreen()
-                return
-
-            case .toggleTheme:
-                state.toggleTheme()
-                if state.hasWebSlotOpen {
-                    syncWebContent()
-                }
-                return
-
-            case .toggleDeckFan:
-                state.toggleDeckFan()
-                return
-
-            case .toggleSkyCards:
-                state.toggleSkyCards()
-                return
-
-            case .promptPairing:
-                blurComposer()
-                openPairHostSheet()
-                return
-
-            case .sendPrompt:
-                submitComposer()
-                return
-
-            case .toggleSlot(let kind):
-                blurComposer()
-                state.toggleCompanionSlot(kind)
-                if kind == .diffs {
-                    client.fetchChanges(sessionId: activeSid)
-                }
-                syncOSRLifecycle()
-                syncTerminalLifecycle()
-                return
-
-            case .approveRequest(let reqId, let remember, let mode, let revision, let ended):
-                let isEnded = ended || (state.pendingRequests.first(where: { $0.requestId == reqId })?.ended ?? false)
-                guard !isEnded else {
-                    state.composerStatusNote = "Request ended — can only dismiss"
-                    state.composerStatusExpiry = state.elapsedTime + 3.0
-                    state.markDirty()
-                    return
-                }
-                client.answerRequest(
-                    sessionId: activeSid,
-                    requestId: reqId,
-                    behavior: "allow",
-                    remember: remember,
-                    mode: mode,
-                    expectedRevision: revision,
-                    ended: ended
-                )
-                return
-
-            case .denyRequest(let reqId, let cancel, let revision, let ended):
-                client.answerRequest(
-                    sessionId: activeSid,
-                    requestId: reqId,
-                    behavior: "deny",
-                    cancel: cancel,
-                    expectedRevision: revision,
-                    ended: ended
-                )
-                return
-
-            case .selectQuestionOption(let reqId, let question, let option):
-                if state.pendingRequests.first(where: { $0.requestId == reqId })?.ended == true {
-                    return
-                }
-                state.selectQuestionOption(requestId: reqId, question: question, option: option)
-                return
-
-            case .submitQuestionAnswers(let reqId, let revision, let ended):
-                let isEnded = ended || (state.pendingRequests.first(where: { $0.requestId == reqId })?.ended ?? false)
-                guard !isEnded else {
-                    state.composerStatusNote = "Request ended — can only dismiss"
-                    state.composerStatusExpiry = state.elapsedTime + 3.0
-                    state.markDirty()
-                    return
-                }
-                let answers = state.questionDraftAnswers[reqId] ?? [:]
-                client.answerRequest(
-                    sessionId: activeSid,
-                    requestId: reqId,
-                    behavior: "answer",
-                    answers: answers,
-                    expectedRevision: revision,
-                    ended: ended
-                )
-                return
-
-            case .selectDiffFile(let path):
-                state.selectedDiffFilePath = path
-                state.diffScrollSpring.snap(to: 0)
-                state.diffScrollY = 0
-                if let file = state.sessionChanges?.files.first(where: { $0.path == path }),
-                   file.hunks.isEmpty && !file.binary {
-                    client.fetchChanges(sessionId: activeSid, file: path)
-                }
-                state.markDirty()
-                return
-
-            case .refreshDiffs:
-                client.fetchChanges(sessionId: activeSid)
-                return
-
-            case .cyclePermissionMode:
-                let order = ["default", "acceptEdits", "auto", "plan"]
-                let nextIdx = ((order.firstIndex(of: state.activePermissionMode) ?? -1) + 1) % order.count
-                client.setPermissionMode(sessionId: activeSid, mode: order[nextIdx])
-                return
-
-            case .interruptTurn:
-                client.interruptSession(sessionId: activeSid)
-                return
-
-            case .promptNewSession:
-                blurComposer()
-                openNewSessionSheet()
-                return
-
-            case .archiveActiveSession:
-                client.archiveSession(sessionId: activeSid)
-                return
-
-            case .activatePreviewPort(let port):
-                client.activatePreview(port: port)
-                return
-
-            case .triggerSurfaceAction(let action, let label):
-                client.sendSurfaceIntent(action: action, label: label)
-                return
-
-            case .focusTerminal:
-                blurComposer()
-                renderer.selection.clearSelection()
-                webSlotFocused = false
-                state.terminalFocused = true
-                if let tIdx = state.companionSlots.firstIndex(of: .terminal) {
-                    state.activeFullscreenSlotIndex = tIdx
-                }
-                syncTerminalLifecycle()
-                window?.makeFirstResponder(self)
-                state.markDirty()
-                return
-
-            case .copyText(let str):
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(str, forType: .string)
-                state.composerStatusNote = "Copied to clipboard"
-                state.composerStatusExpiry = state.elapsedTime + 2.5
-                state.markDirty()
-                return
-
-            case .openURL(let urlStr):
-                if let url = URL(string: urlStr),
-                   let scheme = url.scheme?.lowercased(),
-                   (scheme == "http" || scheme == "https") {
-                    NSWorkspace.shared.open(url)
-                } else {
-                    state.composerStatusNote = "Blocked non-HTTP URL"
-                    state.composerStatusExpiry = state.elapsedTime + 2.5
-                    state.markDirty()
-                }
-                return
-
-            case .executePaletteItem(let action):
-                renderer.commandPalette.close()
-                executePaletteAction(action)
-                state.markDirty()
-                return
-
-            case .toggleToolExpand(let entryId):
-                if state.expandedToolIds.contains(entryId) {
-                    state.expandedToolIds.remove(entryId)
-                } else {
-                    state.expandedToolIds.insert(entryId)
-                }
-                state.markDirty()
-                return
-
-            case .toggleVoice:
-                toggleVoiceDictation()
-                return
-
-            case .toggleSettings:
-                toggleSettingsSheet()
-                return
-
-            case .closeSettings:
-                state.settingsOpen = false
-                state.markDirty()
-                return
-
-            case .shutdownOSR:
-                osrBridge.stop()
-                state.composerStatusNote = "Chromium OSR shut down (0 MB)"
-                state.composerStatusExpiry = state.elapsedTime + 3.0
-                state.markDirty()
-                return
-
-            case .startResizeDivider(let which):
-                blurComposer()
-                activeResizeDivider = which
-                state.activeResizeDivider = which
-                NSCursor.resizeLeftRight.set()
-                state.markDirty()
-                return
-
-            case .modalSheetAction(let action):
-                handleModalSheetAction(action)
-                return
-
-            case .removePendingAttachment(let id):
-                state.pendingAttachments.removeAll { $0.id == id }
-                renderer.imageCache.remove(forKey: "pending/\(id)")
-                state.markDirty()
-                return
-
             case .focusSlot(let idx):
-                if idx < state.companionSlots.count {
-                    state.activeFullscreenSlotIndex = idx
-                    let kind = state.companionSlots[idx]
-                    if kind == .web, let webRect = webSlotRectPt() {
-                        blurComposer()
-                        state.terminalFocused = false
-                        webSlotFocused = true
-                        renderer.selection.clearSelection()
-                        if pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
-                            window?.performDrag(with: event)
-                            return
-                        }
-                        osrMouseDownActive = true
-                        let relX = Double(pt.x - webRect.origin.x)
-                        let relY = Double(pt.y - webRect.origin.y)
-                        osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
-                        window?.makeFirstResponder(self)
-                        return
-                    }
-                    if kind == .diffs {
-                        if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-                            blurComposer()
-                            state.terminalFocused = false
-                            webSlotFocused = false
-                            textSelectionDragging = true
-                            window?.makeFirstResponder(self)
-                            return
-                        }
-                    }
-                }
-                blurComposer()
-                state.terminalFocused = false
-                webSlotFocused = false
-                if event.clickCount == 2 {
-                    state.toggleFullscreen()
-                    return
-                }
-                if pt.y < 40 {
-                    window?.performDrag(with: event)
-                }
+                handleSlotPointerDown(slotIndex: idx, pt: pt, event: event)
                 return
-
             case .artifactArea:
-                blurComposer()
-                // Allow dragging frameless window from top titlebar strip while fullscreen
-                if pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
-                    window?.performDrag(with: event)
-                    return
-                }
-                if let hitSlot = slotKindAndRect(at: pt) {
-                    state.activeFullscreenSlotIndex = hitSlot.index
-                    if hitSlot.kind == .web {
-                        state.terminalFocused = false
-                        webSlotFocused = true
-                        renderer.selection.clearSelection()
-                        osrMouseDownActive = true
-                        let relX = Double(pt.x - hitSlot.rect.origin.x)
-                        let relY = Double(pt.y - hitSlot.rect.origin.y)
-                        osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
-                        window?.makeFirstResponder(self)
-                        return
-                    }
-                    if hitSlot.kind == .diffs {
-                        if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-                            state.terminalFocused = false
-                            webSlotFocused = false
-                            textSelectionDragging = true
-                            window?.makeFirstResponder(self)
-                            return
-                        }
-                    }
-                }
-                if event.clickCount == 2 {
-                    state.toggleFullscreen()
-                    return
-                }
-                if pt.y < 40 {
-                    window?.performDrag(with: event)
-                }
+                handleArtifactAreaPointerDown(pt: pt, event: event)
+                return
+            default:
+                controller.handle(action: region.action)
                 return
             }
         }
 
         if renderer.commandPalette.isOpen {
-            if !renderer.lastCommandPaletteRectPt.contains(pt) {
-                renderer.commandPalette.close()
-                state.markDirty()
+            if !paletteRect.contains(pt) {
+                controller.setFocus(.none)
             }
             return
         }
 
         if state.settingsOpen {
-            if !renderer.lastSettingsSheetRectPt.contains(pt) {
-                state.settingsOpen = false
-                state.markDirty()
+            if !settingsRect.contains(pt) {
+                controller.setFocus(.none)
             }
             return
         }
 
         // Check native text selection in Chat / Diffs
         if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-            blurComposer()
-            state.terminalFocused = false
-            webSlotFocused = false
+            controller.setFocus(.none)
             textSelectionDragging = true
             window?.makeFirstResponder(self)
             return
         }
 
-        blurComposer()
-        state.terminalFocused = false
-        webSlotFocused = false
+        controller.setFocus(.none)
         renderer.selection.clearSelection()
         if pt.y < 42 {
+            window?.performDrag(with: event)
+        }
+    }
+
+    private func handleSlotPointerDown(slotIndex idx: Int, pt: CGPoint, event: NSEvent) {
+        if idx >= 0 && idx < state.companionSlots.count {
+            state.activeFullscreenSlotIndex = idx
+            let kind = state.companionSlots[idx]
+            if kind == .web, let webRect = webSlotRectPt() {
+                controller.setFocus(.webPreview)
+                if pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
+                    window?.performDrag(with: event)
+                    return
+                }
+                osrMouseDownActive = true
+                let relX = Double(pt.x - webRect.origin.x)
+                let relY = Double(pt.y - webRect.origin.y)
+                osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
+                return
+            }
+            if kind == .diffs {
+                if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
+                    controller.setFocus(.none)
+                    textSelectionDragging = true
+                    window?.makeFirstResponder(self)
+                    return
+                }
+            }
+        }
+        controller.setFocus(.none)
+        if event.clickCount == 2 {
+            controller.handle(action: .toggleFullscreen)
+            return
+        }
+        if pt.y < 40 {
+            window?.performDrag(with: event)
+        }
+    }
+
+    private func handleArtifactAreaPointerDown(pt: CGPoint, event: NSEvent) {
+        // Allow dragging frameless window from top titlebar strip while fullscreen
+        if pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
+            controller.setFocus(.none)
+            window?.performDrag(with: event)
+            return
+        }
+        if let hitSlot = slotKindAndRect(at: pt) {
+            state.activeFullscreenSlotIndex = hitSlot.index
+            if hitSlot.kind == .web {
+                controller.setFocus(.webPreview)
+                osrMouseDownActive = true
+                let relX = Double(pt.x - hitSlot.rect.origin.x)
+                let relY = Double(pt.y - hitSlot.rect.origin.y)
+                osrBridge.sendMouseDown(xPt: relX, yPt: relY, clickCount: event.clickCount)
+                return
+            }
+            if hitSlot.kind == .diffs {
+                if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
+                    controller.setFocus(.none)
+                    textSelectionDragging = true
+                    window?.makeFirstResponder(self)
+                    return
+                }
+            }
+        }
+        controller.setFocus(.none)
+        if event.clickCount == 2 {
+            controller.handle(action: .toggleFullscreen)
+            return
+        }
+        if pt.y < 40 {
             window?.performDrag(with: event)
         }
     }
@@ -1338,7 +1229,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         let pt = convert(event.locationInWindow, from: nil)
 
         // Cmd + vertical scroll acts as an accessible continuous pinch-zoom fallback
-        if event.modifierFlags.contains(.command) && (slotKindAndRect(at: pt) != nil || state.currentArtifactRectPt.contains(pt)) {
+        if event.modifierFlags.contains(.command) && (slotKindAndRect(at: pt) != nil || renderer.lastScene?.activeArtifactRectPt.contains(pt) == true) {
             let now = CACurrentMediaTime()
             if event.phase == .began {
                 state.expansionSpring.beginGesture(timestamp: now)
@@ -1415,80 +1306,51 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
 
         switch chars {
         case "\r":
-            state.toggleFullscreen()
+            controller.handle(action: .toggleFullscreen)
             return true
         case ",":
-            toggleSettingsSheet()
+            controller.toggleSettingsSheet()
             return true
         case "v" where flags.contains(.shift):
-            toggleVoiceDictation()
+            controller.handle(action: .toggleVoice)
             return true
         case "k":
-            state.settingsOpen = false
-            state.newSessionSheet.isOpen = false
-            state.pairHostSheet.isOpen = false
-            renderer.commandPalette.toggle(state: state)
-            if renderer.commandPalette.isOpen {
-                blurComposer()
-                state.terminalFocused = false
-                webSlotFocused = false
-                renderer.selection.searchOpen = false
-                window?.makeFirstResponder(self)
-            }
-            state.markDirty()
+            controller.toggleCommandPalette()
             return true
         case "f":
-            renderer.commandPalette.close()
-            state.newSessionSheet.isOpen = false
-            state.pairHostSheet.isOpen = false
-            renderer.selection.searchOpen.toggle()
-            if renderer.selection.searchOpen {
-                blurComposer()
-                state.terminalFocused = false
-                webSlotFocused = false
-                window?.makeFirstResponder(self)
+            controller.toggleFindBar()
+            return true
+        case "g" where renderer.selection.searchOpen:
+            if flags.contains(.shift) {
+                controller.prevFindMatch()
             } else {
-                renderer.selection.searchQuery = ""
-                renderer.selection.searchMatches = []
+                controller.nextFindMatch()
             }
-            state.markDirty()
             return true
         case "n":
-            openNewSessionSheet()
+            controller.openNewSessionSheet()
             return true
         case "r":
-            if let sid = state.activeSessionId ?? state.sessions.first?.id {
-                client.fetchChanges(sessionId: sid)
-            }
+            controller.handle(action: .retryOutbox)
+            controller.handle(action: .refreshDiffs)
             return true
         case "t":
-            state.toggleCompanionSlot(.terminal)
-            syncTerminalLifecycle()
+            controller.handle(action: .toggleSlot(.terminal))
             if state.companionSlots.contains(.terminal) {
-                blurComposer()
-                state.terminalFocused = true
-                webSlotFocused = false
-                window?.makeFirstResponder(self)
+                controller.setFocus(.terminal)
             }
             return true
         case "d":
-            state.toggleCompanionSlot(.diffs)
-            if let sid = state.activeSessionId ?? state.sessions.first?.id {
-                client.fetchChanges(sessionId: sid)
-            }
+            controller.handle(action: .toggleSlot(.diffs))
             return true
         case "l" where flags.contains(.shift):
-            state.toggleTheme()
-            if state.hasWebSlotOpen {
-                syncWebContent()
-            }
+            controller.handle(action: .toggleTheme)
             return true
         case "h" where flags.contains(.shift), "i":
-            state.showHud.toggle()
-            state.markDirty()
+            controller.executePaletteCommand(.toggleHud)
             return true
         case "p":
-            openPairHostSheet()
+            controller.openPairHostSheet()
             return true
         case "q":
             NSApp.terminate(nil)
@@ -1496,21 +1358,6 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         default:
             return false
         }
-    }
-
-    private func toggleSettingsSheet() {
-        state.settingsOpen.toggle()
-        if state.settingsOpen {
-            renderer.commandPalette.close()
-            state.newSessionSheet.isOpen = false
-            state.pairHostSheet.isOpen = false
-            renderer.selection.searchOpen = false
-            blurComposer()
-            state.terminalFocused = false
-            webSlotFocused = false
-            window?.makeFirstResponder(self)
-        }
-        state.markDirty()
     }
 
     private func toggleVoiceDictation() {
@@ -1541,7 +1388,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                         self.state.composerText = existing + " " + trimmed
                     }
                     self.syncComposerTextToOverlay()
-                    self.focusComposer()
+                    self.controller.setFocus(.composer)
                     self.state.composerStatusNote = "Transcribed voice"
                     self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
                     self.state.markDirty()
@@ -1556,96 +1403,10 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
     }
 
-    private func executePaletteAction(_ action: PaletteAction) {
-        let activeSid = state.activeSessionId ?? state.sessions.first?.id ?? "offline-1"
-        switch action {
-        case .selectSession(let sid):
-            blurComposer()
-            state.terminalFocused = false
-            webSlotFocused = false
-            renderer.selection.clearSelection()
-            client.selectSession(sid)
-            if client.isTailnetHost && state.companionSlots.contains(.terminal) {
-                DispatchQueue.main.async { [weak self] in
-                    self?.syncTerminalLifecycle()
-                }
-            }
-        case .selectArtifact(let aid):
-            blurComposer()
-            state.terminalFocused = false
-            state.selectArtifact(aid)
-            syncOSRLifecycle()
-        case .toggleSlot(let kind):
-            blurComposer()
-            state.toggleCompanionSlot(kind)
-            if kind == .diffs {
-                client.fetchChanges(sessionId: activeSid)
-            }
-            syncOSRLifecycle()
-            syncTerminalLifecycle()
-        case .newSession:
-            openNewSessionSheet()
-        case .toggleFullscreen:
-            state.toggleFullscreen()
-        case .toggleTheme:
-            state.toggleTheme()
-            if state.hasWebSlotOpen {
-                syncWebContent()
-            }
-        case .toggleHud:
-            state.showHud.toggle()
-        case .openSearch:
-            renderer.selection.searchOpen = true
-            blurComposer()
-            state.terminalFocused = false
-            webSlotFocused = false
-            window?.makeFirstResponder(self)
-        case .promptPairing:
-            openPairHostSheet()
-        case .cyclePermissionMode:
-            let order = ["default", "acceptEdits", "auto", "plan"]
-            let nextIdx = ((order.firstIndex(of: state.activePermissionMode) ?? -1) + 1) % order.count
-            client.setPermissionMode(sessionId: activeSid, mode: order[nextIdx])
-        case .interruptTurn:
-            client.interruptSession(sessionId: activeSid)
-        case .archiveActiveSession:
-            client.archiveSession(sessionId: activeSid)
-        case .refreshDiffs:
-            client.fetchChanges(sessionId: activeSid)
-        case .activatePreviewPort(let port):
-            client.activatePreview(port: port)
-        case .openSettings:
-            if !state.settingsOpen {
-                toggleSettingsSheet()
-            }
-        case .toggleVoice:
-            toggleVoiceDictation()
-        }
-        state.markDirty()
-    }
-
     private func handleEscapeAction() {
-        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen {
-            state.newSessionSheet.isOpen = false
-            state.pairHostSheet.isOpen = false
-            state.markDirty()
-            return
-        }
-        if renderer.commandPalette.isOpen {
-            renderer.commandPalette.close()
-            state.markDirty()
-            return
-        }
-        if state.settingsOpen {
-            state.settingsOpen = false
-            state.markDirty()
-            return
-        }
-        if renderer.selection.searchOpen {
-            renderer.selection.searchOpen = false
-            renderer.selection.searchQuery = ""
-            renderer.selection.searchMatches = []
-            state.markDirty()
+        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen ||
+            renderer.commandPalette.isOpen || state.settingsOpen || renderer.selection.searchOpen {
+            controller.setFocus(.none)
             return
         }
         if state.composerFocused {
@@ -1653,7 +1414,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 composerTextView.string = ""
                 syncComposerStateFromTextView()
             } else {
-                blurComposer()
+                controller.setFocus(.none)
             }
         } else if state.expansionSpring.target > 0.5 {
             state.setFullscreen(false)
@@ -1663,41 +1424,10 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
     }
 
-    func openPairHostSheet() {
-        renderer.commandPalette.close()
-        state.settingsOpen = false
-        state.newSessionSheet.isOpen = false
-        renderer.selection.searchOpen = false
-        blurComposer()
-        state.terminalFocused = false
-        webSlotFocused = false
-        state.pairHostSheet.reset()
-        state.pairHostSheet.isOpen = true
-        window?.makeFirstResponder(self)
-        state.markDirty()
-    }
-
-    func openNewSessionSheet() {
-        renderer.commandPalette.close()
-        state.settingsOpen = false
-        state.pairHostSheet.isOpen = false
-        renderer.selection.searchOpen = false
-        blurComposer()
-        state.terminalFocused = false
-        webSlotFocused = false
-        state.newSessionSheet.reset(folders: state.startOptions.folders, activeCwd: state.activeSessionCwd)
-        state.newSessionSheet.isOpen = true
-        window?.makeFirstResponder(self)
-        client.fetchStartOptions()
-        state.markDirty()
-    }
-
-    private func handleModalSheetAction(_ action: ModalSheetHitAction) {
+    func handleModalSheetAction(_ action: ModalSheetHitAction) {
         switch action {
         case .dismissSheet:
-            state.newSessionSheet.isOpen = false
-            state.pairHostSheet.isOpen = false
-            state.markDirty()
+            controller.setFocus(.none)
         case .selectNewSessionFolder(let idx):
             state.newSessionSheet.selectFolder(at: idx)
             state.markDirty()
@@ -1752,9 +1482,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             DispatchQueue.main.async {
                 self.state.newSessionSheet.isSubmitting = false
                 if result.ok {
-                    self.state.newSessionSheet.isOpen = false
                     self.state.newSessionSheet.promptText = ""
                     self.state.newSessionSheet.errorMessage = nil
+                    self.controller.setFocus(.none)
                 } else {
                     self.state.newSessionSheet.errorMessage = result.message
                 }
@@ -1783,8 +1513,8 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             DispatchQueue.main.async {
                 self.state.pairHostSheet.isSubmitting = false
                 if result.ok {
-                    self.state.pairHostSheet.isOpen = false
                     self.state.pairHostSheet.reset()
+                    self.controller.setFocus(.none)
                     self.state.composerStatusNote = "Paired with \(self.state.hostURL.host ?? "host")"
                     self.state.composerStatusExpiry = self.state.elapsedTime + 3.5
                 } else {
@@ -1820,8 +1550,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                     toCopy = state.composerText.isEmpty ? (state.entries.last?.text ?? "") : state.composerText
                 }
                 if !toCopy.isEmpty {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(toCopy, forType: .string)
+                    copyToClipboard(toCopy)
                 }
                 return
             }
@@ -1849,6 +1578,13 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                     }
                     return
                 }
+                if renderer.selection.searchOpen && !state.composerFocused {
+                    if !pasteStr.isEmpty {
+                        let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
+                        controller.updateFindQuery(renderer.selection.searchQuery + singleLine)
+                    }
+                    return
+                }
                 if state.terminalFocused {
                     if !pasteStr.isEmpty {
                         if client.isTailnetHost {
@@ -1862,7 +1598,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                     }
                     return
                 }
-                if webSlotFocused && osrBridge.isRunning {
+                if state.webSlotFocused && osrBridge.isRunning {
                     if !pasteStr.isEmpty {
                         osrBridge.sendPaste(pasteStr)
                     }
@@ -1871,7 +1607,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
                 if tryPasteAttachmentsFromGeneralPasteboard() {
                     return
                 }
-                focusComposer()
+                controller.setFocus(.composer)
                 composerTextView.paste(nil)
                 syncComposerStateFromTextView()
                 return
@@ -1887,8 +1623,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         // 0A. Active Floating Liquid Glass "New Session" sheet (`⌘N`)
         if state.newSessionSheet.isOpen {
             if event.keyCode == 53 { // Escape
-                state.newSessionSheet.isOpen = false
-                state.markDirty()
+                controller.setFocus(.none)
                 return
             }
             if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
@@ -1918,8 +1653,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         // 0B. Active Floating Liquid Glass "Pair Host" 6-digit code sheet (`⌘P`)
         if state.pairHostSheet.isOpen {
             if event.keyCode == 53 { // Escape
-                state.pairHostSheet.isOpen = false
-                state.markDirty()
+                controller.setFocus(.none)
                 return
             }
             if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
@@ -1944,8 +1678,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         // 0. Active Liquid Glass `⌘K` Command Palette typing & navigation
         if renderer.commandPalette.isOpen {
             if event.keyCode == 53 { // Escape
-                renderer.commandPalette.close()
-                state.markDirty()
+                controller.setFocus(.none)
                 return
             }
             if event.keyCode == 126 { // Up Arrow
@@ -1960,12 +1693,10 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             }
             if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
                 if let item = renderer.commandPalette.selectedItem() {
-                    renderer.commandPalette.close()
-                    executePaletteAction(item.action)
+                    controller.executePaletteCommand(item.action)
                 } else {
-                    renderer.commandPalette.close()
+                    controller.setFocus(.none)
                 }
-                state.markDirty()
                 return
             }
             if event.keyCode == 51 { // Backspace
@@ -1987,33 +1718,28 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
             return
         }
 
-        // 1. Active `⌘F` Find-in-Thread search bar typing
+        // 1. Active `⌘F` Find-in-Thread search bar typing (full-document + visible match sync!)
         if renderer.selection.searchOpen && !state.composerFocused {
             if event.keyCode == 53 { // Escape closes search
                 handleEscapeAction()
                 return
             }
             if event.keyCode == 36 || event.keyCode == 76 { // Enter / Shift+Enter cycles matches
-                if flags.contains(.shift) {
-                    renderer.selection.prevSearchMatch()
-                } else {
-                    renderer.selection.nextSearchMatch()
-                }
-                state.markDirty()
+                controller.stepFindMatch(delta: flags.contains(.shift) ? -1 : 1)
                 return
             }
             if event.keyCode == 51 { // Backspace
-                if !renderer.selection.searchQuery.isEmpty {
-                    renderer.selection.searchQuery.removeLast()
-                    state.markDirty()
+                var q = renderer.selection.searchQuery
+                if !q.isEmpty {
+                    q.removeLast()
+                    controller.updateFindQuery(q)
                 }
                 return
             }
             if !flags.contains(.command) && !flags.contains(.control),
                let typed = event.characters, !typed.isEmpty,
                typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                renderer.selection.searchQuery.append(typed)
-                state.markDirty()
+                controller.updateFindQuery(renderer.selection.searchQuery + typed)
                 return
             }
             return
@@ -2037,9 +1763,9 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         }
 
         // 3. Chromium OSR `.web` slot focused keyboard forwarding
-        if webSlotFocused && state.hasWebSlotOpen && osrBridge.isRunning {
+        if state.webSlotFocused && state.hasWebSlotOpen && osrBridge.isRunning {
             if event.keyCode == 53 {
-                webSlotFocused = false
+                controller.setFocus(.none)
                 handleEscapeAction()
                 return
             }
@@ -2056,7 +1782,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate {
         // 5. Safety: never allow stray keypresses to auto-approve a pending request (explicit clicks only!)
         // Printable typing focuses the native AppKit multi-line composer seamlessly
         if !flags.contains(.command) && !flags.contains(.control) {
-            focusComposer()
+            controller.setFocus(.composer)
             composerTextView.keyDown(with: event)
         }
     }

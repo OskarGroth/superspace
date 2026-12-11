@@ -8,22 +8,24 @@ public struct TermCell: Equatable, Sendable {
     public static let defaultFg = SIMD4<Float>(0.88, 0.90, 0.93, 1.0)
     public static let defaultBg = SIMD4<Float>(0.0, 0.0, 0.0, 0.0)
 
-    public var char: Character
+    public var char: String
     public var fg: SIMD4<Float>
     public var bg: SIMD4<Float>
     public var bold: Bool
     public var dim: Bool
     public var inverse: Bool
     public var underline: Bool
+    public var isContinuation: Bool
 
     public init(
-        char: Character = " ",
+        char: String = " ",
         fg: SIMD4<Float> = TermCell.defaultFg,
         bg: SIMD4<Float> = TermCell.defaultBg,
         bold: Bool = false,
         dim: Bool = false,
         inverse: Bool = false,
-        underline: Bool = false
+        underline: Bool = false,
+        isContinuation: Bool = false
     ) {
         self.char = char
         self.fg = fg
@@ -32,8 +34,11 @@ public struct TermCell: Equatable, Sendable {
         self.dim = dim
         self.inverse = inverse
         self.underline = underline
+        self.isContinuation = isContinuation
     }
 }
+
+public typealias TerminalCell = TermCell
 
 /// Immutable thread-safe snapshot of the terminal state for 120Hz Metal rendering.
 public struct TerminalSnapshot: Sendable {
@@ -157,7 +162,7 @@ public final class TerminalEmulator: @unchecked Sendable {
             underline = false
         }
 
-        func makeCell(_ char: Character = " ") -> TermCell {
+        func makeCell(_ char: String = " ", isContinuation: Bool = false) -> TermCell {
             TermCell(
                 char: char,
                 fg: fg,
@@ -165,7 +170,8 @@ public final class TerminalEmulator: @unchecked Sendable {
                 bold: bold,
                 dim: dim,
                 inverse: inverse,
-                underline: underline
+                underline: underline,
+                isContinuation: isContinuation
             )
         }
     }
@@ -378,15 +384,16 @@ public final class TerminalEmulator: @unchecked Sendable {
             } else {
                 rowCells = screen[idx - sbCount]
             }
-            var chars: [Character] = []
-            chars.reserveCapacity(rowCells.count)
+            var lineStr = ""
+            lineStr.reserveCapacity(rowCells.count)
             for cell in rowCells {
-                chars.append(cell.char)
+                if cell.isContinuation { continue }
+                lineStr.append(cell.char)
             }
-            while let last = chars.last, last == " " {
-                chars.removeLast()
+            while lineStr.last == " " {
+                lineStr.removeLast()
             }
-            outputLines.append(String(chars))
+            outputLines.append(lineStr)
         }
         return outputLines.joined(separator: "\n")
     }
@@ -437,7 +444,12 @@ public final class TerminalEmulator: @unchecked Sendable {
                 padded.append(contentsOf: repeatElement(TermCell(), count: newCols - row.count))
                 return padded
             } else {
-                return Array(row.prefix(newCols))
+                var trimmed = Array(row.prefix(newCols))
+                if newCols > 0 && row[newCols].isContinuation {
+                    let split = trimmed[newCols - 1]
+                    trimmed[newCols - 1] = TermCell(char: " ", fg: split.fg, bg: split.bg)
+                }
+                return trimmed
             }
         }
 
@@ -451,7 +463,7 @@ public final class TerminalEmulator: @unchecked Sendable {
             // Trim empty trailing lines below cursor first; push remaining top overflow to scrollback.
             var remaining = excess
             while remaining > 0 && result.count > targetCursorRow + 1 {
-                if let last = result.last, last.allSatisfy({ $0.char == " " && $0.bg == TermCell.defaultBg }) {
+                if let last = result.last, last.allSatisfy({ !$0.isContinuation && $0.char == " " && $0.bg == TermCell.defaultBg }) {
                     result.removeLast()
                     remaining -= 1
                 } else {
@@ -542,7 +554,7 @@ public final class TerminalEmulator: @unchecked Sendable {
                 utf8Buffer.removeAll(keepingCapacity: true)
                 utf8ExpectedLength = 0
             }
-            putCharLocked(Character(UnicodeScalar(byte)))
+            putScalarLocked(UnicodeScalar(byte))
             return
         }
 
@@ -570,8 +582,8 @@ public final class TerminalEmulator: @unchecked Sendable {
                 let decoded = String(decoding: utf8Buffer, as: UTF8.self)
                 utf8Buffer.removeAll(keepingCapacity: true)
                 utf8ExpectedLength = 0
-                for ch in decoded {
-                    putCharLocked(ch)
+                for scalar in decoded.unicodeScalars {
+                    putScalarLocked(scalar)
                 }
             }
         } else {
@@ -679,16 +691,171 @@ public final class TerminalEmulator: @unchecked Sendable {
         }
     }
 
+    // MARK: - Unicode Display Width (East Asian Width / Emoji / Combining Marks)
+
+    /// Returns the terminal cell display width (`0`, `1`, or `2`) for a Unicode scalar:
+    /// - `0`: combining marks (`Mn`, `Me`), format/ZWJ (`Cf`), variation selectors, controls.
+    /// - `2`: East Asian Wide/Fullwidth (CJK Unified Ideographs, Hiragana, Katakana, Hangul
+    ///   Syllables, Fullwidth forms) and emoji presentation blocks.
+    /// - `1`: ordinary ASCII, Latin, symbols, and box-drawing characters.
+    public static func displayWidth(of scalar: UnicodeScalar) -> Int {
+        let v = scalar.value
+
+        // Fast path: printable ASCII
+        if v >= 0x20 && v <= 0x7E {
+            return 1
+        }
+
+        // C0 / DEL / C1 controls
+        if v < 0x20 || (v >= 0x7F && v <= 0x9F) {
+            return 0
+        }
+
+        // Combining marks (Mn, Me), format characters (Cf, including ZWJ/ZWNJ), variation selectors,
+        // and Hangul Jamo medial/trailing vowels
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .enclosingMark, .format:
+            return 0
+        default:
+            break
+        }
+        if (v >= 0xFE00 && v <= 0xFE0F) ||
+            (v >= 0xE0100 && v <= 0xE01EF) ||
+            v == 0x200B || v == 0x200C || v == 0x200D || v == 0xFEFF ||
+            (v >= 0x1160 && v <= 0x11FF) ||
+            (v >= 0xD7B0 && v <= 0xD7FF) {
+            return 0
+        }
+
+        // Default-emoji presentation scalars (keeps ASCII digits & box-drawing at width 1)
+        if scalar.properties.isEmojiPresentation {
+            return 2
+        }
+
+        // East Asian Wide / Fullwidth & common emoji blocks
+        if (v >= 0x1100 && v <= 0x115F) ||      // Hangul Jamo initial consonants
+            v == 0x2329 || v == 0x232A ||       // Left/Right-Pointing Angle Brackets
+            (v >= 0x2E80 && v <= 0x303E) ||     // CJK Radicals .. CJK Symbols & Punctuation
+            (v >= 0x3040 && v <= 0x309F) ||     // Hiragana
+            (v >= 0x30A0 && v <= 0x30FF) ||     // Katakana
+            (v >= 0x3100 && v <= 0x32FF) ||     // Bopomofo, Hangul Compat Jamo, Kanbun, Enclosed CJK
+            (v >= 0x3300 && v <= 0x4DBF) ||     // CJK Compatibility + CJK Ext A
+            (v >= 0x4E00 && v <= 0xA4CF) ||     // CJK Unified Ideographs + Yi
+            (v >= 0xA960 && v <= 0xA97F) ||     // Hangul Jamo Extended-A
+            (v >= 0xAC00 && v <= 0xD7A3) ||     // Hangul Syllables
+            (v >= 0xF900 && v <= 0xFAFF) ||     // CJK Compatibility Ideographs
+            (v >= 0xFE10 && v <= 0xFE19) ||     // Vertical Forms
+            (v >= 0xFE30 && v <= 0xFE6F) ||     // CJK Compatibility Forms + Small Form Variants
+            (v >= 0xFF01 && v <= 0xFF60) ||     // Fullwidth ASCII / Punctuation
+            (v >= 0xFFE0 && v <= 0xFFE6) ||     // Fullwidth Symbol Variants
+            v == 0x1F004 || v == 0x1F0CF ||     // Mahjong / Playing Card
+            v == 0x1F18E ||
+            (v >= 0x1F191 && v <= 0x1F19A) ||   // Squared Emoji Abbreviations
+            (v >= 0x1F200 && v <= 0x1F2FF) ||   // Enclosed Ideographic Supplement
+            (v >= 0x1F300 && v <= 0x1F64F) ||   // Misc Symbols & Pictographs, Emoticons
+            (v >= 0x1F680 && v <= 0x1F6FF) ||   // Transport & Map Symbols
+            (v >= 0x1F900 && v <= 0x1F9FF) ||   // Supplemental Symbols & Pictographs
+            (v >= 0x1FA70 && v <= 0x1FAFF) ||   // Symbols & Pictographs Extended-A
+            (v >= 0x20000 && v <= 0x2FFFD) ||   // CJK Extensions B–F
+            (v >= 0x30000 && v <= 0x3FFFD) {    // CJK Extensions G+
+            return 2
+        }
+
+        return 1
+    }
+
     // MARK: - Character Placement & Scrolling
 
-    private func putCharLocked(_ char: Character) {
+    private func clearWidePairIfNeededLocked(row: Int, col: Int) {
+        guard row >= 0 && row < rows && col >= 0 && col < cols else { return }
+        if screen[row][col].isContinuation {
+            if col > 0 {
+                let lead = screen[row][col - 1]
+                screen[row][col - 1] = TermCell(char: " ", fg: lead.fg, bg: lead.bg)
+            }
+            let cur = screen[row][col]
+            screen[row][col] = TermCell(char: " ", fg: cur.fg, bg: cur.bg)
+        } else if col + 1 < cols && screen[row][col + 1].isContinuation {
+            let trail = screen[row][col + 1]
+            screen[row][col + 1] = TermCell(char: " ", fg: trail.fg, bg: trail.bg)
+        }
+    }
+
+    private func putScalarLocked(_ scalar: UnicodeScalar) {
+        let width = Self.displayWidth(of: scalar)
+
+        if width == 0 {
+            // Attach combining marks / ZWJ / variation selectors onto the previous cell without advancing cursor.
+            guard scalar.value >= 0x20, cursorRow >= 0 && cursorRow < rows else { return }
+            let targetCol: Int?
+            if pendingWrap {
+                let lastCol = min(cols - 1, cursorCol)
+                if lastCol >= 0 && screen[cursorRow][lastCol].isContinuation {
+                    targetCol = lastCol > 0 ? lastCol - 1 : nil
+                } else {
+                    targetCol = lastCol >= 0 ? lastCol : nil
+                }
+            } else if cursorCol > 0 {
+                let prevCol = min(cols - 1, cursorCol - 1)
+                if screen[cursorRow][prevCol].isContinuation {
+                    targetCol = prevCol > 0 ? prevCol - 1 : nil
+                } else {
+                    targetCol = prevCol
+                }
+            } else {
+                targetCol = nil
+            }
+            if let col = targetCol, col >= 0 && col < cols {
+                screen[cursorRow][col].char.unicodeScalars.append(scalar)
+            }
+            return
+        }
+
         if pendingWrap {
             pendingWrap = false
             cursorCol = 0
             lineFeedLocked()
         }
+
+        if width == 2 {
+            if cols == 1 {
+                if cursorRow >= 0 && cursorRow < rows {
+                    screen[cursorRow][0] = style.makeCell(String(scalar), isContinuation: false)
+                }
+                pendingWrap = true
+                return
+            }
+
+            // If at the last column, wrap cleanly to the next line so the 2-cell wide glyph never splits.
+            if cursorCol >= cols - 1 {
+                if cursorRow >= 0 && cursorRow < rows && cursorCol >= 0 && cursorCol < cols {
+                    clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol)
+                    screen[cursorRow][cursorCol] = style.makeCell(" ", isContinuation: false)
+                }
+                cursorCol = 0
+                lineFeedLocked()
+            }
+
+            if cursorRow >= 0 && cursorRow < rows && cursorCol >= 0 && cursorCol + 1 < cols {
+                clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol)
+                clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol + 1)
+                screen[cursorRow][cursorCol] = style.makeCell(String(scalar), isContinuation: false)
+                screen[cursorRow][cursorCol + 1] = style.makeCell("", isContinuation: true)
+            }
+
+            if cursorCol + 2 >= cols {
+                cursorCol = cols - 1
+                pendingWrap = true
+            } else {
+                cursorCol += 2
+            }
+            return
+        }
+
+        // Standard width-1 cell
         if cursorRow >= 0 && cursorRow < rows && cursorCol >= 0 && cursorCol < cols {
-            screen[cursorRow][cursorCol] = style.makeCell(char)
+            clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol)
+            screen[cursorRow][cursorCol] = style.makeCell(String(scalar), isContinuation: false)
         }
         if cursorCol + 1 >= cols {
             pendingWrap = true
@@ -875,14 +1042,7 @@ public final class TerminalEmulator: @unchecked Sendable {
             eraseLineLocked(mode: p0)
 
         case 0x58: // 'X' ECH (Erase Characters)
-            let n = max(1, p0)
-            let end = min(cols, cursorCol + n)
-            let blank = TermCell(char: " ", fg: style.fg, bg: style.bg)
-            if cursorCol < end {
-                for c in cursorCol..<end {
-                    screen[cursorRow][c] = blank
-                }
-            }
+            eraseCharsLocked(count: max(1, p0))
 
         case 0x4C: // 'L' IL (Insert Lines)
             insertLinesLocked(count: max(1, p0))
@@ -988,6 +1148,7 @@ public final class TerminalEmulator: @unchecked Sendable {
         switch mode {
         case 0: // Cursor to end of display
             if cursorCol < cols {
+                clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol)
                 for c in cursorCol..<cols {
                     screen[cursorRow][c] = blank
                 }
@@ -1005,6 +1166,7 @@ public final class TerminalEmulator: @unchecked Sendable {
             }
             let end = min(cols - 1, cursorCol)
             if end >= 0 {
+                clearWidePairIfNeededLocked(row: cursorRow, col: end)
                 for c in 0...end {
                     screen[cursorRow][c] = blank
                 }
@@ -1025,6 +1187,7 @@ public final class TerminalEmulator: @unchecked Sendable {
         switch mode {
         case 0: // Cursor to end of line
             if cursorCol < cols {
+                clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol)
                 for c in cursorCol..<cols {
                     screen[cursorRow][c] = blank
                 }
@@ -1032,6 +1195,7 @@ public final class TerminalEmulator: @unchecked Sendable {
         case 1: // Start of line to cursor (inclusive)
             let end = min(cols - 1, cursorCol)
             if end >= 0 {
+                clearWidePairIfNeededLocked(row: cursorRow, col: end)
                 for c in 0...end {
                     screen[cursorRow][c] = blank
                 }
@@ -1073,11 +1237,61 @@ public final class TerminalEmulator: @unchecked Sendable {
         }
     }
 
+    private static func isWideLeadCell(_ cell: TermCell) -> Bool {
+        guard !cell.isContinuation, let first = cell.char.unicodeScalars.first else { return false }
+        return displayWidth(of: first) == 2
+    }
+
+    /// Repairs orphaned wide-character halves at `(row, col)`:
+    /// - An orphaned continuation cell (`isContinuation == true` without a wide lead at `col - 1`), or
+    /// - A wide lead cell whose trailing continuation at `col + 1` is missing or out of bounds.
+    private func repairWideBoundaryLocked(row: Int, col: Int) {
+        guard row >= 0 && row < rows && col >= 0 && col < cols else { return }
+        let cell = screen[row][col]
+        if cell.isContinuation {
+            let hasValidLead = (col > 0) && Self.isWideLeadCell(screen[row][col - 1])
+            if !hasValidLead {
+                screen[row][col] = TermCell(char: " ", fg: cell.fg, bg: cell.bg)
+            }
+        } else if cols > 1 && Self.isWideLeadCell(cell) {
+            let hasValidContinuation = (col + 1 < cols) && screen[row][col + 1].isContinuation
+            if !hasValidContinuation {
+                screen[row][col] = TermCell(char: " ", fg: cell.fg, bg: cell.bg)
+            }
+        }
+    }
+
+    private func eraseCharsLocked(count: Int) {
+        guard cursorRow >= 0 && cursorRow < rows && cursorCol >= 0 && cursorCol < cols else { return }
+        let n = min(max(1, count), cols - cursorCol)
+        guard n > 0 else { return }
+        let end = cursorCol + n
+        let blank = TermCell(char: " ", fg: style.fg, bg: style.bg)
+        clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol)
+        clearWidePairIfNeededLocked(row: cursorRow, col: end - 1)
+        for c in cursorCol..<end {
+            screen[cursorRow][c] = blank
+        }
+        repairWideBoundaryLocked(row: cursorRow, col: cursorCol - 1)
+        repairWideBoundaryLocked(row: cursorRow, col: cursorCol)
+        repairWideBoundaryLocked(row: cursorRow, col: end - 1)
+        repairWideBoundaryLocked(row: cursorRow, col: end)
+    }
+
     private func deleteCharsLocked(count: Int) {
         pendingWrap = false
+        guard cursorRow >= 0 && cursorRow < rows && cursorCol >= 0 && cursorCol < cols else { return }
         let n = min(count, cols - cursorCol)
         guard n > 0 else { return }
         let blank = TermCell(char: " ", fg: style.fg, bg: style.bg)
+        // Break any wide pairs straddling the deletion cut boundaries BEFORE shifting so
+        // a surviving wide lead can never accidentally glue onto a shifted continuation cell.
+        if screen[cursorRow][cursorCol].isContinuation {
+            clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol)
+        }
+        if cursorCol + n < cols && screen[cursorRow][cursorCol + n].isContinuation {
+            clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol + n)
+        }
         if cursorCol + n < cols {
             for c in cursorCol..<(cols - n) {
                 screen[cursorRow][c] = screen[cursorRow][c + n]
@@ -1086,13 +1300,23 @@ public final class TerminalEmulator: @unchecked Sendable {
         for c in (cols - n)..<cols {
             screen[cursorRow][c] = blank
         }
+        repairWideBoundaryLocked(row: cursorRow, col: cursorCol - 1)
+        repairWideBoundaryLocked(row: cursorRow, col: cursorCol)
+        repairWideBoundaryLocked(row: cursorRow, col: cols - n - 1)
+        repairWideBoundaryLocked(row: cursorRow, col: cols - n)
+        repairWideBoundaryLocked(row: cursorRow, col: cols - 1)
     }
 
     private func insertCharsLocked(count: Int) {
         pendingWrap = false
+        guard cursorRow >= 0 && cursorRow < rows && cursorCol >= 0 && cursorCol < cols else { return }
         let n = min(count, cols - cursorCol)
         guard n > 0 else { return }
         let blank = TermCell(char: " ", fg: style.fg, bg: style.bg)
+        // If inserting in the middle of a wide pair, clear both halves cleanly before shifting.
+        if screen[cursorRow][cursorCol].isContinuation {
+            clearWidePairIfNeededLocked(row: cursorRow, col: cursorCol)
+        }
         if cursorCol + n < cols {
             for c in stride(from: cols - 1, through: cursorCol + n, by: -1) {
                 screen[cursorRow][c] = screen[cursorRow][c - n]
@@ -1101,6 +1325,11 @@ public final class TerminalEmulator: @unchecked Sendable {
         for c in cursorCol..<(cursorCol + n) {
             screen[cursorRow][c] = blank
         }
+        repairWideBoundaryLocked(row: cursorRow, col: cursorCol - 1)
+        repairWideBoundaryLocked(row: cursorRow, col: cursorCol)
+        repairWideBoundaryLocked(row: cursorRow, col: cursorCol + n - 1)
+        repairWideBoundaryLocked(row: cursorRow, col: cursorCol + n)
+        repairWideBoundaryLocked(row: cursorRow, col: cols - 1)
     }
 
     // MARK: - SGR & Color Resolution

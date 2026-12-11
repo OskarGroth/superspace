@@ -49,6 +49,11 @@ let package = Package(
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]
+        ),
+        .testTarget(
+            name: "SuperspaceCoreTests",
+            dependencies: ["SuperspaceCore"],
+            path: "Tests/SuperspaceCoreTests"
         )
     ]
 )

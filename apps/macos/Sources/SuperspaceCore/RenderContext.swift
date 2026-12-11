@@ -175,6 +175,7 @@ public final class RenderContext {
     public var layerText: [[TextVertexGPU]]
     public var imageQuads: [[ImageQuadCommand]]
     public var glassRectsPx: [CGRect]
+    public var hitRegions: [HitRegion]
     public var activeLayer: RenderLayer = .base
 
     public var scale: Float = 2.0
@@ -188,12 +189,14 @@ public final class RenderContext {
         self.layerText = Array(repeating: [], count: RenderLayer.allCases.count)
         self.imageQuads = Array(repeating: [], count: RenderLayer.allCases.count)
         self.glassRectsPx = []
+        self.hitRegions = []
         for i in 0..<layerUI.count {
             layerUI[i].reserveCapacity(512)
             layerText[i].reserveCapacity(8192)
             imageQuads[i].reserveCapacity(16)
         }
         glassRectsPx.reserveCapacity(16)
+        hitRegions.reserveCapacity(64)
     }
 
     public func clearFrameLists() {
@@ -203,6 +206,7 @@ public final class RenderContext {
             imageQuads[i].removeAll(keepingCapacity: true)
         }
         glassRectsPx.removeAll(keepingCapacity: true)
+        hitRegions.removeAll(keepingCapacity: true)
     }
 
     public func reset() {
