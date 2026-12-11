@@ -135,7 +135,11 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             self.client = apiClient
             apiClient.start(initialPairCode: config.pairCode)
 
-            let win = FramelessSuperspaceWindow(contentRect: NSRect(x: 0, y: 0, width: config.width, height: config.height))
+            let startInOSPlane = (wsState.presentationMode == .osPlane && !isAutomatedHarness)
+            let win = FramelessSuperspaceWindow(
+                contentRect: NSRect(x: 0, y: 0, width: config.width, height: config.height),
+                startInOSPlane: startInOSPlane
+            )
             let mView = try MetalWorkspaceView(frame: win.contentLayoutRect, device: device, state: wsState, client: apiClient)
             mView.launchStartTime = launchStartTime
             mView.autoresizingMask = [.width, .height]
@@ -172,6 +176,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             win.makeKeyAndOrderFront(nil)
             if !config.benchmarkMode && config.captureDir == nil && config.recordDemoDir == nil {
                 NSApp.activate(ignoringOtherApps: true)
+                mView.activateAfterLaunch()
             } else {
                 win.orderFrontRegardless()
             }
@@ -179,6 +184,16 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             fputs("Initialization error: \(error.localizedDescription)\n", stderr)
             NSApp.terminate(nil)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let state, state.presentationMode == .osPlane && !state.isSummonedTarget {
+            metalView?.controller.handle(action: .toggleSpaceSummon)
+        }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        metalView?.activateAfterLaunch()
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

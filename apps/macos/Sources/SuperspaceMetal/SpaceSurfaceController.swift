@@ -282,6 +282,9 @@ final class SpaceSurfaceController {
 
         // Dynamically step SLSSpace / window level between Full-Bleed OS Plane (above menu bar) and Ambient Floating Sky
         let desiredLevel: Int32 = (summonTarget >= 0.5 || summonPos > 0.15) ? summonedLevel : ambientLevel
+        if !skyLight.isAttached && skyLight.isAvailable && win.windowNumber > 0 {
+            _ = skyLight.attach(windowNumber: win.windowNumber, absoluteLevel: desiredLevel)
+        }
         if skyLight.isAttached {
             skyLight.setLevel(desiredLevel)
         } else {
@@ -347,23 +350,19 @@ final class SpaceSurfaceController {
                 previousFrontApp = front
             }
             let targetScreen = screenUnderPointer() ?? win.screen ?? NSScreen.main
-            win.styleMask = [.borderless]
+            if win.styleMask != [.borderless] {
+                win.styleMask = [.borderless]
+            }
             win.isOpaque = false
             win.backgroundColor = .clear
             win.hasShadow = false
             win.isMovableByWindowBackground = false
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            if let screenFrame = targetScreen?.frame {
+            if let screenFrame = targetScreen?.frame, !win.frame.equalTo(screenFrame) {
                 win.setFrame(screenFrame, display: true)
             }
             if let st = latestState {
                 syncSafeArea(for: win, screenOverride: targetScreen, state: st)
-            }
-
-            let level = summoned ? summonedLevel : ambientLevel
-            let attached = skyLight.attach(windowNumber: win.windowNumber, absoluteLevel: level)
-            if !attached {
-                win.level = NSWindow.Level(rawValue: Int(level))
             }
 
             if summoned {
@@ -372,6 +371,12 @@ final class SpaceSurfaceController {
                 win.makeKeyAndOrderFront(nil)
             } else {
                 win.orderFrontRegardless()
+            }
+
+            let level = summoned ? summonedLevel : ambientLevel
+            let attached = skyLight.attach(windowNumber: win.windowNumber, absoluteLevel: level)
+            if !attached {
+                win.level = NSWindow.Level(rawValue: Int(level))
             }
 
         case .window:

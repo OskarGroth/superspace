@@ -52,6 +52,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var trackingAreaRef: NSTrackingArea?
     private var windowCloseObserver: NSObjectProtocol?
     private var windowOcclusionObserver: NSObjectProtocol?
+    private var windowScreenObserver: NSObjectProtocol?
     private var caretBlinkTimer: Timer?
     private var menuBarHideTimer: Timer?
     private var menuBarClockTimer: Timer?
@@ -462,6 +463,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             NotificationCenter.default.removeObserver(occ)
             windowOcclusionObserver = nil
         }
+        if let scr = windowScreenObserver {
+            NotificationCenter.default.removeObserver(scr)
+            windowScreenObserver = nil
+        }
 
         guard let win = window else {
             caretBlinkTimer?.invalidate()
@@ -491,7 +496,6 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self, !self.inHarnessMode else { return }
             self.controller.handle(action: .toggleSpaceSummon)
         }
-        spaceSurfaceController.sync(state: state, scene: renderer.lastScene, inHarnessMode: inHarnessMode)
 
         // Strictly on-demand: do NOT eagerly boot Chromium OSR or PTY unless those slots are open!
         syncOSRLifecycle()
@@ -513,7 +517,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self, let w = self.window else { return }
             let occluded = !w.occlusionState.contains(.visible)
             self.isWindowOccluded = occluded
-            if occluded && !self.inHarnessMode {
+            // Never pause CADisplayLink on a SkyLight SLSSpace overlay (WindowServer can report
+            // !visible for custom SLSSpace windows even while frontmost on screen).
+            let isOSSpaceOverlay = (self.state.presentationMode == .osPlane)
+            if occluded && !self.inHarnessMode && !isOSSpaceOverlay {
                 self.displayLink?.isPaused = true
                 self.state.isDisplaySuspended = true
             } else {
@@ -521,8 +528,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
         }
 
+        windowScreenObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeScreenNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.window != nil else { return }
+            self.startDisplayLink()
+            self.state.markDirty()
+        }
+
         startDisplayLink()
         startMenuBarClockTimer()
+    }
+
+    /// Completes OS Space / DisplayLink activation cleanly AFTER `NSWindow` is ordered on screen.
+    func activateAfterLaunch() {
+        spaceSurfaceController.sync(state: state, scene: renderer.lastScene, inHarnessMode: inHarnessMode)
+        if displayLink == nil {
+            startDisplayLink()
+        } else {
+            displayLink?.isPaused = false
+            state.isDisplaySuspended = false
+        }
+        state.markDirty()
+        requestRender()
     }
 
     private func startMenuBarClockTimer() {
@@ -570,6 +600,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let occ = windowOcclusionObserver {
             NotificationCenter.default.removeObserver(occ)
             windowOcclusionObserver = nil
+        }
+        if let scr = windowScreenObserver {
+            NotificationCenter.default.removeObserver(scr)
+            windowScreenObserver = nil
         }
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
@@ -2186,23 +2220,40 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
 /// Frameless macOS `NSWindow` with native `hiddenInset` traffic lights and zero HTML/Electron chrome.
 final class FramelessSuperspaceWindow: NSWindow {
-    init(contentRect: NSRect) {
+    init(contentRect: NSRect, startInOSPlane: Bool = false) {
+        let initialMask: NSWindow.StyleMask = startInOSPlane
+            ? [.borderless]
+            : [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        let initialRect: NSRect = {
+            if startInOSPlane, let screen = NSScreen.main ?? NSScreen.screens.first {
+                return screen.frame
+            }
+            return contentRect
+        }()
         super.init(
-            contentRect: contentRect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            contentRect: initialRect,
+            styleMask: initialMask,
             backing: .buffered,
             defer: false
         )
         title = "Superspace Metal"
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
-        isOpaque = true
         acceptsMouseMovedEvents = true
-        backgroundColor = NSColor(calibratedRed: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
         minSize = NSSize(width: 860, height: 540)
         tabbingMode = .disallowed
         isReleasedWhenClosed = false
-        center()
+        if startInOSPlane {
+            isOpaque = false
+            backgroundColor = .clear
+            hasShadow = false
+            isMovableByWindowBackground = false
+            collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        } else {
+            titleVisibility = .hidden
+            titlebarAppearsTransparent = true
+            isOpaque = true
+            backgroundColor = NSColor(calibratedRed: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
+            center()
+        }
     }
 
     override var canBecomeKey: Bool { true }
