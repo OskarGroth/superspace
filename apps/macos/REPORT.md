@@ -27,9 +27,14 @@
 
 ### Prioritized Next Steps
 1. **Dogfooding polish from live MacBook Pro testing:** Address any real-world interaction/visual rough edges Oskar hits on `oskars-mbp-2` (typing feel, selection, pinch transitions, pairing, 200-turn scroll smoothness, Backdrop agent edits).
-2. **Unify remaining inputs onto `TextEditorState`:** Migrate `New Session`, `Pair Host`, `⌘K` Command Palette, and `⌘F` Find inputs from basic string append/backspace onto `TextEditorState` + `NSTextInputClient` so every input in the app shares full cursor movement, selection, IME, and undo/redo.
-3. **Craft upgrades surfaced by the blind UI audit:** Add visual **Backdrop palette swatch thumbnails** in Settings, clean aligned **`Folder / Reason / Network`** rows in `ApprovalCardView`, and subtle **120Hz entrance springs** for transient modals (`⌘K`, `⌘N`, `Pair`) and Approval cards.
-4. **Thin-bundle OSR & promotion to `main`:** Run a final fresh benchmark + cross-model audit pass, then prepare to merge `feat/macos-native-flagship` and retire `desktop/` once daily-driver dogfooding feels rock-solid.
+2. **macOS OS-Level Presence ("Summonable OS Plane + Ambient Floating Sky"):**
+   - **Unified 120Hz `spaceSummonSpring` (`0.0` Ambient Sky ↔ `1.0` Full-Bleed OS Plane)** in a single `SpaceSurfaceController` (`SuperspaceMetal`, keeping `SuperspaceCore` 100% platform-free), backed by `dlsym`-loaded SkyLight `SLSSpace` (`SLSSpaceCreate` / `SLSSpaceSetAbsoluteLevel` / `SLSShowSpaces` / `SLSHideSpaces` — SIP-safe for our own process's windows, just like Backdrop) with a public AppKit `.canJoinAllSpaces` + `.fullScreenAuxiliary` fallback.
+   - **Ambient Floating Sky (`0.0`, when outside the Space):** Transparent click-through overlay hovering quietly over whatever Mac app you're using (Xcode, Figma, Chrome, even fullscreen apps), showing only the **Sky Capsule + 4-state Pearl Orb** (plus an urgent Approval card or brief Turn Deck card when an agent needs you) without stealing focus until clicked.
+   - **Summonable Full-Bleed OS Plane (`1.0`, global hotkey/gesture):** Pressing the summon hotkey (or lifting from the Sky Capsule) smoothly expands the living obsidian `Contours / Aurora` workspace edge-to-edge at 120Hz with zero macOS window chrome, traffic lights, or menu-bar drop-down fights; dismissing dissolves back down into the quiet floating Sky Capsule and returns focus to your previous Mac app.
+   - Keep a standard windowed mode toggle in Settings for multi-window/side-by-side work.
+3. **Unify remaining inputs onto `TextEditorState`:** Migrate `New Session`, `Pair Host`, `⌘K` Command Palette, and `⌘F` Find inputs from basic string append/backspace onto `TextEditorState` + `NSTextInputClient` so every input in the app shares full cursor movement, selection, IME, and undo/redo.
+4. **Craft upgrades surfaced by the blind UI audit:** Add visual **Backdrop palette swatch thumbnails** in Settings, clean aligned **`Folder / Reason / Network`** rows in `ApprovalCardView`, and subtle **120Hz entrance springs** for transient modals (`⌘K`, `⌘N`, `Pair`) and Approval cards.
+5. **Thin-bundle OSR & promotion to `main`:** Run a final fresh benchmark + cross-model audit pass, then prepare to merge `feat/macos-native-flagship` and retire `desktop/` once daily-driver dogfooding feels rock-solid.
 
 ---
 
