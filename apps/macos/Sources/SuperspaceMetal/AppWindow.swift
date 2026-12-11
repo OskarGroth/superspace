@@ -1192,9 +1192,30 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
+    private func applyScrollDelta(
+        _ delta: Double,
+        precise: Bool,
+        spring: inout Spring1D,
+        currentValue: inout Double,
+        maxScroll: Double
+    ) {
+        if precise {
+            // macOS trackpads already provide 120Hz pixel-exact deltas + native inertial momentum;
+            // apply 1:1 immediately with zero spring lag.
+            let next = max(0, min(maxScroll, spring.position + delta))
+            spring.snap(to: next)
+            currentValue = next
+        } else {
+            let nextTarget = max(0, min(maxScroll, spring.target + delta))
+            spring.animate(to: nextTarget)
+        }
+    }
+
     override func scrollWheel(with event: NSEvent) {
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        let isPrecise = event.hasPreciseScrollingDeltas
+        let scrollScale: Double = isPrecise ? 1.0 : 18.0
 
         // Cmd + vertical scroll acts as an accessible continuous pinch-zoom fallback
         if event.modifierFlags.contains(.command) && (slotKindAndRect(at: pt) != nil || renderer.lastScene?.activeArtifactRectPt.contains(pt) == true) {
@@ -1202,7 +1223,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if event.phase == .began {
                 state.expansionSpring.beginGesture(timestamp: now)
             }
-            let dy = Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.004 : 0.04)
+            let dy = Double(event.scrollingDeltaY) * (isPrecise ? 0.004 : 0.04)
             state.expansionSpring.trackGesture(delta: dy, timestamp: now)
             if event.phase == .ended || event.phase == .cancelled || event.phase == [] {
                 _ = state.expansionSpring.endGesture()
@@ -1215,7 +1236,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
            scene.capsuleRectPt.contains(pt),
            let layout = scene.composerLayout,
            layout.totalHeightPt > Float(scene.composerRectPt.height) + 1 {
-            let delta = -Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 14.0)
+            let delta = -Float(event.scrollingDeltaY) * Float(scrollScale)
             let maxScroll = max(0, layout.totalHeightPt - Float(scene.composerRectPt.height))
             state.composerEditor.scrollY = max(0, min(maxScroll, state.composerEditor.scrollY + delta))
             state.markDirty()
@@ -1228,29 +1249,26 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             case .web:
                 let relX = Double(pt.x - hit.rect.origin.x)
                 let relY = Double(pt.y - hit.rect.origin.y)
-                let mult = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
                 osrBridge.sendMouseWheel(
                     xPt: relX,
                     yPt: relY,
-                    deltaX: Double(event.scrollingDeltaX) * mult,
-                    deltaY: Double(event.scrollingDeltaY) * mult
+                    deltaX: Double(event.scrollingDeltaX) * scrollScale,
+                    deltaY: Double(event.scrollingDeltaY) * scrollScale
                 )
                 return
 
             case .diffs:
-                let delta = -Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 14.0)
-                let nextTarget = max(0, min(state.diffMaxScrollY, state.diffScrollSpring.target + delta))
-                state.diffScrollSpring.animate(to: nextTarget)
+                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                applyScrollDelta(delta, precise: isPrecise, spring: &state.diffScrollSpring, currentValue: &state.diffScrollY, maxScroll: state.diffMaxScrollY)
                 return
 
             case .surface:
-                let delta = -Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 14.0)
-                let nextTarget = max(0, min(state.artifactMaxScrollY, state.artifactScrollSpring.target + delta))
-                state.artifactScrollSpring.animate(to: nextTarget)
+                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                applyScrollDelta(delta, precise: isPrecise, spring: &state.artifactScrollSpring, currentValue: &state.artifactScrollY, maxScroll: state.artifactMaxScrollY)
                 return
 
             case .terminal:
-                let linesDelta = Int((event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.25 : 2.0)).rounded())
+                let linesDelta = Int((event.scrollingDeltaY * (isPrecise ? 0.25 : 2.0)).rounded())
                 if linesDelta != 0 {
                     let maxScroll = terminalPTY.snapshot().scrollbackCount
                     state.terminalScrollLines = max(0, min(maxScroll, state.terminalScrollLines + linesDelta))
@@ -1261,18 +1279,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
 
             case .settings:
-                let delta = -Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 14.0)
-                let nextTarget = max(0, min(state.settingsMaxScrollY, state.settingsScrollSpring.target + delta))
-                state.settingsScrollSpring.animate(to: nextTarget)
+                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                applyScrollDelta(delta, precise: isPrecise, spring: &state.settingsScrollSpring, currentValue: &state.settingsScrollY, maxScroll: state.settingsMaxScrollY)
                 return
             }
         }
 
-        // Smooth spring-damped chat thread scroll + lazy `/api/sessions/:id/earlier` pagination
+        // Direct 1:1 trackpad scroll (or crisp critically-damped wheel scroll) + lazy `/api/sessions/:id/earlier` pagination
         if state.expansionSpring.position < 0.5 {
-            let delta = Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 14.0)
-            let nextTarget = max(0, min(state.threadMaxScrollY, state.scrollSpring.target + delta))
-            state.scrollSpring.animate(to: nextTarget)
+            let delta = Double(event.scrollingDeltaY) * scrollScale
+            applyScrollDelta(delta, precise: isPrecise, spring: &state.scrollSpring, currentValue: &state.threadScrollY, maxScroll: state.threadMaxScrollY)
             if state.threadMaxScrollY > 0 &&
                 state.scrollSpring.target >= state.threadMaxScrollY - 120 &&
                 state.earlierCursor != nil &&

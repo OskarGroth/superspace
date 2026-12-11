@@ -438,6 +438,7 @@ public enum SceneBuilder {
             webSlotSizePt: desiredWebSlotSizePt,
             terminalGridSize: desiredTerminalGrid,
             threadMaxScrollY: splitChatAlpha > 0.01 ? chatResult.maxScrollY : nil,
+            anchoredThreadScrollY: splitChatAlpha > 0.01 ? chatResult.anchoredScrollY : nil,
             artifactMaxScrollY: artifactMaxScrollY,
             diffMaxScrollY: diffMaxScrollY,
             settingsMaxScrollY: settingsMaxScrollY,

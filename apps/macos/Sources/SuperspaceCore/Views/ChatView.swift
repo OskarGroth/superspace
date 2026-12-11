@@ -5,7 +5,8 @@ import simd
 /// Stateless open-canvas Markdown Chat Thread view backed by O(log N) `ChatVirtualizer`,
 /// rich inline Markdown, syntax-highlighted code cards with `Copy`, and clickable expandable tool pills.
 public enum ChatView {
-    /// Renders the split chat thread and returns its pixel clip rect + computed max scroll offset.
+    /// Renders the split chat thread and returns its pixel clip rect, computed max scroll offset,
+    /// and optional anchored scroll offset when a resize locked the active reading position.
     public static func render(
         ctx: RenderContext,
         state: WorkspaceState,
@@ -18,8 +19,8 @@ public enum ChatView {
         splitChatAlpha: Float,
         imageCache: ChatImageTextureCache? = nil,
         onRequestSessionImage: ((String, String) -> Void)? = nil
-    ) -> (clipPx: SIMD4<Float>, maxScrollY: Double) {
-        guard splitChatAlpha > 0.01 else { return (.zero, state.threadMaxScrollY) }
+    ) -> (clipPx: SIMD4<Float>, maxScrollY: Double, anchoredScrollY: Double?) {
+        guard splitChatAlpha > 0.01 else { return (.zero, state.threadMaxScrollY, nil) }
 
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -155,7 +156,8 @@ public enum ChatView {
         let threadClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, threadH * scale)
         let textMaxW = CGFloat(max(80, cw - 46))
 
-        // True O(log N) virtualized chat layout (cached per entry + width bucket; supports expandable tool drawers & inline images!)
+        // True lazy O(visible + log N) virtualized chat layout: only entries intersecting the
+        // viewport are materialized on resize or session switch!
         virtualizer.update(
             entries: state.entries,
             livePartialText: state.livePartialText,
@@ -165,17 +167,17 @@ public enum ChatView {
             toolOutputsById: state.toolOutputsById,
             sessionId: state.activeSessionId ?? ""
         )
-        let totalContentH = virtualizer.totalContentHeight
-        let computedMaxScrollY = Double(max(0, totalContentH - threadH + 16))
-        let startY = threadTop + max(0, threadH - totalContentH) - Float(max(0, totalContentH - threadH)) + Float(state.threadScrollY) + driftY
-
-        let viewportTopContentY = (threadTop - startY) + ChatVirtualizer.topPaddingPt
-        let viewportBottomContentY = (threadBottom - startY) + ChatVirtualizer.topPaddingPt
-        let visibleBlocks = virtualizer.visibleBlocks(
-            viewportTopContentY: viewportTopContentY,
-            viewportBottomContentY: viewportBottomContentY,
-            overscan: 60
+        let resolvedVisible = virtualizer.resolveVisibleBlocks(
+            viewportHeight: threadH,
+            scrollYFromBottom: Float(state.threadScrollY),
+            driftY: driftY,
+            overscan: 80
         )
+        let totalContentH = resolvedVisible.totalContentHeight
+        let computedMaxScrollY = Double(max(0, totalContentH - threadH + 16))
+        let effectiveScrollY = resolvedVisible.anchoredScrollY ?? Float(state.threadScrollY)
+        let startY = threadTop + max(0, threadH - totalContentH) - Float(max(0, totalContentH - threadH)) + effectiveScrollY + driftY
+        let visibleBlocks = resolvedVisible.blocks
 
         // ContentBlurLayer hugging ONLY the actual visible chat message blocks (empty chat space stays 100% sharp!)
         // Unclipped horizontally so optical blur dissolves gently across column margins; clipped vertically between header & composer.
@@ -432,27 +434,39 @@ public enum ChatView {
                     ))
                 }
 
+                let codeInnerLeftPx = max(threadClipPx.x, (cx + 28) * scale)
+                let codeInnerRightPx = min(threadClipPx.x + threadClipPx.z, (cx + cw - 28) * scale)
+                let codeTextClipPx = SIMD4<Float>(
+                    codeInnerLeftPx,
+                    threadClipPx.y,
+                    max(0, codeInnerRightPx - codeInnerLeftPx),
+                    threadClipPx.w
+                )
+                let codeMaxRightPt = cx + cw - 28
+
                 var ly = curY + 23
                 for (lineIdx, line) in lines.enumerated() {
                     if ly + ChatVirtualizer.codeLineHeightPt >= threadTop - 20 && ly <= threadBottom + 20 {
                         if splitChatAlpha > 0.5 && ly + ChatVirtualizer.codeLineHeightPt >= threadTop && ly <= threadBottom {
-                            let lw = max(12, atlas.measureWidth(text: line, role: .mono, sizePt: ChatVirtualizer.codeFontSizePt))
+                            let measuredW = max(12, atlas.measureWidth(text: line, role: .mono, sizePt: ChatVirtualizer.codeFontSizePt))
+                            let clampedW = min(measuredW, CGFloat(max(20, cw - 62)))
                             selection.registerLine(
                                 surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
-                                rectPt: CGRect(x: CGFloat(cx + 31), y: CGFloat(ly), width: lw, height: 15),
+                                rectPt: CGRect(x: CGFloat(cx + 31), y: CGFloat(ly), width: clampedW, height: 15),
                                 role: .mono, sizePt: ChatVirtualizer.codeFontSizePt
                             )
                         }
                         let spans = lineIdx < highlighted.count ? highlighted[lineIdx] : DiffSyntaxHighlighter.tokenize(line: line, fileExtension: lang)
                         var spanX = cx + 31
                         for span in spans {
+                            if spanX > codeMaxRightPt { break }
                             let col = DiffSyntaxHighlighter.color(for: span.kind, lightMode: light)
                             ctx.drawLine(
                                 span.text,
                                 x: spanX, y: ly,
                                 role: .mono, sizePt: ChatVirtualizer.codeFontSizePt,
                                 color: col, opacity: splitChatAlpha * 0.95,
-                                clipPx: threadClipPx
+                                clipPx: codeTextClipPx
                             )
                             spanX += Float(atlas.measureWidth(text: span.text, role: .mono, sizePt: ChatVirtualizer.codeFontSizePt))
                         }
@@ -533,6 +547,6 @@ public enum ChatView {
             }
         }
 
-        return (threadClipPx, computedMaxScrollY)
+        return (threadClipPx, computedMaxScrollY, resolvedVisible.anchoredScrollY.map(Double.init))
     }
 }

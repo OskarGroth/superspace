@@ -1320,4 +1320,197 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(state.slotTransitionOrder.contains(.settings))
         XCTAssertEqual(state.slotPresence(.settings), 0.0, accuracy: 0.02)
     }
+
+    func testChatVirtualizerLazyResizeMaterializesOnlyVisibleEntriesAt120Hz() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to instantiate CoreTextAtlas")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virtualizer = ChatVirtualizer()
+        let payload = StressTestFixtures.makeHeavyChatThread(turnCount: 200)
+        XCTAssertGreaterThanOrEqual(payload.entries.count, 600)
+
+        // Initial load at 420pt should materialize ONLY the entries intersecting the bottom 720pt viewport
+        virtualizer.update(
+            entries: payload.entries,
+            livePartialText: nil,
+            maxWidthPt: 420,
+            atlas: atlas,
+            toolOutputsById: payload.toolOutputsById,
+            sessionId: payload.session.id
+        )
+        let initial = virtualizer.resolveVisibleBlocks(viewportHeight: 720, scrollYFromBottom: 0, overscan: 80)
+        XCTAssertFalse(initial.blocks.isEmpty)
+        XCTAssertLessThan(
+            virtualizer.materializedEntryCount,
+            25,
+            "Initial viewport render on 650 entries must only materialize visible entries, got \(virtualizer.materializedEntryCount)"
+        )
+
+        // Simulate 60 consecutive resize frames sweeping 320pt -> 680pt (every frame crosses a 4pt bucket!)
+        let startTime = CFAbsoluteTimeGetCurrent()
+        var maxMaterializedDuringSweep = 0
+        for step in 0..<60 {
+            let widthPt = CGFloat(320 + step * 6)
+            virtualizer.update(
+                entries: payload.entries,
+                livePartialText: nil,
+                maxWidthPt: widthPt,
+                atlas: atlas,
+                toolOutputsById: payload.toolOutputsById,
+                sessionId: payload.session.id
+            )
+            let resolved = virtualizer.resolveVisibleBlocks(viewportHeight: 720, scrollYFromBottom: 0, overscan: 80)
+            XCTAssertFalse(resolved.blocks.isEmpty)
+            maxMaterializedDuringSweep = max(maxMaterializedDuringSweep, virtualizer.materializedEntryCount)
+            // Verify strictly monotonic non-overlapping block Y offsets
+            var prevEnd: Float = -1000
+            for blk in resolved.blocks {
+                XCTAssertGreaterThanOrEqual(blk.yOffset, prevEnd - 0.5)
+                prevEnd = blk.yOffset + blk.height
+            }
+        }
+        let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+        let avgFrameMs = totalElapsedMs / 60.0
+
+        XCTAssertLessThan(
+            maxMaterializedDuringSweep,
+            25,
+            "Live resize sweep must never eagerly materialize off-screen entries (max materialized: \(maxMaterializedDuringSweep)/\(payload.entries.count))"
+        )
+        XCTAssertLessThan(
+            avgFrameMs,
+            6.0,
+            "Average resize frame layout over 650 entries must stay safely inside the 8.33ms 120Hz budget (got \(String(format: "%.2f", avgFrameMs)) ms/frame)"
+        )
+
+        // Scrolling upward into the middle of the 200-turn thread lazily materializes the newly visible slice
+        let midScroll = virtualizer.totalContentHeight * 0.5
+        let midResolved = virtualizer.resolveVisibleBlocks(viewportHeight: 720, scrollYFromBottom: midScroll, overscan: 80)
+        XCTAssertFalse(midResolved.blocks.isEmpty)
+        XCTAssertLessThan(
+            virtualizer.materializedEntryCount,
+            40,
+            "Jumping to midpoint should still only materialize the two visited viewports"
+        )
+        print("[ChatVirtualizer Lazy Resize Bench] 60 resize frames over \(payload.entries.count) entries: total=\(String(format: "%.2f", totalElapsedMs))ms avg=\(String(format: "%.2f", avgFrameMs))ms/frame maxMaterialized=\(maxMaterializedDuringSweep)/\(payload.entries.count)")
+
+        // Also verify dense short-message threads (600 short entries where ~10-15 entries fill each viewport)
+        let shortEntries = (0..<600).map { i in
+            ChatEntry(
+                id: "short-\(i)",
+                kind: i % 2 == 0 ? "user" : "assistant",
+                text: "Message #\(i) with **bold** and `code_\(i)()` checking lazy resize reflow across 600 short items.",
+                toolName: nil,
+                isError: false
+            )
+        }
+        let shortStart = CFAbsoluteTimeGetCurrent()
+        var maxShortMaterialized = 0
+        for step in 0..<30 {
+            let w = CGFloat(300 + step * 10)
+            virtualizer.update(
+                entries: shortEntries,
+                livePartialText: nil,
+                maxWidthPt: w,
+                atlas: atlas,
+                sessionId: "short-bench"
+            )
+            let res = virtualizer.resolveVisibleBlocks(viewportHeight: 720, scrollYFromBottom: 0, overscan: 80)
+            XCTAssertGreaterThanOrEqual(res.blocks.count, 8)
+            maxShortMaterialized = max(maxShortMaterialized, virtualizer.materializedEntryCount)
+        }
+        let shortAvgMs = ((CFAbsoluteTimeGetCurrent() - shortStart) * 1000.0) / 30.0
+        XCTAssertLessThan(maxShortMaterialized, 35, "Short-entry resize must still materialize only visible entries, got \(maxShortMaterialized)/600")
+        XCTAssertLessThan(shortAvgMs, 6.0, "Short-entry resize average must stay under 6ms/frame, got \(shortAvgMs)")
+        print("[ChatVirtualizer Short-Entry Resize Bench] 30 resize frames over 600 short entries: avg=\(String(format: "%.2f", shortAvgMs))ms/frame maxMaterialized=\(maxShortMaterialized)/600")
+    }
+
+    func testChatVirtualizerPreservesReadingPositionAcrossWidthAndHeightResizes() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to instantiate CoreTextAtlas")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virtualizer = ChatVirtualizer()
+        let payload = StressTestFixtures.makeHeavyChatThread(turnCount: 200)
+
+        var currentScrollY: Float = 0
+        var viewportH: Float = 720
+        let threadTop: Float = 54
+
+        func screenY(of blk: MeasuredBlock, totalH: Float, scrollY: Float, vpH: Float) -> Float {
+            let startY = threadTop + max(0, vpH - totalH) - Float(max(0, totalH - vpH)) + scrollY
+            return startY + blk.yOffset - ChatVirtualizer.topPaddingPt
+        }
+
+        // 1. Pinned at bottom (`scrollY == 0`): resizing stays pinned at bottom
+        virtualizer.update(entries: payload.entries, livePartialText: nil, maxWidthPt: 400, atlas: atlas, toolOutputsById: payload.toolOutputsById, sessionId: payload.session.id)
+        let pinned1 = virtualizer.resolveVisibleBlocks(viewportHeight: viewportH, scrollYFromBottom: 0, overscan: 80)
+        XCTAssertNil(pinned1.anchoredScrollY)
+
+        virtualizer.update(entries: payload.entries, livePartialText: nil, maxWidthPt: 640, atlas: atlas, toolOutputsById: payload.toolOutputsById, sessionId: payload.session.id)
+        let pinned2 = virtualizer.resolveVisibleBlocks(viewportHeight: viewportH, scrollYFromBottom: 0, overscan: 80)
+        XCTAssertNil(pinned2.anchoredScrollY, "Pinned-at-bottom chat must stay pinned at 0 when resizing")
+
+        // 2. Scroll up to the middle of the 200-turn chat and establish reading position
+        currentScrollY = pinned2.totalContentHeight * 0.48
+        let settledMid = virtualizer.resolveVisibleBlocks(viewportHeight: viewportH, scrollYFromBottom: currentScrollY, overscan: 80)
+        if let adj = settledMid.anchoredScrollY { currentScrollY = adj }
+
+        let probeScreenY: Float = threadTop + 12.0
+        guard let anchorBlock = settledMid.blocks.first(where: { blk in
+            let sy = screenY(of: blk, totalH: settledMid.totalContentHeight, scrollY: currentScrollY, vpH: viewportH)
+            return sy + blk.height >= probeScreenY
+        }) else {
+            XCTFail("Expected a visible anchor block near top of viewport")
+            return
+        }
+        let origSY = screenY(of: anchorBlock, totalH: settledMid.totalContentHeight, scrollY: currentScrollY, vpH: viewportH)
+        let origFrac = max(0, min(1, (probeScreenY - origSY) / max(1, anchorBlock.height)))
+        let origAnchorScreenY = origSY + anchorBlock.height * origFrac
+
+        // 3. Sweep width wildly (640 -> 320 -> 700 -> 380) and verify exact same block stays nailed on screen
+        let widths: [CGFloat] = [580, 500, 420, 340, 320, 440, 560, 700, 520, 380]
+        for w in widths {
+            virtualizer.update(entries: payload.entries, livePartialText: nil, maxWidthPt: w, atlas: atlas, toolOutputsById: payload.toolOutputsById, sessionId: payload.session.id)
+            let res = virtualizer.resolveVisibleBlocks(viewportHeight: viewportH, scrollYFromBottom: currentScrollY, overscan: 80)
+            let nextScroll = res.anchoredScrollY ?? currentScrollY
+            currentScrollY = nextScroll
+
+            guard let matched = res.blocks.first(where: { $0.id == anchorBlock.id }) else {
+                XCTFail("Anchored block \(anchorBlock.id) disappeared after resizing width to \(w)")
+                return
+            }
+            let sy = screenY(of: matched, totalH: res.totalContentHeight, scrollY: currentScrollY, vpH: viewportH)
+            let curAnchorScreenY = sy + matched.height * origFrac
+            XCTAssertEqual(
+                curAnchorScreenY,
+                origAnchorScreenY,
+                accuracy: 1.5,
+                "Reading position drifted on width resize to \(w)pt (expected \(origAnchorScreenY), got \(curAnchorScreenY))"
+            )
+        }
+
+        // 4. Resize viewport height (720 -> 500 -> 880 -> 640) and verify top reading anchor still stays nailed
+        let heights: [Float] = [500, 880, 640]
+        for h in heights {
+            viewportH = h
+            let res = virtualizer.resolveVisibleBlocks(viewportHeight: viewportH, scrollYFromBottom: currentScrollY, overscan: 80)
+            let nextScroll = res.anchoredScrollY ?? currentScrollY
+            currentScrollY = nextScroll
+
+            guard let matched = res.blocks.first(where: { $0.id == anchorBlock.id }) else {
+                XCTFail("Anchored block \(anchorBlock.id) disappeared after resizing height to \(h)")
+                return
+            }
+            let sy = screenY(of: matched, totalH: res.totalContentHeight, scrollY: currentScrollY, vpH: viewportH)
+            let curAnchorScreenY = sy + matched.height * origFrac
+            XCTAssertEqual(
+                curAnchorScreenY,
+                origAnchorScreenY,
+                accuracy: 1.5,
+                "Reading position drifted on height resize to \(h)pt (expected \(origAnchorScreenY), got \(curAnchorScreenY))"
+            )
+        }
+    }
 }

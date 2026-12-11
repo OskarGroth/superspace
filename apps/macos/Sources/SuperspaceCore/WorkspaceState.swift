@@ -623,6 +623,7 @@ public struct RenderScene {
     public let webSlotSizePt: CGSize?
     public let terminalGridSize: (cols: Int, rows: Int)?
     public let threadMaxScrollY: Double?
+    public let anchoredThreadScrollY: Double?
     public let artifactMaxScrollY: Double?
     public let diffMaxScrollY: Double?
     public let settingsMaxScrollY: Double?
@@ -664,6 +665,7 @@ public struct RenderScene {
         webSlotSizePt: CGSize?,
         terminalGridSize: (cols: Int, rows: Int)?,
         threadMaxScrollY: Double? = nil,
+        anchoredThreadScrollY: Double? = nil,
         artifactMaxScrollY: Double? = nil,
         diffMaxScrollY: Double? = nil,
         settingsMaxScrollY: Double? = nil,
@@ -704,6 +706,7 @@ public struct RenderScene {
         self.webSlotSizePt = webSlotSizePt
         self.terminalGridSize = terminalGridSize
         self.threadMaxScrollY = threadMaxScrollY
+        self.anchoredThreadScrollY = anchoredThreadScrollY
         self.artifactMaxScrollY = artifactMaxScrollY
         self.diffMaxScrollY = diffMaxScrollY
         self.settingsMaxScrollY = settingsMaxScrollY
@@ -797,7 +800,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var selectedDiffFilePath: String? = nil
     public var diffScrollY: Double = 0
     public var diffMaxScrollY: Double = 0
-    public var diffScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
+    public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
     public var terminalScrollLines: Int = 0
     public var terminalFocused: Bool {
         get { focusTarget == .terminal }
@@ -911,12 +914,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var deckFanSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.80, initial: 0.0)
     /// 0.0 = Sky cards collapsed to capsule, 1.0 = Cards expanded
     public var skyCardsSpring = Spring1D.apple(response: 0.32, dampingFraction: 0.84, initial: 1.0)
-    /// Smoothly tracks chat thread scroll velocity / momentum
-    public var scrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
-    /// Smoothly tracks native artifact scroll momentum
-    public var artifactScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
-    /// Smoothly tracks open-canvas Settings surface scroll momentum
-    public var settingsScrollSpring = Spring1D.apple(response: 0.22, dampingFraction: 0.96, initial: 0.0)
+    /// Crisp critically-damped scroll spring (used for discrete mouse wheels & `⌘F` jumps; trackpads scroll 1:1 directly)
+    public var scrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+    /// Crisp critically-damped native artifact scroll spring
+    public var artifactScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+    /// Crisp critically-damped Settings surface scroll spring
+    public var settingsScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
     /// 120Hz floating resize handle position & hover focus springs
     public var sidebarHandleYSpring = Spring1D.apple(response: 0.16, dampingFraction: 0.88, initial: 420.0)
     public var chatHandleYSpring = Spring1D.apple(response: 0.16, dampingFraction: 0.88, initial: 420.0)
@@ -964,7 +967,19 @@ public final class WorkspaceState: @unchecked Sendable {
     public func applyScrollMetrics(from scene: RenderScene) {
         if let maxThread = scene.threadMaxScrollY {
             threadMaxScrollY = maxThread
-            threadScrollY = max(0, min(threadMaxScrollY, threadScrollY))
+            if let anchored = scene.anchoredThreadScrollY {
+                let clamped = max(0, min(threadMaxScrollY, anchored))
+                if scrollSpring.isSettled {
+                    scrollSpring.snap(to: clamped)
+                } else {
+                    let delta = clamped - scrollSpring.position
+                    scrollSpring.position = clamped
+                    scrollSpring.target = max(0, min(threadMaxScrollY, scrollSpring.target + delta))
+                }
+                threadScrollY = clamped
+            } else {
+                threadScrollY = max(0, min(threadMaxScrollY, threadScrollY))
+            }
         }
         if let maxArt = scene.artifactMaxScrollY {
             artifactMaxScrollY = maxArt
