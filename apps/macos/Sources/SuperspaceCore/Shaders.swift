@@ -1054,72 +1054,106 @@ fragment float4 uiSurfaceFragment(
         discard_fragment();
     }
 
-    // Mode 2: Volumetric 3D Pearl Sky Orb (status-reactive spherical shading + internal caustic swirl)
+    // Mode 2: Organic Living Obsidian-Mercury Orb (domain-warped liquid filaments + optical refraction)
+    // Pure neutral obsidian & liquid silver-pearl monochrome (zero blue plastic tint, zero static marble dot).
     if (mode == 2) {
         float r = max(min(halfSize.x, halfSize.y), 1.0);
         float2 p = in.localPos / r;
-        float dist = length(p);
-        float orbAA = max(fwidth(dist), 0.04);
+        float t = in.params1.z;
+        float lightMode = in.params1.x;
+        float audioLevel = clamp(in.params1.y, 0.0, 1.0);
+        int orbState = int(round(in.params1.w));
+
+        // Subtle organic boundary breath when active/recording (crisp calm silhouette at rest)
+        float breathAmt = (orbState == 3) ? (0.025 + audioLevel * 0.05) : ((orbState == 1) ? 0.016 : 0.0);
+        float angle = atan2(p.y, p.x);
+        float radTarget = 0.96 + breathAmt * sin(angle * 3.0 + t * 2.6) * cos(angle * 2.0 - t * 1.9);
+        float dist = length(p) / radTarget;
+        float orbAA = max(fwidth(dist), 0.045);
         float orbMask = 1.0 - smoothstep(1.0 - orbAA, 1.0 + orbAA * 0.5, dist);
         if (orbMask <= 0.001) discard_fragment();
 
-        float t = in.params1.z;
-        int orbState = int(round(in.params1.w));
-        float audioLevel = clamp(in.params1.y, 0.0, 1.0);
+        // Spherical dome curvature & optical lens UV distortion
+        float z = sqrt(max(0.0, 1.0 - min(dist * dist, 1.0)));
+        float fresnel = pow(1.0 - z, 2.35);
 
-        // Reconstruct true unit-sphere surface normal for physical Fresnel & specular highlights
-        float z = sqrt(max(0.0, 1.0 - dot(p, p)));
-        float3 n = normalize(float3(p.x, -p.y, z));
-        float3 lightDir = normalize(float3(-0.42, 0.52, 0.74));
-        float3 viewDir = float3(0.0, 0.0, 1.0);
-        float3 halfVec = normalize(lightDir + viewDir);
+        // Optical backdrop refraction through smoked glass core
+        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        float2 refractUV = clamp(in.screenUV - p * 0.0065 * z, float2(0.001), float2(0.999));
+        float3 bgSample = blurTex.sample(s, refractUV).rgb;
+        float bgLum = dot(bgSample, float3(0.2126, 0.7152, 0.0722));
+        float3 neutralBg = mix(float3(bgLum), bgSample, 0.22);
 
-        float diff = max(dot(n, lightDir), 0.0);
-        float spec = pow(max(dot(n, halfVec), 0.0), 28.0);
-        float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 2.6);
+        // Continuously flowing 2-layer domain-warped liquid filaments projected onto the 3D sphere
+        float speed = (orbState == 3) ? (1.85 + audioLevel * 3.2)
+                    : ((orbState == 1) ? 1.70 : ((orbState == 2) ? 1.10 : 0.62));
+        float ca = cos(t * speed * 0.45);
+        float sa = sin(t * speed * 0.45);
+        float2 sp = float2(p.x * ca - p.y * sa, p.x * sa + p.y * ca) * (1.38 + (1.0 - z) * 0.65);
 
-        // Internal organic caustic wave (calm slow breath vs active working swirl vs warm needs-you pulse vs voice recording)
-        float swirlSpeed = (orbState == 3) ? (2.2 + audioLevel * 3.6) : ((orbState == 1) ? 2.4 : ((orbState == 2) ? 1.5 : 0.65));
-        float caustic = 0.5 + 0.5 * sin(p.x * 3.8 + t * swirlSpeed + cos(p.y * 3.4 - t * swirlSpeed * 0.8));
+        float2 q = float2(
+            sin(sp.y * 2.4 + t * speed * 0.92) + 0.55 * cos(sp.x * 3.1 - t * speed * 0.68),
+            cos(sp.x * 2.5 - t * speed * 0.84) + 0.55 * sin(sp.y * 2.9 + t * speed * 0.76)
+        );
+        float2 w = sp + 0.48 * q;
+        float ribbonA = 0.5 + 0.5 * sin(w.x * 2.9 + w.y * 2.1 - t * speed * 1.15);
+        float ribbonB = 0.5 + 0.5 * cos(w.x * 2.2 - w.y * 3.4 + t * speed * 0.95);
+        float liquid = smoothstep(0.18, 0.88, ribbonA * 0.58 + ribbonB * 0.42);
+        // Sculptural caustic silk crest (narrow luminous liquid-mercury thread)
+        float crest = pow(clamp(1.0 - abs(ribbonA - ribbonB) * 1.65, 0.0, 1.0), 2.8) * (0.45 + 0.55 * z);
 
-        float3 coreCol;
-        float3 midCol;
+        // Gently orbiting internal crescent glint (replaces frozen upper-left Phong marble dot)
+        float2 orbitDir = float2(cos(t * speed * 0.62 - 0.7), sin(t * speed * 0.62 - 0.7));
+        float crescent = pow(clamp(dot(normalize(p + float2(1e-4)), orbitDir) * 0.5 + 0.5, 0.0, 1.0), 3.0) * fresnel;
+
+        // Palette — pure neutral obsidian & liquid silver-pearl in calm & working; warm amber for needs-you; coral for voice
+        float3 baseDark = mix(float3(0.055, 0.058, 0.064), float3(0.16, 0.17, 0.18), lightMode);
+        float3 deepCol;
+        float3 flowCol;
+        float3 silkCol;
         float3 rimCol;
+
         if (orbState == 3) {
-            // Live Voice Recording — warm luminous coral-pearl reactive orb
-            float pulse = 0.88 + 0.12 * sin(t * 5.2) + audioLevel * 0.22;
-            coreCol = float3(1.00, 0.94, 0.90) * pulse;
-            midCol  = mix(float3(0.98, 0.44, 0.36), float3(1.00, 0.66, 0.48), clamp(caustic * 0.60 + audioLevel * 0.45, 0.0, 1.0));
-            rimCol  = float3(0.86, 0.24, 0.28);
+            // Live voice recording — warm coral-pearl acoustic liquid
+            float pulse = 0.88 + 0.12 * sin(t * 4.8) + audioLevel * 0.24;
+            deepCol = float3(0.16, 0.06, 0.06);
+            flowCol = float3(0.94, 0.46, 0.36) * pulse;
+            silkCol = float3(1.00, 0.90, 0.84);
+            rimCol  = float3(0.98, 0.62, 0.50);
         } else if (orbState == 2) {
-            // Waiting / Needs approval — luminous warm amber pearl
-            float pulse = 0.88 + 0.12 * sin(t * 3.6);
-            coreCol = float3(1.00, 0.96, 0.82) * pulse;
-            midCol  = float3(0.98, 0.72, 0.26);
-            rimCol  = float3(0.88, 0.44, 0.08);
+            // Waiting / needs approval — molten warm amber liquid inside smoked obsidian
+            float pulse = 0.86 + 0.14 * sin(t * 3.2);
+            deepCol = float3(0.14, 0.09, 0.04);
+            flowCol = float3(0.94, 0.66, 0.22) * pulse;
+            silkCol = float3(1.00, 0.94, 0.78);
+            rimCol  = float3(0.98, 0.74, 0.32);
         } else if (orbState == 1) {
-            // Working — glacier-cyan volumetric pearl with active internal swirl
-            float pulse = 0.90 + 0.10 * sin(t * 4.4);
-            coreCol = float3(0.92, 0.98, 1.00) * pulse;
-            midCol  = mix(float3(0.38, 0.74, 1.00), float3(0.56, 0.52, 0.98), caustic * 0.65);
-            rimCol  = float3(0.18, 0.48, 0.94);
+            // Working — alive incandescent silver-platinum silk (pure monochrome luminous energy)
+            float pulse = 0.90 + 0.10 * sin(t * 3.8);
+            deepCol = mix(float3(0.085, 0.088, 0.094), float3(0.22, 0.23, 0.24), lightMode);
+            flowCol = float3(0.84, 0.845, 0.855) * pulse;
+            silkCol = float3(1.00, 0.99, 0.98);
+            rimCol  = float3(0.94, 0.945, 0.95);
         } else {
-            // Calm — sculptural silver-indigo pearl
-            coreCol = float3(0.97, 0.98, 1.00);
-            midCol  = mix(float3(0.74, 0.80, 0.94), float3(0.62, 0.68, 0.88), caustic * 0.45);
-            rimCol  = float3(0.40, 0.46, 0.68);
+            // Calm — sculptural smoked obsidian glass with living warm-silver pearl currents
+            deepCol = baseDark;
+            flowCol = mix(float3(0.54, 0.545, 0.56), float3(0.66, 0.665, 0.68), lightMode);
+            silkCol = float3(0.95, 0.945, 0.94);
+            rimCol  = mix(float3(0.82, 0.825, 0.84), float3(0.92, 0.925, 0.94), lightMode);
         }
 
-        float3 col = mix(rimCol, midCol, smoothstep(0.05, 0.82, diff));
-        col = mix(col, coreCol, smoothstep(0.45, 0.98, diff) * 0.82 + caustic * 0.14);
-        col += float3(1.0, 0.99, 0.98) * spec * 0.78;
-        col += mix(float3(0.88, 0.94, 1.0), coreCol, 0.4) * fresnel * 0.36;
+        // Compose optical dark glass core + refracted backdrop hint + flowing liquid filaments + orbiting crescent rim
+        float3 glassCore = mix(deepCol, neutralBg * 0.42 + deepCol * 0.58, 0.35);
+        float flowMix = (orbState == 0) ? (0.28 + 0.46 * liquid) : (0.36 + 0.54 * liquid);
+        float3 col = mix(glassCore, flowCol, flowMix * (0.35 + 0.65 * z));
+        col = mix(col, silkCol, crest * ((orbState == 0) ? 0.54 : 0.74));
+        col += rimCol * (fresnel * 0.32 + crescent * 0.58);
+
         if (orbState == 3) {
-            float ringRadius = 0.78 + audioLevel * 0.14 + 0.03 * sin(t * 6.4);
-            float ringWidth = 0.10 + audioLevel * 0.06;
+            float ringRadius = 0.74 + audioLevel * 0.14 + 0.03 * sin(t * 6.0);
+            float ringWidth = 0.09 + audioLevel * 0.05;
             float ringMask = exp(-pow((dist - ringRadius) / max(ringWidth, 0.02), 2.0));
-            float3 coralRing = mix(float3(1.00, 0.56, 0.44), float3(1.00, 0.90, 0.84), clamp(audioLevel * 0.8 + 0.2, 0.0, 1.0));
-            col += coralRing * ringMask * (0.34 + audioLevel * 0.56);
+            col += silkCol * ringMask * (0.30 + audioLevel * 0.50);
         }
         return float4(clamp(col, 0.0, 1.0), orbMask * opacity);
     }
@@ -1179,10 +1213,10 @@ fragment float4 uiSurfaceFragment(
 
         float3 col = mix(darkGlassBase, lightGlassBase, lightMode);
 
-        // Liquid Glass Fresnel specular top highlight + crisp perimeter rim
-        float topSheen = smoothstep(halfSize.y * 0.45, -halfSize.y, in.localPos.y) * 0.085 * (1.0 - lightMode * 0.35);
+        // Liquid Glass Fresnel specular top highlight + calm neutral silver perimeter refraction (zero blue glow bevel)
+        float topSheen = smoothstep(halfSize.y * 0.45, -halfSize.y, in.localPos.y) * 0.048 * (1.0 - lightMode * 0.35);
         col += float3(1.0) * topSheen * glassStrength;
-        col += float3(0.88, 0.93, 1.0) * edgeLens * (0.09 + (1.0 - smoothstep(0.0, 0.20, rawLum)) * 0.08) * (1.0 - lightMode * 0.6);
+        col += float3(0.96, 0.97, 0.98) * edgeLens * (0.045 + (1.0 - smoothstep(0.0, 0.20, rawLum)) * 0.035) * (1.0 - lightMode * 0.65);
 
         // Crisp 0.75px specular border rim (top-lit brighter than bottom)
         if (borderW > 0.0) {

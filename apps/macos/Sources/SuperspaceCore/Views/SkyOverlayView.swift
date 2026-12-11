@@ -728,26 +728,29 @@ public enum SkyOverlayView {
             if pillContentReveal > 0.04 {
                 if hasDraft {
                     let sendRect = CGRect(x: CGFloat(rightEdge - 26), y: CGFloat(cy + ch - 35), width: 26, height: 26)
+                    let sendFill = mixColor(SIMD4<Float>(0.96, 0.97, 0.98, 0.96), SIMD4<Float>(0.09, 0.11, 0.15, 0.94), light)
+                    let sendInk = mixColor(SIMD4<Float>(0.05, 0.06, 0.09, 0.98), SIMD4<Float>(0.98, 0.99, 1.0, 0.98), light)
                     ctx.addSolidRect(
                         x: Float(sendRect.minX), y: Float(sendRect.minY), w: 26, h: 26,
-                        radius: 13, fill: SIMD4<Float>(0.32, 0.60, 0.98, 0.88),
-                        border: SIMD4<Float>(1, 1, 1, 0.35), borderWidth: 0.75, opacity: pillContentReveal
+                        radius: 13, fill: sendFill,
+                        border: .zero, borderWidth: 0, opacity: pillContentReveal
                     )
-                    ctx.drawLine("↑", x: Float(sendRect.minX) + 9, y: Float(sendRect.minY) + 5, role: .semibold, sizePt: 13, color: SIMD4<Float>(1, 1, 1, 0.98), opacity: pillContentReveal)
+                    ctx.drawLine("↑", x: Float(sendRect.minX) + 9, y: Float(sendRect.minY) + 5, role: .semibold, sizePt: 13, color: sendInk, opacity: pillContentReveal)
                     if pillContentReveal > 0.5 {
                         ctx.hitRegions.append(HitRegion(rectPt: sendRect, action: .sendPrompt))
                     }
                     rightEdge -= 32
                 } else {
                     let badge = state.activeSession?.backendBadge ?? "Claude"
-                    let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 10.5)) + 16
-                    let badgeRect = CGRect(x: CGFloat(rightEdge - badgeW), y: CGFloat(cy + ch - 33), width: CGFloat(badgeW), height: 22)
-                    ctx.addSolidRect(
-                        x: Float(badgeRect.minX), y: Float(badgeRect.minY), w: badgeW, h: 22,
-                        radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92 * pillContentReveal
+                    let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 11.0)) + 10
+                    let badgeX = rightEdge - badgeW
+                    ctx.drawLine(
+                        badge,
+                        x: badgeX + 5, y: cy + ch - 29,
+                        role: .medium, sizePt: 11.0,
+                        color: pal.skyTextMuted, opacity: 0.78 * pillContentReveal
                     )
-                    ctx.drawLine(badge, x: Float(badgeRect.minX) + 8, y: Float(badgeRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9 * pillContentReveal)
-                    rightEdge -= (badgeW + 6)
+                    rightEdge -= (badgeW + 4)
 
                     if ambientBlend > 0.5 {
                         let spaceLbl = "Space"
@@ -755,7 +758,7 @@ public enum SkyOverlayView {
                         let sRect = CGRect(x: CGFloat(rightEdge - sW), y: CGFloat(cy + ch - 33), width: CGFloat(sW), height: 22)
                         ctx.addSolidRect(
                             x: Float(sRect.minX), y: Float(sRect.minY), w: sW, h: 22,
-                            radius: 7, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
+                            radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
                         )
                         ctx.drawLine(spaceLbl, x: Float(sRect.minX) + 8, y: Float(sRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92 * pillContentReveal)
                         if pillContentReveal > 0.5 {
@@ -768,7 +771,7 @@ public enum SkyOverlayView {
                         let cRect = CGRect(x: CGFloat(rightEdge - cW), y: CGFloat(cy + ch - 33), width: CGFloat(cW), height: 22)
                         ctx.addSolidRect(
                             x: Float(cRect.minX), y: Float(cRect.minY), w: cW, h: 22,
-                            radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92 * pillContentReveal
+                            radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
                         )
                         ctx.drawLine(cardsLbl, x: Float(cRect.minX) + 8, y: Float(cRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9 * pillContentReveal)
                         if pillContentReveal > 0.5 {
@@ -781,23 +784,22 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // Compact Voice Mic toggle pill (`●` coral live indicator when recording, `◎` when calm)
+                // Quiet borderless Voice Mic toggle (subtle coral halo only while recording)
                 let micW: Float = 24
                 let micRect = CGRect(x: CGFloat(rightEdge - micW), y: CGFloat(cy + ch - 33), width: CGFloat(micW), height: 22)
-                let micFill = state.voiceRecording
-                    ? SIMD4<Float>(0.98, 0.36, 0.30, 0.28)
-                    : microBg
+                if state.voiceRecording {
+                    ctx.addSolidRect(
+                        x: Float(micRect.minX), y: Float(micRect.minY), w: micW, h: 22,
+                        radius: 11, fill: SIMD4<Float>(0.98, 0.36, 0.30, 0.26), border: .zero, borderWidth: 0, opacity: 0.96 * pillContentReveal
+                    )
+                }
                 let micCol = state.voiceRecording
                     ? SIMD4<Float>(1.00, 0.56, 0.48, 1.0)
                     : pal.skyTextMuted
-                ctx.addSolidRect(
-                    x: Float(micRect.minX), y: Float(micRect.minY), w: micW, h: 22,
-                    radius: 11, fill: micFill, border: .zero, borderWidth: 0, opacity: 0.95 * pillContentReveal
-                )
                 ctx.drawLine(
                     state.voiceRecording ? "●" : "◎",
                     x: Float(micRect.minX) + 6.5, y: Float(micRect.minY) + 4.0,
-                    role: .medium, sizePt: 11, color: micCol, opacity: 0.96 * pillContentReveal
+                    role: .medium, sizePt: 11, color: micCol, opacity: (state.voiceRecording ? 0.98 : 0.72) * pillContentReveal
                 )
                 if pillContentReveal > 0.5 {
                     ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))

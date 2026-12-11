@@ -212,6 +212,12 @@ public enum ChatView {
         let inlineCodeTextCol = mixColor(SIMD4<Float>(0.76, 0.89, 1.0, 0.96), SIMD4<Float>(0.10, 0.34, 0.72, 0.96), light)
         let linkUnderlineCol = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.55)
 
+        func threadEdgeFade(yMid: Float) -> Float {
+            let topFade = smoothstep(threadTop - 2, threadTop + 20, yMid)
+            let botFade = 1.0 - smoothstep(threadBottom - 26, threadBottom + 2, yMid)
+            return topFade * botFade
+        }
+
         func renderRichLines(
             blockId: String,
             lines: [WrappedRichLine],
@@ -221,7 +227,12 @@ public enum ChatView {
             var ly = startLineY
             for (lineIdx, richLine) in lines.enumerated() {
                 if ly + ChatVirtualizer.bodyLineHeightPt >= threadTop - 24 && ly <= threadBottom + 24 {
-                    if splitChatAlpha > 0.5 && ly + ChatVirtualizer.bodyLineHeightPt >= threadTop && ly <= threadBottom {
+                    let lineAlpha = splitChatAlpha * threadEdgeFade(yMid: ly + ChatVirtualizer.bodyLineHeightPt * 0.5)
+                    if lineAlpha <= 0.01 {
+                        ly += ChatVirtualizer.bodyLineHeightPt
+                        continue
+                    }
+                    if lineAlpha > 0.4 && ly + ChatVirtualizer.bodyLineHeightPt >= threadTop && ly <= threadBottom {
                         let lineW: CGFloat = richLine.segments.last.map { CGFloat($0.xOffsetPt + $0.widthPt) }
                             ?? atlas.measureWidth(text: richLine.plainText, role: .regular, sizePt: ChatVirtualizer.bodyFontSizePt)
                         selection.registerLine(
@@ -241,13 +252,13 @@ public enum ChatView {
                             ctx.addSolidRect(
                                 x: segX, y: ly - 1, w: seg.widthPt, h: 18,
                                 radius: 5, fill: inlineCodePillFill, border: pal.hairlineColor, borderWidth: 0.5,
-                                opacity: splitChatAlpha, clipPx: threadClipPx
+                                opacity: lineAlpha, clipPx: threadClipPx
                             )
                             ctx.drawLine(
                                 seg.text,
                                 x: segX + 5, y: ly + 1.2,
                                 role: .mono, sizePt: ChatVirtualizer.inlineCodeFontSizePt,
-                                color: inlineCodeTextCol, opacity: splitChatAlpha,
+                                color: inlineCodeTextCol, opacity: lineAlpha,
                                 clipPx: threadClipPx
                             )
                         case .bold:
@@ -255,7 +266,7 @@ public enum ChatView {
                                 seg.text,
                                 x: segX, y: ly,
                                 role: .semibold, sizePt: ChatVirtualizer.bodyFontSizePt,
-                                color: pal.textPrimary, opacity: splitChatAlpha * 0.98,
+                                color: pal.textPrimary, opacity: lineAlpha * 0.98,
                                 clipPx: threadClipPx
                             )
                         case .italic:
@@ -263,7 +274,7 @@ public enum ChatView {
                                 seg.text,
                                 x: segX, y: ly,
                                 role: .italic, sizePt: ChatVirtualizer.bodyFontSizePt,
-                                color: pal.textPrimary, opacity: splitChatAlpha * 0.92,
+                                color: pal.textPrimary, opacity: lineAlpha * 0.92,
                                 clipPx: threadClipPx
                             )
                         case .link(let url):
@@ -271,15 +282,15 @@ public enum ChatView {
                                 seg.text,
                                 x: segX, y: ly,
                                 role: .medium, sizePt: ChatVirtualizer.bodyFontSizePt,
-                                color: pal.accentBlue, opacity: splitChatAlpha * 0.96,
+                                color: pal.accentBlue, opacity: lineAlpha * 0.96,
                                 clipPx: threadClipPx
                             )
                             ctx.addSolidRect(
                                 x: segX, y: ly + 15.5, w: seg.widthPt, h: 1.0,
                                 radius: 0, fill: linkUnderlineCol,
-                                opacity: splitChatAlpha, clipPx: threadClipPx
+                                opacity: lineAlpha, clipPx: threadClipPx
                             )
-                            if splitChatAlpha > 0.5 && ly + 18 >= threadTop && ly <= threadBottom {
+                            if lineAlpha > 0.4 && ly + 18 >= threadTop && ly <= threadBottom {
                                 ctx.hitRegions.append(HitRegion(
                                     rectPt: CGRect(x: CGFloat(segX), y: CGFloat(ly), width: CGFloat(seg.widthPt), height: 18),
                                     action: .openURL(url)
@@ -290,7 +301,7 @@ public enum ChatView {
                                 seg.text,
                                 x: segX, y: ly,
                                 role: .regular, sizePt: ChatVirtualizer.bodyFontSizePt,
-                                color: pal.textPrimary, opacity: splitChatAlpha * 0.94,
+                                color: pal.textPrimary, opacity: lineAlpha * 0.94,
                                 clipPx: threadClipPx
                             )
                         }
