@@ -294,7 +294,7 @@ export class TtsBridge {
 
     // Wait briefly if model is still finishing initial warmup (~1-5s right after host boot)
     for (let i = 0; i < 40; i++) {
-      if (req.destroyed || res.destroyed) return;
+      if (res.destroyed) return;
       const h = await this.probeHealth(500);
       if (h?.status === 'ready') break;
       if (h?.status === 'error') {
@@ -372,14 +372,15 @@ export class TtsBridge {
           }
         });
 
-        // Instant barge-in cancellation: closing the client stream immediately destroys the Unix socket
-        // so `superspace-tts-helper` halts MLX GPU synthesis on the very next audio frame.
-        const onClientClose = () => {
-          upstream.destroy();
-          done();
+        // Instant barge-in cancellation: in Node 18+, `req` emits 'close' as soon as the POST body
+        // is consumed, so we listen strictly on `res` ('close' before `writableEnded` = true client disconnect).
+        const onClientAbort = () => {
+          if (!res.writableEnded) {
+            upstream.destroy();
+            done();
+          }
         };
-        req.once('close', onClientClose);
-        res.once('close', onClientClose);
+        res.once('close', onClientAbort);
 
         upstream.write(payload);
         upstream.end();

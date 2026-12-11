@@ -1,5 +1,9 @@
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { unlinkSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { sanitizeTextForSpeech } from '../server/tts.ts';
+import { sanitizeTextForSpeech, TtsBridge } from '../server/tts.ts';
 
 describe('sanitizeTextForSpeech', () => {
   it('strips markdown syntax, fenced code blocks, tables, URLs, and long file paths while keeping calm prose', () => {
@@ -39,5 +43,75 @@ See https://example.com/docs for more details and inspect \`/Users/oskar/supersp
       'Build passed in 0.8s. Signal is live in your space. All 36 tests are green. Fourth sentence should be trimmed. Fifth sentence also trimmed.';
     const spoken = sanitizeTextForSpeech(raw, { summaryMode: true, maxSentences: 3 });
     expect(spoken).toBe('Build passed in 0.8s. Signal is live in your space. All 36 tests are green.');
+  });
+});
+
+describe('TtsBridge HTTP streaming', () => {
+  it('streams PCM chunks cleanly over HTTP after the POST JSON body has been fully read', async () => {
+    const sock = join(tmpdir(), `superspace-tts-test-${process.pid}-${Date.now()}.sock`);
+    const pcmPayload = Buffer.alloc(4800, 0x2a);
+
+    const helper = createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, status: 'ready', sampleRate: 24000, pocketLoaded: true, hasJarvisRef: true }));
+        return;
+      }
+      if (req.url === '/synthesize') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          res.writeHead(200, {
+            'content-type': 'audio/pcm; rate=24000; channels=1; encoding=s16le',
+            'x-sample-rate': '24000',
+          });
+          res.write(pcmPayload.subarray(0, 2400));
+          setTimeout(() => {
+            res.write(pcmPayload.subarray(2400));
+            res.end();
+          }, 15);
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => helper.listen(sock, r));
+    const bridge = new TtsBridge({ stateDir: tmpdir(), socketPath: sock });
+
+    const api = createServer((req, res) => {
+      const bodyChunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => bodyChunks.push(c));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(bodyChunks).toString('utf8'));
+        void bridge.streamSynthesize(parsed, req, res);
+      });
+    });
+
+    await new Promise<void>((r) => api.listen(0, '127.0.0.1', r));
+    const addr = api.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/api/tts/stream`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'Hello from Jarvis.', voice: 'jarvis', sanitize: true }),
+      });
+      expect(resp.status).toBe(200);
+      expect(resp.headers.get('x-superspace-tts-sample-rate')).toBe('24000');
+      const bytes = Buffer.from(await resp.arrayBuffer());
+      expect(bytes.length).toBe(pcmPayload.length);
+      expect(bytes.equals(pcmPayload)).toBe(true);
+    } finally {
+      bridge.shutdown();
+      await new Promise<void>((r) => api.close(() => r()));
+      await new Promise<void>((r) => helper.close(() => r()));
+      try {
+        unlinkSync(sock);
+      } catch {
+        // ignore
+      }
+    }
   });
 });
