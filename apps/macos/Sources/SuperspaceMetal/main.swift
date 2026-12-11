@@ -14,6 +14,7 @@ struct LaunchConfig {
     var stateDir: String? = ProcessInfo.processInfo.environment["SUPERSPACE_STATE_DIR"]
     var pairCode: String? = nil
     var showHud: Bool = false
+    var showMenuBar: Bool = false
     var startInOSSpace: Bool = false
     var benchmarkMode: Bool = false
     var captureDir: String? = nil
@@ -38,6 +39,8 @@ struct LaunchConfig {
                 if i + 1 < args.count { cfg.pairCode = args[i + 1]; i += 1 }
             case "--hud":
                 cfg.showHud = true
+            case "--show-menubar":
+                cfg.showMenuBar = true
             case "--os-space":
                 cfg.startInOSSpace = true
             case "--benchmark":
@@ -111,6 +114,10 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
 
         let wsState = WorkspaceState(hostURL: hostURL)
         wsState.showHud = config.showHud
+        if config.showMenuBar {
+            wsState.menuBarPinnedOpen = true
+            wsState.syncMenuBarSpring(immediate: true)
+        }
         let isAutomatedHarness = config.benchmarkMode || config.captureDir != nil || config.recordDemoDir != nil
         if !isAutomatedHarness {
             let savedPrefs = MetalAppPreferences.load()
@@ -723,7 +730,43 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     return "\(captureDir)/10-ambient-floating-sky.png"
 
                 case 54:
+                    // 11. Vision AI Hover-Animated Top Menu Bar Strip (Window Mode, Revealed)
                     state.pendingRequests = []
+                    state.livePendingCount = 0
+                    state.setPresentationMode(.window, summoned: true, immediate: true)
+                    state.setLightMode(false, immediate: true)
+                    state.setFullscreen(false, immediate: true)
+                    state.companionSlots = [.diffs, .surface]
+                    state.snapSpaceSlotTransitions()
+                    state.activeFullscreenSlotIndex = 0
+                    state.safeArea = .zero
+                    state.menuBarPinnedOpen = true
+                    state.syncMenuBarSpring(immediate: true)
+                    state.elapsedTime = 9.6
+                    capturedCount += 1
+                    return "\(captureDir)/11-vision-menubar-revealed.png"
+
+                case 60:
+                    // 12. Vision AI Menu Bar Strip in Full-Bleed OS Space (below simulated MBP 32pt Notch Safe Area)
+                    state.setPresentationMode(.osPlane, summoned: true, immediate: true)
+                    state.setLightMode(false, immediate: true)
+                    state.setFullscreen(false, immediate: true)
+                    state.companionSlots = [.diffs, .terminal]
+                    state.snapSpaceSlotTransitions()
+                    state.safeArea = SafeAreaInsets(
+                        top: 32,
+                        topCutoutRectPt: CGRect(x: Double(config.width - 185) * 0.5, y: 0, width: 185, height: 32)
+                    )
+                    state.menuBarPinnedOpen = true
+                    state.syncMenuBarSpring(immediate: true)
+                    state.elapsedTime = 10.0
+                    capturedCount += 1
+                    return "\(captureDir)/12-vision-menubar-os-space-notch.png"
+
+                case 66:
+                    state.menuBarPinnedOpen = false
+                    state.syncMenuBarSpring(immediate: true)
+                    state.safeArea = .zero
                     state.setPresentationMode(.window, summoned: true, immediate: true)
                     print("Captured \(capturedCount) Retina PNG visual proofs to \(captureDir) (osr_frames_received=\(v.osrBridge.frameCount), atlas_reset_count=\(v.renderer.atlas.resetCount), cached_glyphs=\(v.renderer.atlas.cachedGlyphCount))")
                     DispatchQueue.main.async {

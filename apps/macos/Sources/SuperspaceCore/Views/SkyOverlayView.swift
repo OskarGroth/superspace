@@ -191,197 +191,298 @@ public enum SkyOverlayView {
 
         ctx.activeLayer = .skyTop
 
-        // 5A. Calm Minimal Top-Right Chrome: `Changes   Terminal   |   ● <host>   (👤)` (hidden in Ambient Floating Sky)
+        // 5A. Next-Gen Vision AI Hover-Animated Top Menu Bar Strip (hidden in Ambient Floating Sky)
+        // At rest: pure uninterrupted canvas with a whisper-quiet centered top cue.
+        // On top-edge hover: a floating Dual-Kawase Liquid Glass capsule glides smoothly down
+        // with macOS-inspired calm chrome (`Superspace | Changes Terminal Surface Preview   ● host (👤) | Fri 15:46`).
+        let menuReveal = Float(clamp01(state.menuBarRevealSpring.position))
         if workspaceAlpha > 0.05 {
-            let inFullscreen = expClamped >= 0.5
-            let barH: Float = 26
-            let barY: Float = 10 + topInset
-            let controlH: Float = 24
-            let controlY: Float = barY + (barH - controlH) * 0.5
-
-            let primaryControls: [CompanionSlotKind] = [.diffs, .terminal]
-            let controlPadX: Float = 10
-            let controlWidths: [Float] = primaryControls.map {
-                Float(atlas.measureWidth(text: $0.shortLabel, role: .medium, sizePt: 11.5)) + controlPadX * 2
-            }
-            let controlGap: Float = 4
-
-            let dividerGapLeft: Float = 8
-            let dividerW: Float = 0.75
-            let dividerGapRight: Float = 10
-
-            let rawShortHost = shortHostDisplayName(from: state.hostURL)
-            let hostText = atlas.truncateSingleLine(text: rawShortHost, role: .medium, sizePt: 11.5, maxWidthPt: 160)
-            let hostTextW = Float(atlas.measureWidth(text: hostText, role: .medium, sizePt: 11.5))
-            let dotSize: Float = 6
-            let dotGap: Float = 6
-            let hostGroupW = dotSize + dotGap + hostTextW
-
-            let showPairChip = state.needsPairing || (!state.connected && !state.demoMode)
-            let pairChipLabel = "Pair"
-            let pairChipGap: Float = 8
-            let pairChipW: Float = showPairChip
-                ? Float(atlas.measureWidth(text: pairChipLabel, role: .semibold, sizePt: 10.5)) + 16
-                : 0
-
-            let avatarGap: Float = 12
-            let avatarSize: Float = 26
-
-            var totalW: Float = 0
-            for (idx, w) in controlWidths.enumerated() {
-                totalW += w
-                if idx + 1 < controlWidths.count { totalW += controlGap }
-            }
-            totalW += dividerGapLeft + dividerW + dividerGapRight + hostGroupW
-            if showPairChip {
-                totalW += pairChipGap + pairChipW
-            }
-            totalW += avatarGap + avatarSize
-
-            let barX = max(12, windowW - totalW - 16)
-
-            // Split mode: quiet ContentBlurLayer optical halo (on `.base` so it samples `contoursBlurTex`).
-            // Fullscreen mode: single subtle Sky Glass pill so top-right chrome remains crisp over bright previews.
-            if !inFullscreen {
-                ctx.activeLayer = .base
-                ctx.addContentBlur(
-                    x: barX - 8, y: barY - 2, w: totalW + 16, h: barH + 4,
-                    radius: 14, falloff: 20, opacity: 1.0 - expClamped
-                )
-                ctx.activeLayer = .skyTop
-            } else {
-                ctx.addSkyGlassRect(
-                    x: barX - 10, y: barY - 3, w: totalW + 16, h: barH + 6, radius: 16,
-                    fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
-                    opacity: 0.94, glassStrength: 0.95
-                )
-            }
-
-            let activeTextCol = inFullscreen ? pal.skyTextPrimary : pal.textPrimary
-            let inactiveTextCol = inFullscreen ? pal.skyTextMuted : pal.textSecondary
-
-            var px = barX
-            for (idx, kind) in primaryControls.enumerated() {
-                let w = controlWidths[idx]
-                let isActive = slots.contains(kind)
-                let rect = CGRect(x: CGFloat(px), y: CGFloat(controlY), width: CGFloat(w), height: CGFloat(controlH))
-                if isActive {
-                    ctx.addSolidRect(
-                        x: px, y: controlY, w: w, h: controlH,
-                        radius: 12, fill: pal.activePillFill, border: .zero, borderWidth: 0,
-                        opacity: 0.96
-                    )
-                }
-                ctx.drawLine(
-                    kind.shortLabel,
-                    x: px + controlPadX, y: controlY + 4.5,
-                    role: .medium, sizePt: 11.5,
-                    color: isActive ? activeTextCol : inactiveTextCol,
-                    opacity: isActive ? 1.0 : 0.92
-                )
-                ctx.hitRegions.append(HitRegion(rectPt: rect, action: .toggleSlot(kind)))
-                px += w + (idx + 1 < primaryControls.count ? controlGap : 0)
-            }
-
-            // Whisper 13pt vertical hairline
-            px += dividerGapLeft
-            ctx.addSolidRect(
-                x: px, y: barY + (barH - 13) * 0.5, w: dividerW, h: 13,
-                radius: 0, fill: pal.hairlineColor, opacity: 0.95
-            )
-            px += dividerW + dividerGapRight
-
-            // Live status dot + clean short host display name (clicking opens Host URL + Pairing sheet)
-            let hostHitRect = CGRect(x: CGFloat(px - 4), y: CGFloat(controlY), width: CGFloat(hostGroupW + 8), height: CGFloat(controlH))
-            let hostDotCol = state.connected ? pal.goodGreen : pal.warnAmber
-            ctx.addSolidRect(
-                x: px, y: barY + (barH - dotSize) * 0.5, w: dotSize, h: dotSize,
-                radius: dotSize * 0.5, fill: hostDotCol, opacity: 0.96
-            )
-            ctx.drawLine(
-                hostText,
-                x: px + dotSize + dotGap, y: controlY + 4.5,
-                role: .medium, sizePt: 11.5,
-                color: inactiveTextCol, opacity: 0.92
-            )
-            ctx.hitRegions.append(HitRegion(rectPt: hostHitRect, action: .promptPairing))
-            px += hostGroupW
-
-            if showPairChip {
-                px += pairChipGap
-                let chipH: Float = 20
-                let chipY: Float = barY + (barH - chipH) * 0.5
-                let chipHitRect = CGRect(x: CGFloat(px), y: CGFloat(controlY), width: CGFloat(pairChipW), height: CGFloat(controlH))
-                let chipFill = mixColor(
-                    SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.22),
-                    SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.16),
-                    light
-                )
-                let chipBorder = SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.62)
-                let chipTextCol = mixColor(
-                    pal.warnAmber,
-                    SIMD4<Float>(0.58, 0.34, 0.04, 1.0),
+            // Subtle resting top grabber cue (fades out cleanly as the glass menu bar blooms down)
+            let cueAlpha = (1.0 - smoothstep(0.0, 0.55, menuReveal)) * workspaceAlpha
+            if cueAlpha > 0.01 {
+                let cueW: Float = 44
+                let cueH: Float = 3.0
+                let cueX = (windowW - cueW) * 0.5
+                let cueY: Float = topInset + 5.0
+                let cueFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, 0.18),
+                    SIMD4<Float>(0.08, 0.12, 0.22, 0.16),
                     light
                 )
                 ctx.addSolidRect(
-                    x: px, y: chipY, w: pairChipW, h: chipH,
-                    radius: chipH * 0.5,
-                    fill: chipFill, border: chipBorder, borderWidth: 0.8,
-                    opacity: 0.98
+                    x: cueX, y: cueY, w: cueW, h: cueH,
+                    radius: cueH * 0.5, fill: cueFill, opacity: cueAlpha
                 )
-                let pairLW = Float(atlas.measureWidth(text: pairChipLabel, role: .semibold, sizePt: 10.5))
-                ctx.drawLine(
-                    pairChipLabel,
-                    x: px + (pairChipW - pairLW) * 0.5, y: chipY + 3.5,
-                    role: .semibold, sizePt: 10.5,
-                    color: chipTextCol, opacity: 0.98
-                )
-                ctx.hitRegions.append(HitRegion(rectPt: chipHitRect, action: .promptPairing))
-                px += pairChipW
+                if (!state.connected && !state.demoMode) || state.livePendingCount > 0 {
+                    ctx.addSolidRect(
+                        x: cueX + cueW + 8, y: cueY - 1.0, w: 5, h: 5,
+                        radius: 2.5, fill: pal.warnAmber, opacity: cueAlpha * 0.92
+                    )
+                }
             }
 
-            px += avatarGap
+            // Floating Liquid Glass Menu Bar Strip (zero GPU glass cost when tucked at `menuReveal <= 0.01`)
+            if menuReveal > 0.01 {
+                let easeAlpha = smoothstep(0.04, 0.86, menuReveal) * workspaceAlpha
+                let barH: Float = 34
+                let baseY: Float = topInset + 8
+                let slideY: Float = (1.0 - menuReveal) * -28.0
+                let bloomInset: Float = (1.0 - menuReveal) * 18.0
+                let leftAnchor: Float = (state.presentationMode == .osPlane) ? 16 : 84
+                let rightAnchor: Float = windowW - 16
+                let barX = leftAnchor + bloomInset
+                let barW = max(260, (rightAnchor - leftAnchor) - bloomInset * 2)
+                let barY = baseY + slideY
+                let barRadius: Float = barH * 0.5
+                let barClip = SIMD4<Float>(barX * scale, barY * scale, barW * scale, barH * scale)
+                let canHit = (menuReveal > 0.45 && workspaceAlpha > 0.3)
 
-            // Circular User / Settings avatar button (`26×26` subtle frosted circle + crisp 2-shape person silhouette)
-            let isSettingsOpen = state.companionSlots.contains(.settings)
-            let avatarRect = CGRect(x: CGFloat(px), y: CGFloat(barY), width: CGFloat(avatarSize), height: CGFloat(avatarSize))
-            let avatarFill = isSettingsOpen
-                ? mixColor(SIMD4<Float>(1, 1, 1, 0.18), SIMD4<Float>(0.08, 0.12, 0.22, 0.14), light)
-                : pal.activePillFill
-            ctx.addSolidRect(
-                x: px, y: barY, w: avatarSize, h: avatarSize,
-                radius: avatarSize * 0.5,
-                fill: avatarFill,
-                border: .zero,
-                borderWidth: 0,
-                opacity: 0.95
-            )
-            let avatarCx = px + avatarSize * 0.5
-            let avatarCy = barY + avatarSize * 0.5
-            let glyphCol = isSettingsOpen ? activeTextCol : inactiveTextCol
-            ctx.addSolidRect(
-                x: avatarCx - 3, y: avatarCy - 6, w: 6, h: 6,
-                radius: 3, fill: glyphCol, opacity: 0.94
-            )
-            ctx.addSolidRect(
-                x: avatarCx - 6, y: avatarCy + 1, w: 12, h: 5.5,
-                radius: 2.75, fill: glyphCol, opacity: 0.94
-            )
-            ctx.hitRegions.append(HitRegion(rectPt: avatarRect, action: .toggleSettings))
+                // Soft atmospheric elevation + 4-pass Dual-Kawase refracted glass + whisper top specular glint
+                ctx.addShadowRect(
+                    x: barX, y: barY + 4, w: barW, h: barH,
+                    radius: barRadius, spread: 18,
+                    opacity: easeAlpha * mixFloat(0.24, 0.11, light)
+                )
+                ctx.addSkyGlassRect(
+                    x: barX, y: barY, w: barW, h: barH, radius: barRadius,
+                    fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
+                    opacity: easeAlpha * 0.96, glassStrength: 0.96
+                )
+                let sheenCol = mixColor(SIMD4<Float>(1, 1, 1, 0.13), SIMD4<Float>(1, 1, 1, 0.44), light)
+                ctx.addSolidRect(
+                    x: barX + 18, y: barY + 0.75, w: max(20, barW - 36), h: 0.5,
+                    radius: 0.25, fill: sheenCol, opacity: easeAlpha
+                )
+
+                let controlH: Float = 24
+                let controlY: Float = barY + (barH - controlH) * 0.5
+                let activeTextCol = pal.skyTextPrimary
+                let mutedTextCol = pal.skyTextMuted
+                let hairlineCol = mixColor(SIMD4<Float>(1, 1, 1, 0.14), SIMD4<Float>(0.08, 0.12, 0.22, 0.14), light)
+
+                // --- Right Cluster (right-to-left: Live Clock | Settings | [Pair] | ● host) ---
+                var rx = barX + barW - 14
+
+                // 1. Calm macOS-inspired Live Clock (`Fri 15:46`)
+                let clockStr = state.menuBarClockText.isEmpty
+                    ? WorkspaceState.formatMenuBarClock()
+                    : state.menuBarClockText
+                let clockW = Float(atlas.measureWidth(text: clockStr, role: .medium, sizePt: 11.5))
+                rx -= clockW
+                ctx.drawLine(
+                    clockStr,
+                    x: rx, y: controlY + 4.5,
+                    role: .medium, sizePt: 11.5,
+                    color: activeTextCol, opacity: easeAlpha * 0.94, clipPx: barClip
+                )
+
+                // Whisper vertical divider
+                rx -= 10
+                ctx.addSolidRect(
+                    x: rx, y: barY + (barH - 13) * 0.5, w: 0.75, h: 13,
+                    radius: 0, fill: hairlineCol, opacity: easeAlpha, clipPx: barClip
+                )
+                rx -= 10
+
+                // 2. Settings circular avatar button (`24×24` borderless person silhouette)
+                let avatarSize: Float = 24
+                rx -= avatarSize
+                let isSettingsOpen = state.companionSlots.contains(.settings)
+                let avatarY = barY + (barH - avatarSize) * 0.5
+                let avatarRect = CGRect(x: CGFloat(rx), y: CGFloat(avatarY), width: CGFloat(avatarSize), height: CGFloat(avatarSize))
+                let avatarFill = isSettingsOpen
+                    ? mixColor(SIMD4<Float>(1, 1, 1, 0.20), SIMD4<Float>(0.08, 0.12, 0.22, 0.16), light)
+                    : pal.activePillFill
+                ctx.addSolidRect(
+                    x: rx, y: avatarY, w: avatarSize, h: avatarSize,
+                    radius: avatarSize * 0.5, fill: avatarFill, border: .zero, borderWidth: 0,
+                    opacity: easeAlpha * 0.95, clipPx: barClip
+                )
+                let avatarCx = rx + avatarSize * 0.5
+                let avatarCy = avatarY + avatarSize * 0.5
+                let glyphCol = isSettingsOpen ? activeTextCol : mutedTextCol
+                ctx.addSolidRect(
+                    x: avatarCx - 2.75, y: avatarCy - 5.5, w: 5.5, h: 5.5,
+                    radius: 2.75, fill: glyphCol, opacity: easeAlpha * 0.94, clipPx: barClip
+                )
+                ctx.addSolidRect(
+                    x: avatarCx - 5.5, y: avatarCy + 1.0, w: 11, h: 5.0,
+                    radius: 2.5, fill: glyphCol, opacity: easeAlpha * 0.94, clipPx: barClip
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(rectPt: avatarRect.insetBy(dx: -2, dy: -2), action: .toggleSettings))
+                }
+
+                // 3. Optional `Pair` pill (only when pairing is required or disconnected)
+                let showPairChip = state.needsPairing || (!state.connected && !state.demoMode)
+                if showPairChip {
+                    rx -= 8
+                    let pairChipLabel = "Pair"
+                    let pairChipW = Float(atlas.measureWidth(text: pairChipLabel, role: .semibold, sizePt: 10.5)) + 16
+                    rx -= pairChipW
+                    let chipH: Float = 20
+                    let chipY: Float = barY + (barH - chipH) * 0.5
+                    let chipFill = mixColor(
+                        SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.22),
+                        SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.16),
+                        light
+                    )
+                    let chipBorder = SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.60)
+                    let chipTextCol = mixColor(pal.warnAmber, SIMD4<Float>(0.58, 0.34, 0.04, 1.0), light)
+                    ctx.addSolidRect(
+                        x: rx, y: chipY, w: pairChipW, h: chipH,
+                        radius: chipH * 0.5, fill: chipFill, border: chipBorder, borderWidth: 0.75,
+                        opacity: easeAlpha * 0.98, clipPx: barClip
+                    )
+                    let pairLW = Float(atlas.measureWidth(text: pairChipLabel, role: .semibold, sizePt: 10.5))
+                    ctx.drawLine(
+                        pairChipLabel,
+                        x: rx + (pairChipW - pairLW) * 0.5, y: chipY + 3.5,
+                        role: .semibold, sizePt: 10.5, color: chipTextCol, opacity: easeAlpha * 0.98, clipPx: barClip
+                    )
+                    if canHit {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: CGRect(x: CGFloat(rx), y: CGFloat(controlY), width: CGFloat(pairChipW), height: CGFloat(controlH)),
+                            action: .promptPairing
+                        ))
+                    }
+                }
+
+                // 4. Connection status dot + clean short host name
+                rx -= 10
+                let rawShortHost = shortHostDisplayName(from: state.hostURL)
+                let hostText = atlas.truncateSingleLine(text: rawShortHost, role: .medium, sizePt: 11.5, maxWidthPt: 150)
+                let hostTextW = Float(atlas.measureWidth(text: hostText, role: .medium, sizePt: 11.5))
+                let dotSize: Float = 5.5
+                let dotGap: Float = 6
+                let hostGroupW = dotSize + dotGap + hostTextW
+                rx -= hostGroupW
+                let hostDotCol = state.connected ? pal.goodGreen : pal.warnAmber
+                ctx.addSolidRect(
+                    x: rx, y: barY + (barH - dotSize) * 0.5, w: dotSize, h: dotSize,
+                    radius: dotSize * 0.5, fill: hostDotCol, opacity: easeAlpha * 0.96, clipPx: barClip
+                )
+                ctx.drawLine(
+                    hostText,
+                    x: rx + dotSize + dotGap, y: controlY + 4.5,
+                    role: .medium, sizePt: 11.5, color: mutedTextCol, opacity: easeAlpha * 0.92, clipPx: barClip
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: CGRect(x: CGFloat(rx - 4), y: CGFloat(controlY), width: CGFloat(hostGroupW + 8), height: CGFloat(controlH)),
+                        action: .promptPairing
+                    ))
+                }
+                let rightClusterMinX = rx - 14
+
+                // --- Left Cluster (Brand · [← Split] | Space Surfaces: Changes  Terminal  Surface  Preview) ---
+                var lx = barX + 14
+
+                // Brand mark (`● Superspace` — opens `⌘K` Command Palette)
+                let brandLabel = "Superspace"
+                let brandDotSize: Float = 6.0
+                let brandDotGap: Float = 7.0
+                let brandW = Float(atlas.measureWidth(text: brandLabel, role: .semibold, sizePt: 12.0))
+                let brandGroupW = brandDotSize + brandDotGap + brandW
+                let brandDotCol: SIMD4<Float> = (state.livePendingCount > 0 || !state.pendingRequests.isEmpty)
+                    ? pal.warnAmber
+                    : (state.livePhase == "working" ? pal.accentBlue : mutedTextCol)
+                ctx.addSolidRect(
+                    x: lx, y: barY + (barH - brandDotSize) * 0.5, w: brandDotSize, h: brandDotSize,
+                    radius: brandDotSize * 0.5, fill: brandDotCol, opacity: easeAlpha * 0.95, clipPx: barClip
+                )
+                ctx.drawLine(
+                    brandLabel,
+                    x: lx + brandDotSize + brandDotGap, y: controlY + 4.0,
+                    role: .semibold, sizePt: 12.0, color: activeTextCol, opacity: easeAlpha * 0.96, clipPx: barClip
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: CGRect(x: CGFloat(lx - 4), y: CGFloat(controlY), width: CGFloat(brandGroupW + 8), height: CGFloat(controlH)),
+                        action: .toggleCommandPalette
+                    ))
+                }
+                lx += brandGroupW + 10
+
+                // In Fullscreen Sky, offer calm `← Split` directly inside the Vision Menu Bar
+                if expClamped > 0.35 {
+                    let splitLabel = "← Split"
+                    let splitW = Float(atlas.measureWidth(text: splitLabel, role: .medium, sizePt: 11.5)) + 18
+                    if lx + splitW < rightClusterMinX {
+                        ctx.addSolidRect(
+                            x: lx, y: controlY, w: splitW, h: controlH,
+                            radius: 12, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+                            opacity: easeAlpha * 0.95, clipPx: barClip
+                        )
+                        ctx.drawLine(
+                            splitLabel,
+                            x: lx + 9, y: controlY + 4.5,
+                            role: .medium, sizePt: 11.5, color: activeTextCol, opacity: easeAlpha, clipPx: barClip
+                        )
+                        if canHit {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(lx), y: CGFloat(controlY), width: CGFloat(splitW), height: CGFloat(controlH)),
+                                action: .toggleFullscreen
+                            ))
+                        }
+                        lx += splitW + 8
+                    }
+                }
+
+                // Whisper hairline separating brand/mode from surface toggles
+                if lx + 16 < rightClusterMinX {
+                    ctx.addSolidRect(
+                        x: lx, y: barY + (barH - 13) * 0.5, w: 0.75, h: 13,
+                        radius: 0, fill: hairlineCol, opacity: easeAlpha, clipPx: barClip
+                    )
+                    lx += 10
+                }
+
+                // Space Surface Toggles (borderless text; active items lift softly with `pal.activePillFill`)
+                let surfaceControls: [CompanionSlotKind] = [.diffs, .terminal, .surface, .web]
+                let controlPadX: Float = 10
+                for kind in surfaceControls {
+                    let w = Float(atlas.measureWidth(text: kind.shortLabel, role: .medium, sizePt: 11.5)) + controlPadX * 2
+                    if lx + w > rightClusterMinX { break }
+                    let isActive = slots.contains(kind)
+                    if isActive {
+                        ctx.addSolidRect(
+                            x: lx, y: controlY, w: w, h: controlH,
+                            radius: 12, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+                            opacity: easeAlpha * 0.96, clipPx: barClip
+                        )
+                    }
+                    ctx.drawLine(
+                        kind.shortLabel,
+                        x: lx + controlPadX, y: controlY + 4.5,
+                        role: .medium, sizePt: 11.5,
+                        color: isActive ? activeTextCol : mutedTextCol,
+                        opacity: easeAlpha * (isActive ? 1.0 : 0.90),
+                        clipPx: barClip
+                    )
+                    if canHit {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: CGRect(x: CGFloat(lx), y: CGFloat(controlY), width: CGFloat(w), height: CGFloat(controlH)),
+                            action: .toggleSlot(kind)
+                        ))
+                    }
+                    lx += w + 3
+                }
+            }
         }
 
         // 5B. Compact Detected-Port Pill Bar over `.web` slot when local dev servers are detected
         if let wsRect = webSlotRectPt, webSlotOpacity > 0.3 {
             if !state.previewStatus.ports.isEmpty {
-                let exitOffset: Float = expClamped > 0.5 ? (state.presentationMode == .osPlane ? 156 : 210) : 12
+                let exitOffset: Float = expClamped > 0.5 ? 16 : 12
                 var px = Float(wsRect.minX) + exitOffset
-                let py = expClamped > 0.5 ? (Float(10) + topInset) : (Float(wsRect.minY) + 12)
+                let py = expClamped > 0.5 ? (Float(12) + topInset + menuReveal * 42) : (Float(wsRect.minY) + 12)
                 for p in state.previewStatus.ports.prefix(3) {
                     let isAct = state.previewStatus.activePort == p.port
                     let lbl = ":\(p.port) \(p.command)"
                     let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 10.5, maxWidthPt: 110)
                     let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 10.5)) + 18
-                    if px + pw > Float(wsRect.maxX) - (expClamped > 0.5 ? 460 : 12) { break }
+                    if px + pw > Float(wsRect.maxX) - 16 { break }
                     let pRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pw), height: 24)
                     ctx.addSkyGlassRect(
                         x: px, y: py, w: pw, h: 24, radius: 12,
@@ -409,7 +510,7 @@ public enum SkyOverlayView {
         if let ssRect = shaderSlotRectPt, shaderSlotOpacity > 0.3 {
             let modes: [ArtifactSceneMode] = [.vivid, .white, .dark, .quad]
             var px = Float(ssRect.minX) + 12
-            let py = Float(ssRect.minY) + (expClamped > 0.5 ? (48 + topInset) : 12)
+            let py = Float(ssRect.minY) + (expClamped > 0.5 ? (14 + topInset + menuReveal * 42) : 12)
             for mode in modes {
                 let isSel = (mode == state.sceneMode) || (!state.sceneMode.isContinuouslyAnimatedShader && mode == .vivid)
                 let w = Float(atlas.measureWidth(text: mode.shortLabel, role: .medium, sizePt: 10.5)) + 16
@@ -425,27 +526,6 @@ public enum SkyOverlayView {
                 ctx.drawLine(mode.shortLabel, x: px + 8, y: py + 5.5, role: isSel ? .semibold : .medium, sizePt: 10.5, color: isSel ? pal.skyTextPrimary : pal.skyTextMuted, opacity: shaderSlotOpacity)
                 ctx.hitRegions.append(HitRegion(rectPt: mRect, action: .selectScene(mode)))
                 px += w + 5
-            }
-        }
-
-        // 5D. Top-Left Fullscreen Exit Pill (respects notch safe area & aligns cleanly left in borderless OS Space)
-        let skyAlpha = smoothstep(0.32, 0.88, expClamped) * workspaceAlpha
-        if skyAlpha > 0.01 {
-            let activeSlotKind = slots[fsIdx]
-            let exitTitle = "← Split · \(activeSlotKind.label)"
-            let exitW = Float(atlas.measureWidth(text: exitTitle, role: .medium, sizePt: 11.5)) + 24
-            let exitX: Float = (state.presentationMode == .osPlane) ? 16 : 84
-            let exitY: Float = 10 + topInset - (1.0 - skyAlpha) * 6
-            let exitRect = CGRect(x: CGFloat(exitX), y: CGFloat(exitY), width: CGFloat(exitW), height: 26)
-            ctx.addShadowRect(x: exitX, y: exitY + 3, w: exitW, h: 26, radius: 13, spread: 16, opacity: skyAlpha * 0.26)
-            ctx.addSkyGlassRect(
-                x: exitX, y: exitY, w: exitW, h: 26, radius: 13,
-                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.85,
-                opacity: skyAlpha, glassStrength: 1.0
-            )
-            ctx.drawLine(exitTitle, x: exitX + 12, y: exitY + 6.5, role: .medium, sizePt: 11.5, color: pal.skyTextPrimary, opacity: skyAlpha)
-            if skyAlpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: exitRect, action: .toggleFullscreen))
             }
         }
 
@@ -776,7 +856,7 @@ public enum SkyOverlayView {
             let hudText = String(format: "%d Hz · Pres %.2f ms · GPU %.2f ms · Idle %d%@", hz, state.lastPresentedIntervalMs, state.lastGpuTimeMs, state.idleSuspensionCount, osrTag)
             let hudW = Float(atlas.measureWidth(text: hudText, role: .mono, sizePt: 10.5)) + 20
             let hudX = (windowW - hudW) * 0.5
-            let hudY: Float = 10 + topInset
+            let hudY: Float = 10 + topInset + menuReveal * 42
             ctx.addSkyGlassRect(
                 x: hudX, y: hudY, w: hudW, h: 24, radius: 12,
                 fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,

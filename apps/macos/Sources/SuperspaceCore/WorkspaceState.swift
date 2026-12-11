@@ -617,6 +617,7 @@ public enum HitAction {
     case setPresentationMode(WindowPresentationMode)
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
+    case toggleCommandPalette
 }
 
 public struct HitRegion {
@@ -973,6 +974,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var ambientAutoTuck: Bool = true
     /// Live pointer hover signal over the Ambient Floating Sky Orb/Capsule.
     public var ambientPointerHovering: Bool = false
+    /// Live pointer hover signal near the top edge to animate the Vision AI Menu Bar Strip.
+    public var menuBarPointerHovering: Bool = false
+    /// Explicit pin override (used by `--show-menubar` / visual verification harnesses).
+    public var menuBarPinnedOpen: Bool = false
+    /// Cached calm macOS-inspired clock string (`EEE HH:mm`, e.g. `Fri 15:46`) updated lazily at minute boundaries.
+    public var menuBarClockText: String = WorkspaceState.formatMenuBarClock(date: Date())
     public var lightModeTarget: Bool = false
     public var skyCardsVisible: Bool = true
     public var skyDeckFanned: Bool = false
@@ -991,6 +998,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var spaceSummonSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.86, initial: 1.0)
     /// 0.0 = Tucked circular Pearl Orb medallion, 1.0 = Full Ambient Sky Capsule
     public var ambientPillSpring = Spring1D.apple(response: 0.28, dampingFraction: 0.84, initial: 1.0)
+    /// 0.0 = Tucked top grabber cue, 1.0 = Vision AI Liquid Glass Menu Bar Strip revealed
+    public var menuBarRevealSpring = Spring1D.apple(response: 0.28, dampingFraction: 0.86, initial: 0.0)
     /// 0.0 = Split Workspace, 1.0 = Full-Bleed Artifact + Sky Overlay
     public var expansionSpring = Spring1D.apple(response: 0.38, dampingFraction: 0.84, initial: 0.0)
     /// 0.0 = Dark Obsidian, 1.0 = Light Nordic Daylight
@@ -1228,6 +1237,7 @@ public final class WorkspaceState: @unchecked Sendable {
         let slotsSettled = slotPresenceSprings.values.allSatisfy { $0.isSettled }
         return spaceSummonSpring.isSettled &&
         ambientPillSpring.isSettled &&
+        menuBarRevealSpring.isSettled &&
         expansionSpring.isSettled &&
         themeSpring.isSettled &&
         deckFanSpring.isSettled &&
@@ -1311,6 +1321,50 @@ public final class WorkspaceState: @unchecked Sendable {
         } else if abs(ambientPillSpring.target - target) > 0.001 {
             ambientPillSpring.animate(to: target)
             markDirty()
+        }
+    }
+
+    private static let menuBarClockFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "EEE HH:mm"
+        return fmt
+    }()
+
+    public static func formatMenuBarClock(date: Date = Date(), timeZone: TimeZone = .current) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = timeZone
+        fmt.dateFormat = "EEE HH:mm"
+        return fmt.string(from: date)
+    }
+
+    public var wantsMenuBarVisible: Bool {
+        guard isSummonedTarget else { return false }
+        return menuBarPointerHovering || menuBarPinnedOpen || needsPairing
+    }
+
+    public func syncMenuBarSpring(immediate: Bool = false, date: Date = Date()) {
+        let target: Double = wantsMenuBarVisible ? 1.0 : 0.0
+        let transitioning = abs(menuBarRevealSpring.target - target) > 0.001
+        if target > 0.5 && (immediate || transitioning) {
+            menuBarClockText = Self.menuBarClockFormatter.string(from: date)
+        }
+        if immediate {
+            menuBarRevealSpring.snap(to: target)
+        } else if transitioning {
+            menuBarRevealSpring.animate(to: target)
+            markDirty()
+        }
+    }
+
+    public func refreshMenuBarClock(date: Date = Date()) {
+        let next = Self.menuBarClockFormatter.string(from: date)
+        if next != menuBarClockText {
+            menuBarClockText = next
+            if menuBarRevealSpring.position > 0.02 || menuBarRevealSpring.target > 0.5 {
+                markDirty()
+            }
         }
     }
 
@@ -1471,8 +1525,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public func stepSprings(dt: Double) {
         elapsedTime += dt
         syncAmbientPillSpring(immediate: false)
+        syncMenuBarSpring(immediate: false)
         spaceSummonSpring.step(dt: dt)
         ambientPillSpring.step(dt: dt)
+        menuBarRevealSpring.step(dt: dt)
         expansionSpring.step(dt: dt)
         themeSpring.step(dt: dt)
         deckFanSpring.step(dt: dt)

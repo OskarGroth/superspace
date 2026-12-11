@@ -604,6 +604,9 @@ public final class WorkspaceController {
             MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
             state.markDirty()
 
+        case .toggleCommandPalette:
+            toggleCommandPalette()
+
         case .focusSlot(let idx):
             if idx >= 0 && idx < state.companionSlots.count {
                 state.activeFullscreenSlotIndex = idx

@@ -53,6 +53,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var windowCloseObserver: NSObjectProtocol?
     private var windowOcclusionObserver: NSObjectProtocol?
     private var caretBlinkTimer: Timer?
+    private var menuBarHideTimer: Timer?
+    private var menuBarClockTimer: Timer?
     private var isWindowOccluded: Bool = false
     private var remoteTerminal: RemoteTerminalClient?
     private var remoteTerminalSessionId: String?
@@ -464,6 +466,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         guard let win = window else {
             caretBlinkTimer?.invalidate()
             caretBlinkTimer = nil
+            menuBarHideTimer?.invalidate()
+            menuBarHideTimer = nil
+            menuBarClockTimer?.invalidate()
+            menuBarClockTimer = nil
             stopDisplayLink()
             voiceRecorder.cancel()
             osrBridge.stop()
@@ -516,6 +522,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         startDisplayLink()
+        startMenuBarClockTimer()
+    }
+
+    private func startMenuBarClockTimer() {
+        menuBarClockTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            self?.state.refreshMenuBarClock()
+        }
+        timer.tolerance = 2.0
+        menuBarClockTimer = timer
     }
 
     override func viewDidChangeBackingProperties() {
@@ -538,7 +554,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -557,6 +573,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
+        menuBarHideTimer?.invalidate()
+        menuBarHideTimer = nil
+        menuBarClockTimer?.invalidate()
+        menuBarClockTimer = nil
         spaceSurfaceController.shutdown()
         stopDisplayLink()
         attentionNotifier.clearBadge()
@@ -953,10 +973,57 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
+    private func updateVisionMenuBarHover(at pt: CGPoint?) {
+        guard !inHarnessMode else { return }
+        if activeResizeDivider != nil || textSelectionDragging || composerSelectionDragging || !state.isSummonedTarget {
+            menuBarHideTimer?.invalidate()
+            menuBarHideTimer = nil
+            if state.menuBarPointerHovering {
+                state.menuBarPointerHovering = false
+                state.syncMenuBarSpring()
+            }
+            return
+        }
+
+        let topInset = CGFloat(max(0, state.safeArea.top))
+        let triggerY = max(24.0, topInset + 16.0)
+        let keepOpenY = topInset + 66.0
+
+        let wantsHover: Bool
+        if let pt {
+            if state.menuBarPointerHovering || state.menuBarRevealSpring.position > 0.25 {
+                wantsHover = pt.y >= 0 && pt.y <= keepOpenY
+            } else {
+                wantsHover = pt.y >= 0 && pt.y <= triggerY
+            }
+        } else {
+            wantsHover = false
+        }
+
+        if wantsHover {
+            menuBarHideTimer?.invalidate()
+            menuBarHideTimer = nil
+            if !state.menuBarPointerHovering {
+                state.menuBarPointerHovering = true
+                state.syncMenuBarSpring()
+            }
+        } else if state.menuBarPointerHovering && menuBarHideTimer == nil {
+            menuBarHideTimer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.menuBarHideTimer = nil
+                if self.state.menuBarPointerHovering {
+                    self.state.menuBarPointerHovering = false
+                    self.state.syncMenuBarSpring()
+                }
+            }
+        }
+    }
+
     override func mouseMoved(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         requestRender()
 
+        updateVisionMenuBarHover(at: pt)
         updateFloatingResizeHandles(at: pt, dragging: activeResizeDivider)
 
         if activeResizeDivider == nil {
@@ -982,6 +1049,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseExited(with event: NSEvent) {
+        updateVisionMenuBarHover(at: nil)
         updateFloatingResizeHandles(at: nil, dragging: activeResizeDivider)
         if activeResizeDivider == nil {
             NSCursor.arrow.set()

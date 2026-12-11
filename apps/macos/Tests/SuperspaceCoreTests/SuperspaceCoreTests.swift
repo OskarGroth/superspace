@@ -1616,4 +1616,58 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(normalSafe.top, 0, accuracy: 0.1)
         XCTAssertEqual(normalSafe.topCutoutRectPt, .zero)
     }
+
+    func testVisionMenuBarSpringHoverClockAndZeroHzIdleSuspension() {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let palette = CommandPaletteController()
+        let controller = WorkspaceController(state: state, commandPalette: palette)
+
+        // 1. Default resting state: Vision Menu Bar is tucked (`0.0`) so the top canvas stays pure
+        XCTAssertFalse(state.wantsMenuBarVisible)
+        XCTAssertEqual(state.menuBarRevealSpring.position, 0.0, accuracy: 0.001)
+
+        // 2. Clock refresh while tucked must update cached text WITHOUT waking 0Hz idle suspension
+        var wakeCount = 0
+        state.onNeedsDisplay = { wakeCount += 1 }
+        let t1 = Date(timeIntervalSince1970: 1_765_467_960) // deterministic minute
+        let t2 = Date(timeIntervalSince1970: 1_765_468_020) // +1 minute
+        state.menuBarClockText = WorkspaceState.formatMenuBarClock(date: t1, timeZone: TimeZone(secondsFromGMT: 0)!)
+        state.refreshMenuBarClock(date: t2)
+        XCTAssertEqual(wakeCount, 0, "Minute tick while menu bar is tucked must not break 0Hz idle suspension")
+
+        // 3. Hovering near top edge animates menu bar smoothly to `1.0`
+        state.menuBarPointerHovering = true
+        state.syncMenuBarSpring(date: t2)
+        XCTAssertTrue(state.wantsMenuBarVisible)
+        XCTAssertGreaterThan(wakeCount, 0)
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertEqual(state.menuBarRevealSpring.position, 1.0, accuracy: 0.02)
+        XCTAssertFalse(state.menuBarClockText.isEmpty)
+
+        // 4. Leaving top edge glides menu bar back to `0.0`
+        state.menuBarPointerHovering = false
+        state.syncMenuBarSpring(date: t2)
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertEqual(state.menuBarRevealSpring.position, 0.0, accuracy: 0.02)
+
+        // 5. Pairing required auto-reveals menu bar so `Pair` is always immediately reachable
+        state.needsPairing = true
+        XCTAssertTrue(state.wantsMenuBarVisible)
+        state.needsPairing = false
+
+        // 6. Collapsed Ambient Floating Sky suppresses menu bar even if hovered
+        state.setPresentationMode(.osPlane, summoned: false, immediate: true)
+        state.menuBarPointerHovering = true
+        XCTAssertFalse(state.wantsMenuBarVisible)
+
+        // 7. Brand click (`.toggleCommandPalette`) opens Command Palette cleanly
+        XCTAssertFalse(palette.isOpen)
+        controller.handle(action: .toggleCommandPalette)
+        XCTAssertTrue(palette.isOpen)
+    }
 }

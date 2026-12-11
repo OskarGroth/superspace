@@ -46,7 +46,7 @@ public enum TerminalView {
         }
 
         let headerH: Float = 26
-        let topPad: Float = radiusPt < 1.0 ? (44 + safeTopInset) : 0
+        let topPad: Float = radiusPt < 1.0 ? (10 + safeTopInset) : 0
         let headerY = ay + topPad
         let termClip = SIMD4<Float>(ax * scale, (headerY + headerH) * scale, aw * scale, max(20, ah - headerH - topPad) * scale)
 

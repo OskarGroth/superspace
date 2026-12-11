@@ -98,7 +98,7 @@ public enum SceneBuilder {
                     id: "companions",
                     axis: .horizontal,
                     gap: 12,
-                    padding: EdgeInsets(top: 46 + workspaceTopOffset, right: 14, bottom: 14 + safeBottomPt, left: 10),
+                    padding: EdgeInsets(top: 14 + workspaceTopOffset, right: 14, bottom: 14 + safeBottomPt, left: 10),
                     align: .stretch,
                     minWidth: 250,
                     flexGrow: 1.0,
@@ -255,7 +255,7 @@ public enum SceneBuilder {
                     opacity: slotAlpha
                 )
             case .settings:
-                let fsPadTop: CGFloat = (isFS && expClamped > 0.4) ? CGFloat(44 + safeTopPt) : 0
+                let fsPadTop: CGFloat = (isFS && expClamped > 0.4) ? CGFloat(14 + safeTopPt) : 0
                 let settingsRect = fsPadTop > 0
                     ? CGRect(x: rectPt.minX, y: rectPt.minY + fsPadTop, width: rectPt.width, height: max(80, rectPt.height - fsPadTop))
                     : rectPt
