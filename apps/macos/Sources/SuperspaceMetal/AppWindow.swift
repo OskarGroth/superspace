@@ -986,8 +986,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         let topInset = CGFloat(max(0, state.safeArea.top))
-        let triggerY = max(24.0, topInset + 16.0)
-        let keepOpenY = topInset + 66.0
+        let triggerY = max(24.0, topInset > 0 ? topInset : 24.0)
+        let keepOpenY = max(48.0, topInset + 22.0)
 
         let wantsHover: Bool
         if let pt {

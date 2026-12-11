@@ -34,6 +34,8 @@ public enum SceneBuilder {
         let ambientBlend = (state.presentationMode == .osPlane) ? (1.0 - smoothstep(0.05, 0.85, summonRaw)) : 0.0
         let safeTopPt: Float = max(0, state.safeArea.top)
         let safeBottomPt: Float = max(0, state.safeArea.bottom)
+        let hasNotchBand = (state.safeArea.top >= 24 && state.safeArea.topCutoutRectPt.width > 20)
+        let nonNotchMenuPush: Float = hasNotchBand ? 0.0 : (Float(clamp01(state.menuBarRevealSpring.position)) * 30.0)
         let bloomLiftY: Float = (state.presentationMode == .osPlane) ? (1.0 - summonRaw) * 28.0 : 0.0
         let workspaceTopOffset: Float = safeTopPt + bloomLiftY
         let ambientPillExpand: Float = (state.presentationMode == .osPlane)
@@ -98,7 +100,7 @@ public enum SceneBuilder {
                     id: "companions",
                     axis: .horizontal,
                     gap: 12,
-                    padding: EdgeInsets(top: 14 + workspaceTopOffset, right: 14, bottom: 14 + safeBottomPt, left: 10),
+                    padding: EdgeInsets(top: 14 + workspaceTopOffset + nonNotchMenuPush, right: 14, bottom: 14 + safeBottomPt, left: 10),
                     align: .stretch,
                     minWidth: 250,
                     flexGrow: 1.0,
@@ -277,12 +279,13 @@ public enum SceneBuilder {
         }
 
         // 1. Sidebar & 2. Split Chat Thread (`.base`)
+        let sidebarTopPush: Float = (state.presentationMode == .osPlane) ? nonNotchMenuPush : 0.0
         SidebarView.render(
             ctx: ctx,
             state: state,
             sidebarRect: sidebarRect,
             windowH: H,
-            topInset: workspaceTopOffset,
+            topInset: workspaceTopOffset + sidebarTopPush,
             expClamped: expClamped,
             splitChromeAlpha: splitChromeAlpha
         )
@@ -295,7 +298,7 @@ public enum SceneBuilder {
             chatRect: chatRect,
             windowW: W,
             windowH: H,
-            topInset: workspaceTopOffset,
+            topInset: workspaceTopOffset + nonNotchMenuPush,
             composerH: composerH,
             expClamped: expClamped,
             splitChatAlpha: splitChatAlpha,

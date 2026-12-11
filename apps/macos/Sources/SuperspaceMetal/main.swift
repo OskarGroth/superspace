@@ -730,9 +730,12 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     return "\(captureDir)/10-ambient-floating-sky.png"
 
                 case 54:
-                    // 11. Vision AI Hover-Animated Top Menu Bar Strip (Window Mode, Revealed)
+                    // 11. Flush Atmospheric Glass Top Ribbon (Window Mode, Revealed)
                     state.pendingRequests = []
                     state.livePendingCount = 0
+                    if let firstId = state.sessions.first?.id {
+                        state.activeSessionId = firstId
+                    }
                     state.setPresentationMode(.window, summoned: true, immediate: true)
                     state.setLightMode(false, immediate: true)
                     state.setFullscreen(false, immediate: true)
