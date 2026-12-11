@@ -1394,11 +1394,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             case .diffs:
                 let delta = -Double(event.scrollingDeltaY) * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.diffScrollSpring, currentValue: &state.diffScrollY, maxScroll: state.diffMaxScrollY)
+                state.diffScrollActivityTime = state.elapsedTime
                 return
 
             case .surface:
                 let delta = -Double(event.scrollingDeltaY) * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.artifactScrollSpring, currentValue: &state.artifactScrollY, maxScroll: state.artifactMaxScrollY)
+                state.surfaceScrollActivityTime = state.elapsedTime
                 return
 
             case .terminal:
@@ -1415,6 +1417,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             case .settings:
                 let delta = -Double(event.scrollingDeltaY) * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.settingsScrollSpring, currentValue: &state.settingsScrollY, maxScroll: state.settingsMaxScrollY)
+                state.settingsScrollActivityTime = state.elapsedTime
                 return
             }
         }
@@ -1423,6 +1426,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if state.expansionSpring.position < 0.5 {
             let delta = Double(event.scrollingDeltaY) * scrollScale
             applyScrollDelta(delta, precise: isPrecise, spring: &state.scrollSpring, currentValue: &state.threadScrollY, maxScroll: state.threadMaxScrollY)
+            state.chatScrollActivityTime = state.elapsedTime
             if state.threadMaxScrollY > 0 &&
                 state.scrollSpring.target >= state.threadMaxScrollY - 120 &&
                 state.earlierCursor != nil &&

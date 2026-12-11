@@ -477,37 +477,52 @@ public enum SkyOverlayView {
                                 action: .toggleCommandPalette
                             ))
                         }
+                        lx += projW + 22
+                    }
+                }
+
+                // When Live Web Preview (`.web`) is open, surface detected dev ports cleanly inside the
+                // hover-revealed top ribbon (never floating on top of or clipping the webpage itself!).
+                if webSlotRectPt != nil && webSlotOpacity > 0.3 && !state.previewStatus.ports.isEmpty {
+                    let filteredPorts = state.previewStatus.ports.filter {
+                        !$0.command.localizedCaseInsensitiveContains("ControlCenter")
+                    }
+                    let portsToShow = filteredPorts.isEmpty ? state.previewStatus.ports : filteredPorts
+                    for p in portsToShow.prefix(3) {
+                        let isAct = state.previewStatus.activePort == p.port
+                        let lbl = ":\(p.port) \(p.command)"
+                        let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 11.0, maxWidthPt: 110)
+                        let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 11.0))
+                        if lx + pw > leftMaxX { break }
+                        ctx.drawLine(
+                            shortLbl,
+                            x: lx, y: textY + 0.5,
+                            role: .monoMedium, sizePt: 11.0,
+                            color: isAct ? pal.goodGreen : quietTextCol,
+                            opacity: easeAlpha * (isAct ? 0.96 : 0.62)
+                        )
+                        if isAct {
+                            let barW: Float = 10
+                            ctx.addSolidRect(
+                                x: lx + (pw - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
+                                radius: 0.75, fill: pal.goodGreen, opacity: easeAlpha * 0.90
+                            )
+                        }
+                        if canHit {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(lx - 6), y: 0, width: CGFloat(pw + 12), height: CGFloat(hitH)),
+                                action: .activatePreviewPort(p.port)
+                            ))
+                        }
+                        lx += pw + 16
                     }
                 }
             }
         }
 
-        // 5B. Compact Detected-Port Pill Bar over `.web` slot when local dev servers are detected
+        // 5B. Centered boot status note over `.web` slot while Chromium IOSurface initializes
+        // (Detected dev-server ports now live cleanly inside the hover top ribbon — zero overlay clipping!)
         if let wsRect = webSlotRectPt, webSlotOpacity > 0.3 {
-            if !state.previewStatus.ports.isEmpty {
-                let exitOffset: Float = expClamped > 0.5 ? 16 : 12
-                var px = Float(wsRect.minX) + exitOffset
-                let py = expClamped > 0.5 ? (Float(12) + topInset + menuReveal * 42) : (Float(wsRect.minY) + 12)
-                for p in state.previewStatus.ports.prefix(3) {
-                    let isAct = state.previewStatus.activePort == p.port
-                    let lbl = ":\(p.port) \(p.command)"
-                    let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 10.5, maxWidthPt: 110)
-                    let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 10.5)) + 18
-                    if px + pw > Float(wsRect.maxX) - 16 { break }
-                    let pRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pw), height: 24)
-                    ctx.addSkyGlassRect(
-                        x: px, y: py, w: pw, h: 24, radius: 12,
-                        fill: pal.glassFill,
-                        border: pal.glassBorder,
-                        borderWidth: 0.75,
-                        opacity: 0.94 * webSlotOpacity, glassStrength: 0.95
-                    )
-                    ctx.drawLine(shortLbl, x: px + 9, y: py + 5.5, role: .monoMedium, sizePt: 10.5, color: isAct ? pal.goodGreen : pal.skyTextPrimary, opacity: webSlotOpacity)
-                    ctx.hitRegions.append(HitRegion(rectPt: pRect, action: .activatePreviewPort(p.port)))
-                    px += pw + 6
-                }
-            }
-
             if webProvider.latestTexture == nil {
                 let msg = webProvider.isRunning ? "Booting Chromium GPU IOSurface…" : webProvider.statusNote
                 let mw = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 12.5))

@@ -992,6 +992,21 @@ public final class WorkspaceState: @unchecked Sendable {
     public var artifactMaxScrollY: Double = 0
     public var settingsScrollY: Double = 0
     public var settingsMaxScrollY: Double = 0
+    /// Elapsed timestamps of most recent scroll activity per scrollable view (drives auto-fading macOS overlay scrollbars)
+    public var chatScrollActivityTime: Double = -10.0
+    public var diffScrollActivityTime: Double = -10.0
+    public var surfaceScrollActivityTime: Double = -10.0
+    public var settingsScrollActivityTime: Double = -10.0
+
+    /// Returns `[0.0, 1.0]` overlay scrollbar opacity: crisp `1.0` for `0.75s` after scrolling,
+    /// then smoothly fades to `0.0` by `1.20s` (completing cleanly before 0Hz idle suspension).
+    public func scrollbarAlpha(lastActivityTime: Double) -> Float {
+        let age = elapsedTime - lastActivityTime
+        if age < 0 || age >= 1.20 { return 0.0 }
+        if age <= 0.75 { return 1.0 }
+        let t = Float((age - 0.75) / 0.45)
+        return max(0.0, 1.0 - t * t * (3.0 - 2.0 * t))
+    }
 
     // === 120Hz Velocity-Preserving Spring Bank ===
     /// 0.0 = Ambient Floating Sky over macOS, 1.0 = Summoned Full-Bleed OS Plane

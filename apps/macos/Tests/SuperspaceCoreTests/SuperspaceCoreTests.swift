@@ -1670,4 +1670,29 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .toggleCommandPalette)
         XCTAssertTrue(palette.isOpen)
     }
+
+    func testOverlayScrollbarAutoFadesBeforeZeroHzIdleWindow() {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+        state.elapsedTime = 10.0
+
+        // Invisible at rest
+        XCTAssertEqual(state.scrollbarAlpha(lastActivityTime: state.chatScrollActivityTime), 0.0, accuracy: 0.001)
+
+        // Crisp 1.0 during scroll and hold window (0.0s .. 0.75s)
+        state.chatScrollActivityTime = 10.0
+        XCTAssertEqual(state.scrollbarAlpha(lastActivityTime: state.chatScrollActivityTime), 1.0, accuracy: 0.001)
+        state.elapsedTime = 10.60
+        XCTAssertEqual(state.scrollbarAlpha(lastActivityTime: state.chatScrollActivityTime), 1.0, accuracy: 0.001)
+
+        // Mid-fade (~0.975s) is smoothly between 0 and 1
+        state.elapsedTime = 10.975
+        let mid = state.scrollbarAlpha(lastActivityTime: state.chatScrollActivityTime)
+        XCTAssertGreaterThan(mid, 0.25)
+        XCTAssertLessThan(mid, 0.75)
+
+        // Completely faded to 0.0 by 1.20s (matching 0Hz idle settle window)
+        state.elapsedTime = 11.20
+        XCTAssertEqual(state.scrollbarAlpha(lastActivityTime: state.chatScrollActivityTime), 0.0, accuracy: 0.001)
+    }
 }

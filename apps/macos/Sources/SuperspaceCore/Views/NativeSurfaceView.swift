@@ -432,6 +432,20 @@ public enum NativeSurfaceView {
         }
 
         scrollVP.contentHeight = cursorY + 84
+        if scrollVP.maxOffset > 2 {
+            let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.surfaceScrollActivityTime) * alpha
+            UIPrimitives.drawOverlayScrollbar(
+                ctx: ctx,
+                viewportX: ax,
+                viewportY: ay + topOffset,
+                viewportW: aw,
+                viewportH: max(60, ah - topOffset),
+                maxScroll: scrollVP.maxOffset,
+                scrollFraction: scrollVP.scrollOffset / max(1, scrollVP.maxOffset),
+                activityAlpha: sbAlpha,
+                clipPx: artClip
+            )
+        }
         return Double(scrollVP.maxOffset)
     }
 }

@@ -565,4 +565,40 @@ public enum UIPrimitives {
 
         return (sheetX: sx, sheetY: sy, sheetClip: sheetClip, closeRect: closeRect)
     }
+
+    /// Draws a macOS-style auto-fading overlay scrollbar thumb (zero track, zero border,
+    /// completely invisible at rest, slim `3.5pt` rounded translucent thumb while scrolling).
+    public static func drawOverlayScrollbar(
+        ctx: RenderContext,
+        viewportX: Float,
+        viewportY: Float,
+        viewportW: Float,
+        viewportH: Float,
+        maxScroll: Float,
+        scrollFraction: Float, // 0.0 = top, 1.0 = bottom
+        activityAlpha: Float,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        guard maxScroll > 2.0, viewportH > 44.0, activityAlpha > 0.01 else { return }
+        let trackPadY: Float = 6.0
+        let trackH = max(24.0, viewportH - trackPadY * 2.0)
+        let visibleRatio = viewportH / max(viewportH + maxScroll, 1.0)
+        let thumbH = max(26.0, min(trackH * 0.72, trackH * visibleRatio))
+        let frac = max(0.0, min(1.0, scrollFraction))
+        let thumbW: Float = 3.5
+        let thumbX = viewportX + viewportW - thumbW - 4.0
+        let thumbY = viewportY + trackPadY + (trackH - thumbH) * frac
+
+        let thumbCol = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.34),
+            SIMD4<Float>(0.08, 0.12, 0.22, 0.28),
+            ctx.pal.light
+        )
+        ctx.addSolidRect(
+            x: thumbX, y: thumbY, w: thumbW, h: thumbH,
+            radius: thumbW * 0.5, fill: thumbCol,
+            border: .zero, borderWidth: 0,
+            opacity: activityAlpha, clipPx: clipPx
+        )
+    }
 }

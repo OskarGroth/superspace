@@ -530,6 +530,23 @@ public enum ChatView {
             }
         }
 
+        // Auto-fading macOS-style overlay scrollbar (invisible at rest, glides in while scrolling)
+        if computedMaxScrollY > 2 {
+            let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.chatScrollActivityTime) * splitChatAlpha
+            let frac = 1.0 - Float(effectiveScrollY) / Float(max(1.0, computedMaxScrollY))
+            UIPrimitives.drawOverlayScrollbar(
+                ctx: ctx,
+                viewportX: cx,
+                viewportY: threadTop,
+                viewportW: cw,
+                viewportH: threadH,
+                maxScroll: Float(computedMaxScrollY),
+                scrollFraction: frac,
+                activityAlpha: sbAlpha,
+                clipPx: threadClipPx
+            )
+        }
+
         return (threadClipPx, computedMaxScrollY, resolvedVisible.anchoredScrollY.map(Double.init))
     }
 }

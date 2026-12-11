@@ -312,6 +312,20 @@ public enum DiffsView {
         }
 
         scrollVP.contentHeight = contentCursor + 24
+        if scrollVP.maxOffset > 2 {
+            let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.diffScrollActivityTime) * alpha
+            UIPrimitives.drawOverlayScrollbar(
+                ctx: ctx,
+                viewportX: ax,
+                viewportY: bodyTop,
+                viewportW: aw,
+                viewportH: bodyH,
+                maxScroll: scrollVP.maxOffset,
+                scrollFraction: scrollVP.scrollOffset / max(1, scrollVP.maxOffset),
+                activityAlpha: sbAlpha,
+                clipPx: bodyClipPx
+            )
+        }
         return Double(scrollVP.maxOffset)
     }
 }

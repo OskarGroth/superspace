@@ -737,6 +737,20 @@ public enum SettingsSurfaceView {
         }
 
         scrollVP.contentHeight = cursorY + 28
+        if scrollVP.maxOffset > 2 {
+            let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.settingsScrollActivityTime) * alpha
+            UIPrimitives.drawOverlayScrollbar(
+                ctx: ctx,
+                viewportX: ax,
+                viewportY: ay + topOffset,
+                viewportW: aw,
+                viewportH: max(60, ah - topOffset),
+                maxScroll: scrollVP.maxOffset,
+                scrollFraction: scrollVP.scrollOffset / max(1, scrollVP.maxOffset),
+                activityAlpha: sbAlpha,
+                clipPx: slotClip
+            )
+        }
         return (hitRegions: hits, maxScrollY: Double(scrollVP.maxOffset))
     }
 
