@@ -7,19 +7,25 @@ description: Enforce Superspace's Quiet Obsidian Sci-Fi UI Craft & Anti-Slop Sta
 
 Use this checklist before writing, editing, or signing off on any Superspace native view, Metal primitive, modal sheet, approval card, control, or design token. Canonical visual direction lives in `docs/design/README.md`, and canonical domain contracts live in `shared/types.ts` and `server/`.
 
-## 1. 4-Tier Surface & Border Rule
+## 1. 4-Tier Surface, Living Backdrop & Signature Chrome
 
 Verify every element sits in the right tier and earns its border:
 
-- **Open flow surfaces (zero borders, zero full-height dividers):** Sidebar, Chat, Changes/Diffs, and Native Surfaces/Docs float directly on the living backdrop separated by whitespace and optical `ContentBlurLayer` blur. Active sidebar rows use a borderless soft frosted fill.
-- **Tactile interactive anchors (subtle neutral rim only where warranted):** Sky Capsule composer, Approval/Decision cards (neutral glass rim; warm amber beacon dot for needs-you), and recessed text input wells.
+- **Open flow surfaces (zero borders, zero full-height dividers):** Sidebar, Chat, Changes/Diffs, Settings (`⌘,`), and Native Surfaces/Docs float directly on the living backdrop separated by whitespace and optical `ContentBlurLayer` blur. Every surface entering, leaving, or morphing on the space animates with 120Hz Apple-tuned springs (`Spring1D.apple`), column resize handles stay invisible until hover/drag, and active sidebar rows use a borderless soft frosted fill.
+- **Tactile interactive anchors (subtle neutral rim only where warranted):** Sky Capsule composer, Approval/Decision cards (neutral glass rim; warm amber beacon dot for needs-you, rose when ended), and recessed text input wells.
 - **Bounded foreign viewports (crisp 1px inner viewport frame only):** Terminal PTY, Live Web Preview (`IOSurface`), and sandboxed Widgets.
-- **Floating Liquid Glass modals (elevated plane):** 4-pass Dual-Kawase glass (`radius: 18`), soft continuous elevation shadow, `pal.glassBorder` hairline, and whisper top specular sheen.
+- **Floating Liquid Glass modals (elevated plane):** `⌘K` Command Palette, New Session (`⌘N`), and Pair Host — 4-pass Dual-Kawase glass (`radius: 18`), soft continuous elevation shadow, `pal.glassBorder` hairline, and whisper top specular sheen.
 
-### Unified Two-Regime Blur Rule
+### Living Backdrop & Unified Two-Regime Blur Rule
 
-- **Open canvas (Split Mode):** Use one blur language everywhere — pure neutral `0%`-fill `ContentBlurLayer` (`mode == 5`) behind drawn content — and never draw dark `Sky Smoke` halos around the composer or overlays in Split Mode.
-- **Fullscreen Sky over foreign content:** Fade in adaptive luminance-clamping `Sky Smoke` (`mode == 4`) smoothly *only* as `expansionSpring` morphs into Fullscreen Sky (`expansion > 0.05`) so floating white controls stay legible over arbitrary `#FFFFFF` web pages or bright artifacts.
+- **Living backdrop:** Full-bleed procedural Metal shader (`Contours` default, plus `Void` and `Aurora`) across curated Dark Obsidian and Nordic Daylight palettes (`Obsidian`, `Twilight`, `Midnight`, `Dawn`).
+- **Open canvas (Split Mode) — content-hugging `ContentBlurLayer` (`mode == 5`):** Pure neutral `0%`-fill optical blur sampling the pre-blurred backdrop (`~28pt` Dual-Kawase pyramid) that **hugs only actual drawn content blocks** (sidebar rows, chat header and visible turns, diff hunks, native surfaces/docs, Settings content, and top-right chrome) with feathered falloff so empty margins and open bottom space stay 100% sharp. Never draw dark `Sky Smoke` halos in Split Mode.
+- **Fullscreen Sky over foreign content — adaptive `Sky Smoke` (`mode == 4`):** Fade in adaptive luminance-clamping `Sky Smoke` smoothly *only* as `expansionSpring` morphs into Fullscreen Sky (`expansion > 0.05`) behind floating Sky overlays so white controls stay legible over arbitrary `#FFFFFF` web pages or bright artifacts.
+
+### Sky Capsule, Pearl Orb & Calm Top-Right Chrome
+
+- **Sky Capsule + Pearl Orb:** Single morphing Liquid Glass composer pill (docked under chat in Split Mode, centered over live content in Fullscreen Sky) with neutral glass rim, inline pure-Metal text editor, compact voice mic toggle, and contextual trailing controls (`↑` send when drafting, otherwise quiet backend badge + Fullscreen Sky `Cards`/`Deck`/`Stack` toggle). The `20pt` volumetric 3D **Pearl Orb** (`mode == 2`) on the left communicates four semantic states: **calm** (silver-indigo), **working** (glacier-cyan active swirl), **waiting / needs-you** (warm amber pulse), and **voice recording** (warm coral-pearl with live audio-reactive ring).
+- **Calm top-right chrome:** Single quiet row (`Changes   Terminal   |   ● <host>   (👤)`): borderless `Changes` / `Terminal` toggles (soft frosted fill only when active), whisper `13pt` hairline, `6pt` status dot + short host name (amber `Pair` pill *only* when pairing is needed or disconnected), and a borderless `26×26` circular avatar button for open-canvas Settings. Uses feathered `ContentBlurLayer` in Split Mode and transitions to a single subtle Sky Glass pill in Fullscreen Sky.
 
 ## 2. Five Hard Anti-Slop Bans
 
@@ -28,8 +34,8 @@ Reject any change that violates any of these bans:
 1. **No ALL-CAPS tracked labels:** Never write `WORKSPACE FOLDER`, `APPROVAL MODE`, `SESSIONS`, etc. Use clean sentence case (`Folder`, `Backend`, `Mode`, `Prompt`, `Sessions`, `Artifacts`).
 2. **No decorative shortcut keycap badges or footer shortcut legends:** Never draw `[⌘N]`, `[⌘P]`, or `[⌘K]` badges beside titles, and never draw footer legends (`Tab Cycle ↵ Start ⎋ Cancel`).
 3. **Keep container & focus borders neutral (no colored perimeter outlines):** Panels, bounded viewports (like Terminal PTY), cards, pills, and focus states use subtle monochrome hairlines or borderless elevation rather than colored accent strokes. Primary CTAs are crisp white with obsidian ink in Dark Obsidian mode and crisp obsidian with white ink in Nordic Daylight mode (`borderWidth: 0`). Reserve color for meaningful interior signals (status dots, diff `+`/`-` washes, syntax tokens, soft tinted fills for destructive or `Super` states) rather than tracing box perimeters.
-4. **No stroked borders around every inactive button or chip:** Use soft borderless Apple segmented tracks where inactive segments have zero fill and zero border, and only the active segment lifts cleanly. Keep quiet buttons and chips borderless (`borderWidth: 0`).
-5. **Amber is strictly semantic:** Warm amber/apricot is reserved **only** for needs-you beacons, `Super` mode, and active pins.
+4. **No stroked borders around every inactive button or chip:** Use soft borderless Apple segmented tracks where inactive segments have zero fill, zero border, and neutral muted text, and only the active segment lifts cleanly. Keep segmented labels concise and single-line (`Dark | Light`, `Contours | Void | Aurora`, `Super | Auto | Ask | Plan`) — never wrap segment labels across two lines. Keep quiet buttons and chips borderless (`borderWidth: 0`).
+5. **Amber is strictly semantic:** Warm amber/apricot is reserved **only** for needs-you beacons, an *active* `Super` mode selection/badge, and active pins — never tint inactive labels or decorative chrome amber.
 
 ## 3. Monochrome Palette & Full Light-Theme Parity
 
@@ -54,7 +60,15 @@ Cross-check every control and card against `shared/types.ts` and `server/`:
 
 - **Permission modes (`PRIMARY_PERMISSION_MODES`):** `Super / Auto / Ask / Plan` (`super`, `auto`, `default`, `plan`).
 - **Plan approval modes (`PLAN_APPROVAL_MODES`):** `Ask / Accept edits / Auto` (`default`, `acceptEdits`, `auto` — never `Plan`, never `Super`).
-- **Approval cards (`PendingRequest`):** Surface complete host-provided context — `description`, `blockedPath`, `cwd` / Folder, `decisionReason`, `mcpServer`, `networkContext`, readable command preview — and enforce safety flags: `defaultToNo`, `suppressAlwaysAllowRule`, `ended`, and `revision`.
+- **Approval cards (`PendingRequest`) — visible context vs. silent invariants:**
+  - **Render visibly:** `description`, `blockedPath`, `cwd` / Folder, `decisionReason`, `mcpServer` provenance, `networkContext`, and a readable command preview (up to 12 lines with overflow indicator).
+  - **Enforce silently (never render `revision` visibly):** Snapshot `revision` strictly at render time and pass it back as `expectedRevision` to reject stale clicks — **never** display `revision` as visible text or a badge. Also enforce `defaultToNo`, `suppressAlwaysAllowRule`, and `ended`.
+- **Approval button states:**
+  - **Standard (`defaultToNo == false`):** Inverted monochrome primary `Allow` (`borderWidth: 0`), followed by quiet neutral `Deny`, plus optional `Session`, `Always` (suppressed when `suppressAlwaysAllowRule == true`), and `Cancel` (when `canCancelTurn`).
+  - **High-risk (`defaultToNo == true`):** Suppress single-key approve; prominent filled rose **`Deny`** leads first and **`Allow`** demotes to a quiet neutral secondary button.
+  - **Plan (`kind == "plan"`):** Primary monochrome `Ask`, followed by quiet `Accept edits`, `Auto`, and `Deny`.
+  - **Question (`kind == "question"`):** Selectable option chips + primary monochrome `Submit` and quiet `Dismiss`.
+  - **Ended (`ended == true`):** Rose beacon dot + `Ended — can only dismiss` pill, disabled options, and a single quiet **`Dismiss`** button only.
 
 ## 6. Mandatory Visual Verification Before Shipping
 
