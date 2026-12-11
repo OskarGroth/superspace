@@ -25,11 +25,14 @@ public enum TerminalView {
         let ah = Float(rectPt.height)
 
         // Bounded foreign viewport rule: crisp rounded inner obsidian viewport frame (`14pt -> 0pt`)
+        // Focus is conveyed by the live solid cursor block and subtle neutral rim — never a colored outline.
         let termBg = SIMD4<Float>(0.025, 0.032, 0.052, 0.94)
-        let termBorder = state.terminalFocused
-            ? SIMD4<Float>(0.36, 0.68, 0.99, 0.65)
-            : mixColor(SIMD4<Float>(1, 1, 1, 0.14), SIMD4<Float>(0.08, 0.12, 0.22, 0.22), pal.light)
-        let borderW: Float = radiusPt > 0.5 ? (state.terminalFocused ? 1.25 : 0.85) : 0
+        let termBorder = mixColor(
+            SIMD4<Float>(1, 1, 1, state.terminalFocused ? 0.17 : 0.10),
+            SIMD4<Float>(0.08, 0.12, 0.22, state.terminalFocused ? 0.22 : 0.14),
+            pal.light
+        )
+        let borderW: Float = radiusPt > 0.5 ? 0.75 : 0
 
         ctx.addSolidRect(
             x: ax, y: ay, w: aw, h: ah,
@@ -74,14 +77,16 @@ public enum TerminalView {
             color: SIMD4<Float>(0.78, 0.83, 0.90, 0.86),
             opacity: alpha
         )
-        let cue = state.terminalFocused ? "Focused" : "Click to type"
-        let cueW = Float(atlas.measureWidth(text: cue, role: .medium, sizePt: 10))
-        ctx.drawLine(
-            cue, x: ax + aw - cueW - 12, y: headerY + 7,
-            role: .medium, sizePt: 10,
-            color: state.terminalFocused ? pal.accentBlue : SIMD4<Float>(0.55, 0.61, 0.70, 0.62),
-            opacity: alpha
-        )
+        if !state.terminalFocused {
+            let cue = "Click to type"
+            let cueW = Float(atlas.measureWidth(text: cue, role: .medium, sizePt: 10))
+            ctx.drawLine(
+                cue, x: ax + aw - cueW - 12, y: headerY + 7,
+                role: .medium, sizePt: 10,
+                color: SIMD4<Float>(0.55, 0.61, 0.70, 0.58),
+                opacity: alpha
+            )
+        }
         ctx.addSolidRect(x: ax + 10, y: headerY + headerH, w: aw - 20, h: 0.5, radius: 0, fill: SIMD4<Float>(1, 1, 1, 0.08), opacity: alpha)
 
         // Render VT100 TerminalSnapshot grouping contiguous same-style cells per row!

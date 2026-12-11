@@ -1074,7 +1074,7 @@ public enum ModalSheetsView {
             )
             let tokenBorder = sheet.isError
                 ? errorBorder
-                : (codeFocused ? activeMonoBorder : SIMD4<Float>(pal.goodGreen.x, pal.goodGreen.y, pal.goodGreen.z, 0.45))
+                : (codeFocused ? activeMonoBorder : pal.hairlineColor)
 
             ctx.addSolidRect(
                 x: innerX, y: cy, w: innerW, h: codeH, radius: 11,

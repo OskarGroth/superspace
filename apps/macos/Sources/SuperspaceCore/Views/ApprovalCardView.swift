@@ -133,10 +133,8 @@ public enum ApprovalCardView {
         let cardY = max(44, Float(capsuleRect.minY) - bodyH - 12)
         let cardClip = SIMD4<Float>(cardX * scale, cardY * scale, cardW * scale, bodyH * scale)
 
-        // Quiet obsidian Liquid Glass card (subtle neutral rim; warm amber reserved for the status beacon dot!)
-        let cardBorder: SIMD4<Float> = req.ended
-            ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.42)
-            : pal.glassBorder
+        // Quiet obsidian Liquid Glass card (neutral glass rim; semantic dot conveys status)
+        let cardBorder: SIMD4<Float> = pal.glassBorder
         ctx.addShadowRect(x: cardX, y: cardY + 10, w: cardW, h: bodyH, radius: 14, spread: 28, opacity: 0.36)
         ctx.addSkyGlassRect(
             x: cardX, y: cardY, w: cardW, h: bodyH, radius: 14,
@@ -167,8 +165,8 @@ public enum ApprovalCardView {
             ctx.addSolidRect(
                 x: cardX + 16, y: cy, w: pillW, h: 19, radius: 9.5,
                 fill: SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.16),
-                border: SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.36),
-                borderWidth: 0.65, opacity: 1.0, clipPx: cardClip
+                border: .zero,
+                borderWidth: 0, opacity: 1.0, clipPx: cardClip
             )
             ctx.drawLine(endedLabel, x: cardX + 24, y: cy + 3, role: .medium, sizePt: 10.8, color: pal.badRose, opacity: 1.0, clipPx: cardClip)
             cy += 24
@@ -183,8 +181,8 @@ public enum ApprovalCardView {
                 ctx.addSolidRect(
                     x: bx, y: cy, w: bw, h: 19, radius: 6,
                     fill: req.mcpUntrusted ? SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.15) : pal.activePillFill,
-                    border: req.mcpUntrusted ? SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.36) : pal.hairlineColor,
-                    borderWidth: 0.6, opacity: 1.0, clipPx: cardClip
+                    border: .zero,
+                    borderWidth: 0, opacity: 1.0, clipPx: cardClip
                 )
                 ctx.drawLine(mcp, x: bx + 7, y: cy + 3.5, role: .medium, sizePt: 10.5, color: col, opacity: 1.0, clipPx: cardClip)
                 bx += bw + 6

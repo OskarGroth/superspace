@@ -334,19 +334,19 @@ public enum SkyOverlayView {
             let isSettingsOpen = state.companionSlots.contains(.settings)
             let avatarRect = CGRect(x: CGFloat(px), y: CGFloat(barY), width: CGFloat(avatarSize), height: CGFloat(avatarSize))
             let avatarFill = isSettingsOpen
-                ? SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.22)
+                ? mixColor(SIMD4<Float>(1, 1, 1, 0.18), SIMD4<Float>(0.08, 0.12, 0.22, 0.14), light)
                 : pal.activePillFill
             ctx.addSolidRect(
                 x: px, y: barY, w: avatarSize, h: avatarSize,
                 radius: avatarSize * 0.5,
                 fill: avatarFill,
-                border: isSettingsOpen ? pal.accentBlue : .zero,
-                borderWidth: isSettingsOpen ? 0.75 : 0,
+                border: .zero,
+                borderWidth: 0,
                 opacity: 0.95
             )
             let avatarCx = px + avatarSize * 0.5
             let avatarCy = barY + avatarSize * 0.5
-            let glyphCol = isSettingsOpen ? pal.accentBlue : inactiveTextCol
+            let glyphCol = isSettingsOpen ? activeTextCol : inactiveTextCol
             ctx.addSolidRect(
                 x: avatarCx - 3, y: avatarCy - 6, w: 6, h: 6,
                 radius: 3, fill: glyphCol, opacity: 0.94
@@ -374,8 +374,8 @@ public enum SkyOverlayView {
                     ctx.addSkyGlassRect(
                         x: px, y: py, w: pw, h: 24, radius: 12,
                         fill: pal.glassFill,
-                        border: isAct ? pal.goodGreen : pal.glassBorder,
-                        borderWidth: isAct ? 1.1 : 0.75,
+                        border: pal.glassBorder,
+                        borderWidth: 0.75,
                         opacity: 0.94 * webSlotOpacity, glassStrength: 0.95
                     )
                     ctx.drawLine(shortLbl, x: px + 9, y: py + 5.5, role: .monoMedium, sizePt: 10.5, color: isAct ? pal.goodGreen : pal.skyTextPrimary, opacity: webSlotOpacity)
@@ -447,7 +447,7 @@ public enum SkyOverlayView {
             ctx.addShadowRect(x: bx, y: by + 4, w: barW, h: barH, radius: 12, spread: 14, opacity: 0.24 * splitChatAlpha)
             ctx.addSkyGlassRect(
                 x: bx, y: by, w: barW, h: barH, radius: 12,
-                fill: pal.glassFill, border: pal.accentBlue, borderWidth: 0.9,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.85,
                 opacity: splitChatAlpha, glassStrength: 0.95
             )
             let docCount = selection.documentSearchMatches.count
@@ -566,9 +566,9 @@ public enum SkyOverlayView {
             let ch = Float(capsuleRect.height)
             let capsuleRadius = min(22.0, ch * 0.5)
 
-            let capsuleBorder: SIMD4<Float> = state.voiceRecording
-                ? SIMD4<Float>(0.98, 0.46, 0.38, 0.72)
-                : (state.composerFocused ? SIMD4<Float>(1, 1, 1, 0.42) : pal.glassBorder)
+            let capsuleBorder: SIMD4<Float> = state.composerFocused
+                ? mixColor(SIMD4<Float>(1, 1, 1, 0.26), SIMD4<Float>(0.08, 0.12, 0.22, 0.24), light)
+                : pal.glassBorder
 
             // Unified Two-Regime Blur Rule:
             // - Split Mode (`expClamped <= 0.05`): ZERO `Sky Smoke` halo; crisp Liquid Glass + subtle neutral drop shadow.
@@ -663,15 +663,12 @@ public enum SkyOverlayView {
             let micFill = state.voiceRecording
                 ? SIMD4<Float>(0.98, 0.36, 0.30, 0.28)
                 : microBg
-            let micBorder = state.voiceRecording
-                ? SIMD4<Float>(0.98, 0.48, 0.40, 0.72)
-                : pal.glassBorder
             let micCol = state.voiceRecording
                 ? SIMD4<Float>(1.00, 0.56, 0.48, 1.0)
                 : pal.skyTextMuted
             ctx.addSolidRect(
                 x: Float(micRect.minX), y: Float(micRect.minY), w: micW, h: 22,
-                radius: 11, fill: micFill, border: micBorder, borderWidth: state.voiceRecording ? 0.9 : 0.5, opacity: 0.95
+                radius: 11, fill: micFill, border: .zero, borderWidth: 0, opacity: 0.95
             )
             ctx.drawLine(
                 state.voiceRecording ? "●" : "◎",

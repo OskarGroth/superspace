@@ -12,7 +12,7 @@ Use this checklist before writing, editing, or signing off on any Superspace nat
 Verify every element sits in the right tier and earns its border:
 
 - **Open flow surfaces (zero borders, zero full-height dividers):** Sidebar, Chat, Changes/Diffs, and Native Surfaces/Docs float directly on the living backdrop separated by whitespace and optical `ContentBlurLayer` blur. Active sidebar rows use a borderless soft frosted fill.
-- **Tactile interactive anchors (subtle rim only where warranted):** Sky Capsule composer, Approval/Decision cards (warm amber rim for needs-you), and recessed text input wells.
+- **Tactile interactive anchors (subtle neutral rim only where warranted):** Sky Capsule composer, Approval/Decision cards (neutral glass rim; warm amber beacon dot for needs-you), and recessed text input wells.
 - **Bounded foreign viewports (crisp 1px inner viewport frame only):** Terminal PTY, Live Web Preview (`IOSurface`), and sandboxed Widgets.
 - **Floating Liquid Glass modals (elevated plane):** 4-pass Dual-Kawase glass (`radius: 18`), soft continuous elevation shadow, `pal.glassBorder` hairline, and whisper top specular sheen.
 
@@ -27,7 +27,7 @@ Reject any change that violates any of these bans:
 
 1. **No ALL-CAPS tracked labels:** Never write `WORKSPACE FOLDER`, `APPROVAL MODE`, `SESSIONS`, etc. Use clean sentence case (`Folder`, `Backend`, `Mode`, `Prompt`, `Sessions`, `Artifacts`).
 2. **No decorative shortcut keycap badges or footer shortcut legends:** Never draw `[⌘N]`, `[⌘P]`, or `[⌘K]` badges beside titles, and never draw footer legends (`Tab Cycle ↵ Start ⎋ Cancel`).
-3. **No bright-blue stroked borders or neon fills:** Superspace is **monochrome obsidian + crisp white**. Primary CTAs are crisp white with obsidian ink in Dark Obsidian mode and crisp obsidian with white ink in Nordic Daylight mode (`borderWidth: 0`). Focus rings on input wells are subtle monochrome hairlines, never electric blue.
+3. **Keep container & focus borders neutral (no colored perimeter outlines):** Panels, bounded viewports (like Terminal PTY), cards, pills, and focus states use subtle monochrome hairlines or borderless elevation rather than colored accent strokes. Primary CTAs are crisp white with obsidian ink in Dark Obsidian mode and crisp obsidian with white ink in Nordic Daylight mode (`borderWidth: 0`). Reserve color for meaningful interior signals (status dots, diff `+`/`-` washes, syntax tokens, soft tinted fills for destructive or `Super` states) rather than tracing box perimeters.
 4. **No stroked borders around every inactive button or chip:** Use soft borderless Apple segmented tracks where inactive segments have zero fill and zero border, and only the active segment lifts cleanly. Keep quiet buttons and chips borderless (`borderWidth: 0`).
 5. **Amber is strictly semantic:** Warm amber/apricot is reserved **only** for needs-you beacons, `Super` mode, and active pins.
 
