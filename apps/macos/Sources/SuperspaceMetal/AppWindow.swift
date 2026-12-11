@@ -70,6 +70,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var userRequestedPreviewPort: Bool = false
     private let voiceRecorder = NativeVoiceRecorder()
     let realtimeVoice = RealtimeVoiceEngine()
+    private let voiceOutput = VoiceOutputEngine()
+    private var voiceReplyWatchedSessionId: String? = nil
+    private var awaitingVoiceReplySessionId: String? = nil
+    private var spokenAssistantEntryIds: Set<String> = []
     private let attentionNotifier = AttentionNotifier()
     private let spaceSurfaceController = SpaceSurfaceController()
     private let multitouchGesture = MultitouchSpaceGestureController()
@@ -207,6 +211,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Wire reactive damage-driven wake hooks
         state.onNeedsDisplay = { [weak self] in
+            self?.checkPendingVoiceReply()
             self?.requestRender()
         }
         state.onWebContentChanged = { [weak self] in
@@ -412,6 +417,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         realtimeVoice.onWakeTriggered = { [weak self] trailingPrompt in
             guard let self else { return }
+            self.voiceOutput.stop(fadeMs: 25)
             if self.state.presentationMode == .osPlane && !self.state.isSummonedTarget {
                 self.voiceExpandedAmbientPill = true
                 self.state.ambientPointerHovering = true
@@ -447,6 +453,44 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         multitouchGesture.onGestureEvent = { [weak self] event in
             self?.handleFiveFingerGesture(event)
+        }
+        state.onSpeakEntry = { [weak self] entryId, text in
+            guard let self, !self.inHarnessMode else { return }
+            self.voiceOutput.speak(
+                text: text,
+                entryId: entryId,
+                voice: self.state.voiceReplyPersona,
+                summaryMode: false,
+                using: self.client
+            )
+        }
+        state.onStopSpeaking = { [weak self] in
+            self?.voiceOutput.stop(fadeMs: 25)
+        }
+        voiceOutput.onSpeakingStateChanged = { [weak self] isSpeaking, entryId, spokenText in
+            guard let self else { return }
+            self.state.isSpeakingReply = isSpeaking
+            self.state.speakingEntryId = isSpeaking ? entryId : nil
+            if !isSpeaking {
+                self.state.speakingAudioLevel = 0
+            }
+            self.realtimeVoice.setTTSPlaybackActive(isSpeaking, spokenText: spokenText)
+            self.state.markDirty()
+            self.requestRender()
+        }
+        voiceOutput.onAudioLevel = { [weak self] level in
+            guard let self else { return }
+            self.state.speakingAudioLevel = level
+            if self.state.isSpeakingReply {
+                self.requestRender()
+            }
+        }
+        voiceOutput.onStatusNote = { [weak self] note in
+            guard let self else { return }
+            self.state.composerStatusNote = note
+            self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+            self.state.markDirty()
+            self.requestRender()
         }
     }
 
@@ -1183,6 +1227,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         attentionNotifier.clearBadge()
         teardownHoldToTalkMonitors()
         realtimeVoice.shutdown()
+        voiceOutput.stop(fadeMs: 0)
         voiceRecorder.cancel()
         osrBridge.stopForProcessExit()
         appWindowBridge.stopCapture()
@@ -2660,11 +2705,83 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     @discardableResult
     private func startRealtimeVoiceStreaming(autoCommitOnSilence: Bool) -> Bool {
+        voiceOutput.stop(fadeMs: 25)
         guard realtimeVoice.isNativeSpeechAvailable else { return false }
         return realtimeVoice.startStreaming(
             vocabulary: buildVoiceContextVocabulary(),
             autoCommitOnSilence: autoCommitOnSilence
         )
+    }
+
+    private func armVoiceReplyForActiveSession() {
+        guard !inHarnessMode, state.voiceReplyMode != .off, let sid = state.activeSessionId else { return }
+        voiceReplyWatchedSessionId = sid
+        for entry in state.entries where entry.kind == "assistant" {
+            spokenAssistantEntryIds.insert(entry.id)
+        }
+        awaitingVoiceReplySessionId = sid
+    }
+
+    private func checkPendingVoiceReply() {
+        guard !inHarnessMode, state.voiceReplyMode != .off, let sid = state.activeSessionId else { return }
+
+        if voiceReplyWatchedSessionId != sid {
+            voiceReplyWatchedSessionId = sid
+            for entry in state.entries where entry.kind == "assistant" {
+                spokenAssistantEntryIds.insert(entry.id)
+            }
+            return
+        }
+
+        let shouldAutoSpeak = (state.voiceReplyMode == .always) || (awaitingVoiceReplySessionId == sid)
+        guard shouldAutoSpeak else { return }
+
+        guard let newest = state.entries.last(where: { entry in
+            entry.kind == "assistant" && !spokenAssistantEntryIds.contains(entry.id)
+        }) else {
+            return
+        }
+        let trimmed = newest.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let isTurnSettled = (state.livePhase != "working")
+        let readyWhileStreaming = !isTurnSettled && Self.hasSpeakableOpeningClause(trimmed)
+        guard isTurnSettled || readyWhileStreaming else { return }
+
+        spokenAssistantEntryIds.insert(newest.id)
+        if spokenAssistantEntryIds.count > 512 {
+            spokenAssistantEntryIds = Set(state.entries.filter { $0.kind == "assistant" }.map(\.id))
+        }
+        if awaitingVoiceReplySessionId == sid {
+            awaitingVoiceReplySessionId = nil
+        }
+        voiceOutput.speak(
+            text: trimmed,
+            entryId: newest.id,
+            voice: state.voiceReplyPersona,
+            summaryMode: true,
+            using: client
+        )
+    }
+
+    private static func hasSpeakableOpeningClause(_ text: String) -> Bool {
+        // Don't prematurely speak inside an unclosed code fence
+        let fenceCount = text.components(separatedBy: "```").count - 1
+        if fenceCount % 2 == 1 { return false }
+        guard text.count >= 120 else { return false }
+        var sentenceEnds = 0
+        let chars = Array(text)
+        for i in 0..<chars.count {
+            let c = chars[i]
+            if c == "." || c == "!" || c == "?" {
+                let nextIsSpaceOrEnd = (i + 1 >= chars.count) || chars[i + 1].isWhitespace
+                if nextIsSpaceOrEnd {
+                    sentenceEnds += 1
+                    if sentenceEnds >= 2 { return true }
+                }
+            }
+        }
+        return false
     }
 
     private func handleRealtimeVoiceCommit(text: String, autoSendEligible: Bool) {
@@ -2695,6 +2812,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             && state.pendingRequests.isEmpty
 
         if shouldAutoSend {
+            armVoiceReplyForActiveSession()
             state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
             let noteBeforeSubmit = state.composerStatusNote
             submitComposer()
@@ -3008,6 +3126,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 }
                 return
             }
+        }
+
+        if event.keyCode == 53 && voiceOutput.isSpeaking {
+            voiceOutput.stop(fadeMs: 25)
+            return
         }
 
         // 0A. Active Floating Liquid Glass "New Session" sheet (`⌘N`)

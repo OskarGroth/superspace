@@ -17,6 +17,31 @@ public enum WindowPresentationMode: String, CaseIterable, Codable, Equatable, Se
 
 /// Persisted lightweight local UI preferences (`~/Library/Application Support/Superspace/preferences.json`,
 /// with seamless read-fallback from legacy `SuperspaceMetal/preferences.json`).
+/// Controls when Superspace automatically speaks concise agent replies aloud.
+public enum VoiceReplyMode: String, Codable, Equatable, Sendable {
+    /// Mirror modality: speaks automatically when the prompt came from voice/wake word; silent when typed.
+    case voiceTurns
+    /// Speaks concise verdicts for every completed assistant reply.
+    case always
+    /// Never speaks automatically (manual Speak button on any turn remains available).
+    case off
+}
+
+/// Voice persona synthesized by the Mac Studio Swift MLX TTS daemon.
+public enum VoiceReplyPersona: String, Codable, Equatable, Sendable {
+    case jarvis
+    case alba
+    case marius
+
+    public var displayName: String {
+        switch self {
+        case .jarvis: return "Jarvis"
+        case .alba: return "Alba"
+        case .marius: return "Marius"
+        }
+    }
+}
+
 public struct MetalAppPreferences: Codable, Equatable, Sendable {
     public var presentationMode: WindowPresentationMode
     public var ambientAutoTuck: Bool
@@ -25,6 +50,8 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
     public var voiceAutoSend: Bool
     public var voiceHoldToTalkEnabled: Bool
     public var fiveFingerSpaceGesture: Bool
+    public var voiceReplyMode: VoiceReplyMode
+    public var voiceReplyPersona: VoiceReplyPersona
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -33,7 +60,9 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         wakePhrase: String = "Hey Space",
         voiceAutoSend: Bool = true,
         voiceHoldToTalkEnabled: Bool = true,
-        fiveFingerSpaceGesture: Bool = true
+        fiveFingerSpaceGesture: Bool = true,
+        voiceReplyMode: VoiceReplyMode = .voiceTurns,
+        voiceReplyPersona: VoiceReplyPersona = .jarvis
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -42,6 +71,8 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         self.voiceAutoSend = voiceAutoSend
         self.voiceHoldToTalkEnabled = voiceHoldToTalkEnabled
         self.fiveFingerSpaceGesture = fiveFingerSpaceGesture
+        self.voiceReplyMode = voiceReplyMode
+        self.voiceReplyPersona = voiceReplyPersona
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -52,6 +83,8 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         case voiceAutoSend
         case voiceHoldToTalkEnabled
         case fiveFingerSpaceGesture
+        case voiceReplyMode
+        case voiceReplyPersona
     }
 
     public init(from decoder: Decoder) throws {
@@ -65,6 +98,8 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         self.voiceAutoSend = try container.decodeIfPresent(Bool.self, forKey: .voiceAutoSend) ?? true
         self.voiceHoldToTalkEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceHoldToTalkEnabled) ?? true
         self.fiveFingerSpaceGesture = try container.decodeIfPresent(Bool.self, forKey: .fiveFingerSpaceGesture) ?? true
+        self.voiceReplyMode = try container.decodeIfPresent(VoiceReplyMode.self, forKey: .voiceReplyMode) ?? .voiceTurns
+        self.voiceReplyPersona = try container.decodeIfPresent(VoiceReplyPersona.self, forKey: .voiceReplyPersona) ?? .jarvis
     }
 
     public static var defaultFileURL: URL {
@@ -781,6 +816,8 @@ public enum HitAction {
     case triggerSurfaceAction(action: String, label: String)
     case focusTerminal
     case copyText(String)
+    case speakEntry(entryId: String, text: String)
+    case stopSpeaking
     case openURL(String)
     case executePaletteItem(PaletteAction)
 
@@ -1071,7 +1108,14 @@ public final class WorkspaceState: @unchecked Sendable {
     public var wakePhrase: String = "Hey Space"
     public var voiceAutoSend: Bool = true
     public var voiceHoldToTalkEnabled: Bool = true
+    public var voiceReplyMode: VoiceReplyMode = .voiceTurns
+    public var voiceReplyPersona: VoiceReplyPersona = .jarvis
+    public var isSpeakingReply: Bool = false
+    public var speakingEntryId: String? = nil
+    public var speakingAudioLevel: Float = 0.0
     public var onVoicePreferencesChanged: (() -> Void)?
+    public var onSpeakEntry: ((String, String) -> Void)?
+    public var onStopSpeaking: (() -> Void)?
     public var settingsOpen: Bool = false
     public var newSessionSheet = NewSessionSheetState()
     public var pairHostSheet = PairHostSheetState()
@@ -1525,7 +1569,9 @@ public final class WorkspaceState: @unchecked Sendable {
             wakePhrase: wakePhrase,
             voiceAutoSend: voiceAutoSend,
             voiceHoldToTalkEnabled: voiceHoldToTalkEnabled,
-            fiveFingerSpaceGesture: fiveFingerSpaceGesture
+            fiveFingerSpaceGesture: fiveFingerSpaceGesture,
+            voiceReplyMode: voiceReplyMode,
+            voiceReplyPersona: voiceReplyPersona
         )
     }
 

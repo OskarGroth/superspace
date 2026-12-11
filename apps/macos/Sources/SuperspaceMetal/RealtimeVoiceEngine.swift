@@ -158,6 +158,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private let stopChimeWAV: Data
     private var _activeChimeSound: NSSound?
 
+    // TTS voice-back echo guard: prevents built-in speakers from triggering our own passive wake word
+    private var _isTTSPlaybackActive: Bool = false
+    private var _ttsAcousticTailUntil: CFAbsoluteTime = 0
+    private var _ttsRecentWords: Set<String> = []
+
     init() {
         self.startChimeWAV = Self.synthesizeChimeWAV(kind: .start)
         self.stopChimeWAV = Self.synthesizeChimeWAV(kind: .stop)
@@ -188,6 +193,32 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     }
 
     // MARK: - Public Controls
+
+    /// Coordinates voice-back TTS playback with passive wake-word listening:
+    /// - Restores system audio before Jarvis speaks (never ducks our own output).
+    /// - Suppresses built-in speaker self-triggering during TTS + a 450ms acoustic tail.
+    /// - Drops echo hypotheses matching recently spoken words while preserving AirPods Hi-Fi.
+    func setTTSPlaybackActive(_ active: Bool, spokenText: String?) {
+        if active {
+            restoreSystemAudio()
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        withLock {
+            _isTTSPlaybackActive = active
+            if active {
+                _ttsAcousticTailUntil = now + 0.45
+                if let spokenText, !spokenText.isEmpty {
+                    let words = spokenText
+                        .lowercased()
+                        .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                        .filter { $0.count >= 3 }
+                    _ttsRecentWords = Set(words)
+                }
+            } else {
+                _ttsAcousticTailUntil = now + 0.45
+            }
+        }
+    }
 
     /// Starts (or updates) always-on local Wake Phrase standby listening.
     func startStandbyWake(phrase: String, vocabulary: [String]) {
@@ -960,6 +991,24 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
             case .standbyWake:
                 _lastStandbySpeechTime = now
+                // Prevent built-in speaker voice-back from waking Superspace on its own voice
+                if _isTTSPlaybackActive || now < _ttsAcousticTailUntil {
+                    if Self.isDefaultOutputBuiltInSpeaker() {
+                        return .none
+                    }
+                    let activeCommittedCheck = activeCommittedSliceLocked()
+                    let combinedCheck = Self.joinTranscript(activeCommittedCheck, _rawVolatile)
+                    let candWords = combinedCheck
+                        .lowercased()
+                        .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                        .filter { $0.count >= 3 }
+                    if !candWords.isEmpty && !_ttsRecentWords.isEmpty {
+                        let hits = candWords.filter { _ttsRecentWords.contains($0) }.count
+                        if Double(hits) / Double(candWords.count) > 0.55 {
+                            return .none
+                        }
+                    }
+                }
                 let activeCommitted = activeCommittedSliceLocked()
                 let combined = Self.joinTranscript(activeCommitted, _rawVolatile)
                 guard let match = WakePhraseMatcher.match(transcript: combined, wakePhrase: _standbyPhrase) else {
@@ -1739,6 +1788,13 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             }
         }
         return nil
+    }
+
+    private static func isDefaultOutputBuiltInSpeaker() -> Bool {
+        guard let outID = defaultAudioDevice(selector: kAudioHardwarePropertyDefaultOutputDevice) else {
+            return true
+        }
+        return transportType(for: outID) == kAudioDeviceTransportTypeBuiltIn
     }
 
     private static func deviceHasInputChannels(_ deviceID: AudioDeviceID) -> Bool {

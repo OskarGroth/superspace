@@ -32,6 +32,7 @@ import { discoverLocalCommands, mergeCommands } from './commands.ts';
 import { PushManager } from './push.ts';
 import { PairingManager } from './pairing.ts';
 import { getTranscribeStatus, MAX_AUDIO_BYTES, TranscribeError, transcribeAudio } from './transcribe.ts';
+import { TtsBridge, TtsError } from './tts.ts';
 import { Archive } from './archive.ts';
 import { listDelta } from './listDelta.ts';
 import { Db, MigrationError, clearStopped, recordStopped } from './db.ts';
@@ -269,6 +270,10 @@ const clientDevices = new ClientDeviceRegistry({
     for (const res of listClients) send(res, 'client_action', raw);
   },
 });
+
+// Resident native Swift MLX TTS daemon bridge (0700 Unix socket, zero Python, zero cloud keys).
+const tts = new TtsBridge({ stateDir: STATE_DIR });
+if (process.env.SUPERSPACE_DISABLE_TTS !== '1') tts.warmStart();
 
 // Superspace's sessions talking to each other (server/messaging.ts): only its own sessions.
 const messaging = new Messaging(driver, {
@@ -1513,6 +1518,19 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     });
     return json(res, { ok: true, matched });
   }
+  if (parts[1] === 'tts' && parts.length === 3 && parts[2] === 'stream') {
+    try {
+      await tts.streamSynthesize(body, req, res);
+      return;
+    } catch (err) {
+      if (err instanceof TtsError) {
+        if (!res.headersSent) return json(res, { error: err.message }, err.status);
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      throw err;
+    }
+  }
   if (parts[1] === 'sessions' && parts.length === 2) {
     const cwd = String(body.cwd ?? '');
     const prompt = typeof body.prompt === 'string' ? body.prompt : '';
@@ -2533,6 +2551,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (parts[1] === 'transcribe' && parts[2] === 'status' && parts.length === 3) {
     return json(res, getTranscribeStatus());
   }
+  if (parts[1] === 'tts' && parts[2] === 'status' && parts.length === 3) {
+    return json(res, await tts.getStatus());
+  }
   if (parts[1] === 'push' && parts[2] === 'status' && parts.length === 3) {
     const endpoint = url.searchParams.get('endpoint') ?? '';
     return json(res, {
@@ -3068,11 +3089,13 @@ if (previewProxy) {
     },
   );
   process.on('exit', () => {
+    tts.shutdown();
     terminals.closeAll();
     void previewProxy.close();
   });
 } else {
   process.on('exit', () => {
+    tts.shutdown();
     terminals.closeAll();
   });
 }

@@ -2633,4 +2633,22 @@ final class SuperspaceCoreTests: XCTestCase {
         let invalidJSON = Data("not-json".utf8)
         XCTAssertNil(SuperspaceClient.parseClientActionEvent(invalidJSON))
     }
+
+    func testVoiceReplyPreferencesDefaultAndPersistCleanly() throws {
+        // Legacy JSON without voiceReplyMode/voiceReplyPersona decodes cleanly to (.voiceTurns, .jarvis)
+        let legacyJSON = Data(#"{"presentationMode":"osPlane","ambientAutoTuck":true}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(MetalAppPreferences.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.voiceReplyMode, .voiceTurns)
+        XCTAssertEqual(decodedLegacy.voiceReplyPersona, .jarvis)
+
+        // Round-trip persistence of custom voice reply settings
+        let custom = MetalAppPreferences(
+            voiceReplyMode: .always,
+            voiceReplyPersona: .alba
+        )
+        let encoded = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(MetalAppPreferences.self, from: encoded)
+        XCTAssertEqual(roundTripped.voiceReplyMode, .always)
+        XCTAssertEqual(roundTripped.voiceReplyPersona, .alba)
+    }
 }

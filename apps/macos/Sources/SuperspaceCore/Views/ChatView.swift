@@ -877,7 +877,7 @@ public enum ChatView {
                     )
                 }
 
-            case .turnFooter(_, let fullMarkdown, let relativeTime, let checkpoint):
+            case .turnFooter(let entryId, let fullMarkdown, let relativeTime, let checkpoint):
                 let footAlpha = splitChatAlpha * threadEdgeFade(yMid: curY + 10)
                 if footAlpha > 0.02 {
                     var fx = cx + 22
@@ -897,6 +897,28 @@ public enum ChatView {
                         ))
                     }
                     fx += copyW + 8
+
+                    // Quiet Speak / Stop toggle right next to Copy
+                    let isSpeakingThis = state.isSpeakingReply && state.speakingEntryId == entryId
+                    let dotSpeak = "·"
+                    ctx.drawLine(dotSpeak, x: fx, y: fy, role: .regular, sizePt: 10.5, color: pal.textMuted, opacity: footAlpha * 0.50, clipPx: threadClipPx)
+                    fx += 8
+                    let speakStr = isSpeakingThis ? "Stop" : "Speak"
+                    let speakW = Float(atlas.measureWidth(text: speakStr, role: .medium, sizePt: 10.5))
+                    ctx.drawLine(
+                        speakStr, x: fx, y: fy,
+                        role: .medium, sizePt: 10.5,
+                        color: isSpeakingThis ? pal.textPrimary : pal.textMuted,
+                        opacity: footAlpha * (isSpeakingThis ? 0.94 : 0.78),
+                        clipPx: threadClipPx
+                    )
+                    if splitChatAlpha > 0.5 && curY + 20 >= threadTop && curY <= threadBottom {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: CGRect(x: CGFloat(fx - 4), y: CGFloat(curY), width: CGFloat(speakW + 8), height: 20),
+                            action: isSpeakingThis ? .stopSpeaking : .speakEntry(entryId: entryId, text: fullMarkdown)
+                        ))
+                    }
+                    fx += speakW + 8
 
                     if let rel = relativeTime, !rel.isEmpty {
                         let sep = "·  \(rel)"

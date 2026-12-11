@@ -13,3 +13,5 @@ docs/private/
 data/*.local.*
 dist/
 *.log
+tools/tts-helper/.build*/
+tools/tts-helper/dist/

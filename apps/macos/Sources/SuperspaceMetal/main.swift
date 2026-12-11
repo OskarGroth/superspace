@@ -127,6 +127,8 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             wsState.wakePhrase = savedPrefs.wakePhrase
             wsState.voiceAutoSend = savedPrefs.voiceAutoSend
             wsState.voiceHoldToTalkEnabled = savedPrefs.voiceHoldToTalkEnabled
+            wsState.voiceReplyMode = savedPrefs.voiceReplyMode
+            wsState.voiceReplyPersona = savedPrefs.voiceReplyPersona
             if config.startInOSSpace || savedPrefs.presentationMode == .osPlane {
                 wsState.setPresentationMode(.osPlane, summoned: true, immediate: true)
             }

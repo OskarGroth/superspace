@@ -2244,6 +2244,196 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Handle for an active streaming `/api/tts/stream` synthesis request; call `cancel()` for instant barge-in.
+    public final class TTSStreamHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _task: URLSessionDataTask?
+        private var _session: URLSession?
+        private var _cancelled: Bool = false
+
+        init() {}
+
+        func attach(task: URLSessionDataTask, session: URLSession) {
+            lock.lock()
+            let wasCancelled = _cancelled
+            if !wasCancelled {
+                _task = task
+                _session = session
+            }
+            lock.unlock()
+            if wasCancelled {
+                task.cancel()
+                session.invalidateAndCancel()
+            }
+        }
+
+        public func cancel() {
+            lock.lock()
+            _cancelled = true
+            let task = _task
+            let sess = _session
+            _task = nil
+            _session = nil
+            lock.unlock()
+            task?.cancel()
+            sess?.invalidateAndCancel()
+        }
+    }
+
+    private final class TTSStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let allowedOrigin: String
+        private let onPCMChunk: @Sendable (Data, Int) -> Void
+        private let onComplete: @Sendable (Error?) -> Void
+        private let lock = NSLock()
+        private var sampleRate: Int = 24_000
+        private var statusCode: Int = 0
+        private var errorBody = Data()
+        private var finished = false
+
+        init(
+            allowedOrigin: String,
+            onPCMChunk: @escaping @Sendable (Data, Int) -> Void,
+            onComplete: @escaping @Sendable (Error?) -> Void
+        ) {
+            self.allowedOrigin = allowedOrigin
+            self.onPCMChunk = onPCMChunk
+            self.onComplete = onComplete
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            // Strictly enforce same-origin (AGENTS.md zero cross-origin redirect rule)
+            if let u = request.url, let scheme = u.scheme, let host = u.host {
+                let portStr = u.port.map { ":\($0)" } ?? ""
+                let nextOrigin = "\(scheme)://\(host)\(portStr)"
+                if nextOrigin == allowedOrigin {
+                    completionHandler(request)
+                    return
+                }
+            }
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            if let http = response as? HTTPURLResponse {
+                lock.lock()
+                statusCode = http.statusCode
+                if let srHeader = http.value(forHTTPHeaderField: "X-Superspace-TTS-Sample-Rate"),
+                   let parsed = Int(srHeader), parsed >= 8000, parsed <= 96000 {
+                    sampleRate = parsed
+                }
+                lock.unlock()
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            let code = statusCode
+            let sr = sampleRate
+            if code != 200 {
+                if errorBody.count < 4096 {
+                    errorBody.append(data)
+                }
+            }
+            lock.unlock()
+            if code == 200 && !data.isEmpty {
+                onPCMChunk(data, sr)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let code = statusCode
+            let errData = errorBody
+            lock.unlock()
+            session.finishTasksAndInvalidate()
+
+            if let error {
+                let nsErr = error as NSError
+                if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                    onComplete(nil)
+                } else {
+                    onComplete(error)
+                }
+                return
+            }
+            if code != 200 && code != 204 {
+                let msg = (try? JSONSerialization.jsonObject(with: errData) as? [String: Any])?["error"] as? String
+                    ?? "TTS HTTP \(code)"
+                onComplete(NSError(domain: "SuperspaceTTS", code: code, userInfo: [NSLocalizedDescriptionKey: msg]))
+                return
+            }
+            onComplete(nil)
+        }
+    }
+
+    /// Streams raw 24kHz mono signed 16-bit LE PCM chunks from the host's `/api/tts/stream`
+    /// endpoint over the authenticated Tailscale/localhost connection.
+    @discardableResult
+    public func streamTTS(
+        text: String,
+        voice: VoiceReplyPersona = .jarvis,
+        language: String = "auto",
+        sanitize: Bool = true,
+        maxSentences: Int? = nil,
+        onPCMChunk: @escaping @Sendable (Data, Int) -> Void,
+        onComplete: @escaping @Sendable (Error?) -> Void
+    ) -> TTSStreamHandle {
+        let handle = TTSStreamHandle()
+        Task { [weak self] in
+            guard let self else {
+                onComplete(nil)
+                return
+            }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let url = URL(string: "/api/tts/stream", relativeTo: self.baseURL) else {
+                onComplete(NSError(domain: "SuperspaceTTS", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid TTS URL"]))
+                return
+            }
+            var body: [String: Any] = [
+                "text": text,
+                "voice": voice.rawValue,
+                "language": language,
+                "sanitize": sanitize
+            ]
+            if let maxSentences {
+                body["maxSentences"] = maxSentences
+            }
+            let req = self.makeAuthenticatedPost(url: url, body: body)
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 120
+            let delegate = TTSStreamDelegate(
+                allowedOrigin: self.originString,
+                onPCMChunk: onPCMChunk,
+                onComplete: onComplete
+            )
+            let streamSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            let task = streamSession.dataTask(with: req)
+            handle.attach(task: task, session: streamSession)
+            task.resume()
+        }
+        return handle
+    }
+
     // MARK: - Authenticated Request & Status Helpers
 
     private func makeAuthenticatedPost(url: URL, body: [String: Any]) -> URLRequest {

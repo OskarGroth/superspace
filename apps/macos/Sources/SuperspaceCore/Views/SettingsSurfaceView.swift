@@ -19,6 +19,8 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case setVoiceHoldToTalk(Bool)
     case setVoiceWakePhrase(String?)
     case setVoiceAutoSend(Bool)
+    case setVoiceReplyMode(VoiceReplyMode)
+    case setVoiceReplyPersona(VoiceReplyPersona)
     case openPairing
     case toggleSlot(CompanionSlotKind)
     case toggleFullscreen
@@ -281,9 +283,9 @@ public enum SettingsSurfaceView {
         drawHairline(at: cursorY)
         cursorY += 20
 
-        // MARK: 3. Voice (Hold Right ⌥, Always-On Wake Phrase, Auto-send / Draft)
+        // MARK: 3. Voice (Hold Right ⌥, Wake Phrase, Auto-send, Voice Reply & Persona)
         do {
-            let blockH: Float = 152
+            let blockH: Float = 228
             if scrollVP.isVisible(y: cursorY, height: blockH) {
                 let y = drawY(cursorY)
                 UIPrimitives.drawFieldLabel(
@@ -352,15 +354,58 @@ public enum SettingsSurfaceView {
                     appendHit(sendRects[1], action: .setVoiceAutoSend(false))
                 }
 
+                // Segmented control 4: Voice back (Mirror modality)
+                let replyIdx: Int = {
+                    switch state.voiceReplyMode {
+                    case .voiceTurns: return 0
+                    case .always: return 1
+                    case .off: return 2
+                    }
+                }()
+                let replyRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: ["Speak on voice", "Always speak", "Silent"],
+                    selectedIndex: replyIdx,
+                    amberIndex: nil,
+                    x: leftX,
+                    y: y + 134,
+                    w: contentW,
+                    h: 30,
+                    clipPx: slotClip
+                )
+                if replyRects.count == 3 {
+                    appendHit(replyRects[0], action: .setVoiceReplyMode(.voiceTurns))
+                    appendHit(replyRects[1], action: .setVoiceReplyMode(.always))
+                    appendHit(replyRects[2], action: .setVoiceReplyMode(.off))
+                }
+
+                // Voice persona chips (Jarvis · Alba · Marius)
+                let personaY = y + 172
+                var px = leftX
+                let personas: [VoiceReplyPersona] = [.jarvis, .alba, .marius]
+                for p in personas {
+                    let chipRect = UIPrimitives.drawQuietChip(
+                        ctx: ctx,
+                        label: p.displayName,
+                        x: px,
+                        y: personaY,
+                        maxW: 96,
+                        selected: state.voiceReplyPersona == p,
+                        clipPx: slotClip
+                    )
+                    appendHit(chipRect, action: .setVoiceReplyPersona(p))
+                    px = Float(chipRect.maxX) + 8
+                }
+
                 ctx.drawLine(
                     atlas.truncateSingleLine(
-                        text: "On-device Apple Neural Engine · Zero cloud audio",
+                        text: "On-device ANE input · Studio MLX Jarvis voice-back · Zero cloud audio",
                         role: .regular,
                         sizePt: 11.2,
                         maxWidthPt: CGFloat(contentW)
                     ),
                     x: leftX,
-                    y: y + 134,
+                    y: personaY + 32,
                     role: .regular,
                     sizePt: 11.2,
                     color: pal.textMuted,
@@ -368,7 +413,7 @@ public enum SettingsSurfaceView {
                     clipPx: slotClip
                 )
             }
-            cursorY += 164
+            cursorY += 238
         }
 
         drawHairline(at: cursorY)

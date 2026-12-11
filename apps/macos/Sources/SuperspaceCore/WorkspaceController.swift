@@ -562,6 +562,12 @@ public final class WorkspaceController {
             state.composerStatusExpiry = state.elapsedTime + 2.5
             state.markDirty()
 
+        case .speakEntry(let entryId, let text):
+            state.onSpeakEntry?(entryId, text)
+
+        case .stopSpeaking:
+            state.onStopSpeaking?()
+
         case .openURL(let urlStr):
             if let url = URL(string: urlStr),
                let scheme = url.scheme?.lowercased(),
@@ -795,6 +801,21 @@ public final class WorkspaceController {
 
         case .setVoiceAutoSend(let autoSend):
             state.voiceAutoSend = autoSend
+            state.currentPreferences.save(to: preferencesURL)
+            state.onVoicePreferencesChanged?()
+            state.markDirty()
+
+        case .setVoiceReplyMode(let mode):
+            state.voiceReplyMode = mode
+            if mode == .off {
+                state.onStopSpeaking?()
+            }
+            state.currentPreferences.save(to: preferencesURL)
+            state.onVoicePreferencesChanged?()
+            state.markDirty()
+
+        case .setVoiceReplyPersona(let persona):
+            state.voiceReplyPersona = persona
             state.currentPreferences.save(to: preferencesURL)
             state.onVoicePreferencesChanged?()
             state.markDirty()

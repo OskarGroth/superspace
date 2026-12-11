@@ -811,11 +811,17 @@ public enum SkyOverlayView {
             let orbX = cx + mixFloat(12, max(12, (cw - 20) * 0.5), orbTuckT)
             let orbY = cy + mixFloat(ch - 32, (ch - 20) * 0.5, orbTuckT)
             let orbRect = CGRect(x: CGFloat(orbX), y: CGFloat(orbY), width: 20, height: 20)
+            let effectiveOrbLevel: Float = state.voiceRecording
+                ? state.voiceAudioLevel
+                : (state.isSpeakingReply ? max(0.18, state.speakingAudioLevel) : 0)
+            let effectiveOrbState: Float = (state.isSpeakingReply && !state.voiceRecording && orbState == 0)
+                ? 1
+                : orbState
             ctx.addPearlOrb(
                 x: Float(orbRect.minX), y: Float(orbRect.minY), size: 20,
                 time: Float(state.elapsedTime),
-                orbState: orbState,
-                audioLevel: state.voiceRecording ? state.voiceAudioLevel : 0,
+                orbState: effectiveOrbState,
+                audioLevel: effectiveOrbLevel,
                 opacity: 1.0
             )
             if ambientBlend > 0.5 {
