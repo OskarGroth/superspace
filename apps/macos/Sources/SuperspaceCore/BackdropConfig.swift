@@ -253,8 +253,8 @@ public struct BackdropConfig: Codable, Equatable, Sendable {
     public static let `default` = BackdropConfig()
 
     public init(
-        style: BackdropStyle = .contours,
-        environment: BackdropEnvironment = .twilight,
+        style: BackdropStyle = .void,
+        environment: BackdropEnvironment = .obsidian,
         speed: Float = 1.0,
         zoom: Float = 1.55,
         ribbonIntensity: Float = 1.0,
@@ -272,8 +272,8 @@ public struct BackdropConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let style = try container.decodeIfPresent(BackdropStyle.self, forKey: .style) ?? .contours
-        let environment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .environment) ?? .twilight
+        let style = try container.decodeIfPresent(BackdropStyle.self, forKey: .style) ?? .void
+        let environment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .environment) ?? .obsidian
         let speed = try container.decodeIfPresent(Float.self, forKey: .speed) ?? 1.0
         let zoom = try container.decodeIfPresent(Float.self, forKey: .zoom) ?? 1.55
         let ribbonIntensity = try container.decodeIfPresent(Float.self, forKey: .ribbonIntensity) ?? 1.0
@@ -398,7 +398,7 @@ public struct BackdropConfig: Codable, Equatable, Sendable {
             return nil
         }
 
-        var style: BackdropStyle = .contours
+        var style: BackdropStyle = .void
         if let rawStyle = (dict["style"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased(),
@@ -406,7 +406,7 @@ public struct BackdropConfig: Codable, Equatable, Sendable {
             style = parsedStyle
         }
 
-        var environment: BackdropEnvironment = .twilight
+        var environment: BackdropEnvironment = .obsidian
         let rawEnv = (dict["environment"] as? String) ?? (dict["preset"] as? String)
         if let envStr = rawEnv?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            let parsedEnv = BackdropEnvironment(rawValue: envStr) {

@@ -1209,7 +1209,8 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .toggleSettings)
         XCTAssertTrue(state.companionSlots.contains(.settings))
         XCTAssertFalse(state.settingsOpen)
-        XCTAssertEqual(state.backdropConfig.style, .contours)
+        XCTAssertEqual(state.backdropConfig.style, .void)
+        XCTAssertEqual(state.backdropConfig.environment, .obsidian)
 
         // Settings surface actions update live backdrop config directly
         controller.handle(action: .settingsSurfaceAction(.setBackdropStyle(.aurora)))
