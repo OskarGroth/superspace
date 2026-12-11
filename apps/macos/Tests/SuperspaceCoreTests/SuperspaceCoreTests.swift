@@ -1357,4 +1357,36 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.presentationMode, .window)
         XCTAssertTrue(state.isSummonedTarget)
     }
+
+    func testAmbientAutoTuckOrbSpringAndPreferencesPersistence() throws {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+
+        // Collapse into OS Plane Ambient Sky with auto-tuck enabled -> pill springs smoothly down to 0.0 (tucked orb)
+        state.ambientAutoTuck = true
+        state.setPresentationMode(.osPlane, summoned: false, immediate: false)
+        XCTAssertFalse(state.wantsAmbientPillExpanded)
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertEqual(state.ambientPillSpring.position, 0.0, accuracy: 0.02)
+
+        // Hovering near the orb blooms the Sky Capsule open smoothly (`0.0 -> 1.0`)
+        state.ambientPointerHovering = true
+        state.syncAmbientPillSpring()
+        XCTAssertTrue(state.wantsAmbientPillExpanded)
+        for _ in 0..<140 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertEqual(state.ambientPillSpring.position, 1.0, accuracy: 0.02)
+
+        // Preferences round-trip cleanly via atomic 0600 JSON file
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("prefs-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("preferences.json")
+        let prefs = MetalAppPreferences(presentationMode: .osPlane, ambientAutoTuck: false)
+        prefs.save(to: fileURL)
+        let loaded = MetalAppPreferences.load(from: fileURL)
+        XCTAssertEqual(loaded, prefs)
+    }
 }

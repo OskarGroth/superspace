@@ -9,6 +9,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case setLightMode(Bool)
     case setPresentationMode(WindowPresentationMode)
     case toggleSpaceSummon
+    case toggleAmbientAutoTuck
     case setBackdropStyle(BackdropStyle)
     case setBackdropEnvironment(BackdropEnvironment)
     case customizeBackdropWithAgent
@@ -169,9 +170,9 @@ public enum SettingsSurfaceView {
             cursorY += 48
         }
 
-        // MARK: 2. Appearance (Dark / Light) & Presence (Window / OS Space)
+        // MARK: 2. Appearance (Dark / Light) & Presence (Window / OS Space + Auto-tuck orb)
         do {
-            let blockH: Float = 132
+            let blockH: Float = 166
             if scrollVP.isVisible(y: cursorY, height: blockH) {
                 let y = drawY(cursorY)
                 UIPrimitives.drawFieldLabel(
@@ -223,25 +224,39 @@ public enum SettingsSurfaceView {
                     appendHit(presRects[1], action: .setPresentationMode(.osPlane))
                 }
 
+                let chipY = presY + 58
+                let tuckChipRect = UIPrimitives.drawQuietChip(
+                    ctx: ctx,
+                    label: state.ambientAutoTuck ? "Auto-tuck orb · On" : "Auto-tuck orb · Off",
+                    x: leftX,
+                    y: chipY,
+                    maxW: min(contentW, 180),
+                    selected: state.ambientAutoTuck,
+                    clipPx: slotClip
+                )
+                appendHit(tuckChipRect, action: .toggleAmbientAutoTuck)
+
                 let presenceCaption: String
                 if state.presentationMode == .osPlane {
-                    let backend = state.isSkyLightSpaceActive ? "SkyLight Space" : "Overlay Space"
-                    presenceCaption = "\(backend) active · ⌥Space summons or collapses to Ambient Sky"
+                    let backend = state.isSkyLightSpaceActive ? "SkyLight" : "Overlay"
+                    presenceCaption = "\(backend) · ⌥Space toggles full Space"
                 } else {
-                    presenceCaption = "⌥Space summons a full-bleed OS Space from any app"
+                    presenceCaption = "⌥Space summons OS Space from any app"
                 }
+                let capX = Float(tuckChipRect.maxX) + 10
+                let capMaxW = CGFloat(max(40, (leftX + contentW) - capX))
                 ctx.drawLine(
-                    atlas.truncateSingleLine(text: presenceCaption, role: .regular, sizePt: 11.2, maxWidthPt: CGFloat(contentW)),
-                    x: leftX,
-                    y: presY + 56,
+                    atlas.truncateSingleLine(text: presenceCaption, role: .regular, sizePt: 11.0, maxWidthPt: capMaxW),
+                    x: capX,
+                    y: chipY + 5.5,
                     role: .regular,
-                    sizePt: 11.2,
+                    sizePt: 11.0,
                     color: pal.textMuted,
                     opacity: alpha * 0.85,
                     clipPx: slotClip
                 )
             }
-            cursorY += 146
+            cursorY += 176
         }
 
         drawHairline(at: cursorY)

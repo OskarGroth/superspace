@@ -13,6 +13,7 @@ public enum ChatView {
         chatRect: CGRect,
         windowW: Float,
         windowH: Float,
+        topInset: Float = 0,
         composerH: Float,
         expClamped: Float,
         splitChatAlpha: Float,
@@ -40,7 +41,7 @@ public enum ChatView {
 
         // ContentBlurLayer behind top Chat header bar (leaves open middle below sharp!)
         ctx.addContentBlur(
-            x: cx + 14, y: 6 + driftY * 0.25, w: max(40, cw - 28), h: 34,
+            x: cx + 14, y: 6 + topInset + driftY * 0.25, w: max(40, cw - 28), h: 34,
             radius: 12, falloff: 28, opacity: splitChatAlpha
         )
 
@@ -72,7 +73,7 @@ public enum ChatView {
 
         // Chat header right-side controls: Archive, Stop (when working), Permission Mode pill
         var headerRightX = cx + cw - 14
-        let headerY = 11 + driftY * 0.25
+        let headerY = 11 + topInset + driftY * 0.25
 
         // Archive pill (quiet borderless soft frosted fill)
         let archW: Float = 54
@@ -144,12 +145,12 @@ public enum ChatView {
         let titleMaxW = CGFloat(max(60, headerRightX - (cx + 20)))
         ctx.drawLine(
             atlas.truncateSingleLine(text: activeTitle, role: .semibold, sizePt: 14, maxWidthPt: titleMaxW),
-            x: cx + 20, y: 13 + driftY * 0.25,
+            x: cx + 20, y: 13 + topInset + driftY * 0.25,
             role: .semibold, sizePt: 14,
             color: pal.textPrimary, opacity: splitChatAlpha
         )
 
-        let threadTop: Float = 54
+        let threadTop: Float = 54 + topInset
         let threadBottom: Float = windowH - composerH - 34
         let threadH: Float = max(80, threadBottom - threadTop)
         let threadClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, threadH * scale)

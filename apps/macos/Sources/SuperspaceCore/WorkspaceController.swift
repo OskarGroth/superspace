@@ -586,12 +586,23 @@ public final class WorkspaceController {
         case .setPresentationMode(let mode):
             let summoning = (mode == .osPlane)
             state.setPresentationMode(mode, summoned: true)
+            MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
             hostDelegate?.syncPresentationMode(summoning: summoning)
 
         case .toggleSpaceSummon:
             let willSummon = (state.presentationMode == .window) || !state.isSummonedTarget
+            let prevMode = state.presentationMode
             state.toggleSpaceSummon()
+            if prevMode != state.presentationMode {
+                MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
+            }
             hostDelegate?.syncPresentationMode(summoning: willSummon)
+
+        case .toggleAmbientAutoTuck:
+            state.ambientAutoTuck.toggle()
+            state.syncAmbientPillSpring()
+            MetalAppPreferences(presentationMode: state.presentationMode, ambientAutoTuck: state.ambientAutoTuck).save()
+            state.markDirty()
 
         case .focusSlot(let idx):
             if idx >= 0 && idx < state.companionSlots.count {
@@ -617,6 +628,9 @@ public final class WorkspaceController {
 
         case .toggleSpaceSummon:
             handle(action: .toggleSpaceSummon)
+
+        case .toggleAmbientAutoTuck:
+            handle(action: .toggleAmbientAutoTuck)
 
         case .setBackdropStyle(let style):
             state.backdropConfig.style = style

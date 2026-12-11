@@ -9,6 +9,7 @@ public enum SidebarView {
         state: WorkspaceState,
         sidebarRect: CGRect,
         windowH: Float,
+        topInset: Float = 0,
         expClamped: Float,
         splitChromeAlpha: Float
     ) {
@@ -25,14 +26,14 @@ public enum SidebarView {
 
         // ContentBlurLayer hugging ONLY the actual drawn Sidebar content (empty bottom stays 100% sharp Contours!)
         let maxSessionsHPreview = state.spaceArtifacts.isEmpty ? (windowH - 20) : min(windowH - 180, windowH * 0.62)
-        var simSessionY: Float = 72
+        var simSessionY: Float = 72 + topInset
         var sessionCountDrawn = 0
         for _ in state.sessions.prefix(8) {
             if simSessionY + 44 > maxSessionsHPreview { break }
             simSessionY += 48
             sessionCountDrawn += 1
         }
-        var contentBottomY = sessionCountDrawn > 0 ? (simSessionY - 4) : 68
+        var contentBottomY = sessionCountDrawn > 0 ? (simSessionY - 4) : (68 + topInset)
         if !state.spaceArtifacts.isEmpty && simSessionY + 60 < windowH {
             let artTopY = simSessionY + 8
             var simArtY = artTopY + 20
@@ -43,7 +44,7 @@ public enum SidebarView {
             contentBottomY = max(contentBottomY, simArtY)
         }
         ctx.addContentBlur(
-            x: 6 + sideShift, y: 38, w: max(48, sW - 12), h: max(48, (contentBottomY + 6) - 38),
+            x: 6 + sideShift, y: 38 + topInset, w: max(48, sW - 12), h: max(48, (contentBottomY + 6) - (38 + topInset)),
             radius: 16, falloff: 30, opacity: splitChromeAlpha
         )
 
@@ -78,7 +79,7 @@ public enum SidebarView {
         // Sessions header row with quiet borderless `+ New` button on the right
         ctx.drawLine(
             "Sessions",
-            x: 16 + sideShift, y: 46,
+            x: 16 + sideShift, y: 46 + topInset,
             role: .medium, sizePt: 11.5,
             color: pal.textMuted, opacity: splitChromeAlpha * 0.88, clipPx: sideClip
         )
@@ -86,7 +87,7 @@ public enum SidebarView {
         let newBtnW: Float = 54
         let newBtnH: Float = 24
         let newBtnX = sW - newBtnW - 10 + sideShift
-        let newBtnY: Float = 41
+        let newBtnY: Float = 41 + topInset
         if splitChromeAlpha > 0.25 {
             let newPillRect = UIPrimitives.drawQuietButton(
                 ctx: ctx,
@@ -103,7 +104,7 @@ public enum SidebarView {
             }
         }
 
-        var rowY: Float = 72
+        var rowY: Float = 72 + topInset
         let maxSessionsH = state.spaceArtifacts.isEmpty ? (windowH - 20) : min(windowH - 180, windowH * 0.62)
         for session in state.sessions.prefix(8) {
             if rowY + 44 > maxSessionsH { break }

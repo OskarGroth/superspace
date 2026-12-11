@@ -225,6 +225,8 @@ final class SpaceSurfaceController {
     private var previousFrontApp: NSRunningApplication?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
+    private var ambientTuckTimer: Timer?
+    private weak var latestState: WorkspaceState?
     private var ambientInteractiveRectsViewPt: [CGRect] = []
     private var isAmbientClickThroughActive: Bool = false
 
@@ -252,6 +254,7 @@ final class SpaceSurfaceController {
     /// Synchronizes macOS window chrome, `SLSSpace` level, screen frame, and click-through monitors
     /// with the latest `WorkspaceState` + `RenderScene`. Safe to call every frame (no-ops when unchanged).
     func sync(state: WorkspaceState, scene: RenderScene?, inHarnessMode: Bool) {
+        self.latestState = state
         guard !inHarnessMode, let win = window else { return }
 
         if activeMode != state.presentationMode {
@@ -260,10 +263,19 @@ final class SpaceSurfaceController {
 
         guard state.presentationMode == .osPlane else {
             state.isSkyLightSpaceActive = false
+            state.safeTopInsetPt = 0
+            if state.ambientPointerHovering {
+                state.ambientPointerHovering = false
+                state.syncAmbientPillSpring()
+            }
             return
         }
 
         state.isSkyLightSpaceActive = skyLight.isAttached
+        let screenSafeTop = Float(win.screen?.safeAreaInsets.top ?? NSScreen.main?.safeAreaInsets.top ?? 0)
+        if abs(state.safeTopInsetPt - screenSafeTop) > 0.5 {
+            state.safeTopInsetPt = screenSafeTop
+        }
         ambientInteractiveRectsViewPt = scene?.ambientInteractiveRectsPt ?? []
 
         let summonPos = state.spaceSummonSpring.position
@@ -300,11 +312,12 @@ final class SpaceSurfaceController {
            front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousFrontApp = front
         }
-        // Snap onto whichever screen currently holds the pointer
+        // Snap onto whichever screen currently holds the pointer and refresh notch safe area
         if let activeScreen = screenUnderPointer() ?? win.screen ?? NSScreen.main {
             if !win.frame.equalTo(activeScreen.frame) {
                 win.setFrame(activeScreen.frame, display: true)
             }
+            latestState?.safeTopInsetPt = Float(activeScreen.safeAreaInsets.top)
         }
         win.ignoresMouseEvents = false
         NSApp.activate(ignoringOtherApps: true)
@@ -398,6 +411,8 @@ final class SpaceSurfaceController {
     }
 
     private func stopAmbientMouseMonitors() {
+        ambientTuckTimer?.invalidate()
+        ambientTuckTimer = nil
         if let g = globalMouseMonitor {
             NSEvent.removeMonitor(g)
             globalMouseMonitor = nil
@@ -418,6 +433,26 @@ final class SpaceSurfaceController {
         let shouldIgnore = !hitInteractive
         if win.ignoresMouseEvents != shouldIgnore {
             win.ignoresMouseEvents = shouldIgnore
+        }
+
+        // Smooth hover-to-bloom for Auto-Tuck Pearl Orb (instant expand on hover, gentle 0.45s grace before tucking)
+        guard let st = latestState else { return }
+        if hitInteractive {
+            ambientTuckTimer?.invalidate()
+            ambientTuckTimer = nil
+            if !st.ambientPointerHovering {
+                st.ambientPointerHovering = true
+                st.syncAmbientPillSpring()
+            }
+        } else if st.ambientPointerHovering && ambientTuckTimer == nil {
+            ambientTuckTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.ambientTuckTimer = nil
+                if let s = self.latestState, s.ambientPointerHovering {
+                    s.ambientPointerHovering = false
+                    s.syncAmbientPillSpring()
+                }
+            }
         }
     }
 

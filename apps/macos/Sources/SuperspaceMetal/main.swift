@@ -111,7 +111,14 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
 
         let wsState = WorkspaceState(hostURL: hostURL)
         wsState.showHud = config.showHud
-        if config.startInOSSpace {
+        let isAutomatedHarness = config.benchmarkMode || config.captureDir != nil || config.recordDemoDir != nil
+        if !isAutomatedHarness {
+            let savedPrefs = MetalAppPreferences.load()
+            wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
+            if config.startInOSSpace || savedPrefs.presentationMode == .osPlane {
+                wsState.setPresentationMode(.osPlane, summoned: true, immediate: true)
+            }
+        } else if config.startInOSSpace {
             wsState.setPresentationMode(.osPlane, summoned: true, immediate: true)
         }
         self.state = wsState
@@ -687,6 +694,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     state.newSessionSheet.isOpen = false
                     state.setLightMode(false, immediate: true)
                     state.setFullscreen(false, immediate: true)
+                    state.ambientAutoTuck = false
                     state.setPresentationMode(.osPlane, summoned: false, immediate: true)
                     state.pendingRequests = [
                         PendingRequestModel(

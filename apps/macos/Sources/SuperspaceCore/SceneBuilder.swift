@@ -29,9 +29,15 @@ public enum SceneBuilder {
         let expRaw = Float(state.expansionSpring.position)
         let expClamped = Float(clamp01(state.expansionSpring.position))
         let summonRaw = (state.presentationMode == .osPlane) ? Float(clamp01(state.spaceSummonSpring.position)) : 1.0
-        let backdropAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.0, 0.88, summonRaw) : 1.0
-        let workspaceAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.14, 0.94, summonRaw) : 1.0
+        let backdropAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.0, 0.86, summonRaw) : 1.0
+        let workspaceAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.12, 0.94, summonRaw) : 1.0
         let ambientBlend = (state.presentationMode == .osPlane) ? (1.0 - smoothstep(0.05, 0.85, summonRaw)) : 0.0
+        let safeTopPt: Float = (state.presentationMode == .osPlane) ? max(0, state.safeTopInsetPt) : 0.0
+        let bloomLiftY: Float = (state.presentationMode == .osPlane) ? (1.0 - summonRaw) * 28.0 : 0.0
+        let workspaceTopOffset: Float = safeTopPt + bloomLiftY
+        let ambientPillExpand: Float = (state.presentationMode == .osPlane)
+            ? Float(clamp01(state.ambientPillSpring.position))
+            : 1.0
 
         ctx.beginFrame(scale: scale, light: light)
 
@@ -91,7 +97,7 @@ public enum SceneBuilder {
                     id: "companions",
                     axis: .horizontal,
                     gap: 12,
-                    padding: EdgeInsets(top: 46, right: 14, bottom: 14, left: 10),
+                    padding: EdgeInsets(top: 46 + workspaceTopOffset, right: 14, bottom: 14, left: 10),
                     align: .stretch,
                     minWidth: 250,
                     flexGrow: 1.0,
@@ -268,6 +274,7 @@ public enum SceneBuilder {
             state: state,
             sidebarRect: sidebarRect,
             windowH: H,
+            topInset: workspaceTopOffset,
             expClamped: expClamped,
             splitChromeAlpha: splitChromeAlpha
         )
@@ -280,6 +287,7 @@ public enum SceneBuilder {
             chatRect: chatRect,
             windowW: W,
             windowH: H,
+            topInset: workspaceTopOffset,
             composerH: composerH,
             expClamped: expClamped,
             splitChatAlpha: splitChatAlpha,
@@ -307,19 +315,23 @@ public enum SceneBuilder {
             height: CGFloat(composerH)
         )
         let workspaceCompRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expRaw))
-        let ambientCapsuleW: CGFloat = min(500, CGFloat(W) - 48)
+        let fullAmbientW: CGFloat = min(500, CGFloat(W) - 48)
+        let tuckedOrbSize: CGFloat = 44
+        let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
+        let ambientCapsuleH: CGFloat = tuckedOrbSize + (CGFloat(composerH) - tuckedOrbSize) * CGFloat(ambientPillExpand)
         let ambientCompRect = CGRect(
             x: (CGFloat(W) - ambientCapsuleW) * 0.5,
-            y: CGFloat(H - composerH - 28),
+            y: CGFloat(H) - ambientCapsuleH - 28,
             width: ambientCapsuleW,
-            height: CGFloat(composerH)
+            height: ambientCapsuleH
         )
         let capsuleRect = (state.presentationMode == .osPlane)
             ? lerpRect(ambientCompRect, workspaceCompRect, t: CGFloat(summonRaw))
             : workspaceCompRect
 
         // 4. Approval Card & Wallet Turn Deck (`.skyBack` / `.skyFront`)
-        var ambientInteractiveRectsPt: [CGRect] = [capsuleRect.insetBy(dx: -10, dy: -10)]
+        let ambientHitPad: CGFloat = (ambientPillExpand < 0.5) ? 20 : 12
+        var ambientInteractiveRectsPt: [CGRect] = [capsuleRect.insetBy(dx: -ambientHitPad, dy: -ambientHitPad)]
         if !state.pendingAttachments.isEmpty {
             ambientInteractiveRectsPt.append(CGRect(
                 x: capsuleRect.minX - 6,
@@ -373,6 +385,8 @@ public enum SceneBuilder {
             splitChatAlpha: splitChatAlpha,
             workspaceAlpha: workspaceAlpha,
             ambientBlend: ambientBlend,
+            ambientPillExpand: ambientPillExpand,
+            topInset: workspaceTopOffset,
             useNativeOverlayComposer: useNativeOverlayComposer,
             imageCache: imageCache
         )

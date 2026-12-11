@@ -178,6 +178,8 @@ public enum SkyOverlayView {
         splitChatAlpha: Float,
         workspaceAlpha: Float = 1.0,
         ambientBlend: Float = 0.0,
+        ambientPillExpand: Float = 1.0,
+        topInset: Float = 0.0,
         useNativeOverlayComposer: Bool,
         imageCache: ChatImageTextureCache? = nil
     ) -> ComposerRenderOutput {
@@ -193,7 +195,7 @@ public enum SkyOverlayView {
         if workspaceAlpha > 0.05 {
             let inFullscreen = expClamped >= 0.5
             let barH: Float = 26
-            let barY: Float = 10
+            let barY: Float = 10 + topInset
             let controlH: Float = 24
             let controlY: Float = barY + (barH - controlH) * 0.5
 
@@ -613,12 +615,14 @@ public enum SkyOverlayView {
                 glassStrength: mixFloat(0.75, 1.0, max(expClamped, ambientBlend))
             )
 
-            // Volumetric 3D Pearl Sky Orb (Mode 2): orbState == 3 when live voice recording!
+            // Volumetric 3D Pearl Sky Orb (Mode 2): smoothly glides to dead-center when tucked into circular medallion!
             let orbState: Float = state.voiceRecording
                 ? 3
                 : ((state.livePendingCount > 0 || !state.pendingRequests.isEmpty) ? 2 : (state.livePhase == "working" ? 1 : 0))
-            let orbY = cy + ch - 32
-            let orbRect = CGRect(x: CGFloat(cx + 12), y: CGFloat(orbY), width: 20, height: 20)
+            let orbTuckT = ambientBlend * (1.0 - smoothstep(0.0, 0.75, ambientPillExpand))
+            let orbX = cx + mixFloat(12, max(12, (cw - 20) * 0.5), orbTuckT)
+            let orbY = cy + mixFloat(ch - 32, (ch - 20) * 0.5, orbTuckT)
+            let orbRect = CGRect(x: CGFloat(orbX), y: CGFloat(orbY), width: 20, height: 20)
             ctx.addPearlOrb(
                 x: Float(orbRect.minX), y: Float(orbRect.minY), size: 20,
                 time: Float(state.elapsedTime),
@@ -627,125 +631,141 @@ public enum SkyOverlayView {
                 opacity: 1.0
             )
             if ambientBlend > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -6, dy: -6), action: .toggleSpaceSummon))
+                let summonHitRect = (ambientPillExpand < 0.4)
+                    ? capsuleRect.insetBy(dx: -4, dy: -4)
+                    : orbRect.insetBy(dx: -6, dy: -6)
+                ctx.hitRegions.append(HitRegion(rectPt: summonHitRect, action: .toggleSpaceSummon))
             } else if expClamped > 0.5 {
                 ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
             }
 
+            let pillContentReveal = (ambientBlend > 0.05) ? smoothstep(0.32, 0.88, ambientPillExpand) : 1.0
             let hasDraft = !state.composerText.isEmpty || !state.markedText.isEmpty || !state.pendingAttachments.isEmpty
             var rightEdge = cx + cw - 10
             let microBg = mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0.08, 0.12, 0.22, 0.08), light)
 
-            if hasDraft {
-                let sendRect = CGRect(x: CGFloat(rightEdge - 26), y: CGFloat(cy + ch - 35), width: 26, height: 26)
-                ctx.addSolidRect(
-                    x: Float(sendRect.minX), y: Float(sendRect.minY), w: 26, h: 26,
-                    radius: 13, fill: SIMD4<Float>(0.32, 0.60, 0.98, 0.88),
-                    border: SIMD4<Float>(1, 1, 1, 0.35), borderWidth: 0.75, opacity: 1.0
-                )
-                ctx.drawLine("↑", x: Float(sendRect.minX) + 9, y: Float(sendRect.minY) + 5, role: .semibold, sizePt: 13, color: SIMD4<Float>(1, 1, 1, 0.98), opacity: 1.0)
-                ctx.hitRegions.append(HitRegion(rectPt: sendRect, action: .sendPrompt))
-                rightEdge -= 32
-            } else {
-                let badge = state.activeSession?.backendBadge ?? "Claude"
-                let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 10.5)) + 16
-                let badgeRect = CGRect(x: CGFloat(rightEdge - badgeW), y: CGFloat(cy + ch - 33), width: CGFloat(badgeW), height: 22)
-                ctx.addSolidRect(
-                    x: Float(badgeRect.minX), y: Float(badgeRect.minY), w: badgeW, h: 22,
-                    radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92
-                )
-                ctx.drawLine(badge, x: Float(badgeRect.minX) + 8, y: Float(badgeRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9)
-                rightEdge -= (badgeW + 6)
+            if pillContentReveal > 0.04 {
+                if hasDraft {
+                    let sendRect = CGRect(x: CGFloat(rightEdge - 26), y: CGFloat(cy + ch - 35), width: 26, height: 26)
+                    ctx.addSolidRect(
+                        x: Float(sendRect.minX), y: Float(sendRect.minY), w: 26, h: 26,
+                        radius: 13, fill: SIMD4<Float>(0.32, 0.60, 0.98, 0.88),
+                        border: SIMD4<Float>(1, 1, 1, 0.35), borderWidth: 0.75, opacity: pillContentReveal
+                    )
+                    ctx.drawLine("↑", x: Float(sendRect.minX) + 9, y: Float(sendRect.minY) + 5, role: .semibold, sizePt: 13, color: SIMD4<Float>(1, 1, 1, 0.98), opacity: pillContentReveal)
+                    if pillContentReveal > 0.5 {
+                        ctx.hitRegions.append(HitRegion(rectPt: sendRect, action: .sendPrompt))
+                    }
+                    rightEdge -= 32
+                } else {
+                    let badge = state.activeSession?.backendBadge ?? "Claude"
+                    let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 10.5)) + 16
+                    let badgeRect = CGRect(x: CGFloat(rightEdge - badgeW), y: CGFloat(cy + ch - 33), width: CGFloat(badgeW), height: 22)
+                    ctx.addSolidRect(
+                        x: Float(badgeRect.minX), y: Float(badgeRect.minY), w: badgeW, h: 22,
+                        radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92 * pillContentReveal
+                    )
+                    ctx.drawLine(badge, x: Float(badgeRect.minX) + 8, y: Float(badgeRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9 * pillContentReveal)
+                    rightEdge -= (badgeW + 6)
 
-                if ambientBlend > 0.5 {
-                    let spaceLbl = "Space"
-                    let sW = Float(atlas.measureWidth(text: spaceLbl, role: .medium, sizePt: 10.5)) + 16
-                    let sRect = CGRect(x: CGFloat(rightEdge - sW), y: CGFloat(cy + ch - 33), width: CGFloat(sW), height: 22)
-                    ctx.addSolidRect(
-                        x: Float(sRect.minX), y: Float(sRect.minY), w: sW, h: 22,
-                        radius: 7, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92
-                    )
-                    ctx.drawLine(spaceLbl, x: Float(sRect.minX) + 8, y: Float(sRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92)
-                    ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon))
-                    rightEdge -= (sW + 6)
-                } else if expClamped > 0.5 {
-                    let cardsLbl = state.skyCardsVisible ? (state.skyDeckFanned ? "Stack" : "Deck") : "Cards"
-                    let cW = Float(atlas.measureWidth(text: cardsLbl, role: .medium, sizePt: 10.5)) + 16
-                    let cRect = CGRect(x: CGFloat(rightEdge - cW), y: CGFloat(cy + ch - 33), width: CGFloat(cW), height: 22)
-                    ctx.addSolidRect(
-                        x: Float(cRect.minX), y: Float(cRect.minY), w: cW, h: 22,
-                        radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92
-                    )
-                    ctx.drawLine(cardsLbl, x: Float(cRect.minX) + 8, y: Float(cRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9)
+                    if ambientBlend > 0.5 {
+                        let spaceLbl = "Space"
+                        let sW = Float(atlas.measureWidth(text: spaceLbl, role: .medium, sizePt: 10.5)) + 16
+                        let sRect = CGRect(x: CGFloat(rightEdge - sW), y: CGFloat(cy + ch - 33), width: CGFloat(sW), height: 22)
+                        ctx.addSolidRect(
+                            x: Float(sRect.minX), y: Float(sRect.minY), w: sW, h: 22,
+                            radius: 7, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
+                        )
+                        ctx.drawLine(spaceLbl, x: Float(sRect.minX) + 8, y: Float(sRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92 * pillContentReveal)
+                        if pillContentReveal > 0.5 {
+                            ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon))
+                        }
+                        rightEdge -= (sW + 6)
+                    } else if expClamped > 0.5 {
+                        let cardsLbl = state.skyCardsVisible ? (state.skyDeckFanned ? "Stack" : "Deck") : "Cards"
+                        let cW = Float(atlas.measureWidth(text: cardsLbl, role: .medium, sizePt: 10.5)) + 16
+                        let cRect = CGRect(x: CGFloat(rightEdge - cW), y: CGFloat(cy + ch - 33), width: CGFloat(cW), height: 22)
+                        ctx.addSolidRect(
+                            x: Float(cRect.minX), y: Float(cRect.minY), w: cW, h: 22,
+                            radius: 7, fill: microBg, border: pal.glassBorder, borderWidth: 0.5, opacity: 0.92 * pillContentReveal
+                        )
+                        ctx.drawLine(cardsLbl, x: Float(cRect.minX) + 8, y: Float(cRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.9 * pillContentReveal)
+                        if pillContentReveal > 0.5 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: cRect,
+                                action: state.skyCardsVisible ? .toggleDeckFan : .toggleSkyCards
+                            ))
+                        }
+                        rightEdge -= (cW + 6)
+                    }
+                }
+
+                // Compact Voice Mic toggle pill (`●` coral live indicator when recording, `◎` when calm)
+                let micW: Float = 24
+                let micRect = CGRect(x: CGFloat(rightEdge - micW), y: CGFloat(cy + ch - 33), width: CGFloat(micW), height: 22)
+                let micFill = state.voiceRecording
+                    ? SIMD4<Float>(0.98, 0.36, 0.30, 0.28)
+                    : microBg
+                let micCol = state.voiceRecording
+                    ? SIMD4<Float>(1.00, 0.56, 0.48, 1.0)
+                    : pal.skyTextMuted
+                ctx.addSolidRect(
+                    x: Float(micRect.minX), y: Float(micRect.minY), w: micW, h: 22,
+                    radius: 11, fill: micFill, border: .zero, borderWidth: 0, opacity: 0.95 * pillContentReveal
+                )
+                ctx.drawLine(
+                    state.voiceRecording ? "●" : "◎",
+                    x: Float(micRect.minX) + 6.5, y: Float(micRect.minY) + 4.0,
+                    role: .medium, sizePt: 11, color: micCol, opacity: 0.96 * pillContentReveal
+                )
+                if pillContentReveal > 0.5 {
+                    ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))
+                }
+                rightEdge -= (micW + 6)
+
+                let inputLeft = cx + 42
+                let inputMaxW = max(60, rightEdge - inputLeft - 4)
+                let inputRectPt = CGRect(x: CGFloat(inputLeft), y: CGFloat(cy + 12), width: CGFloat(inputMaxW), height: CGFloat(max(20, ch - 22)))
+                computedComposerInputRectPt = inputRectPt
+
+                let placeholder: String
+                if state.voiceRecording {
+                    placeholder = "Listening… speak your prompt"
+                } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
+                    placeholder = note
+                } else {
+                    let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
+                    let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
+                    placeholder = (truncated == rawTitle && !truncated.hasSuffix("…")) ? "Ask \(truncated)…" : "Ask \(truncated)"
+                }
+
+                let editorResult = TextEditorRenderer.render(
+                    ctx: ctx,
+                    editor: state.composerEditor,
+                    viewportRectPt: inputRectPt,
+                    placeholder: placeholder,
+                    placeholderColor: state.voiceRecording ? SIMD4<Float>(1.0, 0.72, 0.64, 0.94) : pal.skyTextMuted,
+                    placeholderOpacity: (state.voiceRecording ? 0.95 : 0.78) * pillContentReveal,
+                    focused: state.composerFocused,
+                    caretBlinkVisible: state.caretBlinkVisible,
+                    role: .regular,
+                    fontSizePt: 13.5,
+                    lineHeightPt: 18.5
+                )
+                computedCaretRectPt = editorResult.caretRectPt
+                computedClampedScrollY = editorResult.clampedScrollY
+                computedComposerLayout = editorResult.layout
+                computedDesiredHeightPt = state.composerEditor.isEmpty
+                    ? 44
+                    : min(124, max(44, CGFloat(editorResult.layout.totalHeightPt) + 25.5))
+
+                if pillContentReveal > 0.5 {
                     ctx.hitRegions.append(HitRegion(
-                        rectPt: cRect,
-                        action: state.skyCardsVisible ? .toggleDeckFan : .toggleSkyCards
+                        rectPt: CGRect(x: CGFloat(inputLeft - 4), y: CGFloat(cy), width: CGFloat(inputMaxW + 8), height: CGFloat(ch)),
+                        action: .focusComposer
                     ))
-                    rightEdge -= (cW + 6)
                 }
             }
-
-            // Compact Voice Mic toggle pill (`●` coral live indicator when recording, `◎` when calm)
-            let micW: Float = 24
-            let micRect = CGRect(x: CGFloat(rightEdge - micW), y: CGFloat(cy + ch - 33), width: CGFloat(micW), height: 22)
-            let micFill = state.voiceRecording
-                ? SIMD4<Float>(0.98, 0.36, 0.30, 0.28)
-                : microBg
-            let micCol = state.voiceRecording
-                ? SIMD4<Float>(1.00, 0.56, 0.48, 1.0)
-                : pal.skyTextMuted
-            ctx.addSolidRect(
-                x: Float(micRect.minX), y: Float(micRect.minY), w: micW, h: 22,
-                radius: 11, fill: micFill, border: .zero, borderWidth: 0, opacity: 0.95
-            )
-            ctx.drawLine(
-                state.voiceRecording ? "●" : "◎",
-                x: Float(micRect.minX) + 6.5, y: Float(micRect.minY) + 4.0,
-                role: .medium, sizePt: 11, color: micCol, opacity: 0.96
-            )
-            ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))
-            rightEdge -= (micW + 6)
-
-            let inputLeft = cx + 42
-            let inputMaxW = max(60, rightEdge - inputLeft - 4)
-            let inputRectPt = CGRect(x: CGFloat(inputLeft), y: CGFloat(cy + 12), width: CGFloat(inputMaxW), height: CGFloat(max(20, ch - 22)))
-            computedComposerInputRectPt = inputRectPt
-
-            let placeholder: String
-            if state.voiceRecording {
-                placeholder = "Listening… speak your prompt"
-            } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
-                placeholder = note
-            } else {
-                let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
-                let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
-                placeholder = (truncated == rawTitle && !truncated.hasSuffix("…")) ? "Ask \(truncated)…" : "Ask \(truncated)"
-            }
-
-            let editorResult = TextEditorRenderer.render(
-                ctx: ctx,
-                editor: state.composerEditor,
-                viewportRectPt: inputRectPt,
-                placeholder: placeholder,
-                placeholderColor: state.voiceRecording ? SIMD4<Float>(1.0, 0.72, 0.64, 0.94) : pal.skyTextMuted,
-                placeholderOpacity: state.voiceRecording ? 0.95 : 0.78,
-                focused: state.composerFocused,
-                caretBlinkVisible: state.caretBlinkVisible,
-                role: .regular,
-                fontSizePt: 13.5,
-                lineHeightPt: 18.5
-            )
-            computedCaretRectPt = editorResult.caretRectPt
-            computedClampedScrollY = editorResult.clampedScrollY
-            computedComposerLayout = editorResult.layout
-            computedDesiredHeightPt = state.composerEditor.isEmpty
-                ? 44
-                : min(124, max(44, CGFloat(editorResult.layout.totalHeightPt) + 25.5))
-
-            ctx.hitRegions.append(HitRegion(
-                rectPt: CGRect(x: CGFloat(inputLeft - 4), y: CGFloat(cy), width: CGFloat(inputMaxW + 8), height: CGFloat(ch)),
-                action: .focusComposer
-            ))
         }
 
         // 5G. Optional 120Hz Telemetry HUD (Toggle with Cmd+I / Cmd+Shift+H or --hud)
