@@ -2729,10 +2729,38 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(roundTrippedOutbox.voicePrompt, true)
     }
 
-    func testEmptyDefaultStageAndBoundedPinchRubberBand() {
+    func testEmptyDefaultStageAndBoundedPinchRubberBand() throws {
         // Production mode starts clean with zero forced Artifacts/Scratchpad companion slots
         let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
         XCTAssertTrue(state.companionSlots.isEmpty)
+
+        // Verify SceneBuilder renders cleanly with zero companion slots (centered chat, zero traps)
+        if let device = MTLCreateSystemDefaultDevice() {
+            let atlas = CoreTextAtlas(device: device)
+            let sel = NativeTextSelectionController()
+            let ctx = RenderContext(atlas: atlas, selection: sel)
+            let scene = SceneBuilder.build(
+                ctx: ctx,
+                state: state,
+                chatVirtualizer: ChatVirtualizer(),
+                commandPalette: CommandPaletteController(),
+                webProvider: StubWebProvider(),
+                terminalProvider: StubTerminalProvider(),
+                imageCache: ChatImageTextureCache(device: device),
+                isRemoteTerminalConnected: false,
+                remoteTerminalStatusLabel: nil,
+                windowW: 1440,
+                windowH: 900,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                onRequestSessionImage: nil
+            )
+            XCTAssertTrue(scene.slotRectsPt.isEmpty)
+            XCTAssertEqual(scene.activeArtifactRectPt, .zero)
+            XCTAssertNil(scene.chatTrackXPt)
+            XCTAssertGreaterThan(scene.chatColumnRectPt.minX, CGFloat(scene.sidebarWidthPt) + 40)
+        }
+
         state.toggleCompanionSlot(.surface)
         XCTAssertEqual(state.companionSlots, [.surface])
         // Last slot can be toggled closed back to open canvas

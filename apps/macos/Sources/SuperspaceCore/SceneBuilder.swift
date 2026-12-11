@@ -188,7 +188,9 @@ public enum SceneBuilder {
         ctx.activeLayer = .nativeArtifact
         var drawOrder: [Int] = []
         for i in 0..<displayCount where i != displayFSIdx { drawOrder.append(i) }
-        drawOrder.append(displayFSIdx)
+        if displayFSIdx < displayCount {
+            drawOrder.append(displayFSIdx)
+        }
 
         for idx in drawOrder {
             let kind = displaySlots[idx]
@@ -376,7 +378,7 @@ public enum SceneBuilder {
                 ))
             }
         }
-        if splitChatAlpha > 0.25 {
+        if displayCount > 0 && companionPresence > 0.25 && splitChatAlpha > 0.25 {
             let chatTrackX = Float(chatRect.maxX) + 1.5
             let isDragging = (state.activeResizeDivider == "chat")
             let focus = Float(max(0.0, min(1.0, state.chatHandleFocusSpring.position)))
