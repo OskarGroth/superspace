@@ -21,6 +21,7 @@ public enum PaletteAction: Equatable {
     case openSettings
     case toggleVoice
     case retryOutbox
+    case loadChatStressTest
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -361,6 +362,15 @@ public final class CommandPaletteController {
                 .toggleHud,
                 "hud fps performance telemetry metal gpu debug",
                 55
+            ),
+            (
+                "cmd:stress-chat-200",
+                "Load Chat Stress Test (200 Turns)",
+                "Synthetic 200-turn thread · inline pills, 56-line code blocks, tools & images",
+                nil,
+                .loadChatStressTest,
+                "stress test chat benchmark 200 turns scroll virtualizer inline",
+                64
             ),
             (
                 "cmd:open-settings",

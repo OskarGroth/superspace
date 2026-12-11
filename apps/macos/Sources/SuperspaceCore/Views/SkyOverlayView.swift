@@ -199,6 +199,13 @@ public enum SkyOverlayView {
             let dotGap: Float = 6
             let hostGroupW = dotSize + dotGap + hostTextW
 
+            let showPairChip = state.needsPairing || (!state.connected && !state.demoMode)
+            let pairChipLabel = "Pair"
+            let pairChipGap: Float = 8
+            let pairChipW: Float = showPairChip
+                ? Float(atlas.measureWidth(text: pairChipLabel, role: .semibold, sizePt: 10.5)) + 16
+                : 0
+
             let avatarGap: Float = 12
             let avatarSize: Float = 26
 
@@ -207,7 +214,11 @@ public enum SkyOverlayView {
                 totalW += w
                 if idx + 1 < controlWidths.count { totalW += controlGap }
             }
-            totalW += dividerGapLeft + dividerW + dividerGapRight + hostGroupW + avatarGap + avatarSize
+            totalW += dividerGapLeft + dividerW + dividerGapRight + hostGroupW
+            if showPairChip {
+                totalW += pairChipGap + pairChipW
+            }
+            totalW += avatarGap + avatarSize
 
             let barX = max(12, windowW - totalW - 16)
 
@@ -262,7 +273,7 @@ public enum SkyOverlayView {
             )
             px += dividerW + dividerGapRight
 
-            // Live status dot + clean short host display name (clicking opens Settings)
+            // Live status dot + clean short host display name (clicking opens Host URL + Pairing sheet)
             let hostHitRect = CGRect(x: CGFloat(px - 4), y: CGFloat(controlY), width: CGFloat(hostGroupW + 8), height: CGFloat(controlH))
             let hostDotCol = state.connected ? pal.goodGreen : pal.warnAmber
             ctx.addSolidRect(
@@ -275,8 +286,43 @@ public enum SkyOverlayView {
                 role: .medium, sizePt: 11.5,
                 color: inactiveTextCol, opacity: 0.92
             )
-            ctx.hitRegions.append(HitRegion(rectPt: hostHitRect, action: .toggleSettings))
-            px += hostGroupW + avatarGap
+            ctx.hitRegions.append(HitRegion(rectPt: hostHitRect, action: .promptPairing))
+            px += hostGroupW
+
+            if showPairChip {
+                px += pairChipGap
+                let chipH: Float = 20
+                let chipY: Float = barY + (barH - chipH) * 0.5
+                let chipHitRect = CGRect(x: CGFloat(px), y: CGFloat(controlY), width: CGFloat(pairChipW), height: CGFloat(controlH))
+                let chipFill = mixColor(
+                    SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.22),
+                    SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.16),
+                    light
+                )
+                let chipBorder = SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.62)
+                let chipTextCol = mixColor(
+                    pal.warnAmber,
+                    SIMD4<Float>(0.58, 0.34, 0.04, 1.0),
+                    light
+                )
+                ctx.addSolidRect(
+                    x: px, y: chipY, w: pairChipW, h: chipH,
+                    radius: chipH * 0.5,
+                    fill: chipFill, border: chipBorder, borderWidth: 0.8,
+                    opacity: 0.98
+                )
+                let pairLW = Float(atlas.measureWidth(text: pairChipLabel, role: .semibold, sizePt: 10.5))
+                ctx.drawLine(
+                    pairChipLabel,
+                    x: px + (pairChipW - pairLW) * 0.5, y: chipY + 3.5,
+                    role: .semibold, sizePt: 10.5,
+                    color: chipTextCol, opacity: 0.98
+                )
+                ctx.hitRegions.append(HitRegion(rectPt: chipHitRect, action: .promptPairing))
+                px += pairChipW
+            }
+
+            px += avatarGap
 
             // Circular User / Settings avatar button (`26×26` subtle frosted circle + crisp 2-shape person silhouette)
             let avatarRect = CGRect(x: CGFloat(px), y: CGFloat(barY), width: CGFloat(avatarSize), height: CGFloat(avatarSize))

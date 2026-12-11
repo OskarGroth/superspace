@@ -217,9 +217,15 @@ public struct PersistedOutboxEnvelope: Equatable, Sendable, Codable {
 ///   local pairing secrets; supports explicit 6-digit remote Tailscale pairing (`/api/pair/redeem`)
 ///   saved with `0600` permissions in `~/Library/Application Support/SuperspaceMetal/hosts.json`.
 public final class SuperspaceClient: @unchecked Sendable {
-    public let baseURL: URL
     public let stateDir: String?
     private weak var state: WorkspaceState?
+
+    /// Thread-safe accessor for the configured host URL (updatable at runtime via `switchHostAndPair`).
+    public var baseURL: URL {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _baseURL
+    }
 
     /// Thread-safe accessor for the configured host URL.
     public var currentHostURL: URL { baseURL }
@@ -232,6 +238,10 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private let outboxPersistQueue = DispatchQueue(label: "dev.superspace.outbox-persist", qos: .utility)
+    private var _baseURL: URL
+    private var _session: URLSession
+    private var _redirectDelegate: SameOriginRedirectDelegate
+    private var _sessionInvalidated: Bool = false
     private var _verifiedSecret: String?
     private var _streamedSessionId: String?
     private var _activeSessionId: String?
@@ -293,8 +303,43 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var sessionStreamTask: Task<Void, Never>?
     private var spacesTask: Task<Void, Never>?
 
-    private let session: URLSession
-    private let redirectDelegate: SameOriginRedirectDelegate
+    /// Thread-safe active `URLSession`, automatically recreated if previously invalidated by `stop()`.
+    private var session: URLSession {
+        ensureActiveSession()
+    }
+
+    @discardableResult
+    private func ensureActiveSession() -> URLSession {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if _sessionInvalidated {
+            let origin = Self.canonicalOrigin(for: _baseURL)
+            let (newSession, newDelegate) = Self.makeURLSession(allowedOrigin: origin)
+            _session = newSession
+            _redirectDelegate = newDelegate
+            _sessionInvalidated = false
+        }
+        return _session
+    }
+
+    private static func makeURLSession(allowedOrigin: String) -> (URLSession, SameOriginRedirectDelegate) {
+        let del = SameOriginRedirectDelegate(allowedOrigin: allowedOrigin)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 0
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieAcceptPolicy = .never
+        return (URLSession(configuration: cfg, delegate: del, delegateQueue: nil), del)
+    }
+
+    private static func canonicalOrigin(for url: URL) -> String {
+        let scheme = (url.scheme ?? "http").lowercased()
+        let host = (url.host ?? "localhost").lowercased()
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
 
     /// Strictly escapes `/`, `:`, `?`, `#`, `%`, `&` when embedding sessionIds or requestIds in URL paths,
     /// and rejects empty or dot-segment traversal strings (`.` / `..`).
@@ -307,7 +352,77 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private static func isRealTailnetHost(_ host: String) -> Bool {
         let h = host.lowercased()
-        return h.count > 7 && h.hasSuffix(".ts.net") && !h.hasSuffix("..ts.net")
+        guard h.count > 7, h.hasSuffix(".ts.net"), !h.hasSuffix("..ts.net"), !h.hasPrefix(".") else {
+            return false
+        }
+        let labels = h.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 3 else { return false }
+        for label in labels {
+            guard !label.isEmpty, !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
+            guard label.unicodeScalars.allSatisfy({
+                ($0.value >= 97 && $0.value <= 122) || // a-z
+                ($0.value >= 48 && $0.value <= 57) ||  // 0-9
+                $0.value == 45                         // -
+            }) else { return false }
+        }
+        return true
+    }
+
+    /// Normalizes a user-supplied host URL (auto-prepending `https://` for `*.ts.net` and `http://` for
+    /// `localhost` / `127.0.0.1` when the scheme is omitted) and strictly enforces AGENTS.md origin policy:
+    /// ONLY `http://localhost:*`, `http://127.0.0.1:*`, or `https://<label>.ts.net`.
+    public static func normalizeAndValidateHostURL(_ raw: String) -> URL? {
+        validateHostURLWithError(raw).url
+    }
+
+    private static func validateHostURLWithError(_ raw: String) -> (url: URL?, error: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (nil, "Enter a host URL")
+        }
+
+        let candidate: String
+        if trimmed.contains("://") {
+            candidate = trimmed
+        } else {
+            // Strip any path, query, or fragment to inspect the bare host[:port]
+            let authority = trimmed.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first.map(String.init) ?? trimmed
+            let hostOnly = authority.split(separator: ":", maxSplits: 1).first.map(String.init)?.lowercased() ?? ""
+            if hostOnly == "localhost" || hostOnly == "127.0.0.1" {
+                candidate = "http://\(trimmed)"
+            } else if isRealTailnetHost(hostOnly) {
+                candidate = "https://\(trimmed)"
+            } else {
+                return (nil, "Only localhost, 127.0.0.1, or Tailscale (*.ts.net) hosts are allowed")
+            }
+        }
+
+        guard let comps = URLComponents(string: candidate),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(),
+              !host.isEmpty else {
+            return (nil, "Invalid host URL")
+        }
+        guard comps.user == nil && comps.password == nil else {
+            return (nil, "Host URL must not contain credentials")
+        }
+        if scheme == "http" && isRealTailnetHost(host) {
+            return (nil, "Tailscale (*.ts.net) hosts must use https://")
+        }
+        let isLocal = scheme == "http" && (host == "localhost" || host == "127.0.0.1")
+        let isTailnet = scheme == "https" && isRealTailnetHost(host)
+        guard isLocal || isTailnet else {
+            return (nil, "Only http://localhost, http://127.0.0.1, or https://*.ts.net hosts are allowed")
+        }
+
+        var originComps = URLComponents()
+        originComps.scheme = scheme
+        originComps.host = host
+        originComps.port = comps.port
+        guard let normalized = originComps.url else {
+            return (nil, "Invalid host URL")
+        }
+        return (normalized, nil)
     }
 
     public init(baseURL: URL, stateDir: String?, state: WorkspaceState) throws {
@@ -322,7 +437,12 @@ public final class SuperspaceClient: @unchecked Sendable {
             ])
         }
 
-        self.baseURL = baseURL
+        let origin = Self.canonicalOrigin(for: baseURL)
+        let (initialSession, initialDelegate) = Self.makeURLSession(allowedOrigin: origin)
+
+        self._baseURL = baseURL
+        self._session = initialSession
+        self._redirectDelegate = initialDelegate
         self.stateDir = stateDir
         self.state = state
         self._allowDemoFallback = Self.cliRequestsDemoMode()
@@ -331,34 +451,20 @@ public final class SuperspaceClient: @unchecked Sendable {
             self._firstSessionId = state.sessions.first?.id
         }
 
-        let origin = baseURL.port != nil ? "\(scheme)://\(host):\(baseURL.port!)" : "\(scheme)://\(host)"
         if !self._allowDemoFallback {
             let loaded = Self.loadPersistedOutboxEnvelope(from: Self.outboxStoreURL(forOrigin: origin))
             self.outboxBySession = loaded.outboxBySession
             self.confirmedServerEntryIdsBySession = loaded.confirmedEntryIdsBySession
         }
-        let del = SameOriginRedirectDelegate(allowedOrigin: origin)
-        self.redirectDelegate = del
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = 0
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpCookieAcceptPolicy = .never
-        self.session = URLSession(configuration: cfg, delegate: del, delegateQueue: nil)
     }
 
     public var originString: String {
-        let scheme = (baseURL.scheme ?? "http").lowercased()
-        let host = (baseURL.host ?? "localhost").lowercased()
-        if let port = baseURL.port {
-            return "\(scheme)://\(host):\(port)"
-        }
-        return "\(scheme)://\(host)"
+        Self.canonicalOrigin(for: baseURL)
     }
 
     public var isTailnetHost: Bool {
-        guard let host = baseURL.host, let scheme = baseURL.scheme?.lowercased() else { return false }
+        let current = baseURL
+        guard let host = current.host, let scheme = current.scheme?.lowercased() else { return false }
         return scheme == "https" && Self.isRealTailnetHost(host)
     }
 
@@ -368,6 +474,11 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     public func start(initialPairCode: String? = nil) {
+        _ = ensureActiveSession()
+        startStreams(initialPairCode: initialPairCode, skipInitialVerify: false)
+    }
+
+    private func startStreams(initialPairCode: String?, skipInitialVerify: Bool) {
         stateLock.lock()
         let prevEvents = eventsTask
         let prevSpaces = spacesTask
@@ -381,7 +492,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             guard let self else { return }
             if let code = initialPairCode, !code.isEmpty {
                 _ = await self.pairWithCode(code)
-            } else {
+            } else if !skipInitialVerify {
                 await self.verifyPairingSecret()
             }
             async let opts: () = self.performFetchStartOptions()
@@ -396,64 +507,347 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     public func stop() {
+        let oldSession: URLSession
+        let prevEvents: Task<Void, Never>?
+        let prevSession: Task<Void, Never>?
+        let prevSpaces: Task<Void, Never>?
         stateLock.lock()
         sessionSelectionGen &+= 1
-        let prevEvents = eventsTask
-        let prevSession = sessionStreamTask
-        let prevSpaces = spacesTask
+        prevEvents = eventsTask
+        prevSession = sessionStreamTask
+        prevSpaces = spacesTask
         eventsTask = nil
         sessionStreamTask = nil
         spacesTask = nil
+        oldSession = _session
+        _sessionInvalidated = true
         stateLock.unlock()
         prevEvents?.cancel()
         prevSession?.cancel()
         prevSpaces?.cancel()
-        session.invalidateAndCancel()
+        oldSession.invalidateAndCancel()
     }
 
-    /// Exchanges a 6-digit pairing code with `POST /api/pair/redeem` and stores the returned
-    /// key with `0600` permissions keyed strictly by `originString`.
-    @discardableResult
-    public func pairWithCode(_ rawCode: String) async -> (ok: Bool, message: String) {
-        let digits = rawCode.filter(\.isNumber)
-        guard digits.count == 6 else {
-            return (false, "Enter a 6-digit pairing code")
+    /// Switches to a new validated host origin at runtime, cancelling prior streams, recreating the
+    /// same-origin `URLSession`, persisting `SuperspaceMetal/target.json` (`0600`), and clearing stale UI state.
+    private func switchBaseURL(to newURL: URL) {
+        let newOrigin = Self.canonicalOrigin(for: newURL)
+        let (newSession, newDelegate) = Self.makeURLSession(allowedOrigin: newOrigin)
+
+        let oldSession: URLSession
+        let prevEvents: Task<Void, Never>?
+        let prevSession: Task<Void, Never>?
+        let prevSpaces: Task<Void, Never>?
+        let allowDemo: Bool
+
+        stateLock.lock()
+        sessionSelectionGen &+= 1
+        prevEvents = eventsTask
+        prevSession = sessionStreamTask
+        prevSpaces = spacesTask
+        eventsTask = nil
+        sessionStreamTask = nil
+        spacesTask = nil
+        oldSession = _session
+        _baseURL = newURL
+        _session = newSession
+        _redirectDelegate = newDelegate
+        _sessionInvalidated = false
+        _verifiedSecret = nil
+        _streamedSessionId = nil
+        _activeSessionId = nil
+        _firstSessionId = nil
+        _endedRequestIds.removeAll()
+        allowDemo = _allowDemoFallback
+        stateLock.unlock()
+
+        prevEvents?.cancel()
+        prevSession?.cancel()
+        prevSpaces?.cancel()
+        oldSession.invalidateAndCancel()
+
+        if !allowDemo {
+            let loaded = Self.loadPersistedOutboxEnvelope(from: Self.outboxStoreURL(forOrigin: newOrigin))
+            stateLock.lock()
+            if Self.canonicalOrigin(for: _baseURL) == newOrigin {
+                outboxBySession = loaded.outboxBySession
+                confirmedServerEntryIdsBySession = loaded.confirmedEntryIdsBySession
+            }
+            stateLock.unlock()
+        } else {
+            stateLock.lock()
+            outboxBySession = [:]
+            confirmedServerEntryIdsBySession = [:]
+            stateLock.unlock()
         }
-        guard let url = URL(string: "/api/pair/redeem", relativeTo: baseURL) else {
+
+        Self.saveMetalTargetURL(newOrigin)
+
+        let updateMain = { [weak self] in
+            guard let self, let s = self.state else { return }
+            s.hostURL = newURL
+            s.connected = false
+            s.paired = false
+            s.needsPairing = false
+            s.sessions = []
+            s.activeSessionId = nil
+            s.activeSessionCwd = nil
+            s.currentStreamId = nil
+            s.earlierCursor = nil
+            s.loadingEarlier = false
+            s.entries = []
+            s.toolOutputsById = [:]
+            s.expandedToolIds = []
+            s.livePartialText = nil
+            s.livePhase = "idle"
+            s.livePendingCount = 0
+            s.activeToolNames = []
+            s.pendingRequests = []
+            s.questionDraftAnswers = [:]
+            s.activePermissionMode = "default"
+            s.sessionChanges = nil
+            s.selectedDiffFilePath = nil
+            s.spaceArtifacts = []
+            s.selectedArtifactId = nil
+            s.previewStatus = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
+            s.startOptions = StartOptionsModel(folders: [], backends: [])
+            s.inlineVisualHTML = nil
+            s.scrollSpring.snap(to: 0)
+            s.threadScrollY = 0
+            s.diffScrollSpring.snap(to: 0)
+            s.diffScrollY = 0
+            let portPart = newURL.port.map { ":\($0)" } ?? ""
+            s.statusLabel = "Connecting · \(newURL.host ?? "localhost")\(portPart)"
+            s.markDirty()
+            self.onAttentionChanged?()
+        }
+        if Thread.isMainThread {
+            updateMain()
+        } else {
+            DispatchQueue.main.async(execute: updateMain)
+        }
+    }
+
+    private enum ParsedSecretCredential {
+        case empty
+        case directKey(String)
+        case pairToken(String)
+        case sixDigitCode(String)
+        case invalid
+    }
+
+    private static let pairTokenRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[#?&])pair-code=([0-9a-fA-F]{32})(?:$|[^0-9a-fA-F])"#,
+        options: []
+    )
+    private static let directKeyParamRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[#?&])pair=([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])"#,
+        options: []
+    )
+
+    private static func isASCIIHexString(_ s: String) -> Bool {
+        guard !s.isEmpty else { return false }
+        return s.unicodeScalars.allSatisfy { v in
+            (v.value >= 48 && v.value <= 57) ||
+            (v.value >= 65 && v.value <= 70) ||
+            (v.value >= 97 && v.value <= 102)
+        }
+    }
+
+    private static func extractRegexGroup(_ regex: NSRegularExpression?, in text: String) -> String? {
+        guard let regex else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              match.numberOfRanges > 1,
+              let swiftRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[swiftRange]).lowercased()
+    }
+
+    private static func parseSecretCredential(_ raw: String) -> ParsedSecretCredential {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+
+        if let token = extractRegexGroup(pairTokenRegex, in: trimmed) {
+            return .pairToken(token)
+        }
+        if let key = extractRegexGroup(directKeyParamRegex, in: trimmed) {
+            return .directKey(key)
+        }
+        if trimmed.count == 64 && isASCIIHexString(trimmed) {
+            return .directKey(trimmed.lowercased())
+        }
+        if trimmed.count == 32 && isASCIIHexString(trimmed) {
+            return .pairToken(trimmed.lowercased())
+        }
+        let digits = trimmed.filter { $0.isASCII && $0.isNumber }
+        if digits.count == 6 {
+            return .sixDigitCode(digits)
+        }
+        return .invalid
+    }
+
+    /// Switches host (if changed) and verifies or pairs with a 6-digit code, `#pair-code=<32hex>` token,
+    /// or 64-hex direct install key. Enforces AGENTS.md localhost / `https://*.ts.net` origin policy and
+    /// persists `SuperspaceMetal/target.json` + `hosts.json` with `0600` permissions.
+    @discardableResult
+    public func switchHostAndPair(hostURLString: String, secretInput: String) async -> (ok: Bool, message: String) {
+        let trimmedHostInput = hostURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecret = secretInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // If hostURLString was omitted, try extracting origin from a pasted `#pair-code=` link, else current host.
+        let effectiveHostRaw: String
+        if !trimmedHostInput.isEmpty {
+            effectiveHostRaw = trimmedHostInput
+        } else if trimmedSecret.contains("://"),
+                  let pastedURL = URL(string: trimmedSecret),
+                  let scheme = pastedURL.scheme,
+                  let host = pastedURL.host, !host.isEmpty {
+            effectiveHostRaw = pastedURL.port != nil ? "\(scheme)://\(host):\(pastedURL.port!)" : "\(scheme)://\(host)"
+        } else {
+            effectiveHostRaw = originString
+        }
+
+        let validated = Self.validateHostURLWithError(effectiveHostRaw)
+        guard let targetURL = validated.url else {
+            return (false, validated.error ?? "Invalid host URL")
+        }
+
+        let targetOrigin = Self.canonicalOrigin(for: targetURL)
+        let hostDisplay = targetURL.host ?? "host"
+        let hostChanged = (targetOrigin != originString)
+        if hostChanged {
+            switchBaseURL(to: targetURL)
+        } else {
+            _ = ensureActiveSession()
+        }
+
+        let credential = Self.parseSecretCredential(trimmedSecret)
+        switch credential {
+        case .empty:
+            await verifyPairingSecret()
+            if verifiedSecret != nil {
+                startStreams(initialPairCode: nil, skipInitialVerify: true)
+                async let sp: () = fetchSpaceSnapshot()
+                async let op: () = performFetchStartOptions()
+                async let pr: () = performFetchPreviews()
+                _ = await (sp, op, pr)
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.paired = true
+                    s.needsPairing = false
+                    s.composerStatusNote = "Connected to \(hostDisplay)"
+                    s.composerStatusExpiry = s.elapsedTime + 3.5
+                    s.markDirty()
+                }
+                return (true, "Connected to \(hostDisplay)")
+            }
+
+            // Probe host reachability so we report either pairing-required vs unreachable clearly.
+            let reachable = await probeHostReachable(baseURL: targetURL)
+            if hostChanged {
+                startStreams(initialPairCode: nil, skipInitialVerify: true)
+            }
+            if reachable {
+                markNeedsPairing()
+                return (false, "Host requires a 6-digit pairing code")
+            }
+            return (false, "Host unreachable")
+
+        case .directKey(let key):
+            let outcome = await proveSecretOutcome(key)
+            switch outcome {
+            case .matched:
+                return await completePairingSuccess(key: key, targetOrigin: targetOrigin, hostDisplay: hostDisplay)
+            case .mismatched:
+                return (false, "Install key did not match \(hostDisplay)")
+            case .unreachable:
+                return (false, "Host unreachable")
+            }
+
+        case .pairToken(let token):
+            return await redeemPairingPayload(["token": token], targetURL: targetURL, targetOrigin: targetOrigin, hostDisplay: hostDisplay)
+
+        case .sixDigitCode(let digits):
+            return await redeemPairingPayload(["code": digits], targetURL: targetURL, targetOrigin: targetOrigin, hostDisplay: hostDisplay)
+
+        case .invalid:
+            return (false, "Enter a 6-digit code, #pair-code link, or 64-hex key")
+        }
+    }
+
+    private func probeHostReachable(baseURL targetURL: URL) async -> Bool {
+        guard let url = URL(string: "/api/health", relativeTo: targetURL) else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        do {
+            let (_, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            return status > 0
+        } catch {
+            return false
+        }
+    }
+
+    private func redeemPairingPayload(
+        _ payload: [String: Any],
+        targetURL: URL,
+        targetOrigin: String,
+        hostDisplay: String
+    ) async -> (ok: Bool, message: String) {
+        guard let url = URL(string: "/api/pair/redeem", relativeTo: targetURL) else {
             return (false, "Invalid host URL")
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(originString, forHTTPHeaderField: "Origin")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["code": digits])
+        req.setValue(targetOrigin, forHTTPHeaderField: "Origin")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         do {
             let (data, resp) = try await session.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             if (200..<300).contains(status), let key = obj?["key"] as? String, !key.isEmpty {
-                self.verifiedSecret = key
-                self.saveStoredKey(key, forOrigin: originString)
-                DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state else { return }
-                    s.paired = true
-                    s.needsPairing = false
-                    s.composerStatusNote = "Paired with \(self?.baseURL.host ?? "host")"
-                    s.composerStatusExpiry = s.elapsedTime + 3.5
-                    s.markDirty()
-                }
-                async let sp: () = fetchSpaceSnapshot()
-                async let op: () = performFetchStartOptions()
-                async let pr: () = performFetchPreviews()
-                _ = await (sp, op, pr)
-                return (true, "Paired")
+                return await completePairingSuccess(key: key, targetOrigin: targetOrigin, hostDisplay: hostDisplay)
             }
             let err = obj?["error"] as? String ?? "HTTP \(status)"
             return (false, err)
         } catch {
             return (false, "Host unreachable")
         }
+    }
+
+    private func completePairingSuccess(
+        key: String,
+        targetOrigin: String,
+        hostDisplay: String
+    ) async -> (ok: Bool, message: String) {
+        self.verifiedSecret = key
+        self.saveStoredKey(key, forOrigin: targetOrigin)
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self?.state else { return }
+            s.paired = true
+            s.needsPairing = false
+            s.composerStatusNote = "Paired with \(hostDisplay)"
+            s.composerStatusExpiry = s.elapsedTime + 3.5
+            s.markDirty()
+        }
+        // Restart SSE streams with the newly verified pairing key and refresh initial snapshots.
+        self.startStreams(initialPairCode: nil, skipInitialVerify: true)
+        async let sp: () = fetchSpaceSnapshot()
+        async let op: () = performFetchStartOptions()
+        async let pr: () = performFetchPreviews()
+        _ = await (sp, op, pr)
+        return (true, "Paired with \(hostDisplay)")
+    }
+
+    /// Exchanges a 6-digit pairing code (or `#pair-code=` token / 64-hex key) against the current host
+    /// and stores the verified key with `0600` permissions keyed strictly by `originString`.
+    @discardableResult
+    public func pairWithCode(_ rawCode: String) async -> (ok: Bool, message: String) {
+        await switchHostAndPair(hostURLString: baseURL.absoluteString, secretInput: rawCode)
     }
 
     private func currentSelectionGeneration() -> UInt64 {
@@ -898,11 +1292,12 @@ public final class SuperspaceClient: @unchecked Sendable {
         if verifiedSecret == nil {
             await verifyPairingSecret()
         }
+        let currentBase = baseURL
         guard let encodedSid = Self.encodePathSegment(sessionId),
-              let url = URL(string: "/api/sessions/\(encodedSid)/images/\(imageKey)", relativeTo: baseURL),
-              url.scheme?.lowercased() == baseURL.scheme?.lowercased(),
-              url.host?.lowercased() == baseURL.host?.lowercased(),
-              url.port == baseURL.port else {
+              let url = URL(string: "/api/sessions/\(encodedSid)/images/\(imageKey)", relativeTo: currentBase),
+              url.scheme?.lowercased() == currentBase.scheme?.lowercased(),
+              url.host?.lowercased() == currentBase.host?.lowercased(),
+              url.port == currentBase.port else {
             return nil
         }
 
@@ -1655,6 +2050,12 @@ public final class SuperspaceClient: @unchecked Sendable {
             .appendingPathComponent("hosts.json")
     }
 
+    private static var metalTargetStoreURL: URL {
+        appSupportBaseURL
+            .appendingPathComponent("SuperspaceMetal", isDirectory: true)
+            .appendingPathComponent("target.json")
+    }
+
     private static func originHash(for origin: String) -> String {
         let digest = SHA256.hash(data: Data(origin.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -1811,7 +2212,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         guard !_allowDemoFallback else { return }
         let fallbackSnapshot = outboxBySession
         let fallbackConfirmed = confirmedServerEntryIdsBySession
-        let url = Self.outboxStoreURL(forOrigin: originString)
+        let url = Self.outboxStoreURL(forOrigin: Self.canonicalOrigin(for: _baseURL))
         outboxPersistQueue.async { [weak self] in
             let snapshot: [String: [OutboxMessage]]
             let confirmed: [String: Set<String>]
@@ -1879,39 +2280,94 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    /// Reads the saved desktop target URL from `Application Support/Superspace/desktop-target.json` if present.
-    public static func readSavedDesktopTargetURL() -> String? {
-        let url = appSupportBaseURL
-            .appendingPathComponent("Superspace", isDirectory: true)
-            .appendingPathComponent("desktop-target.json")
-        guard let data = try? Data(contentsOf: url),
+    /// Atomically persists SuperspaceMetal's own chosen host URL to
+    /// `~/Library/Application Support/SuperspaceMetal/target.json` (`0600`), never mutating `Superspace/desktop-target.json`.
+    private static func saveMetalTargetURL(_ origin: String) {
+        let fm = FileManager.default
+        let url = metalTargetStoreURL
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
+        guard let out = try? JSONSerialization.data(
+            withJSONObject: ["url": origin],
+            options: [.prettyPrinted, .sortedKeys]
+        ) else { return }
+
+        let tmpPath = dir.appendingPathComponent(".target.\(UUID().uuidString).tmp").path
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let wroteAll: Bool = out.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return false }
+            var total = 0
+            while total < out.count {
+                let n = Darwin.write(fd, base.advanced(by: total), out.count - total)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                total += n
+            }
+            return true
+        }
+        let synced = wroteAll && (Darwin.fsync(fd) == 0)
+        let closed = (Darwin.close(fd) == 0)
+        if synced && closed {
+            if Darwin.rename(tmpPath, url.path) != 0 {
+                Darwin.unlink(tmpPath)
+            }
+        } else {
+            Darwin.unlink(tmpPath)
+        }
+    }
+
+    private static func readValidatedTargetURL(from fileURL: URL) -> String? {
+        guard let data = try? Data(contentsOf: fileURL),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let urlStr = obj["url"] as? String,
-              let u = URL(string: urlStr),
-              let host = u.host?.lowercased(),
-              let scheme = u.scheme?.lowercased() else { return nil }
-        let ok = (scheme == "http" && (host == "localhost" || host == "127.0.0.1")) ||
-                 (scheme == "https" && Self.isRealTailnetHost(host))
-        return ok ? urlStr : nil
+              let normalized = normalizeAndValidateHostURL(urlStr) else { return nil }
+        return canonicalOrigin(for: normalized)
+    }
+
+    /// Reads SuperspaceMetal's own saved host target (`Application Support/SuperspaceMetal/target.json`) first,
+    /// then falls back read-only to `Application Support/Superspace/desktop-target.json` if present.
+    public static func readSavedDesktopTargetURL() -> String? {
+        if let metalTarget = readValidatedTargetURL(from: metalTargetStoreURL) {
+            return metalTarget
+        }
+        let legacyURL = appSupportBaseURL
+            .appendingPathComponent("Superspace", isDirectory: true)
+            .appendingPathComponent("desktop-target.json")
+        return readValidatedTargetURL(from: legacyURL)
     }
 
     private func verifyPairingSecret() async {
+        let currentBase = baseURL
+        let currentOrigin = Self.canonicalOrigin(for: currentBase)
+        let currentIsTailnet: Bool = {
+            guard let host = currentBase.host, let scheme = currentBase.scheme?.lowercased() else { return false }
+            return scheme == "https" && Self.isRealTailnetHost(host)
+        }()
+
         // 1. Check per-origin stored key from explicit pairing (`hosts.json`)
-        if let stored = loadStoredKey(forOrigin: originString) {
+        if let stored = loadStoredKey(forOrigin: currentOrigin) {
             if await proveSecretMatchesHost(stored) {
-                verifiedSecret = stored
-                DispatchQueue.main.async { [weak self] in
-                    self?.state?.paired = true
-                    self?.state?.needsPairing = false
-                    self?.state?.markDirty()
+                if originString == currentOrigin {
+                    verifiedSecret = stored
+                    DispatchQueue.main.async { [weak self] in
+                        self?.state?.paired = true
+                        self?.state?.needsPairing = false
+                        self?.state?.markDirty()
+                    }
                 }
                 return
             }
         }
 
         // 2. For local loopback hosts, verify Superspace's local 0600 secret via HMAC-SHA256 challenge-response
-        if !isTailnetHost {
-            let port = baseURL.port ?? 4317
+        if !currentIsTailnet {
+            let port = currentBase.port ?? 4317
             let candidateDir: String
             if let explicit = stateDir, !explicit.isEmpty {
                 candidateDir = explicit
@@ -1927,20 +2383,29 @@ public final class SuperspaceClient: @unchecked Sendable {
             if let rawSecret = try? String(contentsOfFile: secretPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                rawSecret.count == 64,
                await proveSecretMatchesHost(rawSecret) {
-                verifiedSecret = rawSecret
-                DispatchQueue.main.async { [weak self] in
-                    self?.state?.paired = true
-                    self?.state?.needsPairing = false
-                    self?.state?.markDirty()
+                if originString == currentOrigin {
+                    verifiedSecret = rawSecret
+                    DispatchQueue.main.async { [weak self] in
+                        self?.state?.paired = true
+                        self?.state?.needsPairing = false
+                        self?.state?.markDirty()
+                    }
                 }
                 return
             }
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.state?.needsPairing = true
-                self?.state?.markDirty()
+                guard let self, self.originString == currentOrigin else { return }
+                self.state?.needsPairing = true
+                self.state?.markDirty()
             }
         }
+    }
+
+    private enum ProofOutcome {
+        case matched
+        case mismatched
+        case unreachable
     }
 
     private static func decodeHexBytes(_ hex: String) -> [UInt8]? {
@@ -1965,29 +2430,34 @@ public final class SuperspaceClient: @unchecked Sendable {
         return out
     }
 
-    private func proveSecretMatchesHost(_ candidateSecret: String) async -> Bool {
+    private func proveSecretOutcome(_ candidateSecret: String) async -> ProofOutcome {
         var nonceBytes = [UInt8](repeating: 0, count: 16)
         guard SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes) == errSecSuccess else {
-            return false
+            return .mismatched
         }
         let nonce = nonceBytes.map { String(format: "%02x", $0) }.joined()
-        guard let url = URL(string: "/api/pair/prove?nonce=\(nonce)", relativeTo: baseURL) else { return false }
+        guard let url = URL(string: "/api/pair/prove?nonce=\(nonce)", relativeTo: baseURL) else { return .unreachable }
         do {
             let (data, resp) = try await session.data(from: url)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let proof = obj["proof"] as? String,
                   let proofBytes = Self.decodeHexBytes(proof),
-                  proofBytes.count == 32 else { return false }
+                  proofBytes.count == 32 else { return .mismatched }
             let key = SymmetricKey(data: Data(candidateSecret.utf8))
-            return HMAC<SHA256>.isValidAuthenticationCode(
+            let valid = HMAC<SHA256>.isValidAuthenticationCode(
                 proofBytes,
                 authenticating: Data("superspace-host-proof:\(nonce)".utf8),
                 using: key
             )
+            return valid ? .matched : .mismatched
         } catch {
-            return false
+            return .unreachable
         }
+    }
+
+    private func proveSecretMatchesHost(_ candidateSecret: String) async -> Bool {
+        await proveSecretOutcome(candidateSecret) == .matched
     }
 
     private func applyAuthHeaders(to req: inout URLRequest) {
@@ -2287,7 +2757,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     private func runEventsStreamLoop() async {
         var failCount = 0
         while !Task.isCancelled {
-            guard let url = URL(string: "/api/events", relativeTo: baseURL) else { return }
+            let currentBase = baseURL
+            let currentOrigin = Self.canonicalOrigin(for: currentBase)
+            guard let url = URL(string: "/api/events", relativeTo: currentBase) else { return }
             var req = URLRequest(url: url)
             req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
@@ -2295,11 +2767,12 @@ public final class SuperspaceClient: @unchecked Sendable {
 
             do {
                 let (bytes, resp) = try await session.bytes(for: req)
+                if Task.isCancelled || originString != currentOrigin { break }
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if status == 401 {
                     let allowDemo = self.allowDemoFallback
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, let s = self.state else { return }
+                        guard let self, self.originString == currentOrigin, let s = self.state else { return }
                         s.connected = false
                         s.needsPairing = true
                         s.statusLabel = "Pairing required (⌘P)"
@@ -2318,11 +2791,11 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
                 failCount = 0
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, let s = self.state else { return }
+                    guard let self, self.originString == currentOrigin, let s = self.state else { return }
                     s.connected = true
                     s.needsPairing = false
-                    let portPart = self.baseURL.port.map { ":\($0)" } ?? ""
-                    s.statusLabel = "Live · \(self.baseURL.host ?? "localhost")\(portPart)"
+                    let portPart = currentBase.port.map { ":\($0)" } ?? ""
+                    s.statusLabel = "Live · \(currentBase.host ?? "localhost")\(portPart)"
                     s.markDirty()
                 }
                 Task { [weak self] in
@@ -2331,14 +2804,16 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
 
                 try await consumeSSE(bytes: bytes) { [weak self] eventName, payload in
-                    self?.handleListEvent(name: eventName, payload: payload)
+                    guard let self, self.originString == currentOrigin else { return }
+                    self.handleListEvent(name: eventName, payload: payload)
                 }
             } catch {
+                if Task.isCancelled || originString != currentOrigin { break }
                 failCount += 1
                 let currentFails = failCount
                 let allowDemo = self.allowDemoFallback
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, let s = self.state else { return }
+                    guard let self, self.originString == currentOrigin, let s = self.state else { return }
                     s.connected = false
                     if allowDemo {
                         s.statusLabel = "Demo Mode (offline)"
@@ -2349,14 +2824,15 @@ public final class SuperspaceClient: @unchecked Sendable {
                             s.markDirty()
                         }
                     } else {
-                        let portPart = self.baseURL.port.map { ":\($0)" } ?? ""
-                        let hostDisplay = "\(self.baseURL.host ?? "localhost")\(portPart)"
+                        let portPart = currentBase.port.map { ":\($0)" } ?? ""
+                        let hostDisplay = "\(currentBase.host ?? "localhost")\(portPart)"
                         s.statusLabel = "Offline · \(hostDisplay)"
                         s.markDirty()
                     }
                 }
             }
 
+            if Task.isCancelled || originString != currentOrigin { break }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
     }

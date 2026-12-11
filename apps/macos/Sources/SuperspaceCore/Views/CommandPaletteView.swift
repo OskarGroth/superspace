@@ -209,7 +209,7 @@ public enum CommandPaletteView {
         ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
 
         let sheetW: Float = min(520, max(360, windowW - 80))
-        let sheetH: Float = 338
+        let sheetH: Float = 374
         let sheetX: Float = (windowW - sheetW) * 0.5
         let sheetY: Float = max(56, (windowH - sheetH) * 0.44)
         let sheetClip = SIMD4<Float>(sheetX * scale, sheetY * scale, sheetW * scale, sheetH * scale)
@@ -375,6 +375,7 @@ public enum CommandPaletteView {
             }
 
             let isFullscreen = state.expansionSpring.target > 0.5
+            let isStressActive = (state.activeSessionId == StressTestFixtures.sessionId)
             drawControlRow([
                 ("Surface", state.companionSlots.contains(.surface), false, .toggleSlot(.surface)),
                 ("Web Preview", state.companionSlots.contains(.web), false, .toggleSlot(.web)),
@@ -382,8 +383,11 @@ public enum CommandPaletteView {
             ])
             drawControlRow([
                 ("Voice Dictation (⌃⌘V)", state.voiceRecording, true, .toggleVoice),
-                ("Mode: \(permissionModeLabel(state.activePermissionMode))", false, false, .cyclePermissionMode),
-                ("120Hz HUD", state.showHud, false, .executePaletteItem(.toggleHud))
+                ("Mode: \(permissionModeLabel(state.activePermissionMode))", false, false, .cyclePermissionMode)
+            ])
+            drawControlRow([
+                ("120Hz HUD", state.showHud, false, .executePaletteItem(.toggleHud)),
+                ("Stress Test (200t)", isStressActive, false, .executePaletteItem(.loadChatStressTest))
             ])
 
             rowY += 4

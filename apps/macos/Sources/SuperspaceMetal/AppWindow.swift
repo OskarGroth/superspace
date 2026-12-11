@@ -491,6 +491,11 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         renderer.imageCache.remove(forKey: "pending/\(id)")
     }
 
+    func insertChatImageData(_ data: Data, sessionId: String, imageKey: String) {
+        renderer.imageCache.insertImageData(data, forKey: "\(sessionId)/\(imageKey)", maxDimension: 1024)
+        state.markDirty()
+    }
+
     func makeWorkspaceFirstResponder() {
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
@@ -1510,7 +1515,12 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             state.markDirty()
         case .submitNewSession:
             submitNewSessionSheet()
+        case .focusPairHostURL:
+            state.pairHostSheet.focusedField = .hostURL
+            window?.makeFirstResponder(self)
+            state.markDirty()
         case .focusPairCode:
+            state.pairHostSheet.focusedField = .code
             window?.makeFirstResponder(self)
             state.markDirty()
         case .submitPairCode:
@@ -1560,27 +1570,28 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
 
     private func submitPairHostSheet() {
         guard !state.pairHostSheet.isSubmitting else { return }
-        guard state.pairHostSheet.isComplete else {
-            state.pairHostSheet.statusMessage = "Enter all 6 digits"
+        guard state.pairHostSheet.canSubmit else {
+            state.pairHostSheet.statusMessage = "Enter a valid host URL (localhost or *.ts.net) and 6-digit code / pair link"
             state.pairHostSheet.isError = true
             state.markDirty()
             return
         }
-        let code = state.pairHostSheet.codeDigits
+        let targetHost = state.pairHostSheet.hostURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = state.pairHostSheet.codeDigits
         state.pairHostSheet.isSubmitting = true
-        state.pairHostSheet.statusMessage = "Pairing…"
+        state.pairHostSheet.statusMessage = secret.isEmpty ? "Connecting…" : "Pairing…"
         state.pairHostSheet.isError = false
         state.markDirty()
 
         Task { [weak self] in
             guard let self else { return }
-            let result = await self.client.pairWithCode(code)
+            let result = await self.client.switchHostAndPair(hostURLString: targetHost, secretInput: secret)
             DispatchQueue.main.async {
                 self.state.pairHostSheet.isSubmitting = false
                 if result.ok {
-                    self.state.pairHostSheet.reset()
+                    self.state.pairHostSheet.reset(hostURL: self.state.hostURL.absoluteString)
                     self.controller.setFocus(.none)
-                    self.state.composerStatusNote = "Paired with \(self.state.hostURL.host ?? "host")"
+                    self.state.composerStatusNote = result.message
                     self.state.composerStatusExpiry = self.state.elapsedTime + 3.5
                 } else {
                     self.state.pairHostSheet.statusMessage = result.message
@@ -1630,7 +1641,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
                 }
                 if state.pairHostSheet.isOpen {
                     if !pasteStr.isEmpty {
-                        state.pairHostSheet.appendCharacter(pasteStr)
+                        state.pairHostSheet.handleInput(pasteStr)
                         state.markDirty()
                     }
                     return
@@ -1715,7 +1726,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             return
         }
 
-        // 0B. Active Floating Liquid Glass "Pair Host" 6-digit code sheet (`⌘P`)
+        // 0B. Active Floating Liquid Glass "Pair Host" sheet (`⌘P`: Host URL + 6-digit code / #pair-code link / 64-hex key)
         if state.pairHostSheet.isOpen {
             if event.keyCode == 53 { // Escape
                 controller.setFocus(.none)
@@ -1725,15 +1736,20 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
                 submitPairHostSheet()
                 return
             }
+            if event.keyCode == 48 { // Tab toggles Host URL <-> Code field
+                state.pairHostSheet.toggleFocusedField()
+                state.markDirty()
+                return
+            }
             if event.keyCode == 51 { // Backspace
-                state.pairHostSheet.backspace()
+                state.pairHostSheet.handleBackspace()
                 state.markDirty()
                 return
             }
             if !flags.contains(.command) && !flags.contains(.control),
                let typed = event.characters, !typed.isEmpty,
                typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                state.pairHostSheet.appendCharacter(typed)
+                state.pairHostSheet.handleInput(typed)
                 state.markDirty()
                 return
             }

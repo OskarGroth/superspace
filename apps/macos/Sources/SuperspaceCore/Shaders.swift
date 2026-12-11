@@ -826,7 +826,6 @@ fragment float4 uiSurfaceFragment(
         // Compactly supported smooth Gaussian-like kernel (exact 0 at dist >= 2.2 * spread)
         float window = 1.0 - smoothstep(1.35, 2.25, t);
         float shadowAlpha = exp(-t * t * 2.4) * window * in.fillColor.a * opacity;
-        shadowAlpha *= smoothstep(-1.5, 1.5, d);
         return float4(in.fillColor.rgb, shadowAlpha);
     }
 
@@ -916,7 +915,7 @@ fragment float4 uiSurfaceFragment(
         float edgeDist = clamp(-d / max(min(halfSize.x, halfSize.y), 1.0), 0.0, 1.0);
         float edgeLens = pow(1.0 - smoothstep(0.0, 0.26, edgeDist), 2.0);
         float2 normDir = in.localPos / max(length(in.localPos), 1e-4);
-        float2 refractOffset = normDir * edgeLens * 0.0085 * glassStrength;
+        float2 refractOffset = normDir * edgeLens * 0.0028 * glassStrength;
 
         // Sample true multi-pass Dual-Kawase blurred scene (`blurQuarter` from Quarter->Eighth->Sixteenth->Eighth->Quarter)
         // with gentle 5-tap micro-softening & subtle visionOS chromatic rim dispersion (zero ghosting!)

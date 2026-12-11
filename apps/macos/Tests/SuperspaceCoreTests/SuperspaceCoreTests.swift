@@ -1082,4 +1082,37 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(SuperspaceClient.writePersistedOutbox([:], to: outboxFile))
         XCTAssertFalse(FileManager.default.fileExists(atPath: outboxFile.path))
     }
+
+    func testPairHostSheetAutoFillsLinkAndRejectsPublicOrigins() {
+        var sheet = PairHostSheetState()
+        sheet.reset(hostURL: "http://localhost:4317")
+        let token = String(repeating: "a1", count: 16)
+        sheet.handleInput("https://studio-node.example.ts.net/#pair-code=\(token)")
+        XCTAssertEqual(sheet.hostURLText, "https://studio-node.example.ts.net")
+        XCTAssertEqual(sheet.parsedPairToken, token)
+        XCTAssertTrue(sheet.canSubmit)
+
+        XCTAssertNotNil(SuperspaceClient.normalizeAndValidateHostURL("studio-node.example.ts.net"))
+        XCTAssertNotNil(SuperspaceClient.normalizeAndValidateHostURL("localhost:4317"))
+        XCTAssertNil(SuperspaceClient.normalizeAndValidateHostURL("https://evil.example.com"))
+        XCTAssertNil(SuperspaceClient.normalizeAndValidateHostURL("http://studio-node.example.ts.net"))
+    }
+
+    func testStressTestFixturesGenerates200RichTurnsAndPNGChart() {
+        let payload = StressTestFixtures.makeHeavyChatThread(turnCount: 200)
+        XCTAssertEqual(payload.session.id, "stress-chat-200")
+        XCTAssertEqual(payload.entries.count, 650)
+        XCTAssertEqual(payload.toolOutputsById.count, 200)
+        // Valid PNG magic header
+        XCTAssertGreaterThan(payload.inlineImagePNG.count, 1000)
+        XCTAssertEqual(Array(payload.inlineImagePNG.prefix(8)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4399")!, demoMode: false)
+        let spy = MockWorkspaceHostDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+        controller.executePaletteCommand(.loadChatStressTest)
+        XCTAssertEqual(state.activeSessionId, "stress-chat-200")
+        XCTAssertEqual(state.entries.count, 650)
+        XCTAssertTrue(state.showHud)
+    }
 }

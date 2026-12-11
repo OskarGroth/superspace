@@ -642,7 +642,7 @@ public final class MetalRenderer {
                 let scaleX = CGFloat(blurQuarter.width) / CGFloat(max(1, pxW))
                 let scaleY = CGFloat(blurQuarter.height) / CGFloat(max(1, pxH))
                 for band in glassBandsPx {
-                    let pad = 32
+                    let pad = 40
                     let x = max(0, min(blurQuarter.width - 1, Int(floor(band.minX * scaleX)) - pad))
                     let y = max(0, min(blurQuarter.height - 1, Int(floor(band.minY * scaleY)) - pad))
                     let maxX = max(x + 1, min(blurQuarter.width, Int(ceil(band.maxX * scaleX)) + pad))
@@ -694,10 +694,12 @@ public final class MetalRenderer {
                 enc.endEncoding()
             }
 
-            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurQuarter, dst: blurEighth, offset: 1.6, padTexels: 14)
-            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurEighth, dst: blurSixteenth, offset: 2.0, padTexels: 6)
-            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurSixteenth, dst: blurEighth, offset: 2.0, padTexels: 8)
-            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurEighth, dst: blurQuarter, offset: 2.4, padTexels: 8)
+            // Strictly nested scissor padding (Pass 1A 160px -> 1B 176px -> 1C 192px -> 1D 80px -> 1E 24px)
+            // guarantees Kawase up-sampling NEVER reads stale Pass 0A Contours texels outside the written band!
+            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurQuarter, dst: blurEighth, offset: 1.6, padTexels: 22)
+            encodeScissoredKawase(pipeline: kawaseDownPipeline, src: blurEighth, dst: blurSixteenth, offset: 2.0, padTexels: 12)
+            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurSixteenth, dst: blurEighth, offset: 2.0, padTexels: 10)
+            encodeScissoredKawase(pipeline: kawaseUpPipeline, src: blurEighth, dst: blurQuarter, offset: 2.4, padTexels: 6)
             activeBlurTex = blurQuarter
         }
 

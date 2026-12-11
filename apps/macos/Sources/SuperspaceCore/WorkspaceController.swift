@@ -27,6 +27,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func handleModalSheetAction(_ action: ModalSheetHitAction)
     func makeWorkspaceFirstResponder()
     func chatViewportHeightPt() -> Float
+    func insertChatImageData(_ data: Data, sessionId: String, imageKey: String)
 }
 
 public extension WorkspaceHostDelegate {
@@ -38,6 +39,7 @@ public extension WorkspaceHostDelegate {
     func handleModalSheetAction(_ action: ModalSheetHitAction) {}
     func makeWorkspaceFirstResponder() {}
     func chatViewportHeightPt() -> Float { 0 }
+    func insertChatImageData(_ data: Data, sessionId: String, imageKey: String) {}
 }
 
 /// Single canonical action & focus coordinator for the Superspace native workspace.
@@ -283,7 +285,7 @@ public final class WorkspaceController {
 
     public func openPairHostSheet() {
         setFocus(.pairHostSheet)
-        state.pairHostSheet.reset()
+        state.pairHostSheet.reset(hostURL: state.hostURL.absoluteString)
         state.pairHostSheet.isOpen = true
         hostDelegate?.openPairingSheet()
         state.markDirty()
@@ -302,6 +304,10 @@ public final class WorkspaceController {
         case .selectSession(let sid):
             setFocus(.none)
             selection.clearSelection()
+            if sid == StressTestFixtures.sessionId {
+                executePaletteCommand(.loadChatStressTest)
+                return
+            }
             if let client {
                 client.selectSession(sid)
             } else {
@@ -592,6 +598,39 @@ public final class WorkspaceController {
             handle(action: .toggleVoice)
         case .retryOutbox:
             handle(action: .retryOutbox)
+        case .loadChatStressTest:
+            let payload = StressTestFixtures.makeHeavyChatThread(turnCount: 200)
+            commandPalette.close()
+            state.settingsOpen = false
+            setFocus(.none)
+            selection.clearSelection()
+
+            state.sessions.removeAll { $0.id == payload.session.id }
+            state.sessions.insert(payload.session, at: 0)
+            state.activeSessionId = payload.session.id
+            state.activeSessionCwd = payload.session.cwd
+            state.entries = payload.entries
+            state.toolOutputsById = payload.toolOutputsById
+            state.expandedToolIds.removeAll()
+            state.pendingRequests.removeAll()
+            state.livePartialText = nil
+            state.livePhase = "idle"
+            state.livePendingCount = 0
+            state.activeToolNames.removeAll()
+            state.earlierCursor = nil
+            state.loadingEarlier = false
+            state.scrollSpring.snap(to: 0)
+            state.threadScrollY = 0
+            state.showHud = true
+
+            hostDelegate?.insertChatImageData(
+                payload.inlineImagePNG,
+                sessionId: payload.session.id,
+                imageKey: payload.inlineImageKey
+            )
+            state.composerStatusNote = "Loaded 200-turn stress thread (\(payload.entries.count) entries)"
+            state.composerStatusExpiry = state.elapsedTime + 3.5
+            state.markDirty()
         }
     }
 }

@@ -172,67 +172,275 @@ public struct NewSessionSheetState {
     }
 }
 
-/// State for the pure-Metal Floating Liquid Glass "Pair Host" 6-digit code sheet (`⌘P`).
+/// State for the pure-Metal Floating Liquid Glass "Pair Host" sheet (`⌘P`),
+/// supporting editable Host URL (`https://*.ts.net` or `http://localhost:*`),
+/// 6-digit pairing codes, pasted `#pair-code=<32hex>` links, and 64-hex install keys.
 public struct PairHostSheetState: Equatable, Sendable {
+    public enum FocusedField: Equatable, Sendable {
+        case hostURL
+        case code
+    }
+
     public var isOpen: Bool
+    public var hostURLText: String
     public var codeDigits: String
+    public var focusedField: FocusedField
     public var statusMessage: String?
     public var isError: Bool
     public var isSubmitting: Bool
 
     public static let maxCodeLength: Int = 6
+    public static let pairTokenLength: Int = 32
+    public static let directKeyLength: Int = 64
 
     public init(
         isOpen: Bool = false,
+        hostURLText: String = "",
         codeDigits: String = "",
+        focusedField: FocusedField = .code,
         statusMessage: String? = nil,
         isError: Bool = false,
         isSubmitting: Bool = false
     ) {
         self.isOpen = isOpen
-        self.codeDigits = String(codeDigits.filter { $0.isASCII && $0.isNumber }.prefix(Self.maxCodeLength))
+        self.hostURLText = hostURLText
+        self.codeDigits = Self.sanitizeInitialSecret(codeDigits)
+        self.focusedField = focusedField
         self.statusMessage = statusMessage
         self.isError = isError
         self.isSubmitting = isSubmitting
     }
 
+    /// Returns a validated lowercase 32-hex single-use pair token when `codeDigits` holds one.
+    public var parsedPairToken: String? {
+        let lower = codeDigits.lowercased()
+        guard lower.count == Self.pairTokenLength, Self.isASCIIHex(lower) else { return nil }
+        return lower
+    }
+
+    /// Returns a validated lowercase 64-hex direct install key when `codeDigits` holds one.
+    public var parsedDirectKey: String? {
+        let lower = codeDigits.lowercased()
+        guard lower.count == Self.directKeyLength, Self.isASCIIHex(lower) else { return nil }
+        return lower
+    }
+
+    /// Returns a 6-digit numeric pairing code when `codeDigits` holds exactly 6 ASCII digits.
+    public var parsedSixDigitCode: String? {
+        guard codeDigits.count == Self.maxCodeLength,
+              codeDigits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return codeDigits
+    }
+
+    /// True when `codeDigits` is a complete 6-digit code, 32-hex pair token, or 64-hex direct key.
     public var isComplete: Bool {
-        codeDigits.count == Self.maxCodeLength
+        parsedSixDigitCode != nil || parsedPairToken != nil || parsedDirectKey != nil
     }
 
+    /// True when the sheet can be submitted (either with a complete credential, or with a valid
+    /// host URL and empty code to switch/connect to a local or already-paired host).
     public var canSubmit: Bool {
-        isComplete && !isSubmitting
+        guard !isSubmitting else { return false }
+        let trimmedHost = hostURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if codeDigits.isEmpty {
+            return !trimmedHost.isEmpty && SuperspaceClient.normalizeAndValidateHostURL(trimmedHost) != nil
+        }
+        guard isComplete else { return false }
+        return trimmedHost.isEmpty || SuperspaceClient.normalizeAndValidateHostURL(trimmedHost) != nil
     }
 
-    /// Appends numeric digits from `input` (supports single keystrokes and pasted codes like `"123-456"`),
-    /// clamping strictly to 6 digits.
-    public mutating func appendCharacter(_ input: String) {
-        guard !isSubmitting else { return }
+    /// Smart input / paste handler:
+    /// - Extracts both Host URL origin and 32-hex token from `#pair-code=<32hex>` links.
+    /// - Extracts origin (if present) and 64-hex key from `#pair=<64hex>` links or bare 64-hex keys.
+    /// - Accepts bare 32-hex tokens.
+    /// - Otherwise appends printable characters to `hostURLText` when `.hostURL` is focused,
+    ///   or sanitizes numeric digits (up to 6) when `.code` is focused.
+    public mutating func handleInput(_ input: String) {
+        guard !isSubmitting, !input.isEmpty else { return }
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. `#pair-code=<32hex>` or `pair-code=<32hex>` link (extracts origin + 32-hex token)
+        if let token = Self.extractPairToken(from: trimmed) {
+            if let origin = Self.extractOrigin(from: trimmed) {
+                hostURLText = origin
+            }
+            codeDigits = token
+            clearErrorIfNeeded()
+            return
+        }
+
+        // 2. `#pair=<64hex>` link or standalone 64-hex install key
+        if let key = Self.extractDirectKey(from: trimmed) {
+            if let origin = Self.extractOrigin(from: trimmed) {
+                hostURLText = origin
+            }
+            codeDigits = key
+            clearErrorIfNeeded()
+            return
+        }
+
+        // 3. Standalone 32-hex token (e.g., copied directly from a QR token)
+        if trimmed.count == Self.pairTokenLength && Self.isASCIIHex(trimmed) {
+            codeDigits = trimmed.lowercased()
+            clearErrorIfNeeded()
+            return
+        }
+
+        // 4. Focused Host URL field
+        if focusedField == .hostURL {
+            let cleaned = String(input.filter { ch in
+                !ch.isNewline && ch.unicodeScalars.allSatisfy {
+                    $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF)
+                }
+            })
+            guard !cleaned.isEmpty else { return }
+            let trimmedClean = cleaned.trimmingCharacters(in: .whitespaces)
+            let looksLikePastedHost = cleaned.count > 4 && (
+                trimmedClean.contains("://") ||
+                trimmedClean.lowercased().hasSuffix(".ts.net") ||
+                trimmedClean.lowercased().hasPrefix("localhost") ||
+                trimmedClean.hasPrefix("127.0.0.1")
+            )
+            if looksLikePastedHost {
+                hostURLText = trimmedClean
+            } else {
+                hostURLText.append(cleaned)
+            }
+            clearErrorIfNeeded()
+            return
+        }
+
+        // 5. Focused Code field: 6-digit numeric entry
         let digits = input.filter { $0.isASCII && $0.isNumber }
         guard !digits.isEmpty else { return }
-        let remaining = Self.maxCodeLength - codeDigits.count
-        guard remaining > 0 else { return }
-        codeDigits.append(contentsOf: digits.prefix(remaining))
-        if isError {
-            statusMessage = nil
-            isError = false
+        if codeDigits.count > Self.maxCodeLength || !codeDigits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            codeDigits = String(digits.prefix(Self.maxCodeLength))
+        } else {
+            let remaining = Self.maxCodeLength - codeDigits.count
+            guard remaining > 0 else { return }
+            codeDigits.append(contentsOf: digits.prefix(remaining))
         }
+        clearErrorIfNeeded()
     }
 
+    /// Backward-compatible alias delegating to `handleInput(_:)`.
+    public mutating func appendCharacter(_ input: String) {
+        handleInput(input)
+    }
+
+    /// Deletes one character from the focused field (or clears an entire pasted 32/64-hex credential at once).
+    public mutating func handleBackspace() {
+        guard !isSubmitting else { return }
+        switch focusedField {
+        case .hostURL:
+            guard !hostURLText.isEmpty else { return }
+            hostURLText.removeLast()
+        case .code:
+            guard !codeDigits.isEmpty else { return }
+            if codeDigits.count > Self.maxCodeLength || !codeDigits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                codeDigits = ""
+            } else {
+                codeDigits.removeLast()
+            }
+        }
+        clearErrorIfNeeded()
+    }
+
+    /// Backward-compatible alias delegating to `handleBackspace()`.
     public mutating func backspace() {
-        guard !isSubmitting, !codeDigits.isEmpty else { return }
-        codeDigits.removeLast()
-        if isError {
-            statusMessage = nil
-            isError = false
-        }
+        handleBackspace()
     }
 
-    public mutating func reset() {
+    public mutating func toggleFocusedField() {
+        focusedField = (focusedField == .code) ? .hostURL : .code
+    }
+
+    public mutating func reset(hostURL: String = "") {
+        hostURLText = hostURL
         codeDigits = ""
+        focusedField = .code
         statusMessage = nil
         isError = false
         isSubmitting = false
+    }
+
+    // MARK: - Sanitization & Parsing Helpers
+
+    private mutating func clearErrorIfNeeded() {
+        if isError {
+            statusMessage = nil
+            isError = false
+        }
+    }
+
+    private static func isASCIIHex(_ s: String) -> Bool {
+        guard !s.isEmpty else { return false }
+        return s.unicodeScalars.allSatisfy { v in
+            (v.value >= 48 && v.value <= 57) ||   // 0-9
+            (v.value >= 65 && v.value <= 70) ||   // A-F
+            (v.value >= 97 && v.value <= 102)     // a-f
+        }
+    }
+
+    private static func sanitizeInitialSecret(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let token = extractPairToken(from: trimmed) { return token }
+        if let key = extractDirectKey(from: trimmed) { return key }
+        if trimmed.count == pairTokenLength && isASCIIHex(trimmed) { return trimmed.lowercased() }
+        return String(raw.filter { $0.isASCII && $0.isNumber }.prefix(maxCodeLength))
+    }
+
+    private static let pairCodeRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[#?&])pair-code=([0-9a-fA-F]{32})(?:$|[^0-9a-fA-F])"#,
+        options: []
+    )
+    private static let directKeyParamRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[#?&])pair=([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])"#,
+        options: []
+    )
+    private static let standaloneKeyRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[^0-9a-fA-F])([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])"#,
+        options: []
+    )
+
+    private static func firstCapture(_ regex: NSRegularExpression?, in text: String) -> String? {
+        guard let regex else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              match.numberOfRanges > 1,
+              let swiftRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[swiftRange]).lowercased()
+    }
+
+    private static func extractPairToken(from text: String) -> String? {
+        firstCapture(pairCodeRegex, in: text)
+    }
+
+    private static func extractDirectKey(from text: String) -> String? {
+        if let param = firstCapture(directKeyParamRegex, in: text) {
+            return param
+        }
+        if text.count == directKeyLength && isASCIIHex(text) {
+            return text.lowercased()
+        }
+        return firstCapture(standaloneKeyRegex, in: text)
+    }
+
+    private static func extractOrigin(from text: String) -> String? {
+        guard text.contains("://"),
+              let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
     }
 }
 
@@ -246,6 +454,7 @@ public enum ModalSheetHitAction: Equatable, Sendable {
     case selectNewSessionMode(Int)
     case focusNewSessionPrompt
     case submitNewSession
+    case focusPairHostURL
     case focusPairCode
     case submitPairCode
 }
@@ -762,8 +971,8 @@ public enum ModalSheetsView {
         return (hitRegions: hits, promptFieldRectPt: promptRect)
     }
 
-    /// Renders the centered Floating Liquid Glass "Pair Host" 6-digit code sheet and returns its hit regions
-    /// plus the bounding rect of the 6 separated Liquid Glass digit cells in points.
+    /// Renders the centered Floating Liquid Glass "Pair Host" sheet (Host URL + 6-digit code / pair link / key)
+    /// and returns its hit regions plus the active input rect in points.
     public static func renderPairHostSheet(
         ctx: RenderContext,
         sheet: PairHostSheetState,
@@ -779,7 +988,7 @@ public enum ModalSheetsView {
         ctx.activeLayer = .skyTop
 
         var hits: [ModalSheetHitRegion] = []
-        hits.reserveCapacity(12)
+        hits.reserveCapacity(14)
 
         // 1. Full-window serene dimming scrim
         let scrimCol = mixColor(
@@ -795,17 +1004,35 @@ public enum ModalSheetsView {
 
         // 2. Sheet geometry
         let hasStatus = !(sheet.statusMessage ?? "").isEmpty
-        let sheetW: Float = min(444, max(340, windowW - 72))
+        let sheetW: Float = min(476, max(356, windowW - 72))
         let headerH: Float = 54
+        let bodyPadTop: Float = 16
+        let hostSectionH: Float = 16 + 38 + 20   // eyebrow + URL input well + paste hint
+        let sectionGap: Float = 12
+        let codeSectionH: Float = 18 + 56        // eyebrow + 6 cells or token pill
+        let statusBlockH: Float = hasStatus ? 26 : 0
+        let bodyPadBottom: Float = 16
         let footerH: Float = 54
-        let bodyH: Float = hasStatus ? 186 : 162
-        let sheetH: Float = headerH + bodyH + footerH
+
+        let sheetH: Float = headerH
+            + bodyPadTop
+            + hostSectionH
+            + sectionGap
+            + codeSectionH
+            + statusBlockH
+            + bodyPadBottom
+            + footerH
+
         let sheetX: Float = (windowW - sheetW) * 0.5
         let sheetY: Float = max(48, min(windowH - sheetH - 28, (windowH - sheetH) * 0.44))
         let sheetClip = SIMD4<Float>(sheetX * scale, sheetY * scale, sheetW * scale, sheetH * scale)
         let sheetBounds = CGRect(x: CGFloat(sheetX), y: CGFloat(sheetY), width: CGFloat(sheetW), height: CGFloat(sheetH))
 
-        hits.append(ModalSheetHitRegion(rectPt: sheetBounds, action: .focusPairCode))
+        // Absorb interior clicks while keeping whichever input is currently focused
+        hits.append(ModalSheetHitRegion(
+            rectPt: sheetBounds,
+            action: sheet.focusedField == .hostURL ? .focusPairHostURL : .focusPairCode
+        ))
 
         // 3. Soft elevation shadow + 4-pass Dual-Kawase Liquid Glass card + top specular highlight
         ctx.addShadowRect(x: sheetX, y: sheetY + 14, w: sheetW, h: sheetH, radius: 20, spread: 36, opacity: 0.46)
@@ -824,6 +1051,16 @@ public enum ModalSheetsView {
         let innerX = sheetX + padX
         let innerW = sheetW - padX * 2
         let quietPillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.08, 0.12, 0.22, 0.075), pal.light)
+        let wellFill = mixColor(SIMD4<Float>(0.015, 0.022, 0.042, 0.46), SIMD4<Float>(1, 1, 1, 0.62), pal.light)
+        let focusedWellFill = mixColor(
+            SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.12),
+            SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.08),
+            pal.light
+        )
+        let wellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.16), SIMD4<Float>(0.08, 0.12, 0.22, 0.16), pal.light)
+        let activeFocusBorder = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.78)
+        let errorBorder = SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.72)
+        let caretAlpha: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.92 : 0.20
 
         // 4. Header: ⌘P badge + Title + Close button
         ctx.addSolidRect(
@@ -838,7 +1075,7 @@ public enum ModalSheetsView {
             color: pal.skyTextMuted, opacity: 0.94, clipPx: sheetClip
         )
         ctx.drawLine(
-            "Pair with Host",
+            "Connect & Pair Host",
             x: innerX + 41, y: sheetY + 17,
             role: .semibold, sizePt: 15,
             color: pal.skyTextPrimary, opacity: 1.0, clipPx: sheetClip
@@ -872,132 +1109,261 @@ public enum ModalSheetsView {
             fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip
         )
 
-        // 5. Calm instruction + host URL pill
-        let bodyTop = sheetY + headerH + 18
-        let subtitle = "Enter the 6-digit pairing code shown on your host"
-        let subTrunc = atlas.truncateSingleLine(text: subtitle, role: .regular, sizePt: 12.4, maxWidthPt: CGFloat(innerW))
-        let subW = Float(atlas.measureWidth(text: subTrunc, role: .regular, sizePt: 12.4))
-        ctx.drawLine(
-            subTrunc,
-            x: sheetX + (sheetW - subW) * 0.5, y: bodyTop,
-            role: .regular, sizePt: 12.4,
-            color: pal.skyTextMuted, opacity: 0.88, clipPx: sheetClip
-        )
+        var cy = sheetY + headerH + bodyPadTop
 
-        let hostDisplay = hostURLString.isEmpty ? "http://127.0.0.1:4317" : hostURLString
-        let truncHost = atlas.truncateSingleLine(text: hostDisplay, role: .mono, sizePt: 10.8, maxWidthPt: CGFloat(innerW - 24))
-        let hostW = Float(atlas.measureWidth(text: truncHost, role: .mono, sizePt: 10.8)) + 18
-        let hostX = sheetX + (sheetW - hostW) * 0.5
-        let hostY = bodyTop + 22
+        // 5. Section 1: Editable Host URL input box
+        ctx.drawLine(
+            "HOST URL",
+            x: innerX, y: cy,
+            role: .semibold, sizePt: 9.6,
+            color: pal.skyTextMuted, opacity: 0.78, clipPx: sheetClip
+        )
+        let scopeHint = "Tailscale .ts.net or localhost"
+        let scopeHintW = Float(atlas.measureWidth(text: scopeHint, role: .regular, sizePt: 9.6))
+        ctx.drawLine(
+            scopeHint,
+            x: innerX + innerW - scopeHintW, y: cy,
+            role: .regular, sizePt: 9.6,
+            color: pal.skyTextMuted, opacity: 0.62, clipPx: sheetClip
+        )
+        cy += 16
+
+        let hostWellH: Float = 38
+        let hostWellRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(hostWellH))
+        let hostWellClip = SIMD4<Float>((innerX + 8) * scale, cy * scale, (innerW - 16) * scale, hostWellH * scale)
+        let hostFocused = (sheet.focusedField == .hostURL && !sheet.isSubmitting)
+
         ctx.addSolidRect(
-            x: hostX, y: hostY, w: hostW, h: 21, radius: 10.5,
-            fill: quietPillFill, border: pal.hairlineColor, borderWidth: 0.55,
+            x: innerX, y: cy, w: innerW, h: hostWellH, radius: 11,
+            fill: hostFocused ? focusedWellFill : wellFill,
+            border: (sheet.isError && hostFocused) ? errorBorder : (hostFocused ? activeFocusBorder : wellBorder),
+            borderWidth: hostFocused ? 1.2 : 0.75,
             opacity: 1.0, clipPx: sheetClip
         )
-        ctx.drawLine(
-            truncHost,
-            x: hostX + 9, y: hostY + 3.5,
-            role: .mono, sizePt: 10.8,
-            color: pal.skyTextPrimary, opacity: 0.86, clipPx: sheetClip
+        ctx.addSolidRect(
+            x: innerX + 10, y: cy + 1, w: max(12, innerW - 20), h: 0.65, radius: 0,
+            fill: specularSheen, opacity: hostFocused ? 0.80 : 0.42, clipPx: sheetClip
         )
 
-        // 6. Six separated Liquid Glass digit cells (`0 0 0  ·  0 0 0`)
-        let cellCount = PairHostSheetState.maxCodeLength
-        let cellGap: Float = 8
-        let midGroupGap: Float = 12
-        let maxTotalW = innerW - 12
-        let cellW = min(48, floor((maxTotalW - cellGap * 4 - midGroupGap) / Float(cellCount)))
-        let cellH: Float = 58
-        let totalCellsW = cellW * Float(cellCount) + cellGap * 4 + midGroupGap
-        let cellsStartX = sheetX + (sheetW - totalCellsW) * 0.5
-        let cellsY = hostY + 38
-
-        let digits = Array(sheet.codeDigits.prefix(cellCount))
-        let activeCellIndex = min(digits.count, cellCount - 1)
-        let caretAlpha: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.92 : 0.20
-
-        let emptyCellFill = mixColor(SIMD4<Float>(0.015, 0.022, 0.042, 0.44), SIMD4<Float>(1, 1, 1, 0.54), pal.light)
-        let filledCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.11), SIMD4<Float>(1, 1, 1, 0.86), pal.light)
-        let activeCellFill = mixColor(
-            SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.14),
-            SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.09),
-            pal.light
-        )
-        let emptyCellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.16), SIMD4<Float>(0.08, 0.12, 0.22, 0.16), pal.light)
-        let filledCellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.30), SIMD4<Float>(0.08, 0.12, 0.22, 0.26), pal.light)
-        let activeCellBorder = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.78)
-        let errorCellBorder = SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.70)
-
-        var curX = cellsStartX
-        for i in 0..<cellCount {
-            if i == 3 {
-                // Quiet separator dot between the first 3 and last 3 digits
-                let dotX = curX + (midGroupGap - cellGap) * 0.5 - 2
+        let hostTextX = innerX + 12
+        let hostTextY = cy + 11.5
+        let hostAvailW = max(60, innerW - 26)
+        if sheet.hostURLText.isEmpty {
+            let placeholder = hostURLString.isEmpty ? "https://my-mac.tailnet.ts.net" : hostURLString
+            let truncPlaceholder = atlas.truncateSingleLine(
+                text: placeholder, role: .mono, sizePt: 11.8, maxWidthPt: CGFloat(hostAvailW)
+            )
+            ctx.drawLine(
+                truncPlaceholder,
+                x: hostTextX + (hostFocused ? 3.5 : 0), y: hostTextY,
+                role: .mono, sizePt: 11.8,
+                color: pal.skyTextMuted, opacity: 0.64, clipPx: hostWellClip
+            )
+            if hostFocused {
                 ctx.addSolidRect(
-                    x: dotX, y: cellsY + cellH * 0.5 - 2, w: 4, h: 4, radius: 2,
-                    fill: pal.skyTextMuted, opacity: 0.34, clipPx: sheetClip
+                    x: hostTextX, y: cy + 10, w: 1.6, h: 18, radius: 0.8,
+                    fill: pal.accentBlue, opacity: caretAlpha, clipPx: hostWellClip
                 )
-                curX += midGroupGap - cellGap
+            }
+        } else {
+            // Keep the right end (caret) visible when typing a long URL
+            let fullW = Float(atlas.measureWidth(text: sheet.hostURLText, role: .mono, sizePt: 11.8))
+            let scrollOffset = max(0, fullW - (hostAvailW - 4))
+            ctx.drawLine(
+                sheet.hostURLText,
+                x: hostTextX - scrollOffset, y: hostTextY,
+                role: .mono, sizePt: 11.8,
+                color: pal.skyTextPrimary, opacity: 0.98, clipPx: hostWellClip
+            )
+            if hostFocused {
+                let caretX = min(innerX + innerW - 12, hostTextX + fullW - scrollOffset + 1.5)
+                ctx.addSolidRect(
+                    x: caretX, y: cy + 10, w: 1.6, h: 18, radius: 0.8,
+                    fill: pal.accentBlue, opacity: caretAlpha, clipPx: hostWellClip
+                )
+            }
+        }
+        hits.append(ModalSheetHitRegion(rectPt: hostWellRect, action: .focusPairHostURL))
+
+        cy += hostWellH + 6
+        let pasteHint = atlas.truncateSingleLine(
+            text: "Paste a #pair-code link to auto-fill both",
+            role: .regular, sizePt: 10.2, maxWidthPt: CGFloat(innerW)
+        )
+        ctx.drawLine(
+            pasteHint,
+            x: innerX + 2, y: cy,
+            role: .regular, sizePt: 10.2,
+            color: pal.skyTextMuted, opacity: 0.72, clipPx: sheetClip
+        )
+        cy += 14 + sectionGap
+
+        // 6. Section 2: 6-Digit Code / Pair Link / Key
+        ctx.drawLine(
+            "6-DIGIT CODE, PAIR LINK, OR KEY",
+            x: innerX, y: cy,
+            role: .semibold, sizePt: 9.6,
+            color: pal.skyTextMuted, opacity: 0.78, clipPx: sheetClip
+        )
+        let optHint = "Optional if already paired"
+        let optHintW = Float(atlas.measureWidth(text: optHint, role: .regular, sizePt: 9.6))
+        ctx.drawLine(
+            optHint,
+            x: innerX + innerW - optHintW, y: cy,
+            role: .regular, sizePt: 9.6,
+            color: pal.skyTextMuted, opacity: 0.62, clipPx: sheetClip
+        )
+        cy += 18
+
+        let codeFocused = (sheet.focusedField == .code && !sheet.isSubmitting)
+        let isDigitCellsMode = sheet.codeDigits.count <= PairHostSheetState.maxCodeLength
+            && sheet.codeDigits.allSatisfy { $0.isASCII && $0.isNumber }
+
+        let codeH: Float = 56
+        let codeSectionRect: CGRect
+
+        if isDigitCellsMode {
+            // Six separated Liquid Glass digit cells (`0 0 0  ·  0 0 0`)
+            let cellCount = PairHostSheetState.maxCodeLength
+            let cellGap: Float = 8
+            let midGroupGap: Float = 14
+            let maxTotalW = innerW - 8
+            let cellW = min(50, floor((maxTotalW - cellGap * 4 - midGroupGap) / Float(cellCount)))
+            let totalCellsW = cellW * Float(cellCount) + cellGap * 4 + midGroupGap
+            let cellsStartX = sheetX + (sheetW - totalCellsW) * 0.5
+            let cellsY = cy
+
+            let digits = Array(sheet.codeDigits.prefix(cellCount))
+            let activeCellIndex = min(digits.count, cellCount - 1)
+
+            let emptyCellFill = mixColor(SIMD4<Float>(0.015, 0.022, 0.042, 0.44), SIMD4<Float>(1, 1, 1, 0.54), pal.light)
+            let filledCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.11), SIMD4<Float>(1, 1, 1, 0.86), pal.light)
+            let filledCellBorder = mixColor(SIMD4<Float>(1, 1, 1, 0.30), SIMD4<Float>(0.08, 0.12, 0.22, 0.26), pal.light)
+
+            var curX = cellsStartX
+            for i in 0..<cellCount {
+                if i == 3 {
+                    let dotX = curX + (midGroupGap - cellGap) * 0.5 - 2
+                    ctx.addSolidRect(
+                        x: dotX, y: cellsY + codeH * 0.5 - 2, w: 4, h: 4, radius: 2,
+                        fill: pal.skyTextMuted, opacity: 0.34, clipPx: sheetClip
+                    )
+                    curX += midGroupGap - cellGap
+                }
+
+                let isFilled = i < digits.count
+                let isActive = codeFocused && (
+                    (i == digits.count && digits.count < cellCount)
+                    || (digits.count == cellCount && i == activeCellIndex && sheet.isError)
+                )
+
+                let cellFill: SIMD4<Float> = isFilled ? filledCellFill : (isActive ? focusedWellFill : emptyCellFill)
+                let cellBorder: SIMD4<Float> = (sheet.isError && codeFocused)
+                    ? errorBorder
+                    : (isActive ? activeFocusBorder : (isFilled ? filledCellBorder : wellBorder))
+                let borderW: Float = (isActive || (sheet.isError && codeFocused)) ? 1.2 : 0.75
+
+                ctx.addSolidRect(
+                    x: curX, y: cellsY, w: cellW, h: codeH, radius: 13,
+                    fill: cellFill, border: cellBorder, borderWidth: borderW,
+                    opacity: 1.0, clipPx: sheetClip
+                )
+                ctx.addSolidRect(
+                    x: curX + 8, y: cellsY + 1, w: max(8, cellW - 16), h: 0.65, radius: 0,
+                    fill: specularSheen, opacity: isFilled ? 0.90 : 0.45, clipPx: sheetClip
+                )
+
+                if isFilled {
+                    let ch = String(digits[i])
+                    let dw = Float(atlas.measureWidth(text: ch, role: .monoMedium, sizePt: 22.5))
+                    ctx.drawLine(
+                        ch,
+                        x: curX + (cellW - dw) * 0.5,
+                        y: cellsY + 15,
+                        role: .monoMedium, sizePt: 22.5,
+                        color: pal.skyTextPrimary, opacity: 1.0, clipPx: sheetClip
+                    )
+                } else if isActive {
+                    ctx.addSolidRect(
+                        x: curX + (cellW - 1.8) * 0.5,
+                        y: cellsY + 17,
+                        w: 1.8, h: 22, radius: 0.9,
+                        fill: pal.accentBlue, opacity: caretAlpha, clipPx: sheetClip
+                    )
+                } else {
+                    ctx.addSolidRect(
+                        x: curX + (cellW - 10) * 0.5,
+                        y: cellsY + codeH - 13,
+                        w: 10, h: 1.5, radius: 0.75,
+                        fill: pal.skyTextMuted, opacity: 0.24, clipPx: sheetClip
+                    )
+                }
+
+                curX += cellW + cellGap
             }
 
-            let isFilled = i < digits.count
-            let isActive = (!sheet.isSubmitting && i == digits.count && digits.count < cellCount)
-                || (!sheet.isSubmitting && digits.count == cellCount && i == activeCellIndex && sheet.isError)
-
-            let cellFill: SIMD4<Float> = isFilled ? filledCellFill : (isActive ? activeCellFill : emptyCellFill)
-            let cellBorder: SIMD4<Float> = sheet.isError
-                ? errorCellBorder
-                : (isActive ? activeCellBorder : (isFilled ? filledCellBorder : emptyCellBorder))
-            let borderW: Float = (isActive || sheet.isError) ? 1.2 : 0.75
+            codeSectionRect = CGRect(
+                x: CGFloat(cellsStartX),
+                y: CGFloat(cellsY),
+                width: CGFloat(totalCellsW),
+                height: CGFloat(codeH)
+            )
+            hits.append(ModalSheetHitRegion(rectPt: codeSectionRect, action: .focusPairCode))
+        } else {
+            // Sleek single Liquid Glass token pill for pasted 32-hex pair tokens or 64-hex install keys
+            codeSectionRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(codeH))
+            let tokenFill = mixColor(
+                SIMD4<Float>(pal.goodGreen.x, pal.goodGreen.y, pal.goodGreen.z, 0.14),
+                SIMD4<Float>(pal.goodGreen.x, pal.goodGreen.y, pal.goodGreen.z, 0.10),
+                pal.light
+            )
+            let tokenBorder = sheet.isError
+                ? errorBorder
+                : (codeFocused ? activeFocusBorder : SIMD4<Float>(pal.goodGreen.x, pal.goodGreen.y, pal.goodGreen.z, 0.62))
 
             ctx.addSolidRect(
-                x: curX, y: cellsY, w: cellW, h: cellH, radius: 13,
-                fill: cellFill, border: cellBorder, borderWidth: borderW,
+                x: innerX, y: cy, w: innerW, h: codeH, radius: 13,
+                fill: tokenFill, border: tokenBorder, borderWidth: codeFocused ? 1.2 : 0.95,
                 opacity: 1.0, clipPx: sheetClip
             )
-            // Subtle top glass specular glint inside each digit cell
             ctx.addSolidRect(
-                x: curX + 8, y: cellsY + 1, w: max(8, cellW - 16), h: 0.65, radius: 0,
-                fill: specularSheen, opacity: isFilled ? 0.90 : 0.45, clipPx: sheetClip
+                x: innerX + 12, y: cy + 1, w: max(16, innerW - 24), h: 0.65, radius: 0,
+                fill: specularSheen, opacity: 0.78, clipPx: sheetClip
             )
 
-            if isFilled {
-                let ch = String(digits[i])
-                let dw = Float(atlas.measureWidth(text: ch, role: .monoMedium, sizePt: 23))
-                ctx.drawLine(
-                    ch,
-                    x: curX + (cellW - dw) * 0.5,
-                    y: cellsY + 15.5,
-                    role: .monoMedium, sizePt: 23,
-                    color: pal.skyTextPrimary, opacity: 1.0, clipPx: sheetClip
-                )
-            } else if isActive {
-                ctx.addSolidRect(
-                    x: curX + (cellW - 1.8) * 0.5,
-                    y: cellsY + 18,
-                    w: 1.8, h: 22, radius: 0.9,
-                    fill: pal.accentBlue, opacity: caretAlpha, clipPx: sheetClip
-                )
+            let badgeTitle: String
+            if sheet.parsedPairToken != nil {
+                badgeTitle = "Pair token ready (32 hex)"
+            } else if sheet.parsedDirectKey != nil {
+                badgeTitle = "Install key ready (64 hex)"
             } else {
-                // Ultra-quiet empty slot indicator
-                ctx.addSolidRect(
-                    x: curX + (cellW - 10) * 0.5,
-                    y: cellsY + cellH - 14,
-                    w: 10, h: 1.5, radius: 0.75,
-                    fill: pal.skyTextMuted, opacity: 0.24, clipPx: sheetClip
-                )
+                badgeTitle = "Credential ready (\(sheet.codeDigits.count) chars)"
             }
 
-            curX += cellW + cellGap
-        }
+            let dotY = cy + 16
+            ctx.addSolidRect(
+                x: innerX + 14, y: dotY, w: 7, h: 7, radius: 3.5,
+                fill: pal.goodGreen, opacity: 0.96, clipPx: sheetClip
+            )
+            ctx.drawLine(
+                badgeTitle,
+                x: innerX + 28, y: cy + 11.5,
+                role: .semibold, sizePt: 12.6,
+                color: pal.skyTextPrimary, opacity: 0.98, clipPx: sheetClip
+            )
 
-        let codeCellsRect = CGRect(
-            x: CGFloat(cellsStartX),
-            y: CGFloat(cellsY),
-            width: CGFloat(totalCellsW),
-            height: CGFloat(cellH)
-        )
-        hits.append(ModalSheetHitRegion(rectPt: codeCellsRect, action: .focusPairCode))
+            let masked = "\(sheet.codeDigits.prefix(8))••••••••\(sheet.codeDigits.suffix(6))  ·  ⌫ to clear"
+            let truncMasked = atlas.truncateSingleLine(
+                text: masked, role: .mono, sizePt: 10.4, maxWidthPt: CGFloat(max(60, innerW - 42))
+            )
+            ctx.drawLine(
+                truncMasked,
+                x: innerX + 28, y: cy + 31.5,
+                role: .mono, sizePt: 10.4,
+                color: pal.skyTextMuted, opacity: 0.84, clipPx: sheetClip
+            )
+            hits.append(ModalSheetHitRegion(rectPt: codeSectionRect, action: .focusPairCode))
+        }
 
         // 7. Optional status / error line
         if let msg = sheet.statusMessage, !msg.isEmpty {
@@ -1007,21 +1373,27 @@ public enum ModalSheetsView {
             ctx.drawLine(
                 truncMsg,
                 x: sheetX + (sheetW - msgW) * 0.5,
-                y: cellsY + cellH + 14,
+                y: cy + codeH + 12,
                 role: .medium, sizePt: 11.4,
                 color: msgColor, opacity: 0.96, clipPx: sheetClip
             )
         }
 
-        // 8. Footer divider + hints + Cancel / Pair CTAs
+        // 8. Footer divider + hints + Cancel / Pair & Connect CTAs
         let footerY = sheetY + sheetH - footerH
         ctx.addSolidRect(
             x: sheetX + 14, y: footerY, w: sheetW - 28, h: 0.75, radius: 0,
             fill: pal.hairlineColor, opacity: 0.92, clipPx: sheetClip
         )
 
-        let ctaLabel = sheet.isSubmitting ? "Pairing…" : "Pair"
-        let ctaW = max(78, Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 30)
+        let hasSecret = !sheet.codeDigits.isEmpty
+        let ctaLabel: String
+        if sheet.isSubmitting {
+            ctaLabel = hasSecret ? "Pairing…" : "Connecting…"
+        } else {
+            ctaLabel = hasSecret ? "Pair & Connect" : "Connect"
+        }
+        let ctaW = max(92, Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28)
         let cancelW: Float = 72
         let btnH: Float = 30
         let btnY = footerY + (footerH - btnH) * 0.5
@@ -1030,11 +1402,11 @@ public enum ModalSheetsView {
         let cancelX = ctaX - cancelW - 8
 
         let hintMaxW = CGFloat(max(40, cancelX - innerX - 10))
-        let hintStr = atlas.truncateSingleLine(text: "0–9 Enter   ⌫ Delete   ⎋ Cancel", role: .medium, sizePt: 10.2, maxWidthPt: hintMaxW)
+        let hintStr = atlas.truncateSingleLine(text: "Tab Switch   ⌘V Paste   ↵ Go   ⎋ Cancel", role: .medium, sizePt: 10.0, maxWidthPt: hintMaxW)
         ctx.drawLine(
             hintStr,
             x: innerX, y: footerY + 20.5,
-            role: .medium, sizePt: 10.2,
+            role: .medium, sizePt: 10.0,
             color: pal.skyTextMuted, opacity: 0.72, clipPx: sheetClip
         )
 
@@ -1054,7 +1426,7 @@ public enum ModalSheetsView {
         hits.append(ModalSheetHitRegion(rectPt: cancelRect, action: .dismissSheet))
 
         let ctaRect = CGRect(x: CGFloat(ctaX), y: CGFloat(btnY), width: CGFloat(ctaW), height: CGFloat(btnH))
-        let ctaReady = sheet.canSubmit
+        let ctaReady = sheet.canSubmit || (!sheet.isSubmitting && !hasSecret && !hostURLString.isEmpty)
         let ctaFill = SIMD4<Float>(0.22, 0.54, 0.96, ctaReady ? 0.92 : 0.42)
         let ctaBorder = SIMD4<Float>(0.62, 0.84, 1.0, ctaReady ? 0.65 : 0.28)
         let ctaTextCol = SIMD4<Float>(1, 1, 1, ctaReady ? 0.98 : 0.72)
@@ -1073,7 +1445,8 @@ public enum ModalSheetsView {
         )
         hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitPairCode))
 
-        return (hitRegions: hits, promptFieldRectPt: codeCellsRect)
+        let activeRect = sheet.focusedField == .hostURL ? hostWellRect : codeSectionRect
+        return (hitRegions: hits, promptFieldRectPt: activeRect)
     }
 
     // MARK: - Path Formatting Helpers
