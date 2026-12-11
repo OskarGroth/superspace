@@ -776,12 +776,14 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                         topCutoutRectPt: CGRect(x: Double(config.width - 185) * 0.5, y: 0, width: 185, height: 32)
                     )
                     state.menuBarPinnedOpen = true
+                    state.showHud = true
                     state.syncMenuBarSpring(immediate: true)
                     state.elapsedTime = 10.0
                     capturedCount += 1
                     return "\(captureDir)/12-vision-menubar-os-space-notch.png"
 
                 case 66:
+                    state.showHud = false
                     state.menuBarPinnedOpen = false
                     state.syncMenuBarSpring(immediate: true)
                     state.safeArea = .zero

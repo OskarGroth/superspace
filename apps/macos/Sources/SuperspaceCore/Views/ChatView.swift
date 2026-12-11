@@ -43,34 +43,8 @@ public enum ChatView {
         // ContentBlurLayer behind top Chat header bar (leaves open middle below sharp!)
         ctx.addContentBlur(
             x: cx + 14, y: 6 + topInset + driftY * 0.25, w: max(40, cw - 28), h: 34,
-            radius: 12, falloff: 28, opacity: splitChatAlpha
+            radius: 12, falloff: 26, opacity: splitChatAlpha
         )
-
-        // Whisper-quiet 120Hz spring-tracked floating resize handle along the open Chat/Companion track.
-        // Completely invisible at rest (`0.0`); smoothly fades in & glides to the pointer on hover/drag.
-        let trackX = chatX + chatW + 1.5
-        if splitChatAlpha > 0.25 {
-            let isDragging = (state.activeResizeDivider == "chat")
-            let focus = Float(max(0.0, min(1.0, state.chatHandleFocusSpring.position)))
-            let baseAlpha: Float = isDragging ? 0.68 : (focus * 0.44)
-            if baseAlpha > 0.008 {
-                let handleW: Float = 3.0 + focus * 0.8
-                let handleH: Float = 28.0 + focus * 18.0
-                let centerY = Float(max(72.0, min(Double(max(144.0, windowH - 72)), state.chatHandleYSpring.position)))
-                let handleCol = mixColor(SIMD4<Float>(1, 1, 1, baseAlpha), SIMD4<Float>(0.08, 0.14, 0.26, baseAlpha), light)
-                ctx.addSolidRect(
-                    x: trackX - handleW * 0.5, y: centerY - handleH * 0.5,
-                    w: handleW, h: handleH,
-                    radius: handleW * 0.5, fill: handleCol, opacity: splitChatAlpha
-                )
-            }
-        }
-        if splitChatAlpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(
-                rectPt: CGRect(x: CGFloat(trackX - 5), y: 46, width: 10, height: CGFloat(max(60, windowH - 60))),
-                action: .startResizeDivider("chat")
-            ))
-        }
 
         // Chat header right-side controls: Archive, Stop (when working), Permission Mode pill
         var headerRightX = cx + cw - 14
@@ -181,17 +155,14 @@ public enum ChatView {
         let visibleBlocks = resolvedVisible.blocks
 
         // ContentBlurLayer hugging ONLY the actual visible chat message blocks (empty chat space stays 100% sharp!)
-        // Unclipped horizontally so optical blur dissolves gently across column margins; clipped vertically between header & composer.
+        // Zero hard scissor clip so the Gaussian feather dissolves seamlessly with no horizontal cutoff seam.
         if let firstBlk = visibleBlocks.first, let lastBlk = visibleBlocks.last {
-            let firstY = max(threadTop, startY + firstBlk.yOffset - ChatVirtualizer.topPaddingPt)
-            let lastBottom = min(threadBottom, startY + lastBlk.yOffset - ChatVirtualizer.topPaddingPt + lastBlk.height)
+            let firstY = max(threadTop + 6, startY + firstBlk.yOffset - ChatVirtualizer.topPaddingPt)
+            let lastBottom = min(threadBottom - 16, startY + lastBlk.yOffset - ChatVirtualizer.topPaddingPt + lastBlk.height)
             if lastBottom > firstY + 8 {
-                let blurClipTop: Float = 44 + driftY * 0.25
-                let blurClipBottom: Float = max(blurClipTop + 40, windowH - composerH - 24)
-                let blurVerticalClipPx = SIMD4<Float>(0, blurClipTop * scale, windowW * scale, (blurClipBottom - blurClipTop) * scale)
                 ctx.addContentBlur(
                     x: cx + 16, y: firstY, w: max(40, cw - 32), h: lastBottom - firstY,
-                    radius: 16, falloff: 28, opacity: splitChatAlpha, clipPx: blurVerticalClipPx
+                    radius: 16, falloff: 24, opacity: splitChatAlpha
                 )
             }
         }

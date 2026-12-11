@@ -53,32 +53,6 @@ public enum SidebarView {
             radius: 16, falloff: 30, opacity: splitChromeAlpha
         )
 
-        // Whisper-quiet 120Hz spring-tracked floating resize handle along the open Sidebar/Chat track.
-        // Completely invisible at rest (`0.0`); smoothly fades in & glides to the pointer on hover/drag.
-        let trackX = sW + sideShift
-        if splitChromeAlpha > 0.25 {
-            let isDragging = (state.activeResizeDivider == "sidebar")
-            let focus = Float(max(0.0, min(1.0, state.sidebarHandleFocusSpring.position)))
-            let baseAlpha: Float = isDragging ? 0.68 : (focus * 0.44)
-            if baseAlpha > 0.008 {
-                let handleW: Float = 3.0 + focus * 0.8
-                let handleH: Float = 28.0 + focus * 18.0
-                let centerY = Float(max(72.0, min(Double(max(144.0, windowH - 72)), state.sidebarHandleYSpring.position)))
-                let handleCol = mixColor(SIMD4<Float>(1, 1, 1, baseAlpha), SIMD4<Float>(0.08, 0.14, 0.26, baseAlpha), pal.light)
-                ctx.addSolidRect(
-                    x: trackX - handleW * 0.5, y: centerY - handleH * 0.5,
-                    w: handleW, h: handleH,
-                    radius: handleW * 0.5, fill: handleCol, opacity: splitChromeAlpha
-                )
-            }
-        }
-        if splitChromeAlpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(
-                rectPt: CGRect(x: CGFloat(trackX - 5), y: 12, width: 10, height: CGFloat(max(40, windowH - 24))),
-                action: .startResizeDivider("sidebar")
-            ))
-        }
-
         let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(1, 1, 1, 0.58), pal.light)
 
         // Sessions header row with quiet borderless `+ New` button on the right

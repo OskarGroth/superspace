@@ -256,10 +256,10 @@ public enum SkyOverlayView {
                 let notchMinX: Float = hasNotchBand ? Float(state.safeArea.topCutoutRectPt.minX) - 20 : windowW
                 let notchMaxX: Float = hasNotchBand ? Float(state.safeArea.topCutoutRectPt.maxX) + 20 : 0
 
-                // --- Right Cluster (right-to-left: Clock   Settings   [Pair]   ● host) ---
+                // --- Right Cluster (right-to-left: Clock   TelemetryIcon   Settings   [Pair]   ● host   Terminal   Changes) ---
                 var rx: Float = windowW - 20
 
-                // 1. Calm macOS-inspired Live Clock (`Fri 15:51`)
+                // 1. Calm macOS-inspired Live Clock (`Fri 17:15`)
                 let clockStr = state.menuBarClockText.isEmpty
                     ? WorkspaceState.formatMenuBarClock()
                     : state.menuBarClockText
@@ -272,8 +272,40 @@ public enum SkyOverlayView {
                     color: activeTextCol, opacity: easeAlpha * 0.92
                 )
 
-                // 2. Calm borderless `Settings` label (bright + delicate light-bar underline when open)
-                rx -= 24
+                // 2. Single minimal 3-bar Performance / Telemetry icon (toggles compact top-right HUD popover)
+                rx -= 20
+                let hudIconW: Float = 12
+                if rx - hudIconW > notchMaxX {
+                    rx -= hudIconW
+                    let hudActive = state.showHud
+                    let hudCol = hudActive ? activeTextCol : quietTextCol
+                    let hudAlpha = easeAlpha * (hudActive ? 0.96 : 0.56)
+                    let baseLineY = rowMidY + 5.0
+                    let barHeights: [Float] = [5.0, 10.0, 7.0]
+                    for (i, bh) in barHeights.enumerated() {
+                        let bx = rx + Float(i) * 4.5
+                        ctx.addSolidRect(
+                            x: bx, y: baseLineY - bh, w: 2.0, h: bh,
+                            radius: 1.0, fill: hudCol, opacity: hudAlpha
+                        )
+                    }
+                    if hudActive {
+                        let barW: Float = 10
+                        ctx.addSolidRect(
+                            x: rx + (hudIconW - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
+                            radius: 0.75, fill: lightBarCol, opacity: easeAlpha
+                        )
+                    }
+                    if canHit {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(hudIconW + 16), height: CGFloat(hitH)),
+                            action: .executePaletteItem(.toggleHud)
+                        ))
+                    }
+                }
+
+                // 3. Calm borderless `Settings` label (bright + delicate light-bar underline when open)
+                rx -= 20
                 let isSettingsOpen = state.companionSlots.contains(.settings)
                 let settingsLabel = "Settings"
                 let settingsRole: FontRole = isSettingsOpen ? .medium : .regular
@@ -302,10 +334,10 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // 3. Optional quiet amber `Pair` action (zero stroked box — only when pairing is needed)
+                // 4. Optional quiet amber `Pair` action (zero stroked box — only when pairing is needed)
                 let showPairAction = state.needsPairing || (!state.connected && !state.demoMode)
                 if showPairAction {
-                    rx -= 22
+                    rx -= 20
                     let pairLabel = "Pair"
                     let pairW = Float(atlas.measureWidth(text: pairLabel, role: .medium, sizePt: 12.0))
                     if rx - pairW > notchMaxX {
@@ -326,10 +358,10 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // 4. Quiet Host Presence (tiny 4.5pt status speck + muted host name)
-                rx -= 22
+                // 5. Quiet Host Presence (tiny 4.5pt status speck + muted host name)
+                rx -= 20
                 let rawShortHost = shortHostDisplayName(from: state.hostURL)
-                let hostText = atlas.truncateSingleLine(text: rawShortHost, role: .regular, sizePt: 12.0, maxWidthPt: 150)
+                let hostText = atlas.truncateSingleLine(text: rawShortHost, role: .regular, sizePt: 12.0, maxWidthPt: 140)
                 let hostTextW = Float(atlas.measureWidth(text: hostText, role: .regular, sizePt: 12.0))
                 let dotSize: Float = 4.5
                 let dotGap: Float = 7
@@ -354,42 +386,42 @@ public enum SkyOverlayView {
                         ))
                     }
                 }
+
+                // 6. Calm surface toggles (`Changes` / `Terminal`) on the right — pure typography + micro-light underline
+                let rightSurfaces: [CompanionSlotKind] = [.terminal, .diffs]
+                rx -= 4
+                for kind in rightSurfaces {
+                    let isActive = slots.contains(kind)
+                    let role: FontRole = isActive ? .medium : .regular
+                    let w = Float(atlas.measureWidth(text: kind.shortLabel, role: role, sizePt: 12.0))
+                    if rx - 20 - w <= notchMaxX { break }
+                    rx -= (20 + w)
+                    ctx.drawLine(
+                        kind.shortLabel,
+                        x: rx, y: textY,
+                        role: role, sizePt: 12.0,
+                        color: isActive ? activeTextCol : quietTextCol,
+                        opacity: easeAlpha * (isActive ? 0.96 : 0.52)
+                    )
+                    if isActive {
+                        let barW: Float = 10
+                        ctx.addSolidRect(
+                            x: rx + (w - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
+                            radius: 0.75, fill: lightBarCol, opacity: easeAlpha
+                        )
+                    }
+                    if canHit {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(w + 16), height: CGFloat(hitH)),
+                            action: .toggleSlot(kind)
+                        ))
+                    }
+                }
+
                 let leftMaxX = hasNotchBand ? notchMinX : (rx - 28)
 
-                // --- Left Cluster (Superspace   [← Split]   Changes   Terminal   Surface   Preview) ---
+                // --- Left Cluster: Pure minimal context (no fake macOS app menu!) ---
                 var lx: Float = leftStartX
-
-                // Optional subtle 4pt live status speck ONLY when actively working or waiting (zero dot when calm!)
-                let hasActivePulse = (state.livePendingCount > 0 || !state.pendingRequests.isEmpty || state.livePhase == "working")
-                if hasActivePulse {
-                    let speckCol: SIMD4<Float> = (state.livePendingCount > 0 || !state.pendingRequests.isEmpty)
-                        ? pal.warnAmber
-                        : activeTextCol
-                    ctx.addSolidRect(
-                        x: lx, y: rowMidY - 2.0, w: 4.0, h: 4.0,
-                        radius: 2.0, fill: speckCol, opacity: easeAlpha * 0.88
-                    )
-                    lx += 10
-                }
-
-                // Clean `Superspace` wordmark (opens `⌘K` Command Palette)
-                let brandLabel = "Superspace"
-                let brandW = Float(atlas.measureWidth(text: brandLabel, role: .semibold, sizePt: 12.5))
-                ctx.drawLine(
-                    brandLabel,
-                    x: lx, y: textY - 0.5,
-                    role: .semibold, sizePt: 12.5,
-                    color: activeTextCol, opacity: easeAlpha * 0.94
-                )
-                if canHit {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(brandW + 16), height: CGFloat(hitH)),
-                        action: .toggleCommandPalette
-                    ))
-                }
-                lx += brandW + 28
-
-                // In Fullscreen Sky, show calm borderless `← Split` action
                 if expClamped > 0.35 {
                     let splitLabel = "← Split"
                     let splitW = Float(atlas.measureWidth(text: splitLabel, role: .medium, sizePt: 12.0))
@@ -406,39 +438,46 @@ public enum SkyOverlayView {
                                 action: .toggleFullscreen
                             ))
                         }
-                        lx += splitW + 24
                     }
-                }
-
-                // Pure Typography Space Surfaces — ZERO nested boxes or pills!
-                // Active surfaces shine crisp white with a whisper 10×1.5pt luminous indicator bar underneath.
-                let surfaceControls: [CompanionSlotKind] = [.diffs, .terminal, .surface, .web]
-                for kind in surfaceControls {
-                    let isActive = slots.contains(kind)
-                    let role: FontRole = isActive ? .medium : .regular
-                    let w = Float(atlas.measureWidth(text: kind.shortLabel, role: role, sizePt: 12.0))
-                    if lx + w > leftMaxX { break }
-                    ctx.drawLine(
-                        kind.shortLabel,
-                        x: lx, y: textY,
-                        role: role, sizePt: 12.0,
-                        color: isActive ? activeTextCol : quietTextCol,
-                        opacity: easeAlpha * (isActive ? 0.96 : 0.52)
-                    )
-                    if isActive {
-                        let barW: Float = 10
-                        ctx.addSolidRect(
-                            x: lx + (w - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
-                            radius: 0.75, fill: lightBarCol, opacity: easeAlpha
+                } else {
+                    // Calm active workspace/project context (clicking opens `⌘K` Command Palette)
+                    let rawProject: String = {
+                        if let p = state.activeSession?.projectName, !p.isEmpty { return p }
+                        if let cwd = state.activeSessionCwd, !cwd.isEmpty { return (cwd as NSString).lastPathComponent }
+                        return ""
+                    }()
+                    if !rawProject.isEmpty && lx + 40 < leftMaxX {
+                        let hasActivePulse = (state.livePendingCount > 0 || !state.pendingRequests.isEmpty || state.livePhase == "working")
+                        if hasActivePulse {
+                            let speckCol: SIMD4<Float> = (state.livePendingCount > 0 || !state.pendingRequests.isEmpty)
+                                ? pal.warnAmber
+                                : activeTextCol
+                            ctx.addSolidRect(
+                                x: lx, y: rowMidY - 2.0, w: 4.0, h: 4.0,
+                                radius: 2.0, fill: speckCol, opacity: easeAlpha * 0.88
+                            )
+                            lx += 10
+                        }
+                        let projLabel = atlas.truncateSingleLine(
+                            text: rawProject,
+                            role: .medium,
+                            sizePt: 12.0,
+                            maxWidthPt: CGFloat(max(40, leftMaxX - lx))
                         )
+                        let projW = Float(atlas.measureWidth(text: projLabel, role: .medium, sizePt: 12.0))
+                        ctx.drawLine(
+                            projLabel,
+                            x: lx, y: textY,
+                            role: .medium, sizePt: 12.0,
+                            color: quietTextCol, opacity: easeAlpha * 0.72
+                        )
+                        if canHit {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(projW + 16), height: CGFloat(hitH)),
+                                action: .toggleCommandPalette
+                            ))
+                        }
                     }
-                    if canHit {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(w + 16), height: CGFloat(hitH)),
-                            action: .toggleSlot(kind)
-                        ))
-                    }
-                    lx += w + 22
                 }
             }
         }
@@ -823,20 +862,58 @@ public enum SkyOverlayView {
             }
         }
 
-        // 5G. Optional 120Hz Telemetry HUD (Toggle with Cmd+I / Cmd+Shift+H or --hud) — sits cleanly below hardware notch!
+        // 5G. Compact Top-Right Liquid Glass Telemetry Popover (toggled via the 3-bar top-right icon or Cmd+I)
         if state.showHud && workspaceAlpha > 0.05 {
             let hz = state.lastPresentedIntervalMs > 0.1 ? Int((1000.0 / state.lastPresentedIntervalMs).rounded()) : 120
-            let osrTag = state.osrFramesReceived > 0 ? " · OSR \(state.osrFramesReceived)f" : ""
-            let hudText = String(format: "%d Hz · Pres %.2f ms · GPU %.2f ms · Idle %d%@", hz, state.lastPresentedIntervalMs, state.lastGpuTimeMs, state.idleSuspensionCount, osrTag)
-            let hudW = Float(atlas.measureWidth(text: hudText, role: .mono, sizePt: 10.5)) + 20
-            let hudX = (windowW - hudW) * 0.5
-            let hudY: Float = 10 + topInset + menuReveal * 42
-            ctx.addSkyGlassRect(
-                x: hudX, y: hudY, w: hudW, h: 24, radius: 12,
-                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.75,
-                opacity: 0.92 * workspaceAlpha, glassStrength: 0.95
+            var rows: [(String, String)] = [
+                ("Refresh", "\(hz) Hz"),
+                ("Frame", String(format: "%.2f ms", state.lastPresentedIntervalMs)),
+                ("GPU", String(format: "%.2f ms", state.lastGpuTimeMs)),
+                ("Idle sleeps", "\(state.idleSuspensionCount)")
+            ]
+            if state.osrFramesReceived > 0 {
+                rows.append(("Web frames", "\(state.osrFramesReceived)"))
+            }
+
+            let popW: Float = 188
+            let rowH: Float = 22
+            let padY: Float = 12
+            let popH: Float = padY * 2 + Float(rows.count) * rowH
+            let hasNotchBand = (state.safeArea.top >= 24 && state.safeArea.topCutoutRectPt.width > 20)
+            let popX = max(16, windowW - popW - 18)
+            let popY: Float = (hasNotchBand ? max(32, state.safeArea.top) : (menuReveal > 0.05 ? 36 : 10)) + 8
+
+            ctx.addShadowRect(
+                x: popX, y: popY + 4, w: popW, h: popH,
+                radius: 14, spread: 16, opacity: 0.24 * workspaceAlpha
             )
-            ctx.drawLine(hudText, x: hudX + 10, y: hudY + 5, role: .mono, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92 * workspaceAlpha)
+            ctx.addSkyGlassRect(
+                x: popX, y: popY, w: popW, h: popH, radius: 14,
+                fill: pal.glassFill, border: pal.glassBorder, borderWidth: 0.65,
+                opacity: 0.95 * workspaceAlpha, glassStrength: 0.95
+            )
+
+            var ry = popY + padY
+            for (label, value) in rows {
+                ctx.drawLine(
+                    label,
+                    x: popX + 14, y: ry + 3.5,
+                    role: .regular, sizePt: 11.5,
+                    color: pal.skyTextMuted, opacity: 0.85 * workspaceAlpha
+                )
+                let valW = Float(atlas.measureWidth(text: value, role: .monoMedium, sizePt: 11.0))
+                ctx.drawLine(
+                    value,
+                    x: popX + popW - 14 - valW, y: ry + 4.0,
+                    role: .monoMedium, sizePt: 11.0,
+                    color: pal.skyTextPrimary, opacity: 0.95 * workspaceAlpha
+                )
+                ry += rowH
+            }
+            ctx.hitRegions.append(HitRegion(
+                rectPt: CGRect(x: CGFloat(popX), y: CGFloat(popY), width: CGFloat(popW), height: CGFloat(popH)),
+                action: .executePaletteItem(.toggleHud)
+            ))
         }
 
         return ComposerRenderOutput(
