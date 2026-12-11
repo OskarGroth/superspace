@@ -72,6 +72,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     let realtimeVoice = RealtimeVoiceEngine()
     private let attentionNotifier = AttentionNotifier()
     private let spaceSurfaceController = SpaceSurfaceController()
+    private let multitouchGesture = MultitouchSpaceGestureController()
+    private var fiveFingerScrubActive: Bool = false
+    private var fiveFingerStartSummon: Double = 1.0
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
     private var globalKeyDownMonitor: Any?
@@ -416,6 +419,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.syncWakeWordStandby()
             self.syncHoldToTalkMonitors()
         }
+        state.onGesturePreferencesChanged = { [weak self] in
+            guard let self, !self.inHarnessMode else { return }
+            self.syncFiveFingerGestureController()
+        }
+        multitouchGesture.onGestureEvent = { [weak self] event in
+            self?.handleFiveFingerGesture(event)
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -609,6 +619,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if !inHarnessMode {
             syncHoldToTalkMonitors()
             syncWakeWordStandby()
+            syncFiveFingerGestureController()
         }
     }
 
@@ -897,6 +908,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if !inHarnessMode {
             syncHoldToTalkMonitors()
             syncWakeWordStandby()
+            syncFiveFingerGestureController()
             // Quietly pre-populate capturable macOS windows ONLY if permission is already granted
             // (never triggers an unsolicited macOS Screen Recording prompt on launch).
             if CGPreflightScreenCaptureAccess() {
@@ -950,6 +962,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func shutdown() {
+        multitouchGesture.stop()
         if let obs = windowCloseObserver {
             NotificationCenter.default.removeObserver(obs)
             windowCloseObserver = nil
@@ -2242,6 +2255,94 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             installHoldToTalkMonitors()
         } else {
             teardownHoldToTalkMonitors()
+        }
+    }
+
+    private func syncFiveFingerGestureController() {
+        guard !inHarnessMode else {
+            multitouchGesture.stop()
+            return
+        }
+        let summonPos: Float = (state.presentationMode == .osPlane)
+            ? Float(state.spaceSummonSpring.position)
+            : 0.0
+        multitouchGesture.updateSummonPosition(summonPos)
+        multitouchGesture.setEnabled(state.fiveFingerSpaceGesture)
+    }
+
+    private func handleFiveFingerGesture(_ event: FiveFingerGestureEvent) {
+        guard !inHarnessMode, state.fiveFingerSpaceGesture else { return }
+        switch event {
+        case .none:
+            return
+
+        case .began:
+            if state.presentationMode == .osPlane {
+                fiveFingerScrubActive = true
+                fiveFingerStartSummon = state.spaceSummonSpring.target
+                state.spaceSummonSpring.beginGesture(timestamp: CACurrentMediaTime())
+            }
+
+        case .changed(let progress, _):
+            if state.presentationMode == .osPlane {
+                if !fiveFingerScrubActive {
+                    fiveFingerScrubActive = true
+                    fiveFingerStartSummon = state.spaceSummonSpring.target
+                    // Bring window interactive/visible right away if scrubbing in from Ambient Orb
+                    if fiveFingerStartSummon < 0.5 && progress > 0.05 {
+                        spaceSurfaceController.willSummonOSPlane()
+                    }
+                    state.spaceSummonSpring.beginGesture(timestamp: CACurrentMediaTime())
+                }
+                let clamped = Double(max(0.0, min(1.0, progress)))
+                let delta = clamped - state.spaceSummonSpring.position
+                state.spaceSummonSpring.trackGesture(delta: delta, timestamp: CACurrentMediaTime())
+                state.syncAmbientPillSpring(immediate: false)
+                state.markDirty()
+                requestRender()
+            }
+
+        case .ended(let shouldSummon, let impulseVel):
+            let wasScrubbing = fiveFingerScrubActive
+            fiveFingerScrubActive = false
+
+            if state.presentationMode == .window {
+                // Pinch IN from Window mode -> promote cleanly into summoned OS Space
+                if shouldSummon {
+                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                    controller.handle(action: .setPresentationMode(.osPlane))
+                    multitouchGesture.updateSummonPosition(1.0)
+                }
+                return
+            }
+
+            // Already in OS Space mode: commit pinch-IN (summon) or spread-OUT (exit to macOS Desktop + Ambient Orb)
+            let alreadyAtTarget = !wasScrubbing && ((shouldSummon && state.spaceSummonSpring.target > 0.5)
+                || (!shouldSummon && state.spaceSummonSpring.target < 0.5))
+            if alreadyAtTarget {
+                multitouchGesture.updateSummonPosition(shouldSummon ? 1.0 : 0.0)
+                return
+            }
+
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            if wasScrubbing {
+                _ = state.spaceSummonSpring.endGesture()
+            }
+            let target: Double = shouldSummon ? 1.0 : 0.0
+            state.spaceSummonSpring.animate(to: target, impulseVelocity: Double(impulseVel))
+            state.syncAmbientPillSpring(immediate: false)
+            multitouchGesture.updateSummonPosition(Float(target))
+            syncPresentationMode(summoning: shouldSummon)
+
+        case .cancelled:
+            guard fiveFingerScrubActive else { return }
+            fiveFingerScrubActive = false
+            _ = state.spaceSummonSpring.endGesture()
+            state.spaceSummonSpring.animate(to: fiveFingerStartSummon)
+            state.syncAmbientPillSpring(immediate: false)
+            let summon = fiveFingerStartSummon > 0.5
+            multitouchGesture.updateSummonPosition(Float(fiveFingerStartSummon))
+            syncPresentationMode(summoning: summon)
         }
     }
 

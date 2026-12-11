@@ -2542,4 +2542,76 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(state.hasAppWindowSlotOpen)
         XCTAssertEqual(stopCount, 2)
     }
+
+    func testFiveFingerExposeGestureRecognizesPinchInSpreadOutAndCooldown() {
+        func fiveFingerRing(radius r: Float) -> [FiveFingerTouchPoint] {
+            let angles: [Float] = [0.0, 1.2566, 2.5132, 3.7699, 5.0265]
+            return angles.map { a in
+                FiveFingerTouchPoint(x: 0.5 + cos(a) * r, y: 0.5 + sin(a) * r)
+            }
+        }
+
+        var rec = FiveFingerGestureRecognizer()
+
+        // 1. Normal 3- or 4-finger gestures must never trigger
+        XCTAssertEqual(
+            rec.processFrame(activePoints: Array(fiveFingerRing(radius: 0.20).prefix(4)), timestamp: 1.0, currentSummonPosition: 1.0),
+            .none
+        )
+
+        // 2. 5-finger SPREAD OUT while Space is summoned (1.0) -> scrubs toward 0.0 and commits summon == false
+        XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.16), timestamp: 2.00, currentSummonPosition: 1.0), .none)
+        XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.16), timestamp: 2.01, currentSummonPosition: 1.0), .none)
+        let scrub1 = rec.processFrame(activePoints: fiveFingerRing(radius: 0.21), timestamp: 2.04, currentSummonPosition: 1.0)
+        if case .changed(let progress, let deltaR) = scrub1 {
+            XCTAssertLessThan(progress, 0.90)
+            XCTAssertGreaterThan(deltaR, 0.03)
+        } else {
+            XCTFail("Expected .changed scrub on 5-finger spread, got \(scrub1)")
+        }
+        let scrub2 = rec.processFrame(activePoints: fiveFingerRing(radius: 0.26), timestamp: 2.08, currentSummonPosition: 1.0)
+        if case .changed(let progress, _) = scrub2 {
+            XCTAssertLessThan(progress, 0.50)
+        } else {
+            XCTFail("Expected .changed progress drop on further spread, got \(scrub2)")
+        }
+        // Momentary 4-finger drop within 65ms grace must not prematurely cancel
+        XCTAssertEqual(
+            rec.processFrame(activePoints: Array(fiveFingerRing(radius: 0.26).prefix(4)), timestamp: 2.10, currentSummonPosition: 1.0),
+            .none
+        )
+        // Full release commits dismiss (summon == false)
+        let spreadEnd = rec.processFrame(activePoints: [], timestamp: 2.12, currentSummonPosition: 1.0)
+        if case .ended(let summon, _) = spreadEnd {
+            XCTAssertFalse(summon, "5-finger spread OUT should dismiss Space (summon == false)")
+        } else {
+            XCTFail("Expected .ended(summon: false), got \(spreadEnd)")
+        }
+
+        // 3. Cooldown prevents immediate re-trigger on staggered finger lift
+        XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.26), timestamp: 2.15, currentSummonPosition: 0.0), .none)
+
+        // 4. After cooldown, 5-finger PINCH IN while dismissed (0.0) -> scrubs toward 1.0 and commits summon == true
+        XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.28), timestamp: 3.00, currentSummonPosition: 0.0), .none)
+        XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.28), timestamp: 3.01, currentSummonPosition: 0.0), .none)
+        let pinchScrub = rec.processFrame(activePoints: fiveFingerRing(radius: 0.19), timestamp: 3.06, currentSummonPosition: 0.0)
+        if case .changed(let progress, let deltaR) = pinchScrub {
+            XCTAssertGreaterThan(progress, 0.40)
+            XCTAssertLessThan(deltaR, -0.05)
+        } else {
+            XCTFail("Expected .changed scrub on 5-finger pinch, got \(pinchScrub)")
+        }
+        let pinchEnd = rec.processFrame(activePoints: [], timestamp: 3.10, currentSummonPosition: 0.0)
+        if case .ended(let summon, _) = pinchEnd {
+            XCTAssertTrue(summon, "5-finger pinch IN should summon Space (summon == true)")
+        } else {
+            XCTFail("Expected .ended(summon: true), got \(pinchEnd)")
+        }
+
+        // 5. Tiny jitter (< deadzone) never triggers a swap
+        XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.20), timestamp: 4.00, currentSummonPosition: 1.0), .none)
+        XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.20), timestamp: 4.01, currentSummonPosition: 1.0), .none)
+        XCTAssertEqual(rec.processFrame(activePoints: fiveFingerRing(radius: 0.205), timestamp: 4.05, currentSummonPosition: 1.0), .none)
+        XCTAssertEqual(rec.processFrame(activePoints: [], timestamp: 4.08, currentSummonPosition: 1.0), .none)
+    }
 }

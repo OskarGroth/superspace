@@ -24,6 +24,7 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
     public var wakePhrase: String
     public var voiceAutoSend: Bool
     public var voiceHoldToTalkEnabled: Bool
+    public var fiveFingerSpaceGesture: Bool
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -31,7 +32,8 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         wakeWordEnabled: Bool = false,
         wakePhrase: String = "Hey Space",
         voiceAutoSend: Bool = true,
-        voiceHoldToTalkEnabled: Bool = true
+        voiceHoldToTalkEnabled: Bool = true,
+        fiveFingerSpaceGesture: Bool = true
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -39,6 +41,7 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         self.wakePhrase = wakePhrase
         self.voiceAutoSend = voiceAutoSend
         self.voiceHoldToTalkEnabled = voiceHoldToTalkEnabled
+        self.fiveFingerSpaceGesture = fiveFingerSpaceGesture
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -48,6 +51,7 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         case wakePhrase
         case voiceAutoSend
         case voiceHoldToTalkEnabled
+        case fiveFingerSpaceGesture
     }
 
     public init(from decoder: Decoder) throws {
@@ -60,6 +64,7 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         self.wakePhrase = (decodedPhrase?.isEmpty == false) ? decodedPhrase! : "Hey Space"
         self.voiceAutoSend = try container.decodeIfPresent(Bool.self, forKey: .voiceAutoSend) ?? true
         self.voiceHoldToTalkEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceHoldToTalkEnabled) ?? true
+        self.fiveFingerSpaceGesture = try container.decodeIfPresent(Bool.self, forKey: .fiveFingerSpaceGesture) ?? true
     }
 
     public static var defaultFileURL: URL {
@@ -1194,6 +1199,9 @@ public final class WorkspaceState: @unchecked Sendable {
     }
     /// When true, collapsed Ambient Floating Sky tucks smoothly into a quiet `44×44` Pearl Orb medallion until hovered, typing, or needs-you.
     public var ambientAutoTuck: Bool = true
+    /// When true, global 5-finger trackpad Exposé pinch-in / spread-out swaps smoothly into and out of OS Space.
+    public var fiveFingerSpaceGesture: Bool = true
+    public var onGesturePreferencesChanged: (() -> Void)?
     /// Live pointer hover signal over the Ambient Floating Sky Orb/Capsule.
     public var ambientPointerHovering: Bool = false
     /// Live pointer hover signal near the top edge to animate the Vision AI Menu Bar Strip.
@@ -1516,7 +1524,8 @@ public final class WorkspaceState: @unchecked Sendable {
             wakeWordEnabled: wakeWordEnabled,
             wakePhrase: wakePhrase,
             voiceAutoSend: voiceAutoSend,
-            voiceHoldToTalkEnabled: voiceHoldToTalkEnabled
+            voiceHoldToTalkEnabled: voiceHoldToTalkEnabled,
+            fiveFingerSpaceGesture: fiveFingerSpaceGesture
         )
     }
 

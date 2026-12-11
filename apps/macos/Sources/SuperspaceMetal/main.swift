@@ -122,6 +122,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
         if !isAutomatedHarness {
             let savedPrefs = MetalAppPreferences.load()
             wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
+            wsState.fiveFingerSpaceGesture = savedPrefs.fiveFingerSpaceGesture
             wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
             wsState.wakePhrase = savedPrefs.wakePhrase
             wsState.voiceAutoSend = savedPrefs.voiceAutoSend

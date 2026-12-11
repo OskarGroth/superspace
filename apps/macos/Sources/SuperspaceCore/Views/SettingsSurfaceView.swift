@@ -10,6 +10,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case setPresentationMode(WindowPresentationMode)
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
+    case toggleFiveFingerSpaceGesture
     case setBackdropStyle(BackdropStyle)
     case setBackdropEnvironment(BackdropEnvironment)
     case customizeBackdropWithAgent
@@ -233,25 +234,36 @@ public enum SettingsSurfaceView {
                     label: state.ambientAutoTuck ? "Auto-tuck orb · On" : "Auto-tuck orb · Off",
                     x: leftX,
                     y: chipY,
-                    maxW: min(contentW, 180),
+                    maxW: min(contentW, 168),
                     selected: state.ambientAutoTuck,
                     clipPx: slotClip
                 )
                 appendHit(tuckChipRect, action: .toggleAmbientAutoTuck)
 
+                let gestureChipX = Float(tuckChipRect.maxX) + 8
+                let gestureChipMaxW = max(60, (leftX + contentW) - gestureChipX)
+                let gestureChipRect = UIPrimitives.drawQuietChip(
+                    ctx: ctx,
+                    label: state.fiveFingerSpaceGesture ? "5-finger Exposé · On" : "5-finger Exposé · Off",
+                    x: gestureChipX,
+                    y: chipY,
+                    maxW: min(gestureChipMaxW, 180),
+                    selected: state.fiveFingerSpaceGesture,
+                    clipPx: slotClip
+                )
+                appendHit(gestureChipRect, action: .toggleFiveFingerSpaceGesture)
+
                 let presenceCaption: String
                 if state.presentationMode == .osPlane {
                     let backend = state.isSkyLightSpaceActive ? "SkyLight" : "Overlay"
-                    presenceCaption = "\(backend) · ⌥Space toggles full Space"
+                    presenceCaption = "\(backend) · ⌥Space or 5-finger pinch/spread swaps Space"
                 } else {
-                    presenceCaption = "⌥Space summons OS Space from any app"
+                    presenceCaption = "⌥Space or 5-finger pinch summons OS Space from any app"
                 }
-                let capX = Float(tuckChipRect.maxX) + 10
-                let capMaxW = CGFloat(max(40, (leftX + contentW) - capX))
                 ctx.drawLine(
-                    atlas.truncateSingleLine(text: presenceCaption, role: .regular, sizePt: 11.0, maxWidthPt: capMaxW),
-                    x: capX,
-                    y: chipY + 5.5,
+                    atlas.truncateSingleLine(text: presenceCaption, role: .regular, sizePt: 11.0, maxWidthPt: CGFloat(contentW)),
+                    x: leftX,
+                    y: chipY + 30.0,
                     role: .regular,
                     sizePt: 11.0,
                     color: pal.textMuted,
@@ -259,7 +271,7 @@ public enum SettingsSurfaceView {
                     clipPx: slotClip
                 )
             }
-            cursorY += 176
+            cursorY += 196
         }
 
         drawHairline(at: cursorY)

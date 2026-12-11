@@ -730,6 +730,12 @@ public final class WorkspaceController {
         case .toggleAmbientAutoTuck:
             handle(action: .toggleAmbientAutoTuck)
 
+        case .toggleFiveFingerSpaceGesture:
+            state.fiveFingerSpaceGesture.toggle()
+            state.currentPreferences.save(to: preferencesURL)
+            state.onGesturePreferencesChanged?()
+            state.markDirty()
+
         case .setBackdropStyle(let style):
             state.backdropConfig.style = style
             state.markDirty()
