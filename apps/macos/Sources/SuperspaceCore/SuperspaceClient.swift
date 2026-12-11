@@ -2032,9 +2032,20 @@ public final class SuperspaceClient: @unchecked Sendable {
                         s.selectedArtifactId = nil
                     }
                 } else {
+                    let prevSelected = s.selectedArtifact
                     s.spaceArtifacts = parsed
                     if s.selectedArtifactId == nil || !parsed.contains(where: { $0.id == s.selectedArtifactId }) {
-                        s.selectedArtifactId = parsed.first?.id
+                        let preferredNative = parsed.first(where: {
+                            $0.kind == "surface" || $0.kind == "document" || $0.kind == "decision"
+                        })
+                        s.selectedArtifactId = preferredNative?.id ?? parsed.first?.id
+                    }
+                    let nextSelected = s.selectedArtifact
+                    if s.hasWebSlotOpen,
+                       let next = nextSelected,
+                       (next.kind == "visual" || next.kind == "preview"),
+                       (prevSelected?.id != next.id || prevSelected?.updatedAt != next.updatedAt || prevSelected?.content != next.content) {
+                        s.onWebContentChanged?()
                     }
                 }
                 s.markDirty()

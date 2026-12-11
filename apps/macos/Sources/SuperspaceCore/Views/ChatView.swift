@@ -63,13 +63,13 @@ public enum ChatView {
         var headerRightX = cx + cw - 14
         let headerY = 11 + driftY * 0.25
 
-        // Archive pill
+        // Archive pill (quiet borderless soft frosted fill)
         let archW: Float = 54
         let archRect = CGRect(x: CGFloat(headerRightX - archW), y: CGFloat(headerY), width: CGFloat(archW), height: 22)
         ctx.addSolidRect(
             x: Float(archRect.minX), y: Float(archRect.minY), w: archW, h: 22,
-            radius: 11, fill: pal.activePillFill, border: pal.hairlineColor, borderWidth: 0.65,
-            opacity: splitChatAlpha * 0.88
+            radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+            opacity: splitChatAlpha * 0.85
         )
         ctx.drawLine(
             "Archive",
@@ -81,7 +81,7 @@ public enum ChatView {
         }
         headerRightX -= (archW + 5)
 
-        // Stop pill when working
+        // Stop pill when working (subtle red border to highlight active interrupt)
         if state.livePhase == "working" {
             let stopW: Float = 44
             let stopRect = CGRect(x: CGFloat(headerRightX - stopW), y: CGFloat(headerY), width: CGFloat(stopW), height: 22)
@@ -101,7 +101,7 @@ public enum ChatView {
             headerRightX -= (stopW + 5)
         }
 
-        // Permission Mode pill (`Ask / Auto / Plan / Super`)
+        // Permission Mode pill (`Ask / Auto / Plan / Super` — quiet borderless frosted fill, subtle amber rim in Super mode)
         let modeLabel = permissionModeLabel(state.activePermissionMode)
         let modeW = Float(atlas.measureWidth(text: modeLabel, role: .medium, sizePt: 10.5)) + 16
         let modeRect = CGRect(x: CGFloat(headerRightX - modeW), y: CGFloat(headerY), width: CGFloat(modeW), height: 22)
@@ -111,12 +111,12 @@ public enum ChatView {
             : (state.activePermissionMode == "auto" ? SIMD4<Float>(0.34, 0.66, 0.99, 0.16) : pal.activePillFill)
         let modeBorder: SIMD4<Float> = isSuperMode
             ? SIMD4<Float>(0.98, 0.64, 0.14, 0.48)
-            : pal.activePillBorder
+            : .zero
         let modeTextCol: SIMD4<Float> = isSuperMode ? pal.warnAmber : pal.textSecondary
         ctx.addSolidRect(
             x: Float(modeRect.minX), y: Float(modeRect.minY), w: modeW, h: 22,
-            radius: 11, fill: modeTint, border: modeBorder, borderWidth: 0.75,
-            opacity: splitChatAlpha
+            radius: 11, fill: modeTint, border: modeBorder, borderWidth: isSuperMode ? 0.75 : 0,
+            opacity: splitChatAlpha * (isSuperMode ? 1.0 : 0.88)
         )
         ctx.drawLine(
             modeLabel,
@@ -136,11 +136,6 @@ public enum ChatView {
             x: cx + 20, y: 13 + driftY * 0.25,
             role: .semibold, sizePt: 14,
             color: pal.textPrimary, opacity: splitChatAlpha
-        )
-
-        ctx.addSolidRect(
-            x: cx + 18, y: 44 + driftY * 0.25, w: cw - 36, h: 0.75,
-            radius: 0, fill: pal.hairlineColor, opacity: splitChatAlpha
         )
 
         let threadTop: Float = 54

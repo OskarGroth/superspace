@@ -33,7 +33,19 @@ public enum NativeSurfaceView {
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
-        let resolvedArtifact: SpaceArtifact? = state.selectedArtifact ?? (state.demoMode ? WorkspaceState.defaultNativeSurface : nil)
+        let isNativeArtifact: (SpaceArtifact) -> Bool = { art in
+            art.kind == "surface" || art.kind == "document" || art.kind == "decision"
+        }
+        let resolvedArtifact: SpaceArtifact?
+        if let selected = state.selectedArtifact, isNativeArtifact(selected) {
+            resolvedArtifact = selected
+        } else if let firstNative = state.spaceArtifacts.first(where: isNativeArtifact) {
+            resolvedArtifact = firstNative
+        } else if state.demoMode {
+            resolvedArtifact = WorkspaceState.defaultNativeSurface
+        } else {
+            resolvedArtifact = nil
+        }
         let contentW = min(max(180, aw - 36), 760)
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? 56 : 12

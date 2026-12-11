@@ -130,6 +130,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
     private var windowCloseObserver: NSObjectProtocol?
     private var remoteTerminal: RemoteTerminalClient?
     private var remoteTerminalSessionId: String?
+    private var userRequestedPreviewPort: Bool = false
     private let voiceRecorder = NativeVoiceRecorder()
     private let attentionNotifier = AttentionNotifier()
 
@@ -249,6 +250,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         }
         client.onPreviewOriginActivated = { [weak self] origin in
             guard let self else { return }
+            self.userRequestedPreviewPort = true
             if let url = URL(string: origin) {
                 self.selectPreviewURL(url)
             } else {
@@ -430,6 +432,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
     }
 
     func selectPreviewURL(_ url: URL) {
+        userRequestedPreviewPort = true
         syncOSRLifecycle()
         if osrBridge.isRunning {
             osrBridge.loadURL(url.absoluteString, contentKey: "preview:\(url.absoluteString)")
@@ -781,31 +784,91 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         }
     }
 
+    private func updatePreviewIntent(forAction action: HitAction) {
+        switch action {
+        case .activatePreviewPort:
+            userRequestedPreviewPort = true
+        case .selectArtifact(let aid):
+            if let art = state.spaceArtifacts.first(where: { $0.id == aid }),
+               (art.kind == "visual" || art.kind == "preview") {
+                userRequestedPreviewPort = false
+            }
+        default:
+            break
+        }
+    }
+
+    private func updatePreviewIntent(forPaletteCommand cmd: PaletteCommandID) {
+        switch cmd {
+        case .activatePreviewPort:
+            userRequestedPreviewPort = true
+        case .selectArtifact(let aid):
+            if let art = state.spaceArtifacts.first(where: { $0.id == aid }),
+               (art.kind == "visual" || art.kind == "preview") {
+                userRequestedPreviewPort = false
+            }
+        default:
+            break
+        }
+    }
+
     func syncWebContent() {
         guard osrBridge.isRunning else { return }
         let light = state.lightModeTarget
-        if let origin = state.previewStatus.origin, !origin.isEmpty, state.previewStatus.activePort != nil {
+
+        // 1. Explicit user-requested live preview port takes top priority while active
+        if userRequestedPreviewPort,
+           let origin = state.previewStatus.origin, !origin.isEmpty,
+           state.previewStatus.activePort != nil {
             osrBridge.loadURL(origin, contentKey: "preview:\(origin)")
-        } else if let art = state.selectedArtifact, art.kind == "visual" {
+            return
+        }
+
+        // 2. Selected "visual" HTML/Canvas/SVG Space artifact
+        if let art = state.selectedArtifact, art.kind == "visual" {
             let html = ChromiumOSRBridge.wrapVisualFragment(
                 title: art.title,
                 bodyHTML: art.content,
                 lightMode: light
             )
-            osrBridge.loadHTML(html, contentKey: "artifact:\(art.id):\(light ? 1 : 0)")
-        } else if let vis = state.inlineVisualHTML {
+            osrBridge.loadHTML(html, contentKey: "artifact:\(art.id):\(art.updatedAt):\(light ? 1 : 0)")
+            return
+        }
+
+        // 3. Selected "preview" Space artifact
+        if let art = state.selectedArtifact, art.kind == "preview" {
+            let trimmedURL = art.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedURL.hasPrefix("http://") || trimmedURL.hasPrefix("https://") {
+                osrBridge.loadURL(trimmedURL, contentKey: "preview-art:\(art.id)")
+                return
+            } else if let origin = state.previewStatus.origin, !origin.isEmpty, state.previewStatus.activePort != nil {
+                osrBridge.loadURL(origin, contentKey: "preview:\(origin)")
+                return
+            }
+        }
+
+        // 4. Active live preview dev server origin
+        if let origin = state.previewStatus.origin, !origin.isEmpty, state.previewStatus.activePort != nil {
+            osrBridge.loadURL(origin, contentKey: "preview:\(origin)")
+            return
+        }
+
+        // 5. Latest inline visual HTML block from the active chat thread
+        if let vis = state.inlineVisualHTML {
             let html = ChromiumOSRBridge.wrapVisualFragment(
                 title: vis.title,
                 bodyHTML: vis.html,
                 lightMode: light
             )
             osrBridge.loadHTML(html, contentKey: "inline:\(vis.title):\(vis.html.count):\(light ? 1 : 0)")
-        } else {
-            osrBridge.loadHTML(
-                ChromiumOSRBridge.builtInInteractiveHTML,
-                contentKey: "builtin-live-web-stress"
-            )
+            return
         }
+
+        // 6. Built-in calm static fallback surface
+        osrBridge.loadHTML(
+            ChromiumOSRBridge.builtInInteractiveHTML,
+            contentKey: "builtin-live-web-stress"
+        )
     }
 
     private func webSlotRectPt() -> CGRect? {
@@ -936,7 +999,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
         frameIndex += 1
 
         // True damage-driven 0Hz idle suspension when settled and calm
-        if !inHarnessMode && !pinchActive && state.canSuspendTo0Hz {
+        if !inHarnessMode && !pinchActive && !renderer.hasPendingTargetResize && state.canSuspendTo0Hz {
             displayLink?.isPaused = true
             state.isDisplaySuspended = true
             state.idleSuspensionCount += 1
@@ -1073,6 +1136,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             // While `⌘K` Command Palette is open, only allow executing a palette item or clicking inside the card
             if renderer.commandPalette.isOpen {
                 if case .executePaletteItem(let cmd) = region.action {
+                    updatePreviewIntent(forPaletteCommand: cmd)
                     controller.executePaletteCommand(cmd)
                     return
                 }
@@ -1097,6 +1161,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
                 handleArtifactAreaPointerDown(pt: pt, event: event)
                 return
             default:
+                updatePreviewIntent(forAction: region.action)
                 controller.handle(action: region.action)
                 return
             }
@@ -1693,6 +1758,7 @@ final class MetalWorkspaceView: NSView, NSTextViewDelegate, WorkspaceHostDelegat
             }
             if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
                 if let item = renderer.commandPalette.selectedItem() {
+                    updatePreviewIntent(forPaletteCommand: item.action)
                     controller.executePaletteCommand(item.action)
                 } else {
                     controller.setFocus(.none)

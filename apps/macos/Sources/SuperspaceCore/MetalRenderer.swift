@@ -61,6 +61,16 @@ public final class MetalRenderer {
     private var blur32nd: MTLTexture?
     private var captureTex: MTLTexture?
     private var cachedTexSize: (Int, Int) = (0, 0)
+    private var lastTargetReallocTime: CFAbsoluteTime = 0
+    private var pendingExactTargetSize: (Int, Int)? = nil
+
+    public var hasPendingTargetResize: Bool {
+        pendingExactTargetSize != nil
+    }
+
+    public var needsTargetSettleRealloc: Bool {
+        pendingExactTargetSize != nil && (CFAbsoluteTimeGetCurrent() - lastTargetReallocTime) >= 0.10
+    }
 
     private struct BlurUniformsGPU {
         var texelSize: SIMD2<Float>
@@ -173,10 +183,31 @@ public final class MetalRenderer {
     private func ensureTargets(width: Int, height: Int, needCapture: Bool) {
         let w = max(width, 4)
         let h = max(height, 4)
-        if cachedTexSize.0 == w && cachedTexSize.1 == h && blurQuarter != nil && blur32nd != nil && (!needCapture || captureTex != nil) {
+        let hasCoreTargets = blurQuarter != nil &&
+            contoursHalfTex != nil &&
+            contoursBlurTex != nil &&
+            blurEighth != nil &&
+            blurSixteenth != nil &&
+            blur32nd != nil
+
+        if cachedTexSize.0 == w && cachedTexSize.1 == h && hasCoreTargets && (!needCapture || captureTex != nil) {
+            pendingExactTargetSize = nil
             return
         }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if hasCoreTargets && !needCapture {
+            let largeDelta = abs(w - cachedTexSize.0) > max(128, cachedTexSize.0 / 4) ||
+                abs(h - cachedTexSize.1) > max(128, cachedTexSize.1 / 4)
+            if !largeDelta && (now - lastTargetReallocTime) < 0.10 {
+                pendingExactTargetSize = (w, h)
+                return
+            }
+        }
+
         cachedTexSize = (w, h)
+        lastTargetReallocTime = now
+        pendingExactTargetSize = nil
 
         func makeTex(_ tw: Int, _ th: Int, shared: Bool = false) -> MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(
@@ -276,11 +307,12 @@ public final class MetalRenderer {
         let pxW = max(4, drawable.texture.width)
         let pxH = max(4, drawable.texture.height)
         let wantCapture = captureToPNGPath != nil
-        ensureTargets(width: pxW, height: pxH, needCapture: wantCapture)
 
         guard inflightSemaphore.wait(timeout: .now() + .milliseconds(16)) == .success else {
             return false
         }
+
+        ensureTargets(width: pxW, height: pxH, needCapture: wantCapture)
 
         guard let cmdBuf = commandQueue.makeCommandBuffer(),
               let blurQuarter = blurQuarter else {
@@ -351,11 +383,12 @@ public final class MetalRenderer {
     ) -> MTLTexture? {
         let pxW = max(4, widthPx ?? scene.windowSizePx.width)
         let pxH = max(4, heightPx ?? scene.windowSizePx.height)
-        ensureTargets(width: pxW, height: pxH, needCapture: true)
 
         guard inflightSemaphore.wait(timeout: .now() + .milliseconds(32)) == .success else {
             return nil
         }
+
+        ensureTargets(width: pxW, height: pxH, needCapture: true)
 
         guard let cmdBuf = commandQueue.makeCommandBuffer(),
               let blurQuarter = blurQuarter,

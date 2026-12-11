@@ -1255,8 +1255,10 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
     /// Wraps a raw agent `superspace-ui` / `visual` HTML fragment in Superspace's quiet obsidian visual shell.
     static func wrapVisualFragment(title: String, bodyHTML: String, lightMode: Bool) -> String {
         let cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;\">"
-        let trimmed = bodyHTML.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("<!doctype") || trimmed.lowercased().hasPrefix("<html") {
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
+        let trimmed = bodyHTML.trimmingCharacters(in: trimChars)
+        let lower = trimmed.lowercased()
+        if lower.contains("<!doctype") || lower.contains("<html") {
             return insertCSPMeta(cspMeta, intoFullDocument: trimmed)
         }
         let bg = lightMode ? "#f5f7fb" : "#0a0d16"

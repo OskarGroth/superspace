@@ -208,8 +208,8 @@ public enum CommandPaletteView {
         )
         ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
 
-        let sheetW: Float = min(500, max(340, windowW - 80))
-        let sheetH: Float = 368
+        let sheetW: Float = min(520, max(360, windowW - 80))
+        let sheetH: Float = 338
         let sheetX: Float = (windowW - sheetW) * 0.5
         let sheetY: Float = max(56, (windowH - sheetH) * 0.44)
         let sheetClip = SIMD4<Float>(sheetX * scale, sheetY * scale, sheetW * scale, sheetH * scale)
@@ -223,6 +223,8 @@ public enum CommandPaletteView {
         )
 
         let badgeFill = mixColor(SIMD4<Float>(1, 1, 1, 0.10), SIMD4<Float>(0.08, 0.12, 0.22, 0.09), pal.light)
+        let activeTintFill = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.22)
+        let activeTintBorder = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.55)
 
         // Header
         ctx.addSolidRect(
@@ -245,97 +247,189 @@ public enum CommandPaletteView {
 
         ctx.addSolidRect(x: sheetX + 14, y: sheetY + 48, w: sheetW - 28, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip)
 
-        // Setting rows helper
-        var rowY = sheetY + 60
-        let rowH: Float = 46
+        var rowY = sheetY + 58
 
-        func drawRow(title: String, subtitle: String, buttonLabel: String, accent: Bool = false, danger: Bool = false, action: HitAction) {
-            let btnW = max(72, Float(atlas.measureWidth(text: buttonLabel, role: .medium, sizePt: 11)) + 20)
-            let btnX = sheetX + sheetW - btnW - 18
+        // 1. Appearance: Dark Obsidian / Nordic Daylight tactile selector
+        do {
+            let lightLabel = "Nordic Daylight"
+            let darkLabel = "Dark Obsidian"
+            let lightW = Float(atlas.measureWidth(text: lightLabel, role: .medium, sizePt: 10.8)) + 18
+            let darkW = Float(atlas.measureWidth(text: darkLabel, role: .medium, sizePt: 10.8)) + 18
+            let lightX = sheetX + sheetW - lightW - 18
+            let darkX = lightX - darkW - 6
             let btnY = rowY + 8
-            let btnRect = CGRect(x: CGFloat(btnX), y: CGFloat(btnY), width: CGFloat(btnW), height: 26)
+            let textMaxW = CGFloat(max(80, darkX - (sheetX + 20) - 12))
 
-            let fill: SIMD4<Float>
-            let border: SIMD4<Float>
-            let txtCol: SIMD4<Float>
-            if danger {
-                fill = SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.18)
-                border = SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.45)
-                txtCol = pal.badRose
-            } else if accent {
-                fill = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.22)
-                border = SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.55)
-                txtCol = pal.skyTextPrimary
-            } else {
-                fill = badgeFill
-                border = pal.glassBorder
-                txtCol = pal.skyTextPrimary
+            ctx.drawLine("Appearance", x: sheetX + 20, y: rowY + 4, role: .semibold, sizePt: 12.5, color: pal.skyTextPrimary, opacity: 0.96, clipPx: sheetClip)
+            let themeSub = state.lightModeTarget ? "Nordic Daylight surface" : "Quiet Obsidian surface"
+            ctx.drawLine(atlas.truncateSingleLine(text: themeSub, role: .regular, sizePt: 10.8, maxWidthPt: textMaxW), x: sheetX + 20, y: rowY + 21, role: .regular, sizePt: 10.8, color: pal.skyTextMuted, opacity: 0.80, clipPx: sheetClip)
+
+            let darkActive = !state.lightModeTarget
+            let darkRect = CGRect(x: CGFloat(darkX), y: CGFloat(btnY), width: CGFloat(darkW), height: 26)
+            ctx.addSolidRect(
+                x: darkX, y: btnY, w: darkW, h: 26, radius: 13,
+                fill: darkActive ? activeTintFill : badgeFill,
+                border: darkActive ? activeTintBorder : pal.glassBorder,
+                borderWidth: darkActive ? 0.85 : 0.65,
+                opacity: 1.0, clipPx: sheetClip
+            )
+            ctx.drawLine(darkLabel, x: darkX + 9, y: btnY + 6.5, role: darkActive ? .semibold : .medium, sizePt: 10.8, color: darkActive ? pal.skyTextPrimary : pal.skyTextMuted, opacity: 0.96, clipPx: sheetClip)
+            if !darkActive {
+                ctx.hitRegions.append(HitRegion(rectPt: darkRect, action: .toggleTheme))
             }
 
-            let textMaxW = CGFloat(max(80, btnX - (sheetX + 20) - 12))
-            ctx.drawLine(atlas.truncateSingleLine(text: title, role: .semibold, sizePt: 12.5, maxWidthPt: textMaxW), x: sheetX + 20, y: rowY + 4, role: .semibold, sizePt: 12.5, color: pal.skyTextPrimary, opacity: 0.96, clipPx: sheetClip)
-            ctx.drawLine(atlas.truncateSingleLine(text: subtitle, role: .regular, sizePt: 10.8, maxWidthPt: textMaxW), x: sheetX + 20, y: rowY + 21, role: .regular, sizePt: 10.8, color: pal.skyTextMuted, opacity: 0.80, clipPx: sheetClip)
+            let lightActive = state.lightModeTarget
+            let lightRect = CGRect(x: CGFloat(lightX), y: CGFloat(btnY), width: CGFloat(lightW), height: 26)
+            ctx.addSolidRect(
+                x: lightX, y: btnY, w: lightW, h: 26, radius: 13,
+                fill: lightActive ? activeTintFill : badgeFill,
+                border: lightActive ? activeTintBorder : pal.glassBorder,
+                borderWidth: lightActive ? 0.85 : 0.65,
+                opacity: 1.0, clipPx: sheetClip
+            )
+            ctx.drawLine(lightLabel, x: lightX + 9, y: btnY + 6.5, role: lightActive ? .semibold : .medium, sizePt: 10.8, color: lightActive ? pal.skyTextPrimary : pal.skyTextMuted, opacity: 0.96, clipPx: sheetClip)
+            if !lightActive {
+                ctx.hitRegions.append(HitRegion(rectPt: lightRect, action: .toggleTheme))
+            }
 
-            ctx.addSolidRect(x: btnX, y: btnY, w: btnW, h: 26, radius: 13, fill: fill, border: border, borderWidth: 0.75, opacity: 1.0, clipPx: sheetClip)
-            let lw = Float(atlas.measureWidth(text: buttonLabel, role: .medium, sizePt: 11))
-            ctx.drawLine(buttonLabel, x: btnX + (btnW - lw) * 0.5, y: btnY + 6.5, role: .medium, sizePt: 11, color: txtCol, opacity: 0.96, clipPx: sheetClip)
-            ctx.hitRegions.append(HitRegion(rectPt: btnRect, action: action))
-
-            rowY += rowH
+            rowY += 50
             ctx.addSolidRect(x: sheetX + 18, y: rowY - 3, w: sheetW - 36, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: 0.75, clipPx: sheetClip)
         }
 
-        let hostDesc = "\(state.hostURL.absoluteString) · \(state.connected ? "Connected" : "Offline")"
-        drawRow(
-            title: "Host & Pairing",
-            subtitle: hostDesc,
-            buttonLabel: state.paired ? "Re-pair" : "Pair ⌘P",
-            accent: !state.paired,
-            action: .promptPairing
-        )
+        // 2. Host & Pairing
+        do {
+            let pairLabel = "Pair Host (⌘P)"
+            let btnW = max(92, Float(atlas.measureWidth(text: pairLabel, role: .medium, sizePt: 11)) + 20)
+            let btnX = sheetX + sheetW - btnW - 18
+            let btnY = rowY + 8
+            let btnRect = CGRect(x: CGFloat(btnX), y: CGFloat(btnY), width: CGFloat(btnW), height: 26)
+            let textMaxW = CGFloat(max(80, btnX - (sheetX + 20) - 12))
 
-        drawRow(
-            title: "Appearance",
-            subtitle: state.lightModeTarget ? "Nordic Daylight · calm porcelain surface" : "Quiet Obsidian · low-glare dark canvas",
-            buttonLabel: state.lightModeTarget ? "Switch Dark" : "Switch Light",
-            action: .toggleTheme
-        )
+            ctx.addSolidRect(
+                x: sheetX + 20, y: rowY + 9, w: 6, h: 6, radius: 3,
+                fill: state.connected ? pal.goodGreen : pal.warnAmber,
+                opacity: 0.96, clipPx: sheetClip
+            )
+            ctx.drawLine("Host & Pairing", x: sheetX + 31, y: rowY + 4, role: .semibold, sizePt: 12.5, color: pal.skyTextPrimary, opacity: 0.96, clipPx: sheetClip)
+            let hostDesc = "\(state.hostURL.absoluteString) · \(state.connected ? "Connected" : "Offline")"
+            ctx.drawLine(atlas.truncateSingleLine(text: hostDesc, role: .regular, sizePt: 10.8, maxWidthPt: textMaxW), x: sheetX + 20, y: rowY + 21, role: .regular, sizePt: 10.8, color: pal.skyTextMuted, opacity: 0.80, clipPx: sheetClip)
 
-        drawRow(
-            title: "Default Permission Mode",
-            subtitle: "Active session mode: \(permissionModeLabel(state.activePermissionMode))",
-            buttonLabel: "Cycle Mode",
-            action: .cyclePermissionMode
-        )
+            let accentPair = !state.paired || !state.connected
+            ctx.addSolidRect(
+                x: btnX, y: btnY, w: btnW, h: 26, radius: 13,
+                fill: accentPair ? activeTintFill : badgeFill,
+                border: accentPair ? activeTintBorder : pal.glassBorder,
+                borderWidth: 0.75, opacity: 1.0, clipPx: sheetClip
+            )
+            let lw = Float(atlas.measureWidth(text: pairLabel, role: .medium, sizePt: 11))
+            ctx.drawLine(pairLabel, x: btnX + (btnW - lw) * 0.5, y: btnY + 6.5, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: 0.96, clipPx: sheetClip)
+            ctx.hitRegions.append(HitRegion(rectPt: btnRect, action: .promptPairing))
 
-        drawRow(
-            title: "Voice Dictation",
-            subtitle: state.voiceRecording ? "Microphone live · coral-pearl orb active" : "Dictate prompts directly into the Sky capsule",
-            buttonLabel: state.voiceRecording ? "Stop Mic" : "Start Mic",
-            accent: state.voiceRecording,
-            action: .toggleVoice
-        )
+            rowY += 50
+            ctx.addSolidRect(x: sheetX + 18, y: rowY - 3, w: sheetW - 36, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: 0.75, clipPx: sheetClip)
+        }
 
-        let osrDesc = webProvider.isRunning
-            ? "Running (\(webProvider.frameCount) IOSurface frames)"
-            : "Asleep · 0 MB on-demand"
-        drawRow(
-            title: "Chromium GPU OSR",
-            subtitle: osrDesc,
-            buttonLabel: webProvider.isRunning ? "Shut Down" : "Open Web",
-            danger: webProvider.isRunning,
-            action: webProvider.isRunning ? .shutdownOSR : .toggleSlot(.web)
-        )
+        // 3. Workspace Controls (Surface, Web Preview, Fullscreen, Voice Dictation, Mode, HUD)
+        do {
+            rowY += 6
+            ctx.drawLine("WORKSPACE CONTROLS", x: sheetX + 20, y: rowY, role: .semibold, sizePt: 10, color: pal.skyTextMuted, opacity: 0.85, clipPx: sheetClip)
+            rowY += 18
 
-        drawRow(
-            title: "120Hz Performance HUD",
-            subtitle: "Show live presentation interval, GPU time & 0Hz idle counter",
-            buttonLabel: state.showHud ? "Hide HUD" : "Show HUD",
-            action: .executePaletteItem(.toggleHud)
-        )
+            let chipH: Float = 28
+            let chipGap: Float = 7
+            let maxRightX = sheetX + sheetW - 18
+
+            func drawControlRow(_ items: [(label: String, active: Bool, warm: Bool, action: HitAction)]) {
+                var cx = sheetX + 20
+                for item in items {
+                    let w = Float(atlas.measureWidth(text: item.label, role: item.active ? .semibold : .medium, sizePt: 11)) + 20
+                    if cx + w > maxRightX && cx > sheetX + 24 { break }
+                    let rect = CGRect(x: CGFloat(cx), y: CGFloat(rowY), width: CGFloat(w), height: CGFloat(chipH))
+                    let fill: SIMD4<Float>
+                    let border: SIMD4<Float>
+                    let txtCol: SIMD4<Float>
+                    if item.warm && item.active {
+                        fill = SIMD4<Float>(0.98, 0.36, 0.30, 0.24)
+                        border = SIMD4<Float>(0.98, 0.48, 0.40, 0.60)
+                        txtCol = pal.skyTextPrimary
+                    } else if item.active {
+                        fill = activeTintFill
+                        border = activeTintBorder
+                        txtCol = pal.skyTextPrimary
+                    } else {
+                        fill = badgeFill
+                        border = pal.glassBorder
+                        txtCol = pal.skyTextPrimary
+                    }
+                    ctx.addSolidRect(
+                        x: cx, y: rowY, w: w, h: chipH, radius: 14,
+                        fill: fill, border: border, borderWidth: item.active ? 0.85 : 0.65,
+                        opacity: 1.0, clipPx: sheetClip
+                    )
+                    let lw = Float(atlas.measureWidth(text: item.label, role: item.active ? .semibold : .medium, sizePt: 11))
+                    ctx.drawLine(item.label, x: cx + (w - lw) * 0.5, y: rowY + 7.5, role: item.active ? .semibold : .medium, sizePt: 11, color: txtCol, opacity: 0.96, clipPx: sheetClip)
+                    ctx.hitRegions.append(HitRegion(rectPt: rect, action: item.action))
+                    cx += w + chipGap
+                }
+                rowY += chipH + 8
+            }
+
+            let isFullscreen = state.expansionSpring.target > 0.5
+            drawControlRow([
+                ("Surface", state.companionSlots.contains(.surface), false, .toggleSlot(.surface)),
+                ("Web Preview", state.companionSlots.contains(.web), false, .toggleSlot(.web)),
+                ("Fullscreen (⌘↵)", isFullscreen, false, .toggleFullscreen)
+            ])
+            drawControlRow([
+                ("Voice Dictation (⌃⌘V)", state.voiceRecording, true, .toggleVoice),
+                ("Mode: \(permissionModeLabel(state.activePermissionMode))", false, false, .cyclePermissionMode),
+                ("120Hz HUD", state.showHud, false, .executePaletteItem(.toggleHud))
+            ])
+
+            rowY += 4
+            ctx.addSolidRect(x: sheetX + 18, y: rowY - 3, w: sheetW - 36, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: 0.75, clipPx: sheetClip)
+        }
+
+        // 4. Chromium OSR lifecycle status & Sleep OSR control
+        do {
+            let isRunning = webProvider.isRunning
+            let osrDesc = isRunning
+                ? "Active · \(webProvider.frameCount) IOSurface frames"
+                : "Asleep · 0 MB on-demand"
+            let btnLabel = isRunning ? "Sleep OSR" : "Open Preview"
+            let btnW = max(84, Float(atlas.measureWidth(text: btnLabel, role: .medium, sizePt: 11)) + 20)
+            let btnX = sheetX + sheetW - btnW - 18
+            let btnY = rowY + 8
+            let btnRect = CGRect(x: CGFloat(btnX), y: CGFloat(btnY), width: CGFloat(btnW), height: 26)
+            let textMaxW = CGFloat(max(80, btnX - (sheetX + 20) - 12))
+
+            ctx.addSolidRect(
+                x: sheetX + 20, y: rowY + 9, w: 6, h: 6, radius: 3,
+                fill: isRunning ? pal.goodGreen : pal.skyTextMuted,
+                opacity: isRunning ? 0.95 : 0.55, clipPx: sheetClip
+            )
+            ctx.drawLine("Chromium OSR", x: sheetX + 31, y: rowY + 4, role: .semibold, sizePt: 12.5, color: pal.skyTextPrimary, opacity: 0.96, clipPx: sheetClip)
+            ctx.drawLine(atlas.truncateSingleLine(text: osrDesc, role: .regular, sizePt: 10.8, maxWidthPt: textMaxW), x: sheetX + 20, y: rowY + 21, role: .regular, sizePt: 10.8, color: pal.skyTextMuted, opacity: 0.80, clipPx: sheetClip)
+
+            let fill = isRunning
+                ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.18)
+                : badgeFill
+            let border = isRunning
+                ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.45)
+                : pal.glassBorder
+            let txtCol = isRunning ? pal.badRose : pal.skyTextPrimary
+            ctx.addSolidRect(
+                x: btnX, y: btnY, w: btnW, h: 26, radius: 13,
+                fill: fill, border: border, borderWidth: 0.75, opacity: 1.0, clipPx: sheetClip
+            )
+            let lw = Float(atlas.measureWidth(text: btnLabel, role: .medium, sizePt: 11))
+            ctx.drawLine(btnLabel, x: btnX + (btnW - lw) * 0.5, y: btnY + 6.5, role: .medium, sizePt: 11, color: txtCol, opacity: 0.96, clipPx: sheetClip)
+            ctx.hitRegions.append(HitRegion(rectPt: btnRect, action: isRunning ? .shutdownOSR : .toggleSlot(.web)))
+        }
 
         // Footer
-        let footerY = sheetY + sheetH - 26
+        let footerY = sheetY + sheetH - 28
+        ctx.addSolidRect(x: sheetX + 18, y: footerY - 3, w: sheetW - 36, h: 0.5, radius: 0, fill: pal.hairlineColor, opacity: 0.65, clipPx: sheetClip)
         ctx.drawLine("Local-first · Tailscale only · Zero telemetry", x: sheetX + 20, y: footerY + 5, role: .medium, sizePt: 10, color: pal.skyTextMuted, opacity: 0.72, clipPx: sheetClip)
         let escStr = "⎋ Close"
         let escW = Float(atlas.measureWidth(text: escStr, role: .mono, sizePt: 10))

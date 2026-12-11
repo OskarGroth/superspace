@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import simd
 
-/// Stateless frameless open-canvas Sidebar view (`SESSIONS`, `ARTIFACTS`, `+ New`, and Settings trigger).
+/// Stateless frameless open-canvas Sidebar view (`SESSIONS`, `+ New`, and `ARTIFACTS`).
 public enum SidebarView {
     public static func render(
         ctx: RenderContext,
@@ -25,14 +25,14 @@ public enum SidebarView {
 
         // ContentBlurLayer hugging ONLY the actual drawn Sidebar content (empty bottom stays 100% sharp Contours!)
         let maxSessionsHPreview = state.spaceArtifacts.isEmpty ? (windowH - 20) : min(windowH - 180, windowH * 0.62)
-        var simSessionY: Float = 92
+        var simSessionY: Float = 72
         var sessionCountDrawn = 0
         for _ in state.sessions.prefix(8) {
             if simSessionY + 44 > maxSessionsHPreview { break }
             simSessionY += 48
             sessionCountDrawn += 1
         }
-        var contentBottomY = sessionCountDrawn > 0 ? (simSessionY - 4) : 88
+        var contentBottomY = sessionCountDrawn > 0 ? (simSessionY - 4) : 68
         if !state.spaceArtifacts.isEmpty && simSessionY + 60 < windowH {
             let artTopY = simSessionY + 8
             var simArtY = artTopY + 18
@@ -43,7 +43,7 @@ public enum SidebarView {
             contentBottomY = max(contentBottomY, simArtY)
         }
         ctx.addContentBlur(
-            x: 6 + sideShift, y: 32, w: max(48, sW - 12), h: max(48, (contentBottomY + 6) - 32),
+            x: 6 + sideShift, y: 38, w: max(48, sW - 12), h: max(48, (contentBottomY + 6) - 38),
             radius: 16, falloff: 30, opacity: splitChromeAlpha
         )
 
@@ -66,37 +66,16 @@ public enum SidebarView {
         let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.095), SIMD4<Float>(1, 1, 1, 0.58), pal.light)
         let quietChipFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(1, 1, 1, 0.52), pal.light)
 
-        // Live status dot + `+ New` pill + compact Settings (`⌘,`) icon pill
-        let dotCol: SIMD4<Float> = state.connected ? pal.goodGreen : pal.warnAmber
-        ctx.addSolidRect(
-            x: 16 + sideShift, y: 46, w: 6, h: 6,
-            radius: 3, fill: dotCol, opacity: splitChromeAlpha
-        )
-
-        let gearW: Float = 22
-        let gearRect = CGRect(x: CGFloat(sW - gearW - 10 + sideShift), y: 38, width: CGFloat(gearW), height: 22)
-        ctx.addSolidRect(
-            x: Float(gearRect.minX), y: Float(gearRect.minY),
-            w: gearW, h: 22,
-            radius: 11,
-            fill: state.settingsOpen ? SIMD4<Float>(pal.accentBlue.x, pal.accentBlue.y, pal.accentBlue.z, 0.22) : quietChipFill,
-            border: state.settingsOpen ? pal.accentBlue : .zero,
-            borderWidth: state.settingsOpen ? 0.75 : 0,
-            opacity: splitChromeAlpha
-        )
+        // SESSIONS header row with quiet borderless `+ New` pill on the right
         ctx.drawLine(
-            "⚙",
-            x: Float(gearRect.minX) + 5.5, y: Float(gearRect.minY) + 3.5,
-            role: .medium, sizePt: 11.5,
-            color: state.settingsOpen ? pal.accentBlue : pal.textSecondary,
-            opacity: splitChromeAlpha * 0.95, clipPx: sideClip
+            "SESSIONS",
+            x: 16 + sideShift, y: 48,
+            role: .semibold, sizePt: 10,
+            color: pal.textMuted, opacity: splitChromeAlpha * 0.85, clipPx: sideClip
         )
-        if splitChromeAlpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(rectPt: gearRect, action: .toggleSettings))
-        }
 
         let newPillW: Float = 48
-        let newPillRect = CGRect(x: CGFloat(Float(gearRect.minX) - newPillW - 5), y: 38, width: CGFloat(newPillW), height: 22)
+        let newPillRect = CGRect(x: CGFloat(sW - newPillW - 10 + sideShift), y: 42, width: CGFloat(newPillW), height: 22)
         ctx.addSolidRect(
             x: Float(newPillRect.minX), y: Float(newPillRect.minY),
             w: newPillW, h: 22,
@@ -113,29 +92,7 @@ public enum SidebarView {
             ctx.hitRegions.append(HitRegion(rectPt: newPillRect, action: .promptNewSession))
         }
 
-        let statusMaxW = CGFloat(max(32, Float(newPillRect.minX) - (28 + sideShift) - 6))
-        ctx.drawLine(
-            atlas.truncateSingleLine(text: state.statusLabel, role: .medium, sizePt: 10.5, maxWidthPt: statusMaxW),
-            x: 28 + sideShift, y: 42,
-            role: .medium, sizePt: 10.5,
-            color: pal.textMuted, opacity: splitChromeAlpha, clipPx: sideClip
-        )
-        if splitChromeAlpha > 0.5 && state.needsPairing {
-            ctx.hitRegions.append(HitRegion(
-                rectPt: CGRect(x: CGFloat(12 + sideShift), y: 38, width: CGFloat(max(40, Float(newPillRect.minX) - (12 + sideShift) - 4)), height: 22),
-                action: .promptPairing
-            ))
-        }
-
-        // SESSIONS section
-        ctx.drawLine(
-            "SESSIONS",
-            x: 16 + sideShift, y: 72,
-            role: .semibold, sizePt: 10,
-            color: pal.textMuted, opacity: splitChromeAlpha * 0.85, clipPx: sideClip
-        )
-
-        var rowY: Float = 92
+        var rowY: Float = 72
         let maxSessionsH = state.spaceArtifacts.isEmpty ? (windowH - 20) : min(windowH - 180, windowH * 0.62)
         for session in state.sessions.prefix(8) {
             if rowY + 44 > maxSessionsH { break }
