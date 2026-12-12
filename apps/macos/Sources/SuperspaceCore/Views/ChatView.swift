@@ -457,6 +457,60 @@ public enum ChatView {
                     if lineAlpha > 0.4 && ly + ChatVirtualizer.bodyLineHeightPt >= threadTop && ly <= threadBottom {
                         let lineW: CGFloat = richLine.segments.last.map { CGFloat($0.xOffsetPt + $0.widthPt) }
                             ?? atlas.measureWidth(text: richLine.plainText, role: .regular, sizePt: ChatVirtualizer.bodyFontSizePt)
+                        let selSegments: [SelectableTextSegment]
+                        if richLine.segments.count == 1 && richLine.segments[0].kind == .plain {
+                            selSegments = []
+                        } else {
+                            var built: [SelectableTextSegment] = []
+                            built.reserveCapacity(richLine.segments.count)
+                            var utf16Cursor = 0
+                            for seg in richLine.segments {
+                                let segLen = (seg.text as NSString).length
+                                let segRole: FontRole
+                                let segSize: CGFloat
+                                let leadPad: CGFloat
+                                switch seg.kind {
+                                case .code:
+                                    segRole = .mono
+                                    segSize = ChatVirtualizer.inlineCodeFontSizePt
+                                    leadPad = 5.0
+                                case .bold:
+                                    segRole = .semibold
+                                    segSize = ChatVirtualizer.bodyFontSizePt
+                                    leadPad = 0.0
+                                case .italic:
+                                    segRole = .italic
+                                    segSize = ChatVirtualizer.bodyFontSizePt
+                                    leadPad = 0.0
+                                case .link(let url):
+                                    if ChatVirtualizer.isLocalPathURL(url) {
+                                        segRole = .mono
+                                        segSize = ChatVirtualizer.inlineCodeFontSizePt
+                                        leadPad = 4.5
+                                    } else {
+                                        segRole = .medium
+                                        segSize = ChatVirtualizer.bodyFontSizePt
+                                        leadPad = 0.0
+                                    }
+                                case .plain:
+                                    segRole = .regular
+                                    segSize = ChatVirtualizer.bodyFontSizePt
+                                    leadPad = 0.0
+                                }
+                                built.append(SelectableTextSegment(
+                                    text: seg.text,
+                                    utf16Start: utf16Cursor,
+                                    utf16Length: segLen,
+                                    xOffsetPt: CGFloat(seg.xOffsetPt),
+                                    widthPt: CGFloat(seg.widthPt),
+                                    textLeadingPadPt: leadPad,
+                                    role: segRole,
+                                    sizePt: segSize
+                                ))
+                                utf16Cursor += segLen
+                            }
+                            selSegments = built
+                        }
                         selection.registerLine(
                             surface: "chat",
                             blockId: blockId,
@@ -464,7 +518,9 @@ public enum ChatView {
                             text: richLine.plainText,
                             rectPt: CGRect(x: CGFloat(baseX), y: CGFloat(ly), width: max(12, lineW), height: 18),
                             role: .regular,
-                            sizePt: ChatVirtualizer.bodyFontSizePt
+                            sizePt: ChatVirtualizer.bodyFontSizePt,
+                            trailingJoin: richLine.trailingJoin,
+                            segments: selSegments
                         )
                     }
                     for seg in richLine.segments {
@@ -562,7 +618,7 @@ public enum ChatView {
             let blockAlpha = splitChatAlpha * threadEdgeFade(yMid: curY + min(h, 40) * 0.5)
 
             switch blk.kind {
-            case .user(let lines, let maxLineWidthPt, let fromAgent, _, _, let isError, let hiddenLineCount, let isOverflowExpanded):
+            case .user(let lines, let lineJoins, let maxLineWidthPt, let fromAgent, _, _, let isError, let hiddenLineCount, let isOverflowExpanded):
                 let pillFill = isError
                     ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14)
                     : mixColor(SIMD4<Float>(1, 1, 1, 0.072), SIMD4<Float>(0.07, 0.07, 0.08, 0.058), light)
@@ -593,10 +649,12 @@ public enum ChatView {
                             if lineAlpha > 0.01 {
                                 if lineAlpha > 0.4 && ly + 19 >= threadTop && ly <= threadBottom {
                                     let lw = max(12, atlas.measureWidth(text: line, role: .medium, sizePt: ChatVirtualizer.userFontSizePt))
+                                    let join = lineIdx < lineJoins.count ? lineJoins[lineIdx] : .newline
                                     selection.registerLine(
                                         surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
                                         rectPt: CGRect(x: CGFloat(cx + 30), y: CGFloat(ly), width: lw, height: 18),
-                                        role: .medium, sizePt: ChatVirtualizer.userFontSizePt
+                                        role: .medium, sizePt: ChatVirtualizer.userFontSizePt,
+                                        trailingJoin: join
                                     )
                                 }
                                 ctx.drawLine(
@@ -648,10 +706,12 @@ public enum ChatView {
                             if lineAlpha > 0.01 {
                                 if lineAlpha > 0.4 && ly + 19 >= threadTop && ly <= threadBottom {
                                     let lw = max(12, atlas.measureWidth(text: line, role: .medium, sizePt: ChatVirtualizer.userFontSizePt))
+                                    let join = lineIdx < lineJoins.count ? lineJoins[lineIdx] : .newline
                                     selection.registerLine(
                                         surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
                                         rectPt: CGRect(x: CGFloat(textX), y: CGFloat(ly), width: lw, height: 18),
-                                        role: .medium, sizePt: ChatVirtualizer.userFontSizePt
+                                        role: .medium, sizePt: ChatVirtualizer.userFontSizePt,
+                                        trailingJoin: join
                                     )
                                 }
                                 ctx.drawLine(
@@ -856,10 +916,12 @@ public enum ChatView {
                                         let inAlpha = splitChatAlpha * threadEdgeFade(yMid: ly + 7)
                                         if inAlpha > 0.4 && ly + 15 >= threadTop && ly <= threadBottom {
                                             let lw = max(12, atlas.measureWidth(text: inLine, role: .mono, sizePt: 10.2))
+                                            let join = lineIdx < item.inputLineJoins.count ? item.inputLineJoins[lineIdx] : .newline
                                             selection.registerLine(
                                                 surface: "chat", blockId: "\(item.id)-in", lineOrdinal: lineIdx, text: inLine,
                                                 rectPt: CGRect(x: CGFloat(cx + 46), y: CGFloat(ly), width: lw, height: 14),
-                                                role: .mono, sizePt: 10.2
+                                                role: .mono, sizePt: 10.2,
+                                                trailingJoin: join
                                             )
                                         }
                                         ctx.drawLine(
@@ -936,10 +998,12 @@ public enum ChatView {
                                         let outAlpha = splitChatAlpha * threadEdgeFade(yMid: ly + 7)
                                         if outAlpha > 0.4 && ly + 15 >= threadTop && ly <= threadBottom {
                                             let lw = max(12, atlas.measureWidth(text: outLine, role: outRole, sizePt: 10.5))
+                                            let join = lineIdx < item.outputLineJoins.count ? item.outputLineJoins[lineIdx] : .newline
                                             selection.registerLine(
                                                 surface: "chat", blockId: "\(item.id)-out", lineOrdinal: lineIdx, text: outLine,
                                                 rectPt: CGRect(x: CGFloat(cx + 46), y: CGFloat(ly), width: lw, height: 14),
-                                                role: outRole, sizePt: 10.5
+                                                role: outRole, sizePt: 10.5,
+                                                trailingJoin: join
                                             )
                                         }
                                         ctx.drawLine(
@@ -1006,7 +1070,7 @@ public enum ChatView {
                     }
                 }
 
-            case .heading(let lvl, let lines):
+            case .heading(let lvl, let lines, let lineJoins):
                 let sz = ChatVirtualizer.headingFontSizePt(level: lvl)
                 let lh = Float(sz + 6)
                 var ly = curY + 4
@@ -1016,10 +1080,12 @@ public enum ChatView {
                         if lineAlpha > 0.01 {
                             if lineAlpha > 0.4 && ly + lh >= threadTop && ly <= threadBottom {
                                 let lw = max(12, atlas.measureWidth(text: line, role: .semibold, sizePt: sz))
+                                let join = lineIdx < lineJoins.count ? lineJoins[lineIdx] : .newline
                                 selection.registerLine(
                                     surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
                                     rectPt: CGRect(x: CGFloat(cx + 22), y: CGFloat(ly), width: lw, height: CGFloat(lh - 2)),
-                                    role: .semibold, sizePt: sz
+                                    role: .semibold, sizePt: sz,
+                                    trailingJoin: join
                                 )
                             }
                             ctx.drawLine(line, x: cx + 22, y: ly, role: .semibold, sizePt: sz, color: pal.textPrimary, opacity: lineAlpha, clipPx: threadClipPx)
@@ -1212,7 +1278,7 @@ public enum ChatView {
                     ly += ChatVirtualizer.codeLineHeightPt
                 }
 
-            case .notice(let nLines, let isError):
+            case .notice(let nLines, let lineJoins, let isError):
                 let noticeBg = isError
                     ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14)
                     : mixColor(SIMD4<Float>(1, 1, 1, 0.045), SIMD4<Float>(0.07, 0.07, 0.08, 0.045), light)
@@ -1228,10 +1294,12 @@ public enum ChatView {
                         if lineAlpha > 0.01 {
                             if lineAlpha > 0.4 && ly + 16 >= threadTop && ly <= threadBottom {
                                 let lw = max(12, atlas.measureWidth(text: nLine, role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt))
+                                let join = lineIdx < lineJoins.count ? lineJoins[lineIdx] : .newline
                                 selection.registerLine(
                                     surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: nLine,
                                     rectPt: CGRect(x: CGFloat(cx + 32), y: CGFloat(ly), width: lw, height: 15),
-                                    role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt
+                                    role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt,
+                                    trailingJoin: join
                                 )
                             }
                             ctx.drawLine(

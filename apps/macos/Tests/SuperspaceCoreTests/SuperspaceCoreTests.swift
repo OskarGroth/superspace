@@ -3118,7 +3118,7 @@ final class SuperspaceCoreTests: XCTestCase {
 
         // Verify user prompt starts collapsed with exact hiddenLineCount
         guard let userBlk = collapsedBlocks.first(where: { $0.entryId == "u-long" }),
-              case .user(let uLinesCollapsed, _, _, _, _, _, let uHidden, let uExpanded) = userBlk.kind else {
+              case .user(let uLinesCollapsed, _, _, _, _, _, _, let uHidden, let uExpanded) = userBlk.kind else {
             return XCTFail("Expected .user block")
         }
         XCTAssertEqual(uLinesCollapsed.count, ChatVirtualizer.collapsedUserMaxLines)
@@ -3151,7 +3151,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertGreaterThan(virt.totalContentHeight, collapsedHeight)
 
         if let userBlk2 = expandedBlocks.first(where: { $0.entryId == "u-long" }),
-           case .user(let uLinesExpanded, _, _, _, _, _, let uHidden2, let uExpanded2) = userBlk2.kind {
+           case .user(let uLinesExpanded, _, _, _, _, _, _, let uHidden2, let uExpanded2) = userBlk2.kind {
             XCTAssertEqual(uLinesExpanded.count, 32)
             XCTAssertEqual(uHidden2, 0)
             XCTAssertTrue(uExpanded2)
@@ -3349,5 +3349,158 @@ final class SuperspaceCoreTests: XCTestCase {
         state.applySpaceSnapshot([v2, other])
         state.selectArtifact(other.id)
         XCTAssertNil(state.undoableArtifactEdit)
+    }
+
+    func testSoftWrapCopyFidelityAndSegmentAccurateInlineChipSelectionGeometry() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virt = ChatVirtualizer()
+        let selection = NativeTextSelectionController()
+        selection.chatVirtualizer = virt
+
+        // 1. Soft-wrapped prose joins with " ", split unspaced URL joins with "", while
+        //    separate paragraphs and code lines preserve "\n" (identical on-screen & off-screen!)
+        let longProse = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi."
+        let longURL = "https://example.com/very/long/uninterrupted/path/segment/alpha/beta/gamma/delta/epsilon"
+        let assistantMd = """
+        \(longProse)
+
+        \(longURL)
+
+        ```swift
+        let a = 1
+        let b = 2
+        ```
+        """
+        virt.update(
+            entries: [ChatEntry(id: "soft-1", kind: "assistant", text: assistantMd, toolName: nil, isError: false)],
+            livePartialText: nil,
+            maxWidthPt: 220,
+            atlas: atlas,
+            sessionId: "soft-wrap-sess"
+        )
+        let blocks = virt.blocks
+        let para0 = blocks[0]
+        if case .paragraph(let pLines) = para0.kind {
+            XCTAssertGreaterThan(pLines.count, 2, "Expected prose paragraph to soft-wrap across multiple lines")
+            XCTAssertEqual(pLines.first?.trailingJoin, .space)
+            XCTAssertEqual(pLines.last?.trailingJoin, .newline)
+        } else {
+            return XCTFail("Expected prose paragraph block")
+        }
+
+        // Virtualized (off-screen) Select All + Copy
+        selection.selectAll(inSurface: "chat", activeSessionId: "soft-wrap-sess", isChatVisible: true)
+        let virtualizedCopy = selection.selectedText()
+        XCTAssertEqual(
+            virtualizedCopy,
+            "\(longProse)\n\(longURL)\nlet a = 1\nlet b = 2",
+            "Soft-wrapped prose must join with spaces, split URLs with empty string, and block/code boundaries with newlines"
+        )
+
+        // Register ALL lines as visible and verify visible `selectedText()` is byte-for-byte identical
+        selection.beginFrame()
+        var yCursor: CGFloat = 20
+        for blk in blocks {
+            for vl in virt.selectableLines(for: blk) {
+                selection.registerLine(
+                    surface: "chat",
+                    blockId: vl.blockId,
+                    lineOrdinal: vl.lineOrdinal,
+                    text: vl.text,
+                    rectPt: CGRect(x: 20, y: yCursor, width: 220, height: 18),
+                    role: .regular,
+                    sizePt: ChatVirtualizer.bodyFontSizePt,
+                    trailingJoin: vl.trailingJoin
+                )
+                yCursor += 20
+            }
+        }
+        let visibleCopy = selection.selectedText()
+        XCTAssertEqual(visibleCopy, virtualizedCopy, "Visible and virtualized copy paths must match identically")
+
+        // 2. Segment-accurate hit-testing, selection highlight rects, and ⌘F match rects across padded chips
+        let runs: [InlineRun] = [
+            InlineRun(text: "Open ", kind: .plain),
+            InlineRun(text: "inline_code", kind: .code),
+            InlineRun(text: " and ", kind: .plain),
+            InlineRun(text: "ChatView.swift", kind: .link(url: "ChatView.swift")),
+            InlineRun(text: " now", kind: .plain),
+        ]
+        let wrappedRich = ChatVirtualizer.wrapRichRuns(runs, maxWidthPt: 520, atlas: atlas)
+        XCTAssertEqual(wrappedRich.count, 1)
+        let richLine = wrappedRich[0]
+        XCTAssertEqual(richLine.segments.count, 5)
+
+        var selSegs: [SelectableTextSegment] = []
+        var utf16Cursor = 0
+        for seg in richLine.segments {
+            let len = (seg.text as NSString).length
+            let role: FontRole
+            let sz: CGFloat
+            let pad: CGFloat
+            switch seg.kind {
+            case .code: role = .mono; sz = ChatVirtualizer.inlineCodeFontSizePt; pad = 5.0
+            case .link(let u) where ChatVirtualizer.isLocalPathURL(u): role = .mono; sz = ChatVirtualizer.inlineCodeFontSizePt; pad = 4.5
+            case .bold: role = .semibold; sz = ChatVirtualizer.bodyFontSizePt; pad = 0
+            case .italic: role = .italic; sz = ChatVirtualizer.bodyFontSizePt; pad = 0
+            case .link: role = .medium; sz = ChatVirtualizer.bodyFontSizePt; pad = 0
+            case .plain: role = .regular; sz = ChatVirtualizer.bodyFontSizePt; pad = 0
+            }
+            selSegs.append(SelectableTextSegment(
+                text: seg.text,
+                utf16Start: utf16Cursor,
+                utf16Length: len,
+                xOffsetPt: CGFloat(seg.xOffsetPt),
+                widthPt: CGFloat(seg.widthPt),
+                textLeadingPadPt: pad,
+                role: role,
+                sizePt: sz
+            ))
+            utf16Cursor += len
+        }
+
+        let baseX: CGFloat = 40
+        let totalW = CGFloat(richLine.segments.last!.xOffsetPt + richLine.segments.last!.widthPt)
+        selection.clearSelection()
+        selection.beginFrame()
+        selection.registerLine(
+            surface: "chat",
+            blockId: "rich-seg-0",
+            lineOrdinal: 0,
+            text: richLine.plainText,
+            rectPt: CGRect(x: baseX, y: 100, width: totalW, height: 18),
+            role: .regular,
+            sizePt: ChatVirtualizer.bodyFontSizePt,
+            trailingJoin: .newline,
+            segments: selSegs
+        )
+        let regLine = selection.lines[0]
+        let codeSeg = selSegs[1]
+        let trailingSeg = selSegs[4]
+
+        // Click inside leading chip padding (+2pt) clamps cleanly to `codeSeg.utf16Start`
+        let hitPad = regLine.characterIndex(atLocalXPt: codeSeg.xOffsetPt + 2.0, atlas: atlas)
+        XCTAssertEqual(hitPad, codeSeg.utf16Start)
+
+        // Click near end of trailing plain segment hits inside " now", NOT shifted left by chip padding
+        let hitTail = regLine.characterIndex(atLocalXPt: trailingSeg.xOffsetPt + trailingSeg.widthPt - 1.0, atlas: atlas)
+        XCTAssertEqual(hitTail, (richLine.plainText as NSString).length)
+
+        // Highlight span for the inline code pill aligns 1:1 with drawn chip bounds
+        let codeSpan = regLine.xSpan(forUTF16Start: codeSeg.utf16Start, end: codeSeg.utf16Start + codeSeg.utf16Length, atlas: atlas)
+        XCTAssertNotNil(codeSpan)
+        XCTAssertEqual(codeSpan!.x0, codeSeg.xOffsetPt, accuracy: 0.5)
+        XCTAssertEqual(codeSpan!.x1, codeSeg.xOffsetPt + codeSeg.widthPt, accuracy: 0.5)
+
+        // ⌘F search match spanning plain + inline code produces one exact rect covering both segments
+        selection.searchQuery = "Open inline_code"
+        selection.recomputeSearchMatches(atlas: atlas)
+        XCTAssertEqual(selection.searchMatches.count, 1)
+        let matchRect = selection.searchMatches[0].rectPt
+        XCTAssertEqual(matchRect.minX, baseX, accuracy: 0.5)
+        XCTAssertEqual(matchRect.maxX, baseX + codeSeg.xOffsetPt + codeSeg.widthPt, accuracy: 0.5)
     }
 }

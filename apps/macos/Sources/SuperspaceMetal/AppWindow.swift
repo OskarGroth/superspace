@@ -53,6 +53,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var textSelectionPointerDownPt: CGPoint = .zero
     private var textSelectionDidMove: Bool = false
     private var lastTextSelectionDragPt: CGPoint = .zero
+    private var pendingInlineClickAction: HitAction? = nil
     private var pendingContextMenuMarkdown: String? = nil
     private var composerSelectionDragging: Bool = false
     private lazy var accessibilityBridge = WorkspaceAccessibilityBridge(hostView: self)
@@ -2166,7 +2167,27 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             case .artifactArea:
                 handleArtifactAreaPointerDown(pt: pt, event: event)
                 return
+            case .copyText, .openURL:
+                // Inline chat file chips & links overlap selectable text: arm selection first so
+                // dragging across a chip/link selects text with segment geometry, and fire the click
+                // action on mouseUp only when the pointer did not drag.
+                if event.clickCount == 1,
+                   renderer.selection.beginSelection(at: pt, clickCount: 1, atlas: renderer.atlas) {
+                    controller.setFocus(.none)
+                    pendingInlineClickAction = region.action
+                    textSelectionDragging = renderer.selection.isDragging
+                    textSelectionPointerDownPt = pt
+                    textSelectionDidMove = false
+                    lastTextSelectionDragPt = pt
+                    window?.makeFirstResponder(self)
+                    return
+                }
+                pendingInlineClickAction = nil
+                updatePreviewIntent(forAction: region.action)
+                controller.handle(action: region.action)
+                return
             default:
+                pendingInlineClickAction = nil
                 updatePreviewIntent(forAction: region.action)
                 controller.handle(action: region.action)
                 return
@@ -2334,9 +2355,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             composerSelectionDragging = false
         }
         if textSelectionDragging {
+            let moved = textSelectionDidMove
+            let deferredClick = pendingInlineClickAction
+            pendingInlineClickAction = nil
             renderer.selection.endSelection()
             textSelectionDragging = false
             textSelectionDidMove = false
+            if !moved, !renderer.selection.hasSelection, let action = deferredClick {
+                renderer.selection.clearSelection()
+                updatePreviewIntent(forAction: action)
+                controller.handle(action: action)
+            }
+        } else if let deferredClick = pendingInlineClickAction {
+            pendingInlineClickAction = nil
+            updatePreviewIntent(forAction: deferredClick)
+            controller.handle(action: deferredClick)
         }
         if osrMouseDownActive {
             osrMouseDownActive = false
@@ -4031,6 +4064,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             textSelectionDragging = false
             textSelectionDidMove = false
         }
+        pendingInlineClickAction = nil
         return super.resignFirstResponder()
     }
 
