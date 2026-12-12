@@ -186,7 +186,20 @@ ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
 </plist>
 EOF
 
-echo "[5/5] Ad-hoc signing $APP_DIR..."
-codesign --force --deep --sign - "$APP_DIR"
+# Prefer an explicit SUPERSPACE_SIGN_IDENTITY, otherwise auto-select the first valid local
+# "Apple Development" certificate so macOS TCC permissions (Screen Recording, Mic, Speech)
+# bind to a stable Team ID + Bundle ID instead of breaking on every ad-hoc rebuild.
+SIGN_IDENTITY="${SUPERSPACE_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/"Apple Development:/ { print $2; exit }')"
+fi
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "[5/5] Signing $APP_DIR with '$SIGN_IDENTITY' (stable TCC identity)..."
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+else
+  echo "[5/5] Ad-hoc signing $APP_DIR (set SUPERSPACE_SIGN_IDENTITY for persistent TCC permissions)..."
+  codesign --force --deep --sign - "$APP_DIR"
+fi
 
 echo "Bundled: $APP_DIR"
