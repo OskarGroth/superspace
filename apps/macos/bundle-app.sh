@@ -157,7 +157,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
 ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
-    <string>dev.superspace.app</string>
+    <string>sh.supaspace.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

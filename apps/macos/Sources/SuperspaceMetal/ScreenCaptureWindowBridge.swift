@@ -269,7 +269,7 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
             let bundleID = app.bundleIdentifier
             let lowerBundle = bundleID.lowercased()
             if let ownBundleID, !ownBundleID.isEmpty, lowerBundle == ownBundleID { continue }
-            if lowerBundle == "dev.superspace.app" || lowerBundle == "dev.superspace.metal" { continue }
+            if lowerBundle == "sh.supaspace.app" || lowerBundle == "dev.superspace.app" || lowerBundle == "dev.superspace.metal" { continue }
 
             let frame = win.frame
             guard frame.width >= 160, frame.height >= 120 else { continue }
