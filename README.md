@@ -2,19 +2,19 @@
 
 <h1>Superspace</h1>
 
-<p><strong>The space for superintelligence.</strong></p>
+<p><strong>The post-OS workspace for superintelligence.</strong></p>
 
 <p>
-  An open-source, local-first workspace for <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong>.<br />
-  Agents orchestrate, delegate, and blind-audit each other on your Mac — rendered natively at <strong>120Hz in Swift + Metal</strong>,<br />
-  and reachable from your iPhone over Tailscale. Zero cloud relays. Zero telemetry.
+  An open-source, local-first spatial layer for <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong>.<br />
+  Built directly on <strong>Metal at 120Hz</strong> with <strong>zero AppKit UI, zero SwiftUI, and zero Electron</strong> —<br />
+  summonable over any Mac app and reachable from your iPhone over Tailscale. Zero cloud relays. Zero telemetry.
 </p>
 
 <p>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" /></a>
   <a href="SECURITY.md"><img alt="Zero Telemetry" src="https://img.shields.io/badge/telemetry-zero-18181b?style=flat-square" /></a>
-  <img alt="Swift + Metal 120Hz" src="https://img.shields.io/badge/native-Swift%20%2B%20Metal%20120Hz-18181b?style=flat-square" />
-  <img alt="Solid 2 + Node" src="https://img.shields.io/badge/host-Node%20%2B%20Solid%202-18181b?style=flat-square" />
+  <img alt="Pure Metal 120Hz" src="https://img.shields.io/badge/ui-Pure%20Metal%20120Hz-18181b?style=flat-square" />
+  <img alt="Zero AppKit / SwiftUI" src="https://img.shields.io/badge/toolkit-Zero%20AppKit%20%2F%20SwiftUI-18181b?style=flat-square" />
   <img alt="macOS + Tailscale" src="https://img.shields.io/badge/platform-macOS%20%2B%20Tailscale-18181b?style=flat-square" />
 </p>
 
@@ -22,13 +22,13 @@
   <a href="https://superspace.sh">Website</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="SECURITY.md">Security</a> ·
-  <a href="docs/design/README.md">Design Philosophy</a>
+  <a href="apps/macos/ARCHITECTURE.md">Metal Engine</a> ·
+  <a href="SECURITY.md">Security</a>
 </p>
 
 <br />
 
-<img src="docs/assets/hero-desktop.png" alt="Superspace native macOS app — 120Hz Metal workspace with live Constellation multi-agent orb topology, rich Markdown, and Liquid Glass Sky Capsule" width="960" />
+<img src="docs/assets/hero-desktop.png" alt="Superspace pure-Metal macOS spatial workspace with live multi-agent Constellation, rich Markdown, and floating composer" width="960" />
 
 </div>
 
@@ -36,24 +36,24 @@
 
 ## Why Superspace?
 
-Most AI coding tools either route your repos through a **cloud relay** or force you to **babysit 100 chat tabs**. Superspace is built for what comes after:
+Traditional desktop toolkits (AppKit, SwiftUI, Electron) were built for static forms and boxed windows — not fluid, AI-authored surfaces or multi-agent work. Superspace skips them entirely:
 
-- **Post-AI orchestration & Constellation:** Run **Claude Code**, **OpenAI Codex**, and **Google Antigravity** side by side in isolated git worktrees. Agents spawn parallel cohorts, exchange host-owned mail, and trigger blind read-only cross-model audits under explicit Goal budgets — visualized live in **Constellation** with 3D Glassen Orbs and a step-by-step **Replay scrubber**.
-- **Native 120Hz Swift + Metal macOS flagship (`Superspace.app`):** Custom Metal compositor with **0Hz idle suspension**, Apple Liquid Glass **Sky Capsule**, Dark Obsidian + Nordic Daylight parity, and full macOS Accessibility. Summon Superspace over any app as a full-bleed **OS Space** via `⌥Space` or a **5-finger trackpad Exposé pinch** with live WindowServer background blur and a collapsible **Ambient Floating Orb**.
-- **Living generative artifacts & real app windows:** Materialize interactive HTML/SVG/JS surfaces beside chat via a zero-copy Chromium `IOSurface` bridge — with automatic Quiet Obsidian styling (`system`) or full custom canvases (`custom`), incremental zero-flash patching, live theme sync, 1-click snapshot **Undo**, and live macOS window streaming (`ScreenCaptureKit`).
-- **100% local voice & private Tailscale mobile:** Apple Silicon **Metal Whisper** real-time dictation, wake-word standby, and native **Swift MLX TTS** spoken turn briefs — plus 60-second single-use **QR pairing** to your iPhone over private **Tailscale Serve**. Zero cloud relays, zero API billing, zero telemetry.
+- **A post-OS spatial layer (zero AppKit, zero SwiftUI, zero Electron):** Every glyph, optical blur, spring curve, and surface in `Superspace.app` is rendered directly by a custom **120Hz Metal compositor** with true **0Hz idle suspension** and a thin macOS Accessibility projection. Summon Superspace above any app with `⌥Space` or a **5-finger trackpad pinch** — melting your desktop into live OS background blur — and fold it back to a single floating orb.
+- **Post-AI multi-agent orchestration (Constellation):** Run **Claude Code**, **OpenAI Codex**, and **Google Antigravity** side by side in isolated git worktrees. Agents spawn parallel cohorts, exchange durable host mail, and trigger blind read-only cross-model audits under explicit Goal budgets — visualized live on **Constellation** with a step-by-step **Replay scrubber**.
+- **Generative interfaces & real Mac windows on one plane:** Agents materialize interactive HTML/SVG/JS artifacts beside your thread through a zero-copy Chromium `IOSurface` bridge — with zero-flash incremental patching, live theme sync, and 1-click Undo — right alongside live `ScreenCaptureKit` captures of your real Mac apps, diffs, and native PTYs.
+- **Strictly local & private:** Detached per-session runners survive restarts on your Mac, 100% local Apple Silicon **Metal Whisper** + **Swift MLX TTS** handle voice dictation and spoken briefs, and single-use 60-second **QR pairing** connects your iPhone over private **Tailscale Serve**. Zero cloud relays, zero API markups, zero telemetry.
 
 <br />
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/hero-approval.png" alt="Explicit Apple Liquid Glass approval card over live syntax-highlighted git diff" />
-      <p align="center"><sub><strong>Explicit Liquid Glass Approvals + Diffs</strong> — high-risk commands lead with Deny; approvals stay manual by default.</sub></p>
+      <img src="docs/assets/hero-approval.png" alt="Explicit optical glass approval card over live syntax-highlighted git diff" />
+      <p align="center"><sub><strong>Explicit Approvals + Diffs</strong> — high-risk commands lead with Deny; approvals stay manual by default.</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/assets/hero-daylight.png" alt="Superspace Nordic Daylight theme with Constellation Replay scrubber" />
-      <p align="center"><sub><strong>Nordic Daylight + Constellation Replay</strong> — full light-theme parity and step-by-step handoff replay.</sub></p>
+      <img src="docs/assets/hero-daylight.png" alt="Superspace light mode with Constellation Replay scrubber" />
+      <p align="center"><sub><strong>Light &amp; Dark Parity + Replay</strong> — live GPU theme transitions and step-by-step handoff replay.</sub></p>
     </td>
   </tr>
 </table>
@@ -62,7 +62,7 @@ Most AI coding tools either route your repos through a **cloud relay** or force 
 
 ## Quickstart
 
-**Prerequisites:** Apple Silicon macOS 14+ · Node.js `>= 23.6` · Xcode Command Line Tools (for native `Superspace.app`) · at least one local agent CLI (`claude`, `codex`, or `agy`) signed in on your own subscription.
+**Prerequisites:** Apple Silicon macOS 14+ · Node.js `>= 23.6` · Xcode Command Line Tools (for `Superspace.app`) · at least one local agent CLI (`claude`, `codex`, or `agy`) signed in on your own subscription.
 
 ### 1. Try in 10 seconds with synthetic data (touches zero real sessions)
 
@@ -72,7 +72,7 @@ npm install
 npm run demo
 ```
 
-### 2. Run on your own Mac (Native Metal App, Web, & iPhone over Tailscale)
+### 2. Run on your own Mac (Pure-Metal App, Web, & iPhone over Tailscale)
 
 ```bash
 # Local dev host (binds 127.0.0.1:4317)
@@ -84,7 +84,7 @@ node tools/service.ts install
 # Optional: Expose to your own devices over private Tailscale Serve
 /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=443 http://127.0.0.1:4318
 
-# Build & sign native 120Hz Swift + Metal macOS app (apps/macos/dist/Superspace.app)
+# Build & sign pure-Metal 120Hz macOS app (apps/macos/dist/Superspace.app)
 ./apps/macos/bundle-app.sh
 open apps/macos/dist/Superspace.app
 ```
@@ -110,10 +110,10 @@ Read the full threat model — including what Superspace stops and what it doesn
 ## Architecture
 
 ```text
-  Native Mac App (Swift + Metal 120Hz)   /   Web & iPhone (Solid 2, QR Paired)
-    · OS Space + 5-Finger Exposé                · 127.0.0.1:4317 / Tailscale Serve
-    · Zero-copy Chromium IOSurface              · Zero-content Web Push
-    · ScreenCaptureKit Live Windows             · Full touch + voice dictation
+  Pure-Metal Spatial Layer (120Hz, 0 AppKit/SwiftUI)  /  Web & iPhone (Solid 2)
+    · OS-level spatial plane + 5-finger pinch             · 127.0.0.1:4317 / Tailscale Serve
+    · Zero-copy Chromium IOSurface artifacts              · Zero-content Web Push
+    · ScreenCaptureKit live Mac app windows               · 60s single-use QR pairing
                       └───────────────┬───────────────┘
                                       ▼
        Superspace Host (Node + SQLite + SSE + Metal Whisper + Swift MLX TTS)
@@ -129,21 +129,21 @@ Read the full threat model — including what Superspace stops and what it doesn
 
 ## Capabilities
 
-- **Constellation & Cross-Model Orchestration:** Live 3D Glassen Orb topology, `agent_mail` handoff replay scrubber, lineage sidebar, clickable inline child worker rows, Goal contracts with Pause/Resume/Stop, and `⌘K` Blind Second Opinion / Cross-Model Handoff.
-- **Native 120Hz Metal Craft:** Open-canvas Gestalt flat-tonal surfaces, Apple Liquid Glass Sky Capsule, 0Hz idle suspension, rich Markdown tables/code/blockquotes, full-color Apple Emoji, cross-viewport selection with soft-wrap copy fidelity, and native VoiceOver / NSAccessibility support.
-- **OS Space & Multitouch:** Summon Superspace as a live-blurred spatial layer over any macOS app (`⌥Space` or 5-finger trackpad pinch/spread), collapsing smoothly to a click-through Ambient Floating Orb.
-- **Living Generative Surfaces:** Zero-copy Chromium `IOSurface` rendering with `system` (automatic Quiet Obsidian Design Kit) and `custom` modes, surgical `patch_artifact` updates with hold-last-frame zero-flash swaps, live Dark/Light theme sync, and 1-click snapshot-backed Undo.
-- **Git Worktrees, Diffs & Native PTY:** Isolated per-thread worktrees, syntax-highlighted Changes view, native PTY terminal slot, and live `ScreenCaptureKit` macOS app window capture.
-- **100% Local Voice & Mobile:** Apple Silicon Metal Whisper dictation, wake-word standby, local Swift MLX TTS spoken turn briefs, zero-content Web Push (pure Node VAPID + `aes128gcm`), and single-use 60s QR pairing.
+- **Post-OS Metal Engine:** Custom 120Hz GPU compositor (`SuperspaceCore` has literally zero `import AppKit` or `SwiftUI`), 0Hz idle suspension, custom CoreText glyph atlas with full-color Apple Emoji, cross-viewport selection with soft-wrap copy fidelity, and native VoiceOver / NSAccessibility support.
+- **OS-Level Spatial Plane:** Summon Superspace above any macOS app (`⌥Space` or 5-finger trackpad pinch/spread) with live WindowServer OS blur, collapsing cleanly into a click-through floating orb.
+- **Constellation & Cross-Model Orchestration:** Live GPU node graph, `agent_mail` handoff replay scrubber, lineage sidebar, clickable inline child worker rows, Goal contracts with Pause/Resume/Stop, and `⌘K` Blind Second Opinion / Cross-Model Handoff.
+- **Living Generative Surfaces:** Zero-copy Chromium `IOSurface` rendering with shared `parse5` sanitization, surgical `patch_artifact` edits with zero-flash swaps, live theme sync, and 1-click snapshot-backed Undo.
+- **Git Worktrees, Diffs, PTY & Live Windows:** Isolated per-thread worktrees, syntax-highlighted Changes view, native PTY terminal slot, and live `ScreenCaptureKit` macOS app window capture.
+- **100% Local Voice & Mobile:** Apple Silicon Metal Whisper dictation, wake-word standby, local Swift MLX TTS spoken briefs, zero-content Web Push (pure Node VAPID + `aes128gcm`), and single-use 60s QR pairing.
 
 ---
 
 ## Documentation & License
 
-- [Architecture](docs/ARCHITECTURE.md) — Host, detached runners, SQLite state, Solid 2 web UI, and native macOS Metal shell
-- [macOS Native Architecture](apps/macos/ARCHITECTURE.md) — Metal compositor, 0Hz idle loop, Chromium IOSurface bridge, and AppKit-free `SuperspaceCore`
+- [Architecture](docs/ARCHITECTURE.md) — Host, detached runners, SQLite state, Solid 2 web UI, and Metal compositor
+- [Metal Engine Architecture](apps/macos/ARCHITECTURE.md) — Custom 120Hz Metal compositor, 0Hz idle loop, Chromium IOSurface bridge, and AppKit-free `SuperspaceCore`
 - [Security & Threat Model](docs/SECURITY.md) — Private network, sandboxes, and trust boundaries
-- [Design Philosophy](docs/design/README.md) — Quiet obsidian sci-fi open-canvas craft
+- [Design Philosophy](docs/design/README.md) — Open-canvas Gestalt craft
 - [Development & Testing](docs/TESTING.md) — Running checks, synthetic demo, and verification
 - [Reference Projects](docs/REFERENCES.md) — Ideas adapted from OpenClaw, bb, and T3 Code
 - [Contributing](CONTRIBUTING.md)

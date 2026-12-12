@@ -1,10 +1,8 @@
 import './styles.css';
 
-// Theme parity: Dark Obsidian default + Nordic Daylight live toggle
 const themeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-theme-btn]'));
 const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
 
-// Interactive Hero Surface Switcher
 const stageTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-stage-tab]'));
 const stageImg = document.getElementById('stage-img') as HTMLImageElement | null;
 const stageCaption = document.getElementById('stage-caption');
@@ -15,23 +13,23 @@ let currentStageKey = 'constellation';
 const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; mobile?: boolean }> = {
   constellation: {
     src: '/hero-desktop.png',
-    alt: 'Superspace native macOS Metal app — live Constellation multi-agent orb topology, rich Markdown, and Liquid Glass Sky Capsule',
-    caption: 'Live 120Hz Constellation — 3D Glassen Orbs, Goal contracts, and step-by-step handoff replay.',
+    alt: 'Superspace pure-Metal macOS spatial workspace showing live multi-agent Constellation, rich Markdown, and floating composer',
+    caption: 'Multi-agent Constellation rendered directly in Metal — watch parallel workers, blind audits, and handoffs replay step by step.',
   },
   approval: {
     src: '/hero-approval.png',
-    alt: 'Superspace native Apple Liquid Glass approval card floating over live syntax-highlighted git diff',
-    caption: 'Explicit Apple Liquid Glass approvals — high-risk shell commands lead with Deny over live diffs.',
-  },
-  daylight: {
-    src: '/hero-daylight.png',
-    alt: 'Superspace Nordic Daylight theme with Constellation Replay scrubber mid-run',
-    caption: 'Nordic Daylight parity — full light-theme craft with step-by-step Constellation Replay.',
+    alt: 'Superspace explicit approval card floating over syntax-highlighted git diff',
+    caption: 'Explicit optical glass approvals — high-risk shell commands lead with Deny over live syntax-highlighted diffs.',
   },
   multislot: {
     src: '/hero-multislot.png',
-    alt: 'Superspace multi-slot open canvas with Chat, Changes diff, and bounded native PTY Terminal side-by-side',
-    caption: 'Open-canvas multi-slot stage — Chat, syntax-highlighted Changes, and a bounded native PTY terminal at 120Hz.',
+    alt: 'Superspace multi-slot spatial canvas with Chat, Changes diff, and bounded PTY terminal side-by-side',
+    caption: 'Spatial multi-slot canvas — Chat, syntax-highlighted Changes, and a native PTY terminal side by side at 120Hz.',
+  },
+  light: {
+    src: '/hero-daylight.png',
+    alt: 'Superspace light appearance with Constellation Replay scrubber mid-run',
+    caption: 'Full light and dark appearance parity — live-animated directly in the Metal compositor.',
   },
   mobile: {
     src: '/hero-mobile.png',
@@ -74,8 +72,8 @@ function applyTheme(theme: 'dark' | 'light', syncStage = false) {
   }
   if (syncStage) {
     if (theme === 'light' && currentStageKey === 'constellation') {
-      selectStage('daylight');
-    } else if (theme === 'dark' && currentStageKey === 'daylight') {
+      selectStage('light');
+    } else if (theme === 'dark' && currentStageKey === 'light') {
       selectStage('constellation');
     }
   }
@@ -90,7 +88,6 @@ for (const btn of themeBtns) {
 
 applyTheme('dark', false);
 
-// Interactive Quickstart Command Tabs + Copy Button
 const COMMANDS: Record<string, { cmd: string; note: string }> = {
   demo: {
     cmd: 'git clone https://github.com/OskarGroth/superspace.git && cd superspace && npm i && npm run demo',
@@ -102,7 +99,7 @@ const COMMANDS: Record<string, { cmd: string; note: string }> = {
   },
   macos: {
     cmd: './apps/macos/bundle-app.sh && open apps/macos/dist/Superspace.app',
-    note: 'Compiles and signs the native 120Hz Swift + Metal Superspace.app with zero-copy Chromium IOSurface support.',
+    note: 'Compiles and signs the pure-Metal 120Hz Superspace.app with zero-copy Chromium IOSurface support.',
   },
 };
 
