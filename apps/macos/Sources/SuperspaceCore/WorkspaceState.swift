@@ -206,6 +206,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     case shader
     case settings
     case appWindow
+    case orchestration
 
     public var label: String {
         switch self {
@@ -216,6 +217,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .shader: return "Shaders"
         case .settings: return "Settings"
         case .appWindow: return "App"
+        case .orchestration: return "Constellation"
         }
     }
 
@@ -228,13 +230,14 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .shader: return "Shaders"
         case .settings: return "Settings"
         case .appWindow: return "App"
+        case .orchestration: return "Constellation"
         }
     }
 
     public var isBoundedViewport: Bool {
         switch self {
         case .terminal, .web, .shader, .appWindow: return true
-        case .diffs, .surface, .settings: return false
+        case .diffs, .surface, .settings, .orchestration: return false
         }
     }
 }
@@ -907,6 +910,190 @@ public enum HitAction {
     case requestScreenCapturePermission
     case focusCapturedApp
     case clearSelectedAppWindow
+
+    // Constellation (Multi-Agent Orchestration) actions
+    case selectOrchestrationNode(String)
+    case openOrchestrationThread(String)
+    case setOrchestrationReplayStep(Int?)
+    case toggleOrchestrationReplayPlay
+    case orchestrationGoalAction(goalId: String, action: String, expectedRevision: Int)
+    case closeOrchestrationSlot
+}
+
+// MARK: - Multi-Agent Constellation Models
+
+public struct OrchestrationNodeModel: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let backend: String
+    public let model: String?
+    public let role: String       // "orchestrator" | "worker" | "auditor"
+    public let parentId: String?
+    public let reviewOf: String?
+    public let status: String     // "working" | "idle" | "needs_you" | "done" | "error" | "exited"
+    public let statusNote: String?
+    public let cohortId: String?
+    public let createdAt: Double
+    public let lastActivity: Double
+
+    public init(
+        id: String,
+        title: String,
+        backend: String,
+        model: String? = nil,
+        role: String,
+        parentId: String? = nil,
+        reviewOf: String? = nil,
+        status: String,
+        statusNote: String? = nil,
+        cohortId: String? = nil,
+        createdAt: Double = 0,
+        lastActivity: Double = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.backend = backend
+        self.model = model
+        self.role = role
+        self.parentId = parentId
+        self.reviewOf = reviewOf
+        self.status = status
+        self.statusNote = statusNote
+        self.cohortId = cohortId
+        self.createdAt = createdAt
+        self.lastActivity = lastActivity
+    }
+
+    public var backendDisplay: String {
+        switch backend.lowercased() {
+        case "codex": return "Codex"
+        case "antigravity": return "Antigravity"
+        default: return "Claude"
+        }
+    }
+
+    public var roleDisplay: String {
+        switch role {
+        case "orchestrator": return "Orchestrator"
+        case "auditor": return "Blind Auditor"
+        default: return "Worker"
+        }
+    }
+}
+
+public struct OrchestrationEdgeModel: Equatable, Sendable {
+    public let from: String
+    public let to: String
+    public let kind: String // "spawn" | "message" | "audit"
+    public let count: Int
+    public let lastAt: Double
+
+    public init(from: String, to: String, kind: String, count: Int, lastAt: Double) {
+        self.from = from
+        self.to = to
+        self.kind = kind
+        self.count = count
+        self.lastAt = lastAt
+    }
+}
+
+public struct OrchestrationEventModel: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let rootSessionId: String
+    public let at: Double
+    public let kind: String
+    public let fromSession: String?
+    public let toSession: String?
+    public let label: String
+    public let summary: String
+    public let stateHint: String?
+
+    public init(
+        id: String,
+        rootSessionId: String,
+        at: Double,
+        kind: String,
+        fromSession: String? = nil,
+        toSession: String? = nil,
+        label: String,
+        summary: String,
+        stateHint: String? = nil
+    ) {
+        self.id = id
+        self.rootSessionId = rootSessionId
+        self.at = at
+        self.kind = kind
+        self.fromSession = fromSession
+        self.toSession = toSession
+        self.label = label
+        self.summary = summary
+        self.stateHint = stateHint
+    }
+}
+
+public struct OrchestrationGoalModel: Equatable, Sendable {
+    public let id: String
+    public let sessionId: String
+    public let objective: String
+    public let status: String
+    public let turnsUsed: Int
+    public let maxTurns: Int
+    public let verifyBackend: String?
+    public let revision: Int
+    public let summary: String?
+    public let pauseReason: String?
+
+    public init(
+        id: String,
+        sessionId: String,
+        objective: String,
+        status: String,
+        turnsUsed: Int,
+        maxTurns: Int,
+        verifyBackend: String? = nil,
+        revision: Int,
+        summary: String? = nil,
+        pauseReason: String? = nil
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.objective = objective
+        self.status = status
+        self.turnsUsed = turnsUsed
+        self.maxTurns = maxTurns
+        self.verifyBackend = verifyBackend
+        self.revision = revision
+        self.summary = summary
+        self.pauseReason = pauseReason
+    }
+}
+
+public struct OrchestrationSnapshotModel: Equatable, Sendable {
+    public let rootSessionId: String
+    public let nodes: [OrchestrationNodeModel]
+    public let edges: [OrchestrationEdgeModel]
+    public let events: [OrchestrationEventModel]
+    public let goal: OrchestrationGoalModel?
+    public let activeCount: Int
+    public let needsYouCount: Int
+
+    public init(
+        rootSessionId: String,
+        nodes: [OrchestrationNodeModel],
+        edges: [OrchestrationEdgeModel],
+        events: [OrchestrationEventModel],
+        goal: OrchestrationGoalModel? = nil,
+        activeCount: Int,
+        needsYouCount: Int
+    ) {
+        self.rootSessionId = rootSessionId
+        self.nodes = nodes
+        self.edges = edges
+        self.events = events
+        self.goal = goal
+        self.activeCount = activeCount
+        self.needsYouCount = needsYouCount
+    }
 }
 
 public struct HitRegion {
@@ -969,6 +1156,7 @@ public struct RenderScene {
     public let surfaceSlotRectPt: CGRect?
     public let appWindowSlotRectPt: CGRect?
     public let appWindowSlotOpacity: Float
+    public let orchestrationSlotRectPt: CGRect?
     public let slotRectsPt: [CGRect]
     public let activeArtifactRectPt: CGRect
     public let chatColumnRectPt: CGRect
@@ -989,6 +1177,7 @@ public struct RenderScene {
     public let settingsMaxScrollY: Double?
     public let sidebarMaxScrollY: Double?
     public let appWindowMaxScrollY: Double?
+    public let orchestrationMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
     public let backdropAlpha: Float
@@ -1021,6 +1210,7 @@ public struct RenderScene {
         surfaceSlotRectPt: CGRect?,
         appWindowSlotRectPt: CGRect? = nil,
         appWindowSlotOpacity: Float = 0,
+        orchestrationSlotRectPt: CGRect? = nil,
         slotRectsPt: [CGRect],
         activeArtifactRectPt: CGRect,
         chatColumnRectPt: CGRect,
@@ -1041,6 +1231,7 @@ public struct RenderScene {
         settingsMaxScrollY: Double? = nil,
         sidebarMaxScrollY: Double? = nil,
         appWindowMaxScrollY: Double? = nil,
+        orchestrationMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
         backdropAlpha: Float = 1.0,
@@ -1072,6 +1263,7 @@ public struct RenderScene {
         self.surfaceSlotRectPt = surfaceSlotRectPt
         self.appWindowSlotRectPt = appWindowSlotRectPt
         self.appWindowSlotOpacity = appWindowSlotOpacity
+        self.orchestrationSlotRectPt = orchestrationSlotRectPt
         self.slotRectsPt = slotRectsPt
         self.activeArtifactRectPt = activeArtifactRectPt
         self.chatColumnRectPt = chatColumnRectPt
@@ -1092,6 +1284,7 @@ public struct RenderScene {
         self.settingsMaxScrollY = settingsMaxScrollY
         self.sidebarMaxScrollY = sidebarMaxScrollY
         self.appWindowMaxScrollY = appWindowMaxScrollY
+        self.orchestrationMaxScrollY = orchestrationMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
         self.backdropAlpha = backdropAlpha
@@ -1227,6 +1420,16 @@ public final class WorkspaceState: @unchecked Sendable {
     public var diffScrollY: Double = 0
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+
+    // Constellation (Multi-Agent Orchestration) state
+    public var orchestrationSnapshot: OrchestrationSnapshotModel? = nil
+    public var selectedOrchestrationNodeId: String? = nil
+    public var orchestrationReplayStep: Int? = nil // nil = Live; 0..<events.count = scrubbing historical step
+    public var orchestrationReplayPlaying: Bool = false
+    public var orchestrationReplayAdvanceAt: Double = 0
+    public var orchestrationScrollY: Double = 0
+    public var orchestrationMaxScrollY: Double = 0
+    public var orchestrationScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
     public var terminalScrollLines: Int = 0
     public var terminalFocused: Bool {
         get { focusTarget == .terminal }
@@ -1508,6 +1711,10 @@ public final class WorkspaceState: @unchecked Sendable {
             appWindowMaxScrollY = Float(maxApp)
             appWindowScrollY = max(0, min(appWindowMaxScrollY, appWindowScrollY))
         }
+        if let maxOrch = scene.orchestrationMaxScrollY {
+            orchestrationMaxScrollY = maxOrch
+            orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollY))
+        }
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll
         }
@@ -1621,7 +1828,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if !sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .vivid
             }
-        case .diffs, .terminal, .settings, .appWindow:
+        case .diffs, .terminal, .settings, .appWindow, .orchestration:
             if sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .nativeSurface
             }
@@ -1671,6 +1878,7 @@ public final class WorkspaceState: @unchecked Sendable {
         diffScrollSpring.isSettled &&
         settingsScrollSpring.isSettled &&
         sidebarScrollSpring.isSettled &&
+        orchestrationScrollSpring.isSettled &&
         sidebarHandleYSpring.isSettled &&
         chatHandleYSpring.isSettled &&
         sidebarHandleFocusSpring.isSettled &&
@@ -1715,6 +1923,14 @@ public final class WorkspaceState: @unchecked Sendable {
         if companionSlots.contains(.shader) && sceneMode.isContinuouslyAnimatedShader {
             return false
         }
+        // Keep 120Hz alive while Constellation is open AND has live motion (working/needs-you orbs or active replay);
+        // suspend cleanly to 0Hz idle when all orbs are settled and replay is paused!
+        if companionSlots.contains(.orchestration) {
+            if orchestrationReplayPlaying { return false }
+            if let snap = orchestrationSnapshot, (snap.activeCount > 0 || snap.needsYouCount > 0) {
+                return false
+            }
+        }
         // Require a brief calm settle window after last user input (1.2s)
         let sinceActivity = CFAbsoluteTimeGetCurrent() - lastActivityWallTime
         return sinceActivity >= 1.2
@@ -1729,6 +1945,16 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public var activeChecklist: [ChecklistItemModel] {
         activeSession?.checklist ?? []
+    }
+
+    /// True when the active thread belongs to a multi-agent lineage (parent, children, blind auditors, or Goal).
+    public var activeSessionHasConstellation: Bool {
+        if let snap = orchestrationSnapshot, (snap.nodes.count > 1 || snap.goal != nil) {
+            return true
+        }
+        guard let active = activeSession else { return false }
+        if active.parentOrReviewId != nil { return true }
+        return sessions.contains { $0.parent == active.id || $0.reviewOf == active.id }
     }
 
     /// Applies a refreshed Space artifact snapshot and, when `autoPresentArtifactId` is supplied
@@ -2133,6 +2359,23 @@ public final class WorkspaceState: @unchecked Sendable {
         diffScrollSpring.step(dt: dt)
         settingsScrollSpring.step(dt: dt)
         sidebarScrollSpring.step(dt: dt)
+        orchestrationScrollSpring.step(dt: dt)
+        if orchestrationReplayPlaying, let snap = orchestrationSnapshot, !snap.events.isEmpty {
+            if elapsedTime >= orchestrationReplayAdvanceAt {
+                let current = orchestrationReplayStep ?? -1
+                let next = current + 1
+                if next >= snap.events.count {
+                    orchestrationReplayStep = nil
+                    orchestrationReplayPlaying = false
+                } else {
+                    orchestrationReplayStep = next
+                    if let focus = snap.events[next].toSession ?? snap.events[next].fromSession {
+                        selectedOrchestrationNodeId = focus
+                    }
+                    orchestrationReplayAdvanceAt = elapsedTime + 2.4
+                }
+            }
+        }
         sidebarHandleYSpring.step(dt: dt)
         chatHandleYSpring.step(dt: dt)
         sidebarHandleFocusSpring.step(dt: dt)
@@ -2159,6 +2402,7 @@ public final class WorkspaceState: @unchecked Sendable {
         diffScrollY = max(0, min(diffMaxScrollY, diffScrollSpring.position))
         settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollSpring.position))
         sidebarScrollY = max(0, min(sidebarMaxScrollY, sidebarScrollSpring.position))
+        orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollSpring.position))
     }
 
     /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck.
@@ -2554,6 +2798,155 @@ public final class WorkspaceState: @unchecked Sendable {
             ]
             livePendingCount = pendingRequests.count
         }
+        if CommandLine.arguments.contains("--demo-constellation") {
+            orchestrationSnapshot = Self.demoOrchestrationSnapshot
+            selectedOrchestrationNodeId = "demo-orch"
+            companionSlots = [.orchestration]
+            snapSpaceSlotTransitions()
+        }
         markDirty()
     }
+
+    public static let demoOrchestrationSnapshot: OrchestrationSnapshotModel = {
+        let baseTs: Double = 1797092400000 // 2026-12-12 16:20 UTC
+        return OrchestrationSnapshotModel(
+            rootSessionId: "demo-orch",
+            nodes: [
+                OrchestrationNodeModel(
+                    id: "demo-orch",
+                    title: "Constellation rollout",
+                    backend: "claude",
+                    model: "Opus 4.6",
+                    role: "orchestrator",
+                    status: "working",
+                    statusNote: "Coordinating parallel cohort & blind cross-model verification.",
+                    createdAt: baseTs,
+                    lastActivity: baseTs + 240_000
+                ),
+                OrchestrationNodeModel(
+                    id: "demo-res",
+                    title: "Prior art scout",
+                    backend: "antigravity",
+                    model: "Gemini 3",
+                    role: "worker",
+                    parentId: "demo-orch",
+                    status: "done",
+                    statusNote: "Settled — surveyed swarm topology & replay UX patterns.",
+                    cohortId: "cohort-1",
+                    createdAt: baseTs + 15_000,
+                    lastActivity: baseTs + 120_000
+                ),
+                OrchestrationNodeModel(
+                    id: "demo-bld",
+                    title: "Metal orb canvas",
+                    backend: "claude",
+                    model: "Sonnet 4.6",
+                    role: "worker",
+                    parentId: "demo-orch",
+                    status: "working",
+                    statusNote: "Rendering smooth bezier filaments & 0Hz idle suspension.",
+                    cohortId: "cohort-1",
+                    createdAt: baseTs + 20_000,
+                    lastActivity: baseTs + 225_000
+                ),
+                OrchestrationNodeModel(
+                    id: "demo-aud",
+                    title: "Blind security audit",
+                    backend: "codex",
+                    model: "Astra 6.3",
+                    role: "auditor",
+                    reviewOf: "demo-orch",
+                    status: "needs_you",
+                    statusNote: "Waiting for Oskar: confirm redaction scope for mail summaries.",
+                    createdAt: baseTs + 180_000,
+                    lastActivity: baseTs + 240_000
+                ),
+            ],
+            edges: [
+                OrchestrationEdgeModel(from: "demo-orch", to: "demo-res", kind: "spawn", count: 1, lastAt: baseTs + 15_000),
+                OrchestrationEdgeModel(from: "demo-orch", to: "demo-bld", kind: "spawn", count: 1, lastAt: baseTs + 20_000),
+                OrchestrationEdgeModel(from: "demo-bld", to: "demo-aud", kind: "audit", count: 1, lastAt: baseTs + 180_000),
+                OrchestrationEdgeModel(from: "demo-aud", to: "demo-orch", kind: "audit", count: 1, lastAt: baseTs + 235_000),
+            ],
+            events: [
+                OrchestrationEventModel(
+                    id: "demo-ev-1",
+                    rootSessionId: "demo-orch",
+                    at: baseTs + 5_000,
+                    kind: "goal_status",
+                    toSession: "demo-orch",
+                    label: "Goal started",
+                    summary: "Build native 120Hz Constellation orchestration surface with Dark & Light parity.",
+                    stateHint: "working"
+                ),
+                OrchestrationEventModel(
+                    id: "demo-ev-2",
+                    rootSessionId: "demo-orch",
+                    at: baseTs + 15_000,
+                    kind: "spawn",
+                    fromSession: "demo-orch",
+                    toSession: "demo-res",
+                    label: "Spawned worker (antigravity)",
+                    summary: "Research multi-agent visualization patterns and host telemetry contracts.",
+                    stateHint: "working"
+                ),
+                OrchestrationEventModel(
+                    id: "demo-ev-3",
+                    rootSessionId: "demo-orch",
+                    at: baseTs + 20_000,
+                    kind: "spawn",
+                    fromSession: "demo-orch",
+                    toSession: "demo-bld",
+                    label: "Spawned worker (claude)",
+                    summary: "Implement pure-Metal OrchestrationView using Glassen Orbs and replay scrubber.",
+                    stateHint: "working"
+                ),
+                OrchestrationEventModel(
+                    id: "demo-ev-4",
+                    rootSessionId: "demo-orch",
+                    at: baseTs + 130_000,
+                    kind: "cohort_settled",
+                    fromSession: "demo-res",
+                    toSession: "demo-orch",
+                    label: "Cohort settled (2/2)",
+                    summary: "Prior art scout & Metal canvas finished; 45 Swift tests green.",
+                    stateHint: "done"
+                ),
+                OrchestrationEventModel(
+                    id: "demo-ev-5",
+                    rootSessionId: "demo-orch",
+                    at: baseTs + 185_000,
+                    kind: "audit_started",
+                    fromSession: "demo-bld",
+                    toSession: "demo-aud",
+                    label: "Audit round 1 started",
+                    summary: "Host launched blind read-only Codex Astra review on the working tree.",
+                    stateHint: "working"
+                ),
+                OrchestrationEventModel(
+                    id: "demo-ev-6",
+                    rootSessionId: "demo-orch",
+                    at: baseTs + 235_000,
+                    kind: "needs_you",
+                    fromSession: "demo-aud",
+                    toSession: "demo-orch",
+                    label: "Blind security audit needs you",
+                    summary: "1 policy choice before merge: cap mail summaries at 220 chars and strip tokens.",
+                    stateHint: "needs_you"
+                ),
+            ],
+            goal: OrchestrationGoalModel(
+                id: "demo-goal-1",
+                sessionId: "demo-orch",
+                objective: "Ship native 120Hz Constellation orchestration surface",
+                status: "active",
+                turnsUsed: 4,
+                maxTurns: 10,
+                verifyBackend: "codex",
+                revision: 3
+            ),
+            activeCount: 2,
+            needsYouCount: 1
+        )
+    }()
 }

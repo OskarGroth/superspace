@@ -109,6 +109,45 @@ public enum ChatView {
         }
         headerRightX -= (modeW + 8)
 
+        // Quiet borderless Constellation pill — visible ONLY on multi-agent threads (zero chrome on solo chat!)
+        if state.activeSessionHasConstellation {
+            let isOpen = state.companionSlots.contains(.orchestration)
+            let needsCount = state.orchestrationSnapshot?.needsYouCount ?? 0
+            let workCount = state.orchestrationSnapshot?.activeCount ?? 0
+            let cLabel = "Constellation"
+            let cTextW = Float(atlas.measureWidth(text: cLabel, role: .medium, sizePt: 10.5))
+            let hasDot = (needsCount > 0 || workCount > 0)
+            let cW = cTextW + (hasDot ? 24 : 16)
+            if headerRightX - cW > cx + 148 {
+                let cRect = CGRect(x: CGFloat(headerRightX - cW), y: CGFloat(headerY), width: CGFloat(cW), height: 22)
+                let cFill: SIMD4<Float> = isOpen
+                    ? pal.activePillFill
+                    : mixColor(SIMD4<Float>(1, 1, 1, 0.045), SIMD4<Float>(0.07, 0.07, 0.08, 0.045), pal.light)
+                ctx.addSolidRect(
+                    x: Float(cRect.minX), y: Float(cRect.minY), w: cW, h: 22,
+                    radius: 11, fill: cFill, border: .zero, borderWidth: 0,
+                    opacity: splitChatAlpha
+                )
+                var textX = Float(cRect.minX) + 8
+                if hasDot {
+                    let dCol: SIMD4<Float> = needsCount > 0 ? pal.warnAmber : pal.textPrimary
+                    ctx.addSolidRect(x: textX, y: Float(cRect.minY) + 8, w: 5.5, h: 5.5, radius: 2.75, fill: dCol, opacity: splitChatAlpha)
+                    textX += 10
+                }
+                ctx.drawLine(
+                    cLabel,
+                    x: textX, y: Float(cRect.minY) + 4.5,
+                    role: .medium, sizePt: 10.5,
+                    color: needsCount > 0 ? pal.warnAmber : (isOpen ? pal.textPrimary : pal.textSecondary),
+                    opacity: splitChatAlpha
+                )
+                if splitChatAlpha > 0.5 {
+                    ctx.hitRegions.append(HitRegion(rectPt: cRect, action: .toggleSlot(.orchestration), accessibilityLabel: "Toggle Constellation"))
+                }
+                headerRightX -= (cW + 8)
+            }
+        }
+
         // Subtle monochrome active model/backend (+ connected MCP count) left of Permission Mode pill (zero boxed pill!)
         if let activeSess = state.activeSession {
             var modelTag: String

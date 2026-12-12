@@ -1217,3 +1217,62 @@ export interface CouncilLaunchResult {
   auditors: CouncilMemberResult[];
   skipped?: Array<{ backend: BackendId; reason: string }>;
 }
+
+export type OrchestrationEventKind =
+  | 'spawn'
+  | 'message'
+  | 'cohort_settled'
+  | 'audit_started'
+  | 'audit_verdict'
+  | 'goal_status'
+  | 'needs_you'
+  | 'stopped';
+
+export type OrchestrationNodeRole = 'orchestrator' | 'worker' | 'auditor';
+
+export type OrchestrationNodeStatus = 'working' | 'idle' | 'needs_you' | 'done' | 'error' | 'exited';
+
+export interface OrchestrationNode {
+  id: string;
+  title: string;
+  backend: BackendId;
+  model?: string;
+  role: OrchestrationNodeRole;
+  parentId?: string;
+  reviewOf?: string;
+  status: OrchestrationNodeStatus;
+  statusNote?: string;
+  cohortId?: string;
+  createdAt: number;
+  lastActivity: number;
+}
+
+export interface OrchestrationEdge {
+  from: string;
+  to: string;
+  kind: 'spawn' | 'message' | 'audit';
+  count: number;
+  lastAt: number;
+}
+
+export interface OrchestrationEvent {
+  id: string;
+  rootSessionId: string;
+  at: number;
+  kind: OrchestrationEventKind;
+  fromSession?: string;
+  toSession?: string;
+  label: string;
+  summary: string;
+  stateHint?: OrchestrationNodeStatus;
+}
+
+export interface OrchestrationSnapshot {
+  rootSessionId: string;
+  nodes: OrchestrationNode[];
+  edges: OrchestrationEdge[];
+  events: OrchestrationEvent[];
+  goal?: GoalRecord | null;
+  activeCount: number;
+  needsYouCount: number;
+}

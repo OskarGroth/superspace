@@ -508,6 +508,18 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "clear-appwin", title: explicit ?? "Clear Captured Window", approvalSnapshot: nil)
         case .undoArtifactRevision(let aid, let rev, _):
             return ButtonDescriptor(key: "undo-artifact:\(aid):\(rev)", title: explicit ?? "Undo Artifact Change", approvalSnapshot: nil)
+        case .selectOrchestrationNode(let nid):
+            return ButtonDescriptor(key: "constellation-node:\(nid)", title: explicit ?? "Select Agent Node", approvalSnapshot: nil)
+        case .openOrchestrationThread(let sid):
+            return ButtonDescriptor(key: "constellation-open:\(sid)", title: explicit ?? "Open Agent Thread", approvalSnapshot: nil)
+        case .setOrchestrationReplayStep(let step):
+            return ButtonDescriptor(key: "constellation-step:\(step.map(String.init) ?? "live")", title: explicit ?? "Set Replay Step", approvalSnapshot: nil)
+        case .toggleOrchestrationReplayPlay:
+            return ButtonDescriptor(key: "constellation-play", title: explicit ?? "Toggle Constellation Replay", approvalSnapshot: nil)
+        case .orchestrationGoalAction(let gid, let act, _):
+            return ButtonDescriptor(key: "constellation-goal:\(gid):\(act)", title: explicit ?? "Goal \(act.capitalized)", approvalSnapshot: nil)
+        case .closeOrchestrationSlot:
+            return ButtonDescriptor(key: "constellation-close", title: explicit ?? "Close Constellation", approvalSnapshot: nil)
         }
     }
 

@@ -447,6 +447,8 @@ public final class WorkspaceController {
             state.toggleCompanionSlot(kind)
             if kind == .diffs, let sid = activeSessionId {
                 client?.fetchChanges(sessionId: sid)
+            } else if kind == .orchestration, state.companionSlots.contains(.orchestration), let sid = activeSessionId {
+                client?.fetchOrchestration(sessionId: sid)
             }
             if kind == .appWindow {
                 if state.hasAppWindowSlotOpen {
@@ -754,6 +756,63 @@ public final class WorkspaceController {
                 state.activeFullscreenSlotIndex = idx
                 state.markDirty()
             }
+
+        case .selectOrchestrationNode(let nodeId):
+            state.selectedOrchestrationNodeId = nodeId
+            state.markDirty()
+
+        case .openOrchestrationThread(let sessionId):
+            state.selectedOrchestrationNodeId = sessionId
+            if state.activeSessionId != sessionId {
+                handle(action: .selectSession(sessionId))
+            } else {
+                state.markDirty()
+            }
+
+        case .setOrchestrationReplayStep(let step):
+            state.orchestrationReplayPlaying = false
+            if let s = step, let snap = state.orchestrationSnapshot ?? (state.demoMode ? WorkspaceState.demoOrchestrationSnapshot : nil), !snap.events.isEmpty {
+                let clamped = max(0, min(snap.events.count - 1, s))
+                state.orchestrationReplayStep = clamped
+                let ev = snap.events[clamped]
+                if let focus = ev.toSession ?? ev.fromSession {
+                    state.selectedOrchestrationNodeId = focus
+                }
+            } else {
+                state.orchestrationReplayStep = nil
+            }
+            state.markDirty()
+
+        case .toggleOrchestrationReplayPlay:
+            guard let snap = state.orchestrationSnapshot ?? (state.demoMode ? WorkspaceState.demoOrchestrationSnapshot : nil), !snap.events.isEmpty else {
+                break
+            }
+            if state.orchestrationReplayPlaying {
+                state.orchestrationReplayPlaying = false
+            } else {
+                if state.orchestrationReplayStep == nil || (state.orchestrationReplayStep ?? 0) >= snap.events.count - 1 {
+                    state.orchestrationReplayStep = 0
+                    if let focus = snap.events[0].toSession ?? snap.events[0].fromSession {
+                        state.selectedOrchestrationNodeId = focus
+                    }
+                }
+                state.orchestrationReplayPlaying = true
+                state.orchestrationReplayAdvanceAt = state.elapsedTime + 2.4
+            }
+            state.markDirty()
+
+        case .orchestrationGoalAction(let goalId, let action, let expectedRevision):
+            client?.performGoalAction(goalId: goalId, action: action, expectedRevision: expectedRevision)
+            state.markDirty()
+
+        case .closeOrchestrationSlot:
+            state.companionSlots.removeAll { $0 == .orchestration }
+            state.orchestrationReplayPlaying = false
+            if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
+                state.setFullscreen(false)
+            }
+            state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+            state.markDirty()
 
         case .artifactArea:
             break

@@ -799,7 +799,37 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
                     capturedCount += 1
                     return "\(captureDir)/12-vision-menubar-os-space-notch.png"
 
-                case 66:
+                case 64:
+                    // 13. Multi-Agent Constellation (Dark Obsidian, live working + amber needs-you + Goal)
+                    state.showHud = false
+                    state.menuBarPinnedOpen = false
+                    state.syncMenuBarSpring(immediate: true)
+                    state.safeArea = .zero
+                    state.setPresentationMode(.window, summoned: true, immediate: true)
+                    state.setLightMode(false, immediate: true)
+                    state.setFullscreen(false, immediate: true)
+                    state.orchestrationSnapshot = WorkspaceState.demoOrchestrationSnapshot
+                    state.selectedOrchestrationNodeId = "demo-aud"
+                    state.orchestrationReplayStep = nil
+                    state.orchestrationReplayPlaying = false
+                    state.companionSlots = [.orchestration]
+                    state.snapSpaceSlotTransitions()
+                    state.elapsedTime = 10.6
+                    capturedCount += 1
+                    return "\(captureDir)/13-constellation-dark.png"
+
+                case 68:
+                    // 14. Multi-Agent Constellation (Nordic Daylight, Replay scrubber mid-run)
+                    state.setLightMode(true, immediate: true)
+                    state.orchestrationReplayStep = 3
+                    state.selectedOrchestrationNodeId = "demo-orch"
+                    state.elapsedTime = 11.2
+                    capturedCount += 1
+                    return "\(captureDir)/14-constellation-light.png"
+
+                case 72:
+                    state.setLightMode(false, immediate: true)
+                    state.orchestrationReplayStep = nil
                     state.showHud = false
                     state.menuBarPinnedOpen = false
                     state.syncMenuBarSpring(immediate: true)

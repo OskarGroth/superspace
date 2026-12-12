@@ -176,12 +176,14 @@ public enum SceneBuilder {
         var surfaceSlotRectPt: CGRect? = nil
         var appWindowSlotRectPt: CGRect? = nil
         var appWindowSlotOpacity: Float = 0
+        var orchestrationSlotRectPt: CGRect? = nil
         var diffSlotClipPx: SIMD4<Float> = .zero
 
         var diffMaxScrollY: Double? = nil
         var artifactMaxScrollY: Double? = nil
         var settingsMaxScrollY: Double? = nil
         var appWindowMaxScrollY: Double? = nil
+        var orchestrationMaxScrollY: Double? = nil
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
         var clampedTerminalScrollLines: Int? = nil
 
@@ -317,6 +319,17 @@ public enum SceneBuilder {
                     )
                     ctx.activeLayer = prevLayer
                 }
+            case .orchestration:
+                orchestrationSlotRectPt = rectPt
+                orchestrationMaxScrollY = OrchestrationView.render(
+                    ctx: ctx,
+                    state: state,
+                    rectPt: rectPt,
+                    isFullscreenSlot: isFS,
+                    expClamped: expClamped,
+                    safeTopInset: safeTopPt,
+                    alpha: slotAlpha
+                )
             }
         }
 
@@ -647,6 +660,7 @@ public enum SceneBuilder {
             surfaceSlotRectPt: surfaceSlotRectPt,
             appWindowSlotRectPt: appWindowSlotRectPt,
             appWindowSlotOpacity: appWindowSlotOpacity,
+            orchestrationSlotRectPt: orchestrationSlotRectPt,
             slotRectsPt: slotRectsPt,
             activeArtifactRectPt: activeArtifactRectPt,
             chatColumnRectPt: chatRect,
@@ -667,6 +681,7 @@ public enum SceneBuilder {
             settingsMaxScrollY: settingsMaxScrollY,
             sidebarMaxScrollY: sidebarMaxScrollY,
             appWindowMaxScrollY: appWindowMaxScrollY,
+            orchestrationMaxScrollY: orchestrationMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
             backdropConfig: state.backdropConfig,
             backdropAlpha: backdropAlpha,

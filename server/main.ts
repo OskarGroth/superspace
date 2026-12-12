@@ -20,6 +20,7 @@ import { authoritativePermissionMode, HandoffCoordinator } from './handoff.ts';
 import { Messaging } from './messaging.ts';
 import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
+import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
 import { digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
@@ -237,6 +238,33 @@ function scheduleMissionBroadcast(spaceId?: string): void {
   missionBroadcastTimer.unref();
 }
 
+// Host-owned Multi-Agent Orchestration log & Constellation projection.
+let orchestrationBroadcastTimer: NodeJS.Timeout | undefined;
+const pendingOrchestrationRoots = new Set<string>();
+function resolveOrchestrationRoot(sessionId: string): string {
+  return resolveRootSessionId(sessionId, (sid) => {
+    const m = driver.meta(sid);
+    return m ? { parent: m.parent, reviewOf: m.reviewOf } : undefined;
+  });
+}
+function scheduleOrchestrationBroadcast(sessionOrRootId: string): void {
+  pendingOrchestrationRoots.add(resolveOrchestrationRoot(sessionOrRootId));
+  if (orchestrationBroadcastTimer) return;
+  orchestrationBroadcastTimer = setTimeout(() => {
+    orchestrationBroadcastTimer = undefined;
+    const roots = [...pendingOrchestrationRoots];
+    pendingOrchestrationRoots.clear();
+    for (const rootSessionId of roots) {
+      const payload = JSON.stringify({ rootSessionId });
+      for (const res of listClients) send(res, 'orchestration', payload);
+    }
+  }, 60);
+  orchestrationBroadcastTimer.unref();
+}
+const orchestration = new OrchestrationStore(db, {
+  onChange: (rootSessionId) => scheduleOrchestrationBroadcast(rootSessionId),
+});
+
 // Host-owned Interactive PTY Terminals & Malleable Declarative Sandboxed Widgets.
 const terminals = new TerminalManager();
 const widgets = new WidgetRegistry(db);
@@ -292,6 +320,17 @@ const messaging = new Messaging(driver, {
   hidden: (id) => archive.has(id),
   missions,
   onMissionChange: (spaceId) => scheduleMissionBroadcast(spaceId),
+  onOrchestrationEvent: (ev) => {
+    orchestration.record({
+      rootSessionId: resolveOrchestrationRoot(ev.fromSession ?? ev.toSession ?? ev.sessionId),
+      kind: ev.kind,
+      fromSession: ev.fromSession,
+      toSession: ev.toSession,
+      label: ev.label,
+      summary: ev.summary,
+      stateHint: ev.stateHint,
+    });
+  },
   widgets,
   onWidgetChange: (spaceId) => scheduleWidgetBroadcast(spaceId),
   workspaces,
@@ -812,6 +851,7 @@ let goalBroadcastTimer: NodeJS.Timeout | undefined;
 const pendingGoalSessions = new Set<string>();
 function scheduleGoalBroadcast(sessionId: string): void {
   pendingGoalSessions.add(sessionId);
+  scheduleOrchestrationBroadcast(sessionId);
   if (goalBroadcastTimer) return;
   goalBroadcastTimer = setTimeout(() => {
     goalBroadcastTimer = undefined;
@@ -832,6 +872,18 @@ const liveChanged = (id: string) => {
   const live = JSON.stringify({ type: 'live', live: current } satisfies ConversationEvent);
   for (const s of streams.values()) if (s.sessionId === id) send(s.res, 'conversation', live);
   scheduleList(0);
+  const changedMeta = driver.meta(id);
+  if (changedMeta?.parent || changedMeta?.reviewOf || goals.latestGoalForSession(id)) {
+    scheduleOrchestrationBroadcast(id);
+  } else {
+    for (const otherId of driver.ids()) {
+      const om = driver.meta(otherId);
+      if (om?.parent === id || om?.reviewOf === id) {
+        scheduleOrchestrationBroadcast(id);
+        break;
+      }
+    }
+  }
   if (!hostStartupReady) return;
   if (current?.phase === 'idle') {
     const meta = driver.meta(id);
@@ -2931,6 +2983,28 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (parts[3] === 'briefs' && parts.length === 4 && driver.has(id)) return json(res, { briefs: briefs.listForSession(id) });
   if (parts[3] === 'goal' && parts.length === 4 && driver.has(id)) {
     return json(res, { goal: goals.latestGoalForSession(id) ?? null });
+  }
+  if (parts[3] === 'orchestration' && parts.length === 4 && driver.has(id)) {
+    let sessions: SessionSummary[] = [];
+    try {
+      sessions = JSON.parse(listJson) as SessionSummary[];
+    } catch {
+      sessions = [];
+    }
+    const rootId = resolveOrchestrationRoot(id);
+    const snap = buildOrchestrationSnapshot({
+      sessionId: id,
+      sessions,
+      cohorts: missions.snapshot(DEFAULT_SPACE_ID).cohorts,
+      goal: goals.latestGoalForSession(rootId) ?? null,
+      recordedEvents: orchestration.listEvents(rootId),
+      sessionDetails: (sid) => {
+        const m = driver.meta(sid);
+        const l = driver.live(sid);
+        return { model: l?.settings?.model ?? m?.settings?.model, createdAt: m?.createdAt };
+      },
+    });
+    return json(res, snap);
   }
   if (parts[3] === 'review-info' && parts.length === 4 && driver.has(id)) {
     const meta = driver.meta(id);

@@ -3503,4 +3503,78 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(matchRect.minX, baseX, accuracy: 0.5)
         XCTAssertEqual(matchRect.maxX, baseX + codeSeg.xOffsetPt + codeSeg.widthPt, accuracy: 0.5)
     }
+
+    func testConstellationParsingLayoutReplayAndZeroHzIdleGate() throws {
+        let json = """
+        {
+          "rootSessionId": "root-1",
+          "nodes": [
+            { "id": "root-1", "title": "Orchestrator", "backend": "claude", "model": "Opus", "role": "orchestrator", "status": "idle", "createdAt": 1000, "lastActivity": 4000 },
+            { "id": "w-1", "title": "Scout", "backend": "antigravity", "role": "worker", "parentId": "root-1", "status": "done", "createdAt": 1200, "lastActivity": 2500 },
+            { "id": "aud-1", "title": "Astra", "backend": "codex", "role": "auditor", "reviewOf": "root-1", "status": "done", "createdAt": 3000, "lastActivity": 4000 }
+          ],
+          "edges": [
+            { "from": "root-1", "to": "w-1", "kind": "spawn", "count": 1, "lastAt": 1200 },
+            { "from": "root-1", "to": "aud-1", "kind": "audit", "count": 1, "lastAt": 3000 }
+          ],
+          "events": [
+            { "id": "e1", "rootSessionId": "root-1", "at": 1200, "kind": "spawn", "fromSession": "root-1", "toSession": "w-1", "label": "Worker spawned", "summary": "Research prior art", "stateHint": "working" },
+            { "id": "e2", "rootSessionId": "root-1", "at": 2600, "kind": "cohort_settled", "fromSession": "w-1", "toSession": "root-1", "label": "Cohort settled", "summary": "Scout finished", "stateHint": "done" },
+            { "id": "e3", "rootSessionId": "root-1", "at": 3100, "kind": "needs_you", "fromSession": "aud-1", "toSession": "root-1", "label": "Astra needs you", "summary": "Approve policy", "stateHint": "needs_you" }
+          ],
+          "goal": { "id": "g1", "sessionId": "root-1", "objective": "Ship Constellation", "status": "active", "turnsUsed": 2, "maxTurns": 8, "revision": 1 },
+          "activeCount": 0,
+          "needsYouCount": 0
+        }
+        """
+        let snap = try XCTUnwrap(SuperspaceClient.parseOrchestrationSnapshot(Data(json.utf8)))
+        XCTAssertEqual(snap.rootSessionId, "root-1")
+        XCTAssertEqual(snap.nodes.count, 3)
+        XCTAssertEqual(snap.events.count, 3)
+        XCTAssertEqual(snap.goal?.objective, "Ship Constellation")
+
+        // Spatial layout places orchestrator left, worker middle, auditor right inside canvas
+        let canvas = CGRect(x: 20, y: 40, width: 460, height: 220)
+        let layout = OrchestrationView.computeLayout(nodes: snap.nodes, in: canvas)
+        let orchPos = try XCTUnwrap(layout.first(where: { $0.nodeId == "root-1" }))
+        let workPos = try XCTUnwrap(layout.first(where: { $0.nodeId == "w-1" }))
+        let audPos = try XCTUnwrap(layout.first(where: { $0.nodeId == "aud-1" }))
+        XCTAssertLessThan(orchPos.centerPt.x, workPos.centerPt.x)
+        XCTAssertLessThan(workPos.centerPt.x, audPos.centerPt.x)
+
+        // Historical replay frame reconstruction tracks per-step transitions accurately
+        let step0 = OrchestrationView.frameState(snapshot: snap, replayStep: 0)
+        XCTAssertEqual(step0.statuses["w-1"], "working")
+        XCTAssertEqual(step0.statuses["aud-1"], "idle")
+
+        let step2 = OrchestrationView.frameState(snapshot: snap, replayStep: 2)
+        XCTAssertEqual(step2.statuses["aud-1"], "needs_you")
+        XCTAssertEqual(step2.activeEvent?.id, "e3")
+
+        // 0Hz idle suspension: settled idle Constellation allows 0Hz; active replay keeps 120Hz alive!
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.orchestrationSnapshot = snap
+        state.companionSlots = [.orchestration]
+        state.snapSpaceSlotTransitions()
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        XCTAssertTrue(state.activeSessionHasConstellation)
+        XCTAssertTrue(state.canSuspendTo0Hz, "Settled idle Constellation must suspend cleanly to 0Hz")
+
+        let controller = WorkspaceController(state: state)
+        controller.handle(action: .toggleOrchestrationReplayPlay)
+        XCTAssertTrue(state.orchestrationReplayPlaying)
+        XCTAssertEqual(state.orchestrationReplayStep, 0)
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        XCTAssertFalse(state.canSuspendTo0Hz, "Active Constellation replay must stay at 120Hz")
+
+        // Command Palette discovers Constellation cleanly
+        let palette = CommandPaletteController()
+        palette.updateQuery("constellation", state: state)
+        XCTAssertTrue(palette.results.contains(where: { $0.action == .toggleSlot(.orchestration) }))
+
+        // Closing Constellation resets replay cleanly back to empty open canvas
+        controller.handle(action: .closeOrchestrationSlot)
+        XCTAssertFalse(state.companionSlots.contains(.orchestration))
+        XCTAssertFalse(state.orchestrationReplayPlaying)
+    }
 }

@@ -1024,6 +1024,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         if !sessionId.hasPrefix("offline-") {
             fetchChanges(sessionId: sessionId)
             fetchCheckpoints(for: sessionId)
+            fetchOrchestration(sessionId: sessionId)
             let newTask = Task<Void, Never> { [weak self] in
                 guard let self else { return }
                 await self.runConversationStreamLoop(sessionId: sessionId, generation: myGen)
@@ -1053,6 +1054,19 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.currentStreamId = nil
         s.earlierCursor = nil
         s.loadingEarlier = false
+        if let snap = s.orchestrationSnapshot {
+            let inSameLineage = (snap.rootSessionId == sessionId) || snap.nodes.contains(where: { $0.id == sessionId })
+            if inSameLineage {
+                s.selectedOrchestrationNodeId = sessionId
+            } else {
+                s.orchestrationSnapshot = nil
+                s.selectedOrchestrationNodeId = nil
+                s.orchestrationReplayStep = nil
+                s.orchestrationReplayPlaying = false
+                s.orchestrationScrollY = 0
+                s.orchestrationScrollSpring.snap(to: 0)
+            }
+        }
         s.entries = self.outboxChatEntries(for: sessionId)
         s.toolOutputsById = [:]
         s.toolInputsById = [:]
@@ -3248,6 +3262,152 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    // MARK: - Live Multi-Agent Constellation Sync
+
+    public func fetchOrchestration(sessionId: String) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        Task { [weak self] in
+            guard let self,
+                  let encoded = Self.encodePathSegment(sessionId),
+                  let url = URL(string: "/api/sessions/\(encoded)/orchestration", relativeTo: self.baseURL) else { return }
+            var req = URLRequest(url: url)
+            self.applyAuthHeaders(to: &req)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let snap = Self.parseOrchestrationSnapshot(data) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let s = self.state else { return }
+                    guard s.activeSessionId == sessionId else { return }
+                    let rootChanged = s.orchestrationSnapshot?.rootSessionId != snap.rootSessionId
+                    s.orchestrationSnapshot = snap
+                    if rootChanged {
+                        s.orchestrationReplayStep = nil
+                        s.orchestrationReplayPlaying = false
+                        s.orchestrationScrollY = 0
+                        s.orchestrationScrollSpring.snap(to: 0)
+                        s.selectedOrchestrationNodeId = snap.nodes.contains(where: { $0.id == sessionId }) ? sessionId : snap.rootSessionId
+                    } else if let sel = s.selectedOrchestrationNodeId, !snap.nodes.contains(where: { $0.id == sel }) {
+                        s.selectedOrchestrationNodeId = snap.rootSessionId
+                    } else if s.selectedOrchestrationNodeId == nil {
+                        s.selectedOrchestrationNodeId = snap.nodes.contains(where: { $0.id == sessionId }) ? sessionId : snap.rootSessionId
+                    }
+                    if let step = s.orchestrationReplayStep, step >= snap.events.count {
+                        s.orchestrationReplayStep = snap.events.isEmpty ? nil : (snap.events.count - 1)
+                    }
+                    s.markDirty()
+                }
+            } catch {
+                // Non-fatal while offline or reconnecting
+            }
+        }
+    }
+
+    public func performGoalAction(goalId: String, action: String, expectedRevision: Int) {
+        guard !goalId.isEmpty, ["pause", "resume", "stop"].contains(action) else { return }
+        let activeSid = currentActiveSessionId
+        Task { [weak self] in
+            guard let self,
+                  let encodedGoal = Self.encodePathSegment(goalId),
+                  let url = URL(string: "/api/goals/\(encodedGoal)/\(action)", relativeTo: self.baseURL) else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: ["expectedRevision": expectedRevision])
+            do {
+                let (_, resp) = try await self.session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code < 200 || code >= 300 {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let s = self?.state else { return }
+                        s.composerStatusNote = code == 409 ? "Goal updated — refreshing status" : "Goal action failed (HTTP \(code))"
+                        s.composerStatusExpiry = s.elapsedTime + 2.8
+                        s.markDirty()
+                    }
+                }
+                if let sid = activeSid {
+                    self.fetchOrchestration(sessionId: sid)
+                }
+            } catch {
+                // Non-fatal
+            }
+        }
+    }
+
+    public static func parseOrchestrationSnapshot(_ data: Data) -> OrchestrationSnapshotModel? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rootSessionId = obj["rootSessionId"] as? String, !rootSessionId.isEmpty else {
+            return nil
+        }
+        let rawNodes = (obj["nodes"] as? [[String: Any]]) ?? []
+        let nodes: [OrchestrationNodeModel] = rawNodes.compactMap { n in
+            guard let id = n["id"] as? String, !id.isEmpty else { return nil }
+            return OrchestrationNodeModel(
+                id: id,
+                title: (n["title"] as? String) ?? String(id.prefix(8)),
+                backend: (n["backend"] as? String) ?? "claude",
+                model: n["model"] as? String,
+                role: (n["role"] as? String) ?? "worker",
+                parentId: n["parentId"] as? String,
+                reviewOf: n["reviewOf"] as? String,
+                status: (n["status"] as? String) ?? "idle",
+                statusNote: n["statusNote"] as? String,
+                cohortId: n["cohortId"] as? String,
+                createdAt: (n["createdAt"] as? Double) ?? 0,
+                lastActivity: (n["lastActivity"] as? Double) ?? 0
+            )
+        }
+        let rawEdges = (obj["edges"] as? [[String: Any]]) ?? []
+        let edges: [OrchestrationEdgeModel] = rawEdges.compactMap { e in
+            guard let from = e["from"] as? String, let to = e["to"] as? String else { return nil }
+            return OrchestrationEdgeModel(
+                from: from,
+                to: to,
+                kind: (e["kind"] as? String) ?? "spawn",
+                count: (e["count"] as? Int) ?? 1,
+                lastAt: (e["lastAt"] as? Double) ?? 0
+            )
+        }
+        let rawEvents = (obj["events"] as? [[String: Any]]) ?? []
+        let events: [OrchestrationEventModel] = rawEvents.compactMap { ev in
+            guard let id = ev["id"] as? String, let kind = ev["kind"] as? String else { return nil }
+            return OrchestrationEventModel(
+                id: id,
+                rootSessionId: (ev["rootSessionId"] as? String) ?? rootSessionId,
+                at: (ev["at"] as? Double) ?? 0,
+                kind: kind,
+                fromSession: ev["fromSession"] as? String,
+                toSession: ev["toSession"] as? String,
+                label: (ev["label"] as? String) ?? kind,
+                summary: (ev["summary"] as? String) ?? "",
+                stateHint: ev["stateHint"] as? String
+            )
+        }
+        var goalModel: OrchestrationGoalModel? = nil
+        if let g = obj["goal"] as? [String: Any], let gid = g["id"] as? String {
+            goalModel = OrchestrationGoalModel(
+                id: gid,
+                sessionId: (g["sessionId"] as? String) ?? rootSessionId,
+                objective: (g["objective"] as? String) ?? "",
+                status: (g["status"] as? String) ?? "active",
+                turnsUsed: (g["turnsUsed"] as? Int) ?? 0,
+                maxTurns: (g["maxTurns"] as? Int) ?? 10,
+                verifyBackend: g["verifyBackend"] as? String,
+                revision: (g["revision"] as? Int) ?? 0,
+                summary: g["summary"] as? String,
+                pauseReason: g["pauseReason"] as? String
+            )
+        }
+        let activeCount = (obj["activeCount"] as? Int) ?? nodes.filter { $0.status == "working" }.count
+        let needsYouCount = (obj["needsYouCount"] as? Int) ?? nodes.filter { $0.status == "needs_you" || $0.status == "error" }.count
+        return OrchestrationSnapshotModel(
+            rootSessionId: rootSessionId,
+            nodes: nodes,
+            edges: edges,
+            events: events,
+            goal: goalModel,
+            activeCount: activeCount,
+            needsYouCount: needsYouCount
+        )
+    }
+
     // MARK: - Live Workspace Environment & Agent-Editable Backdrop Sync
 
     public func fetchWorkspaceEnvironment() async {
@@ -3848,6 +4008,10 @@ public final class SuperspaceClient: @unchecked Sendable {
                 DispatchQueue.main.async { [weak self] in
                     self?.onVoiceBrief?(ev)
                 }
+            }
+        } else if name == "orchestration" || name == "goal" {
+            if let sid = currentActiveSessionId, !sid.hasPrefix("offline-") {
+                fetchOrchestration(sessionId: sid)
             }
         }
     }

@@ -479,6 +479,21 @@ const DATA_MIGRATIONS: string[] = [
     ALTER TABLE artifacts ADD COLUMN appearance TEXT;
     ALTER TABLE artifact_revisions ADD COLUMN appearance TEXT;
   `,
+  // Durable append-only orchestration choreography events for Constellation live view & replay scrubber.
+  `
+    CREATE TABLE IF NOT EXISTS orchestration_events (
+      id TEXT PRIMARY KEY,
+      root_session TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      from_session TEXT,
+      to_session TEXT,
+      label TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      state_hint TEXT
+    );
+    CREATE INDEX IF NOT EXISTS orchestration_events_root_at ON orchestration_events (root_session, at);
+  `,
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

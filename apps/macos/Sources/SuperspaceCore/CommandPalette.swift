@@ -533,6 +533,7 @@ public final class CommandPaletteController {
         case .shader: return "shader metal gpu vivid prism stress"
         case .settings: return "settings preferences appearance backdrop theme host approval"
         case .appWindow: return "app window macos screen capture live stream signal slack messages"
+        case .orchestration: return "constellation agents orchestration swarm graph replay cohort goal audit"
         }
     }
 

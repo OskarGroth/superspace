@@ -2635,6 +2635,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 state.settingsScrollActivityTime = state.elapsedTime
                 return
 
+            case .orchestration:
+                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                applyScrollDelta(delta, precise: isPrecise, spring: &state.orchestrationScrollSpring, currentValue: &state.orchestrationScrollY, maxScroll: state.orchestrationMaxScrollY)
+                return
+
             case .appWindow:
                 if appWindowBridge.isCapturing {
                     let appRect = renderer.lastScene?.appWindowSlotRectPt ?? hit.rect

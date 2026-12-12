@@ -173,6 +173,16 @@ export interface MessagingOptions {
   missions?: MissionEngine;
   /** Optional hook called when an agent updates mission tasks or cohorts (for SSE broadcast). */
   onMissionChange?: (spaceId?: string) => void;
+  /** Optional hook recording durable redacted choreography events for the Constellation view. */
+  onOrchestrationEvent?: (ev: {
+    sessionId: string;
+    kind: 'spawn' | 'message' | 'cohort_settled' | 'needs_you' | 'stopped';
+    fromSession?: string;
+    toSession?: string;
+    label: string;
+    summary: string;
+    stateHint?: 'working' | 'idle' | 'needs_you' | 'done' | 'error';
+  }) => void;
   /** Optional host-owned Sandboxed Widget Registry (agent proposals always start disabled until Oskar enables). */
   widgets?: WidgetRegistry;
   /** Optional hook called when an agent proposes/updates a widget (for SSE broadcast). */
@@ -222,6 +232,7 @@ export class Messaging extends EventEmitter {
   private patchArtifact?: MessagingOptions['patchArtifact'];
   private missions?: MissionEngine;
   private onMissionChange?: (spaceId?: string) => void;
+  private onOrchestrationEvent?: MessagingOptions['onOrchestrationEvent'];
   private widgets?: WidgetRegistry;
   private onWidgetChange?: (spaceId?: string) => void;
   private workspaces?: WorkspaceStore;
@@ -279,6 +290,7 @@ export class Messaging extends EventEmitter {
     this.patchArtifact = opts.patchArtifact;
     this.missions = opts.missions;
     this.onMissionChange = opts.onMissionChange;
+    this.onOrchestrationEvent = opts.onOrchestrationEvent;
     this.widgets = opts.widgets;
     this.onWidgetChange = opts.onWidgetChange;
     this.workspaces = opts.workspaces;
@@ -1731,6 +1743,15 @@ export class Messaging extends EventEmitter {
         });
         this.pendingStopPromotions.delete(target);
         for (const sid of postDispatchPump) void this.pump(sid);
+        this.onOrchestrationEvent?.({
+          sessionId: caller,
+          kind: 'stopped',
+          fromSession: caller,
+          toSession: target,
+          label: 'Worker stopped',
+          summary: `Stopped “${this.title(target)}”.`,
+          stateHint: 'idle',
+        });
       } catch {
         // Transient SQLite failure promoting to 'dispatched': queue automatic promotion retry in observeAll()!
         this.pendingStopPromotions.add(target);
@@ -1915,6 +1936,15 @@ export class Messaging extends EventEmitter {
       } catch {
         return { text: 'Superspace couldn’t save your message; nothing was sent.', error: true };
       }
+      this.onOrchestrationEvent?.({
+        sessionId: caller,
+        kind: 'message',
+        fromSession: caller,
+        toSession: target,
+        label: `Message to ${this.title(target)}`,
+        summary: text,
+        stateHint: 'working',
+      });
       await this.pump(target);
       mail = this.db.sql.prepare('SELECT * FROM agent_mail WHERE id = ?').get(key) as MailRow | undefined;
       if (!mail) return { text: `Delivered to “${this.title(target)}”. You’ll get the start of its reply when it finishes the turn that reads it.` };
@@ -2683,6 +2713,15 @@ export class Messaging extends EventEmitter {
       oplog('agent-task-bind-failed', { session: id, taskId, error: errorCode(err) });
     }
     this.observe(id);
+    this.onOrchestrationEvent?.({
+      sessionId: caller,
+      kind: 'spawn',
+      fromSession: caller,
+      toSession: id,
+      label: cohortId ? `Spawned worker (${targetBackend})` : `Delegated to ${targetBackend}`,
+      summary: brief,
+      stateHint: 'working',
+    });
     oplog('agent-started', { session: id, parent: caller, backend: targetBackend, ...(cohortId ? { cohortId } : {}), ...(taskId ? { taskId } : {}) });
     return done(id);
   }
@@ -3206,6 +3245,27 @@ export class Messaging extends EventEmitter {
       : "SELECT id FROM agent_mail WHERE to_session = ? AND kind = 'notice' AND state = 'queued' AND dedupe_key IS NULL ORDER BY at DESC LIMIT -1 OFFSET 20";
     const overflow = this.db.sql.prepare(overflowQuery).all(to) as { id: string }[];
     for (const row of overflow) this.db.sql.prepare('DELETE FROM agent_mail WHERE id = ?').run(row.id);
+    if (event === 'needs-you') {
+      this.onOrchestrationEvent?.({
+        sessionId: to,
+        kind: 'needs_you',
+        fromSession: about,
+        toSession: to,
+        label: `${title} needs you`,
+        summary: this.needsOf(this.driver.live(about)) ?? text ?? 'Waiting for user decision.',
+        stateHint: 'needs_you',
+      });
+    } else if (dedupeKey?.startsWith('cohort:')) {
+      this.onOrchestrationEvent?.({
+        sessionId: to,
+        kind: 'cohort_settled',
+        fromSession: about,
+        toSession: to,
+        label: 'Cohort settled',
+        summary: text ?? body,
+        stateHint: 'done',
+      });
+    }
   }
 
   private dropFor(id: string): void {
