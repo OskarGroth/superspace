@@ -1,42 +1,42 @@
 import './styles.css';
-import { mountContoursHero } from './contours.ts';
 
-const canvas = document.getElementById('hero-contours') as HTMLCanvasElement | null;
-if (canvas) {
-  mountContoursHero(canvas);
-}
+// Theme parity: Dark Obsidian default + Nordic Daylight live toggle
+const themeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-theme-btn]'));
+const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
 
-// Interactive Hero Surface Switcher (Constellation / Approvals / Daylight / Diffs + PTY / iPhone + Tailscale)
+// Interactive Hero Surface Switcher
 const stageTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-stage-tab]'));
 const stageImg = document.getElementById('stage-img') as HTMLImageElement | null;
 const stageCaption = document.getElementById('stage-caption');
 const stageFrame = document.getElementById('stage-frame');
 
+let currentStageKey = 'constellation';
+
 const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; mobile?: boolean }> = {
   constellation: {
     src: '/hero-desktop.png',
     alt: 'Superspace native macOS Metal app — live Constellation multi-agent orb topology, rich Markdown, and Liquid Glass Sky Capsule',
-    caption: 'Live 120Hz GPU Constellation — 3D Glassen Orbs, molten amber needs-you beacons, Goal contracts, and step-by-step handoff replay.',
+    caption: 'Live 120Hz Constellation — 3D Glassen Orbs, Goal contracts, and step-by-step handoff replay.',
   },
   approval: {
     src: '/hero-approval.png',
     alt: 'Superspace native Apple Liquid Glass approval card floating over live syntax-highlighted git diff',
-    caption: 'Explicit Apple Liquid Glass approvals — high-risk shell commands lead with Deny over live syntax-highlighted diffs.',
+    caption: 'Explicit Apple Liquid Glass approvals — high-risk shell commands lead with Deny over live diffs.',
   },
   daylight: {
     src: '/hero-daylight.png',
     alt: 'Superspace Nordic Daylight theme with Constellation Replay scrubber mid-run',
-    caption: 'Nordic Daylight parity — full light-theme craft with step-by-step Constellation Replay scrubbing through agent handoffs.',
+    caption: 'Nordic Daylight parity — full light-theme craft with step-by-step Constellation Replay.',
   },
   multislot: {
     src: '/hero-multislot.png',
     alt: 'Superspace multi-slot open canvas with Chat, Changes diff, and bounded native PTY Terminal side-by-side',
-    caption: 'Open-canvas multi-slot stage — Chat, syntax-highlighted Changes, and a bounded native PTY terminal side-by-side at 120Hz.',
+    caption: 'Open-canvas multi-slot stage — Chat, syntax-highlighted Changes, and a bounded native PTY terminal at 120Hz.',
   },
   mobile: {
     src: '/hero-mobile.png',
     alt: 'Superspace on iPhone Safari over Tailscale — full thread, 1-tap approvals, and local Metal Whisper dictation',
-    caption: 'iPhone over Tailscale Serve — pair in 2 seconds via single-use 60s QR code for 1-tap approvals and local Metal Whisper dictation.',
+    caption: 'iPhone over Tailscale Serve — pair in two seconds via 60s QR code for approvals and local Whisper dictation.',
     mobile: true,
   },
 };
@@ -44,6 +44,7 @@ const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; m
 function selectStage(key: string) {
   const view = STAGE_VIEWS[key];
   if (!view || !stageImg || !stageCaption || !stageFrame) return;
+  currentStageKey = key;
   stageImg.src = view.src;
   stageImg.alt = view.alt;
   stageCaption.textContent = view.caption;
@@ -61,7 +62,35 @@ for (const btn of stageTabs) {
   });
 }
 
-// Interactive Quickstart Command Tabs + Copy Button (synced across Hero and Footer blocks)
+function applyTheme(theme: 'dark' | 'light', syncStage = false) {
+  document.documentElement.dataset.theme = theme;
+  if (themeColorMeta) {
+    themeColorMeta.content = theme === 'light' ? '#f5f6f8' : '#0b0b0e';
+  }
+  for (const btn of themeBtns) {
+    const active = btn.dataset.themeBtn === theme;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  if (syncStage) {
+    if (theme === 'light' && currentStageKey === 'constellation') {
+      selectStage('daylight');
+    } else if (theme === 'dark' && currentStageKey === 'daylight') {
+      selectStage('constellation');
+    }
+  }
+}
+
+for (const btn of themeBtns) {
+  btn.addEventListener('click', () => {
+    const target = btn.dataset.themeBtn === 'light' ? 'light' : 'dark';
+    applyTheme(target, true);
+  });
+}
+
+applyTheme('dark', false);
+
+// Interactive Quickstart Command Tabs + Copy Button
 const COMMANDS: Record<string, { cmd: string; note: string }> = {
   demo: {
     cmd: 'git clone https://github.com/OskarGroth/superspace.git && cd superspace && npm i && npm run demo',
@@ -110,7 +139,6 @@ for (const block of Array.from(document.querySelectorAll<HTMLElement>('[data-cmd
     try {
       await navigator.clipboard.writeText(text);
     } catch {
-      // Fallback copy for non-HTTPS local preview
       const ta = document.createElement('textarea');
       ta.value = text;
       ta.style.position = 'fixed';
@@ -121,11 +149,9 @@ for (const block of Array.from(document.querySelectorAll<HTMLElement>('[data-cmd
       ta.remove();
     }
     copyBtn.textContent = 'Copied';
-    copyBtn.classList.add('copied');
     if (copyTimer) window.clearTimeout(copyTimer);
     copyTimer = window.setTimeout(() => {
       copyBtn.textContent = 'Copy';
-      copyBtn.classList.remove('copied');
     }, 1500);
   });
 
