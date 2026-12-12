@@ -1434,7 +1434,7 @@ export class GoalEngine {
       const quotaLimited = this.deps.quotaStatus(builderBackend, builderMeta?.profile) === 'limited';
       const needsHuman = this.deps.sessionNeedsHuman(builderLive);
       const builderBusy = Boolean(builderLive && (builderLive.phase === 'working' || builderLive.phase === 'starting'));
-      const waitingWorkers = this.deps.hasUnsettledWorkers(goalRow.session_id);
+      const waitingWorkers = this.deps.hasUnsettledWorkers(goalRow.session_id, { allowExitedResume: builderLive?.phase === 'exited' });
 
       if (deadlineExceeded || turnCapReached || roundCapReached || quotaLimited || needsHuman || builderBusy || waitingWorkers) {
         const why = deadlineExceeded

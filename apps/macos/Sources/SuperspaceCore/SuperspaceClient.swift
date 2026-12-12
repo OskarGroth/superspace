@@ -2286,6 +2286,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 if let inp = self.parseToolUseInput(raw) {
                     toolInputs[inp.toolUseId] = inp.summary
                 }
+                if let linked = self.parseToolUseChildSessionId(raw) {
+                    toolChildSessionIds[linked.toolUseId] = linked.childSessionId
+                }
                 if let res = self.parseToolResult(raw) {
                     if let outText = res.text { toolOutputs[res.toolUseId] = outText }
                     if res.isError { toolErrors.insert(res.toolUseId) }
@@ -4042,6 +4045,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 if let inp = parseToolUseInput(raw) {
                     toolInputs[inp.toolUseId] = inp.summary
                 }
+                if let linked = parseToolUseChildSessionId(raw) {
+                    toolChildSessionIds[linked.toolUseId] = linked.childSessionId
+                }
                 if let res = parseToolResult(raw) {
                     if let outText = res.text { toolOutputs[res.toolUseId] = outText }
                     if res.isError { toolErrors.insert(res.toolUseId) }
@@ -4091,6 +4097,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             let parsedItems = rawEntries.compactMap { raw -> ParsedServerEntry? in
                 if let inp = parseToolUseInput(raw) {
                     toolInputs[inp.toolUseId] = inp.summary
+                }
+                if let linked = parseToolUseChildSessionId(raw) {
+                    toolChildSessionIds[linked.toolUseId] = linked.childSessionId
                 }
                 if let res = parseToolResult(raw) {
                     if let outText = res.text { toolOutputs[res.toolUseId] = outText }
@@ -4892,6 +4901,15 @@ public final class SuperspaceClient: @unchecked Sendable {
         guard let input = dict["input"] as? [String: Any],
               let summary = Self.formatToolInputSummary(input) else { return nil }
         return (toolUseId, summary)
+    }
+
+    private func parseToolUseChildSessionId(_ dict: [String: Any]) -> (toolUseId: String, childSessionId: String)? {
+        guard let kind = dict["kind"] as? String, kind == "tool-use",
+              let id = dict["id"] as? String,
+              let rawChild = (dict["childSessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawChild.isEmpty else { return nil }
+        let toolUseId = (dict["toolUseId"] as? String) ?? (dict["tool_use_id"] as? String) ?? id
+        return (toolUseId, rawChild)
     }
 
     private struct ParsedToolResult {

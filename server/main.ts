@@ -733,6 +733,7 @@ function isStartSessionToolUse(e: Extract<Entry, { kind: 'tool-use' }>): boolean
  */
 function withChildSessionEnrichment(parentId: string, inner: TranscriptReader): TranscriptReader {
   const startToolUseIds = new Set<string>();
+  const pendingChildByToolUseId = new Map<string, string>();
   const enrich = (entries: Entry[]): Entry[] => {
     for (const e of entries) {
       if (e.kind === 'tool-use' && isStartSessionToolUse(e)) {
@@ -740,12 +741,29 @@ function withChildSessionEnrichment(parentId: string, inner: TranscriptReader): 
       }
     }
     return entries.map((e) => {
+      if (e.kind === 'tool-use' && isStartSessionToolUse(e)) {
+        const pending = pendingChildByToolUseId.get(e.toolUseId);
+        if (pending && !e.childSessionId) {
+          pendingChildByToolUseId.delete(e.toolUseId);
+          if (driver.meta(pending)?.parent === parentId) {
+            return { ...e, childSessionId: pending };
+          }
+        }
+        return e;
+      }
       if (e.kind !== 'tool-result' || e.isError || e.childSessionId) return e;
-      if (!startToolUseIds.has(e.toolUseId)) return e;
       const m = START_SESSION_RESULT_RE.exec(e.text.trim());
       const candidate = m?.[1];
       if (!candidate) return e;
       if (driver.meta(candidate)?.parent !== parentId) return e;
+      if (!startToolUseIds.has(e.toolUseId)) {
+        if (pendingChildByToolUseId.size >= 500) {
+          const oldest = pendingChildByToolUseId.keys().next().value;
+          if (oldest !== undefined) pendingChildByToolUseId.delete(oldest);
+        }
+        pendingChildByToolUseId.set(e.toolUseId, candidate);
+        return e;
+      }
       return { ...e, childSessionId: candidate };
     });
   };

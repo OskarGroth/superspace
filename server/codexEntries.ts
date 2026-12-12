@@ -193,10 +193,9 @@ export function codexItemToEntries(rec: StoredCodexItem, fallbackIdx = 0, idPref
       const hostTool = !mcpServer && typeof item.hostTool === 'string' && item.hostTool.trim() ? item.hostTool.trim() : undefined;
       const input = item.input && typeof item.input === 'object' ? item.input : {};
       const rawOut = typeof item.output === 'string' ? item.output : '';
-      const safeOut =
-        rawOut && (mcpServer || hostTool)
-          ? String((redactStructuredSecrets({ output: rawOut }, { scrubJsonStrings: true, inOutput: true }) as { output: string }).output)
-          : rawOut;
+      const safeOut = rawOut
+        ? String((redactStructuredSecrets({ output: rawOut }, { scrubJsonStrings: true, inOutput: true }) as { output: string }).output)
+        : '';
       const { text, truncated } = cap(safeOut);
       return [
         { id: `${entryId}:use`, ts, kind: 'tool-use', toolUseId, name, ...(mcpServer ? { mcpServer } : hostTool ? { hostTool } : {}), input },

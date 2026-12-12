@@ -587,7 +587,7 @@ export type Entry =
   | (EntryBase & { kind: 'compact-summary'; text: string })
   | (EntryBase & { kind: 'assistant'; text: string })
   | (EntryBase & { kind: 'thinking'; text: string })
-  | (EntryBase & { kind: 'tool-use'; toolUseId: string; name: string; mcpServer?: string; hostTool?: string; input: Record<string, unknown> })
+  | (EntryBase & { kind: 'tool-use'; toolUseId: string; name: string; mcpServer?: string; hostTool?: string; childSessionId?: string; input: Record<string, unknown> })
   | (EntryBase & {
       kind: 'tool-result';
       toolUseId: string;

@@ -436,6 +436,11 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
     }
     const obj = src as Record<string, unknown>;
     const isSecretEnvEntry = typeof obj.name === 'string' && isSecretKeyName(obj.name) && Object.prototype.hasOwnProperty.call(obj, 'value');
+    const isToolContentOwner =
+      obj.sessionUpdate === 'tool_call' ||
+      obj.sessionUpdate === 'tool_call_update' ||
+      obj.type === 'toolCall' ||
+      obj.type === 'tool_result';
     for (const [k, v] of Object.entries(obj)) {
       const childExcluded = Boolean(inExcludedInput || (!inOutput && jsonDepth === 0 && (k === 'arguments' || k === 'input')));
       const childInOutput = childExcluded
@@ -445,7 +450,7 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
               k === 'result' ||
               k === 'output' ||
               k === 'rawOutput' ||
-              k === 'content' ||
+              (k === 'content' && isToolContentOwner) ||
               k === 'contentItems' ||
               k === 'structuredContent' ||
               k === 'error',

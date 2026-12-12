@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { acpRedactLog, redactStructuredSecrets } from '../server/acpState.ts';
+import { codexItemToEntries } from '../server/codexEntries.ts';
 import { Db } from '../server/db.ts';
 import { DriveError } from '../server/driver.ts';
 import { GoalEngine } from '../server/goals.ts';
@@ -222,6 +223,25 @@ describe('Wave 2: Cross-model agent orchestration reliability & primitives', () 
     ) as { output: string };
     expect(safeCode.output).toContain('function greet()');
     expect(safeCode.output).not.toContain('malformed structured output');
+    // User prompts with inline JSON fragments must NEVER be mangled by tool-output JSON scrubbing.
+    const userPromptLog = acpRedactLog({
+      t: 2,
+      dir: 'in',
+      msg: {
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'text', text: 'Please explain this object: {"a":1}' }] },
+      },
+    });
+    expect(userPromptLog).toContain('Please explain this object');
+    expect(userPromptLog).not.toContain('malformed structured output');
+    // Historical Codex toolCall records without mcpServer/hostTool also scrub JSON secrets on read.
+    const codexHist = codexItemToEntries({
+      t: Date.now(),
+      item: { id: 'tc-hist-1', type: 'toolCall', name: 'custom_tool', input: {}, output: '{"token":"FAKE-hist-secret"}' },
+    });
+    const histResult = codexHist.find((e) => e.kind === 'tool-result');
+    expect(histResult && histResult.kind === 'tool-result' ? histResult.text : '').not.toContain('FAKE-hist-secret');
+    expect(histResult && histResult.kind === 'tool-result' ? histResult.text : '').toContain('[redacted]');
   });
 
   it('enforces monotone-downgrade permissionMode on start_session (including live downgrade ceiling) and auto-starts ready linked tasks', async () => {
@@ -1246,7 +1266,7 @@ describe('Wave 2: Cross-model agent orchestration reliability & primitives', () 
         sessionMeta: (sid) => driver.meta(sid),
         sessionLive: (sid) => driver.live(sid),
         sessionNeedsHuman: () => false,
-        hasUnsettledWorkers: () => false,
+        hasUnsettledWorkers: (_sid, opts) => !opts?.allowExitedResume,
         reconcileAbandonedCohorts: (sid) => messaging.reconcileAbandonedCohortsForParent(sid),
         sessionChecklist: () => undefined,
         progressFingerprint: async () => `fp-${Date.now()}-${Math.random()}`,
@@ -1335,7 +1355,7 @@ describe('Wave 2: Cross-model agent orchestration reliability & primitives', () 
         sessionMeta: (sid) => driver.meta(sid),
         sessionLive: (sid) => driver.live(sid),
         sessionNeedsHuman: () => false,
-        hasUnsettledWorkers: () => false,
+        hasUnsettledWorkers: (_sid, opts) => !opts?.allowExitedResume,
         sessionChecklist: () => undefined,
         progressFingerprint: async () => `fp-corr-${corrPrompts.length}`,
         quotaStatus: () => 'ok',
