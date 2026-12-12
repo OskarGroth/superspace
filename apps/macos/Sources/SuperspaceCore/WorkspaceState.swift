@@ -1004,6 +1004,7 @@ public struct OrchestrationEventModel: Identifiable, Equatable, Sendable {
     public let kind: String
     public let fromSession: String?
     public let toSession: String?
+    public let cohortId: String?
     public let label: String
     public let summary: String
     public let stateHint: String?
@@ -1015,6 +1016,7 @@ public struct OrchestrationEventModel: Identifiable, Equatable, Sendable {
         kind: String,
         fromSession: String? = nil,
         toSession: String? = nil,
+        cohortId: String? = nil,
         label: String,
         summary: String,
         stateHint: String? = nil
@@ -1025,6 +1027,7 @@ public struct OrchestrationEventModel: Identifiable, Equatable, Sendable {
         self.kind = kind
         self.fromSession = fromSession
         self.toSession = toSession
+        self.cohortId = cohortId
         self.label = label
         self.summary = summary
         self.stateHint = stateHint
@@ -2908,6 +2911,7 @@ public final class WorkspaceState: @unchecked Sendable {
                     kind: "cohort_settled",
                     fromSession: "demo-res",
                     toSession: "demo-orch",
+                    cohortId: "cohort-1",
                     label: "Cohort settled (2/2)",
                     summary: "Prior art scout & Metal canvas finished; 45 Swift tests green.",
                     stateHint: "done"

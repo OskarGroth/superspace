@@ -71,6 +71,7 @@ export interface RecordOrchestrationEventInput {
   kind: OrchestrationEventKind;
   fromSession?: string;
   toSession?: string;
+  cohortId?: string;
   label: string;
   summary: string;
   stateHint?: OrchestrationNodeStatus;
@@ -83,6 +84,7 @@ interface EventRow {
   kind: string;
   from_session: string | null;
   to_session: string | null;
+  cohort_id: string | null;
   label: string;
   summary: string;
   state_hint: string | null;
@@ -108,16 +110,17 @@ export class OrchestrationStore {
     const summary = sanitizeOrchestrationText(input.summary, MAX_SUMMARY_CHARS);
     const fromSession = input.fromSession?.trim() || null;
     const toSession = input.toSession?.trim() || null;
+    const cohortId = input.cohortId?.trim() || null;
     const stateHint = input.stateHint ?? null;
 
     try {
       const res = this.db.sql
         .prepare(
           `INSERT OR IGNORE INTO orchestration_events
-           (id, root_session, at, kind, from_session, to_session, label, summary, state_hint)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, root_session, at, kind, from_session, to_session, cohort_id, label, summary, state_hint)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, rootSessionId, at, input.kind, fromSession, toSession, label, summary, stateHint);
+        .run(id, rootSessionId, at, input.kind, fromSession, toSession, cohortId, label, summary, stateHint);
       if (Number(res.changes) === 0) return null;
 
       // Bound retention per lineage root so long-lived hosts stay compact.
@@ -142,6 +145,7 @@ export class OrchestrationStore {
         kind: input.kind,
         ...(fromSession ? { fromSession } : {}),
         ...(toSession ? { toSession } : {}),
+        ...(cohortId ? { cohortId } : {}),
         label,
         summary,
         ...(stateHint ? { stateHint } : {}),
@@ -151,12 +155,24 @@ export class OrchestrationStore {
     }
   }
 
+  deleteForSession(sessionId: string): void {
+    const sid = sessionId.trim();
+    if (!sid) return;
+    try {
+      this.db.sql
+        .prepare('DELETE FROM orchestration_events WHERE root_session = ? OR from_session = ? OR to_session = ?')
+        .run(sid, sid, sid);
+    } catch {
+      // Non-fatal
+    }
+  }
+
   listEvents(rootSessionId: string, limit = MAX_SNAPSHOT_EVENTS): OrchestrationEvent[] {
     const safeLimit = Math.max(1, Math.min(MAX_EVENTS_PER_ROOT, Math.floor(limit)));
     try {
       const rows = this.db.sql
         .prepare(
-          `SELECT id, root_session, at, kind, from_session, to_session, label, summary, state_hint
+          `SELECT id, root_session, at, kind, from_session, to_session, cohort_id, label, summary, state_hint
            FROM orchestration_events
            WHERE root_session = ?
            ORDER BY at DESC, id DESC
@@ -170,6 +186,7 @@ export class OrchestrationStore {
         kind: r.kind as OrchestrationEventKind,
         ...(r.from_session ? { fromSession: r.from_session } : {}),
         ...(r.to_session ? { toSession: r.to_session } : {}),
+        ...(r.cohort_id ? { cohortId: r.cohort_id } : {}),
         label: r.label,
         summary: r.summary,
         ...(r.state_hint ? { stateHint: r.state_hint as OrchestrationNodeStatus } : {}),
@@ -261,9 +278,10 @@ export function buildOrchestrationSnapshot(input: BuildOrchestrationSnapshotInpu
       const details = input.sessionDetails?.(s.id);
       const status = mapNodeStatus(s, Boolean(cohortInfo?.settled));
       const statusNote = statusNoteFor(s, cohortInfo?.summary);
+      const safeTitle = sanitizeOrchestrationText(s.title || s.id.slice(0, 8), 80) || s.id.slice(0, 8);
       return {
         id: s.id,
-        title: s.title || s.id.slice(0, 8),
+        title: safeTitle,
         backend: s.backend ?? 'claude',
         ...(details?.model ? { model: details.model } : {}),
         role,
@@ -285,18 +303,34 @@ export function buildOrchestrationSnapshot(input: BuildOrchestrationSnapshotInpu
 
   // Merge durable recorded events with synthetic backfill milestones for pre-existing threads.
   const eventsById = new Map<string, OrchestrationEvent>();
-  const hasKindForPair = new Set<string>();
+  const recordedPairKeys = new Set<string>();
+  const recordedCohortIds = new Set<string>();
   for (const ev of input.recordedEvents ?? []) {
     if (ev.rootSessionId !== rootSessionId) continue;
     eventsById.set(ev.id, ev);
-    hasKindForPair.add(`${ev.kind}:${ev.fromSession ?? ''}:${ev.toSession ?? ''}`);
+    if (ev.kind === 'spawn' || ev.kind === 'audit_started') {
+      recordedPairKeys.add(`${ev.kind}:${ev.fromSession ?? ''}:${ev.toSession ?? ''}`);
+    }
+    if (ev.kind === 'cohort_settled' && ev.cohortId) {
+      recordedCohortIds.add(ev.cohortId);
+    }
   }
 
   const addSynthetic = (ev: OrchestrationEvent) => {
-    const pairKey = `${ev.kind}:${ev.fromSession ?? ''}:${ev.toSession ?? ''}`;
-    if (eventsById.has(ev.id) || hasKindForPair.has(pairKey)) return;
+    if (eventsById.has(ev.id)) return;
+    if ((ev.kind === 'spawn' || ev.kind === 'audit_started') && recordedPairKeys.has(`${ev.kind}:${ev.fromSession ?? ''}:${ev.toSession ?? ''}`)) {
+      return;
+    }
+    if (ev.kind === 'cohort_settled' && ev.cohortId && recordedCohortIds.has(ev.cohortId)) {
+      return;
+    }
     eventsById.set(ev.id, ev);
-    hasKindForPair.add(pairKey);
+    if (ev.kind === 'spawn' || ev.kind === 'audit_started') {
+      recordedPairKeys.add(`${ev.kind}:${ev.fromSession ?? ''}:${ev.toSession ?? ''}`);
+    }
+    if (ev.kind === 'cohort_settled' && ev.cohortId) {
+      recordedCohortIds.add(ev.cohortId);
+    }
   };
 
   for (const n of nodes) {
@@ -310,7 +344,7 @@ export function buildOrchestrationSnapshot(input: BuildOrchestrationSnapshotInpu
         fromSession: n.reviewOf,
         toSession: n.id,
         label: 'Blind audit started',
-        summary: `Launched blind read-only review on ${n.title}.`,
+        summary: sanitizeOrchestrationText(`Launched blind read-only review on ${n.title}.`),
         stateHint: 'working',
       });
     } else if (n.parentId) {
@@ -322,7 +356,7 @@ export function buildOrchestrationSnapshot(input: BuildOrchestrationSnapshotInpu
         fromSession: n.parentId,
         toSession: n.id,
         label: 'Worker spawned',
-        summary: `Started worker “${n.title}” (${n.backend}).`,
+        summary: sanitizeOrchestrationText(`Started worker “${n.title}” (${n.backend}).`),
         stateHint: 'working',
       });
     }
@@ -338,6 +372,7 @@ export function buildOrchestrationSnapshot(input: BuildOrchestrationSnapshotInpu
         kind: 'cohort_settled',
         fromSession: c.members[0]?.childSession,
         toSession: c.parentSession,
+        cohortId: c.cohortId,
         label: `Cohort settled (${doneCount}/${c.members.length})`,
         summary: sanitizeOrchestrationText(
           c.members.map((m) => m.summary).filter(Boolean).join(' · ') || 'Parallel workers finished.',
@@ -347,7 +382,21 @@ export function buildOrchestrationSnapshot(input: BuildOrchestrationSnapshotInpu
     }
   }
 
-  const goal = input.goal ?? null;
+  const rawGoal = input.goal ?? null;
+  const goal: GoalRecord | null = rawGoal
+    ? {
+        ...rawGoal,
+        objective: sanitizeOrchestrationText(rawGoal.objective, MAX_SUMMARY_CHARS),
+        verification: sanitizeOrchestrationText(rawGoal.verification, MAX_SUMMARY_CHARS),
+        constraints: sanitizeOrchestrationText(rawGoal.constraints, MAX_SUMMARY_CHARS),
+        ...(rawGoal.summary ? { summary: sanitizeOrchestrationText(rawGoal.summary, MAX_SUMMARY_CHARS) } : {}),
+        ...(rawGoal.pauseReason ? { pauseReason: sanitizeOrchestrationText(rawGoal.pauseReason, MAX_SUMMARY_CHARS) } : {}),
+        audits: rawGoal.audits.map((a) => ({
+          ...a,
+          ...(a.verdictExcerpt ? { verdictExcerpt: sanitizeOrchestrationText(a.verdictExcerpt, MAX_SUMMARY_CHARS) } : {}),
+        })),
+      }
+    : null;
   if (goal && (goal.sessionId === rootSessionId || lineageIds.has(goal.sessionId))) {
     addSynthetic({
       id: `syn:goal:created:${goal.id}`,

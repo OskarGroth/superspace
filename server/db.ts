@@ -488,6 +488,7 @@ const DATA_MIGRATIONS: string[] = [
       kind TEXT NOT NULL,
       from_session TEXT,
       to_session TEXT,
+      cohort_id TEXT,
       label TEXT NOT NULL,
       summary TEXT NOT NULL,
       state_hint TEXT

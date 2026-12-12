@@ -179,6 +179,7 @@ export interface MessagingOptions {
     kind: 'spawn' | 'message' | 'cohort_settled' | 'needs_you' | 'stopped';
     fromSession?: string;
     toSession?: string;
+    cohortId?: string;
     label: string;
     summary: string;
     stateHint?: 'working' | 'idle' | 'needs_you' | 'done' | 'error';
@@ -3256,11 +3257,13 @@ export class Messaging extends EventEmitter {
         stateHint: 'needs_you',
       });
     } else if (dedupeKey?.startsWith('cohort:')) {
+      const cohortId = dedupeKey.slice('cohort:'.length).trim() || undefined;
       this.onOrchestrationEvent?.({
         sessionId: to,
         kind: 'cohort_settled',
         fromSession: about,
         toSession: to,
+        cohortId,
         label: 'Cohort settled',
         summary: text ?? body,
         stateHint: 'done',

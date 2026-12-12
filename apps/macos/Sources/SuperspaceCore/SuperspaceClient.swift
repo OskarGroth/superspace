@@ -350,6 +350,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var _endedRequestIds: Set<String> = []
     private var _needsLiveBaselineForSession: String? = nil
     private var sessionSelectionGen: UInt64 = 0
+    private var orchestrationFetchGen: UInt64 = 0
     private var outboxBySession: [String: [OutboxMessage]] = [:]
     private var confirmedServerEntryIdsBySession: [String: Set<String>] = [:]
 
@@ -3266,6 +3267,10 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     public func fetchOrchestration(sessionId: String) {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        stateLock.lock()
+        orchestrationFetchGen &+= 1
+        let myGen = orchestrationFetchGen
+        stateLock.unlock()
         Task { [weak self] in
             guard let self,
                   let encoded = Self.encodePathSegment(sessionId),
@@ -3278,29 +3283,57 @@ public final class SuperspaceClient: @unchecked Sendable {
                       let snap = Self.parseOrchestrationSnapshot(data) else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let s = self.state else { return }
-                    guard s.activeSessionId == sessionId else { return }
-                    let rootChanged = s.orchestrationSnapshot?.rootSessionId != snap.rootSessionId
-                    s.orchestrationSnapshot = snap
-                    if rootChanged {
-                        s.orchestrationReplayStep = nil
-                        s.orchestrationReplayPlaying = false
-                        s.orchestrationScrollY = 0
-                        s.orchestrationScrollSpring.snap(to: 0)
-                        s.selectedOrchestrationNodeId = snap.nodes.contains(where: { $0.id == sessionId }) ? sessionId : snap.rootSessionId
-                    } else if let sel = s.selectedOrchestrationNodeId, !snap.nodes.contains(where: { $0.id == sel }) {
-                        s.selectedOrchestrationNodeId = snap.rootSessionId
-                    } else if s.selectedOrchestrationNodeId == nil {
-                        s.selectedOrchestrationNodeId = snap.nodes.contains(where: { $0.id == sessionId }) ? sessionId : snap.rootSessionId
-                    }
-                    if let step = s.orchestrationReplayStep, step >= snap.events.count {
-                        s.orchestrationReplayStep = snap.events.isEmpty ? nil : (snap.events.count - 1)
-                    }
-                    s.markDirty()
+                    self.stateLock.lock()
+                    let isLatest = (self.orchestrationFetchGen == myGen)
+                    self.stateLock.unlock()
+                    guard isLatest, s.activeSessionId == sessionId else { return }
+                    Self.applyOrchestrationSnapshot(snap, sessionId: sessionId, to: s)
                 }
             } catch {
                 // Non-fatal while offline or reconnecting
             }
         }
+    }
+
+    /// Applies an incoming Constellation snapshot while preserving paused replay selection by event ID.
+    public static func applyOrchestrationSnapshot(
+        _ snap: OrchestrationSnapshotModel,
+        sessionId: String,
+        to s: WorkspaceState
+    ) {
+        let prevSnap = s.orchestrationSnapshot
+        let rootChanged = prevSnap?.rootSessionId != snap.rootSessionId
+        let prevReplayEventId: String? = {
+            guard !rootChanged, let step = s.orchestrationReplayStep,
+                  let oldEvents = prevSnap?.events,
+                  step >= 0 && step < oldEvents.count else { return nil }
+            return oldEvents[step].id
+        }()
+
+        s.orchestrationSnapshot = snap
+        if rootChanged {
+            s.orchestrationReplayStep = nil
+            s.orchestrationReplayPlaying = false
+            s.orchestrationScrollY = 0
+            s.orchestrationScrollSpring.snap(to: 0)
+            s.selectedOrchestrationNodeId = snap.nodes.contains(where: { $0.id == sessionId }) ? sessionId : snap.rootSessionId
+        } else {
+            if let sel = s.selectedOrchestrationNodeId, !snap.nodes.contains(where: { $0.id == sel }) {
+                s.selectedOrchestrationNodeId = snap.rootSessionId
+            } else if s.selectedOrchestrationNodeId == nil {
+                s.selectedOrchestrationNodeId = snap.nodes.contains(where: { $0.id == sessionId }) ? sessionId : snap.rootSessionId
+            }
+            if let targetEventId = prevReplayEventId {
+                if let remappedIdx = snap.events.firstIndex(where: { $0.id == targetEventId }) {
+                    s.orchestrationReplayStep = remappedIdx
+                } else {
+                    s.orchestrationReplayStep = snap.events.isEmpty ? nil : 0
+                }
+            } else if let step = s.orchestrationReplayStep, step >= snap.events.count {
+                s.orchestrationReplayStep = snap.events.isEmpty ? nil : (snap.events.count - 1)
+            }
+        }
+        s.markDirty()
     }
 
     public func performGoalAction(goalId: String, action: String, expectedRevision: Int) {
@@ -3310,7 +3343,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             guard let self,
                   let encodedGoal = Self.encodePathSegment(goalId),
                   let url = URL(string: "/api/goals/\(encodedGoal)/\(action)", relativeTo: self.baseURL) else { return }
-            let req = self.makeAuthenticatedPost(url: url, body: ["expectedRevision": expectedRevision])
+            let req = self.makeAuthenticatedPost(url: url, body: ["revision": expectedRevision])
             do {
                 let (_, resp) = try await self.session.data(for: req)
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -3375,6 +3408,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 kind: kind,
                 fromSession: ev["fromSession"] as? String,
                 toSession: ev["toSession"] as? String,
+                cohortId: ev["cohortId"] as? String,
                 label: (ev["label"] as? String) ?? kind,
                 summary: (ev["summary"] as? String) ?? "",
                 stateHint: ev["stateHint"] as? String

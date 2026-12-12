@@ -326,6 +326,7 @@ const messaging = new Messaging(driver, {
       kind: ev.kind,
       fromSession: ev.fromSession,
       toSession: ev.toSession,
+      cohortId: ev.cohortId,
       label: ev.label,
       summary: ev.summary,
       stateHint: ev.stateHint,
@@ -2489,8 +2490,12 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   }
   if (action === 'delete') {
     // Superspace's own record only; the transcript (and so the conversation) stays.
+    const deletedMeta = driver.meta(id);
+    const parentOrTarget = deletedMeta?.parent ?? deletedMeta?.reviewOf;
+    orchestration.deleteForSession(id);
     await driver.remove(id, by);
     scheduleList(0);
+    if (parentOrTarget) scheduleOrchestrationBroadcast(parentOrTarget);
     return json(res, { ok: true });
   }
   if (action === 'stop') {
@@ -2985,6 +2990,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     return json(res, { goal: goals.latestGoalForSession(id) ?? null });
   }
   if (parts[3] === 'orchestration' && parts.length === 4 && driver.has(id)) {
+    await refreshList();
     let sessions: SessionSummary[] = [];
     try {
       sessions = JSON.parse(listJson) as SessionSummary[];

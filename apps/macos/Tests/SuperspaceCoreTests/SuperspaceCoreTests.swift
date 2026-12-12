@@ -3576,5 +3576,53 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .closeOrchestrationSlot)
         XCTAssertFalse(state.companionSlots.contains(.orchestration))
         XCTAssertFalse(state.orchestrationReplayPlaying)
+
+        // Paused replay selection preserves event ID across rolling-window shifts,
+        // cohort_settled scopes strictly to cohortId, and 4 workers split into 2 non-overlapping columns!
+        let fourWorkers = [
+            OrchestrationNodeModel(id: "r", title: "Root", backend: "claude", role: "orchestrator", status: "working"),
+            OrchestrationNodeModel(id: "w1", title: "W1", backend: "claude", role: "worker", parentId: "r", status: "working", cohortId: "c1"),
+            OrchestrationNodeModel(id: "w2", title: "W2", backend: "claude", role: "worker", parentId: "r", status: "working", cohortId: "c1"),
+            OrchestrationNodeModel(id: "w3", title: "W3", backend: "antigravity", role: "worker", parentId: "r", status: "working", cohortId: "c2"),
+            OrchestrationNodeModel(id: "w4", title: "W4", backend: "codex", role: "worker", parentId: "r", status: "working", cohortId: "c2"),
+        ]
+        let compactCanvas = CGRect(x: 0, y: 0, width: 420, height: 172)
+        let compactLayout = OrchestrationView.computeLayout(nodes: fourWorkers, in: compactCanvas)
+        let workerLayouts = compactLayout.filter { $0.nodeId != "r" }
+        XCTAssertEqual(Set(workerLayouts.map { Int($0.centerPt.x.rounded()) }).count, 2, "4 workers must split into 2 columns at compact height")
+
+        let cohortSnap = OrchestrationSnapshotModel(
+            rootSessionId: "r",
+            nodes: fourWorkers,
+            edges: [],
+            events: [
+                OrchestrationEventModel(id: "ev-a", rootSessionId: "r", at: 100, kind: "spawn", fromSession: "r", toSession: "w1", label: "Spawn W1", summary: ""),
+                OrchestrationEventModel(id: "ev-b", rootSessionId: "r", at: 110, kind: "spawn", fromSession: "r", toSession: "w3", label: "Spawn W3", summary: ""),
+                OrchestrationEventModel(id: "ev-c", rootSessionId: "r", at: 200, kind: "cohort_settled", fromSession: "w1", toSession: "r", cohortId: "c1", label: "Cohort c1 settled", summary: ""),
+            ],
+            activeCount: 2,
+            needsYouCount: 0
+        )
+        let cohortFrame = OrchestrationView.frameState(snapshot: cohortSnap, replayStep: 2)
+        XCTAssertEqual(cohortFrame.statuses["w1"], "done")
+        XCTAssertEqual(cohortFrame.statuses["w3"], "working", "Settling cohort c1 must not settle unrelated worker w3 in cohort c2")
+
+        state.activeSessionId = "r"
+        state.orchestrationSnapshot = cohortSnap
+        state.orchestrationReplayStep = 2 // pinned to `ev-c`
+        let shiftedSnap = OrchestrationSnapshotModel(
+            rootSessionId: "r",
+            nodes: fourWorkers,
+            edges: [],
+            events: [
+                OrchestrationEventModel(id: "ev-b", rootSessionId: "r", at: 110, kind: "spawn", fromSession: "r", toSession: "w3", label: "Spawn W3", summary: ""),
+                OrchestrationEventModel(id: "ev-c", rootSessionId: "r", at: 200, kind: "cohort_settled", fromSession: "w1", toSession: "r", cohortId: "c1", label: "Cohort c1 settled", summary: ""),
+                OrchestrationEventModel(id: "ev-d", rootSessionId: "r", at: 300, kind: "message", fromSession: "r", toSession: "w3", label: "Follow-up", summary: ""),
+            ],
+            activeCount: 2,
+            needsYouCount: 0
+        )
+        SuperspaceClient.applyOrchestrationSnapshot(shiftedSnap, sessionId: "r", to: state)
+        XCTAssertEqual(state.orchestrationReplayStep, 1, "Rolling window shift must remap paused replay index to the same event ID (ev-c)")
     }
 }

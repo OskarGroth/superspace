@@ -1262,6 +1262,7 @@ export interface OrchestrationEvent {
   kind: OrchestrationEventKind;
   fromSession?: string;
   toSession?: string;
+  cohortId?: string;
   label: string;
   summary: string;
   stateHint?: OrchestrationNodeStatus;

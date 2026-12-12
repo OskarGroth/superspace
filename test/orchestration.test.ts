@@ -99,10 +99,83 @@ describe('orchestration store and Constellation projection', () => {
       expect(list.map((e) => e.id)).toEqual(['ev-1', 'ev-2']);
       expect(list[0].summary).toContain('Bearer [redacted]');
       expect(changedRoots).toEqual(['root-1', 'root-1']);
+
+      // Deleting a worker prunes all events referencing that worker
+      store.deleteForSession('worker-1');
+      expect(store.listEvents('root-1')).toEqual([]);
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('preserves goal completion, deduplicates cohort settlement by cohortId, and redacts titles/goals', () => {
+    const sessions: SessionSummary[] = [
+      makeSession({ id: 'root', title: 'Run with sk-1234567890abcdef1234', backend: 'claude', status: 'idle', lastActivity: 5000 }),
+      makeSession({ id: 'w1', title: 'Worker 1', backend: 'claude', parent: 'root', status: 'idle', lastActivity: 3000 }),
+      makeSession({ id: 'w2', title: 'Worker 2', backend: 'antigravity', parent: 'root', status: 'idle', lastActivity: 3200 }),
+    ];
+    const cohorts: MissionCohort[] = [
+      {
+        cohortId: 'c1',
+        parentSession: 'root',
+        createdAt: 1500,
+        settledAt: 3300,
+        members: [
+          { childSession: 'w1', settled: true, settledAt: 3000, summary: 'Done 1' },
+          { childSession: 'w2', settled: true, settledAt: 3300, summary: 'Done 2' },
+        ],
+      },
+    ];
+    const goal: GoalRecord = {
+      id: 'g-done',
+      sessionId: 'root',
+      spaceId: 'main',
+      objective: 'Deploy with Bearer supersecret12345678',
+      verification: 'tests',
+      constraints: '',
+      status: 'met',
+      maxTurns: 5,
+      turnsUsed: 2,
+      maxWallMs: 600_000,
+      verifyRoundsUsed: 0,
+      maxVerifyRounds: 2,
+      stagnantTurns: 0,
+      revision: 3,
+      summary: 'Completed cleanly',
+      createdBy: 'oskar',
+      createdAt: 1000,
+      updatedAt: 4000,
+      completedAt: 4000,
+      audits: [],
+    };
+    const snap = buildOrchestrationSnapshot({
+      sessionId: 'root',
+      sessions,
+      cohorts,
+      goal,
+      recordedEvents: [
+        {
+          id: 'rec-cohort',
+          rootSessionId: 'root',
+          at: 3300,
+          kind: 'cohort_settled',
+          fromSession: 'w2',
+          toSession: 'root',
+          cohortId: 'c1',
+          label: 'Cohort settled',
+          summary: 'Done 1 · Done 2',
+          stateHint: 'done',
+        },
+      ],
+    });
+    expect(snap.nodes[0].title).not.toContain('sk-1234567890');
+    expect(snap.goal?.objective).toContain('Bearer [redacted]');
+    // Both goal creation and goal completion survive!
+    const goalEvents = snap.events.filter((e) => e.kind === 'goal_status');
+    expect(goalEvents.map((e) => e.label)).toEqual(['Goal started', 'Goal met']);
+    // Only 1 cohort_settled event survives even when recorded sender (w2) != first member (w1)!
+    expect(snap.events.filter((e) => e.kind === 'cohort_settled')).toHaveLength(1);
   });
 
   it('builds lineage-scoped Constellation snapshot with synthetic cohort & audit backfill', () => {

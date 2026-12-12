@@ -70,8 +70,10 @@ public enum OrchestrationView {
             ))
         }
 
-        if workers.count <= 4 {
-            let r: Float = workers.count >= 4 ? 15 : 17
+        // Use two staggered columns whenever workers >= 4 OR single-column spacing would crowd captions/hit-targets.
+        let singleColSpacing = workers.count <= 1 ? usableH : (usableH / Float(workers.count - 1))
+        if workers.count <= 3 && singleColSpacing >= 66 {
+            let r: Float = workers.count >= 3 ? 16 : 17
             for (i, n) in workers.enumerated() {
                 out.append(NodeLayout(
                     nodeId: n.id,
@@ -80,10 +82,10 @@ public enum OrchestrationView {
                 ))
             }
         } else {
-            // Split larger swarms cleanly into two staggered central columns.
+            // Split larger or compact-height swarms cleanly into two staggered central columns.
             let leftCount = (workers.count + 1) / 2
             let rightCount = workers.count - leftCount
-            let spread = min(64, max(36, (audX - orchX) * 0.24))
+            let spread = min(96, max(54, (audX - orchX) * 0.34))
             for (i, n) in workers.enumerated() {
                 let isLeft = i < leftCount
                 let colIdx = isLeft ? i : (i - leftCount)
@@ -155,13 +157,14 @@ public enum OrchestrationView {
                     notes[to] = ev.summary.isEmpty ? ev.label : ev.summary
                 }
             case "cohort_settled":
-                if let from = ev.fromSession {
+                if let cid = ev.cohortId, !cid.isEmpty {
+                    for n in snapshot.nodes where n.cohortId == cid {
+                        statuses[n.id] = "done"
+                        notes[n.id] = "Settled"
+                    }
+                } else if let from = ev.fromSession {
                     statuses[from] = "done"
                     notes[from] = "Settled"
-                }
-                for n in snapshot.nodes where n.role == "worker" && statuses[n.id] == "working" {
-                    statuses[n.id] = "done"
-                    notes[n.id] = "Settled"
                 }
                 if let to = ev.toSession {
                     statuses[to] = "working"
@@ -525,10 +528,13 @@ public enum OrchestrationView {
             )
 
             if alpha > 0.5 {
-                let hitSize = (r + 12) * 2
+                let hitPad: Float = 8
+                let hitW = (r + hitPad) * 2
+                let hitTop = cy - r - hitPad
+                let hitH = (r + hitPad) * 2 + 16
                 let hitAction: HitAction = isSelected ? .openOrchestrationThread(node.id) : .selectOrchestrationNode(node.id)
                 ctx.hitRegions.append(HitRegion(
-                    rectPt: CGRect(x: CGFloat(cx - r - 12), y: CGFloat(cy - r - 12), width: CGFloat(hitSize), height: CGFloat(hitSize + 24)),
+                    rectPt: CGRect(x: CGFloat(cx - r - hitPad), y: CGFloat(hitTop), width: CGFloat(hitW), height: CGFloat(hitH)),
                     action: hitAction,
                     accessibilityLabel: "\(node.title) (\(node.backendDisplay))"
                 ))
