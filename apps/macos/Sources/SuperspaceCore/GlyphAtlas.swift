@@ -14,6 +14,36 @@ public enum FontRole: Hashable, Sendable {
     case monoMedium
 }
 
+/// Semantics of the line break at the end of a wrapped visual line, captured at layout time
+/// so copying soft-wrapped prose preserves natural flowing text while keeping explicit newlines,
+/// code blocks, lists, and unspaced long-token wraps exact.
+public enum LineJoinSeparator: Equatable, Sendable {
+    case newline
+    case empty
+    case text(String)
+
+    public static let space: LineJoinSeparator = .text(" ")
+
+    public var separatorString: String {
+        switch self {
+        case .newline: return "\n"
+        case .empty: return ""
+        case .text(let s): return s
+        }
+    }
+}
+
+/// One wrapped plain-text line paired with its exact trailing join separator.
+public struct WrappedPlainLine: Equatable, Sendable {
+    public let text: String
+    public let trailingJoin: LineJoinSeparator
+
+    public init(text: String, trailingJoin: LineJoinSeparator = .newline) {
+        self.text = text
+        self.trailingJoin = trailingJoin
+    }
+}
+
 public struct TextKey: Hashable {
     public let text: String
     public let role: FontRole
@@ -72,7 +102,7 @@ public final class CoreTextAtlas {
     private var entries: [TextKey: AtlasEntry] = [:]
     private var glyphEntries: [GlyphKey: GlyphEntry] = [:]
     private var fontCache: [FontCacheKey: CTFont] = [:]
-    private var wrapCache: [WrapCacheKey: [String]] = [:]
+    private var wrapCache: [WrapCacheKey: [WrappedPlainLine]] = [:]
     private var lineCache: [LineCacheKey: CachedLine] = [:]
 
     private var cursorX: Int = 2
@@ -223,6 +253,26 @@ public final class CoreTextAtlas {
         maxLines: Int = 64,
         ellipsisOnTruncate: Bool = false
     ) -> [String] {
+        wrapLinesDetailed(
+            text: text,
+            role: role,
+            sizePt: sizePt,
+            maxWidthPt: maxWidthPt,
+            maxLines: maxLines,
+            ellipsisOnTruncate: ellipsisOnTruncate
+        ).map(\.text)
+    }
+
+    /// Wraps text cleanly into `WrappedPlainLine` values preserving exact soft-wrap vs. hard-newline
+    /// join semantics captured at CoreText break time.
+    public func wrapLinesDetailed(
+        text: String,
+        role: FontRole,
+        sizePt: CGFloat,
+        maxWidthPt: CGFloat,
+        maxLines: Int = 64,
+        ellipsisOnTruncate: Bool = false
+    ) -> [WrappedPlainLine] {
         guard maxLines > 0 else { return [] }
         let cleanMaxW = max(24, Int(maxWidthPt.rounded(.down)))
         let key = WrapCacheKey(
@@ -238,7 +288,7 @@ public final class CoreTextAtlas {
 
         let ctFont = font(role: role, sizePt: sizePt)
         let paragraphs = text.split(separator: "\n", omittingEmptySubsequences: false)
-        var result: [String] = []
+        var result: [WrappedPlainLine] = []
         result.reserveCapacity(min(paragraphs.count * 2, maxLines))
         var truncated = false
 
@@ -249,7 +299,7 @@ public final class CoreTextAtlas {
             }
             let para = String(paraSub)
             if para.isEmpty {
-                result.append("")
+                result.append(WrappedPlainLine(text: "", trailingJoin: .newline))
                 if result.count >= maxLines && pIdx + 1 < paragraphs.count {
                     truncated = true
                     break
@@ -261,21 +311,37 @@ public final class CoreTextAtlas {
                 attributes: [NSAttributedString.Key(kCTFontAttributeName as String): ctFont]
             )
             let typesetter = CTTypesetterCreateWithAttributedString(attr)
-            let utf16Len = (para as NSString).length
+            let nsPara = para as NSString
+            let utf16Len = nsPara.length
             var start = 0
             while start < utf16Len && result.count < maxLines {
                 var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(cleanMaxW))
                 if count <= 0 {
                     count = max(1, CTTypesetterSuggestClusterBreak(typesetter, start, Double(cleanMaxW)))
                 }
-                let nsRange = NSRange(location: start, length: min(count, utf16Len - start))
-                var lineStr = (para as NSString).substring(with: nsRange)
-                // Trim trailing spaces on soft-wrapped lines
-                if start + count < utf16Len {
-                    while lineStr.hasSuffix(" ") { lineStr.removeLast() }
+                let nextStart = min(utf16Len, start + count)
+                let nsRange = NSRange(location: start, length: nextStart - start)
+                var lineStr = nsPara.substring(with: nsRange)
+                let isSoftBreak = nextStart < utf16Len
+                let trailingJoin: LineJoinSeparator
+                if isSoftBreak {
+                    var trailingSpaces = 0
+                    while lineStr.hasSuffix(" ") {
+                        lineStr.removeLast()
+                        trailingSpaces += 1
+                    }
+                    // Preserve the exact count of trimmed trailing spaces so copying plain text
+                    // is invariant to viewport width; unspaced breaks (URL/identifier/CJK) join with "".
+                    if trailingSpaces > 0 {
+                        trailingJoin = (trailingSpaces == 1) ? .space : .text(String(repeating: " ", count: trailingSpaces))
+                    } else {
+                        trailingJoin = .empty
+                    }
+                } else {
+                    trailingJoin = .newline
                 }
-                result.append(lineStr)
-                start += count
+                result.append(WrappedPlainLine(text: lineStr, trailingJoin: trailingJoin))
+                start = nextStart
             }
             if start < utf16Len {
                 truncated = true
@@ -289,15 +355,17 @@ public final class CoreTextAtlas {
 
         if truncated && ellipsisOnTruncate && !result.isEmpty {
             let lastIdx = result.count - 1
-            let lastLine = result[lastIdx].trimmingCharacters(in: .whitespaces)
+            let lastLine = result[lastIdx].text.trimmingCharacters(in: .whitespaces)
             let ellipsisW = measureWidth(text: "…", role: role, sizePt: sizePt)
+            let updatedText: String
             if lastLine.isEmpty {
-                result[lastIdx] = "…"
+                updatedText = "…"
             } else if measureWidth(text: lastLine, role: role, sizePt: sizePt) + ellipsisW <= CGFloat(cleanMaxW) {
-                result[lastIdx] = lastLine + "…"
+                updatedText = lastLine + "…"
             } else {
-                result[lastIdx] = truncateSingleLine(text: lastLine + " …", role: role, sizePt: sizePt, maxWidthPt: CGFloat(cleanMaxW))
+                updatedText = truncateSingleLine(text: lastLine + " …", role: role, sizePt: sizePt, maxWidthPt: CGFloat(cleanMaxW))
             }
+            result[lastIdx] = WrappedPlainLine(text: updatedText, trailingJoin: .newline)
         }
         wrapCache[key] = result
         return result

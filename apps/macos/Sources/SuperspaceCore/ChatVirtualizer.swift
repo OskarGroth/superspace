@@ -21,14 +21,21 @@ public struct StyledSegment: Equatable, Sendable {
 }
 
 /// One wrapped line of rich inline Markdown with both its concatenated plain text
-/// (for selection/copy/search) and pre-measured styled segments for GPU drawing.
+/// (for selection/copy/search), pre-measured styled segments for GPU drawing, and its
+/// layout-captured trailing join separator for copy fidelity.
 public struct WrappedRichLine: Equatable, Sendable {
     public let plainText: String
     public let segments: [StyledSegment]
+    public let trailingJoin: LineJoinSeparator
 
-    public init(plainText: String, segments: [StyledSegment]) {
+    public init(
+        plainText: String,
+        segments: [StyledSegment],
+        trailingJoin: LineJoinSeparator = .newline
+    ) {
         self.plainText = plainText
         self.segments = segments
+        self.trailingJoin = trailingJoin
     }
 }
 
@@ -38,11 +45,18 @@ public struct VirtualSelectableLine: Equatable, Sendable {
     public let blockId: String
     public let lineOrdinal: Int
     public let text: String
+    public let trailingJoin: LineJoinSeparator
 
-    public init(blockId: String, lineOrdinal: Int, text: String) {
+    public init(
+        blockId: String,
+        lineOrdinal: Int,
+        text: String,
+        trailingJoin: LineJoinSeparator = .newline
+    ) {
         self.blockId = blockId
         self.lineOrdinal = lineOrdinal
         self.text = text
+        self.trailingJoin = trailingJoin
     }
 }
 
@@ -57,8 +71,10 @@ public struct ActivityGroupItem: Equatable, Sendable {
     public let patchStats: ToolPatchStats?
     public let isExpanded: Bool
     public let inputLines: [String]
+    public let inputLineJoins: [LineJoinSeparator]
     public let diffLines: [String]
     public let outputLines: [String]
+    public let outputLineJoins: [LineJoinSeparator]
     public let hasOutput: Bool
     public let hiddenLineCount: Int
     public let isOverflowExpanded: Bool
@@ -73,8 +89,10 @@ public struct ActivityGroupItem: Equatable, Sendable {
         patchStats: ToolPatchStats? = nil,
         isExpanded: Bool = false,
         inputLines: [String] = [],
+        inputLineJoins: [LineJoinSeparator] = [],
         diffLines: [String] = [],
         outputLines: [String] = [],
+        outputLineJoins: [LineJoinSeparator] = [],
         hasOutput: Bool = false,
         hiddenLineCount: Int = 0,
         isOverflowExpanded: Bool = false
@@ -88,8 +106,10 @@ public struct ActivityGroupItem: Equatable, Sendable {
         self.patchStats = patchStats
         self.isExpanded = isExpanded
         self.inputLines = inputLines
+        self.inputLineJoins = inputLineJoins
         self.diffLines = diffLines
         self.outputLines = outputLines
+        self.outputLineJoins = outputLineJoins
         self.hasOutput = hasOutput
         self.hiddenLineCount = hiddenLineCount
         self.isOverflowExpanded = isOverflowExpanded
@@ -100,6 +120,7 @@ public struct ActivityGroupItem: Equatable, Sendable {
 public enum VirtualBlockKind: Equatable, Sendable {
     case user(
         lines: [String],
+        lineJoins: [LineJoinSeparator],
         maxLineWidthPt: Float,
         fromAgent: AgentSourceModel?,
         command: String?,
@@ -117,7 +138,7 @@ public enum VirtualBlockKind: Equatable, Sendable {
         errorCount: Int
     )
     case tool(label: String, toolName: String?, isExpanded: Bool, outputLines: [String])
-    case heading(level: Int, lines: [String])
+    case heading(level: Int, lines: [String], lineJoins: [LineJoinSeparator])
     case paragraph(lines: [WrappedRichLine])
     case bullet(marker: String, indentLevel: Int, lines: [WrappedRichLine])
     case taskItem(checked: Bool, indentLevel: Int, lines: [WrappedRichLine])
@@ -125,7 +146,7 @@ public enum VirtualBlockKind: Equatable, Sendable {
     case horizontalRule
     case table(headers: [String], alignments: [TableColumnAlignment], rows: [[String]], colWidthsPt: [Float])
     case codeBlock(language: String, lines: [String], fullCode: String, highlighted: [[SyntaxSpan]])
-    case notice(lines: [String], isError: Bool)
+    case notice(lines: [String], lineJoins: [LineJoinSeparator], isError: Bool)
     case childWorker(sessionId: String, title: String, backendBadge: String, status: String, isReview: Bool)
     case image(sessionId: String, imageKey: String)
     case turnFooter(
@@ -237,7 +258,7 @@ public final class ChatVirtualizer {
     public static func fontRole(for kind: InlineRunKind) -> FontRole {
         switch kind {
         case .plain: return .regular
-        case .bold: return .bold
+        case .bold: return .semibold
         case .italic: return .italic
         case .code: return .mono
         case .link(let url):
@@ -625,10 +646,10 @@ public final class ChatVirtualizer {
         var order = 0
         for blk in blocks {
             switch blk.kind {
-            case .user(let lines, _, _, _, _, _, _, _):
+            case .user(let lines, _, _, _, _, _, _, _, _):
                 meta[blk.id] = BlockLineMeta(order: order, lineCount: lines.count)
                 order += 1
-            case .heading(_, let lines):
+            case .heading(_, let lines, _):
                 meta[blk.id] = BlockLineMeta(order: order, lineCount: lines.count)
                 order += 1
             case .paragraph(let lines), .bullet(_, _, let lines), .taskItem(_, _, let lines), .blockquote(let lines):
@@ -637,7 +658,7 @@ public final class ChatVirtualizer {
             case .codeBlock(_, let lines, _, _):
                 meta[blk.id] = BlockLineMeta(order: order, lineCount: lines.count)
                 order += 1
-            case .notice(let lines, _):
+            case .notice(let lines, _, _):
                 meta[blk.id] = BlockLineMeta(order: order, lineCount: lines.count)
                 order += 1
             case .table(let headers, _, let rows, let colWidthsPt):
@@ -677,25 +698,28 @@ public final class ChatVirtualizer {
     /// Extracts canonical selectable lines for a single measured block in document order.
     public func selectableLines(for block: MeasuredBlock) -> [VirtualSelectableLine] {
         switch block.kind {
-        case .user(let lines, _, _, _, _, _, _, _):
+        case .user(let lines, let joins, _, _, _, _, _, _, _):
             return lines.enumerated().map {
-                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element)
+                let join = $0.offset < joins.count ? joins[$0.offset] : .newline
+                return VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element, trailingJoin: join)
             }
-        case .heading(_, let lines):
+        case .heading(_, let lines, let joins):
             return lines.enumerated().map {
-                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element)
+                let join = $0.offset < joins.count ? joins[$0.offset] : .newline
+                return VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element, trailingJoin: join)
             }
         case .paragraph(let lines), .bullet(_, _, let lines), .taskItem(_, _, let lines), .blockquote(let lines):
             return lines.enumerated().map {
-                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element.plainText)
+                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element.plainText, trailingJoin: $0.element.trailingJoin)
             }
         case .codeBlock(_, let lines, _, _):
             return lines.enumerated().map {
-                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element)
+                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element, trailingJoin: .newline)
             }
-        case .notice(let lines, _):
+        case .notice(let lines, let joins, _):
             return lines.enumerated().map {
-                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element)
+                let join = $0.offset < joins.count ? joins[$0.offset] : .newline
+                return VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element, trailingJoin: join)
             }
         case .table(let headers, _, let rows, let colWidthsPt):
             var out: [VirtualSelectableLine] = []
@@ -729,13 +753,15 @@ public final class ChatVirtualizer {
             var out: [VirtualSelectableLine] = []
             for item in items where item.isExpanded {
                 for (idx, line) in item.inputLines.enumerated() {
-                    out.append(VirtualSelectableLine(blockId: "\(item.id)-in", lineOrdinal: idx, text: line))
+                    let join = idx < item.inputLineJoins.count ? item.inputLineJoins[idx] : .newline
+                    out.append(VirtualSelectableLine(blockId: "\(item.id)-in", lineOrdinal: idx, text: line, trailingJoin: join))
                 }
                 for (idx, line) in item.diffLines.enumerated() {
-                    out.append(VirtualSelectableLine(blockId: "\(item.id)-diff", lineOrdinal: idx, text: line))
+                    out.append(VirtualSelectableLine(blockId: "\(item.id)-diff", lineOrdinal: idx, text: line, trailingJoin: .newline))
                 }
                 for (idx, line) in item.outputLines.enumerated() {
-                    out.append(VirtualSelectableLine(blockId: "\(item.id)-out", lineOrdinal: idx, text: line))
+                    let join = idx < item.outputLineJoins.count ? item.outputLineJoins[idx] : .newline
+                    out.append(VirtualSelectableLine(blockId: "\(item.id)-out", lineOrdinal: idx, text: line, trailingJoin: join))
                 }
             }
             return out
@@ -867,7 +893,7 @@ public final class ChatVirtualizer {
             return ""
         }
 
-        var parts: [String] = []
+        var slices: [(text: String, blockId: String, trailingJoin: LineJoinSeparator)] = []
         var started = false
         var foundEnd = false
         for slotIdx in loSlot...hiSlot {
@@ -883,7 +909,8 @@ public final class ChatVirtualizer {
                 let startOff = isStart ? max(0, min(len, lo.utf16Offset)) : 0
                 let endOff = isEnd ? max(0, min(len, hi.utf16Offset)) : len
                 if endOff >= startOff {
-                    parts.append(ns.substring(with: NSRange(location: startOff, length: endOff - startOff)))
+                    let slice = ns.substring(with: NSRange(location: startOff, length: endOff - startOff))
+                    slices.append((text: slice, blockId: line.blockId, trailingJoin: line.trailingJoin))
                 }
                 if isEnd {
                     foundEnd = true
@@ -893,7 +920,7 @@ public final class ChatVirtualizer {
             if foundEnd { break }
         }
         guard started && foundEnd else { return "" }
-        return parts.joined(separator: "\n")
+        return NativeTextSelectionController.joinSelectedSlices(slices)
     }
 
     /// Returns the first and last selectable anchors across the entire thread (for `⌘A` Select All)
@@ -1822,7 +1849,7 @@ public final class ChatVirtualizer {
         if runs.count == 1, runs[0].kind == .plain {
             let text = runs[0].text
             guard !text.isEmpty else { return [] }
-            let wrapped = atlas.wrapLines(
+            let wrapped = atlas.wrapLinesDetailed(
                 text: text,
                 role: .regular,
                 sizePt: baseSizePt,
@@ -1832,14 +1859,15 @@ public final class ChatVirtualizer {
             )
             var out: [WrappedRichLine] = []
             out.reserveCapacity(wrapped.count)
-            for line in wrapped {
-                if line.isEmpty {
-                    out.append(WrappedRichLine(plainText: "", segments: []))
+            for item in wrapped {
+                if item.text.isEmpty {
+                    out.append(WrappedRichLine(plainText: "", segments: [], trailingJoin: item.trailingJoin))
                 } else {
-                    let w = Float(atlas.measureWidth(text: line, role: .regular, sizePt: baseSizePt))
+                    let w = Float(atlas.measureWidth(text: item.text, role: .regular, sizePt: baseSizePt))
                     out.append(WrappedRichLine(
-                        plainText: line,
-                        segments: [StyledSegment(text: line, role: .regular, kind: .plain, xOffsetPt: 0, widthPt: w)]
+                        plainText: item.text,
+                        segments: [StyledSegment(text: item.text, role: .regular, kind: .plain, xOffsetPt: 0, widthPt: w)],
+                        trailingJoin: item.trailingJoin
                     ))
                 }
             }
@@ -1945,7 +1973,7 @@ public final class ChatVirtualizer {
             curX = last.xOffsetPt + exactW
         }
 
-        func flushLine(allowEmpty: Bool = false) {
+        func flushLine(allowEmpty: Bool = false, explicitJoin: LineJoinSeparator? = nil) {
             if lines.count >= maxLines {
                 curSegments.removeAll(keepingCapacity: true)
                 curX = 0
@@ -1954,9 +1982,13 @@ public final class ChatVirtualizer {
             }
 
             var didTrim = false
+            var trimmedAnyTrailingSpace = false
             while let last = curSegments.last, !isChipSegment(last.kind), last.text.hasSuffix(" ") {
                 var trimmed = last.text
-                while trimmed.hasSuffix(" ") { trimmed.removeLast() }
+                while trimmed.hasSuffix(" ") {
+                    trimmed.removeLast()
+                    trimmedAnyTrailingSpace = true
+                }
                 if trimmed.isEmpty {
                     curSegments.removeLast()
                     lastSegmentNeedsExactWidth = false
@@ -1999,7 +2031,8 @@ public final class ChatVirtualizer {
                 for seg in curSegments { s.append(seg.text) }
                 plain = s
             }
-            lines.append(WrappedRichLine(plainText: plain, segments: curSegments))
+            let resolvedJoin: LineJoinSeparator = explicitJoin ?? (trimmedAnyTrailingSpace ? .space : .empty)
+            lines.append(WrappedRichLine(plainText: plain, segments: curSegments, trailingJoin: resolvedJoin))
             curSegments.removeAll(keepingCapacity: true)
             curX = 0
         }
@@ -2064,7 +2097,7 @@ public final class ChatVirtualizer {
                 }
                 appendSegment(text: chunk.text, kind: kind, role: role, knownPieceW: chunk.widthPt + extraPadPt)
                 if idx + 1 < chunks.count {
-                    flushLine()
+                    flushLine(explicitJoin: .empty)
                 }
             }
         }
@@ -2073,7 +2106,7 @@ public final class ChatVirtualizer {
         while pIdx < pieces.count && lines.count < maxLines {
             switch pieces[pIdx] {
             case .newline:
-                flushLine(allowEmpty: true)
+                flushLine(allowEmpty: true, explicitJoin: .newline)
                 pIdx += 1
 
             case .space(let text, let kind, let role, let sizePt):
@@ -2082,7 +2115,7 @@ public final class ChatVirtualizer {
                     if curX + spaceW <= maxW {
                         appendSegment(text: text, kind: kind, role: role, knownPieceW: spaceW)
                     } else {
-                        flushLine()
+                        flushLine(explicitJoin: .space)
                     }
                 }
                 pIdx += 1
@@ -2142,7 +2175,7 @@ public final class ChatVirtualizer {
         }
         if !curSegments.isEmpty {
             if lines.count < maxLines {
-                flushLine()
+                flushLine(explicitJoin: .newline)
             } else {
                 didTruncate = true
             }
@@ -2156,16 +2189,25 @@ public final class ChatVirtualizer {
             let endX = segs.last.map { $0.xOffsetPt + $0.widthPt } ?? 0
             if endX + ellipsisW <= maxW {
                 segs.append(StyledSegment(text: "…", role: .regular, kind: .plain, xOffsetPt: endX, widthPt: ellipsisW))
-                lines[lastIdx] = WrappedRichLine(plainText: last.plainText + "…", segments: segs)
+                lines[lastIdx] = WrappedRichLine(plainText: last.plainText + "…", segments: segs, trailingJoin: .newline)
             } else if var tail = segs.popLast() {
-                let availForTail = max(8, CGFloat(maxW - tail.xOffsetPt))
-                let fittedTail = atlas.truncateSingleLine(text: tail.text + " …", role: tail.role, sizePt: fontSizePt(for: tail.kind, baseSizePt: baseSizePt), maxWidthPt: availForTail)
-                let extraPad: Float = tail.kind == .code ? inlineCodeHorizontalPadPt : 0
-                let fittedW = Float(atlas.measureWidth(text: fittedTail, role: tail.role, sizePt: fontSizePt(for: tail.kind, baseSizePt: baseSizePt))) + extraPad
+                let extraPad: Float
+                switch tail.kind {
+                case .code:
+                    extraPad = inlineCodeHorizontalPadPt
+                case .link(let url) where isLocalPathURL(url):
+                    extraPad = localLinkChipHorizontalPadPt
+                default:
+                    extraPad = 0
+                }
+                let availForTail = max(8, CGFloat(maxW - tail.xOffsetPt - extraPad))
+                let tailSizePt = fontSizePt(for: tail.kind, baseSizePt: baseSizePt)
+                let fittedTail = atlas.truncateSingleLine(text: tail.text + " …", role: tail.role, sizePt: tailSizePt, maxWidthPt: availForTail)
+                let fittedW = Float(atlas.measureWidth(text: fittedTail, role: tail.role, sizePt: tailSizePt)) + extraPad
                 tail = StyledSegment(text: fittedTail, role: tail.role, kind: tail.kind, xOffsetPt: tail.xOffsetPt, widthPt: fittedW)
                 segs.append(tail)
                 let newPlain = segs.map(\.text).joined()
-                lines[lastIdx] = WrappedRichLine(plainText: newPlain, segments: segs)
+                lines[lastIdx] = WrappedRichLine(plainText: newPlain, segments: segs, trailingJoin: .newline)
             }
         }
 
@@ -2829,8 +2871,10 @@ public final class ChatVirtualizer {
             }
 
             var inputLines: [String] = []
+            var inputLineJoins: [LineJoinSeparator] = []
             var diffLines: [String] = []
             var outputLines: [String] = []
+            var outputLineJoins: [LineJoinSeparator] = []
             var hiddenLineCount = 0
             let isOverflowExpanded = expandedOverflowIds.contains(Self.toolOverflowKey(for: entry.id))
             if isExpanded {
@@ -2838,9 +2882,9 @@ public final class ChatVirtualizer {
                 fixedH += Self.activityItemRowHeightPt
                 if itemExpanded {
                     let innerW = max(48, maxWidthPt - 44)
-                    var fullInputLines: [String] = []
+                    var fullInputDetailed: [WrappedPlainLine] = []
                     if let inp = rawInput, !inp.isEmpty {
-                        fullInputLines = atlas.wrapLines(
+                        fullInputDetailed = atlas.wrapLinesDetailed(
                             text: inp,
                             role: .mono,
                             sizePt: 10.2,
@@ -2859,9 +2903,9 @@ public final class ChatVirtualizer {
                             fullDiffLines.append("… (\(omitted) more diff \(omitted == 1 ? "line" : "lines"))")
                         }
                     }
-                    var fullOutputLines: [String] = []
+                    var fullOutputDetailed: [WrappedPlainLine] = []
                     if let out = rawOutput, !out.isEmpty {
-                        let wrapped = atlas.wrapLines(
+                        let wrapped = atlas.wrapLinesDetailed(
                             text: out,
                             role: entry.kind == "thinking" ? .regular : .mono,
                             sizePt: 10.5,
@@ -2869,27 +2913,33 @@ public final class ChatVirtualizer {
                             maxLines: Self.expandedToolOutputMaxLines,
                             ellipsisOnTruncate: true
                         )
-                        fullOutputLines = wrapped.isEmpty ? [out] : wrapped
-                    } else if fullInputLines.isEmpty && fullDiffLines.isEmpty {
-                        fullOutputLines = ["(No output captured)"]
+                        fullOutputDetailed = wrapped.isEmpty ? [WrappedPlainLine(text: out, trailingJoin: .newline)] : wrapped
+                    } else if fullInputDetailed.isEmpty && fullDiffLines.isEmpty {
+                        fullOutputDetailed = [WrappedPlainLine(text: "(No output captured)", trailingJoin: .newline)]
                     }
 
-                    let overflowInput = max(0, fullInputLines.count - Self.collapsedToolInputMaxLines)
+                    let overflowInput = max(0, fullInputDetailed.count - Self.collapsedToolInputMaxLines)
                     let overflowDiff = max(0, fullDiffLines.count - Self.collapsedToolDiffMaxLines)
-                    let overflowOutput = max(0, fullOutputLines.count - Self.collapsedToolOutputMaxLines)
+                    let overflowOutput = max(0, fullOutputDetailed.count - Self.collapsedToolOutputMaxLines)
                     let totalOverflow = overflowInput + overflowDiff + overflowOutput
 
+                    let chosenInput: [WrappedPlainLine]
+                    let chosenOutput: [WrappedPlainLine]
                     if totalOverflow > 0 && !isOverflowExpanded {
-                        inputLines = Array(fullInputLines.prefix(Self.collapsedToolInputMaxLines))
+                        chosenInput = Array(fullInputDetailed.prefix(Self.collapsedToolInputMaxLines))
                         diffLines = Array(fullDiffLines.prefix(Self.collapsedToolDiffMaxLines))
-                        outputLines = Array(fullOutputLines.prefix(Self.collapsedToolOutputMaxLines))
+                        chosenOutput = Array(fullOutputDetailed.prefix(Self.collapsedToolOutputMaxLines))
                         hiddenLineCount = totalOverflow
                     } else {
-                        inputLines = fullInputLines
+                        chosenInput = fullInputDetailed
                         diffLines = fullDiffLines
-                        outputLines = fullOutputLines
+                        chosenOutput = fullOutputDetailed
                         hiddenLineCount = 0
                     }
+                    inputLines = chosenInput.map(\.text)
+                    inputLineJoins = chosenInput.map(\.trailingJoin)
+                    outputLines = chosenOutput.map(\.text)
+                    outputLineJoins = chosenOutput.map(\.trailingJoin)
 
                     let showToggle = (totalOverflow > 0)
                     let toggleH: Float = showToggle ? Self.overflowToggleRowHeightPt : 0.0
@@ -2914,8 +2964,10 @@ public final class ChatVirtualizer {
                 patchStats: patchStats,
                 isExpanded: itemExpanded,
                 inputLines: inputLines,
+                inputLineJoins: inputLineJoins,
                 diffLines: diffLines,
                 outputLines: outputLines,
+                outputLineJoins: outputLineJoins,
                 hasOutput: hasDetails,
                 hiddenLineCount: hiddenLineCount,
                 isOverflowExpanded: isOverflowExpanded && (hiddenLineCount == 0 && (inputLines.count > Self.collapsedToolInputMaxLines || diffLines.count > Self.collapsedToolDiffMaxLines || outputLines.count > Self.collapsedToolOutputMaxLines))
@@ -3114,7 +3166,7 @@ public final class ChatVirtualizer {
                     if let cmd = command, !cmd.isEmpty { return "/\(cmd)" }
                     return files.joined(separator: " ")
                 }()
-                let fullWrapped = atlas.wrapLines(
+                let fullWrapped = atlas.wrapLinesDetailed(
                     text: displaySource,
                     role: .medium,
                     sizePt: Self.userFontSizePt,
@@ -3122,18 +3174,20 @@ public final class ChatVirtualizer {
                     maxLines: Self.maxProseLines,
                     ellipsisOnTruncate: true
                 )
-                let allLines = fullWrapped.isEmpty ? [displaySource] : fullWrapped
-                let canCollapse = allLines.count > Self.collapsedUserMaxLines
+                let allDetailed = fullWrapped.isEmpty ? [WrappedPlainLine(text: displaySource, trailingJoin: .newline)] : fullWrapped
+                let canCollapse = allDetailed.count > Self.collapsedUserMaxLines
                 let isExpanded = canCollapse && overflowExpanded
-                let lines: [String]
+                let visibleDetailed: [WrappedPlainLine]
                 let hiddenLineCount: Int
                 if canCollapse && !isExpanded {
-                    lines = Array(allLines.prefix(Self.collapsedUserMaxLines))
-                    hiddenLineCount = allLines.count - lines.count
+                    visibleDetailed = Array(allDetailed.prefix(Self.collapsedUserMaxLines))
+                    hiddenLineCount = allDetailed.count - visibleDetailed.count
                 } else {
-                    lines = allLines
+                    visibleDetailed = allDetailed
                     hiddenLineCount = 0
                 }
+                let lines = visibleDetailed.map(\.text)
+                let lineJoins = visibleDetailed.map(\.trailingJoin)
                 var maxLineW: Float = canCollapse ? 148 : 24
                 for l in lines {
                     let lw = Float(atlas.measureWidth(text: l, role: .medium, sizePt: Self.userFontSizePt))
@@ -3150,6 +3204,7 @@ public final class ChatVirtualizer {
                     id: entryId,
                     kind: .user(
                         lines: lines,
+                        lineJoins: lineJoins,
                         maxLineWidthPt: maxLineW,
                         fromAgent: fromAgent,
                         command: command,
@@ -3164,7 +3219,7 @@ public final class ChatVirtualizer {
             }
 
         case .notice(let clean, let isError):
-            let wrapped = atlas.wrapLines(
+            let wrapped = atlas.wrapLinesDetailed(
                 text: clean,
                 role: .medium,
                 sizePt: Self.noticeFontSizePt,
@@ -3172,14 +3227,16 @@ public final class ChatVirtualizer {
                 maxLines: Self.maxProseLines,
                 ellipsisOnTruncate: true
             )
-            let noticeLines = wrapped.isEmpty ? [clean] : wrapped
+            let detailed = wrapped.isEmpty ? [WrappedPlainLine(text: clean, trailingJoin: .newline)] : wrapped
+            let noticeLines = detailed.map(\.text)
+            let noticeJoins = detailed.map(\.trailingJoin)
             let linesH = Float(max(1, noticeLines.count)) * 16.0
             let h = linesH + 14
             fixedH += 14 + 8
             wrappingH += linesH
             appendRelative(
                 id: entryId,
-                kind: .notice(lines: noticeLines, isError: isError),
+                kind: .notice(lines: noticeLines, lineJoins: noticeJoins, isError: isError),
                 height: h,
                 bottomSpacing: 8
             )
@@ -3263,7 +3320,7 @@ public final class ChatVirtualizer {
             switch item {
             case .heading(let lvl, let plainText):
                 let sz = Self.headingFontSizePt(level: lvl)
-                let lines = atlas.wrapLines(
+                let detailed = atlas.wrapLinesDetailed(
                     text: plainText,
                     role: .semibold,
                     sizePt: sz,
@@ -3271,7 +3328,9 @@ public final class ChatVirtualizer {
                     maxLines: Self.maxProseLines,
                     ellipsisOnTruncate: true
                 )
-                guard !lines.isEmpty else { continue }
+                guard !detailed.isEmpty else { continue }
+                let lines = detailed.map(\.text)
+                let joins = detailed.map(\.trailingJoin)
                 if !out.isEmpty {
                     cursorY += 12.0
                     fixedH += 12.0
@@ -3282,7 +3341,7 @@ public final class ChatVirtualizer {
                 out.append(MeasuredBlock(
                     id: bid,
                     entryId: entryId,
-                    kind: .heading(level: lvl, lines: lines),
+                    kind: .heading(level: lvl, lines: lines, lineJoins: joins),
                     yOffset: cursorY,
                     height: h,
                     bottomSpacing: spacing
@@ -3471,7 +3530,7 @@ public final class ChatVirtualizer {
                 out.append(MeasuredBlock(
                     id: bid,
                     entryId: entryId,
-                    kind: .notice(lines: [truncated], isError: false),
+                    kind: .notice(lines: [truncated], lineJoins: [.newline], isError: false),
                     yOffset: cursorY,
                     height: h,
                     bottomSpacing: spacing

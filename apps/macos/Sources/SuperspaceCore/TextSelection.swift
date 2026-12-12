@@ -13,6 +13,40 @@ public struct SelectableLineKey: Hashable, Equatable {
     }
 }
 
+/// Exact per-segment visual geometry for a rich inline Markdown line so hit-testing,
+/// selection highlight rects, and `⌘F` match rects align pixel-accurately over mixed
+/// bold/italic/mono runs and padded inline code / local file chips.
+public struct SelectableTextSegment: Equatable, Sendable {
+    public let text: String
+    public let utf16Start: Int
+    public let utf16Length: Int
+    public let xOffsetPt: CGFloat
+    public let widthPt: CGFloat
+    public let textLeadingPadPt: CGFloat
+    public let role: FontRole
+    public let sizePt: CGFloat
+
+    public init(
+        text: String,
+        utf16Start: Int,
+        utf16Length: Int,
+        xOffsetPt: CGFloat,
+        widthPt: CGFloat,
+        textLeadingPadPt: CGFloat,
+        role: FontRole,
+        sizePt: CGFloat
+    ) {
+        self.text = text
+        self.utf16Start = utf16Start
+        self.utf16Length = utf16Length
+        self.xOffsetPt = xOffsetPt
+        self.widthPt = widthPt
+        self.textLeadingPadPt = textLeadingPadPt
+        self.role = role
+        self.sizePt = sizePt
+    }
+}
+
 public struct SelectableLine {
     public let id: Int
     public let surface: String
@@ -22,8 +56,21 @@ public struct SelectableLine {
     public let rectPt: CGRect
     public let role: FontRole
     public let sizePt: CGFloat
+    public let trailingJoin: LineJoinSeparator
+    public let segments: [SelectableTextSegment]
 
-    public init(id: Int, surface: String, blockId: String, lineOrdinal: Int, text: String, rectPt: CGRect, role: FontRole, sizePt: CGFloat) {
+    public init(
+        id: Int,
+        surface: String,
+        blockId: String,
+        lineOrdinal: Int,
+        text: String,
+        rectPt: CGRect,
+        role: FontRole,
+        sizePt: CGFloat,
+        trailingJoin: LineJoinSeparator = .newline,
+        segments: [SelectableTextSegment] = []
+    ) {
         self.id = id
         self.surface = surface
         self.blockId = blockId
@@ -32,10 +79,71 @@ public struct SelectableLine {
         self.rectPt = rectPt
         self.role = role
         self.sizePt = sizePt
+        self.trailingJoin = trailingJoin
+        self.segments = segments
     }
 
     public var key: SelectableLineKey {
         SelectableLineKey(surface: surface, blockId: blockId, lineOrdinal: lineOrdinal)
+    }
+
+    /// Bidirectional segment-aware hit-testing: maps a line-local X coordinate to a UTF-16 offset
+    /// in `text`, respecting mixed font roles and inline code / local file chip padding.
+    public func characterIndex(atLocalXPt localX: CGFloat, atlas: CoreTextAtlas) -> Int {
+        guard !segments.isEmpty else {
+            return atlas.characterIndex(in: text, atXPt: localX, role: role, sizePt: sizePt)
+        }
+        let totalUTF16 = (text as NSString).length
+        if localX <= segments[0].xOffsetPt { return 0 }
+        for seg in segments {
+            let segEndX = seg.xOffsetPt + seg.widthPt
+            if localX <= segEndX {
+                let innerX = localX - (seg.xOffsetPt + seg.textLeadingPadPt)
+                if innerX <= 0 {
+                    return max(0, min(totalUTF16, seg.utf16Start))
+                }
+                let localOff = atlas.characterIndex(in: seg.text, atXPt: innerX, role: seg.role, sizePt: seg.sizePt)
+                return max(0, min(totalUTF16, seg.utf16Start + localOff))
+            }
+        }
+        return totalUTF16
+    }
+
+    /// Bidirectional segment-aware range projection: maps a UTF-16 slice `[lo, hi)` in `text` to
+    /// its exact horizontal bounds relative to `rectPt.minX`, matching drawn glyph & chip geometry.
+    public func xSpan(forUTF16Start lo: Int, end hi: Int, atlas: CoreTextAtlas) -> (x0: CGFloat, x1: CGFloat)? {
+        guard hi > lo else { return nil }
+        guard !segments.isEmpty else {
+            let x0 = atlas.xOffset(in: text, atUTF16Index: lo, role: role, sizePt: sizePt)
+            let x1 = atlas.xOffset(in: text, atUTF16Index: hi, role: role, sizePt: sizePt)
+            return (x0, max(x0 + 1, x1))
+        }
+        var minX: CGFloat = .greatestFiniteMagnitude
+        var maxX: CGFloat = -.greatestFiniteMagnitude
+        for seg in segments {
+            let segStart = seg.utf16Start
+            let segEnd = segStart + seg.utf16Length
+            guard segEnd > lo && segStart < hi else { continue }
+            let subLo = max(0, lo - segStart)
+            let subHi = min(seg.utf16Length, hi - segStart)
+            guard subHi > subLo else { continue }
+
+            let sx0: CGFloat = (subLo == 0)
+                ? seg.xOffsetPt
+                : (seg.xOffsetPt + seg.textLeadingPadPt + atlas.xOffset(in: seg.text, atUTF16Index: subLo, role: seg.role, sizePt: seg.sizePt))
+            let sx1: CGFloat = (subHi == seg.utf16Length)
+                ? (seg.xOffsetPt + seg.widthPt)
+                : (seg.xOffsetPt + seg.textLeadingPadPt + atlas.xOffset(in: seg.text, atUTF16Index: subHi, role: seg.role, sizePt: seg.sizePt))
+
+            if sx0 < minX { minX = sx0 }
+            if sx1 > maxX { maxX = sx1 }
+        }
+        guard minX < .greatestFiniteMagnitude, maxX > -.greatestFiniteMagnitude else {
+            let x0 = atlas.xOffset(in: text, atUTF16Index: lo, role: role, sizePt: sizePt)
+            let x1 = atlas.xOffset(in: text, atUTF16Index: hi, role: role, sizePt: sizePt)
+            return (x0, max(x0 + 1, x1))
+        }
+        return (minX, max(minX + 1, maxX))
     }
 }
 
@@ -154,7 +262,9 @@ public final class NativeTextSelectionController {
         text: String,
         rectPt: CGRect,
         role: FontRole,
-        sizePt: CGFloat
+        sizePt: CGFloat,
+        trailingJoin: LineJoinSeparator = .newline,
+        segments: [SelectableTextSegment] = []
     ) -> Int {
         let index = lines.count
         let resolvedOrdinal: Int
@@ -174,7 +284,9 @@ public final class NativeTextSelectionController {
             text: text,
             rectPt: rectPt,
             role: role,
-            sizePt: sizePt
+            sizePt: sizePt,
+            trailingJoin: trailingJoin,
+            segments: segments
         )
         lines.append(line)
         keyToLineIndex[line.key] = index
@@ -196,7 +308,7 @@ public final class NativeTextSelectionController {
 
         let line = lines[lineIdx]
         let localX = pt.x - line.rectPt.minX
-        let offset = atlas.characterIndex(in: line.text, atXPt: localX, role: line.role, sizePt: line.sizePt)
+        let offset = line.characterIndex(atLocalXPt: localX, atlas: atlas)
         activeSurface = line.surface
         if line.surface == "chat", let virt = chatVirtualizer {
             selectionSessionId = virt.currentSessionId
@@ -308,7 +420,30 @@ public final class NativeTextSelectionController {
         return true
     }
 
-    /// Concatenates selected text slices across lines/blocks separated by `\n`.
+    /// Canonical joiner shared by both visible (`selectedText`) and virtualized (`extractSelectedText`)
+    /// copy paths: preserves hard newlines at block boundaries and explicit line breaks while joining
+    /// soft-wrapped lines inside the same block using their layout-captured separator (`" "` or `""`).
+    public static func joinSelectedSlices(
+        _ slices: [(text: String, blockId: String, trailingJoin: LineJoinSeparator)]
+    ) -> String {
+        guard !slices.isEmpty else { return "" }
+        if slices.count == 1 { return slices[0].text }
+        var out = ""
+        out.reserveCapacity(slices.reduce(0) { $0 + $1.text.count + 1 })
+        for i in 0..<slices.count {
+            out.append(slices[i].text)
+            if i + 1 < slices.count {
+                if slices[i].blockId == slices[i + 1].blockId {
+                    out.append(slices[i].trailingJoin.separatorString)
+                } else {
+                    out.append("\n")
+                }
+            }
+        }
+        return out
+    }
+
+    /// Concatenates selected text slices across lines/blocks preserving soft-wrap vs. hard-newline semantics.
     /// When selecting in `"chat"` and either endpoint has scrolled off-screen, resolves the full
     /// spanned range directly against `chatVirtualizer` (returning `""` if invalidated by session
     /// switch, reflow, collapse, or live-tail commit).
@@ -324,8 +459,8 @@ public final class NativeTextSelectionController {
         guard let (startLine, startOff, endLine, endOff) = resolvedOrderedSelection(forSurface: a.surface), !lines.isEmpty else { return "" }
         guard startLine <= endLine else { return "" }
 
-        var parts: [String] = []
-        parts.reserveCapacity(endLine - startLine + 1)
+        var slices: [(text: String, blockId: String, trailingJoin: LineJoinSeparator)] = []
+        slices.reserveCapacity(endLine - startLine + 1)
 
         for i in startLine...endLine {
             let line = lines[i]
@@ -335,10 +470,11 @@ public final class NativeTextSelectionController {
             let lo = (i == startLine) ? max(0, min(len, startOff)) : 0
             let hi = (i == endLine) ? max(0, min(len, endOff)) : len
             if hi >= lo {
-                parts.append(nsText.substring(with: NSRange(location: lo, length: hi - lo)))
+                let slice = nsText.substring(with: NSRange(location: lo, length: hi - lo))
+                slices.append((text: slice, blockId: line.blockId, trailingJoin: line.trailingJoin))
             }
         }
-        return parts.joined(separator: "\n")
+        return Self.joinSelectedSlices(slices)
     }
 
     /// Returns exact highlight rects in points for Metal to draw behind selected text.
@@ -368,13 +504,11 @@ public final class NativeTextSelectionController {
             let lo = (i == startLine) ? max(0, min(len, startOff)) : 0
             let hi = (i == endLine) ? max(0, min(len, endOff)) : len
 
-            if hi > lo {
-                let x0 = atlas.xOffset(in: line.text, atUTF16Index: lo, role: line.role, sizePt: line.sizePt)
-                let x1 = atlas.xOffset(in: line.text, atUTF16Index: hi, role: line.role, sizePt: line.sizePt)
+            if hi > lo, let span = line.xSpan(forUTF16Start: lo, end: hi, atlas: atlas) {
                 rects.append(CGRect(
-                    x: line.rectPt.minX + x0,
+                    x: line.rectPt.minX + span.x0,
                     y: line.rectPt.minY,
-                    width: max(1, x1 - x0),
+                    width: max(1, span.x1 - span.x0),
                     height: line.rectPt.height
                 ))
             } else if i > startLine && i < endLine && len == 0 {
@@ -409,20 +543,20 @@ public final class NativeTextSelectionController {
                 let found = nsText.range(of: searchQuery, options: [.caseInsensitive], range: searchRange)
                 if found.location == NSNotFound || found.length == 0 { break }
 
-                let x0 = atlas.xOffset(in: line.text, atUTF16Index: found.location, role: line.role, sizePt: line.sizePt)
-                let x1 = atlas.xOffset(in: line.text, atUTF16Index: found.location + found.length, role: line.role, sizePt: line.sizePt)
-                let matchRect = CGRect(
-                    x: line.rectPt.minX + x0,
-                    y: line.rectPt.minY,
-                    width: max(1, x1 - x0),
-                    height: line.rectPt.height
-                )
-                searchMatches.append(SearchMatch(
-                    lineIndex: idx,
-                    utf16Start: found.location,
-                    utf16Length: found.length,
-                    rectPt: matchRect
-                ))
+                if let span = line.xSpan(forUTF16Start: found.location, end: found.location + found.length, atlas: atlas) {
+                    let matchRect = CGRect(
+                        x: line.rectPt.minX + span.x0,
+                        y: line.rectPt.minY,
+                        width: max(1, span.x1 - span.x0),
+                        height: line.rectPt.height
+                    )
+                    searchMatches.append(SearchMatch(
+                        lineIndex: idx,
+                        utf16Start: found.location,
+                        utf16Length: found.length,
+                        rectPt: matchRect
+                    ))
+                }
 
                 let nextLoc = found.location + found.length
                 if nextLoc >= textLen { break }
@@ -726,12 +860,7 @@ public final class NativeTextSelectionController {
             lastIdx = idx
 
             if line.rectPt.contains(pt) {
-                let offset = atlas.characterIndex(
-                    in: line.text,
-                    atXPt: pt.x - line.rectPt.minX,
-                    role: line.role,
-                    sizePt: line.sizePt
-                )
+                let offset = line.characterIndex(atLocalXPt: pt.x - line.rectPt.minX, atlas: atlas)
                 return SelectionAnchor(surface: line.surface, blockId: line.blockId, lineOrdinal: line.lineOrdinal, utf16Offset: offset)
             }
 
@@ -781,12 +910,7 @@ public final class NativeTextSelectionController {
         } else if pt.x >= line.rectPt.maxX {
             offset = utf16Len
         } else {
-            offset = atlas.characterIndex(
-                in: line.text,
-                atXPt: pt.x - line.rectPt.minX,
-                role: line.role,
-                sizePt: line.sizePt
-            )
+            offset = line.characterIndex(atLocalXPt: pt.x - line.rectPt.minX, atlas: atlas)
         }
         return SelectionAnchor(surface: line.surface, blockId: line.blockId, lineOrdinal: line.lineOrdinal, utf16Offset: offset)
     }
