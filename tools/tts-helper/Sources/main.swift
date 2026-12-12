@@ -44,8 +44,8 @@ actor TTSEngine {
     private let hfToken: String?
     private var pocketModel: SpeechGenerationModel?
     private var omniModel: SpeechGenerationModel?
-    private var jarvisRefPocket: MaterializedArray?
-    private var jarvisRefOmni: MaterializedArray?
+    private var customRefsPocket: [String: (audio: MaterializedArray, text: String)] = [:]
+    private var customRefsOmni: [String: (audio: MaterializedArray, text: String)] = [:]
     private var isWarming: Bool = true
     private var lastError: String?
     private var activeTask: Task<Void, Never>?
@@ -55,24 +55,45 @@ actor TTSEngine {
         self.hfToken = ProcessInfo.processInfo.environment["HF_TOKEN"]
     }
 
+    private func loadCustomRefs(sampleRate: Int) -> [String: (audio: MaterializedArray, text: String)] {
+        var result: [String: (audio: MaterializedArray, text: String)] = [:]
+        guard let entries = try? FileManager.default.contentsOfDirectory(at: voicesDir, includingPropertiesForKeys: nil) else {
+            return result
+        }
+        for url in entries where url.lastPathComponent.hasSuffix("-ref.wav") {
+            let name = String(url.lastPathComponent.dropLast("-ref.wav".count)).lowercased()
+            guard !name.isEmpty else { continue }
+            guard let (_, arr) = try? loadAudioArray(from: url, sampleRate: sampleRate) else { continue }
+            let txtURL = voicesDir.appendingPathComponent("\(name)-ref.txt")
+            let sidecar = (try? String(contentsOf: txtURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let transcript: String
+            if let sidecar, !sidecar.isEmpty {
+                transcript = sidecar
+            } else if name == "jarvis" {
+                transcript = jarvisReferenceTranscript
+            } else {
+                transcript = ""
+            }
+            result[name] = (audio: arr, text: transcript)
+            fputs("[tts-helper] Loaded custom voice '\(name)' (\(url.path))\n", stderr)
+        }
+        return result
+    }
+
     func warmUp() async {
         Memory.cacheLimit = 512 * 1024 * 1024
         do {
             fputs("[tts-helper] Loading \(pocketRepo)...\n", stderr)
             let model = try await TTS.loadModel(modelRepo: pocketRepo, hfToken: hfToken)
             self.pocketModel = model
-            let refURL = voicesDir.appendingPathComponent("jarvis-ref.wav")
-            if FileManager.default.fileExists(atPath: refURL.path) {
-                let (_, arr) = try loadAudioArray(from: refURL, sampleRate: model.sampleRate)
-                self.jarvisRefPocket = arr
-                fputs("[tts-helper] Loaded Jarvis reference clip (\(refURL.path))\n", stderr)
-            }
+            self.customRefsPocket = loadCustomRefs(sampleRate: model.sampleRate)
+            let warmRef = customRefsPocket["ari"] ?? customRefsPocket["jarvis"]
             // Tiny warmup pass compiles Metal shaders once so first real reply is sub-150ms
             let warmupStream = model.generateStream(
                 text: "Ready.",
-                voice: jarvisRefPocket == nil ? "alba" : nil,
-                refAudio: jarvisRefPocket,
-                refText: jarvisRefPocket != nil ? jarvisReferenceTranscript : nil,
+                voice: warmRef == nil ? "alba" : nil,
+                refAudio: warmRef?.audio,
+                refText: (warmRef?.text.isEmpty == false) ? warmRef?.text : nil,
                 language: nil,
                 generationParameters: model.defaultGenerationParameters,
                 streamingInterval: 0.32
@@ -80,7 +101,7 @@ actor TTSEngine {
             for try await _ in warmupStream {}
             self.isWarming = false
             self.lastError = nil
-            fputs("[tts-helper] Ready (Pocket-TTS warm, sampleRate=\(model.sampleRate))\n", stderr)
+            fputs("[tts-helper] Ready (Pocket-TTS warm, sampleRate=\(model.sampleRate), customVoices=\(customRefsPocket.keys.sorted()))\n", stderr)
         } catch {
             self.isWarming = false
             self.lastError = String(describing: error)
@@ -96,7 +117,7 @@ actor TTSEngine {
             sampleRate: pocketModel?.sampleRate ?? outputSampleRate,
             pocketLoaded: pocketModel != nil,
             omniVoiceLoaded: omniModel != nil,
-            hasJarvisRef: jarvisRefPocket != nil,
+            hasJarvisRef: customRefsPocket["jarvis"] != nil || customRefsPocket["ari"] != nil,
             lastError: lastError
         )
     }
@@ -105,10 +126,8 @@ actor TTSEngine {
         if let pocketModel { return pocketModel }
         let model = try await TTS.loadModel(modelRepo: pocketRepo, hfToken: hfToken)
         self.pocketModel = model
-        let refURL = voicesDir.appendingPathComponent("jarvis-ref.wav")
-        if jarvisRefPocket == nil, FileManager.default.fileExists(atPath: refURL.path) {
-            let (_, arr) = try loadAudioArray(from: refURL, sampleRate: model.sampleRate)
-            self.jarvisRefPocket = arr
+        if customRefsPocket.isEmpty {
+            self.customRefsPocket = loadCustomRefs(sampleRate: model.sampleRate)
         }
         return model
     }
@@ -118,10 +137,8 @@ actor TTSEngine {
         fputs("[tts-helper] Lazy-loading \(omniVoiceRepo) for Swedish...\n", stderr)
         let model = try await TTS.loadModel(modelRepo: omniVoiceRepo, hfToken: hfToken)
         self.omniModel = model
-        let refURL = voicesDir.appendingPathComponent("jarvis-ref.wav")
-        if jarvisRefOmni == nil, FileManager.default.fileExists(atPath: refURL.path) {
-            let (_, arr) = try loadAudioArray(from: refURL, sampleRate: model.sampleRate)
-            self.jarvisRefOmni = arr
+        if customRefsOmni.isEmpty {
+            self.customRefsOmni = loadCustomRefs(sampleRate: model.sampleRate)
         }
         fputs("[tts-helper] OmniVoice ready (sampleRate=\(model.sampleRate))\n", stderr)
         return model
@@ -150,8 +167,9 @@ actor TTSEngine {
             model = try await ensureOmniVoice()
             engineName = "omnivoice-sv"
             voiceArg = nil
-            refAudio = jarvisRefOmni
-            refText = jarvisRefOmni != nil ? jarvisReferenceTranscript : nil
+            let chosenRef = customRefsOmni[voiceChoice] ?? customRefsOmni["ari"] ?? customRefsOmni["jarvis"]
+            refAudio = chosenRef?.audio
+            refText = (chosenRef?.text.isEmpty == false) ? chosenRef?.text : nil
             langArg = "sv"
         } else {
             model = try await ensurePocket()
@@ -161,10 +179,10 @@ actor TTSEngine {
                 voiceArg = voiceChoice
                 refAudio = nil
                 refText = nil
-            } else if let jarvisRefPocket {
+            } else if let chosenRef = customRefsPocket[voiceChoice] ?? customRefsPocket["jarvis"] {
                 voiceArg = nil
-                refAudio = jarvisRefPocket
-                refText = jarvisReferenceTranscript
+                refAudio = chosenRef.audio
+                refText = chosenRef.text.isEmpty ? nil : chosenRef.text
             } else {
                 voiceArg = "marius"
                 refAudio = nil

@@ -29,12 +29,14 @@ public enum VoiceReplyMode: String, Codable, Equatable, Sendable {
 
 /// Voice persona synthesized by the Mac Studio Swift MLX TTS daemon.
 public enum VoiceReplyPersona: String, Codable, Equatable, Sendable {
+    case ari
     case jarvis
     case alba
     case marius
 
     public var displayName: String {
         switch self {
+        case .ari: return "Ari"
         case .jarvis: return "Jarvis"
         case .alba: return "Alba"
         case .marius: return "Marius"

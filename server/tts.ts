@@ -13,7 +13,7 @@ export const MAX_TTS_TEXT_CHARS = 2400;
 export const MAX_RAW_TTS_INPUT_CHARS = 65_536;
 const MAX_CONCURRENT_TTS = 2;
 const DEFAULT_SAMPLE_RATE = 24_000;
-const ALLOWED_VOICES = new Set(['jarvis', 'alba', 'marius', 'javert', 'jean']);
+const ALLOWED_VOICES = new Set(['ari', 'jarvis', 'alba', 'marius', 'javert', 'jean']);
 
 /**
  * Truncates text on Unicode code-point boundaries (never splitting a UTF-16 surrogate pair)

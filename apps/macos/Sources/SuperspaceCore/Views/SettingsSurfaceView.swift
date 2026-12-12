@@ -379,10 +379,10 @@ public enum SettingsSurfaceView {
                     appendHit(replyRects[2], action: .setVoiceReplyMode(.off))
                 }
 
-                // Voice persona chips (Jarvis · Alba · Marius)
+                // Voice persona chips (Ari · Jarvis · Alba · Marius)
                 let personaY = y + 172
                 var px = leftX
-                let personas: [VoiceReplyPersona] = [.jarvis, .alba, .marius]
+                let personas: [VoiceReplyPersona] = [.ari, .jarvis, .alba, .marius]
                 for p in personas {
                     let chipRect = UIPrimitives.drawQuietChip(
                         ctx: ctx,
@@ -399,7 +399,7 @@ public enum SettingsSurfaceView {
 
                 ctx.drawLine(
                     atlas.truncateSingleLine(
-                        text: "On-device ANE input · Studio MLX Jarvis voice-back · Zero cloud audio",
+                        text: "On-device ANE input · Studio MLX voice-back · Zero cloud audio",
                         role: .regular,
                         sizePt: 11.2,
                         maxWidthPt: CGFloat(contentW)

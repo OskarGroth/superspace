@@ -49,7 +49,8 @@ echo "[3/3] Built: $DIST_DIR/superspace-tts-helper"
 ls -lh "$DIST_DIR"
 
 if [[ "$INSTALL" -eq 1 ]]; then
-  mkdir -p "$INSTALL_DIR"
-  rsync -a --delete "$DIST_DIR/" "$INSTALL_DIR/"
-  echo "Installed to: $INSTALL_DIR"
+  mkdir -p "$INSTALL_DIR/Voices"
+  rsync -a --delete --exclude 'Voices/' "$DIST_DIR/" "$INSTALL_DIR/"
+  rsync -a "$DIST_DIR/Voices/" "$INSTALL_DIR/Voices/"
+  echo "Installed to: $INSTALL_DIR (custom Voices preserved)"
 fi
