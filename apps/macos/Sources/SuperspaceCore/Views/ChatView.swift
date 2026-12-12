@@ -1645,33 +1645,38 @@ public enum ChatView {
             }
         }
 
-        // Floating Apple Liquid Glass `↓ Latest` pill when scrolled up >140pt from bottom
+        // Floating Apple Liquid Glass `↓ Latest` pill when scrolled up >140pt from bottom.
+        // Emit on `.skyFront` (above `.base` chat glyphs and sampled through Pass 1 Dual-Kawase glass)
+        // so scrolled chat text blurs cleanly behind the pill instead of drawing over it!
         if effectiveScrollY > 140 && computedMaxScrollY > 20 && splitChatAlpha > 0.3 {
             let pillAlpha = splitChatAlpha * smoothstep(140, 200, effectiveScrollY)
             if pillAlpha > 0.02 {
+                let prevLayer = ctx.activeLayer
+                ctx.activeLayer = .skyFront
                 let latestLabel = "↓ Latest"
                 let labelW = Float(atlas.measureWidth(text: latestLabel, role: .medium, sizePt: 11.0))
                 let pillW = labelW + 22
                 let pillH: Float = 26
                 let pillX = cx + cw - 20 - pillW
                 let pillY = threadBottom - pillH - 10
-                let glassFill = mixColor(SIMD4<Float>(0.10, 0.11, 0.13, 0.62), SIMD4<Float>(0.97, 0.97, 0.98, 0.72), light)
-                let glassRim = mixColor(SIMD4<Float>(1.0, 1.0, 1.0, 0.16), SIMD4<Float>(0.07, 0.07, 0.08, 0.10), light)
+                let glassFill = mixColor(SIMD4<Float>(0.09, 0.10, 0.13, 0.76), SIMD4<Float>(0.97, 0.97, 0.99, 0.84), light)
+                let glassRim = mixColor(SIMD4<Float>(1.0, 1.0, 1.0, 0.18), SIMD4<Float>(0.07, 0.07, 0.08, 0.12), light)
                 ctx.addShadowRect(
                     x: pillX, y: pillY + 3, w: pillW, h: pillH,
                     radius: pillH * 0.5, spread: 12,
-                    opacity: pillAlpha * mixFloat(0.28, 0.12, light)
+                    opacity: pillAlpha * mixFloat(0.32, 0.14, light)
                 )
                 ctx.addSkyGlassRect(
                     x: pillX, y: pillY, w: pillW, h: pillH,
                     radius: pillH * 0.5, fill: glassFill, border: glassRim, borderWidth: 0.75,
-                    opacity: pillAlpha, glassStrength: 0.85
+                    opacity: pillAlpha, glassStrength: 0.92
                 )
                 ctx.drawLine(
                     latestLabel, x: pillX + 11, y: pillY + 6.5,
                     role: .medium, sizePt: 11.0,
                     color: pal.textPrimary, opacity: pillAlpha * 0.96
                 )
+                ctx.activeLayer = prevLayer
                 if splitChatAlpha > 0.5 {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(pillX), y: CGFloat(pillY), width: CGFloat(pillW), height: CGFloat(pillH)),
