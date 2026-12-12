@@ -61,6 +61,8 @@ interface GoalRow {
   last_progress_digest: string | null;
   stagnant_turns: number;
   pending_dispatch_cid: string | null;
+  pending_dispatch_prompt?: string | null;
+  allow_exited_resume?: number;
   revision: number;
   summary: string | null;
   pause_reason: string | null;
@@ -85,9 +87,17 @@ interface GoalAuditRow {
 export interface GoalRuntimeDeps {
   db: Db;
   /** Sends a host continuation or sanitized audit findings turn to a session, with final pre-write authority check. */
-  sendToSession: (sessionId: string, prompt: string, cid: string, assertBeforeWrite?: () => void) => Promise<void>;
+  sendToSession: (
+    sessionId: string,
+    prompt: string,
+    cid: string,
+    assertBeforeWrite?: () => void,
+    opts?: { allowResume?: boolean },
+  ) => Promise<void>;
   /** Optional delivery reconciliation check for crash recovery of `pending_dispatch_cid`. */
   deliveryState?: (sessionId: string, cid: string) => 'read' | 'unread' | 'lost' | 'unknown';
+  /** Optional check whether a stop request is currently pending/dispatched for `sessionId`. */
+  isStopPending?: (sessionId: string) => boolean;
   /** Interrupts an in-flight turn when Oskar clicks Stop. */
   interruptSession?: (sessionId: string, by?: string) => Promise<void>;
   /** Returns session metadata (backend, profile, cwd, reviewOf). */
@@ -98,8 +108,10 @@ export interface GoalRuntimeDeps {
   sessionLastTurn?: (sessionId: string) => { at?: number; reply?: string } | undefined;
   /** Returns whether the session currently needs Oskar (approval/question/error/limit). */
   sessionNeedsHuman: (live: LiveState | undefined) => boolean;
-  /** Returns whether the session still has unsettled parallel cohort workers. */
-  hasUnsettledWorkers: (sessionId: string) => boolean;
+  /** Returns whether the session still has unsettled parallel cohort workers or queued blocking mail. */
+  hasUnsettledWorkers: (sessionId: string, opts?: { allowExitedResume?: boolean }) => boolean;
+  /** Optional hook to reconcile abandoned unlaunched cohort slots when a parent is idle/exited. */
+  reconcileAbandonedCohorts?: (sessionId: string) => void;
   /** Returns deterministic working-tree + checklist progress fingerprint for a session. */
   progressFingerprint: (sessionId: string, checklist?: ChecklistItem[]) => Promise<string>;
   /** Returns latest checklist for a session. */
@@ -180,10 +192,19 @@ export class GoalEngine {
   private readonly now: () => number;
   /** Per-session lock preventing concurrent idle ticks from double-dispatching. */
   private readonly ticking = new Set<string>();
+  /** Follow-up idle ticks queued while a session's `ticking` lock was held. */
+  private readonly pendingRetick = new Set<string>();
 
   constructor(deps: GoalRuntimeDeps) {
     this.deps = deps;
     this.now = deps.now ?? (() => Date.now());
+  }
+
+  private releaseTicking(sessionId: string): void {
+    this.ticking.delete(sessionId);
+    if (this.pendingRetick.delete(sessionId)) {
+      setImmediate(() => void this.onSessionIdle(sessionId).catch(() => {}));
+    }
   }
 
   private tx<T>(fn: () => T): T {
@@ -270,6 +291,25 @@ export class GoalEngine {
     return this.hydrate(row);
   }
 
+  /** Returns true if an active Goal for `sessionId` carries an explicit human resume permission for an exited builder. */
+  hasPendingExitedResume(sessionId: string): boolean {
+    const row = this.deps.db.sql
+      .prepare("SELECT allow_exited_resume FROM goals WHERE session_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1")
+      .get(sessionId) as { allow_exited_resume?: number } | undefined;
+    return Number(row?.allow_exited_resume ?? 0) === 1;
+  }
+
+  /** Invalidates any deferred exited-resume permission when a session is explicitly stopped. */
+  onSessionStopped(sessionId: string): void {
+    try {
+      this.deps.db.sql
+        .prepare('UPDATE goals SET allow_exited_resume = 0 WHERE session_id = ? AND allow_exited_resume = 1')
+        .run(sessionId);
+    } catch {
+      // Non-fatal; Messaging stop settlement also clears this atomically inside SQLite.
+    }
+  }
+
   listGoals(): GoalRecord[] {
     const rows = this.deps.db.sql.prepare('SELECT * FROM goals ORDER BY updated_at DESC LIMIT 50').all() as unknown as GoalRow[];
     return rows.map((r) => this.hydrate(r)!);
@@ -311,91 +351,162 @@ export class GoalEngine {
       .update(JSON.stringify({ sessionId, objective, verification, constraints, maxTurns, maxWallMs, verifyBackend: verifyBackend ?? null, verifyProfile: verifyProfile ?? null }))
       .digest('hex');
 
-    const created = this.tx(() => {
-      if (cleanClientId) {
-        const prev = this.deps.db.sql.prepare('SELECT sig, goal_id FROM goal_requests WHERE client_id = ?').get(cleanClientId) as
-          | { sig: string; goal_id: string }
-          | undefined;
-        if (prev) {
-          if (prev.sig !== sig) throw new DriveError(409, 'That request id was already used for a different Goal.');
-          const existing = this.getGoal(prev.goal_id);
-          if (existing) return { goal: existing, isNew: false };
-        }
-      }
-
-      const open = this.deps.db.sql
-        .prepare("SELECT id FROM goals WHERE session_id = ? AND status IN ('active', 'verifying', 'paused', 'needs_human') LIMIT 1")
-        .get(sessionId) as { id?: string } | undefined;
-      if (open?.id) {
-        throw new DriveError(409, 'This thread already has an open Goal. Stop it before starting a new one.');
-      }
-
-      const id = randomUUID();
-      const ts = this.now();
-      const dispatchCid = `goal-${id.slice(0, 8)}-1`;
-      this.deps.db.sql
-        .prepare(
-          `INSERT INTO goals (
-             id, session_id, space_id, objective, verification, constraints, status,
-             max_turns, turns_used, max_wall_ms, verify_backend, verify_profile,
-             verify_rounds_used, max_verify_rounds, stagnant_turns, pending_dispatch_cid,
-             revision, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 1, ?, ?, ?, 0, ?, 0, ?, 1, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          sessionId,
-          spaceId || DEFAULT_SPACE_ID,
-          objective,
-          verification,
-          constraints,
-          maxTurns,
-          maxWallMs,
-          verifyBackend ?? null,
-          verifyProfile ?? null,
-          MAX_VERIFY_ROUNDS,
-          dispatchCid,
-          by,
-          ts,
-          ts,
-        );
-      if (cleanClientId) {
-        this.deps.db.sql
-          .prepare('INSERT INTO goal_requests (client_id, sig, goal_id, created_at) VALUES (?, ?, ?, ?)')
-          .run(cleanClientId, sig, id, ts);
-      }
-      return { goal: this.getGoal(id)!, isNew: true, dispatchCid };
-    });
-
-    if (!created.isNew) return created.goal;
-
-    oplog('goal-started', {
-      goalId: created.goal.id,
-      sessionId,
-      maxTurns,
-      ...(verifyBackend ? { verifyBackend } : {}),
-      by,
-    });
-    this.deps.onChange?.(sessionId);
-
-    // Kick off Turn 1 with the immutable Goal contract prompt (with pre-write readiness & authority guard).
-    const prompt = buildGoalContinuationPrompt(created.goal);
-    try {
-      await this.deps.sendToSession(sessionId, prompt, created.dispatchCid!, () =>
-        this.assertDispatchReady(created.goal.id, created.goal.revision),
-      );
-      this.deps.db.sql
-        .prepare('UPDATE goals SET pending_dispatch_cid = NULL WHERE id = ? AND pending_dispatch_cid = ?')
-        .run(created.goal.id, created.dispatchCid!);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.deps.db.sql
-        .prepare("UPDATE goals SET status = 'paused', pause_reason = ?, pending_dispatch_cid = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'active'")
-        .run(`Could not start Goal turn: ${msg.slice(0, 240)}`, this.now(), created.goal.id);
-      this.deps.onChange?.(sessionId);
-      throw err;
+    if (this.ticking.has(sessionId)) {
+      throw new DriveError(409, 'A Goal transition is already in progress for this thread; try again in a moment.');
     }
-    return this.getGoal(created.goal.id)!;
+    this.ticking.add(sessionId);
+    try {
+      const created = this.tx(() => {
+        if (cleanClientId) {
+          const prev = this.deps.db.sql.prepare('SELECT sig, goal_id FROM goal_requests WHERE client_id = ?').get(cleanClientId) as
+            | { sig: string; goal_id: string }
+            | undefined;
+          if (prev) {
+            if (prev.sig !== sig) throw new DriveError(409, 'That request id was already used for a different Goal.');
+            const existing = this.getGoal(prev.goal_id);
+            if (existing) return { goal: existing, isNew: false };
+          }
+        }
+
+        const open = this.deps.db.sql
+          .prepare("SELECT id FROM goals WHERE session_id = ? AND status IN ('active', 'verifying', 'paused', 'needs_human') LIMIT 1")
+          .get(sessionId) as { id?: string } | undefined;
+        if (open?.id) {
+          throw new DriveError(409, 'This thread already has an open Goal. Stop it before starting a new one.');
+        }
+
+        const id = randomUUID();
+        const ts = this.now();
+        // Reconcile any abandoned unlaunched cohort reservations before deciding whether to defer Turn 1.
+        this.deps.reconcileAbandonedCohorts?.(sessionId);
+        // Human-initiated Goal creation has explicit resume intent: notice-only mail must not stall Turn 1.
+        const deferInitialTurn = this.deps.hasUnsettledWorkers(sessionId, { allowExitedResume: true });
+        const dispatchCid = deferInitialTurn ? null : `goal-${id.slice(0, 8)}-1`;
+        this.deps.db.sql
+          .prepare(
+            `INSERT INTO goals (
+               id, session_id, space_id, objective, verification, constraints, status,
+               max_turns, turns_used, max_wall_ms, verify_backend, verify_profile,
+               verify_rounds_used, max_verify_rounds, stagnant_turns, pending_dispatch_cid,
+               allow_exited_resume, revision, created_by, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 1, ?, ?, ?)`,
+          )
+          .run(
+            id,
+            sessionId,
+            spaceId || DEFAULT_SPACE_ID,
+            objective,
+            verification,
+            constraints,
+            maxTurns,
+            deferInitialTurn ? 0 : 1,
+            maxWallMs,
+            verifyBackend ?? null,
+            verifyProfile ?? null,
+            MAX_VERIFY_ROUNDS,
+            dispatchCid,
+            1, // Human-initiated Goal creation explicitly authorizes Turn 1 resume (survives crash recovery; cleared on dispatch/stop/pause).
+            by,
+            ts,
+            ts,
+          );
+        if (cleanClientId) {
+          this.deps.db.sql
+            .prepare('INSERT INTO goal_requests (client_id, sig, goal_id, created_at) VALUES (?, ?, ?, ?)')
+            .run(cleanClientId, sig, id, ts);
+        }
+        return { goal: this.getGoal(id)!, isNew: true, dispatchCid };
+      });
+
+      if (!created.isNew) return created.goal;
+
+      oplog('goal-started', {
+        goalId: created.goal.id,
+        sessionId,
+        maxTurns,
+        ...(verifyBackend ? { verifyBackend } : {}),
+        by,
+      });
+      this.deps.onChange?.(sessionId);
+
+      // If parallel workers or queued parent mail are already active, stay cleanly active at turns_used = 0
+      // until they settle rather than burning Turn 1 and pausing on pre-write readiness checks.
+      if (!created.dispatchCid) {
+        return this.getGoal(created.goal.id)!;
+      }
+
+      // Kick off Turn 1 with the immutable Goal contract prompt (with pre-write readiness & authority guard).
+      const prompt = buildGoalContinuationPrompt(created.goal);
+      let preWriteRejected = false;
+      try {
+        await this.deps.sendToSession(
+          sessionId,
+          prompt,
+          created.dispatchCid,
+          () => {
+            try {
+              this.assertDispatchReady(created.goal.id, created.goal.revision, true);
+            } catch (err) {
+              preWriteRejected = true;
+              throw err;
+            }
+          },
+          { allowResume: true },
+        );
+        this.deps.db.sql
+          .prepare('UPDATE goals SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0 WHERE id = ? AND pending_dispatch_cid = ?')
+          .run(created.goal.id, created.dispatchCid);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const provenPreWrite = preWriteRejected || (err instanceof DriveError && err.beforeWrite === true);
+        const res = this.deps.db.sql
+          .prepare(
+            `UPDATE goals
+             SET status = 'paused', pause_reason = ?, turns_used = CASE WHEN ? THEN MAX(0, turns_used - 1) ELSE turns_used END,
+                 pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0, revision = revision + 1, updated_at = ?
+             WHERE id = ? AND status = 'active' AND revision = ? AND pending_dispatch_cid = ?`,
+          )
+          .run(
+            `Could not start Goal turn: ${msg.slice(0, 240)}`,
+            provenPreWrite ? 1 : 0,
+            this.now(),
+            created.goal.id,
+            created.goal.revision,
+            created.dispatchCid,
+          );
+        // If a concurrent human pause/resume/stop bumped revision BEFORE our pre-write check threw,
+        // atomically clear OUR reservation and refund the proven-undispatched turn once.
+        // Conversely, if the failure was an UNCERTAIN post-write error (!provenPreWrite), STILL clear OUR
+        // pending_dispatch_cid across revision changes WITHOUT refunding turns_used so retick cannot double-dispatch!
+        if (Number(res.changes) === 0) {
+          if (provenPreWrite) {
+            this.deps.db.sql
+              .prepare(
+                `UPDATE goals
+                 SET turns_used = MAX(0, turns_used - 1),
+                     pending_dispatch_cid = CASE WHEN pending_dispatch_cid = ? THEN NULL ELSE pending_dispatch_cid END,
+                     pending_dispatch_prompt = CASE WHEN pending_dispatch_cid = ? THEN NULL ELSE pending_dispatch_prompt END,
+                     updated_at = ?
+                 WHERE id = ? AND turns_used > 0 AND (pending_dispatch_cid IS NULL OR pending_dispatch_cid = ?)`,
+              )
+              .run(created.dispatchCid, created.dispatchCid, this.now(), created.goal.id, created.dispatchCid);
+          } else {
+            this.deps.db.sql
+              .prepare(
+                `UPDATE goals
+                 SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, updated_at = ?
+                 WHERE id = ? AND pending_dispatch_cid = ?`,
+              )
+              .run(this.now(), created.goal.id, created.dispatchCid);
+          }
+        }
+        this.deps.onChange?.(sessionId);
+        throw err;
+      }
+      return this.getGoal(created.goal.id)!;
+    } finally {
+      this.releaseTicking(sessionId);
+    }
   }
 
   pauseGoal(goalId: string, by: string, expectedRevision?: number, reason?: string): GoalRecord {
@@ -412,7 +523,9 @@ export class GoalEngine {
       this.deps.db.sql
         .prepare(
           `UPDATE goals
-           SET status = 'paused', pause_reason = ?, pending_dispatch_cid = NULL, revision = revision + 1, updated_at = ?
+           SET status = 'paused', pause_reason = ?,
+               pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
+               revision = revision + 1, updated_at = ?
            WHERE id = ?`,
         )
         .run(cap(reason, MAX_PAUSE_REASON_CHARS) || 'Paused by user', ts, goalId);
@@ -423,23 +536,36 @@ export class GoalEngine {
     return updated;
   }
 
-  /** Synchronous pre-write check re-validating authority, readiness, deadline, and quota immediately before socket write. */
-  private assertDispatchReady(goalId: string, expectedRevision: number): void {
-    const cur = this.getGoal(goalId);
-    if (!cur || cur.status !== 'active' || cur.revision !== expectedRevision) {
+  /** Synchronous pre-write check re-validating durable authority, readiness, deadline, and quota immediately before socket write. */
+  private assertDispatchReady(goalId: string, expectedRevision: number, expectedAllowResume = false): void {
+    const raw = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as GoalRow | undefined;
+    const cur = this.hydrate(raw);
+    if (!raw || !cur || cur.status !== 'active' || cur.revision !== expectedRevision) {
       throw new DriveError(409, 'Goal was paused, stopped, or updated before turn dispatch');
+    }
+    const allowExitedResume = Number(raw.allow_exited_resume ?? 0) === 1;
+    // If this dispatch was armed with `allowResume: true` and durable resume authority was revoked
+    // (e.g. by a stop on an unlogged dead runner whose cached phase still looked idle), refuse before ensureRunning!
+    if (expectedAllowResume && !allowExitedResume) {
+      throw new DriveError(409, 'Builder session resume authorization was revoked before turn dispatch');
     }
     if (this.now() - cur.createdAt >= cur.maxWallMs) {
       throw new DriveError(409, 'Goal time budget expired before turn dispatch');
+    }
+    if (this.deps.isStopPending?.(cur.sessionId)) {
+      throw new DriveError(409, 'Builder session has a pending stop request before turn dispatch');
     }
     const curLive = this.deps.sessionLive(cur.sessionId);
     if (curLive && (curLive.phase === 'working' || curLive.phase === 'starting')) {
       throw new DriveError(409, 'Builder session became busy before turn dispatch');
     }
+    if (!allowExitedResume && (!curLive || curLive.phase === 'exited')) {
+      throw new DriveError(409, 'Builder session exited before turn dispatch');
+    }
     if (this.deps.sessionNeedsHuman(curLive)) {
       throw new DriveError(409, 'Builder session needs user input before turn dispatch');
     }
-    if (this.deps.hasUnsettledWorkers(cur.sessionId)) {
+    if (this.deps.hasUnsettledWorkers(cur.sessionId, { allowExitedResume })) {
       throw new DriveError(409, 'Parallel workers are still running before turn dispatch');
     }
     const meta = this.deps.sessionMeta(cur.sessionId);
@@ -488,14 +614,32 @@ export class GoalEngine {
       }
 
       const nextVerifyRounds = rollbackInterruptedRound ? Math.max(0, Number(row.verify_rounds_used) - 1) : Number(row.verify_rounds_used);
+      // Reconcile any reserved pending_dispatch_cid BEFORE choosing resumed phase so an unconfirmed
+      // corrective audit turn reservation is never discarded or bypassed into re-verifying unchanged work!
+      let keepPendingCid: string | null = row.pending_dispatch_cid ?? null;
+      let keepPendingPrompt: string | null = row.pending_dispatch_prompt ?? null;
+      if (keepPendingCid) {
+        const deliv = this.deps.deliveryState?.(row.session_id, keepPendingCid) ?? 'unknown';
+        if (deliv === 'read') {
+          keepPendingCid = null;
+          keepPendingPrompt = null;
+        }
+      }
       // If builder already submitted completion evidence on its final turn (e.g. maxTurns: 1) and verification
-      // was paused/held before launching, resume into `verifying` rather than refusing on turn budget!
-      if (!resumeAsVerifying && row.verify_backend && row.summary && nextVerifyRounds < Number(row.max_verify_rounds) && Number(row.turns_used) >= Number(row.max_turns)) {
+      // was paused/held before launching — AND there is no unconfirmed pending corrective turn — resume into `verifying`.
+      if (
+        !resumeAsVerifying &&
+        !keepPendingCid &&
+        row.verify_backend &&
+        row.summary &&
+        nextVerifyRounds < Number(row.max_verify_rounds) &&
+        Number(row.turns_used) >= Number(row.max_turns)
+      ) {
         resumeAsVerifying = true;
       }
 
       if (!resumeAsVerifying) {
-        if (Number(row.turns_used) >= Number(row.max_turns) && !row.pending_dispatch_cid) {
+        if (Number(row.turns_used) >= Number(row.max_turns) && !keepPendingCid) {
           throw new DriveError(409, 'Goal reached its turn budget. Start a fresh Goal to continue.');
         }
         // Invalidate any older running audit rows before returning to active builder turns.
@@ -508,12 +652,18 @@ export class GoalEngine {
         .prepare(
           `UPDATE goals
            SET status = ?, pause_reason = NULL, stagnant_turns = 0,
-               pending_dispatch_cid = CASE WHEN ? = 'verifying' THEN NULL ELSE pending_dispatch_cid END,
+               pending_dispatch_cid = CASE WHEN ? = 'verifying' THEN NULL ELSE ? END,
+               pending_dispatch_prompt = CASE WHEN ? = 'verifying' THEN NULL ELSE ? END,
+               allow_exited_resume = CASE WHEN ? = 'active' THEN 1 ELSE 0 END,
                active_audit_session_id = ?, verify_rounds_used = ?, revision = revision + 1, updated_at = ?
            WHERE id = ?`,
         )
         .run(
           resumeAsVerifying ? 'verifying' : 'active',
+          resumeAsVerifying ? 'verifying' : 'active',
+          keepPendingCid,
+          resumeAsVerifying ? 'verifying' : 'active',
+          keepPendingPrompt,
           resumeAsVerifying ? 'verifying' : 'active',
           keepAuditId,
           nextVerifyRounds,
@@ -548,7 +698,8 @@ export class GoalEngine {
       this.deps.db.sql
         .prepare(
           `UPDATE goals
-           SET status = 'stopped', pause_reason = 'Stopped by user', pending_dispatch_cid = NULL,
+           SET status = 'stopped', pause_reason = 'Stopped by user',
+               pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
                active_audit_session_id = NULL, revision = revision + 1, updated_at = ?, completed_at = ?
            WHERE id = ?`,
         )
@@ -685,14 +836,45 @@ export class GoalEngine {
    * bounded continuation turn (after budget, quota, worker-cohort, and no-progress checks).
    */
   async onSessionIdle(sessionId: string): Promise<void> {
-    if (this.ticking.has(sessionId)) return;
+    if (this.ticking.has(sessionId)) {
+      this.pendingRetick.add(sessionId);
+      return;
+    }
     const goal = this.activeGoalForSession(sessionId);
     if (!goal) return;
 
+    // Evaluate deadline exhaustion BEFORE worker-readiness or phase gates so an expired Goal can never stay stuck!
+    const preNow = this.now();
+    if (preNow - goal.createdAt >= goal.maxWallMs) {
+      if (goal.status === 'active') {
+        this.markBudgetExhausted(goal, 'Goal reached its time budget.');
+        return;
+      }
+      if (goal.status === 'verifying' && !goal.activeAuditSessionId) {
+        this.tx(() => {
+          this.deps.db.sql
+            .prepare(
+              `UPDATE goals SET status = 'exhausted', pause_reason = 'Goal reached its time budget before blind audit.', revision = revision + 1, updated_at = ?, completed_at = ? WHERE id = ? AND status = 'verifying'`,
+            )
+            .run(preNow, preNow, goal.id);
+        });
+        oplog('goal-exhausted', { goalId: goal.id, sessionId, reason: 'time budget before blind audit' });
+        this.deps.onChange?.(sessionId);
+        return;
+      }
+    }
+
     const live = this.deps.sessionLive(sessionId);
+    // An exited builder with a completed checkpoint resuming into `verifying` does not need a live builder runner
+    // because verification spawns a separate read-only auditor session.
+    const allowExited =
+      this.hasPendingExitedResume(sessionId) || (goal.status === 'verifying' && !goal.activeAuditSessionId);
     if (live && live.phase === 'working') return;
+    if (!allowExited && (!live || live.phase === 'exited')) return;
+    if (this.deps.isStopPending?.(sessionId)) return;
     if (this.deps.sessionNeedsHuman(live)) return;
-    if (this.deps.hasUnsettledWorkers(sessionId)) return;
+    this.deps.reconcileAbandonedCohorts?.(sessionId);
+    if (this.deps.hasUnsettledWorkers(sessionId, { allowExitedResume: allowExited })) return;
 
     this.ticking.add(sessionId);
     try {
@@ -794,6 +976,16 @@ export class GoalEngine {
           }
           if (this.now() - cur.createdAt >= cur.maxWallMs) {
             throw new DriveError(409, 'Goal time budget expired before blind audit launch');
+          }
+          if (this.deps.isStopPending?.(cur.sessionId)) {
+            throw new DriveError(409, 'Builder session is stopping before blind audit launch');
+          }
+          const builderLive = this.deps.sessionLive(cur.sessionId);
+          if (!builderLive || (builderLive.phase !== 'idle' && builderLive.phase !== 'exited')) {
+            throw new DriveError(409, 'Builder session is not idle before blind audit launch');
+          }
+          if (this.deps.sessionNeedsHuman(builderLive)) {
+            throw new DriveError(409, 'Builder session needs user input before blind audit launch');
           }
           const curQ = this.deps.quotaStatus(cur.verifyBackend!, cur.verifyProfile);
           if (curQ === 'warning' || curQ === 'limited') {
@@ -912,20 +1104,26 @@ export class GoalEngine {
       // Crash recovery runs BEFORE turn-budget exhaustion so an already-reserved final turn (e.g. maxTurns: 1)
       // is reconciled and delivered rather than discarded.
       const pendingRow = this.deps.db.sql
-        .prepare('SELECT pending_dispatch_cid, revision, turns_used FROM goals WHERE id = ?')
-        .get(fresh.id) as { pending_dispatch_cid: string | null; revision: number; turns_used: number } | undefined;
+        .prepare('SELECT pending_dispatch_cid, pending_dispatch_prompt, revision, turns_used FROM goals WHERE id = ?')
+        .get(fresh.id) as
+        | { pending_dispatch_cid: string | null; pending_dispatch_prompt?: string | null; revision: number; turns_used: number }
+        | undefined;
       if (pendingRow?.pending_dispatch_cid) {
         const oldCid = pendingRow.pending_dispatch_cid;
         const delivery = this.deps.deliveryState?.(sessionId, oldCid) ?? 'unknown';
         if (delivery === 'unread') return; // Still queued in runner; wait for it to finish.
         if (delivery === 'read') {
           this.deps.db.sql
-            .prepare('UPDATE goals SET pending_dispatch_cid = NULL WHERE id = ? AND pending_dispatch_cid = ?')
+            .prepare('UPDATE goals SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0 WHERE id = ? AND pending_dispatch_cid = ?')
             .run(fresh.id, oldCid);
         } else {
-          // Lost or never reached runner: swap to a FRESH delivery CID (Driver.send ignores duplicate lost CIDs)
-          // without incrementing `turns_used` (the turn was already reserved).
-          const retryCid = `goal-rec-${fresh.id.slice(0, 8)}-${pendingRow.turns_used}-${randomUUID().slice(0, 6)}`;
+          // Only mint a fresh CID when delivery is CONFIRMED 'lost' (runner exited without reading oldCid).
+          // When delivery is 'unknown', PRESERVE oldCid so Driver.send deduplicates if the original write
+          // becomes visible during log catch-up (preventing double dispatch on maxTurns: 1)!
+          const retryCid =
+            delivery === 'lost'
+              ? `goal-rec-${fresh.id.slice(0, 8)}-${pendingRow.turns_used}-${randomUUID().slice(0, 6)}`
+              : oldCid;
           const expectedRev = this.tx(() => {
             const cur = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(fresh.id) as GoalRow | undefined;
             if (!cur || cur.status !== 'active' || cur.pending_dispatch_cid !== oldCid) return undefined;
@@ -938,19 +1136,69 @@ export class GoalEngine {
           if (expectedRev === undefined) return;
           const recoveredGoal = this.getGoal(fresh.id);
           if (!recoveredGoal || recoveredGoal.status !== 'active') return;
-          const prompt = buildGoalContinuationPrompt(recoveredGoal);
+          const prompt = pendingRow.pending_dispatch_prompt || buildGoalContinuationPrompt(recoveredGoal);
+          const allowExitedNow = this.hasPendingExitedResume(sessionId);
+          let preWriteRejected = false;
           try {
-            await this.deps.sendToSession(sessionId, prompt, retryCid, () => this.assertDispatchReady(fresh.id, expectedRev));
+            await this.deps.sendToSession(
+              sessionId,
+              prompt,
+              retryCid,
+              () => {
+                try {
+                  this.assertDispatchReady(fresh.id, expectedRev, allowExitedNow);
+                } catch (err) {
+                  preWriteRejected = true;
+                  throw err;
+                }
+              },
+              { allowResume: allowExitedNow },
+            );
             this.deps.db.sql
-              .prepare('UPDATE goals SET pending_dispatch_cid = NULL WHERE id = ? AND pending_dispatch_cid = ?')
+              .prepare('UPDATE goals SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0 WHERE id = ? AND pending_dispatch_cid = ?')
               .run(fresh.id, retryCid);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            this.deps.db.sql
+            const provenPreWrite = preWriteRejected || (err instanceof DriveError && err.beforeWrite === true);
+            const res = this.deps.db.sql
               .prepare(
-                `UPDATE goals SET status = 'paused', pause_reason = ?, pending_dispatch_cid = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'active' AND revision = ?`,
+                `UPDATE goals
+                 SET status = 'paused', pause_reason = ?,
+                     turns_used = CASE WHEN ? THEN MAX(0, turns_used - 1) ELSE turns_used END,
+                     pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
+                     revision = revision + 1, updated_at = ?
+                 WHERE id = ? AND status = 'active' AND revision = ? AND pending_dispatch_cid = ?`,
               )
-              .run(`Recovered Goal dispatch paused: ${msg.slice(0, 240)}`, this.now(), fresh.id, expectedRev);
+              .run(
+                `Recovered Goal dispatch paused: ${msg.slice(0, 240)}`,
+                provenPreWrite ? 1 : 0,
+                this.now(),
+                fresh.id,
+                expectedRev,
+                retryCid,
+              );
+            if (Number(res.changes) === 0) {
+              if (provenPreWrite) {
+                this.deps.db.sql
+                  .prepare(
+                    `UPDATE goals
+                     SET turns_used = MAX(0, turns_used - 1),
+                         pending_dispatch_cid = CASE WHEN pending_dispatch_cid = ? THEN NULL ELSE pending_dispatch_cid END,
+                         pending_dispatch_prompt = CASE WHEN pending_dispatch_cid = ? THEN NULL ELSE pending_dispatch_prompt END,
+                         updated_at = ?
+                     WHERE id = ? AND turns_used > 0 AND (pending_dispatch_cid IS NULL OR pending_dispatch_cid = ?)`,
+                  )
+                  .run(retryCid, retryCid, this.now(), fresh.id, retryCid);
+              } else {
+                this.deps.db.sql
+                  .prepare(
+                    `UPDATE goals
+                     SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, updated_at = ?
+                     WHERE id = ? AND pending_dispatch_cid = ?`,
+                  )
+                  .run(this.now(), fresh.id, retryCid);
+              }
+            }
             this.deps.onChange?.(sessionId);
           }
           return;
@@ -967,6 +1215,12 @@ export class GoalEngine {
         const row = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(fresh.id) as GoalRow | undefined;
         if (!row || row.status !== 'active' || row.pending_dispatch_cid) return undefined;
         if (Number(row.turns_used) >= Number(row.max_turns)) return undefined;
+        // Re-read durable exited-resume authorization AFTER awaiting progressFingerprint (stop may have cleared it!).
+        const allowResumeRow = Number(row.allow_exited_resume ?? 0) === 1;
+        const currentLive = this.deps.sessionLive(sessionId);
+        const phaseOk = currentLive?.phase === 'idle' || (allowResumeRow && currentLive?.phase === 'exited');
+        if (!currentLive || !phaseOk || this.deps.isStopPending?.(sessionId) || this.deps.sessionNeedsHuman(currentLive)) return undefined;
+        if (this.deps.hasUnsettledWorkers(sessionId, { allowExitedResume: allowResumeRow })) return undefined;
 
         const sameDigest = Boolean(fp && row.last_progress_digest && fp === row.last_progress_digest);
         const nextStagnant = sameDigest ? Number(row.stagnant_turns) + 1 : 0;
@@ -975,7 +1229,7 @@ export class GoalEngine {
             .prepare(
               `UPDATE goals
                SET status = 'paused', pause_reason = 'No file or checklist changes for 2 consecutive turns — review before continuing.',
-                   stagnant_turns = ?, last_progress_digest = ?, revision = revision + 1, updated_at = ?
+                   stagnant_turns = ?, last_progress_digest = ?, allow_exited_resume = 0, revision = revision + 1, updated_at = ?
                WHERE id = ?`,
             )
             .run(nextStagnant, fp || row.last_progress_digest, now, fresh.id);
@@ -992,7 +1246,13 @@ export class GoalEngine {
              WHERE id = ?`,
           )
           .run(nextTurn, nextStagnant, fp || row.last_progress_digest, cid, now, fresh.id);
-        return { pausedStagnant: false as const, goal: this.getGoal(fresh.id)!, cid, expectedRevision: Number(row.revision) + 1 };
+        return {
+          pausedStagnant: false as const,
+          goal: this.getGoal(fresh.id)!,
+          cid,
+          expectedRevision: Number(row.revision) + 1,
+          allowResume: allowResumeRow,
+        };
       });
 
       if (!reserved) return;
@@ -1004,25 +1264,71 @@ export class GoalEngine {
 
       this.deps.onChange?.(sessionId);
       const prompt = buildGoalContinuationPrompt(reserved.goal);
+      let preWriteRejected = false;
       try {
-        await this.deps.sendToSession(sessionId, prompt, reserved.cid, () =>
-          this.assertDispatchReady(fresh.id, reserved.expectedRevision),
+        await this.deps.sendToSession(
+          sessionId,
+          prompt,
+          reserved.cid,
+          () => {
+            try {
+              this.assertDispatchReady(fresh.id, reserved.expectedRevision, reserved.allowResume);
+            } catch (err) {
+              preWriteRejected = true;
+              throw err;
+            }
+          },
+          { allowResume: reserved.allowResume },
         );
         this.deps.db.sql
-          .prepare('UPDATE goals SET pending_dispatch_cid = NULL WHERE id = ? AND pending_dispatch_cid = ?')
+          .prepare('UPDATE goals SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0 WHERE id = ? AND pending_dispatch_cid = ?')
           .run(fresh.id, reserved.cid);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const provenPreWrite = preWriteRejected || (err instanceof DriveError && err.beforeWrite === true);
         // Only auto-pause if the Goal is still active at our reserved revision (never clobber Oskar's Pause/Stop).
-        this.deps.db.sql
+        // Only refund turns_used when provenPreWrite proves the socket write never occurred!
+        const res = this.deps.db.sql
           .prepare(
-            `UPDATE goals SET status = 'paused', pause_reason = ?, pending_dispatch_cid = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'active' AND revision = ?`,
+            `UPDATE goals
+             SET status = 'paused', pause_reason = ?, turns_used = CASE WHEN ? THEN MAX(0, turns_used - 1) ELSE turns_used END,
+                 pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0, revision = revision + 1, updated_at = ?
+             WHERE id = ? AND status = 'active' AND revision = ? AND pending_dispatch_cid = ?`,
           )
-          .run(`Could not dispatch next Goal turn: ${msg.slice(0, 240)}`, this.now(), fresh.id, reserved.expectedRevision);
+          .run(
+            `Could not dispatch next Goal turn: ${msg.slice(0, 240)}`,
+            provenPreWrite ? 1 : 0,
+            this.now(),
+            fresh.id,
+            reserved.expectedRevision,
+            reserved.cid,
+          );
+        if (Number(res.changes) === 0) {
+          if (provenPreWrite) {
+            this.deps.db.sql
+              .prepare(
+                `UPDATE goals
+                 SET turns_used = MAX(0, turns_used - 1),
+                     pending_dispatch_cid = CASE WHEN pending_dispatch_cid = ? THEN NULL ELSE pending_dispatch_cid END,
+                     pending_dispatch_prompt = CASE WHEN pending_dispatch_cid = ? THEN NULL ELSE pending_dispatch_prompt END,
+                     updated_at = ?
+                 WHERE id = ? AND turns_used > 0 AND (pending_dispatch_cid IS NULL OR pending_dispatch_cid = ?)`,
+              )
+              .run(reserved.cid, reserved.cid, this.now(), fresh.id, reserved.cid);
+          } else {
+            this.deps.db.sql
+              .prepare(
+                `UPDATE goals
+                 SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, updated_at = ?
+                 WHERE id = ? AND pending_dispatch_cid = ?`,
+              )
+              .run(this.now(), fresh.id, reserved.cid);
+          }
+        }
         this.deps.onChange?.(sessionId);
       }
     } finally {
-      this.ticking.delete(sessionId);
+      this.releaseTicking(sessionId);
     }
   }
 
@@ -1154,18 +1460,20 @@ export class GoalEngine {
       const nextTurn = Number(goalRow.turns_used) + 1;
       const cid = `goal-fix-${goalRow.id.slice(0, 8)}-${auditRow.round}-${randomUUID().slice(0, 6)}`;
       const expectedRevision = Number(goalRow.revision) + 1;
+      const retryPrompt = wrapGoalAuditFindings(auditRow.backend as BackendId, Number(auditRow.round), reply);
       this.deps.db.sql
         .prepare(
           `UPDATE goals
            SET status = 'active', active_audit_session_id = NULL, turns_used = ?,
-               pending_dispatch_cid = ?, pause_reason = NULL, revision = ?, updated_at = ?
+               summary = NULL, pending_dispatch_cid = ?, pending_dispatch_prompt = ?, pause_reason = NULL, revision = ?, updated_at = ?
            WHERE id = ?`,
         )
-        .run(nextTurn, cid, expectedRevision, ts, goalRow.id);
+        .run(nextTurn, cid, retryPrompt, expectedRevision, ts, goalRow.id);
       return {
         kind: 'retry' as const,
         goal: this.getGoal(goalRow.id)!,
         cid,
+        retryPrompt,
         expectedRevision,
         round: Number(auditRow.round),
         backend: auditRow.backend as BackendId,
@@ -1177,22 +1485,77 @@ export class GoalEngine {
     this.deps.onChange?.(outcome.goal.sessionId);
 
     if (outcome.kind === 'retry') {
-      const prompt = wrapGoalAuditFindings(outcome.backend, outcome.round, reply);
+      const targetSessionId = outcome.goal.sessionId;
+      // Serialize corrective audit dispatch with ordinary Goal ticks via `this.ticking` so an idle callback
+      // can never mistake this live reservation for a crash and overwrite it with a generic continuation.
+      if (this.ticking.has(targetSessionId)) {
+        // An in-flight tick owns `targetSessionId`; queue follow-up tick once it finishes (which uses `pending_dispatch_prompt`).
+        this.pendingRetick.add(targetSessionId);
+        return;
+      }
+      this.ticking.add(targetSessionId);
       try {
-        await this.deps.sendToSession(outcome.goal.sessionId, prompt, outcome.cid, () =>
-          this.assertDispatchReady(outcome.goal.id, outcome.expectedRevision),
-        );
-        this.deps.db.sql
-          .prepare('UPDATE goals SET pending_dispatch_cid = NULL WHERE id = ? AND pending_dispatch_cid = ?')
-          .run(outcome.goal.id, outcome.cid);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.deps.db.sql
-          .prepare(
-            `UPDATE goals SET status = 'needs_human', pause_reason = ?, pending_dispatch_cid = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'active' AND revision = ?`,
-          )
-          .run(`Could not deliver audit findings: ${msg.slice(0, 240)}`, this.now(), outcome.goal.id, outcome.expectedRevision);
-        this.deps.onChange?.(outcome.goal.sessionId);
+        const prompt = outcome.retryPrompt;
+        let preWriteRejected = false;
+        try {
+          await this.deps.sendToSession(
+            targetSessionId,
+            prompt,
+            outcome.cid,
+            () => {
+              try {
+                this.assertDispatchReady(outcome.goal.id, outcome.expectedRevision, false);
+              } catch (err) {
+                preWriteRejected = true;
+                throw err;
+              }
+            },
+            { allowResume: false },
+          );
+          this.deps.db.sql
+            .prepare('UPDATE goals SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0 WHERE id = ? AND pending_dispatch_cid = ?')
+            .run(outcome.goal.id, outcome.cid);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const provenPreWrite = preWriteRejected || (err instanceof DriveError && err.beforeWrite === true);
+          const res = this.deps.db.sql
+            .prepare(
+              `UPDATE goals SET status = 'needs_human', pause_reason = ?, turns_used = CASE WHEN ? THEN MAX(0, turns_used - 1) ELSE turns_used END, pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'active' AND revision = ? AND pending_dispatch_cid = ?`,
+            )
+            .run(
+              `Could not deliver audit findings: ${msg.slice(0, 240)}`,
+              provenPreWrite ? 1 : 0,
+              this.now(),
+              outcome.goal.id,
+              outcome.expectedRevision,
+              outcome.cid,
+            );
+          if (Number(res.changes) === 0) {
+            if (provenPreWrite) {
+              this.deps.db.sql
+                .prepare(
+                  `UPDATE goals
+                   SET turns_used = MAX(0, turns_used - 1),
+                       pending_dispatch_cid = CASE WHEN pending_dispatch_cid = ? THEN NULL ELSE pending_dispatch_cid END,
+                       pending_dispatch_prompt = CASE WHEN pending_dispatch_cid = ? THEN NULL ELSE pending_dispatch_prompt END,
+                       updated_at = ?
+                   WHERE id = ? AND turns_used > 0 AND (pending_dispatch_cid IS NULL OR pending_dispatch_cid = ?)`,
+                )
+                .run(outcome.cid, outcome.cid, this.now(), outcome.goal.id, outcome.cid);
+            } else {
+              this.deps.db.sql
+                .prepare(
+                  `UPDATE goals
+                   SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, updated_at = ?
+                   WHERE id = ? AND pending_dispatch_cid = ?`,
+                )
+                .run(this.now(), outcome.goal.id, outcome.cid);
+            }
+          }
+          this.deps.onChange?.(targetSessionId);
+        }
+      } finally {
+        this.releaseTicking(targetSessionId);
       }
     }
   }
@@ -1202,7 +1565,7 @@ export class GoalEngine {
     this.tx(() => {
       this.deps.db.sql
         .prepare(
-          `UPDATE goals SET status = 'exhausted', pause_reason = ?, pending_dispatch_cid = NULL, revision = revision + 1, updated_at = ?, completed_at = ? WHERE id = ? AND status = 'active'`,
+          `UPDATE goals SET status = 'exhausted', pause_reason = ?, pending_dispatch_cid = NULL, allow_exited_resume = 0, revision = revision + 1, updated_at = ?, completed_at = ? WHERE id = ? AND status = 'active'`,
         )
         .run(reason, ts, ts, goal.id);
     });

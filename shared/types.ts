@@ -22,6 +22,8 @@ export const SUPERSPACE_TOOLS = [
   'list_client_apps',
   'present_client_app',
   'submit_brief',
+  'list_backends',
+  'stop_session',
 ] as const;
 export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
 
@@ -222,6 +224,20 @@ export interface ModelOption {
   value: string;
   label: string;
   description?: string;
+}
+
+const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._:[\]-]{1,64}$/;
+
+/**
+ * Validates a model identifier against a safe charset for clean projection in host/agent outputs
+ * without hardcoding vendor model names (so current and future Claude/Codex/Gemini models work seamlessly).
+ */
+export function sanitizeModelId(raw: unknown, _backend?: BackendId): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return undefined;
+  if (trimmed.includes('..') || trimmed.includes('@') || trimmed.includes('\\') || trimmed.includes('/')) return undefined;
+  return SAFE_MODEL_ID_RE.test(trimmed) ? trimmed : undefined;
 }
 
 export interface BackendOption {

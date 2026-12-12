@@ -399,6 +399,81 @@ const DATA_MIGRATIONS: string[] = [
       PRIMARY KEY (session_id, input_client_id)
     );
   `,
+  `
+    ALTER TABLE agent_mail ADD COLUMN dedupe_key TEXT;
+    ALTER TABLE agent_seen ADD COLUMN brief_confirmed INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE mission_cohort_meta ADD COLUMN settled_notified INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE mission_cohorts ADD COLUMN attempt_key TEXT;
+    ALTER TABLE goals ADD COLUMN allow_exited_resume INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE goals ADD COLUMN pending_dispatch_prompt TEXT;
+
+    UPDATE agent_seen SET brief_confirmed = 1 WHERE turn_at IS NOT NULL;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS mission_cohorts_attempt_key_uq
+      ON mission_cohorts (cohort_id, attempt_key)
+      WHERE attempt_key IS NOT NULL;
+
+    INSERT OR IGNORE INTO mission_cohort_meta (cohort_id, parent_session, expected_count, failed_count, settled_notified, created_at)
+    SELECT cohort_id, parent_session, COUNT(*), 0, 1, MIN(created_at)
+    FROM mission_cohorts
+    GROUP BY cohort_id
+    HAVING COUNT(*) > 0
+      AND SUM(CASE WHEN settled = 0 THEN 1 ELSE 0 END) = 0;
+
+    UPDATE mission_cohort_meta
+    SET settled_notified = 1
+    WHERE (SELECT COUNT(*) FROM mission_cohorts c WHERE c.cohort_id = mission_cohort_meta.cohort_id) >= MAX(1, expected_count - failed_count)
+      AND (SELECT COUNT(*) FROM mission_cohorts c WHERE c.cohort_id = mission_cohort_meta.cohort_id) > 0
+      AND NOT EXISTS (SELECT 1 FROM mission_cohorts c WHERE c.cohort_id = mission_cohort_meta.cohort_id AND c.settled = 0);
+
+    UPDATE agent_mail
+    SET dedupe_key = 'cohort:' || (
+      SELECT c.cohort_id FROM mission_cohorts c
+      WHERE c.parent_session = agent_mail.to_session
+        AND instr(agent_mail.body, 'Cohort ' || c.cohort_id || ' settled (') > 0
+      ORDER BY length(c.cohort_id) DESC, c.created_at DESC
+      LIMIT 1
+    )
+    WHERE kind = 'notice' AND dedupe_key IS NULL
+      AND EXISTS (
+        SELECT 1 FROM mission_cohorts c
+        WHERE c.parent_session = agent_mail.to_session
+          AND instr(agent_mail.body, 'Cohort ' || c.cohort_id || ' settled (') > 0
+      );
+
+    CREATE TABLE IF NOT EXISTS mission_cohort_failures (
+      cohort_id TEXT NOT NULL,
+      attempt_key TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (cohort_id, attempt_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS mission_cohort_pending_ops (
+      op_key TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      cohort_id TEXT,
+      parent_session TEXT NOT NULL,
+      child_session TEXT,
+      attempt_key TEXT,
+      summary TEXT,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_stop_requests (
+      session_id TEXT PRIMARY KEY,
+      parent_session TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'preparing',
+      runner_pid INTEGER,
+      call_key TEXT,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_stopped_sessions (
+      session_id TEXT PRIMARY KEY,
+      stopped_at INTEGER NOT NULL
+    );
+  `,
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

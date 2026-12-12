@@ -26,7 +26,7 @@ import { claudeDir, slugOf } from './paths.ts';
 import { isAlive } from './registry.ts';
 import { stableNode } from './node.ts';
 import { RUNNER_PROTOCOL, type Launch, type LogLine, type RunnerInfo } from './runner.ts';
-import { NOT_READ, publicState, type StreamState } from './streamState.ts';
+import { NOT_READ, publicState, TOOL_DONE, type StreamState, type ToolCall } from './streamState.ts';
 import { createWorktree, rollbackWorktree, WorktreeError, type CreatedWorktree } from './worktrees.ts';
 import { captureBaselineIfEmpty, captureCheckpoint } from './checkpoints.ts';
 import { beginCheckoutActivity } from './checkoutLock.ts';
@@ -83,9 +83,12 @@ export const RETENTION_MS = (Number(process.env.SUPERSPACE_RETENTION_DAYS) || 30
 
 export class DriveError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** True ONLY when the driver proved the command failed before writing any bytes to the runner socket. */
+  beforeWrite?: boolean;
+  constructor(status: number, message: string, opts?: { beforeWrite?: boolean }) {
     super(message);
     this.status = status;
+    if (opts?.beforeWrite !== undefined) this.beforeWrite = opts.beforeWrite;
   }
 }
 
@@ -148,6 +151,8 @@ interface Driven {
   launching?: Promise<void>;
   /** Its runner is from an older Superspace: it can only be stopped, never driven. */
   outdated?: boolean;
+  /** False when live runner protocol metadata is unreadable/indeterminate or mismatched (fail-closed for tool dispatch). */
+  protocolVerified?: boolean;
   /** Requests being answered right now, so a double click sends one answer. */
   answering: Set<string>;
   /** Client message ids being sent right now, with the attempt in progress. */
@@ -159,6 +164,10 @@ interface Driven {
   configuring: number;
   /** Superspace tool calls already handed to listeners (see the 'tool-call' event). */
   toolsSeen: Set<string>;
+  /** Expired Superspace tool calls detected during log replay before reduction deleted them. */
+  expiredToolCalls?: ToolCall[];
+  /** Expired tool call IDs already emitted via 'tool-expired'. */
+  expiredToolsSeen?: Set<string>;
   /** Phase and error as last written to the host log; unset while catching up at attach. */
   noted?: { phase: string; error?: string };
   /** True once a baseline checkpoint has been checked/captured before Turn 1 dispatch. */
@@ -193,6 +202,10 @@ export interface StartRequest {
   reviewOf?: string;
   /** Optional synchronous guard called after auth/launch and immediately before writing the initial prompt. */
   assertBeforeWrite?: () => void;
+  /** Optional authority check on the child runner's launched permission mode before writing the initial prompt. */
+  assertTargetMode?: (mode: PermissionMode) => void;
+  /** Optional synchronous hook called right after session attach, before emitting sessions or sending prompt. */
+  onRegistered?: (id: string) => void;
 }
 
 export interface DriverOptions {
@@ -243,6 +256,8 @@ export function isProcessGroupAlive(pgid: number): boolean {
  */
 export class Driver extends EventEmitter {
   private sessions = new Map<string, Driven>();
+  /** Active stop operations per session (human OR agent) tracked immediately before dispatch until confirmed exit. */
+  private stopping = new Map<string, number>();
   private compactTimer?: NodeJS.Timeout;
   /** Starts in progress, by client id, with their request signature so conflicting reuse throws 409. */
   private starting = new Map<string, { sig: string; promise: Promise<string> }>();
@@ -456,8 +471,17 @@ export class Driver extends EventEmitter {
     this.scheduleEmit(d);
   }
 
-  /** Models an agent backend offers, as its most recent driven session reported them. */
-  models(backend: BackendId = 'claude'): ModelOption[] | undefined {
+  /** Models an agent backend offers, optionally scoped to a specific Claude profile (undefined = main). */
+  models(backend: BackendId = 'claude', profile?: string): ModelOption[] | undefined {
+    const normalizedProfile = profile === MAIN ? undefined : profile;
+    if (backend === 'claude' && arguments.length >= 2) {
+      return this.latest(
+        (d) =>
+          (d.meta.backend ?? 'claude') === 'claude' &&
+          (d.meta.profile ?? undefined) === normalizedProfile &&
+          !!d.state.models,
+      )?.state.models;
+    }
     return this.latest((d) => (d.meta.backend ?? 'claude') === backend && !!d.state.models)?.state.models;
   }
 
@@ -652,7 +676,21 @@ export class Driver extends EventEmitter {
       // The same id for a different request is a mistake, never a reason to send into another session.
       const was = this.meta(earlier)!;
       if (this.startSig(was) !== sig) throw new DriveError(409, 'That request id was already used for something else');
-      if (opts.prompt || opts.attachments?.length) await this.send(earlier, opts.prompt ?? '', opts.by, clientId, opts.attachments);
+      opts.onRegistered?.(earlier);
+      if (opts.prompt || opts.attachments?.length) {
+        const sendOpts: SendOptions = {
+          ...(opts.assertBeforeWrite ? { assertBeforeWrite: opts.assertBeforeWrite } : {}),
+          ...(opts.assertTargetMode ? { assertTargetMode: opts.assertTargetMode } : {}),
+        };
+        await this.send(
+          earlier,
+          opts.prompt ?? '',
+          opts.by,
+          clientId,
+          opts.attachments,
+          Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
+        );
+      }
       return earlier;
     }
     const pending = this.starting.get(clientId);
@@ -766,15 +804,20 @@ export class Driver extends EventEmitter {
         throw err;
       }
       await this.attach(meta);
+      opts.onRegistered?.(id);
       this.emit('sessions');
       if (opts.prompt || opts.attachments?.length) {
+        const sendOpts: SendOptions = {
+          ...(opts.assertBeforeWrite ? { assertBeforeWrite: opts.assertBeforeWrite } : {}),
+          ...(opts.assertTargetMode ? { assertTargetMode: opts.assertTargetMode } : {}),
+        };
         await this.send(
           id,
           opts.prompt ?? '',
           opts.by,
           opts.clientId,
           opts.attachments,
-          opts.assertBeforeWrite ? { assertBeforeWrite: opts.assertBeforeWrite } : undefined,
+          Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
         );
       }
       return id;
@@ -803,9 +846,8 @@ export class Driver extends EventEmitter {
       if (d.state.sent.has(clientId)) return;
       await this.deliver(d, content, by, clientId, opts);
       await this.untilLogged(d, () => d.state.sent.has(clientId));
-      // Not in the log means Claude never got it (e.g. its process had just ended): say so,
-      // so the client tries again. The id keeps the retry from sending it twice.
-      if (!d.state.sent.has(clientId)) throw new DriveError(503, 'The message did not reach the session. It will be retried.');
+      // Not in the log after socket write means delivery is uncertain: never classify as proven pre-write!
+      if (!d.state.sent.has(clientId)) throw new DriveError(503, 'The message did not reach the session. It will be retried.', { beforeWrite: false });
     })();
     d.sending.set(clientId, attempt);
     try {
@@ -893,7 +935,7 @@ export class Driver extends EventEmitter {
   private async deliverSerial(d: Driven, content: string | unknown[], by?: string, clientId?: string, opts?: SendOptions): Promise<void> {
     const release = beginCheckoutActivity(d.meta.cwd);
     if (!release) {
-      throw new DriveError(409, 'A git revert, commit, or worktree removal is in progress for this checkout. Try again in a moment.');
+      throw new DriveError(409, 'A git revert, commit, or worktree removal is in progress for this checkout. Try again in a moment.', { beforeWrite: true });
     }
     try {
       // Flush any just-completed turn checkpoint strictly BEFORE dispatching the next turn
@@ -913,14 +955,14 @@ export class Driver extends EventEmitter {
           s.pendingTurnCount > 0 ||
           d.pendingCheckpoints !== undefined
         ) {
-          throw new DriveError(409, 'Wait for the original session to finish its turn or open prompts before forwarding findings');
+          throw new DriveError(409, 'Wait for the original session to finish its turn or open prompts before forwarding findings', { beforeWrite: true });
         }
       }
 
       if (opts?.allowResume === false) {
         const up = await this.runnerUp(d);
         if (!up || d.state.phase === 'exited') {
-          throw new DriveError(409, 'The original session has ended — confirm "Resume & send" to wake it with these findings');
+          throw new DriveError(409, 'The original session has ended — confirm "Resume & send" to wake it with these findings', { beforeWrite: true });
         }
       }
 
@@ -951,42 +993,68 @@ export class Driver extends EventEmitter {
           }
         };
       };
-      if (opts?.allowResume === false) {
-        const desiredMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
-        const launchedMode = await this.launchedPermissionMode(d);
-        if (needsRunnerReplacement(d.meta.backend, launchedMode, desiredMode)) {
-          throw new DriveError(409, 'Permission mode changed across sandbox classes — confirm "Resume & send" to restart the runner.');
+      const tagPreWrite = (err: unknown): never => {
+        if (err instanceof DriveError) {
+          if (err.beforeWrite === undefined) err.beforeWrite = true;
+          throw err;
         }
-        const check = await revalidateBeforeWrite();
+        throw new DriveError(500, err instanceof Error ? err.message : String(err), { beforeWrite: true });
+      };
+      if (opts?.allowResume === false) {
+        let check: () => void;
         try {
-          await this.command(d, cmd, undefined, check);
+          const desiredMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
+          const launchedMode = await this.launchedPermissionMode(d);
+          if (needsRunnerReplacement(d.meta.backend, launchedMode, desiredMode)) {
+            throw new DriveError(409, 'Permission mode changed across sandbox classes — confirm "Resume & send" to restart the runner.', { beforeWrite: true });
+          }
+          check = await revalidateBeforeWrite();
+        } catch (err) {
+          tagPreWrite(err);
+        }
+        try {
+          await this.command(d, cmd, undefined, check!);
         } catch (err) {
           if (err instanceof DriveError && err.status === 409) {
-            throw new DriveError(409, 'The original session has ended — confirm "Resume & send" to wake it with these findings');
+            throw new DriveError(409, 'The original session has ended — confirm "Resume & send" to wake it with these findings', { beforeWrite: err.beforeWrite });
           }
           throw err;
         }
       } else {
-        // Inside serializeSessionOp, other entries in `d.sending` are queued behind us (not active on
-        // the runner), so ignore queued sends when checking whether the runner itself is idle to swap.
-        await this.replaceRunnerIfStale(d, true);
-        if (await this.runnerUp(d)) {
-          const desiredMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
-          const launchedMode = await this.launchedPermissionMode(d);
-          if (needsRunnerReplacement(d.meta.backend, launchedMode, desiredMode)) {
-            throw new DriveError(409, 'Wait for the current turn to finish so the new sandbox profile can apply before sending the next turn.');
-          }
-        }
-        await this.ensureRunning(d);
-        let check = await revalidateBeforeWrite();
+        let check: () => void;
         try {
-          await this.command(d, cmd, undefined, check);
-        } catch (err) {
-          if (!(err instanceof DriveError && err.status === 409)) throw err;
-          // The runner went away between the check and the write: start it again once.
+          // Inside serializeSessionOp, other entries in `d.sending` are queued behind us (not active on
+          // the runner), so ignore queued sends when checking whether the runner itself is idle to swap.
+          await this.replaceRunnerIfStale(d, true);
+          if (await this.runnerUp(d)) {
+            const desiredMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
+            const launchedMode = await this.launchedPermissionMode(d);
+            if (needsRunnerReplacement(d.meta.backend, launchedMode, desiredMode)) {
+              throw new DriveError(409, 'Wait for the current turn to finish so the new sandbox profile can apply before sending the next turn.', { beforeWrite: true });
+            }
+          }
+          opts?.assertBeforeWrite?.();
           await this.ensureRunning(d);
           check = await revalidateBeforeWrite();
-          await this.command(d, cmd, undefined, check);
+        } catch (err) {
+          tagPreWrite(err);
+        }
+        try {
+          await this.command(d, cmd, undefined, check!);
+        } catch (err) {
+          // NEVER retry an uncertain post-write socket error (e.g. ECONNRESET after write); only retry proven pre-write 409s!
+          if (!(err instanceof DriveError && err.status === 409 && err.beforeWrite === true)) throw err;
+          try {
+            await this.catchUp(d).catch(() => {});
+            if (clientId && d.state.sent.has(clientId)) return;
+            // The runner went away before any bytes were written: start it again once (only if still authorized).
+            opts?.assertBeforeWrite?.();
+            await this.ensureRunning(d);
+            check = await revalidateBeforeWrite();
+          } catch (retryPrepErr) {
+            tagPreWrite(retryPrepErr);
+          }
+          await this.command(d, cmd, undefined, check!);
         }
       }
       // Sync state from stream.jsonl before dropping checkout activity so destructive git ops
@@ -1100,13 +1168,166 @@ export class Driver extends EventEmitter {
     await this.command(d, { op: 'control', by, requestId: `interrupt-${randomUUID()}`, request: { subtype: 'interrupt' } });
   }
 
-  /** Ends the session's process: closes its input, then SIGTERM, then SIGKILL. */
-  async stop(id: string, by?: string): Promise<void> {
+  /** True while a stop (human or agent-initiated) is in flight on `id` before confirmed exit. */
+  isStopping(id: string): boolean {
+    return (this.stopping.get(id) ?? 0) > 0;
+  }
+
+  private enterStopping(id: string): void {
+    this.stopping.set(id, (this.stopping.get(id) ?? 0) + 1);
+  }
+
+  private leaveStoppingOnPreWriteFailure(id: string): void {
+    const next = (this.stopping.get(id) ?? 0) - 1;
+    if (next <= 0) this.stopping.delete(id);
+    else this.stopping.set(id, next);
+  }
+
+  /** Ends the session's process: closes its input, then SIGTERM, then SIGKILL. Returns true when confirmed exited. */
+  async stop(
+    id: string,
+    by?: string,
+    opts?: {
+      assertBeforeWrite?: () => void;
+      strict?: boolean;
+      expectedPid?: number;
+      onDispatching?: (pid?: number) => void;
+      onDispatched?: () => void;
+    },
+  ): Promise<boolean> {
     const d = this.need(id);
-    this.emit('turn-interrupted', id);
-    if (!(await this.runnerUp(d))) return;
-    await this.note(d, by, { stop: true });
-    await this.command(d, { op: 'stop' }).catch(() => {});
+    // Establish the stopping barrier IMMEDIATELY before awaiting serialization or socket write so
+    // autonomous continuations and blind audits cannot slip through while stop is in flight!
+    this.enterStopping(id);
+    let enteredBarrier = true;
+    const rollbackBarrier = () => {
+      if (!enteredBarrier) return;
+      enteredBarrier = false;
+      this.leaveStoppingOnPreWriteFailure(id);
+    };
+    return this.serializeSessionOp(d, async () => {
+      let dispatchStarted = false;
+      try {
+        opts?.assertBeforeWrite?.();
+        const initialState = await this.runnerState(d.dir);
+        if (initialState === 'indeterminate') {
+          rollbackBarrier();
+          if (opts?.strict) throw new DriveError(503, 'Could not verify runner state.', { beforeWrite: true });
+          return false;
+        }
+        if (initialState === 'absent' || 'dead' in initialState) {
+          await this.catchUp(d).catch(() => {});
+          opts?.assertBeforeWrite?.();
+          opts?.onDispatched?.();
+          await this.finalizeDeadRunnerExit(d);
+          this.stopping.delete(id);
+          enteredBarrier = false;
+          this.emit('session-stopped', id);
+          return true;
+        }
+        if (opts?.expectedPid !== undefined && initialState.alive.pid !== opts.expectedPid) {
+          rollbackBarrier();
+          throw new DriveError(409, 'Runner incarnation changed before stop dispatch.', { beforeWrite: true });
+        }
+        opts?.assertBeforeWrite?.();
+        let authFailed = false;
+        const beforeWrite = () => {
+          if (opts?.assertBeforeWrite) {
+            try {
+              opts.assertBeforeWrite();
+            } catch (err) {
+              authFailed = true;
+              throw err;
+            }
+          }
+          // Durably mark 'dispatching' (+ runner PID) strictly AFTER final authorization passes and BEFORE a single byte hits the socket!
+          opts?.onDispatching?.(initialState.alive.pid);
+          dispatchStarted = true;
+        };
+        if (opts?.strict) {
+          try {
+            await this.command(d, { op: 'stop' }, initialState.alive, beforeWrite);
+          } catch (err) {
+            // Never conflate an authorization/cancellation failure with a transport race!
+            if (authFailed) {
+              rollbackBarrier();
+              throw err;
+            }
+            // Race: only treat as confirmed stopped if runner metadata proves absence/death (never indeterminate).
+            if (err instanceof DriveError && err.status === 409) {
+              const postErrState = await this.runnerState(d.dir);
+              if (postErrState === 'absent' || (typeof postErrState === 'object' && 'dead' in postErrState)) {
+                await this.catchUp(d).catch(() => {});
+                opts?.assertBeforeWrite?.();
+                opts?.onDispatched?.();
+                await this.finalizeDeadRunnerExit(d);
+                this.stopping.delete(id);
+                enteredBarrier = false;
+                this.emit('session-stopped', id);
+                return true;
+              }
+            }
+            if (err instanceof DriveError && err.beforeWrite === true) {
+              rollbackBarrier();
+            }
+            throw err;
+          }
+          // Durably record dispatched stop BEFORE exit polling so a crash during shutdown never loses the stop marker!
+          opts?.onDispatched?.();
+          // Only emit interruption and record stop action AFTER final authorization & socket dispatch succeed!
+          this.emit('session-stopped', id);
+          this.emit('turn-interrupted', id);
+          await this.note(d, by, { stop: true }).catch(() => {});
+          for (let i = 0; i < 70; i++) {
+            const st = await this.runnerState(d.dir);
+            if (st === 'absent' || (typeof st === 'object' && 'dead' in st)) {
+              await this.catchUp(d).catch(() => {});
+              await this.finalizeDeadRunnerExit(d);
+              this.stopping.delete(id);
+              enteredBarrier = false;
+              return true;
+            }
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          return false;
+        }
+        let dispatched = false;
+        try {
+          await this.command(d, { op: 'stop' }, initialState.alive, beforeWrite);
+          dispatched = true;
+        } catch (err) {
+          if (authFailed) {
+            rollbackBarrier();
+            throw err;
+          }
+          if (err instanceof DriveError && err.beforeWrite === true) {
+            rollbackBarrier();
+          } else {
+            // Uncertain post-write socket error: keep stopping barrier active and emit session-stopped!
+            dispatched = true;
+          }
+        }
+        if (dispatched) {
+          opts?.onDispatched?.();
+          this.emit('session-stopped', id);
+          this.emit('turn-interrupted', id);
+          await this.note(d, by, { stop: true }).catch(() => {});
+        }
+        const finalState = await this.runnerState(d.dir);
+        const exited = finalState === 'absent' || (typeof finalState === 'object' && 'dead' in finalState);
+        if (exited) {
+          await this.finalizeDeadRunnerExit(d);
+          this.stopping.delete(id);
+          enteredBarrier = false;
+        }
+        return exited;
+      } catch (err) {
+        if (!dispatchStarted || (err instanceof DriveError && err.beforeWrite === true)) {
+          rollbackBarrier();
+        }
+        throw err;
+      }
+    });
   }
 
   /** Renames a session Superspace drives; only Superspace's list shows the name. */
@@ -1127,7 +1348,7 @@ export class Driver extends EventEmitter {
 
   private need(id: string): Driven {
     const d = this.sessions.get(id);
-    if (!d) throw new DriveError(404, 'Superspace did not start this session');
+    if (!d) throw new DriveError(404, 'Superspace did not start this session', { beforeWrite: true });
     return d;
   }
 
@@ -1138,7 +1359,7 @@ export class Driver extends EventEmitter {
         const auth = this.codexAuth ? await this.codexAuth() : { ok: false, reason: 'Codex auth checker not configured' };
         if (!auth.ok) {
           oplog('login-refused', { backend: 'codex', reason: auth.reason });
-          throw new DriveError(412, auth.reason ?? 'Codex is not logged in with ChatGPT');
+          throw new DriveError(412, auth.reason ?? 'Codex is not logged in with ChatGPT', { beforeWrite: true });
         }
         return undefined;
       }
@@ -1146,23 +1367,23 @@ export class Driver extends EventEmitter {
         const auth = this.agyAuth ? await this.agyAuth() : { ok: false, reason: 'Antigravity auth checker not configured' };
         if (!auth.ok) {
           oplog('login-refused', { backend: 'antigravity', reason: auth.reason });
-          throw new DriveError(412, auth.reason ?? 'Antigravity is not signed in with Google');
+          throw new DriveError(412, auth.reason ?? 'Antigravity is not signed in with Google', { beforeWrite: true });
         }
         return undefined;
       }
       case 'claude': {
         const profile = this.profile(name);
-        if (name && !profile) throw new DriveError(412, `There’s no Claude profile called “${name}” any more`);
+        if (name && !profile) throw new DriveError(412, `There’s no Claude profile called “${name}” any more`, { beforeWrite: true });
         const auth = await this.auth(profile);
         if (!auth.ok) {
           oplog('login-refused', { profile: name ?? 'main', reason: auth.reason });
-          throw new DriveError(412, name ? `${name}: ${auth.reason ?? 'not logged in with claude.ai'}` : (auth.reason ?? 'Claude Code is not logged in with claude.ai'));
+          throw new DriveError(412, name ? `${name}: ${auth.reason ?? 'not logged in with claude.ai'}` : (auth.reason ?? 'Claude Code is not logged in with claude.ai'), { beforeWrite: true });
         }
         return profile;
       }
       default: {
         const exhaustive: never = backendId;
-        throw new DriveError(400, `Unknown agent backend: ${String(exhaustive)}`);
+        throw new DriveError(400, `Unknown agent backend: ${String(exhaustive)}`, { beforeWrite: true });
       }
     }
   }
@@ -1181,7 +1402,7 @@ export class Driver extends EventEmitter {
    */
   private ensureRunning(d: Driven): Promise<void> {
     // Being tidied or deleted right now: "try again" (the outbox does), never a start in the middle of it.
-    if (d.maintaining) return Promise.reject(new DriveError(503, 'Superspace is tidying this session; try again in a moment'));
+    if (d.maintaining) return Promise.reject(new DriveError(503, 'Superspace is tidying this session; try again in a moment', { beforeWrite: true }));
     d.launching ??= (async () => {
       try {
         if (await this.runnerUp(d)) return;
@@ -1199,11 +1420,14 @@ export class Driver extends EventEmitter {
           // Its conversation is somewhere other than its profile's folder: starting it over would
           // drop what it said since, so it waits for Oskar instead.
           const found = existsSync(expected) ? undefined : await this.findTranscript(d.meta.id);
-          if (mode.kind !== 'resume' && found && found !== expected) throw new DriveError(409, `This session’s conversation is in ${found}, not in its profile’s folder, so Superspace won’t start it over`);
+          if (mode.kind !== 'resume' && found && found !== expected) throw new DriveError(409, `This session’s conversation is in ${found}, not in its profile’s folder, so Superspace won’t start it over`, { beforeWrite: true });
           // A copy that never got going forks its original again: same rules as the first time.
           if (mode.kind === 'fork' && d.meta.forkOf) await this.checkFork(d.meta);
         }
         await this.launch(d.dir, d.meta, mode);
+        d.outdated = undefined;
+        d.protocolVerified = true;
+        this.stopping.delete(d.meta.id);
         this.watch(d);
       } finally {
         d.launching = undefined;
@@ -1247,7 +1471,7 @@ export class Driver extends EventEmitter {
     for (let i = 0; i < 100; i++) {
       if (failed) {
         oplog('runner-start-failed', { session: meta.id, reason: errorCode(failed) });
-        throw new DriveError(500, `Could not start the session runner with ${node}: ${failed.message}`);
+        throw new DriveError(500, `Could not start the session runner with ${node}: ${failed.message}`, { beforeWrite: true });
       }
       if (await this.runnerInfo(dir)) return;
       if (exited) break;
@@ -1270,21 +1494,48 @@ export class Driver extends EventEmitter {
       }
     }
     oplog('runner-start-failed', { session: meta.id, reason: exited ? 'exited before socket' : 'no socket after 5 s' });
-    throw new DriveError(500, 'The session runner did not start');
+    throw new DriveError(500, 'The session runner did not start', { beforeWrite: true });
   }
 
-  private async runnerInfo(dir: string): Promise<RunnerInfo | undefined> {
+  private async runnerState(dir: string): Promise<'absent' | { dead: true; protocol?: number } | 'indeterminate' | { alive: RunnerInfo }> {
+    let raw: string;
     try {
-      const info: RunnerInfo = JSON.parse(await readFile(join(dir, 'runner.json'), 'utf8'));
-      return isAlive(info.pid) ? info : undefined;
+      raw = await readFile(join(dir, 'runner.json'), 'utf8');
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'absent' : 'indeterminate';
+    }
+    try {
+      const info: RunnerInfo = JSON.parse(raw);
+      if (typeof info?.pid !== 'number' || !Number.isInteger(info.pid) || info.pid <= 0) return 'indeterminate';
+      return isAlive(info.pid) ? { alive: info } : { dead: true, protocol: info.protocol };
     } catch {
-      return undefined;
+      return 'indeterminate';
     }
   }
 
+  private async runnerInfo(dir: string): Promise<RunnerInfo | undefined> {
+    const st = await this.runnerState(dir);
+    return typeof st === 'object' && 'alive' in st ? st.alive : undefined;
+  }
+
   private async runnerUp(d: Driven): Promise<boolean> {
-    const info = await this.runnerInfo(d.dir);
+    const st = await this.runnerState(d.dir);
+    if (st === 'indeterminate') {
+      d.protocolVerified = false;
+      return false;
+    }
+    if (typeof st === 'object' && 'dead' in st) {
+      const outdated = st.protocol !== RUNNER_PROTOCOL;
+      d.protocolVerified = !outdated;
+      if (outdated !== !!d.outdated) {
+        d.outdated = outdated || undefined;
+        this.scheduleEmit(d);
+      }
+      return false;
+    }
+    const info = typeof st === 'object' && 'alive' in st ? st.alive : undefined;
     const outdated = !!info && info.protocol !== RUNNER_PROTOCOL;
+    d.protocolVerified = !outdated;
     if (outdated !== !!d.outdated) {
       d.outdated = outdated || undefined;
       this.scheduleEmit(d);
@@ -1312,14 +1563,15 @@ export class Driver extends EventEmitter {
     beforeWrite?: (info: RunnerInfo) => void,
   ): Promise<void> {
     const info = pinnedInfo ?? (await this.runnerInfo(d.dir));
-    if (!info) throw new DriveError(409, 'The session is not running');
+    if (!info) throw new DriveError(409, 'The session is not running', { beforeWrite: true });
     // An older runner may read commands differently: never drive it, only let it be stopped
     // (a command every version has). The next message then starts a current one.
     if (info.protocol !== RUNNER_PROTOCOL && cmd.op !== 'stop') {
-      throw new DriveError(409, 'This session still runs on an older Superspace runner. End it, then send a message to continue.');
+      throw new DriveError(409, 'This session still runs on an older Superspace runner. End it, then send a message to continue.', { beforeWrite: true });
     }
     await new Promise<void>((resolve, reject) => {
       let rejected = false;
+      let wroteBytes = false;
       // A runner from before keys ignores the extra field; a current one refuses commands without it.
       const sock = connect(info.socket, () => {
         try {
@@ -1331,14 +1583,20 @@ export class Driver extends EventEmitter {
           reject(err);
           return;
         }
+        wroteBytes = true;
         sock.end(JSON.stringify({ ...cmd, key: info.key }) + '\n');
       });
       sock.on('close', (hadError) => !hadError && !rejected && resolve());
       sock.on('error', (err: NodeJS.ErrnoException) => {
         if (rejected) return;
-        // A dead runner (or a reused pid) leaves a socket nobody listens on.
-        if (NOT_RUNNING.has(err.code ?? '')) reject(new DriveError(409, 'The session is not running'));
-        else reject(new DriveError(502, `Could not reach the session: ${err.message}`));
+        if (wroteBytes) {
+          // Socket failed AFTER bytes were written (e.g., ECONNRESET): delivery is uncertain, NEVER treat as proven pre-write!
+          reject(new DriveError(502, `Connection reset after sending command: ${err.message}`, { beforeWrite: false }));
+          return;
+        }
+        // A dead runner (or a reused pid) leaves a socket nobody listens on before any write.
+        if (NOT_RUNNING.has(err.code ?? '')) reject(new DriveError(409, 'The session is not running', { beforeWrite: true }));
+        else reject(new DriveError(502, `Could not reach the session: ${err.message}`, { beforeWrite: true }));
       });
     });
   }
@@ -1359,6 +1617,22 @@ export class Driver extends EventEmitter {
     if (meta.reviewOf) initState.review = true;
     const d: Driven = { meta, dir, state: initState, offset: 0, answering: new Set(), sending: new Map(), ticks: 0, configuring: 0, toolsSeen: new Set() };
     this.sessions.set(meta.id, d);
+    // Fail-closed protocol verification BEFORE catchUp emits any replayed tool calls:
+    // indeterminate or mismatched (alive OR dead!) runner.json must NOT dispatch live or expired tool calls.
+    const initialRunner = await this.runnerState(dir);
+    if (initialRunner === 'indeterminate') {
+      d.protocolVerified = false;
+    } else if (typeof initialRunner === 'object' && 'alive' in initialRunner) {
+      const outdated = initialRunner.alive.protocol !== RUNNER_PROTOCOL;
+      d.outdated = outdated || undefined;
+      d.protocolVerified = !outdated;
+    } else if (typeof initialRunner === 'object' && 'dead' in initialRunner) {
+      const outdated = initialRunner.protocol !== RUNNER_PROTOCOL;
+      d.outdated = outdated || undefined;
+      d.protocolVerified = !outdated;
+    } else {
+      d.protocolVerified = true;
+    }
     // The previous log first (kept after a rotation): a message sent there and never read
     // must still count after a restart.
     await this.readFrom(d, join(dir, 'stream.1.jsonl'), 0);
@@ -1401,27 +1675,58 @@ export class Driver extends EventEmitter {
     d.noted = { phase, error };
   }
 
-  /** A runner that died without logging its exit (crash, reboot, kill) leaves an exited session. */
-  private async checkRunner(d: Driven): Promise<void> {
-    if (d.state.phase === 'exited' || d.launching || (await this.runnerUp(d))) return;
-    await this.catchUp(d); // The exit may just not have been read yet.
-    const phase: string = d.state.phase;
-    // A message may have started it again meanwhile: then it isn't lost.
-    if (phase === 'exited' || d.launching) return;
-    // Its runner is gone, so the host writes the ending into the session's log itself: a later
-    // restart then reads it there and doesn't find (or report) the same loss again. The leading
-    // newline sets it apart from a line the runner may have left half-written.
+  /** Finalizes an unlogged dead/absent runner via the normal exit reducer so pending calls expire and unread inputs become lost. */
+  private async finalizeDeadRunnerExit(d: Driven): Promise<void> {
+    if (d.state.phase === 'exited' || d.launching) return;
     const exit = { t: Date.now(), dir: 'exit', code: null, signal: 'lost' } as const;
     try {
       await appendFile(join(d.dir, 'stream.jsonl'), `\n${JSON.stringify(exit)}\n`);
       await this.catchUp(d);
     } catch {
-      // Not written: it still counts as ended for now.
+      // Not written: apply directly to state so pending tool calls expire and unread inputs become lost.
     }
-    if ((d.state.phase as string) !== 'exited') backendOf(d.meta.backend).reduce(d.state, exit);
+    if ((d.state.phase as string) !== 'exited') {
+      this.applyLogLine(d, backendOf(d.meta.backend), exit);
+      this.emitToolCalls(d);
+    }
+    this.scheduleEmit(d);
+  }
+
+  /** A runner that died without logging its exit (crash, reboot, kill) leaves an exited session. */
+  private async checkRunner(d: Driven): Promise<void> {
+    if (d.state.phase === 'exited' || d.launching) return;
+    const st = await this.runnerState(d.dir);
+    if (st === 'indeterminate') {
+      d.protocolVerified = false;
+      return;
+    }
+    if (typeof st === 'object' && 'alive' in st) {
+      const outdated = st.alive.protocol !== RUNNER_PROTOCOL;
+      d.protocolVerified = !outdated;
+      if (outdated !== !!d.outdated) {
+        d.outdated = outdated || undefined;
+        this.scheduleEmit(d);
+      }
+      if (!outdated) this.emitToolCalls(d);
+      return;
+    }
+    if (typeof st === 'object' && 'dead' in st) {
+      const outdated = st.protocol !== RUNNER_PROTOCOL;
+      d.protocolVerified = !outdated;
+      if (outdated !== !!d.outdated) {
+        d.outdated = outdated || undefined;
+        this.scheduleEmit(d);
+      }
+    } else {
+      d.protocolVerified = true;
+    }
+    await this.catchUp(d); // The exit may just not have been read yet.
+    const phase: string = d.state.phase;
+    // A message may have started it again meanwhile: then it isn't lost.
+    if (phase === 'exited' || d.launching) return;
+    await this.finalizeDeadRunnerExit(d);
     // Found ended at a restart (a crash, a reboot): the only time this is news. Later it's noteChanges'.
     if (!d.noted) oplog('session-exited', { session: d.meta.id, signal: 'lost', foundAtStart: true });
-    this.scheduleEmit(d);
   }
 
   private watch(d: Driven): void {
@@ -1501,8 +1806,29 @@ export class Driver extends EventEmitter {
     }
   }
 
-  /** Hands each newly logged Superspace tool call to listeners, once. */
+  /** Hands each newly logged (or startup-expired) Superspace tool call to listeners, once. */
   private emitToolCalls(d: Driven): void {
+    // Fail-closed: permanently quarantine legacy/unverified calls in BOTH toolsSeen and expiredToolsSeen
+    // so they can never resurface as live OR expired calls after a later verification/relaunch!
+    if (d.outdated || d.protocolVerified === false) {
+      d.expiredToolsSeen ??= new Set();
+      if (d.expiredToolCalls?.length) {
+        for (const exp of d.expiredToolCalls.splice(0)) d.expiredToolsSeen.add(exp.id);
+      }
+      for (const call of d.state.toolCalls.values()) {
+        d.toolsSeen.add(call.id);
+        d.expiredToolsSeen.add(call.id);
+      }
+      return;
+    }
+    if (d.expiredToolCalls?.length) {
+      d.expiredToolsSeen ??= new Set();
+      for (const exp of d.expiredToolCalls.splice(0)) {
+        if (d.expiredToolsSeen.has(exp.id)) continue;
+        d.expiredToolsSeen.add(exp.id);
+        this.emit('tool-expired', d.meta.id, exp);
+      }
+    }
     for (const id of d.toolsSeen) if (!d.state.toolCalls.has(id)) d.toolsSeen.delete(id);
     for (const call of d.state.toolCalls.values()) {
       if (d.toolsSeen.has(call.id)) continue;
@@ -1559,7 +1885,31 @@ export class Driver extends EventEmitter {
     const prevPhase = d.state.phase;
     const prevTurnStartedAt = d.state.turnStartedAt;
     const prevPendingSize = d.state.pending.length;
+    const prevToolCalls = d.state.toolCalls.size > 0 ? new Map(d.state.toolCalls) : undefined;
+    if (
+      parsed.dir === 'meta' &&
+      parsed.msg?.type === TOOL_DONE &&
+      parsed.msg?.expired === true &&
+      typeof parsed.msg?.id === 'string'
+    ) {
+      const expiredCall = d.state.toolCalls.get(parsed.msg.id);
+      if (expiredCall) {
+        d.expiredToolCalls ??= [];
+        d.expiredToolCalls.push(expiredCall);
+      }
+    }
     backend.reduce(d.state, parsed);
+    if (d.state.phase === 'exited') {
+      this.stopping.delete(d.meta.id);
+    }
+    if (prevToolCalls && parsed.dir === 'exit') {
+      for (const [cid, call] of prevToolCalls) {
+        if (!d.state.toolCalls.has(cid)) {
+          d.expiredToolCalls ??= [];
+          d.expiredToolCalls.push(call);
+        }
+      }
+    }
     if (
       d.noted &&
       d.state.phase === 'working' &&

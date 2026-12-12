@@ -12,6 +12,7 @@ import {
   BACKENDS,
   EFFORTS,
   MISSION_TASK_STATUSES,
+  PERMISSION_MODES,
   PRESENT_STAGE_MODES,
   SUPERSPACE_TOOLS,
   SURFACE_STEP_STATUSES,
@@ -59,8 +60,16 @@ Living Generative Surface Guide:
 export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'list_sessions',
-    description: 'List the user’s Superspace sessions: id, backend, title, folder, what each is doing (working, idle, ended, or waiting for the user), which session started it, and the start of its latest reply.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'List the user’s Superspace sessions (optionally filtered by parent, status, or backend): id, backend, model, permission mode, worktree flag, title, folder, live state, lineage, and the start of the latest reply.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        parent: { type: 'string', description: 'Optional parent filter: "mine" for your direct children, or a specific parent session id' },
+        status: { type: 'string', enum: ['working', 'idle', 'waiting', 'ended'], description: 'Optional status filter' },
+        backend: { type: 'string', enum: [...BACKENDS], description: 'Optional backend filter (claude, codex, or antigravity)' },
+      },
+      additionalProperties: false,
+    },
     readOnly: true,
   },
   {
@@ -100,6 +109,11 @@ export const TOOL_SPECS: ToolSpec[] = [
         worktree: { type: 'boolean', description: 'Work in a new git worktree of that folder' },
         model: { type: 'string', description: 'A model id/alias for the target backend; inherited only when staying on the same backend' },
         effort: { type: 'string', enum: [...EFFORTS], description: 'Reasoning effort; yours by default' },
+        mode: {
+          type: 'string',
+          enum: [...PERMISSION_MODES],
+          description: 'Optional permission mode strictly equal to or more restrictive than yours (e.g. "plan" for read-only workers; never escalates above your mode)',
+        },
         cohortId: { type: 'string', description: 'Optional cohort id to group parallel children so you receive one batched wake when the cohort settles' },
         cohortSize: { type: 'integer', minimum: 1, maximum: 8, description: 'Optional expected member count for cohortId so fast children never settle prematurely' },
         taskId: { type: 'string', description: 'Optional Mission Board task id to link this worker to as ownerSession' },
@@ -565,6 +579,25 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'list_backends',
+    description: 'List available agent backends (claude, codex, antigravity), whether each is ready to launch, and its available models. Read-only and free of account/PII metadata.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    readOnly: true,
+  },
+  {
+    name: 'stop_session',
+    description: 'Stop one of your direct child sessions (started by you) when it is no longer needed or superseded. Only direct children with equal or narrower permissions can be stopped.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The direct child session id to stop (from list_sessions)' },
+        reason: { type: 'string', description: 'Optional short reason why this child worker is being stopped' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function superspaceTools(call: (tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolAnswer>): McpSdkServerConfigWithInstance {
@@ -580,9 +613,19 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
     instructions: INSTRUCTIONS,
     alwaysLoad: true,
     tools: [
-      tool('list_sessions', TOOL_SPECS[0].description, {}, async (_args, extra) => run('list_sessions', {}, extra), {
-        annotations: { readOnlyHint: true },
-      }),
+      tool(
+        'list_sessions',
+        TOOL_SPECS[0].description,
+        {
+          parent: z.string().optional().describe('Optional parent filter: "mine" for your direct children, or a specific parent session id'),
+          status: z.enum(['working', 'idle', 'waiting', 'ended']).optional().describe('Optional status filter'),
+          backend: z.enum(BACKENDS).optional().describe('Optional backend filter'),
+        },
+        async (args, extra) => run('list_sessions', args, extra),
+        {
+          annotations: { readOnlyHint: true },
+        },
+      ),
       tool(
         'read_session',
         TOOL_SPECS[1].description,
@@ -607,6 +650,10 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
           worktree: z.boolean().optional().describe('Work in a new git worktree of that folder'),
           model: z.string().optional().describe('A model id/alias for the target backend; inherited only when staying on the same backend'),
           effort: z.enum(EFFORTS).optional().describe('Reasoning effort; yours by default'),
+          mode: z
+            .enum(PERMISSION_MODES)
+            .optional()
+            .describe('Optional permission mode strictly equal to or more restrictive than yours (e.g. "plan" for read-only workers)'),
         cohortId: z.string().optional().describe('Optional cohort id to group parallel children for a single batched settlement wake'),
         cohortSize: z.number().int().min(1).max(8).optional().describe('Optional expected member count for cohortId'),
         taskId: z.string().optional().describe('Optional Mission Board task id to link this worker to as ownerSession'),
@@ -922,6 +969,22 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
           text: z.string().describe('Plain-text spoken gist (25–60 words, max 600 chars; zero markdown, code, URLs, or file paths)'),
         },
         async (args, extra) => run('submit_brief', args, extra),
+      ),
+      tool(
+        'list_backends',
+        TOOL_SPECS.find((t) => t.name === 'list_backends')!.description,
+        {},
+        async (_args, extra) => run('list_backends', {}, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'stop_session',
+        TOOL_SPECS.find((t) => t.name === 'stop_session')!.description,
+        {
+          id: z.string().describe('The direct child session id to stop (from list_sessions)'),
+          reason: z.string().optional().describe('Optional short reason why this child worker is being stopped'),
+        },
+        async (args, extra) => run('stop_session', args, extra),
       ),
     ],
   });

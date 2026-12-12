@@ -44,6 +44,7 @@ export const REPEATABLE_TOOLS = new Set([
   'Grep',
   'LS',
   'list_sessions',
+  'list_backends',
   'read_session',
   'mission_tasks',
   'goal',
@@ -604,6 +605,45 @@ export class MissionEngine {
     });
   }
 
+  /**
+   * Atomically binds `ownerSession` to a mission task and transitions it from `pending` to
+   * `in_progress` if and only if all declared dependencies are already `done`.
+   * Real SQLite errors propagate and roll back both updates together.
+   */
+  bindOwnerAndStartIfReady(
+    taskId: string,
+    ownerSession: string,
+  ): { task: MissionTask; started: boolean } | undefined {
+    const cleanTask = optionalTrimmed(taskId);
+    const cleanOwner = optionalTrimmed(ownerSession);
+    if (!cleanTask || !cleanOwner) return undefined;
+
+    return this.tx(() => {
+      const existing = this.getTask(cleanTask);
+      if (!existing) return undefined;
+
+      let nextStatus = existing.status;
+      let started = false;
+      if (existing.status === 'pending') {
+        const ready = existing.dependsOn.every((depId) => {
+          const dep = this.getTask(depId);
+          return dep?.status === 'done';
+        });
+        if (ready) {
+          nextStatus = 'in_progress';
+          started = true;
+        }
+      }
+
+      const ts = this.now();
+      this.db.sql
+        .prepare('UPDATE mission_tasks SET owner_session = ?, status = ?, updated_at = ? WHERE id = ?')
+        .run(cleanOwner, nextStatus, ts, cleanTask);
+
+      return { task: this.getTask(cleanTask)!, started };
+    });
+  }
+
   deleteTask(id: string): boolean {
     const deleted = this.tx(() => {
       const existing = this.db.sql.prepare('SELECT id FROM mission_tasks WHERE id = ?').get(id) as
@@ -683,7 +723,12 @@ export class MissionEngine {
 
   // ---- Cohort Settlement (mission_cohorts) ----------------------------------------------
 
-  registerCohortMember(cohortId: string, parentSession: string, childSession: string): MissionCohort {
+  registerCohortMember(
+    cohortId: string,
+    parentSession: string,
+    childSession: string,
+    attemptKey?: string,
+  ): MissionCohort {
     const cleanCohort = optionalTrimmed(cohortId);
     const cleanParent = optionalTrimmed(parentSession);
     const cleanChild = optionalTrimmed(childSession);
@@ -692,6 +737,51 @@ export class MissionEngine {
     if (!cleanChild) throw new DriveError(400, 'childSession is required.');
 
     return this.tx(() => {
+      const cleanAttempt = optionalTrimmed(attemptKey);
+      const existingMemberRow = this.db.sql
+        .prepare('SELECT parent_session, attempt_key FROM mission_cohorts WHERE cohort_id = ? AND child_session = ?')
+        .get(cleanCohort, cleanChild) as { parent_session: string; attempt_key: string | null } | undefined;
+      if (existingMemberRow) {
+        if (existingMemberRow.parent_session !== cleanParent) {
+          throw new DriveError(409, `Cohort ${cleanCohort} already belongs to another parent session.`);
+        }
+        if (cleanAttempt) {
+          const existingByAttempt = this.db.sql
+            .prepare('SELECT child_session FROM mission_cohorts WHERE cohort_id = ? AND attempt_key = ? LIMIT 1')
+            .get(cleanCohort, cleanAttempt) as { child_session: string } | undefined;
+          if (existingByAttempt && existingByAttempt.child_session !== cleanChild) {
+            throw new DriveError(409, `Attempt ${cleanAttempt} is already registered in cohort ${cleanCohort} for another child session.`);
+          }
+          const unwound = this.db.sql
+            .prepare('DELETE FROM mission_cohort_failures WHERE cohort_id = ? AND attempt_key = ?')
+            .run(cleanCohort, cleanAttempt);
+          if (Number(unwound.changes) > 0) {
+            this.db.sql
+              .prepare('UPDATE mission_cohort_meta SET failed_count = MAX(0, failed_count - 1) WHERE cohort_id = ? AND parent_session = ?')
+              .run(cleanCohort, cleanParent);
+          }
+          if (!existingMemberRow.attempt_key) {
+            this.db.sql
+              .prepare('UPDATE mission_cohorts SET attempt_key = COALESCE(attempt_key, ?) WHERE cohort_id = ? AND child_session = ?')
+              .run(cleanAttempt, cleanCohort, cleanChild);
+          }
+        }
+        const rows = this.db.sql
+          .prepare('SELECT * FROM mission_cohorts WHERE cohort_id = ?')
+          .all(cleanCohort) as unknown as CohortRow[];
+        return rowsToCohorts(rows)[0]!;
+      }
+
+      const existingMeta = this.db.sql
+        .prepare('SELECT parent_session, settled_notified FROM mission_cohort_meta WHERE cohort_id = ?')
+        .get(cleanCohort) as { parent_session?: string; settled_notified?: number } | undefined;
+      if (existingMeta?.parent_session && existingMeta.parent_session !== cleanParent) {
+        throw new DriveError(409, `Cohort ${cleanCohort} already belongs to another parent session.`);
+      }
+      if (Number(existingMeta?.settled_notified ?? 0) === 1) {
+        throw new DriveError(409, `Cohort ${cleanCohort} has already settled; use a new cohortId.`);
+      }
+
       const existingParent = this.db.sql
         .prepare('SELECT parent_session FROM mission_cohorts WHERE cohort_id = ? LIMIT 1')
         .get(cleanCohort) as { parent_session: string } | undefined;
@@ -699,20 +789,92 @@ export class MissionEngine {
         throw new DriveError(409, `Cohort ${cleanCohort} already belongs to another parent session.`);
       }
 
+      // Mutually exclusive failure vs registration: if this exact attemptKey was previously counted as a failed
+      // launch (e.g., answer persistence failed before retry succeeded), unwind its failed_count atomically.
+      if (cleanAttempt) {
+        const existingByAttempt = this.db.sql
+          .prepare('SELECT parent_session, child_session FROM mission_cohorts WHERE cohort_id = ? AND attempt_key = ? LIMIT 1')
+          .get(cleanCohort, cleanAttempt) as { parent_session: string; child_session: string } | undefined;
+        if (existingByAttempt && existingByAttempt.child_session !== cleanChild) {
+          throw new DriveError(409, `Attempt ${cleanAttempt} is already registered in cohort ${cleanCohort} for another child session.`);
+        }
+        const unwound = this.db.sql
+          .prepare('DELETE FROM mission_cohort_failures WHERE cohort_id = ? AND attempt_key = ?')
+          .run(cleanCohort, cleanAttempt);
+        if (Number(unwound.changes) > 0) {
+          this.db.sql
+            .prepare('UPDATE mission_cohort_meta SET failed_count = MAX(0, failed_count - 1) WHERE cohort_id = ? AND parent_session = ?')
+            .run(cleanCohort, cleanParent);
+        }
+      }
+
       const ts = this.now();
       this.db.sql
         .prepare(
           `INSERT OR IGNORE INTO mission_cohorts (
-             cohort_id, parent_session, child_session, settled, settled_at, summary, created_at
-           ) VALUES (?, ?, ?, 0, NULL, NULL, ?)`,
+             cohort_id, parent_session, child_session, settled, settled_at, summary, created_at, attempt_key
+           ) VALUES (?, ?, ?, 0, NULL, NULL, ?, ?)`,
         )
-        .run(cleanCohort, cleanParent, cleanChild, ts);
+        .run(cleanCohort, cleanParent, cleanChild, ts, cleanAttempt ?? null);
+      if (cleanAttempt) {
+        this.db.sql
+          .prepare('UPDATE mission_cohorts SET attempt_key = COALESCE(attempt_key, ?) WHERE cohort_id = ? AND child_session = ?')
+          .run(cleanAttempt, cleanCohort, cleanChild);
+      }
 
       const rows = this.db.sql
         .prepare('SELECT * FROM mission_cohorts WHERE cohort_id = ?')
         .all(cleanCohort) as unknown as CohortRow[];
       return rowsToCohorts(rows)[0]!;
     });
+  }
+
+  /** Looks up an existing durable cohort member registered for `(cohortId, attemptKey)`. */
+  findCohortChildByAttempt(
+    cohortId: string,
+    attemptKey: string,
+  ): { parentSession: string; childSession: string; settled: boolean } | undefined {
+    const cleanCohort = optionalTrimmed(cohortId);
+    const cleanAttempt = optionalTrimmed(attemptKey);
+    if (!cleanCohort || !cleanAttempt) return undefined;
+    const row = this.db.sql
+      .prepare('SELECT parent_session, child_session, settled FROM mission_cohorts WHERE cohort_id = ? AND attempt_key = ? LIMIT 1')
+      .get(cleanCohort, cleanAttempt) as { parent_session: string; child_session: string; settled: number } | undefined;
+    if (!row) return undefined;
+    return { parentSession: row.parent_session, childSession: row.child_session, settled: Number(row.settled) === 1 };
+  }
+
+  /** Lists legacy cohort members for `(cohortId, parentSession)` whose `attempt_key` is still null. */
+  listNullAttemptCohortMembers(cohortId: string, parentSession: string): string[] {
+    const cleanCohort = optionalTrimmed(cohortId);
+    const cleanParent = optionalTrimmed(parentSession);
+    if (!cleanCohort || !cleanParent) return [];
+    const rows = this.db.sql
+      .prepare('SELECT child_session FROM mission_cohorts WHERE cohort_id = ? AND parent_session = ? AND attempt_key IS NULL')
+      .all(cleanCohort, cleanParent) as Array<{ child_session: string }>;
+    return rows.map((r) => r.child_session);
+  }
+
+  /** Backfills null `attempt_key` on a loaded legacy cohort member without colliding with another member's attempt key. */
+  backfillCohortAttemptKey(childSession: string, attemptKey: string): void {
+    const cleanChild = optionalTrimmed(childSession);
+    const cleanAttempt = optionalTrimmed(attemptKey);
+    if (!cleanChild || !cleanAttempt) return;
+    try {
+      this.db.sql
+        .prepare(
+          `UPDATE mission_cohorts
+           SET attempt_key = ?
+           WHERE child_session = ? AND attempt_key IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM mission_cohorts other
+               WHERE other.cohort_id = mission_cohorts.cohort_id AND other.attempt_key = ?
+             )`,
+        )
+        .run(cleanAttempt, cleanChild, cleanAttempt);
+    } catch {
+      // Non-fatal startup backfill.
+    }
   }
 
   listCohorts(parentSession?: string): MissionCohort[] {
@@ -752,10 +914,13 @@ export class MissionEngine {
     const ts = this.now();
     this.tx(() => {
       const existingMeta = this.db.sql
-        .prepare('SELECT parent_session FROM mission_cohort_meta WHERE cohort_id = ?')
-        .get(cleanCohort) as { parent_session?: string } | undefined;
+        .prepare('SELECT parent_session, settled_notified FROM mission_cohort_meta WHERE cohort_id = ?')
+        .get(cleanCohort) as { parent_session?: string; settled_notified?: number } | undefined;
       if (existingMeta?.parent_session && existingMeta.parent_session !== cleanParent) {
         throw new DriveError(409, `Cohort ${cleanCohort} belongs to another parent session.`);
+      }
+      if (Number(existingMeta?.settled_notified ?? 0) === 1) {
+        throw new DriveError(409, `Cohort ${cleanCohort} has already settled; use a new cohortId.`);
       }
       const existingMember = this.db.sql
         .prepare('SELECT parent_session FROM mission_cohorts WHERE cohort_id = ? LIMIT 1')
@@ -774,20 +939,78 @@ export class MissionEngine {
   }
 
   /**
-   * Records a failed worker launch on a sealed cohort by incrementing `failed_count` (never lost
-   * if later siblings call `sealCohort` with the original `cohortSize`) so the parent session is
-   * never stranded behind unfillable slots.
+   * True when `cohortId` is already sealed/owned by `parentSession` and has not yet emitted
+   * its final settlement notice.
    */
-  recordCohortLaunchFailed(cohortId: string, parentSession: string): CohortSettlementResult {
+  ownsUnsettledCohort(cohortId: string, parentSession: string): boolean {
+    const cleanCohort = optionalTrimmed(cohortId);
+    const cleanParent = optionalTrimmed(parentSession);
+    if (!cleanCohort || !cleanParent) return false;
+    const row = this.db.sql
+      .prepare('SELECT parent_session, settled_notified FROM mission_cohort_meta WHERE cohort_id = ?')
+      .get(cleanCohort) as { parent_session?: string; settled_notified?: number } | undefined;
+    return row?.parent_session === cleanParent && Number(row?.settled_notified ?? 0) === 0;
+  }
+
+  /**
+   * Atomically transitions `settled_notified` from `0` to `1` when all expected surviving members
+   * are registered and settled. Returns `true` ONLY on the exact settlement transition (never double-flushes).
+   */
+  private tryTransitionCohortSettled(cohortId: string, parentSession: string, cohort: MissionCohort): boolean {
+    const meta = this.db.sql
+      .prepare('SELECT expected_count, failed_count, settled_notified FROM mission_cohort_meta WHERE cohort_id = ?')
+      .get(cohortId) as { expected_count?: number; failed_count?: number; settled_notified?: number } | undefined;
+    if (Number(meta?.settled_notified ?? 0) === 1) return false;
+    const expected = Math.max(1, Number(meta?.expected_count ?? 1) - Number(meta?.failed_count ?? 0));
+    const settledAll =
+      cohort.members.length >= expected && cohort.members.length > 0 && cohort.members.every((m) => m.settled);
+    if (!settledAll) return false;
+    if (meta) {
+      const res = this.db.sql
+        .prepare('UPDATE mission_cohort_meta SET settled_notified = 1 WHERE cohort_id = ? AND settled_notified = 0')
+        .run(cohortId);
+      return Number(res.changes) > 0;
+    }
+    this.db.sql
+      .prepare(
+        `INSERT OR IGNORE INTO mission_cohort_meta (cohort_id, parent_session, expected_count, failed_count, settled_notified, created_at)
+         VALUES (?, ?, ?, 0, 1, ?)`,
+      )
+      .run(cohortId, parentSession, cohort.members.length, this.now());
+    return true;
+  }
+
+  /**
+   * Records a failed or refused worker launch on a sealed cohort by incrementing `failed_count`
+   * (deduplicated per `attemptKey` when provided) so the parent session is never stranded behind
+   * unfillable slots and never double-flushed on retries.
+   */
+  recordCohortLaunchFailed(cohortId: string, parentSession: string, attemptKey?: string): CohortSettlementResult {
     const cleanCohort = optionalTrimmed(cohortId);
     const cleanParent = optionalTrimmed(parentSession);
     if (!cleanCohort || !cleanParent) return { settledAll: false };
 
     return this.tx(() => {
       const meta = this.db.sql
-        .prepare('SELECT parent_session, expected_count, failed_count FROM mission_cohort_meta WHERE cohort_id = ?')
-        .get(cleanCohort) as { parent_session?: string; expected_count?: number; failed_count?: number } | undefined;
+        .prepare('SELECT parent_session, expected_count, failed_count, settled_notified FROM mission_cohort_meta WHERE cohort_id = ?')
+        .get(cleanCohort) as { parent_session?: string; expected_count?: number; failed_count?: number; settled_notified?: number } | undefined;
       if (!meta || meta.parent_session !== cleanParent) return { settledAll: false };
+      if (Number(meta.settled_notified ?? 0) === 1) return { settledAll: false };
+
+      if (attemptKey) {
+        const cleanKey = optionalTrimmed(attemptKey);
+        if (cleanKey) {
+          // Reject stale launch-failure accounting if this exact attemptKey already succeeded & registered!
+          const alreadyRegistered = this.db.sql
+            .prepare('SELECT 1 AS ok FROM mission_cohorts WHERE cohort_id = ? AND attempt_key = ?')
+            .get(cleanCohort, cleanKey) as { ok?: number } | undefined;
+          if (alreadyRegistered?.ok === 1) return { settledAll: false };
+          const inserted = this.db.sql
+            .prepare('INSERT OR IGNORE INTO mission_cohort_failures (cohort_id, attempt_key, created_at) VALUES (?, ?, ?)')
+            .run(cleanCohort, cleanKey, this.now());
+          if (Number(inserted.changes) === 0) return { settledAll: false };
+        }
+      }
 
       const nextFailed = Number(meta.failed_count ?? 0) + 1;
       this.db.sql
@@ -799,9 +1022,8 @@ export class MissionEngine {
         .all(cleanCohort) as unknown as CohortRow[];
       if (rows.length === 0) return { settledAll: false };
 
-      const effectiveExpected = Math.max(1, Number(meta.expected_count ?? 1) - nextFailed);
       const cohort = rowsToCohorts(rows)[0]!;
-      if (cohort.members.length >= effectiveExpected && cohort.members.every((m) => m.settled)) {
+      if (this.tryTransitionCohortSettled(cleanCohort, cleanParent, cohort)) {
         return {
           settledAll: true,
           cohort,
@@ -828,12 +1050,63 @@ export class MissionEngine {
         `SELECT 1 AS ok
          FROM mission_cohort_meta m
          WHERE m.parent_session = ?
+           AND m.settled_notified = 0
            AND (SELECT COUNT(*) FROM mission_cohorts c WHERE c.cohort_id = m.cohort_id) < MAX(0, m.expected_count - m.failed_count)
            AND ((SELECT COUNT(*) FROM mission_cohorts c WHERE c.cohort_id = m.cohort_id) > 0 OR m.failed_count = 0)
          LIMIT 1`,
       )
       .get(cleanParent) as { ok?: number } | undefined;
     return missingExpected?.ok === 1;
+  }
+
+  /**
+   * Reconciles abandoned cohort reservations where `parentSession` is idle/exited, has zero
+   * remaining unsettled launched children, and never launched the remaining expected slots.
+   * Marks those missing slots failed, transitions `settled_notified = 1`, and returns any
+   * newly-settled batched summaries so neither cohorts nor Goals deadlock indefinitely.
+   */
+  reconcileAbandonedCohorts(
+    parentSession: string,
+  ): Array<{ cohortId: string; settledAll: boolean; batchedSummary?: string; lastChildSession?: string }> {
+    const cleanParent = optionalTrimmed(parentSession);
+    if (!cleanParent) return [];
+    return this.tx(() => {
+      const candidates = this.db.sql
+        .prepare(
+          `SELECT m.cohort_id, m.expected_count, m.failed_count
+           FROM mission_cohort_meta m
+           WHERE m.parent_session = ?
+             AND m.settled_notified = 0
+             AND NOT EXISTS (SELECT 1 FROM mission_cohorts c WHERE c.cohort_id = m.cohort_id AND c.settled = 0)
+             AND (SELECT COUNT(*) FROM mission_cohorts c WHERE c.cohort_id = m.cohort_id) < MAX(0, m.expected_count - m.failed_count)`,
+        )
+        .all(cleanParent) as unknown as Array<{ cohort_id: string; expected_count: number; failed_count: number }>;
+
+      const out: Array<{ cohortId: string; settledAll: boolean; batchedSummary?: string; lastChildSession?: string }> = [];
+      for (const c of candidates) {
+        const rows = this.db.sql
+          .prepare('SELECT * FROM mission_cohorts WHERE cohort_id = ?')
+          .all(c.cohort_id) as unknown as CohortRow[];
+        const memberCount = rows.length;
+        const nextFailed = Math.max(Number(c.failed_count ?? 0), Math.max(0, Number(c.expected_count ?? 0) - memberCount));
+        const res = this.db.sql
+          .prepare('UPDATE mission_cohort_meta SET failed_count = ?, settled_notified = 1 WHERE cohort_id = ? AND settled_notified = 0')
+          .run(nextFailed, c.cohort_id);
+        if (Number(res.changes) === 0) continue;
+        if (memberCount > 0) {
+          const cohort = rowsToCohorts(rows)[0]!;
+          out.push({
+            cohortId: c.cohort_id,
+            settledAll: true,
+            batchedSummary: formatBatchedCohortSummary(cohort),
+            lastChildSession: cohort.members[cohort.members.length - 1]?.childSession,
+          });
+        } else {
+          out.push({ cohortId: c.cohort_id, settledAll: false });
+        }
+      }
+      return out;
+    });
   }
 
   recordCohortChildSettled(childSession: string, summary: string): CohortSettlementResult {
@@ -866,14 +1139,8 @@ export class MissionEngine {
       const rows = this.db.sql
         .prepare('SELECT * FROM mission_cohorts WHERE cohort_id = ?')
         .all(active.cohort_id) as unknown as CohortRow[];
-      const meta = this.db.sql
-        .prepare('SELECT expected_count, failed_count FROM mission_cohort_meta WHERE cohort_id = ?')
-        .get(active.cohort_id) as { expected_count?: number; failed_count?: number } | undefined;
-      const expected = Math.max(1, Number(meta?.expected_count ?? 1) - Number(meta?.failed_count ?? 0));
       const cohort = rowsToCohorts(rows)[0]!;
-      const settledAll =
-        cohort.members.length >= expected && cohort.members.length > 0 && cohort.members.every((m) => m.settled);
-      if (!settledAll) {
+      if (!this.tryTransitionCohortSettled(active.cohort_id, active.parent_session, cohort)) {
         return { settledAll: false, cohort };
       }
       return {
@@ -886,11 +1153,16 @@ export class MissionEngine {
 
   /**
    * Immediately releases a child session from active cohort batching when it hits a blocker
-   * (`needs-you` / approval / error) so parent escalation is never suppressed.
+   * (`needs-you` / approval / error) or is stopped by its parent, and returns cohort settlement
+   * status + `batchedSummary` if releasing this child completes the cohort.
    */
-  releaseCohortOnBlocker(childSession: string): { cohortId: string; parentSession: string } | undefined {
+  releaseCohortOnBlocker(
+    childSession: string,
+    summary = 'Blocked — needs user',
+  ): ({ cohortId: string; parentSession: string } & Partial<CohortSettlementResult>) | undefined {
     const cleanChild = optionalTrimmed(childSession);
     if (!cleanChild) return undefined;
+    const boundedSummary = capText(typeof summary === 'string' && summary.trim() ? summary.trim() : 'Blocked — needs user', MAX_COHORT_SUMMARY_CHARS);
 
     return this.tx(() => {
       const active = this.db.sql
@@ -908,12 +1180,21 @@ export class MissionEngine {
       this.db.sql
         .prepare(
           `UPDATE mission_cohorts
-           SET settled = 1, settled_at = ?, summary = COALESCE(summary, 'Blocked — needs user')
+           SET settled = 1, settled_at = ?, summary = COALESCE(summary, ?)
            WHERE cohort_id = ? AND child_session = ?`,
         )
-        .run(ts, active.cohort_id, cleanChild);
+        .run(ts, boundedSummary, active.cohort_id, cleanChild);
 
-      return { cohortId: active.cohort_id, parentSession: active.parent_session };
+      const rows = this.db.sql
+        .prepare('SELECT * FROM mission_cohorts WHERE cohort_id = ?')
+        .all(active.cohort_id) as unknown as CohortRow[];
+      const cohort = rowsToCohorts(rows)[0]!;
+      const settledAll = this.tryTransitionCohortSettled(active.cohort_id, active.parent_session, cohort);
+      return {
+        cohortId: active.cohort_id,
+        parentSession: active.parent_session,
+        ...(settledAll ? { settledAll: true, cohort, batchedSummary: formatBatchedCohortSummary(cohort) } : {}),
+      };
     });
   }
 

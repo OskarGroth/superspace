@@ -12,7 +12,7 @@ import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, PRIMARY_PERMISSION_MODES, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
 import { GoalEngine } from './goals.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
 import { Driver, DriveError, type DrivenMeta } from './driver.ts';
@@ -306,6 +306,31 @@ const messaging = new Messaging(driver, {
       deviceId: args.deviceId,
     }),
   submitBrief: (caller, callKey, text) => briefs.submitDraft(caller, callKey, text),
+  listBackends: async (caller) => {
+    const [profiles, codexAuth, agyAuth] = await Promise.all([
+      profileAuth.options(),
+      codexAuthStatus(),
+      agyAuthStatus(),
+    ]);
+    const callerMeta = driver.meta(caller);
+    const effectiveClaudeProfile = (callerMeta?.backend ?? 'claude') === 'claude' ? (callerMeta?.profile ?? MAIN) : MAIN;
+    const claudeModels = driver.models('claude', effectiveClaudeProfile) ?? DEFAULT_MODELS;
+    const codexModels = driver.models('codex') ?? DEFAULT_CODEX_MODELS;
+    const agyModels = driver.models('antigravity') ?? DEFAULT_AGY_MODELS;
+    const claudeReady = profiles.some((p) => p.name === effectiveClaudeProfile && p.ready);
+    const safeModels = (backend: BackendId, list: ModelOption[]) =>
+      list
+        .map((m) => {
+          const val = sanitizeModelId(m.value, backend);
+          return val ? { value: val, label: val } : undefined;
+        })
+        .filter((m): m is { value: string; label: string } => Boolean(m));
+    return [
+      { id: 'claude' as const, label: 'Claude Code', ready: claudeReady, models: safeModels('claude', claudeModels) },
+      { id: 'codex' as const, label: 'Codex', ready: codexAuth.ok, models: safeModels('codex', codexModels) },
+      { id: 'antigravity' as const, label: 'Antigravity', ready: agyAuth.ok, models: safeModels('antigravity', agyModels) },
+    ];
+  },
   presentArtifact: (caller, callKey, { id, kind, title, content, interactive, space, requestFeedback, decision, preview, file, surface }) => {
     const res = spaces.presentFromAgent(caller, callKey, {
       id,
@@ -725,12 +750,14 @@ function scheduleGoalBroadcast(sessionId: string): void {
   goalBroadcastTimer.unref();
 }
 
+let hostStartupReady = false;
 const liveChanged = (id: string) => {
   const current = liveOf(id);
   observeSessionQuota(driver.meta(id), current?.quota);
   const live = JSON.stringify({ type: 'live', live: current } satisfies ConversationEvent);
   for (const s of streams.values()) if (s.sessionId === id) send(s.res, 'conversation', live);
   scheduleList(0);
+  if (!hostStartupReady) return;
   if (current?.phase === 'idle') {
     const meta = driver.meta(id);
     if (meta?.reviewOf) {
@@ -740,15 +767,50 @@ const liveChanged = (id: string) => {
       }
     } else {
       void goals.onSessionIdle(id).catch(() => {});
+      if (meta?.parent) {
+        const parentId = meta.parent;
+        setImmediate(() => {
+          const parentPhase = driver.live(parentId)?.phase;
+          const hasExplicitResume = goals.hasPendingExitedResume(parentId);
+          if (
+            (parentPhase === 'idle' && messaging.waiting(parentId).length === 0) ||
+            ((parentPhase === 'exited' || parentPhase === 'idle') && hasExplicitResume)
+          ) {
+            void goals.onSessionIdle(parentId).catch(() => {});
+          }
+        });
+      }
     }
   } else if (current?.phase === 'exited') {
     const meta = driver.meta(id);
     if (meta?.reviewOf) {
       goals.onAuditorExited(id);
+    } else {
+      // Standalone exited builders carrying an explicit durable Turn 1 / resume authorization OR queued
+      // blind verification (`verifying` with no active auditor) must recover cleanly at startup!
+      if (goals.hasPendingExitedResume(id) || goals.activeGoalForSession(id)?.status === 'verifying') {
+        void goals.onSessionIdle(id).catch(() => {});
+      }
+      if (meta?.parent) {
+        const parentId = meta.parent;
+        // Defer past synchronous driver 'change' listeners so Messaging.observe(id) queues any final
+        // turn/cohort notice before GoalEngine checks mailbox & idle readiness.
+        setImmediate(() => {
+          const parentPhase = driver.live(parentId)?.phase;
+          const hasExplicitResume = goals.hasPendingExitedResume(parentId);
+          if (
+            (parentPhase === 'idle' && messaging.waiting(parentId).length === 0) ||
+            ((parentPhase === 'exited' || parentPhase === 'idle') && hasExplicitResume)
+          ) {
+            void goals.onSessionIdle(parentId).catch(() => {});
+          }
+        });
+      }
     }
   }
 };
 driver.on('change', liveChanged);
+driver.on('session-stopped', (id: string) => goals.onSessionStopped(id));
 messaging.on('attention', liveChanged);
 driver.on('sessions', () => scheduleList(0));
 // Authoritative synchronous turn lifecycle hooks (before tool dispatch & independent of 80ms UI coalescing).
@@ -1228,18 +1290,39 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
 /** Host-owned Autonomous Goal Contract engine (bounded turns, no-progress guard, opt-in blind audit). */
 const goals = new GoalEngine({
   db,
-  sendToSession: (sessionId, prompt, cid, assertBeforeWrite) =>
+  sendToSession: (sessionId, prompt, cid, assertBeforeWrite, opts) =>
     driver.send(sessionId, prompt, 'superspace', cid, undefined, {
       idleOnly: true,
+      allowResume: opts?.allowResume ?? false,
       ...(assertBeforeWrite ? { assertBeforeWrite } : {}),
     }),
   deliveryState: (sessionId, cid) => driver.delivery(sessionId, cid),
+  isStopPending: (sessionId) => messaging.hasPendingStop(sessionId) || driver.isStopping(sessionId),
   interruptSession: (sessionId, by) => driver.interrupt(sessionId, by),
   sessionMeta: (sessionId) => driver.meta(sessionId),
   sessionLive: (sessionId) => liveOf(sessionId) ?? undefined,
   sessionLastTurn: (sessionId) => driver.lastTurn(sessionId),
   sessionNeedsHuman: (live) => Boolean(live && (live.pending.length > 0 || live.error || live.limit || live.agentNote)),
-  hasUnsettledWorkers: (sessionId) => missions.hasUnsettledCohortForParent(sessionId),
+  reconcileAbandonedCohorts: (sessionId) => messaging.reconcileAbandonedCohortsForParent(sessionId),
+  hasUnsettledWorkers: (sessionId, opts) => {
+    if (missions.hasUnsettledCohortForParent(sessionId)) return true;
+    const queuedMail = messaging.waiting(sessionId);
+    if (queuedMail.length > 0) {
+      const phase = driver.live(sessionId)?.phase;
+      const allowNoticeOnly =
+        opts?.allowExitedResume === true &&
+        (phase === 'exited' || phase === 'idle') &&
+        queuedMail.every((m) => m.kind === 'notice');
+      if (!allowNoticeOnly) return true;
+    }
+    for (const id of driver.ids()) {
+      const meta = driver.meta(id);
+      if (!meta || meta.parent !== sessionId || meta.reviewOf) continue;
+      const phase = driver.live(id)?.phase;
+      if (phase === 'working' || phase === 'starting') return true;
+    }
+    return false;
+  },
   sessionChecklist: (sessionId) => {
     const meta = driver.meta(sessionId);
     if (!meta) return undefined;
@@ -3105,7 +3188,11 @@ attached = new Promise((r) => setTimeout(r, initDelay))
     ready = true;
     // Only now, with every session loaded, are agents' calls answered and turn ends noticed. If
     // they didn't load, never: the mailbox would take every session for gone.
-    if (!sessionsLoadFailed) messaging.start();
+    if (!sessionsLoadFailed) {
+      messaging.start();
+      hostStartupReady = true;
+      for (const sid of driver.ids()) liveChanged(sid);
+    }
   });
 // Until then the list waits (the page says "Loading…"), rather than showing none of them.
 

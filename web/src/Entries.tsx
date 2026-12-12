@@ -231,6 +231,8 @@ function describe(use: ToolUse, cwd: string, backend?: SessionSummary['backend']
   if (ssName === 'list_client_apps') return { name: 'Mac apps', summary: '' };
   if (ssName === 'present_client_app') return { name: 'Show app', summary: firstLine(i.appName) };
   if (ssName === 'submit_brief') return { name: 'Spoken brief', summary: firstLine(i.text) };
+  if (ssName === 'list_backends') return { name: 'Backends', summary: '' };
+  if (ssName === 'stop_session') return { name: 'Stop worker', summary: firstLine(i.reason || i.id) };
   if (toolName === 'update_focus') return { name: 'Focus', summary: firstLine(i.focus) };
   if (toolName === 'update_steps') {
     const list = Array.isArray(i.steps) ? i.steps : [];

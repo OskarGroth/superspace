@@ -28,9 +28,11 @@ import {
   BACKENDS,
   EFFORTS,
   MISSION_TASK_STATUSES,
+  PERMISSION_MODES,
   PERMISSION_MODE_RANK,
   permissionModeRank,
   PRESENT_STAGE_MODES,
+  sanitizeModelId,
   WIDGET_SCOPES,
   type BackendId,
   type Effort,
@@ -46,7 +48,7 @@ import { wrapAll, type Envelope, type NoticeEvent } from '../shared/envelope.ts'
 import type { Db } from './db.ts';
 import { DriveError, type Driver } from './driver.ts';
 import type { ToolAnswer } from './agentTools.ts';
-import type { BlockedMailSignal, MissionEngine } from './missions.ts';
+import { MAX_BATCHED_SUMMARY_CHARS, type BlockedMailSignal, type MissionEngine } from './missions.ts';
 import type { WidgetRegistry } from './widgets.ts';
 import type { ToolCall } from './streamState.ts';
 import { errorCode, oplog } from './oplog.ts';
@@ -88,6 +90,7 @@ interface MailRow {
   state: 'queued' | 'sent';
   cid: string | null;
   sent_at: number | null;
+  dedupe_key?: string | null;
 }
 
 interface WatchRow {
@@ -189,6 +192,8 @@ export interface MessagingOptions {
     callKey: string,
     text: string,
   ) => { ok: boolean; replayed: boolean; text: string; replacesRemaining: number };
+  /** Optional PII-free backend readiness & model catalog provider (`list_backends`, read-only). */
+  listBackends?: (caller: string) => Promise<Array<{ id: BackendId; label: string; ready: boolean; models: Array<{ value: string; label: string }> }>>;
 }
 
 const MIN = 60_000;
@@ -221,6 +226,7 @@ export class Messaging extends EventEmitter {
   private listClientApps?: MessagingOptions['listClientApps'];
   private presentClientApp?: MessagingOptions['presentClientApp'];
   private submitBrief?: MessagingOptions['submitBrief'];
+  private listBackends?: MessagingOptions['listBackends'];
   private handling = new Set<string>();
   private pumping = new Set<string>();
   /** Per target: when to try delivering again after a failure, and since when it has been failing. */
@@ -230,10 +236,29 @@ export class Messaging extends EventEmitter {
   /** Until start(), when every session is loaded: calls wait, and nothing is observed. */
   private started = false;
   private early: [string, ToolCall][] = [];
+  private earlyExpired: [string, ToolCall][] = [];
   /** Spawns, one at a time, so concurrent calls can't slip past the limits together. */
   private spawning: Promise<unknown> = Promise.resolve();
   /** Latest SQLite persistence failure, cleared on the next successful transaction. */
   private lastPersistError?: string;
+  /** Transient SQLite rollback retries for cohort failure/release accounting, flushed on observeAll(). */
+  private pendingCohortRetries = new Map<string, () => boolean>();
+  /** Per-target serialization for stopChild so concurrent stops never clobber an existing dispatched stop. */
+  private stopLocks = new Map<string, Promise<unknown>>();
+  /** Abandoned 'preparing' stop markers keyed by target -> createdAt generation so newer stops are never erased. */
+  private abandonedStopPreps = new Map<string, number>();
+  /** Post-dispatch slow-stop promotions whose SQLite update failed; retried on observeAll(). */
+  private pendingStopPromotions = new Set<string>();
+  /** Number of startup-replayed start_session calls still settling before terminal-exit fallback runs. */
+  private pendingReplaySpawns = 0;
+  /** Child sessions currently awaiting initial brief delivery (must not prematurely settle on early exit). */
+  private pendingInitialBriefs = new Set<string>();
+  /** Child sessions stopped by their parent in this host lifetime (blocks racing initial-brief replays). */
+  private stoppedByParent = new Set<string>();
+  /** Per-session throttle timestamp for retrying recovery stops on live 'dispatched' stop markers. */
+  private stopRecoveryAt = new Map<string, number>();
+  /** Retry flag when startup cleanup of stale 'preparing' stop markers hit a transient SQLite error. */
+  private needsStartupStopCleanup = false;
   private lastPrune = 0;
   private closed = false;
 
@@ -258,11 +283,82 @@ export class Messaging extends EventEmitter {
     this.listClientApps = opts.listClientApps;
     this.presentClientApp = opts.presentClientApp;
     this.submitBrief = opts.submitBrief;
+    this.listBackends = opts.listBackends;
   }
 
   /** Plain error code if the latest mailbox write failed, for /api/health. */
   persistError(): string | undefined {
     return this.lastPersistError;
+  }
+
+  /** True if a stop request is currently pending or dispatched for `sessionId`. */
+  hasPendingStop(sessionId: string): boolean {
+    if (this.pendingStopPromotions.has(sessionId) || this.stopLocks.has(sessionId)) return true;
+    try {
+      const row = this.db.sql
+        .prepare('SELECT 1 FROM agent_stop_requests WHERE session_id = ? LIMIT 1')
+        .get(sessionId);
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Reconciles abandoned unlaunched cohort slots when `parentSession` is idle or exited with
+   * no waiting `start_session` tool calls and no in-flight child brief deliveries.
+   */
+  reconcileAbandonedCohortsForParent(parentSession: string): void {
+    if (!this.missions || this.pendingReplaySpawns > 0) return;
+    const live = this.driver.live(parentSession);
+    if (!live || (live.phase !== 'idle' && live.phase !== 'exited')) return;
+    for (const pendingChildId of this.pendingInitialBriefs) {
+      if (this.driver.meta(pendingChildId)?.parent === parentSession) return;
+    }
+    const reconciled = this.missions.reconcileAbandonedCohorts(parentSession);
+    if (!reconciled.length) return;
+    this.onMissionChange?.();
+    let shouldPump = false;
+    try {
+      this.tx(() => {
+        for (const r of reconciled) {
+          if (r.settledAll && r.batchedSummary && this.canPersistNoticeFor(parentSession)) {
+            this.enqueueNotice(r.lastChildSession ?? parentSession, parentSession, 'turn', r.batchedSummary, {
+              maxChars: MAX_BATCHED_SUMMARY_CHARS,
+              dedupeKey: `cohort:${r.cohortId}`,
+            });
+            if (this.driver.has(parentSession)) shouldPump = true;
+          }
+        }
+      });
+    } catch {
+      // Logged in tx().
+    }
+    if (shouldPump) void this.pump(parentSession);
+  }
+
+  /** True if `sessionId` was durably stopped by its parent (survives host restarts). */
+  private wasStoppedByParent(sessionId: string): boolean {
+    if (this.stoppedByParent.has(sessionId)) return true;
+    try {
+      const row = this.db.sql
+        .prepare('SELECT 1 FROM agent_stopped_sessions WHERE session_id = ? LIMIT 1')
+        .get(sessionId);
+      if (row) {
+        this.stoppedByParent.add(sessionId);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Durably records a parent-stopped session inside an active SQLite transaction. */
+  private recordStoppedSessionTx(sessionId: string): void {
+    this.db.sql
+      .prepare('INSERT OR REPLACE INTO agent_stopped_sessions (session_id, stopped_at) VALUES (?, ?)')
+      .run(sessionId, Date.now());
   }
 
   /** Returns sessions whose queued agent mail is currently blocked on delivery failure or wake holds. */
@@ -334,6 +430,7 @@ export class Messaging extends EventEmitter {
     this.db.sql.prepare('DELETE FROM agent_watches WHERE since < ?').run(now - 7 * 24 * HOUR);
     this.db.sql.prepare('DELETE FROM agent_wakes WHERE at < ?').run(now - 7 * 24 * HOUR);
     this.db.sql.prepare('DELETE FROM agent_wakes WHERE id NOT IN (SELECT id FROM agent_wakes ORDER BY at DESC LIMIT 500)').run();
+    this.db.sql.prepare('DELETE FROM agent_stopped_sessions WHERE stopped_at < ?').run(now - 30 * 24 * HOUR);
     this.lastPrune = now;
   }
 
@@ -401,6 +498,7 @@ export class Messaging extends EventEmitter {
     this.migrateLegacyJson();
     this.tx(() => this.prune());
     this.driver.on('tool-call', (id: string, call: ToolCall) => void this.handle(id, call));
+    this.driver.on('tool-expired', (id: string, call: ToolCall) => this.handleExpired(id, call));
     this.driver.on('change', (id: string) => this.observe(id));
     this.driver.on('sessions', () => this.observeAll());
   }
@@ -409,8 +507,82 @@ export class Messaging extends EventEmitter {
   start(): void {
     if (this.started) return;
     this.started = true;
-    // Calls replayed while sessions were still loading: now every session they may name is known.
-    for (const [id, call] of this.early.splice(0)) void this.handle(id, call);
+    // Recover stale 'preparing' / 'dispatching' stop markers left by a prior host crash:
+    // - 'dispatching' means the host crashed right across the stop socket write: ALWAYS promote to 'dispatched'.
+    // - 'preparing' on an already-exited target: promote to 'dispatched'.
+    // - 'preparing' on a temporarily unavailable target: retain until loaded (needsStartupStopCleanup = true).
+    // - 'preparing' on a loaded still-running target: delete the abandoned preparation.
+    try {
+      const staleRows = this.db.sql
+        .prepare("SELECT session_id, parent_session, state, runner_pid, call_key FROM agent_stop_requests WHERE state IN ('preparing', 'dispatching')")
+        .all() as Array<{ session_id: string; parent_session: string; state: string; runner_pid: number | null; call_key: string | null }>;
+      let keptUnavailable = false;
+      const toReissueStop: Array<{ sid: string; parentSession: string; runnerPid: number | null; stopCallKey: string | null }> = [];
+      if (staleRows.length > 0) {
+        this.tx(() => {
+          for (const { session_id: sid, parent_session: parentSession, state, runner_pid: runnerPid, call_key: stopCallKey } of staleRows) {
+            if (state === 'dispatching' || this.driver.live(sid)?.phase === 'exited') {
+              this.db.sql.prepare("UPDATE agent_stop_requests SET state = 'dispatched' WHERE session_id = ? AND state IN ('preparing', 'dispatching')").run(sid);
+              this.db.sql.prepare('UPDATE goals SET allow_exited_resume = 0 WHERE session_id = ? AND allow_exited_resume = 1').run(sid);
+              // Only record durable stopped marker immediately if the target has already exited;
+              // for still-live targets, wait until reissueAuthorizedRecoveryStop confirms authorization & incarnation!
+              if (this.driver.live(sid)?.phase === 'exited') {
+                this.recordStoppedSessionTx(sid);
+                this.stoppedByParent.add(sid);
+              } else if (this.driver.has(sid)) {
+                toReissueStop.push({ sid, parentSession, runnerPid, stopCallKey });
+              }
+            } else if (this.driver.unavailable(sid)) {
+              keptUnavailable = true;
+            } else {
+              this.db.sql.prepare("DELETE FROM agent_stop_requests WHERE session_id = ? AND state = 'preparing'").run(sid);
+            }
+          }
+        });
+      }
+      this.needsStartupStopCleanup = keptUnavailable;
+      const reissuedSet = new Set<string>();
+      for (const item of toReissueStop) {
+        reissuedSet.add(item.sid);
+        this.reissueAuthorizedRecoveryStop(item.sid, item.parentSession, item.runnerPid, item.stopCallKey);
+      }
+      // Also scan any pre-existing 'dispatched' stop markers on still-live workers so a second crash
+      // or failed recovery stop never leaves a live worker permanently stranded behind a stop barrier!
+      const dispatchedRows = this.db.sql
+        .prepare("SELECT session_id, parent_session, runner_pid, call_key FROM agent_stop_requests WHERE state = 'dispatched'")
+        .all() as Array<{ session_id: string; parent_session: string; runner_pid: number | null; call_key: string | null }>;
+      for (const { session_id: sid, parent_session: parentSession, runner_pid: runnerPid, call_key: stopCallKey } of dispatchedRows) {
+        if (!reissuedSet.has(sid) && this.driver.has(sid) && this.driver.live(sid)?.phase !== 'exited') {
+          this.reissueAuthorizedRecoveryStop(sid, parentSession, runnerPid, stopCallKey);
+        }
+      }
+    } catch {
+      this.needsStartupStopCleanup = true;
+    }
+    // Backfill legacy null attempt_key rows for currently loaded child sessions so unique deduplication covers migrated cohorts.
+    if (this.missions) {
+      for (const sid of this.driver.ids()) {
+        const cid = this.driver.meta(sid)?.clientId;
+        if (cid) this.missions.backfillCohortAttemptKey(sid, cid);
+      }
+    }
+    // Calls replayed while sessions were still loading: track startup spawn replays so terminal-exit
+    // observation cannot prematurely settle an attached child before its replay delivers the brief.
+    const replayed = this.early.splice(0);
+    for (const [id, call] of replayed) {
+      if (call.tool === 'start_session') {
+        this.pendingReplaySpawns++;
+        void this.handle(id, call).finally(() => {
+          this.pendingReplaySpawns = Math.max(0, this.pendingReplaySpawns - 1);
+          if (this.pendingReplaySpawns === 0 && !this.closed) this.observeAll();
+        });
+      } else {
+        void this.handle(id, call);
+      }
+    }
+    for (const [id, call] of this.earlyExpired.splice(0)) {
+      this.handleExpired(id, call);
+    }
     this.observeAll();
     this.timer ??= setInterval(() => this.observeAll(), 2000);
     this.timer.unref();
@@ -423,13 +595,80 @@ export class Messaging extends EventEmitter {
 
   // ---- Tool calls -----------------------------------------------------------------------
 
+  private accountExpiredOrCancelledSpawn(caller: string, rawArgs: unknown, key: string, legacyId: string): void {
+    const rawEarlier = this.driver.startedBy(key) ?? this.driver.startedBy(legacyId);
+    const earlier = rawEarlier && rawEarlier.parent === caller && !rawEarlier.reviewOf ? rawEarlier : undefined;
+    if (earlier) {
+      // If spawn() is actively delivering the initial brief right now, let spawn()'s own success/catch path
+      // own cohort accounting so expiration never prematurely settles an in-flight worker launch!
+      if (this.pendingInitialBriefs.has(earlier.id)) {
+        return;
+      }
+      const delivKey = this.driver.delivery(earlier.id, key);
+      const delivLeg = this.driver.delivery(earlier.id, legacyId);
+      // Only confirmed delivery/queuing of the originating brief proves the child received it (never treat an unrelated pre-brief turn as delivery!).
+      if (delivKey === 'read' || delivKey === 'unread' || delivLeg === 'read' || delivLeg === 'unread') {
+        return;
+      }
+      // Registered child whose originating start_session expired/cancelled before brief delivery:
+      // release it from its active cohort (if registered) so surviving siblings are never stranded!
+      if (this.missions) {
+        const activeCohort = this.missions.isInActiveCohort(earlier.id);
+        if (activeCohort && activeCohort.parentSession === caller) {
+          const opKey = `release:${earlier.id}`;
+          const summary = 'Expired before initial brief delivery';
+          // If a stop is currently pending on this child, persist the deferred release op WITHOUT executing it yet
+          // so the pending stop retains settlement ownership (and if the stop rolls back, observeAll drains it!).
+          const persistedOrRan = this.hasPendingStop(earlier.id)
+            ? false
+            : this.runPendingCohortOp({ opKey, kind: 'release_child', cohortId: activeCohort.cohortId, parentSession: caller, childSession: earlier.id, summary });
+          if (!persistedOrRan) {
+            try {
+              this.tx(() => {
+                this.db.sql
+                  .prepare(
+                    `INSERT OR REPLACE INTO mission_cohort_pending_ops
+                     (op_key, kind, cohort_id, parent_session, child_session, attempt_key, summary, created_at)
+                     VALUES (?, 'release_child', ?, ?, ?, NULL, ?, ?)`,
+                  )
+                  .run(opKey, activeCohort.cohortId, caller, earlier.id, summary, Date.now());
+              });
+            } catch {
+              this.pendingCohortRetries.set(opKey, () =>
+                this.runPendingCohortOp({ opKey, kind: 'release_child', cohortId: activeCohort.cohortId, parentSession: caller, childSession: earlier.id, summary }),
+              );
+            }
+          }
+          return;
+        }
+      }
+      this.accountCancelledSpawn(caller, rawArgs, key, legacyId);
+      return;
+    }
+    this.accountCancelledSpawn(caller, rawArgs, key, legacyId);
+  }
+
+  private handleExpired(caller: string, call: ToolCall): void {
+    if (this.closed) return;
+    if (!this.started) return void this.earlyExpired.push([caller, call]);
+    if (call.tool !== 'start_session') return;
+    const key = callKey(caller, call.id);
+    if (this.handling.has(key)) return;
+    this.accountExpiredOrCancelledSpawn(caller, call.args, key, call.id);
+  }
+
   private async handle(caller: string, call: ToolCall): Promise<void> {
     if (this.closed) return;
     if (!this.started) return void this.early.push([caller, call]);
     const key = callKey(caller, call.id);
     if (this.handling.has(key)) return;
     // Given up on meanwhile (Oskar stopped the turn, or it took too long): never carried out.
-    if (!this.driver.toolCallWaiting(caller, call.id)) return;
+    if (!this.driver.toolCallWaiting(caller, call.id)) {
+      if (call.tool === 'start_session') {
+        this.accountExpiredOrCancelledSpawn(caller, call.args, key, call.id);
+      }
+      return;
+    }
     this.handling.add(key);
     try {
       const existing =
@@ -527,8 +766,34 @@ export class Messaging extends EventEmitter {
     return latest;
   }
 
-  private modeOf(id: string): PermissionMode {
-    return this.driver.meta(id)?.settings?.permissionMode ?? 'default';
+  private livePermissionMode(id: string): PermissionMode | undefined {
+    const live = this.driver.live(id);
+    if (!live || live.phase === 'exited') return undefined;
+    const raw = live.permissionMode;
+    return typeof raw === 'string' && (PERMISSION_MODES as readonly string[]).includes(raw)
+      ? (raw as PermissionMode)
+      : undefined;
+  }
+
+  /** Effective authority of a caller/sender: strictly the MORE restrictive of persisted and live (when active). */
+  private callerModeOf(id: string): PermissionMode {
+    const persisted = this.driver.meta(id)?.settings?.permissionMode ?? 'default';
+    const live = this.livePermissionMode(id);
+    if (!live) return persisted;
+    return permissionModeRank(live) < permissionModeRank(persisted) ? live : persisted;
+  }
+
+  /** Effective sensitivity/privilege of a target: strictly the BROADER of persisted and live (when active). */
+  private targetModeOf(id: string): PermissionMode {
+    const persisted = this.driver.meta(id)?.settings?.permissionMode ?? 'default';
+    const live = this.livePermissionMode(id);
+    if (!live) return persisted;
+    return permissionModeRank(live) > permissionModeRank(persisted) ? live : persisted;
+  }
+
+  /** Display mode for list_sessions: live mode when running/idle, persisted mode when exited. */
+  private displayModeOf(id: string): PermissionMode {
+    return this.livePermissionMode(id) ?? this.driver.meta(id)?.settings?.permissionMode ?? 'default';
   }
 
   private async run(caller: string, call: ToolCall, key: string): Promise<ToolAnswer> {
@@ -537,19 +802,70 @@ export class Messaging extends EventEmitter {
     if (this.driver.meta(caller)?.reviewOf) {
       return { text: 'Superspace tools are disabled in read-only second-opinion sessions.', error: true };
     }
-    const args = call.args;
+    // Reject tool calls from surviving pre-upgrade runners (protocol < RUNNER_PROTOCOL) so older
+    // SDK schemas can never silently strip strict arguments like start_session's mode downgrade.
+    if (this.driver.live(caller)?.outdated) {
+      return {
+        text: 'This session is running an older runner protocol; wait for it to finish and restart before calling Superspace tools.',
+        error: true,
+      };
+    }
+    const rawArgs = call.args;
+    const isPlainObj = typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs);
+    const args: Record<string, unknown> = isPlainObj ? (rawArgs as Record<string, unknown>) : {};
     switch (call.tool) {
-      case 'list_sessions':
-        return { text: this.list(caller) };
+      case 'list_sessions': {
+        if (!isPlainObj) {
+          return this.refuse(caller, 'list_sessions', 'bad arg', 'Arguments for list_sessions must be an object.');
+        }
+        for (const k of Object.keys(args)) {
+          if (k !== 'parent' && k !== 'status' && k !== 'backend') {
+            return this.refuse(caller, 'list_sessions', 'bad arg', `Unexpected argument for list_sessions: ${k}.`);
+          }
+        }
+        return this.list(caller, args);
+      }
+      case 'list_backends': {
+        if (!isPlainObj) {
+          return this.refuse(caller, 'list_backends', 'bad arg', 'Arguments for list_backends must be an object.');
+        }
+        const extraKeys = Object.keys(args);
+        if (extraKeys.length > 0) {
+          return this.refuse(caller, 'list_backends', 'bad arg', `list_backends takes no arguments (got: ${extraKeys.join(', ')}).`);
+        }
+        return this.backendsList(caller);
+      }
+      case 'stop_session': {
+        if (!isPlainObj) {
+          return this.refuse(caller, 'stop_session', 'bad arg', 'Arguments for stop_session must be an object.');
+        }
+        for (const k of Object.keys(args)) {
+          if (k !== 'id' && k !== 'reason') {
+            return this.refuse(caller, 'stop_session', 'bad arg', `Unexpected argument for stop_session: ${k}.`);
+          }
+        }
+        if (typeof args.id !== 'string') {
+          return this.refuse(caller, 'stop_session', 'bad id', 'Say which direct child session to stop: its id from list_sessions.');
+        }
+        if (args.reason !== undefined && typeof args.reason !== 'string') {
+          return this.refuse(caller, 'stop_session', 'bad reason', 'reason must be a short string.');
+        }
+        return this.stopChild(caller, args.id, args.reason, call.id, key);
+      }
       case 'send_message':
         return this.send(caller, key, call.id, String(args.to ?? ''), String(args.text ?? ''));
       case 'start_session': {
+        if (!isPlainObj) {
+          return this.refuse(caller, 'start_session', 'bad arg', 'Arguments for start_session must be an object.');
+        }
         // Waiting behind another spawn may outlast the call itself.
-        const next = this.spawning.then(() =>
-          this.driver.toolCallWaiting(caller, call.id) || this.driver.startedBy(key) || this.driver.startedBy(call.id)
-            ? this.spawn(caller, key, call.id, args)
-            : { text: 'Stopped.', error: true },
-        );
+        const next = this.spawning.then(() => {
+          if (this.driver.toolCallWaiting(caller, call.id) || this.driver.startedBy(key) || this.driver.startedBy(call.id)) {
+            return this.spawn(caller, key, call.id, args);
+          }
+          this.accountExpiredOrCancelledSpawn(caller, args, key, call.id);
+          return { text: 'Stopped.', error: true };
+        });
         this.spawning = next.catch(() => {});
         return next;
       }
@@ -1008,23 +1324,495 @@ export class Messaging extends EventEmitter {
     return live?.phase === 'exited' ? 'ended' : live?.phase === 'working' ? 'working' : live?.phase === 'starting' ? 'starting' : 'idle';
   }
 
-  private list(caller: string): string {
-    const parent = this.driver.meta(caller)?.parent;
+  private statusCategoryOf(id: string): 'working' | 'idle' | 'waiting' | 'ended' {
+    const live = this.driver.live(id);
+    if (this.needsOf(live)) return 'waiting';
+    if (live?.phase === 'exited') return 'ended';
+    if (live?.phase === 'working' || live?.phase === 'starting') return 'working';
+    return 'idle';
+  }
+
+  private list(caller: string, args: Record<string, unknown> = {}): ToolAnswer {
+    const parentFilterRaw = args.parent;
+    let parentFilter: string | undefined;
+    if (parentFilterRaw !== undefined) {
+      if (typeof parentFilterRaw !== 'string' || !parentFilterRaw.trim()) {
+        return { text: 'parent filter must be "mine" or a non-empty session id.', error: true };
+      }
+      const trimmed = parentFilterRaw.trim();
+      parentFilter = trimmed === 'mine' ? caller : trimmed;
+    }
+    const statusFilterRaw = args.status;
+    let statusFilter: 'working' | 'idle' | 'waiting' | 'ended' | undefined;
+    if (statusFilterRaw !== undefined) {
+      if (statusFilterRaw !== 'working' && statusFilterRaw !== 'idle' && statusFilterRaw !== 'waiting' && statusFilterRaw !== 'ended') {
+        return { text: 'status filter must be one of: working, idle, waiting, ended.', error: true };
+      }
+      statusFilter = statusFilterRaw;
+    }
+    const backendFilterRaw = args.backend;
+    let backendFilter: BackendId | undefined;
+    if (backendFilterRaw !== undefined) {
+      if (typeof backendFilterRaw !== 'string' || !BACKENDS.includes(backendFilterRaw as BackendId)) {
+        return { text: `backend filter must be one of: ${BACKENDS.join(', ')}.`, error: true };
+      }
+      backendFilter = backendFilterRaw as BackendId;
+    }
+
+    const isVisibleParent = (pid: string | undefined): pid is string =>
+      Boolean(pid && !this.hidden(pid) && !this.driver.meta(pid)?.reviewOf);
+    const rawCallerParent = this.driver.meta(caller)?.parent;
+    const callerParent = isVisibleParent(rawCallerParent) ? rawCallerParent : undefined;
     const activity = (id: string) => this.driver.lastTurn(id).at ?? this.driver.meta(id)?.createdAt ?? 0;
     const ids = this.driver
       .ids()
-      .filter((id) => !this.driver.meta(id)?.reviewOf && (id === caller || !this.hidden(id)))
+      .filter((id) => {
+        const meta = this.driver.meta(id);
+        if (!meta || meta.reviewOf) return false;
+        if (this.hidden(id)) return false;
+        if (parentFilter !== undefined) {
+          if (!isVisibleParent(meta.parent)) return false;
+          if (meta.parent !== parentFilter && !(parentFilter.length >= 8 && meta.parent.startsWith(parentFilter))) return false;
+        }
+        if (statusFilter !== undefined && this.statusCategoryOf(id) !== statusFilter) return false;
+        if (backendFilter !== undefined && (meta.backend ?? 'claude') !== backendFilter) return false;
+        return true;
+      })
       .sort((a, b) => activity(b) - activity(a))
       .slice(0, 40);
+
     const lines = [`You are ${caller} (“${this.title(caller)}”). User’s Superspace sessions, most recent first:`];
+    if (ids.length === 0) {
+      lines.push('(No matching Superspace sessions.)');
+      return { text: lines.join('\n') };
+    }
     for (const id of ids) {
       const meta = this.driver.meta(id)!;
+      const live = this.driver.live(id);
       const backend = meta.backend ?? 'claude';
-      const rel = id === caller ? 'you' : id === parent ? 'started you' : meta.parent === caller ? 'you started it' : meta.parent ? `started by ${meta.parent}` : undefined;
+      const model = sanitizeModelId(live?.model ?? meta.settings?.model, backend);
+      const mode = this.displayModeOf(id);
+      const extras = [
+        `mode ${mode}`,
+        ...(model ? [`model ${model}`] : []),
+        ...(meta.worktree ? ['worktree'] : []),
+      ].join('; ');
+      const visibleParent = isVisibleParent(meta.parent) ? meta.parent : undefined;
+      const rel =
+        id === caller
+          ? 'you'
+          : id === callerParent
+            ? 'started you'
+            : visibleParent === caller
+              ? 'you started it'
+              : visibleParent
+                ? `started by ${visibleParent}`
+                : undefined;
       const reply = this.driver.lastTurn(id).reply;
-      lines.push(`- ${id} [${backend}] “${this.title(id)}”: ${this.stateOf(id)}; in ${meta.cwd}${rel ? `; ${rel}` : ''}${reply ? `\n  Latest reply: ${oneLine(reply, 200)}` : ''}`);
+      lines.push(`- ${id} [${backend}] “${this.title(id)}”: ${this.stateOf(id)}; in ${meta.cwd}${rel ? `; ${rel}` : ''}; ${extras}${reply ? `\n  Latest reply: ${oneLine(reply, 200)}` : ''}`);
     }
-    return lines.join('\n');
+    return { text: lines.join('\n') };
+  }
+
+  /** Read-only, strictly PII-free listing of host backends, readiness, and available model IDs. */
+  private async backendsList(caller: string): Promise<ToolAnswer> {
+    if (!this.listBackends) {
+      return { text: `Available backends: ${BACKENDS.join(', ')}. (Detailed readiness is unavailable on this host.)` };
+    }
+    try {
+      const rows = await this.listBackends(caller);
+      const lines = ['Available Superspace backends:'];
+      for (const b of rows) {
+        const models = (b.models ?? [])
+          .slice(0, 16)
+          .map((m) => sanitizeModelId(m.value, b.id))
+          .filter((v): v is string => Boolean(v));
+        lines.push(`- ${b.id} (${oneLine(b.label, 40)}): ${b.ready ? 'ready' : 'not ready'}${models.length ? `; models: ${models.join(', ')}` : ''}`);
+      }
+      return { text: lines.join('\n') };
+    } catch {
+      return { text: 'Could not check backend readiness right now.', error: true };
+    }
+  }
+
+  /** True if a session is live in the driver or temporarily unavailable at boot (still recoverable). */
+  private canPersistNoticeFor(sessionId: string): boolean {
+    return this.driver.has(sessionId) || this.driver.unavailable(sessionId);
+  }
+
+  /** Cancels queued messages to a stopped/stopping target inside an active SQLite transaction so they never restart it. */
+  private drainQueuedMessagesForStopped(target: string, reason: string, toPump: Set<string>): void {
+    const queuedMsgs = this.db.sql
+      .prepare("SELECT * FROM agent_mail WHERE to_session = ? AND kind = 'message' AND state = 'queued'")
+      .all(target) as unknown as MailRow[];
+    for (const m of queuedMsgs) {
+      this.db.sql.prepare('DELETE FROM agent_mail WHERE id = ?').run(m.id);
+      if (this.canPersistNoticeFor(m.from_session)) {
+        this.enqueueNotice(target, m.from_session, 'not-read', `${m.body} (${reason})`);
+        if (this.driver.has(m.from_session)) toPump.add(m.from_session);
+      }
+    }
+  }
+
+  /**
+   * Shared transactional reconciliation of final shutdown turn & independent reply watches
+   * on a confirmed stop (fast OR slow): suppresses duplicate parent wake while delivering replies to independent watchers.
+   */
+  private reconcileFinalTurnOnConfirmedStop(target: string, toPump: Set<string>): void {
+    const { at, reply } = this.driver.lastTurn(target);
+    if (!at) return;
+    const parentId = this.driver.meta(target)?.parent;
+    this.db.sql
+      .prepare(
+        `INSERT INTO agent_seen (session_id, turn_at, needs) VALUES (?, ?, NULL)
+         ON CONFLICT(session_id) DO UPDATE SET turn_at = MAX(COALESCE(turn_at, 0), excluded.turn_at)`,
+      )
+      .run(target, at);
+    const currentWatches = this.db.sql
+      .prepare('SELECT watcher, target, since, cid FROM agent_watches WHERE target = ?')
+      .all(target) as unknown as WatchRow[];
+    for (const w of currentWatches) {
+      if (w.since < at && (!w.cid || this.driver.delivery(target, w.cid) === 'read')) {
+        this.db.sql.prepare('DELETE FROM agent_watches WHERE watcher = ? AND target = ?').run(w.watcher, w.target);
+        if (w.watcher !== target && w.watcher !== parentId && this.canPersistNoticeFor(w.watcher)) {
+          this.enqueueNotice(target, w.watcher, 'turn', reply);
+          if (this.driver.has(w.watcher)) toPump.add(w.watcher);
+        }
+      }
+    }
+  }
+
+  /** Re-issues a persisted recovery stop ONLY if parent authorization, privilege ceiling, and runner incarnation still hold. */
+  private reissueAuthorizedRecoveryStop(
+    sid: string,
+    parentSession: string,
+    runnerPid: number | null,
+    stopCallKey: string | null = null,
+  ): void {
+    this.stopRecoveryAt.set(sid, Date.now());
+    const clearStaleStop = (reasonText?: string) => {
+      try {
+        this.tx(() => {
+          this.db.sql.prepare('DELETE FROM agent_stop_requests WHERE session_id = ?').run(sid);
+          this.db.sql.prepare('DELETE FROM agent_stopped_sessions WHERE session_id = ?').run(sid);
+          // Cache refusal for the originating stop_session call_key so replaying that unanswered tool call
+          // can NEVER bypass incarnation/privilege rejection and stop a replacement runner!
+          if (stopCallKey && reasonText) {
+            this.db.sql
+              .prepare('INSERT OR REPLACE INTO agent_answers (call_key, answer_json, at) VALUES (?, ?, ?)')
+              .run(stopCallKey, JSON.stringify({ text: reasonText, error: true } satisfies ToolAnswer), Date.now());
+          }
+        });
+        this.stoppedByParent.delete(sid);
+        this.pendingStopPromotions.delete(sid);
+        this.observe(sid);
+      } catch {
+        // Retry next tick.
+      }
+    };
+    const assertRecoveryAuthorized = () => {
+      if (!this.driver.has(parentSession) || this.driver.meta(parentSession)?.reviewOf || this.hidden(parentSession)) {
+        throw new DriveError(403, 'Parent session is no longer authorized for stop recovery.', { beforeWrite: true });
+      }
+      const targetMeta = this.driver.meta(sid);
+      if (!targetMeta || targetMeta.reviewOf || targetMeta.parent !== parentSession || this.hidden(sid)) {
+        throw new DriveError(403, 'Target session is no longer an authorized direct child.', { beforeWrite: true });
+      }
+      if (permissionModeRank(this.targetModeOf(sid)) > permissionModeRank(this.callerModeOf(parentSession))) {
+        throw new DriveError(403, 'Target permission mode escalated above parent ceiling.', { beforeWrite: true });
+      }
+    };
+    try {
+      assertRecoveryAuthorized();
+    } catch {
+      clearStaleStop('You can only stop direct child sessions that you started.');
+      return;
+    }
+    void this.driver
+      .stop(sid, 'host:recover-stop', {
+        strict: false,
+        expectedPid: runnerPid ?? undefined,
+        assertBeforeWrite: assertRecoveryAuthorized,
+        onDispatched: () => {
+          try {
+            this.tx(() => this.recordStoppedSessionTx(sid));
+            this.stoppedByParent.add(sid);
+          } catch {
+            // Non-fatal; confirmed exit will record it too.
+          }
+        },
+      })
+      .catch((err) => {
+        // If authorization or runner incarnation failed (403/409 pre-write), clear the stale stop request
+        // (and durable stopped marker + originating call_key) so an authorized replacement runner is never blocked or stopped!
+        if (err instanceof DriveError && (err.status === 403 || (err.status === 409 && err.beforeWrite === true))) {
+          clearStaleStop(
+            err.status === 403
+              ? 'You can only stop direct child sessions that you started.'
+              : 'Superspace couldn’t stop it: runner incarnation changed before stop dispatch.',
+          );
+        }
+      });
+  }
+
+  /** Stops a direct child session started by `caller`, enforcing privilege ceiling and settling any cohort atomically. */
+  private async stopChild(caller: string, rawId: string, reason?: string, callId?: string, stopCallKey?: string): Promise<ToolAnswer> {
+    const want = rawId.trim();
+    if (!want) return this.refuse(caller, 'stop_session', 'missing id', 'Say which direct child session to stop: its id from list_sessions.');
+    // Resolve exact or prefix matches EXCLUSIVELY within the caller's authorized direct children
+    // (including effective privilege ceiling) so hidden, unrelated, or higher-privilege sessions
+    // sharing an 8-character prefix can never act as an existence oracle!
+    const callerRankNow = permissionModeRank(this.callerModeOf(caller));
+    const authorizedChildren = this.driver.ids().filter((id) => {
+      if (id === caller || this.hidden(id)) return false;
+      const m = this.driver.meta(id);
+      if (!m || m.reviewOf || m.parent !== caller) return false;
+      return permissionModeRank(this.targetModeOf(id)) <= callerRankNow;
+    });
+    const found = authorizedChildren.includes(want)
+      ? [want]
+      : want.length >= 8
+        ? authorizedChildren.filter((id) => id.startsWith(want))
+        : [];
+    const target = found.length === 1 ? found[0] : undefined;
+    const meta = target ? this.driver.meta(target) : undefined;
+    const genericRefusal = 'You can only stop direct child sessions that you started.';
+    if (!target || !meta) {
+      return this.refuse(caller, 'stop_session', 'not direct child', genericRefusal);
+    }
+    const assertStopAuthorized = () => {
+      if (callId && !this.driver.toolCallWaiting(caller, callId)) {
+        throw new DriveError(409, 'Stopped.');
+      }
+      const latestMeta = this.driver.meta(target);
+      if (!this.driver.has(caller) || !latestMeta || target === caller || latestMeta.reviewOf || latestMeta.parent !== caller || this.hidden(target)) {
+        throw new DriveError(403, genericRefusal);
+      }
+      const latestCallerMode = this.callerModeOf(caller);
+      const latestTargetMode = this.targetModeOf(target);
+      if (permissionModeRank(latestCallerMode) < permissionModeRank(latestTargetMode)) {
+        oplog('agent-refused', { session: caller, tool: 'stop_session', reason: 'privilege' });
+        throw new DriveError(403, genericRefusal);
+      }
+    };
+    const callerMode = this.callerModeOf(caller);
+    const targetMode = this.targetModeOf(target);
+    if (permissionModeRank(callerMode) < permissionModeRank(targetMode)) {
+      return this.refuse(caller, 'stop_session', 'privilege', genericRefusal);
+    }
+    const stopSummary = reason && reason.trim() ? `Stopped by parent: ${oneLine(reason, 200)}` : 'Stopped by parent';
+    // Serialize stopChild per target so concurrent stops never overwrite or clear an existing dispatched stop.
+    const prevLock = this.stopLocks.get(target) ?? Promise.resolve();
+    const runStop = prevLock.catch(() => {}).then(() => this.stopChildSerial(caller, target, stopSummary, genericRefusal, assertStopAuthorized, callId, stopCallKey));
+    const tail = runStop.then(
+      () => {},
+      () => {},
+    );
+    this.stopLocks.set(target, tail);
+    void tail.finally(() => {
+      if (this.stopLocks.get(target) === tail) this.stopLocks.delete(target);
+    });
+    return runStop;
+  }
+
+  private async stopChildSerial(
+    caller: string,
+    target: string,
+    stopSummary: string,
+    genericRefusal: string,
+    assertStopAuthorized: () => void,
+    callId?: string,
+    stopCallKey?: string,
+  ): Promise<ToolAnswer> {
+    // Re-check cancellation & authorization inside the serialized stop slot before touching any state.
+    if (callId && !this.driver.toolCallWaiting(caller, callId)) {
+      return { text: 'Stopped.', error: true };
+    }
+    try {
+      assertStopAuthorized();
+    } catch (err) {
+      if (err instanceof DriveError && err.status === 409) return { text: 'Stopped.', error: true };
+      return { text: genericRefusal, error: true };
+    }
+    const existingStop = this.db.sql
+      .prepare('SELECT parent_session, summary, state, runner_pid, call_key FROM agent_stop_requests WHERE session_id = ?')
+      .get(target) as { parent_session: string; summary: string; state: string; runner_pid: number | null; call_key: string | null } | undefined;
+    const hadDispatchedStop = existingStop?.state === 'dispatched' || this.pendingStopPromotions.has(target);
+    const effectiveSummary = hadDispatchedStop && existingStop ? existingStop.summary : stopSummary;
+    const pinnedExpectedPid =
+      existingStop?.runner_pid != null && (!stopCallKey || !existingStop.call_key || existingStop.call_key === stopCallKey)
+        ? existingStop.runner_pid
+        : undefined;
+
+    const settleConfirmedStoppedAtomically = () => {
+      const toPump = new Set<string>();
+      let cohortChanged = false;
+      this.tx(() => {
+        this.db.sql.prepare('DELETE FROM agent_stop_requests WHERE session_id = ?').run(target);
+        this.recordStoppedSessionTx(target);
+        this.db.sql.prepare('UPDATE goals SET allow_exited_resume = 0 WHERE session_id = ? AND allow_exited_resume = 1').run(target);
+        this.drainQueuedMessagesForStopped(target, 'stopped by parent', toPump);
+        // Invalidate any previously-claimed notice-only batches so they can never resume this stopped worker.
+        this.db.sql.prepare("UPDATE agent_mail SET cid = NULL, sent_at = NULL WHERE to_session = ? AND state = 'queued'").run(target);
+        // Reconcile any final shutdown turn & independent watches atomically (zero duplicate parent wake, zero lost watches).
+        this.reconcileFinalTurnOnConfirmedStop(target, toPump);
+        if (this.missions) {
+          const released = this.missions.releaseCohortOnBlocker(target, effectiveSummary);
+          if (released) {
+            cohortChanged = true;
+            if (released.settledAll && released.batchedSummary && this.canPersistNoticeFor(caller)) {
+              this.enqueueNotice(target, caller, 'turn', released.batchedSummary, {
+                maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                dedupeKey: `cohort:${released.cohortId}`,
+              });
+              if (this.driver.has(caller)) toPump.add(caller);
+            }
+          }
+        }
+      });
+      // Clear in-memory pending promotion ONLY AFTER SQLite transaction commits!
+      this.stoppedByParent.add(target);
+      this.pendingStopPromotions.delete(target);
+      this.abandonedStopPreps.delete(target);
+      if (cohortChanged) this.onMissionChange?.();
+      for (const sid of toPump) void this.pump(sid);
+    };
+
+    const wasAlreadyExited = this.driver.live(target)?.phase === 'exited';
+    const prepGeneration = Date.now();
+
+    // Hold queued messages via durable stop marker BEFORE dispatching stop, preserving any already-dispatched stop!
+    if (!hadDispatchedStop) {
+      try {
+        this.tx(() => {
+          this.db.sql
+            .prepare("INSERT OR REPLACE INTO agent_stop_requests (session_id, parent_session, summary, state, runner_pid, call_key, created_at) VALUES (?, ?, ?, 'preparing', NULL, ?, ?)")
+            .run(target, caller, stopSummary, stopCallKey ?? null, prepGeneration);
+        });
+        // Invalidate any older abandoned cleanup once our replacement marker commits!
+        this.abandonedStopPreps.delete(target);
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        return this.refuse(caller, 'stop_session', errorCode(err), `Superspace couldn’t prepare the stop: ${why}`);
+      }
+    }
+
+    let stopDispatched = hadDispatchedStop;
+    const promoteDispatchedAndDrain = () => {
+      stopDispatched = true;
+      this.stoppedByParent.add(target);
+      const postDispatchPump = new Set<string>();
+      try {
+        this.tx(() => {
+          this.db.sql.prepare("UPDATE agent_stop_requests SET state = 'dispatched' WHERE session_id = ?").run(target);
+          this.recordStoppedSessionTx(target);
+          this.db.sql.prepare('UPDATE goals SET allow_exited_resume = 0 WHERE session_id = ? AND allow_exited_resume = 1').run(target);
+          this.drainQueuedMessagesForStopped(target, 'stopped by parent', postDispatchPump);
+          this.db.sql.prepare("UPDATE agent_mail SET cid = NULL, sent_at = NULL WHERE to_session = ? AND state = 'queued'").run(target);
+        });
+        this.pendingStopPromotions.delete(target);
+        for (const sid of postDispatchPump) void this.pump(sid);
+      } catch {
+        // Transient SQLite failure promoting to 'dispatched': queue automatic promotion retry in observeAll()!
+        this.pendingStopPromotions.add(target);
+      }
+    };
+
+    let dispatchingPersisted = false;
+    let dispatchingPid: number | null = null;
+    const markDispatchingBeforeSocketWrite = (pid?: number) => {
+      if (hadDispatchedStop) return;
+      try {
+        this.tx(() => {
+          this.db.sql
+            .prepare("UPDATE agent_stop_requests SET state = 'dispatching', runner_pid = COALESCE(?, runner_pid) WHERE session_id = ? AND state = 'preparing' AND created_at = ?")
+            .run(pid ?? null, target, prepGeneration);
+        });
+        dispatchingPersisted = true;
+        dispatchingPid = pid ?? null;
+      } catch {
+        // If SQLite fails right before socket write, do not allow an untracked stop write that could be lost on crash.
+        throw new DriveError(503, 'Could not persist stop dispatch marker before stopping worker.', { beforeWrite: true });
+      }
+    };
+
+    // Always enter serialized strict stop verification (even if cached live.phase === 'exited') so indeterminate
+    // runner metadata can never bypass verification or trigger premature settlement.
+    let stopResult: boolean | undefined;
+    try {
+      stopResult = await this.driver.stop(target, `session ${caller}`, {
+        strict: true,
+        expectedPid: pinnedExpectedPid,
+        assertBeforeWrite: assertStopAuthorized,
+        onDispatching: markDispatchingBeforeSocketWrite,
+        onDispatched: promoteDispatchedAndDrain,
+      });
+    } catch (err) {
+      const provenPreWrite = !dispatchingPersisted || (err instanceof DriveError && err.beforeWrite === true);
+      if (!stopDispatched && provenPreWrite) {
+        // Proven failure before any bytes hit the socket: clean up our preparation marker.
+        try {
+          this.tx(() => {
+            this.db.sql
+              .prepare("DELETE FROM agent_stop_requests WHERE session_id = ? AND state IN ('preparing', 'dispatching') AND created_at = ?")
+              .run(target, prepGeneration);
+          });
+          this.abandonedStopPreps.delete(target);
+          // Immediately re-evaluate any deferred cohort release ops that were waiting on this now-rolled-back stop!
+          this.observeAll();
+          this.observe(target);
+          void this.pump(target);
+        } catch {
+          // Transient SQLite failure: record exact generation so observeAll() never deletes a newer replacement marker!
+          this.abandonedStopPreps.set(target, prepGeneration);
+        }
+      } else if (!stopDispatched && dispatchingPersisted) {
+        // Uncertain post-write transport error (e.g. ECONNRESET after write): NEVER erase the stop marker!
+        // Promote conservatively and trigger an authorized, incarnation-bound recovery stop.
+        promoteDispatchedAndDrain();
+        this.reissueAuthorizedRecoveryStop(target, caller, dispatchingPid, stopCallKey ?? existingStop?.call_key ?? null);
+      }
+      if (err instanceof DriveError && err.status === 409 && err.message === 'Stopped.') {
+        return { text: 'Stopped.', error: true };
+      }
+      if (err instanceof DriveError && err.status === 403 && err.message === genericRefusal) {
+        return { text: genericRefusal, error: true };
+      }
+      const why = err instanceof Error ? err.message : String(err);
+      return this.refuse(caller, 'stop_session', errorCode(err), `Superspace couldn’t stop it: ${why}`);
+    }
+
+    const confirmedExited =
+      stopResult === true || (stopResult === undefined && this.driver.live(target)?.phase === 'exited');
+    if (confirmedExited) {
+      try {
+        settleConfirmedStoppedAtomically();
+      } catch (err) {
+        // Mark as dispatched (with retryable promotion fallback) so observeAll() recovers settlement once SQLite recovers!
+        try {
+          this.tx(() => {
+            this.db.sql.prepare("UPDATE agent_stop_requests SET state = 'dispatched' WHERE session_id = ?").run(target);
+          });
+        } catch {
+          this.pendingStopPromotions.add(target);
+        }
+        const why = err instanceof Error ? err.message : String(err);
+        return this.refuse(caller, 'stop_session', errorCode(err), `Stopped “${this.title(target)}”, but Superspace couldn’t commit settlement yet (${why}); it will retry automatically.`);
+      }
+      if (wasAlreadyExited) {
+        return { text: `“${this.title(target)}” (${target}) has already ended.` };
+      }
+      oplog('agent-stopped', { session: target, by: caller });
+      return { text: `Stopped “${this.title(target)}” (${target}).` };
+    }
+
+    // Stop command delivered and worker is shutting down: ensure 'dispatched' state & drain are committed
+    // (covers mock drivers that do not invoke onDispatched).
+    if (!stopDispatched) {
+      promoteDispatchedAndDrain();
+    }
+    oplog('agent-stop-requested', { session: target, by: caller });
+    return { text: `Stop requested for “${this.title(target)}” (${target}); it is shutting down.` };
   }
 
   /** Another session's latest reply in full, read-only: to check a result rather than trust a summary. */
@@ -1056,8 +1844,8 @@ export class Messaging extends EventEmitter {
       const target = this.target(caller, to);
       if (target instanceof DriveError) return this.refuse(caller, 'send_message', 'no such session', target.message);
       if (this.hidden(target)) return this.refuse(caller, 'send_message', 'archived', `The user archived “${this.title(target)}”, so it takes no messages. Ask the user if it should.`);
-      const callerMode = this.modeOf(caller);
-      const targetMode = this.modeOf(target);
+      const callerMode = this.callerModeOf(caller);
+      const targetMode = this.targetModeOf(target);
       if (permissionModeRank(callerMode) < permissionModeRank(targetMode)) {
         return this.refuse(
           caller,
@@ -1140,47 +1928,536 @@ export class Messaging extends EventEmitter {
     return out;
   }
 
+  /** True when `(cohortId, key/legacyId)` is already durably registered or blocked by an unavailable legacy null-attempt member. */
+  private isCohortAttemptRegisteredOrAmbiguous(cohortId: string, caller: string, key: string, legacyId?: string): boolean {
+    if (!this.missions) return false;
+    if (this.missions.findCohortChildByAttempt(cohortId, key)) return true;
+    if (legacyId && this.missions.findCohortChildByAttempt(cohortId, legacyId)) return true;
+    return this.missions.listNullAttemptCohortMembers(cohortId, caller).some((childId) => !this.driver.has(childId));
+  }
+
+  /** Parses a strictly valid integer cohortSize in [1, 8]; returns undefined for any malformed value. */
+  private static parseValidCohortSize(raw: unknown): number | undefined {
+    return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 8 ? raw : undefined;
+  }
+
+  /** Formats an untrusted argument value safely for error text without invoking arbitrary `.toString()`. */
+  private static safeArgLabel(raw: unknown): string {
+    if (typeof raw === 'string') return oneLine(raw, 60);
+    if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw);
+    if (raw === null) return 'null';
+    if (raw === undefined) return 'undefined';
+    if (Array.isArray(raw)) return '[array]';
+    return '[object]';
+  }
+
+  /** Accounts for a cancelled start_session attempt (even if first in queue or expired during startup) cleanly. */
+  private accountCancelledSpawn(caller: string, rawArgs: unknown, key: string, legacyId?: string): void {
+    if (!this.missions || !this.driver.has(caller) || this.driver.meta(caller)?.reviewOf) return;
+    if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return;
+    const args = rawArgs as Record<string, unknown>;
+    const cid = typeof args.cohortId === 'string' && /^[\w-]{1,64}$/.test(args.cohortId.trim()) ? args.cohortId.trim() : undefined;
+    if (!cid) return;
+    // Apply equivalent durable-attempt (both namespaced & legacy) and legacy-cohort ambiguity protection as spawn()!
+    if (this.isCohortAttemptRegisteredOrAmbiguous(cid, caller, key, legacyId)) return;
+    let owned = this.missions.ownsUnsettledCohort(cid, caller);
+    if (!owned) {
+      try {
+        const desiredCount = Messaging.parseValidCohortSize(args.cohortSize) ?? 1;
+        this.missions.sealCohort(cid, caller, desiredCount);
+        owned = this.missions.ownsUnsettledCohort(cid, caller);
+      } catch {
+        // Belongs to another parent or already settled: never touch it.
+      }
+    }
+    if (!owned) return;
+    const opKey = `fail:${cid}:${key}`;
+    if (!this.runPendingCohortOp({ opKey, kind: 'launch_failed', cohortId: cid, parentSession: caller, attemptKey: key })) {
+      try {
+        this.tx(() => {
+          this.db.sql
+            .prepare(
+              `INSERT OR REPLACE INTO mission_cohort_pending_ops
+               (op_key, kind, cohort_id, parent_session, child_session, attempt_key, summary, created_at)
+               VALUES (?, 'launch_failed', ?, ?, NULL, ?, NULL, ?)`,
+            )
+            .run(opKey, cid, caller, key, Date.now());
+        });
+      } catch {
+        this.pendingCohortRetries.set(opKey, () =>
+          this.runPendingCohortOp({ opKey, kind: 'launch_failed', cohortId: cid, parentSession: caller, attemptKey: key }),
+        );
+      }
+    }
+  }
+
   private async spawn(caller: string, key: string, legacyId: string, args: Record<string, unknown>): Promise<ToolAnswer> {
     const done = (id: string) => {
       const m = this.driver.meta(id)!;
       return { text: `Started “${this.title(id)}” (${id}, ${m.backend ?? 'claude'}) in ${m.cwd}. It is working on your brief with the user’s approvals on; you’ll hear when it finishes a turn or needs the user.` };
     };
-    // Started already (this call replayed, including legacy pre-namespaced clientId): that session, once.
-    const earlier = this.driver.startedBy(key) ?? this.driver.startedBy(legacyId);
-    if (earlier) {
-      const cohortId = typeof args.cohortId === 'string' && /^[\w-]{1,64}$/.test(args.cohortId.trim()) ? args.cohortId.trim() : undefined;
-      if (cohortId && this.missions) {
-        if (typeof args.cohortSize === 'number' && Number.isFinite(args.cohortSize)) {
-          this.missions.sealCohort(cohortId, caller, args.cohortSize);
-        }
-        this.missions.registerCohortMember(cohortId, caller, earlier.id);
+    const cohortId = typeof args.cohortId === 'string' && /^[\w-]{1,64}$/.test(args.cohortId.trim()) ? args.cohortId.trim() : undefined;
+    const taskId = typeof args.taskId === 'string' && args.taskId.trim() ? args.taskId.trim() : undefined;
+    const persistPendingCohortOp = (op: {
+      opKey: string;
+      kind: 'launch_failed' | 'release_child';
+      cohortId?: string;
+      parentSession: string;
+      childSession?: string;
+      attemptKey?: string;
+      summary?: string;
+    }) => {
+      try {
+        this.tx(() => {
+          this.db.sql
+            .prepare(
+              `INSERT OR REPLACE INTO mission_cohort_pending_ops
+               (op_key, kind, cohort_id, parent_session, child_session, attempt_key, summary, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              op.opKey,
+              op.kind,
+              op.cohortId ?? null,
+              op.parentSession,
+              op.childSession ?? null,
+              op.attemptKey ?? null,
+              op.summary ?? null,
+              Date.now(),
+            );
+        });
+        return true;
+      } catch {
+        return false;
       }
-      const taskId = typeof args.taskId === 'string' && args.taskId.trim() ? args.taskId.trim() : undefined;
-      if (taskId && this.missions) {
-        try {
-          this.missions.updateTask(taskId, { ownerSession: earlier.id });
-        } catch {
-          // Ignore unknown task id during idempotent replay.
+    };
+    const accountCohortFailureAtomically = () => {
+      if (!cohortId || !this.missions || !this.missions.ownsUnsettledCohort(cohortId, caller)) return;
+      const opKey = `fail:${cohortId}:${key}`;
+      if (!this.runPendingCohortOp({ opKey, kind: 'launch_failed', cohortId, parentSession: caller, attemptKey: key })) {
+        if (!persistPendingCohortOp({ opKey, kind: 'launch_failed', cohortId, parentSession: caller, attemptKey: key })) {
+          this.pendingCohortRetries.set(opKey, () =>
+            this.runPendingCohortOp({ opKey, kind: 'launch_failed', cohortId, parentSession: caller, attemptKey: key }),
+          );
         }
       }
-      return done(earlier.id);
-    }
+    };
+    const releaseRegisteredChildOnFailure = (childId: string, why: string) => {
+      if (!cohortId || !this.missions) return;
+      const summary = `Launch failed: ${oneLine(why, 160)}`;
+      const opKey = `release:${childId}`;
+      if (!this.runPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: childId, summary })) {
+        if (!persistPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: childId, summary })) {
+          this.pendingCohortRetries.set(opKey, () =>
+            this.runPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: childId, summary }),
+          );
+        }
+      }
+    };
+    const reconcileSpawnedCohort = (childId: string, preBriefWatermark?: number) => {
+      if (!cohortId || !this.missions) return;
+      let shouldPump = false;
+      this.tx(() => {
+        this.missions!.registerCohortMember(cohortId, caller, childId, key);
+        // Reconcile ONLY when the originating brief was causally read, the worker is no longer actively working,
+        // AND a turn completed strictly AFTER any pre-brief watermark!
+        const childPhase = this.driver.live(childId)?.phase;
+        const turnFinished = childPhase === 'idle' || childPhase === 'exited';
+        const briefRead =
+          this.driver.delivery(childId, key) === 'read' || this.driver.delivery(childId, legacyId) === 'read';
+        const lastTurn = this.driver.lastTurn(childId);
+        const seen = this.db.sql.prepare('SELECT turn_at FROM agent_seen WHERE session_id = ?').get(childId) as { turn_at: number | null } | undefined;
+        const isCausalTurn = Boolean(lastTurn.at && (!preBriefWatermark || lastTurn.at > preBriefWatermark));
+        if (briefRead && turnFinished && isCausalTurn && seen?.turn_at && seen.turn_at >= lastTurn.at! && this.missions!.isInActiveCohort(childId)) {
+          const settlement = this.missions!.recordCohortChildSettled(childId, oneLine(lastTurn.reply ?? 'Finished turn.', 400));
+          if (settlement.settledAll && settlement.batchedSummary && this.canPersistNoticeFor(caller)) {
+            this.enqueueNotice(childId, caller, 'turn', settlement.batchedSummary, {
+              maxChars: MAX_BATCHED_SUMMARY_CHARS,
+              dedupeKey: `cohort:${cohortId}`,
+            });
+            if (this.driver.has(caller)) shouldPump = true;
+          }
+        }
+      });
+      this.onMissionChange?.();
+      if (shouldPump) void this.pump(caller);
+    };
+    const bindLinkedTask = (childId: string) => {
+      if (!taskId || !this.missions) return;
+      const bound = this.missions.bindOwnerAndStartIfReady(taskId, childId);
+      if (bound) this.onMissionChange?.(bound.task.spaceId);
+    };
+    const refuseStart = (reason: string, text: string, oskar?: string): ToolAnswer => {
+      accountCohortFailureAtomically();
+      return this.refuse(caller, 'start_session', reason, text, oskar);
+    };
+
+    // Strict start_session argument schema enforcement BEFORE either replay or fresh launch paths
+    // (additionalProperties: false + typed optionals so malformed keys like permissionMode: "plan" are never silently stripped).
+    const rawEarlierPre = this.driver.startedBy(key) ?? this.driver.startedBy(legacyId);
+    const earlier = rawEarlierPre && rawEarlierPre.parent === caller && !rawEarlierPre.reviewOf ? rawEarlierPre : undefined;
     const parent = this.driver.meta(caller)!;
     const parentBackend: BackendId = parent.backend ?? 'claude';
+    const refuseInvalidStart = (reason: string, text: string): ToolAnswer => {
+      if (!earlier && cohortId && this.missions && !this.isCohortAttemptRegisteredOrAmbiguous(cohortId, caller, key, legacyId)) {
+        const validCohortSize = Messaging.parseValidCohortSize(args.cohortSize) ?? 1;
+        try {
+          this.missions.sealCohort(cohortId, caller, validCohortSize);
+        } catch {
+          // Belongs to another parent or already settled.
+        }
+        accountCohortFailureAtomically();
+      }
+      return this.refuse(caller, 'start_session', reason, text);
+    };
+    const allowedStartKeys = new Set([
+      'brief',
+      'title',
+      'folder',
+      'worktree',
+      'backend',
+      'model',
+      'effort',
+      'mode',
+      'taskId',
+      'cohortId',
+      'cohortSize',
+    ]);
+    for (const k of Object.keys(args)) {
+      if (!allowedStartKeys.has(k)) {
+        return refuseInvalidStart('bad arg', `Unexpected argument for start_session: ${k}.`);
+      }
+    }
+    if (args.cohortId !== undefined && (typeof args.cohortId !== 'string' || !/^[\w-]{1,64}$/.test(args.cohortId.trim()))) {
+      return refuseInvalidStart('bad arg', 'cohortId must be a 1–64 character alphanumeric/underscore/hyphen string.');
+    }
+    if (args.cohortSize !== undefined && (typeof args.cohortSize !== 'number' || !Number.isInteger(args.cohortSize) || args.cohortSize < 1 || args.cohortSize > 8)) {
+      return refuseInvalidStart('bad arg', 'cohortSize must be an integer between 1 and 8.');
+    }
+    if (args.title !== undefined && typeof args.title !== 'string') {
+      return refuseInvalidStart('bad arg', 'title must be a string.');
+    }
+    if (args.folder !== undefined && typeof args.folder !== 'string') {
+      return refuseInvalidStart('bad arg', 'folder must be a string.');
+    }
+    if (args.worktree !== undefined && typeof args.worktree !== 'boolean') {
+      return refuseInvalidStart('bad arg', 'worktree must be a boolean.');
+    }
+    if (args.taskId !== undefined && typeof args.taskId !== 'string') {
+      return refuseInvalidStart('bad arg', 'taskId must be a string.');
+    }
+    if (args.effort !== undefined && (typeof args.effort !== 'string' || !EFFORTS.includes(args.effort as Effort))) {
+      return refuseInvalidStart('bad arg', `Unknown effort “${Messaging.safeArgLabel(args.effort)}”. Choose one of: ${EFFORTS.join(', ')}.`);
+    }
     let targetBackend: BackendId = parentBackend;
     if (args.backend !== undefined) {
       if (typeof args.backend !== 'string' || !BACKENDS.includes(args.backend as BackendId)) {
-        return this.refuse(caller, 'start_session', 'backend', `Unknown backend “${String(args.backend)}”. Choose one of: ${BACKENDS.join(', ')}.`);
+        return refuseInvalidStart('backend', `Unknown backend “${Messaging.safeArgLabel(args.backend)}”. Choose one of: ${BACKENDS.join(', ')}.`);
       }
       targetBackend = args.backend as BackendId;
     }
-    const brief = typeof args.brief === 'string' ? args.brief : '';
-    if (!brief.trim()) return this.refuse(caller, 'start_session', 'empty', 'The brief is empty.');
-    if (brief.length > this.limits.textChars) return this.refuse(caller, 'start_session', 'too long', `The brief is longer than ${this.limits.textChars.toLocaleString('en')} characters.`);
+    if (args.model !== undefined) {
+      if (typeof args.model !== 'string' || !sanitizeModelId(args.model, targetBackend)) {
+        return refuseInvalidStart('model', `Unknown or invalid model “${Messaging.safeArgLabel(args.model)}” for backend ${targetBackend}.`);
+      }
+    }
+    if (args.mode !== undefined) {
+      if (typeof args.mode !== 'string' || !(PERMISSION_MODES as readonly string[]).includes(args.mode)) {
+        return refuseInvalidStart('mode', `Unknown mode “${Messaging.safeArgLabel(args.mode)}”. Choose one of: ${PERMISSION_MODES.join(', ')}.`);
+      }
+    }
+    if (typeof args.brief !== 'string' || !args.brief.trim()) {
+      return refuseInvalidStart('empty', 'The brief is empty.');
+    }
+    if (args.brief.length > this.limits.textChars) {
+      return refuseInvalidStart('too long', `The brief is longer than ${this.limits.textChars.toLocaleString('en')} characters.`);
+    }
+    const brief = args.brief;
+
+    // Started already (this call replayed, including legacy pre-namespaced clientId): verify exact caller ownership!
+    if (earlier) {
+      if (this.hasPendingStop(earlier.id) || this.wasStoppedByParent(earlier.id)) {
+        // If a stop is still PENDING (not yet confirmed) and the child is in an active cohort without a delivered brief,
+        // persist a deferred release_child op so if the pending stop later rolls back pre-write, the cohort is never stranded!
+        if (this.hasPendingStop(earlier.id) && cohortId && this.missions) {
+          const delivK = this.driver.delivery(earlier.id, key);
+          const delivL = this.driver.delivery(earlier.id, legacyId);
+          if (delivK !== 'read' && delivK !== 'unread' && delivL !== 'read' && delivL !== 'unread') {
+            try {
+              this.missions.registerCohortMember(cohortId, caller, earlier.id, key);
+            } catch {
+              // Already settled or owned elsewhere.
+            }
+            const opKey = `release:${earlier.id}`;
+            const summary = 'Replay refused while stop pending';
+            if (!persistPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: earlier.id, summary })) {
+              this.pendingCohortRetries.set(opKey, () =>
+                this.runPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: earlier.id, summary }),
+              );
+            }
+          }
+        }
+        return this.refuse(
+          caller,
+          'start_session',
+          'stopped',
+          `“${this.title(earlier.id)}” (${earlier.id}) was stopped by its parent; not replaying its initial brief.`,
+        );
+      }
+      if (cohortId && this.missions) {
+        // Require exact confirmed membership & ownership before brief delivery or task binding (never swallow 409!).
+        const alreadyMember = this.db.sql
+          .prepare('SELECT parent_session FROM mission_cohorts WHERE cohort_id = ? AND child_session = ?')
+          .get(cohortId, earlier.id) as { parent_session: string } | undefined;
+        if (alreadyMember && alreadyMember.parent_session !== caller) {
+          return this.refuse(caller, 'start_session', 'cohort-owner', `Cohort ${cohortId} belongs to another parent session.`);
+        }
+        if (!alreadyMember) {
+          const validReplaySize = Messaging.parseValidCohortSize(args.cohortSize);
+          if (validReplaySize !== undefined) {
+            try {
+              this.missions.sealCohort(cohortId, caller, validReplaySize);
+            } catch (err) {
+              const why = err instanceof Error ? err.message : String(err);
+              return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t seal cohort “${cohortId}”: ${why}`);
+            }
+          }
+        }
+        try {
+          this.missions.registerCohortMember(cohortId, caller, earlier.id, key);
+        } catch (err) {
+          const why = err instanceof Error ? err.message : String(err);
+          return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t confirm cohort membership for “${this.title(earlier.id)}”: ${why}`);
+        }
+      }
+      const replayBrief = brief;
+      const preBriefWatermark = this.driver.lastTurn(earlier.id).at;
+      const delivKey = this.driver.delivery(earlier.id, key);
+      const delivLeg = this.driver.delivery(earlier.id, legacyId);
+      // Explicit handling when the initial brief was lost before reaching the child: never report success or bind task!
+      if (delivKey === 'lost' || delivLeg === 'lost') {
+        releaseRegisteredChildOnFailure(earlier.id, 'Initial brief was lost before delivery');
+        return this.refuse(
+          caller,
+          'start_session',
+          'lost',
+          `“${this.title(earlier.id)}” (${earlier.id}) ended before reading its initial brief.`,
+        );
+      }
+      // If an unrelated pre-brief turn existed while the originating brief was still unknown/unread,
+      // record its watermark BEFORE delivery so observe() can never mistake that earlier reply for brief completion!
+      if (preBriefWatermark && (delivKey === 'unknown' || delivKey === 'unread') && (delivLeg === 'unknown' || delivLeg === 'unread')) {
+        try {
+          this.tx(() => {
+            this.db.sql
+              .prepare(
+                `INSERT INTO agent_seen (session_id, turn_at, needs) VALUES (?, ?, NULL)
+                 ON CONFLICT(session_id) DO UPDATE SET turn_at = MAX(COALESCE(turn_at, 0), excluded.turn_at)`,
+              )
+              .run(earlier.id, preBriefWatermark);
+          });
+        } catch {
+          // Non-fatal.
+        }
+      }
+      // If the initial brief has never been delivered (`unknown` for both keys), deliver it idempotently
+      // even if an unrelated pre-brief turn existed — ONLY if the originating call is still waiting and
+      // (when in a cohort) membership is still unsettled!
+      let deliveredPreBriefWatermark: number | undefined;
+      if (replayBrief.trim() && delivKey === 'unknown' && delivLeg === 'unknown') {
+        deliveredPreBriefWatermark = preBriefWatermark;
+        if (!this.driver.toolCallWaiting(caller, legacyId)) {
+          releaseRegisteredChildOnFailure(earlier.id, 'Cancelled before initial brief delivery');
+          return { text: 'Stopped.', error: true };
+        }
+        if (cohortId && this.missions && this.missions.isInActiveCohort(earlier.id)?.cohortId !== cohortId) {
+          return this.refuse(
+            caller,
+            'start_session',
+            'cohort-settled',
+            `Cohort “${cohortId}” has already settled for “${this.title(earlier.id)}”; not delivering a stale brief.`,
+          );
+        }
+        const callerMode = this.callerModeOf(caller);
+        const childMode = this.targetModeOf(earlier.id);
+        const requestedReplayMode: PermissionMode | undefined =
+          typeof args.mode === 'string' ? (args.mode as PermissionMode) : undefined;
+        const maxReplayRank = requestedReplayMode
+          ? Math.min(permissionModeRank(callerMode), permissionModeRank(requestedReplayMode))
+          : permissionModeRank(callerMode);
+        if (permissionModeRank(childMode) > maxReplayRank) {
+          releaseRegisteredChildOnFailure(
+            earlier.id,
+            `Child mode (${childMode}) exceeds allowed ceiling (${requestedReplayMode ?? callerMode})`,
+          );
+          return this.refuse(
+            caller,
+            'start_session',
+            'privilege',
+            `You cannot deliver the initial brief to “${this.title(earlier.id)}” because it runs with broader permissions (${childMode}) than allowed (${requestedReplayMode ?? callerMode}).`,
+          );
+        }
+        const replayEnvelope: Envelope = { kind: 'message', from: caller, title: this.title(caller), body: replayBrief };
+        // Seed agent_seen with any pre-brief turn watermark so an unrelated earlier turn can never settle this cohort!
+        const preBriefTurnAt = this.driver.lastTurn(earlier.id).at;
+        if (preBriefTurnAt) {
+          try {
+            this.tx(() => {
+              this.db.sql
+                .prepare(
+                  `INSERT INTO agent_seen (session_id, turn_at, needs) VALUES (?, ?, NULL)
+                   ON CONFLICT(session_id) DO UPDATE SET turn_at = MAX(COALESCE(turn_at, 0), excluded.turn_at)`,
+                )
+                .run(earlier.id, preBriefTurnAt);
+            });
+          } catch {
+            // Non-fatal; unread-delivery guard in observe() also blocks pre-brief settlement.
+          }
+        }
+        this.pendingInitialBriefs.add(earlier.id);
+        try {
+          await this.driver.send(earlier.id, wrapAll([replayEnvelope]), `session ${caller}`, key, undefined, {
+            assertTargetMode: (liveTargetMode) => {
+              if (this.hasPendingStop(earlier.id) || this.wasStoppedByParent(earlier.id)) {
+                throw new DriveError(409, 'Child session was stopped before initial brief delivery');
+              }
+              if (cohortId && this.missions && this.missions.isInActiveCohort(earlier.id)?.cohortId !== cohortId) {
+                throw new DriveError(409, 'Cohort settled before initial brief delivery');
+              }
+              const latestCaller = this.callerModeOf(caller);
+              const ceiling = requestedReplayMode
+                ? Math.min(permissionModeRank(latestCaller), permissionModeRank(requestedReplayMode))
+                : permissionModeRank(latestCaller);
+              const targetRank = Math.max(permissionModeRank(liveTargetMode), permissionModeRank(this.targetModeOf(earlier.id)));
+              if (!this.driver.has(caller) || this.driver.meta(caller)?.reviewOf || targetRank > ceiling) {
+                throw new DriveError(403, 'Child permission mode exceeds allowed ceiling before brief delivery');
+              }
+            },
+            assertBeforeWrite: () => {
+              if (!this.driver.toolCallWaiting(caller, legacyId)) {
+                throw new DriveError(409, 'Tool call is no longer waiting.');
+              }
+              if (this.hasPendingStop(earlier.id) || this.wasStoppedByParent(earlier.id)) {
+                throw new DriveError(409, 'Child session was stopped before initial brief delivery');
+              }
+              if (cohortId && this.missions && this.missions.isInActiveCohort(earlier.id)?.cohortId !== cohortId) {
+                throw new DriveError(409, 'Cohort settled before initial brief delivery');
+              }
+              if (!this.driver.has(caller) || this.driver.meta(caller)?.reviewOf) {
+                throw new DriveError(403, 'Caller session is no longer authorized');
+              }
+              const latestCaller = this.callerModeOf(caller);
+              const ceiling = requestedReplayMode
+                ? Math.min(permissionModeRank(latestCaller), permissionModeRank(requestedReplayMode))
+                : permissionModeRank(latestCaller);
+              if (permissionModeRank(this.targetModeOf(earlier.id)) > ceiling) {
+                throw new DriveError(403, 'Child permission mode exceeds allowed ceiling before brief delivery');
+              }
+            },
+          });
+        } catch (err) {
+          const why = err instanceof Error ? err.message : String(err);
+          const uncertainPostWrite = err instanceof DriveError && err.beforeWrite === false;
+          if (uncertainPostWrite) {
+            // Post-write socket reset/timeout: enqueue durable CID-pinned agent_mail retry (deduplicated by `cid = key`)
+            // so if the worker accepted the brief, reconcileDelivered resolves it; if not, pump() retries and wakes it!
+            try {
+              this.tx(() => {
+                this.db.sql
+                  .prepare(
+                    `INSERT OR IGNORE INTO agent_mail
+                     (id, from_session, to_session, kind, event, title, body, at, state, cid, sent_at, dedupe_key)
+                     VALUES (?, ?, ?, 'message', NULL, ?, ?, ?, 'queued', ?, ?, ?)`,
+                  )
+                  .run(`brief:${earlier.id}`, caller, earlier.id, this.title(caller), replayBrief, Date.now(), key, Date.now(), `brief-cid:${key}`);
+              });
+            } catch {
+              // Non-fatal.
+            }
+          } else if (this.hasPendingStop(earlier.id)) {
+            // Persist deferred release op: runPendingCohortOp defers while stop is pending, and drains automatically if stop rolls back!
+            if (cohortId && this.missions) {
+              const summary = `Launch failed: ${oneLine(why, 160)}`;
+              const opKey = `release:${earlier.id}`;
+              if (!persistPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: earlier.id, summary })) {
+                this.pendingCohortRetries.set(opKey, () =>
+                  this.runPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: earlier.id, summary }),
+                );
+              }
+            }
+          } else {
+            releaseRegisteredChildOnFailure(earlier.id, why);
+          }
+          return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t deliver the initial brief to “${this.title(earlier.id)}”: ${why}`);
+        } finally {
+          this.pendingInitialBriefs.delete(earlier.id);
+        }
+        this.observe(earlier.id);
+      }
+      try {
+        // Always pass preBriefWatermark (even when delivery already reported 'read') so an earlier unrelated turn
+        // can NEVER settle the cohort while the child is still working on its brief!
+        reconcileSpawnedCohort(earlier.id, deliveredPreBriefWatermark ?? preBriefWatermark);
+      } catch {
+        // Non-fatal on idempotent replay.
+      }
+      try {
+        bindLinkedTask(earlier.id);
+      } catch {
+        // Non-fatal on idempotent replay.
+      }
+      return done(earlier.id);
+    }
+
+    // Durable attempt deduplication across restarts: even if a previously registered child is no longer loaded
+    // in the driver, NEVER launch a second worker for the same (cohortId, attemptKey), and refuse ambiguous
+    // replay into a migrated cohort that has unavailable null-attempt_key legacy members.
+    if (cohortId && this.missions) {
+      const durableMember =
+        this.missions.findCohortChildByAttempt(cohortId, key) ??
+        this.missions.findCohortChildByAttempt(cohortId, legacyId);
+      if (durableMember) {
+        if (durableMember.parentSession !== caller) {
+          return this.refuse(caller, 'start_session', 'cohort-owner', `Cohort ${cohortId} belongs to another parent session.`);
+        }
+        const existingMeta = this.driver.meta(durableMember.childSession);
+        if (existingMeta && existingMeta.parent === caller && !existingMeta.reviewOf) {
+          return done(durableMember.childSession);
+        }
+        return this.refuse(
+          caller,
+          'start_session',
+          'duplicate-attempt',
+          `This start_session attempt already registered child session ${durableMember.childSession} in cohort “${cohortId}”.`,
+        );
+      }
+      const nullAttemptMembers = this.missions.listNullAttemptCohortMembers(cohortId, caller);
+      const unavailableLegacy = nullAttemptMembers.find((cid) => !this.driver.has(cid));
+      if (unavailableLegacy) {
+        return this.refuse(
+          caller,
+          'start_session',
+          'legacy-cohort-ambiguous',
+          `Cannot safely launch into legacy cohort “${cohortId}” while migrated member ${unavailableLegacy} is unavailable.`,
+        );
+      }
+    }
+
+    // Establish and validate cohort ownership BEFORE pre-launch validations so even a refused first member
+    // is accounted for cleanly in `failed_count` and never strands surviving siblings.
+    if (cohortId && this.missions) {
+      const rawSize = args.cohortSize;
+      const validCohortSize =
+        typeof rawSize === 'number' && Number.isInteger(rawSize) && rawSize >= 1 && rawSize <= 8 ? rawSize : 1;
+      try {
+        this.missions.sealCohort(cohortId, caller, validCohortSize);
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        return this.refuse(caller, 'start_session', 'cohort-owner', why);
+      }
+    }
     if (this.depthOf(caller) + 1 > this.limits.depth)
-      return this.refuse(
-        caller,
-        'start_session',
+      return refuseStart(
         'depth',
         `Sessions started by sessions may go only ${this.limits.depth} deep, and a new one here would be deeper. Do the work yourself, or ask the user.`,
         `Superspace didn’t let it start a session: that would be more than ${this.limits.depth} levels of sessions starting sessions.`,
@@ -1189,87 +2466,179 @@ export class Messaging extends EventEmitter {
     if (typeof args.folder === 'string' && args.folder.trim()) {
       const want = args.folder.trim();
       const real = existsSync(want) && statSync(want).isDirectory() ? realpathSync(want) : undefined;
-      if (!real || !this.folders().has(real)) return this.refuse(caller, 'start_session', 'folder', `A new session can work only in a folder the user already works in with Superspace (yours is ${parent.cwd}).`);
+      if (!real || !this.folders().has(real)) return refuseStart('folder', `A new session can work only in a folder the user already works in with Superspace (yours is ${parent.cwd}).`);
       cwd = real;
     }
     const now = Date.now();
     const ids = this.driver.ids();
     const mine = ids.filter((id) => this.driver.meta(id)!.parent === caller && now - this.driver.meta(id)!.createdAt < HOUR);
     if (mine.length >= this.limits.spawnsPerHour)
-      return this.refuse(
-        caller,
-        'start_session',
+      return refuseStart(
         'spawn rate',
         `You have started ${mine.length} sessions in the last hour, Superspace’s limit. Ask the user if more are needed.`,
         `Superspace didn’t let it start another session: ${mine.length} in an hour is the limit.`,
       );
     const running = ids.filter((id) => this.driver.meta(id)!.parent && this.driver.live(id)?.phase !== 'exited');
     if (running.length >= this.limits.runningSpawned)
-      return this.refuse(
-        caller,
-        'start_session',
+      return refuseStart(
         'running',
         `${running.length} sessions started by agents are running, Superspace’s limit. Wait for one to end, or ask the user.`,
         `Superspace didn’t let it start a session: ${running.length} sessions started by agents are already running.`,
       );
-    if (args.worktree === true && !inGitRepo(cwd)) return this.refuse(caller, 'start_session', 'not git', `${cwd} is not in a git repository, so the new session can’t have a worktree of it.`);
+    if (args.worktree === true && !inGitRepo(cwd)) return refuseStart('not git', `${cwd} is not in a git repository, so the new session can’t have a worktree of it.`);
     const sameBackend = targetBackend === parentBackend;
     // Never inherit a Claude model alias onto Codex (or vice versa).
-    const explicitModel = typeof args.model === 'string' && /^[\w.[\]][\w.[\]-]{0,79}$/.test(args.model) ? args.model : undefined;
-    const model = explicitModel ?? (sameBackend ? parent.settings?.model : undefined);
+    const explicitModel = sanitizeModelId(args.model, targetBackend);
+    const model = explicitModel ?? (sameBackend ? sanitizeModelId(parent.settings?.model, targetBackend) : undefined);
     const effort = EFFORTS.includes(args.effort as Effort) ? (args.effort as Effort) : parent.settings?.effort;
     const title = typeof args.title === 'string' && args.title.trim() ? oneLine(args.title, 80) : oneLine(brief.split('\n')[0], 60);
-    const envelope: Envelope = { kind: 'message', from: caller, title: this.title(caller), body: brief };
-    const cohortId = typeof args.cohortId === 'string' && /^[\w-]{1,64}$/.test(args.cohortId.trim()) ? args.cohortId.trim() : undefined;
-    const taskId = typeof args.taskId === 'string' && args.taskId.trim() ? args.taskId.trim() : undefined;
-    if (cohortId && this.missions) {
-      try {
-        // Validate cohort ownership BEFORE launching any worker (even when cohortSize is omitted).
-        const desiredCount = typeof args.cohortSize === 'number' && Number.isFinite(args.cohortSize) ? args.cohortSize : 1;
-        this.missions.sealCohort(cohortId, caller, desiredCount);
-      } catch (err) {
-        const why = err instanceof Error ? err.message : String(err);
-        return this.refuse(caller, 'start_session', 'cohort-owner', why);
+    const callerMode = this.callerModeOf(caller);
+    let targetMode: PermissionMode = callerMode;
+    if (args.mode !== undefined) {
+      if (typeof args.mode !== 'string' || !(PERMISSION_MODES as readonly string[]).includes(args.mode)) {
+        return refuseStart(
+          'mode',
+          `Unknown mode “${String(args.mode)}”. Choose one of: ${PERMISSION_MODES.join(', ')}.`,
+        );
       }
+      const requestedMode = args.mode as PermissionMode;
+      if (permissionModeRank(requestedMode) > permissionModeRank(callerMode)) {
+        return refuseStart(
+          'privilege',
+          `You cannot start a session with broader permissions (${requestedMode}) than yours (${callerMode}).`,
+          `Superspace blocked starting a ${requestedMode} child session: this session runs in ${callerMode} mode.`,
+        );
+      }
+      targetMode = requestedMode;
     }
+    const envelope: Envelope = { kind: 'message', from: caller, title: this.title(caller), body: brief };
+    let registeredChildId: string | undefined;
+    let freshPreBriefWatermark: number | undefined;
+    let cohortMemberRegistered = false;
+    const assertSpawnStillAuthorized = () => {
+      if (!this.driver.has(caller) || this.driver.meta(caller)?.reviewOf) {
+        throw new DriveError(403, 'Caller session is no longer authorized to start child sessions.');
+      }
+      if (!this.driver.toolCallWaiting(caller, legacyId)) {
+        throw new DriveError(409, 'Tool call is no longer waiting.');
+      }
+      if (registeredChildId && (this.hasPendingStop(registeredChildId) || this.wasStoppedByParent(registeredChildId))) {
+        throw new DriveError(409, 'Child session was stopped before initial brief delivery.');
+      }
+      if (registeredChildId && cohortMemberRegistered && cohortId && this.missions && this.missions.isInActiveCohort(registeredChildId)?.cohortId !== cohortId) {
+        throw new DriveError(409, 'Cohort settled before initial brief delivery.');
+      }
+      const latestCallerMode = this.callerModeOf(caller);
+      const maxAllowedRank = Math.min(permissionModeRank(latestCallerMode), permissionModeRank(targetMode));
+      const effectiveChildMode =
+        registeredChildId && permissionModeRank(this.targetModeOf(registeredChildId)) > permissionModeRank(targetMode)
+          ? this.targetModeOf(registeredChildId)
+          : targetMode;
+      if (permissionModeRank(effectiveChildMode) > maxAllowedRank) {
+        throw new DriveError(
+          403,
+          `You cannot start a session with broader permissions (${effectiveChildMode}) than allowed (${permissionModeRank(latestCallerMode) < permissionModeRank(targetMode) ? latestCallerMode : targetMode}).`,
+        );
+      }
+    };
+    const assertSpawnTargetMode = (liveTargetMode: PermissionMode) => {
+      const latestCallerMode = this.callerModeOf(caller);
+      const maxAllowedRank = Math.min(permissionModeRank(latestCallerMode), permissionModeRank(targetMode));
+      const childRank = Math.max(
+        permissionModeRank(liveTargetMode),
+        registeredChildId ? permissionModeRank(this.targetModeOf(registeredChildId)) : 0,
+      );
+      if (!this.driver.has(caller) || this.driver.meta(caller)?.reviewOf || childRank > maxAllowedRank) {
+        throw new DriveError(
+          403,
+          `You cannot deliver the initial brief to a session with broader permissions (${liveTargetMode}) than allowed (${permissionModeRank(latestCallerMode) < permissionModeRank(targetMode) ? latestCallerMode : targetMode}).`,
+        );
+      }
+    };
+    let id: string;
     try {
-      const id = await this.driver.start({
+      id = await this.driver.start({
         cwd,
         backend: targetBackend,
         prompt: wrapAll([envelope]),
         title,
-        // The parent's mode: an agent never picks how much a session may do without asking.
-        settings: { permissionMode: parent.settings?.permissionMode ?? 'default', ...(model ? { model } : {}), ...(effort ? { effort } : {}) },
+        // Monotone privilege ceiling: inherits caller's effective mode or an explicit strictly-narrower downgrade.
+        settings: { permissionMode: targetMode, ...(model ? { model } : {}), ...(effort ? { effort } : {}) },
         worktree: args.worktree === true,
         profile: targetBackend === 'claude' && sameBackend ? parent.profile : undefined,
         clientId: key,
         parent: caller,
         by: `session ${caller}`,
+        assertBeforeWrite: assertSpawnStillAuthorized,
+        assertTargetMode: assertSpawnTargetMode,
+        onRegistered: (childId) => {
+          registeredChildId = childId;
+          this.pendingInitialBriefs.add(childId);
+          // Seed agent_seen with any pre-brief turn watermark so an unrelated pre-brief turn can never settle this cohort!
+          const preBriefTurnAt = this.driver.lastTurn(childId).at;
+          freshPreBriefWatermark = preBriefTurnAt;
+          if (preBriefTurnAt) {
+            try {
+              this.tx(() => {
+                this.db.sql
+                  .prepare(
+                    `INSERT INTO agent_seen (session_id, turn_at, needs) VALUES (?, ?, NULL)
+                     ON CONFLICT(session_id) DO UPDATE SET turn_at = MAX(COALESCE(turn_at, 0), excluded.turn_at)`,
+                  )
+                  .run(childId, preBriefTurnAt);
+              });
+            } catch {
+              // Non-fatal; unread-delivery guard in observe() also blocks pre-brief settlement.
+            }
+          }
+          if (cohortId && this.missions) {
+            this.missions.registerCohortMember(cohortId, caller, childId, key);
+            cohortMemberRegistered = true;
+            this.onMissionChange?.();
+          }
+        },
       });
-      if (cohortId && this.missions) {
-        this.missions.registerCohortMember(cohortId, caller, id);
-        this.onMissionChange?.();
-      }
-      if (taskId && this.missions) {
-        try {
-          this.missions.updateTask(taskId, { ownerSession: id });
-          this.onMissionChange?.();
-        } catch {
-          // Non-fatal if taskId does not exist.
-        }
-      }
-      oplog('agent-started', { session: id, parent: caller, backend: targetBackend, ...(cohortId ? { cohortId } : {}), ...(taskId ? { taskId } : {}) });
-      return done(id);
     } catch (err) {
-      if (cohortId && this.missions) {
-        try {
-          this.missions.recordCohortLaunchFailed(cohortId, caller);
-          this.onMissionChange?.();
-        } catch {
-          // Non-fatal cleanup.
-        }
-      }
+      if (registeredChildId) this.pendingInitialBriefs.delete(registeredChildId);
       const why = err instanceof Error ? err.message : String(err);
+      const uncertainPostWrite = err instanceof DriveError && err.beforeWrite === false;
+      if (cohortMemberRegistered && registeredChildId) {
+        if (uncertainPostWrite) {
+          // Uncertain post-write reset/timeout: enqueue durable CID-pinned brief retry (deduplicated by `cid = key`)
+          // so reconcileDelivered resolves confirmed writes and pump() wakes idle workers without stranding the cohort!
+          const retryChildId = registeredChildId;
+          try {
+            this.tx(() => {
+              this.db.sql
+                .prepare(
+                  `INSERT OR IGNORE INTO agent_mail
+                   (id, from_session, to_session, kind, event, title, body, at, state, cid, sent_at, dedupe_key)
+                   VALUES (?, ?, ?, 'message', NULL, ?, ?, ?, 'queued', ?, ?, ?)`,
+                )
+                .run(`brief:${retryChildId}`, caller, retryChildId, this.title(caller), brief, Date.now(), key, Date.now(), `brief-cid:${key}`);
+            });
+          } catch {
+            // Non-fatal.
+          }
+        } else if (this.hasPendingStop(registeredChildId)) {
+          // Pending stop owns settlement; persist deferred release op in case the pending stop later rolls back!
+          if (cohortId && this.missions) {
+            const summary = `Launch failed: ${oneLine(why, 160)}`;
+            const opKey = `release:${registeredChildId}`;
+            if (!persistPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: registeredChildId, summary })) {
+              this.pendingCohortRetries.set(opKey, () =>
+                this.runPendingCohortOp({ opKey, kind: 'release_child', cohortId, parentSession: caller, childSession: registeredChildId, summary }),
+              );
+            }
+          }
+        } else {
+          // Child was registered in the cohort before initial prompt delivery threw:
+          // release it cleanly so the cohort is never stranded behind an unstarted idle worker.
+          releaseRegisteredChildOnFailure(registeredChildId, why);
+        }
+      } else {
+        accountCohortFailureAtomically();
+      }
       // Not logged in, say: something only Oskar can fix.
       return this.refuse(
         caller,
@@ -1278,13 +2647,223 @@ export class Messaging extends EventEmitter {
         `Superspace couldn’t start it: ${why}`,
         err instanceof DriveError && err.status === 412 ? `Superspace couldn’t start the session it asked for: ${why}` : undefined,
       );
+    } finally {
+      if (registeredChildId) this.pendingInitialBriefs.delete(registeredChildId);
     }
+
+    // Session launched & initial brief delivered cleanly; reconcile cohort membership & optional task link
+    // separately so a transient task-binding error never falsely marks a working child as launch-failed!
+    try {
+      reconcileSpawnedCohort(id, freshPreBriefWatermark);
+    } catch (err) {
+      oplog('agent-cohort-reconcile-failed', { session: id, error: errorCode(err) });
+    }
+    try {
+      bindLinkedTask(id);
+    } catch (err) {
+      oplog('agent-task-bind-failed', { session: id, taskId, error: errorCode(err) });
+    }
+    this.observe(id);
+    oplog('agent-started', { session: id, parent: caller, backend: targetBackend, ...(cohortId ? { cohortId } : {}), ...(taskId ? { taskId } : {}) });
+    return done(id);
+  }
+
+  /** Executes a durable or retried cohort failure/release operation atomically inside one SQLite tx. */
+  private runPendingCohortOp(op: {
+    opKey: string;
+    kind: 'launch_failed' | 'release_child';
+    cohortId?: string;
+    parentSession: string;
+    childSession?: string;
+    attemptKey?: string;
+    summary?: string;
+  }): boolean {
+    if (!this.missions) return true;
+    // Pending stops retain settlement ownership: defer release_child ops until the stop either confirms or rolls back!
+    if (op.kind === 'release_child' && op.childSession && this.hasPendingStop(op.childSession)) {
+      return false;
+    }
+    let shouldPump = false;
+    let changed = false;
+    try {
+      this.tx(() => {
+        if (op.kind === 'launch_failed' && op.cohortId) {
+          if (this.missions!.ownsUnsettledCohort(op.cohortId, op.parentSession)) {
+            const settlement = this.missions!.recordCohortLaunchFailed(op.cohortId, op.parentSession, op.attemptKey);
+            if (settlement.cohort) changed = true;
+            const aboutChild = settlement.cohort?.members[settlement.cohort.members.length - 1]?.childSession;
+            if (settlement.settledAll && settlement.batchedSummary && aboutChild && this.canPersistNoticeFor(op.parentSession)) {
+              this.enqueueNotice(aboutChild, op.parentSession, 'turn', settlement.batchedSummary, {
+                maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                dedupeKey: `cohort:${op.cohortId}`,
+              });
+              if (this.driver.has(op.parentSession)) shouldPump = true;
+            }
+          }
+        } else if (op.kind === 'release_child' && op.childSession) {
+          const released = this.missions!.releaseCohortOnBlocker(op.childSession, op.summary ?? 'Launch failed');
+          if (released) {
+            changed = true;
+            if (released.settledAll && released.batchedSummary && this.canPersistNoticeFor(op.parentSession)) {
+              this.enqueueNotice(op.childSession, op.parentSession, 'turn', released.batchedSummary, {
+                maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                dedupeKey: `cohort:${released.cohortId}`,
+              });
+              if (this.driver.has(op.parentSession)) shouldPump = true;
+            }
+          } else if (op.cohortId && this.missions!.ownsUnsettledCohort(op.cohortId, op.parentSession)) {
+            // Only fall back to failed-slot accounting if NO membership row exists for (cohortId, childSession)
+            // so an already-settled member is never double-counted as an additional failed launch!
+            const hasMember = this.db.sql
+              .prepare('SELECT 1 AS ok FROM mission_cohorts WHERE cohort_id = ? AND child_session = ?')
+              .get(op.cohortId, op.childSession) as { ok?: number } | undefined;
+            if (hasMember?.ok !== 1) {
+              const settlement = this.missions!.recordCohortLaunchFailed(
+                op.cohortId,
+                op.parentSession,
+                op.attemptKey ?? `release:${op.childSession}`,
+              );
+              if (settlement.cohort) changed = true;
+              const aboutChild = settlement.cohort?.members[settlement.cohort.members.length - 1]?.childSession;
+              if (settlement.settledAll && settlement.batchedSummary && aboutChild && this.canPersistNoticeFor(op.parentSession)) {
+                this.enqueueNotice(aboutChild, op.parentSession, 'turn', settlement.batchedSummary, {
+                  maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                  dedupeKey: `cohort:${op.cohortId}`,
+                });
+                if (this.driver.has(op.parentSession)) shouldPump = true;
+              }
+            }
+          }
+        }
+        this.db.sql.prepare('DELETE FROM mission_cohort_pending_ops WHERE op_key = ?').run(op.opKey);
+      });
+    } catch {
+      return false;
+    }
+    if (changed) this.onMissionChange?.();
+    if (shouldPump) void this.pump(op.parentSession);
+    return true;
   }
 
   // ---- Turns, notices and delivery ------------------------------------------------------
 
   private observeAll(): void {
     if (!this.started || this.closed) return;
+    // Drain durable SQLite pending cohort ops first (survives restarts across transient DB errors).
+    try {
+      const pendingRows = this.db.sql
+        .prepare('SELECT op_key, kind, cohort_id, parent_session, child_session, attempt_key, summary FROM mission_cohort_pending_ops ORDER BY created_at ASC')
+        .all() as Array<{
+          op_key: string;
+          kind: 'launch_failed' | 'release_child';
+          cohort_id: string | null;
+          parent_session: string;
+          child_session: string | null;
+          attempt_key: string | null;
+          summary: string | null;
+        }>;
+      for (const r of pendingRows) {
+        this.runPendingCohortOp({
+          opKey: r.op_key,
+          kind: r.kind,
+          cohortId: r.cohort_id ?? undefined,
+          parentSession: r.parent_session,
+          childSession: r.child_session ?? undefined,
+          attemptKey: r.attempt_key ?? undefined,
+          summary: r.summary ?? undefined,
+        });
+      }
+    } catch {
+      // Retry next tick.
+    }
+    if (this.needsStartupStopCleanup) {
+      try {
+        const staleRows = this.db.sql
+          .prepare("SELECT session_id, parent_session, state, runner_pid, call_key FROM agent_stop_requests WHERE state IN ('preparing', 'dispatching')")
+          .all() as Array<{ session_id: string; parent_session: string; state: string; runner_pid: number | null; call_key: string | null }>;
+        const toRecover = staleRows.filter((r) => !this.stopLocks.has(r.session_id) && !this.pendingStopPromotions.has(r.session_id));
+        let keptUnavailable = false;
+        const toReissueStop: Array<{ sid: string; parentSession: string; runnerPid: number | null; stopCallKey: string | null }> = [];
+        if (toRecover.length > 0) {
+          this.tx(() => {
+            for (const { session_id: sid, parent_session: parentSession, state, runner_pid: runnerPid, call_key: stopCallKey } of toRecover) {
+              if (state === 'dispatching' || this.driver.live(sid)?.phase === 'exited') {
+                this.db.sql.prepare("UPDATE agent_stop_requests SET state = 'dispatched' WHERE session_id = ? AND state IN ('preparing', 'dispatching')").run(sid);
+                this.db.sql.prepare('UPDATE goals SET allow_exited_resume = 0 WHERE session_id = ? AND allow_exited_resume = 1').run(sid);
+                if (this.driver.live(sid)?.phase === 'exited') {
+                  this.recordStoppedSessionTx(sid);
+                  this.stoppedByParent.add(sid);
+                } else if (this.driver.has(sid)) {
+                  toReissueStop.push({ sid, parentSession, runnerPid, stopCallKey });
+                }
+              } else if (this.driver.unavailable(sid)) {
+                keptUnavailable = true;
+              } else {
+                this.db.sql.prepare("DELETE FROM agent_stop_requests WHERE session_id = ? AND state = 'preparing'").run(sid);
+              }
+            }
+          });
+        }
+        if (toRecover.length === staleRows.length && !keptUnavailable) this.needsStartupStopCleanup = false;
+        for (const item of toReissueStop) {
+          this.reissueAuthorizedRecoveryStop(item.sid, item.parentSession, item.runnerPid, item.stopCallKey);
+        }
+      } catch {
+        // Retry next tick.
+      }
+    }
+    if (this.pendingStopPromotions.size > 0) {
+      for (const sid of [...this.pendingStopPromotions]) {
+        const promoPump = new Set<string>();
+        try {
+          this.tx(() => {
+            this.db.sql.prepare("UPDATE agent_stop_requests SET state = 'dispatched' WHERE session_id = ?").run(sid);
+            this.drainQueuedMessagesForStopped(sid, 'stopped by parent', promoPump);
+            this.db.sql.prepare("UPDATE agent_mail SET cid = NULL, sent_at = NULL WHERE to_session = ? AND state = 'queued'").run(sid);
+          });
+          this.pendingStopPromotions.delete(sid);
+          for (const targetId of promoPump) void this.pump(targetId);
+        } catch {
+          // Retry next tick.
+        }
+      }
+    }
+    // Continuously reconcile any 'dispatched' stop markers whose target runner is STILL live (e.g. after
+    // a crash or failed recovery stop write) so no worker can ever remain stranded behind a stop barrier!
+    try {
+      const dispatchedLive = this.db.sql
+        .prepare("SELECT session_id, parent_session, runner_pid, call_key FROM agent_stop_requests WHERE state = 'dispatched'")
+        .all() as Array<{ session_id: string; parent_session: string; runner_pid: number | null; call_key: string | null }>;
+      const nowMs = Date.now();
+      for (const { session_id: sid, parent_session: parentSession, runner_pid: runnerPid, call_key: stopCallKey } of dispatchedLive) {
+        if (this.stopLocks.has(sid) || !this.driver.has(sid) || this.driver.live(sid)?.phase === 'exited') continue;
+        const lastTry = this.stopRecoveryAt.get(sid) ?? 0;
+        if (nowMs - lastTry >= 3000) {
+          this.reissueAuthorizedRecoveryStop(sid, parentSession, runnerPid, stopCallKey);
+        }
+      }
+    } catch {
+      // Retry next tick.
+    }
+    if (this.abandonedStopPreps.size > 0) {
+      for (const [sid, gen] of [...this.abandonedStopPreps.entries()]) {
+        try {
+          this.tx(() => {
+            this.db.sql
+              .prepare("DELETE FROM agent_stop_requests WHERE session_id = ? AND state IN ('preparing', 'dispatching') AND created_at = ?")
+              .run(sid, gen);
+          });
+          this.abandonedStopPreps.delete(sid);
+        } catch {
+          // Retry next tick.
+        }
+      }
+    }
+    if (this.pendingCohortRetries.size > 0) {
+      for (const [retryKey, fn] of [...this.pendingCohortRetries.entries()]) {
+        if (fn()) this.pendingCohortRetries.delete(retryKey);
+      }
+    }
     for (const id of this.driver.ids()) this.observe(id);
     const tracked = new Set<string>();
     for (const q of [
@@ -1316,14 +2895,19 @@ export class Messaging extends EventEmitter {
     const { at, reply, oskarAt } = this.driver.lastTurn(id);
     const familyOskarAt = this.oskarAt(id);
     let noteCleared = false;
+    let committedStopCleanup = false;
+    const toPump = new Set<string>([id]);
     try {
       this.tx(() => {
         const now = Date.now();
         // Reconcile any crashed post-send delivery FIRST so watches exist before turn_at advances!
         this.reconcileDelivered(id);
-        let seen = this.db.sql.prepare('SELECT turn_at, needs FROM agent_seen WHERE session_id = ?').get(id) as { turn_at: number | null; needs: string | null } | undefined;
+        let seen = this.db.sql
+          .prepare('SELECT turn_at, needs, brief_confirmed FROM agent_seen WHERE session_id = ?')
+          .get(id) as { turn_at: number | null; needs: string | null; brief_confirmed?: number } | undefined;
         let seenTurnAt: number | undefined = seen?.turn_at ?? undefined;
         let seenNeeds: string | undefined = seen?.needs ?? undefined;
+        let seenBriefConfirmed = Number(seen?.brief_confirmed ?? 0) === 1;
         let seenDirty = false;
         if (!seen) {
           // First look: nothing to report about the past, except for a session an agent just started,
@@ -1331,6 +2915,7 @@ export class Messaging extends EventEmitter {
           const fresh = !!meta.parent && now - meta.createdAt < 10 * MIN;
           seenTurnAt = fresh ? undefined : at;
           seenNeeds = fresh ? undefined : needs;
+          seenBriefConfirmed = !fresh;
           seenDirty = true;
         }
         if (oskarAt) {
@@ -1348,44 +2933,166 @@ export class Messaging extends EventEmitter {
           }
         }
         const notify = (to: string[], event: NoticeEvent) => {
-          for (const r of new Set(to)) if (r !== id && this.driver.has(r)) this.enqueueNotice(id, r, event, reply);
-        };
-        if (at && at > (seenTurnAt ?? 0)) {
-          seenTurnAt = at;
-          seenDirty = true;
-          // Whoever wrote to it hears once; the session that started it hears every time
-          // (or once as a batched cohort settlement when spawned with a cohortId).
-          const currentWatches = this.db.sql.prepare('SELECT watcher, target, since, cid FROM agent_watches WHERE target = ?').all(id) as unknown as WatchRow[];
-          const matched = currentWatches.filter((w) => w.since < at && (!w.cid || this.driver.delivery(id, w.cid) === 'read'));
-          for (const w of matched) this.db.sql.prepare('DELETE FROM agent_watches WHERE watcher = ? AND target = ?').run(w.watcher, w.target);
-          const isBlocker = Boolean(needs && needs !== seenNeeds);
-          const inCohort = !isBlocker && meta.parent ? this.missions?.isInActiveCohort(id) : undefined;
-          let notifyParent = Boolean(meta.parent);
-          if (inCohort && meta.parent && this.missions) {
-            const settlement = this.missions.recordCohortChildSettled(id, oneLine(reply ?? 'Finished turn.', 400));
-            this.onMissionChange?.();
-            notifyParent = false;
-            if (settlement.settledAll && settlement.batchedSummary && this.driver.has(meta.parent)) {
-              this.enqueueNotice(id, meta.parent, 'turn', settlement.batchedSummary);
+          for (const r of new Set(to)) {
+            if (r !== id && this.driver.has(r)) {
+              this.enqueueNotice(id, r, event, reply);
+              toPump.add(r);
             }
           }
-          const to = [...(notifyParent && meta.parent ? [meta.parent] : []), ...matched.map((w) => w.watcher)];
-          notify(to, isBlocker ? 'needs-you' : 'turn');
-          if (needs) seenNeeds = needs;
+        };
+        const stopReq = this.db.sql
+          .prepare('SELECT parent_session, summary, state FROM agent_stop_requests WHERE session_id = ?')
+          .get(id) as { parent_session: string; summary: string; state: string } | undefined;
+        const isStopDispatched = Boolean(stopReq && (stopReq.state === 'dispatched' || this.pendingStopPromotions.has(id)));
+        // Treat BOTH a live session with any stopReq AND an exited session still in 'preparing' as stopPending,
+        // so observe() NEVER commits an unverified 'preparing' stop before Driver.stop verifies exit!
+        const stopPending = Boolean(stopReq && (live.phase !== 'exited' || !isStopDispatched));
+        let settledByStop = false;
+        // Prioritize confirmed dispatched stop settlement BEFORE turn processing when exit and a final turn arrive together!
+        if (live.phase === 'exited' && stopReq && isStopDispatched) {
+          this.db.sql.prepare('DELETE FROM agent_stop_requests WHERE session_id = ?').run(id);
+          this.recordStoppedSessionTx(id);
+          this.db.sql.prepare('UPDATE goals SET allow_exited_resume = 0 WHERE session_id = ? AND allow_exited_resume = 1').run(id);
+          committedStopCleanup = true;
+          this.drainQueuedMessagesForStopped(id, 'stopped by parent', toPump);
+          this.db.sql.prepare("UPDATE agent_mail SET cid = NULL, sent_at = NULL WHERE to_session = ? AND state = 'queued'").run(id);
+          this.reconcileFinalTurnOnConfirmedStop(id, toPump);
+          if (at && at > (seenTurnAt ?? 0)) {
+            seenTurnAt = at;
+            seenDirty = true;
+          }
+          const released = this.missions?.releaseCohortOnBlocker(id, stopReq.summary);
+          if (released) {
+            settledByStop = true;
+            this.onMissionChange?.();
+            if (released.settledAll && released.batchedSummary && this.canPersistNoticeFor(stopReq.parent_session)) {
+              this.enqueueNotice(id, stopReq.parent_session, 'turn', released.batchedSummary, {
+                maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                dedupeKey: `cohort:${released.cohortId}`,
+              });
+              if (this.driver.has(stopReq.parent_session)) toPump.add(stopReq.parent_session);
+            }
+          }
+        }
+        if (at && at > (seenTurnAt ?? 0)) {
+          const isBlocker = Boolean(needs && needs !== seenNeeds);
+          const inActiveCohort = meta.parent ? this.missions?.isInActiveCohort(id) : undefined;
+          const childPhaseSettled = live.phase === 'idle' || live.phase === 'exited';
+          // While a stop, initial brief delivery, or active working turn is in flight on an active cohort child,
+          // defer advancing seenTurnAt so neither a failed stop nor an unrelated pre-brief turn can prematurely settle it!
+          if (!((stopPending || this.pendingInitialBriefs.has(id) || !childPhaseSettled) && inActiveCohort)) {
+            seenTurnAt = at;
+            seenDirty = true;
+            // Whoever wrote to it hears once; the session that started it hears every time
+            // (or once as a batched cohort settlement when spawned with a cohortId).
+            const currentWatches = this.db.sql.prepare('SELECT watcher, target, since, cid FROM agent_watches WHERE target = ?').all(id) as unknown as WatchRow[];
+            const matched = currentWatches.filter((w) => w.since < at && (!w.cid || this.driver.delivery(id, w.cid) === 'read'));
+            for (const w of matched) this.db.sql.prepare('DELETE FROM agent_watches WHERE watcher = ? AND target = ?').run(w.watcher, w.target);
+            // For children started via start_session (meta.clientId set), require confirmed 'read' of the
+            // originating brief once — then persist `brief_confirmed = 1` in `agent_seen` so later log
+            // compaction never suppresses subsequent parent turn notifications!
+            const initialBriefRead =
+              !meta.clientId ||
+              seenBriefConfirmed ||
+              this.driver.delivery(id, meta.clientId) === 'read' ||
+              Boolean(meta.parent && this.driver.delivery(id, callKey(meta.parent, meta.clientId)) === 'read');
+            if (initialBriefRead && !seenBriefConfirmed && meta.clientId) {
+              seenBriefConfirmed = true;
+              seenDirty = true;
+            }
+            const inCohort = !isBlocker && !settledByStop && initialBriefRead ? inActiveCohort : undefined;
+            let notifyParent = Boolean(meta.parent) && !settledByStop && initialBriefRead;
+            if (inCohort && meta.parent && this.missions) {
+              const settlement = this.missions.recordCohortChildSettled(id, oneLine(reply ?? 'Finished turn.', 400));
+              this.db.sql.prepare('DELETE FROM agent_mail WHERE to_session = ? AND id = ?').run(id, `brief:${id}`);
+              this.onMissionChange?.();
+              notifyParent = false;
+              if (settlement.settledAll && settlement.batchedSummary && this.canPersistNoticeFor(meta.parent)) {
+                this.enqueueNotice(id, meta.parent, 'turn', settlement.batchedSummary, {
+                  maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                  dedupeKey: `cohort:${inCohort.cohortId}`,
+                });
+                if (this.driver.has(meta.parent)) toPump.add(meta.parent);
+              }
+            } else if (isBlocker && meta.parent && this.missions && !stopPending && !settledByStop) {
+              // A cohort child hitting a blocker on turn end must ALSO release from cohort batching
+              // so earlier settled siblings are never stranded waiting for it.
+              const released = this.missions.releaseCohortOnBlocker(id);
+              if (released) {
+                this.db.sql.prepare('DELETE FROM agent_mail WHERE to_session = ? AND id = ?').run(id, `brief:${id}`);
+                this.onMissionChange?.();
+                if (released.settledAll && released.batchedSummary && this.canPersistNoticeFor(meta.parent)) {
+                  this.enqueueNotice(id, meta.parent, 'turn', released.batchedSummary, {
+                    maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                    dedupeKey: `cohort:${released.cohortId}`,
+                  });
+                  if (this.driver.has(meta.parent)) toPump.add(meta.parent);
+                }
+              }
+            }
+            const to = [...(notifyParent && meta.parent ? [meta.parent] : []), ...matched.map((w) => w.watcher)];
+            notify(to, isBlocker ? 'needs-you' : 'turn');
+            if (needs) seenNeeds = needs;
+          }
         }
         if (needs !== seenNeeds) {
-          // Newly waiting for Oskar mid-turn (a prompt): never suppress behind cohort batching.
-          if (needs && meta.parent) {
-            this.missions?.releaseCohortOnBlocker(id);
-            notify([meta.parent], 'needs-you');
+          const inActiveCohortForBlocker = Boolean(needs && meta.parent && this.missions?.isInActiveCohort(id));
+          // While a stop is pending OR initial brief delivery / startup spawn replays are in flight, defer blocker cohort
+          // accounting (and seenNeeds) so neither a failed stop nor an in-flight launch can prematurely settle/strand it.
+          if (!((stopPending || this.pendingReplaySpawns > 0 || this.pendingInitialBriefs.has(id)) && inActiveCohortForBlocker)) {
+            // Newly waiting for Oskar mid-turn (a prompt): never suppress behind cohort batching,
+            // and flush the cohort summary if releasing this child settles the rest of the cohort.
+            if (needs && meta.parent) {
+              if (!stopPending && !settledByStop) {
+                const released = this.missions?.releaseCohortOnBlocker(id);
+                if (released) {
+                  this.onMissionChange?.();
+                  if (released.settledAll && released.batchedSummary && this.canPersistNoticeFor(meta.parent)) {
+                    this.enqueueNotice(id, meta.parent, 'turn', released.batchedSummary, {
+                      maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                      dedupeKey: `cohort:${released.cohortId}`,
+                    });
+                    if (this.driver.has(meta.parent)) toPump.add(meta.parent);
+                  }
+                }
+              }
+              notify([meta.parent], 'needs-you');
+            }
+            seenNeeds = needs;
+            seenDirty = true;
           }
-          seenNeeds = needs;
-          seenDirty = true;
+        }
+        // Any confirmed terminal exit of an active cohort child (user stop, crash, runner loss) without a turn
+        // must still release and settle its cohort so siblings are never stranded indefinitely
+        // (skipped while stopPending or while startup spawn replays are still delivering initial briefs).
+        if (
+          live.phase === 'exited' &&
+          meta.parent &&
+          !settledByStop &&
+          !stopPending &&
+          this.pendingReplaySpawns === 0 &&
+          !this.pendingInitialBriefs.has(id) &&
+          this.missions?.isInActiveCohort(id)
+        ) {
+          // Atomically discard any unresolved brief retry alongside terminal settlement so pump()
+          // can NEVER restart a worker that has already been terminally settled!
+          this.db.sql.prepare('DELETE FROM agent_mail WHERE to_session = ? AND id = ?').run(id, `brief:${id}`);
+          const released = this.missions.releaseCohortOnBlocker(id, 'Ended without a reply');
+          if (released) {
+            this.onMissionChange?.();
+            if (released.settledAll && released.batchedSummary && this.canPersistNoticeFor(meta.parent)) {
+              this.enqueueNotice(id, meta.parent, 'turn', released.batchedSummary, {
+                maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                dedupeKey: `cohort:${released.cohortId}`,
+              });
+              if (this.driver.has(meta.parent)) toPump.add(meta.parent);
+            }
+          }
         }
         if (seenDirty) {
           this.db.sql
-            .prepare('INSERT OR REPLACE INTO agent_seen (session_id, turn_at, needs) VALUES (?, ?, ?)')
-            .run(id, seenTurnAt ?? null, seenNeeds ?? null);
+            .prepare('INSERT OR REPLACE INTO agent_seen (session_id, turn_at, needs, brief_confirmed) VALUES (?, ?, ?, ?)')
+            .run(id, seenTurnAt ?? null, seenNeeds ?? null, seenBriefConfirmed ? 1 : 0);
         }
         // Mail it was sent: read, or never read because it ended first.
         const sentMail = this.db.sql
@@ -1393,10 +3100,35 @@ export class Messaging extends EventEmitter {
           .all(id) as unknown as MailRow[];
         for (const m of sentMail) {
           const d = this.driver.delivery(id, m.cid!);
-          if (d === 'unread' || (d === 'unknown' && now - (m.sent_at ?? 0) < HOUR)) continue;
+          const isCohortNotice = m.kind === 'notice' && Boolean(m.dedupe_key);
+          if (d === 'unread' || (d === 'unknown' && (isCohortNotice || now - (m.sent_at ?? 0) < HOUR))) continue;
+          if (d === 'lost' && isCohortNotice) {
+            // Restore lost cohort summary to queued without auto-resuming an exited parent!
+            this.db.sql
+              .prepare("UPDATE agent_mail SET state = 'queued', cid = NULL, sent_at = NULL WHERE id = ?")
+              .run(m.id);
+            continue;
+          }
           this.db.sql.prepare('DELETE FROM agent_mail WHERE id = ?').run(m.id);
           if (d === 'lost') this.db.sql.prepare('DELETE FROM agent_watches WHERE cid = ?').run(m.cid!);
-          if (d === 'lost' && m.kind === 'message') this.enqueueNotice(id, m.from_session, 'not-read', m.body);
+          if (d === 'lost' && m.kind === 'message') {
+            if (m.id.startsWith('brief:') && this.missions?.isInActiveCohort(id)) {
+              const released = this.missions.releaseCohortOnBlocker(id, 'Launch failed: initial brief was not read');
+              if (released) {
+                this.onMissionChange?.();
+                if (released.settledAll && released.batchedSummary && this.canPersistNoticeFor(m.from_session)) {
+                  this.enqueueNotice(id, m.from_session, 'turn', released.batchedSummary, {
+                    maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                    dedupeKey: `cohort:${released.cohortId}`,
+                  });
+                  if (this.driver.has(m.from_session)) toPump.add(m.from_session);
+                }
+              }
+            } else {
+              this.enqueueNotice(id, m.from_session, 'not-read', m.body);
+              toPump.add(m.from_session);
+            }
+          }
         }
         // Oskar wrote to it, or to a session it works with, since: whatever it needed him for here is seen.
         const note = this.db.sql.prepare('SELECT at FROM agent_notes WHERE session_id = ?').get(id) as { at: number } | undefined;
@@ -1406,36 +3138,54 @@ export class Messaging extends EventEmitter {
           noteCleared = true;
         }
       });
+      // Remove in-memory promotion ONLY AFTER SQLite commit succeeds!
+      if (committedStopCleanup) {
+        this.stoppedByParent.add(id);
+        this.pendingStopPromotions.delete(id);
+        this.abandonedStopPreps.delete(id);
+      }
     } catch {
       // Logged in tx(); do not proceed to pump while DB writes are failing.
       return;
     }
     if (noteCleared) this.emit('attention', id);
-    void this.pump(id);
+    if ((live.phase === 'idle' || live.phase === 'exited') && this.missions?.hasUnsettledCohortForParent(id)) {
+      this.reconcileAbandonedCohortsForParent(id);
+    }
+    for (const targetId of toPump) void this.pump(targetId);
   }
 
   /** Inserts a notice inside an active SQLite transaction. */
-  private enqueueNotice(about: string, to: string, event: NoticeEvent, text?: string): void {
+  private enqueueNotice(about: string, to: string, event: NoticeEvent, text?: string, opts?: { maxChars?: number; dedupeKey?: string }): void {
+    const cap = opts?.maxChars ?? 1500;
+    const dedupeKey = opts?.dedupeKey ?? null;
     const title = this.title(about);
     const body =
       event === 'turn'
-        ? `“${title}” finished its turn.${text ? `\n\nIt said:\n${text.slice(0, 1500)}` : ''}`
+        ? `“${title}” finished its turn.${text ? `\n\nIt said:\n${text.slice(0, cap)}` : ''}`
         : event === 'needs-you'
-          ? `“${title}” is waiting for the user: ${this.needsOf(this.driver.live(about)) ?? 'their answer'}. Only the user can answer it; mention it to them if it holds up your work.${text ? `\n\nIt last said:\n${text.slice(0, 1500)}` : ''}`
+          ? `“${title}” is waiting for the user: ${this.needsOf(this.driver.live(about)) ?? 'their answer'}. Only the user can answer it; mention it to them if it holds up your work.${text ? `\n\nIt last said:\n${text.slice(0, cap)}` : ''}`
           : `“${title}” ended before reading your message, so it never got it: “${oneLine(text ?? '', 200)}”. Send it again if it still matters.`;
-    // Only the latest word about a session matters: an older notice still waiting is replaced.
-    if (event !== 'not-read') {
+    // Ordinary notices only replace queued notices of the SAME event with dedupe_key IS NULL;
+    // cohort notices carry a distinct dedupe_key so ordinary turns/watches never erase a cohort summary.
+    if (dedupeKey) {
       this.db.sql
-        .prepare("DELETE FROM agent_mail WHERE kind = 'notice' AND state = 'queued' AND from_session = ? AND to_session = ? AND (event IS NULL OR event != 'not-read')")
-        .run(about, to);
+        .prepare("DELETE FROM agent_mail WHERE kind = 'notice' AND state = 'queued' AND to_session = ? AND dedupe_key = ?")
+        .run(to, dedupeKey);
+    } else if (event !== 'not-read') {
+      this.db.sql
+        .prepare("DELETE FROM agent_mail WHERE kind = 'notice' AND state = 'queued' AND from_session = ? AND to_session = ? AND event = ? AND dedupe_key IS NULL")
+        .run(about, to, event);
     }
     this.db.sql
-      .prepare("INSERT INTO agent_mail (id, from_session, to_session, kind, event, title, body, at, state, cid, sent_at) VALUES (?, ?, ?, 'notice', ?, ?, ?, ?, 'queued', NULL, NULL)")
-      .run(randomUUID(), about, to, event, title, body, Date.now());
-    // A session that never gets back to its notices (ended for good) keeps only the latest 20.
-    const overflow = this.db.sql
-      .prepare("SELECT id FROM agent_mail WHERE to_session = ? AND kind = 'notice' AND state = 'queued' ORDER BY at DESC LIMIT -1 OFFSET 20")
-      .all(to) as { id: string }[];
+      .prepare("INSERT INTO agent_mail (id, from_session, to_session, kind, event, title, body, at, state, cid, sent_at, dedupe_key) VALUES (?, ?, ?, 'notice', ?, ?, ?, ?, 'queued', NULL, NULL, ?)")
+      .run(randomUUID(), about, to, event, title, body, Date.now(), dedupeKey);
+    // Keep separate 20-notice retention pools for ordinary notices vs cohort settlement summaries
+    // so high-volume ordinary notices can never evict a queued cohort summary.
+    const overflowQuery = dedupeKey
+      ? "SELECT id FROM agent_mail WHERE to_session = ? AND kind = 'notice' AND state = 'queued' AND dedupe_key IS NOT NULL ORDER BY at DESC LIMIT -1 OFFSET 20"
+      : "SELECT id FROM agent_mail WHERE to_session = ? AND kind = 'notice' AND state = 'queued' AND dedupe_key IS NULL ORDER BY at DESC LIMIT -1 OFFSET 20";
+    const overflow = this.db.sql.prepare(overflowQuery).all(to) as { id: string }[];
     for (const row of overflow) this.db.sql.prepare('DELETE FROM agent_mail WHERE id = ?').run(row.id);
   }
 
@@ -1448,6 +3198,7 @@ export class Messaging extends EventEmitter {
         this.db.sql.prepare('DELETE FROM agent_notes WHERE session_id = ?').run(id);
         this.db.sql.prepare('DELETE FROM agent_oskar WHERE session_id = ?').run(id);
         this.db.sql.prepare('DELETE FROM agent_wakes WHERE to_session = ?').run(id);
+        this.db.sql.prepare('DELETE FROM agent_stop_requests WHERE session_id = ?').run(id);
       });
     } catch {
       // Logged in tx().
@@ -1476,16 +3227,23 @@ export class Messaging extends EventEmitter {
   private commitDelivered(id: string, rows: MailRow[], cid: string, sentAt: number): void {
     let anyTransitioned = false;
     for (const m of rows) {
-      if (m.kind === 'notice') {
+      if (m.kind === 'notice' && !m.dedupe_key) {
         const res = this.db.sql.prepare("DELETE FROM agent_mail WHERE id = ? AND state = 'queued' AND cid = ?").run(m.id, cid);
         if (Number(res.changes) > 0) anyTransitioned = true;
       } else {
+        // Retain both messages AND cohort notices (dedupe_key IS NOT NULL) in 'sent' state until confirmed read!
         const res = this.db.sql.prepare("UPDATE agent_mail SET state = 'sent', sent_at = ? WHERE id = ? AND state = 'queued' AND cid = ?").run(sentAt, m.id, cid);
         if (Number(res.changes) > 0) {
           anyTransitioned = true;
-          this.db.sql
-            .prepare('INSERT OR REPLACE INTO agent_watches (watcher, target, since, cid) VALUES (?, ?, ?, ?)')
-            .run(m.from_session, id, sentAt, cid);
+          if (m.kind === 'message') {
+            // Initial cohort brief recovery is settled via cohort batching, never via an ordinary parent watch.
+            const isCohortBriefRetry = m.id.startsWith('brief:') && Boolean(this.missions?.isInActiveCohort(id));
+            if (!isCohortBriefRetry) {
+              this.db.sql
+                .prepare('INSERT OR REPLACE INTO agent_watches (watcher, target, since, cid) VALUES (?, ?, ?, ?)')
+                .run(m.from_session, id, sentAt, cid);
+            }
+          }
         }
       }
     }
@@ -1519,8 +3277,11 @@ export class Messaging extends EventEmitter {
           .all(id) as unknown as MailRow[];
         if (!queued.length) return;
       }
+      // Never deliver or restart a session while a parent stop request is pending.
+      const stopping = this.db.sql.prepare('SELECT 1 AS ok FROM agent_stop_requests WHERE session_id = ?').get(id) as { ok?: number } | undefined;
+      if (stopping?.ok === 1) return;
       // Revalidate delegation ceilings against current permission modes (fail closed if sender is unavailable or deleted).
-      const targetMode = this.modeOf(id);
+      const targetMode = this.targetModeOf(id);
       const heldUnavailable: MailRow[] = [];
       const blocked: MailRow[] = [];
       for (const m of queued) {
@@ -1528,7 +3289,7 @@ export class Messaging extends EventEmitter {
         if (!this.driver.has(m.from_session)) {
           if (this.driver.unavailable(m.from_session)) heldUnavailable.push(m);
           else blocked.push(m);
-        } else if (permissionModeRank(this.modeOf(m.from_session)) < permissionModeRank(targetMode)) {
+        } else if (permissionModeRank(this.callerModeOf(m.from_session)) < permissionModeRank(targetMode)) {
           blocked.push(m);
         }
       }
@@ -1538,7 +3299,7 @@ export class Messaging extends EventEmitter {
           for (const m of blocked) {
             this.db.sql.prepare('DELETE FROM agent_mail WHERE id = ?').run(m.id);
             const senderExists = this.driver.has(m.from_session);
-            const senderMode = senderExists ? this.modeOf(m.from_session) : 'unknown';
+            const senderMode = senderExists ? this.callerModeOf(m.from_session) : 'unknown';
             oplog('agent-refused', { session: m.from_session, tool: 'send_message', reason: senderExists ? 'privilege-changed' : 'sender-gone' });
             if (senderExists) {
               blockedSenders.add(m.from_session);
@@ -1547,7 +3308,7 @@ export class Messaging extends EventEmitter {
           }
         });
         for (const sender of blockedSenders) {
-          this.setNote(sender, `Superspace blocked a queued message to “${this.title(id)}” (${targetMode}): this session runs in ${this.modeOf(sender)} mode.`);
+          this.setNote(sender, `Superspace blocked a queued message to “${this.title(id)}” (${targetMode}): this session runs in ${this.callerModeOf(sender)} mode.`);
         }
       }
       if (blocked.length || heldUnavailable.length) {
@@ -1572,15 +3333,55 @@ export class Messaging extends EventEmitter {
         this.setNote(id, `Other sessions’ messages are waiting: they kept this session going ${wakes} times in a row without you. Write to it, or to a session it works with, to let them in.`);
         return;
       }
+      // Drop stale initial-brief retries for children already stopped or settled outside an active cohort
+      // so pump() can NEVER restart a worker after terminal cohort settlement!
+      const staleBriefs = queued.filter(
+        (m) => m.id.startsWith('brief:') && (this.wasStoppedByParent(id) || !this.missions?.isInActiveCohort(id)),
+      );
+      if (staleBriefs.length) {
+        this.tx(() => {
+          for (const sb of staleBriefs) {
+            this.db.sql.prepare('DELETE FROM agent_mail WHERE id = ?').run(sb.id);
+          }
+        });
+        const drop = new Set(staleBriefs.map((m) => m.id));
+        queued = queued.filter((m) => !drop.has(m.id));
+        if (!queued.length) return;
+      }
       // Stamp both CID and original sent_at BEFORE sending so crash recovery preserves the real send time.
-      cid = `agents-${randomUUID()}`;
-      const sentAt = Date.now();
+      // Initial brief retries (`brief:<child>`) are always claimed alone under their originating `brief-cid:<key>`
+      // (preserved in `dedupe_key` across pre-write failures so cohort settlement always matches the original brief).
+      // Otherwise, if a prior uncertain post-write attempt already stamped a CID on queued rows, retry ONLY that
+      // exact previously-claimed subset under its original CID so newly arrived mail is NEVER absorbed into a
+      // deduplicated batch and silently dropped!
+      const briefRetryRow = queued.find((m) => m.id.startsWith('brief:'));
+      let existingPendingCid: string | undefined;
+      let isBriefRetryBatch = false;
+      if (briefRetryRow) {
+        isBriefRetryBatch = true;
+        queued = [briefRetryRow];
+        const originKey = briefRetryRow.dedupe_key?.startsWith('brief-cid:')
+          ? briefRetryRow.dedupe_key.slice('brief-cid:'.length)
+          : undefined;
+        cid = originKey ?? briefRetryRow.cid ?? `agents-${randomUUID()}`;
+        existingPendingCid = briefRetryRow.cid === cid ? cid : undefined;
+      } else {
+        existingPendingCid = queued.find((m) => m.cid !== null)?.cid ?? undefined;
+        if (existingPendingCid) {
+          queued = queued.filter((m) => m.cid === existingPendingCid);
+        }
+        cid = existingPendingCid ?? `agents-${randomUUID()}`;
+      }
+      const sentAt = queued.find((m) => m.cid === cid)?.sent_at ?? Date.now();
       claimedIds = queued.map((m) => m.id);
-      this.tx(() => {
-        for (const rowId of claimedIds) this.db.sql.prepare("UPDATE agent_mail SET cid = ?, sent_at = ? WHERE id = ? AND state = 'queued'").run(cid!, sentAt, rowId);
-      });
+      if (!existingPendingCid) {
+        this.tx(() => {
+          for (const rowId of claimedIds) this.db.sql.prepare("UPDATE agent_mail SET cid = ?, sent_at = ? WHERE id = ? AND state = 'queued'").run(cid!, sentAt, rowId);
+        });
+      }
       sendAttempted = true;
       const messageSenders = queued.filter((m) => m.kind === 'message').map((m) => m.from_session);
+      const hasMessage = messageSenders.length > 0;
       await this.driver.send(
         id,
         wrapAll(queued.map((m) => ({ kind: m.kind, from: m.from_session, title: m.title ?? undefined, event: m.event ?? undefined, body: m.body }))),
@@ -1588,11 +3389,37 @@ export class Messaging extends EventEmitter {
         cid,
         undefined,
         {
+          allowResume: hasMessage,
           assertTargetMode: (liveTargetMode) => {
-            const targetRank = permissionModeRank(liveTargetMode);
+            const targetRank = Math.max(permissionModeRank(liveTargetMode), permissionModeRank(this.targetModeOf(id)));
             for (const sender of messageSenders) {
-              if (!this.driver.has(sender) || permissionModeRank(this.modeOf(sender)) < targetRank) {
+              if (!this.driver.has(sender) || permissionModeRank(this.callerModeOf(sender)) < targetRank) {
                 throw new DriveError(409, 'Target permission mode escalated above sender before delivery');
+              }
+            }
+          },
+          assertBeforeWrite: () => {
+            const stopRow = this.db.sql
+              .prepare('SELECT 1 AS ok FROM agent_stop_requests WHERE session_id = ?')
+              .get(id) as { ok?: number } | undefined;
+            if (stopRow?.ok === 1) {
+              throw new DriveError(409, 'Target session is being stopped by its parent');
+            }
+            if (isBriefRetryBatch && (this.wasStoppedByParent(id) || !this.missions?.isInActiveCohort(id))) {
+              throw new DriveError(409, 'Cohort worker already settled before initial brief retry', { beforeWrite: true });
+            }
+            // Also fail closed if ANY row in our claimed batch was drained/deleted while stop was running
+            // (e.g., mixed message + notice batch where stop removed the message).
+            if (claimedIds.length > 0) {
+              const stillClaimed = Number(
+                (
+                  this.db.sql
+                    .prepare("SELECT COUNT(*) AS n FROM agent_mail WHERE to_session = ? AND state = 'queued' AND cid = ?")
+                    .get(id, cid!) as { n: number }
+                ).n,
+              );
+              if (stillClaimed !== claimedIds.length) {
+                throw new DriveError(409, 'Queued mail batch changed before delivery');
               }
             }
           },
@@ -1610,22 +3437,43 @@ export class Messaging extends EventEmitter {
       this.retry.set(id, { next: Date.now() + wait, since, wait });
       if (!was) oplog('agent-delivery-failed', { session: id, error: errorCode(err) });
       try {
+        const uncertainPostWrite = err instanceof DriveError && err.beforeWrite === false;
+        const expiredParentsToPump = new Set<string>();
         this.tx(() => {
-          // Only clear CID when the runner definitely never saw it; keep it if delivery is ambiguous/known.
-          if (this.driver.delivery(id, cid!) === 'unknown') {
+          // Only clear CID when the runner definitely never saw it (NEVER after an uncertain post-write reset!).
+          if (!uncertainPostWrite && this.driver.delivery(id, cid!) === 'unknown') {
             for (const rowId of claimedIds) this.db.sql.prepare("UPDATE agent_mail SET cid = NULL, sent_at = NULL WHERE id = ? AND state = 'queued'").run(rowId);
           }
           if (Date.now() - since > HOUR) {
             this.retry.delete(id);
+            // Scope 1-hour expiry strictly to the failed claimed batch (and never purge queued cohort summaries),
+            // so newly arrived mail outside claimedIds is NEVER silently deleted!
+            const claimedSet = new Set(claimedIds);
             const stillQueued = this.db.sql
-              .prepare("SELECT * FROM agent_mail WHERE to_session = ? AND state = 'queued'")
+              .prepare("SELECT * FROM agent_mail WHERE to_session = ? AND state = 'queued' AND (kind != 'notice' OR dedupe_key IS NULL)")
               .all(id) as unknown as MailRow[];
             for (const m of stillQueued) {
+              if (!claimedSet.has(m.id)) continue;
               this.db.sql.prepare('DELETE FROM agent_mail WHERE id = ?').run(m.id);
-              if (m.kind === 'message') this.enqueueNotice(id, m.from_session, 'not-read', m.body);
+              if (m.id.startsWith('brief:') && this.missions?.isInActiveCohort(id)) {
+                const released = this.missions.releaseCohortOnBlocker(id, 'Launch failed: initial brief delivery timed out');
+                if (released) {
+                  this.onMissionChange?.();
+                  if (released.settledAll && released.batchedSummary && this.canPersistNoticeFor(m.from_session)) {
+                    this.enqueueNotice(id, m.from_session, 'turn', released.batchedSummary, {
+                      maxChars: MAX_BATCHED_SUMMARY_CHARS,
+                      dedupeKey: `cohort:${released.cohortId}`,
+                    });
+                    if (this.driver.has(m.from_session)) expiredParentsToPump.add(m.from_session);
+                  }
+                }
+              } else if (m.kind === 'message') {
+                this.enqueueNotice(id, m.from_session, 'not-read', m.body);
+              }
             }
           }
         });
+        for (const p of expiredParentsToPump) void this.pump(p);
       } catch {
         // Logged in tx().
       }
