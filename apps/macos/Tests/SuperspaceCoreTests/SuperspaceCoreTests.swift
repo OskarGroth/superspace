@@ -3327,14 +3327,22 @@ final class SuperspaceCoreTests: XCTestCase {
             surfacePayload: nil,
             interactive: false,
             appearance: "custom",
-            revision: 2
+            revision: 2,
+            previousRevision: 1
         )
         state.applySpaceSnapshot([v2], autoPresentArtifactId: v2.id)
         XCTAssertEqual(state.undoableArtifactEdit, WorkspaceState.ArtifactUndoState(artifactId: "visual:landing", previousRevision: 1, currentRevision: 2))
 
         let palette = CommandPaletteController()
         palette.updateQuery("undo artifact", state: state)
-        XCTAssertTrue(palette.results.contains(where: { $0.action == .undoArtifactChange }))
+        XCTAssertTrue(palette.results.contains(where: { $0.action == .undoArtifactChange(artifactId: "visual:landing", targetRevision: 1, expectedRevision: 2) }))
+
+        // Revision increment WITHOUT a restorable snapshot (`previousRevision == nil`, e.g., document review) must NOT offer Undo!
+        let docNoSnap = SpaceArtifact(id: "document:plan", kind: "document", title: "Plan", content: "# Plan", sessionId: nil, updatedAt: 2200, surfacePayload: nil, revision: 2, previousRevision: nil)
+        state.applySpaceSnapshot([v2, docNoSnap], autoPresentArtifactId: docNoSnap.id)
+        XCTAssertNil(state.undoableArtifactEdit)
+        palette.updateQuery("undo artifact", state: state)
+        XCTAssertFalse(palette.results.contains(where: { if case .undoArtifactChange = $0.action { return true }; return false }))
 
         // Switching artifacts clears the transient undo pill.
         let other = SpaceArtifact(id: "surface:other", kind: "surface", title: "Other", content: "{}", sessionId: nil, updatedAt: 2500, surfacePayload: nil, revision: 1)

@@ -579,7 +579,7 @@ final class WorkspaceAccessibilityBridge {
         case .requestBlindReview(let backend): return "Request Blind Review (\(backend))"
         case .requestCrossModelHandoff(let backend): return "Handoff to \(backend)"
         case .forkActiveSession: return "Fork Active Session"
-        case .undoArtifactChange: return "Undo Artifact Change"
+        case .undoArtifactChange(_, let rev, _): return "Undo Artifact Change (Rev \(rev))"
         }
     }
 

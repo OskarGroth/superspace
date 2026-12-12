@@ -106,6 +106,8 @@ describe('Living Artifacts: shared appearance, @layer superspace-kit, and revisi
     });
     expect(patched.revision).toBe(2);
     expect(spaces.readArtifactById(created.id).appearance).toBe('custom');
+    const snapAfterPatch = spaces.snapshot('main', []).artifacts.find((a) => a.id === created.id);
+    expect(snapAfterPatch?.previousRevision).toBe(1);
 
     // Override appearance to system in rev 3.
     const patchedSys = spaces.patchFromAgent('sess-1', 'k3', {

@@ -818,6 +818,8 @@ export interface Artifact {
   /** True when a bound session's review notification has not yet been confirmed delivered. */
   reviewPendingDelivery?: boolean;
   revision: number;
+  /** Latest stored snapshot revision available in `artifact_revisions` for 1-click Undo/restore, when one exists. */
+  previousRevision?: number;
   createdAt: number;
   updatedAt: number;
 }

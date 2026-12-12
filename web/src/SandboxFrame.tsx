@@ -320,6 +320,13 @@ export function SandboxFrame(props: SandboxFrameProps) {
     },
   );
 
+  const frameHeight = createMemo(() => {
+    if (fullscreen() || props.fillPane) return undefined;
+    const measured = isInteractive() ? autoHeight() : undefined;
+    const base = measured ?? clampVisualHeight(props.height ?? DEFAULT_VISUAL_HEIGHT);
+    return expanded() ? Math.min(900, Math.max(520, base * 2)) : base;
+  });
+
   // Load `iframe.srcdoc` strictly via DOM property using double-buffered replacement when
   // updating an existing frame with the same execution policy (zero blank flash on patch_artifact).
   // In interactive mode (and static custom canvases), `themeRev()` is intentionally NOT tracked here
@@ -399,8 +406,9 @@ export function SandboxFrame(props: SandboxFrameProps) {
           },
           { once: true },
         );
-        stageEl.appendChild(nextFrame);
+        // Set srcdoc BEFORE appending to DOM so no initial about:blank load fires and consumes the listener.
         nextFrame.srcdoc = doc;
+        stageEl.appendChild(nextFrame);
         return;
       }
 
@@ -430,8 +438,8 @@ export function SandboxFrame(props: SandboxFrameProps) {
         { once: true },
       );
       swapTimer = setTimeout(commitSwap, 1200);
-      stageEl.appendChild(nextFrame);
       nextFrame.srcdoc = doc;
+      stageEl.appendChild(nextFrame);
     },
   );
 
@@ -453,13 +461,6 @@ export function SandboxFrame(props: SandboxFrameProps) {
       postThemeToFrame();
     },
   );
-
-  const frameHeight = createMemo(() => {
-    if (fullscreen() || props.fillPane) return undefined;
-    const measured = isInteractive() ? autoHeight() : undefined;
-    const base = measured ?? clampVisualHeight(props.height ?? DEFAULT_VISUAL_HEIGHT);
-    return expanded() ? Math.min(900, Math.max(520, base * 2)) : base;
-  });
 
   const showViewportControls = createMemo(() => !showSource() && (isInteractive() || Boolean(props.fillPane)));
 

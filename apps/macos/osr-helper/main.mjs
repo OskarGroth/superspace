@@ -577,21 +577,32 @@ app.whenReady().then(() => {
           nextAppearance = 'system';
         }
         const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
-        loadChain = loadChain.then(async () => {
-          if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
-          let capturedScrollY = 0;
-          if (preserveScroll && !win.isDestroyed()) {
-            try {
-              const y = await win.webContents.executeJavaScript('Number(window.scrollY || 0)');
-              if (Number.isFinite(y) && y > 0) capturedScrollY = y;
-            } catch {}
-          }
-          if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
-          // Synchronously revoke any prior URL origin, suppress paint, and stop any in-flight load.
+        if (!preserveScroll) {
+          // Immediately cancel any hung prior URL/preview load synchronously BEFORE chaining.
           revokeAndClearSynchronously(targetNavEpoch);
           activeInteractive = nextInteractive;
           activeAppearance = nextAppearance;
-          pendingRestoreScrollY = capturedScrollY;
+          pendingRestoreScrollY = 0;
+        } else {
+          // Immediately advance currentNavEpoch so any older load in the queue aborts right away.
+          currentNavEpoch = targetNavEpoch;
+        }
+        loadChain = loadChain.then(async () => {
+          if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+          if (preserveScroll) {
+            let capturedScrollY = 0;
+            if (!win.isDestroyed()) {
+              try {
+                const y = await win.webContents.executeJavaScript('Number(window.scrollY || 0)');
+                if (Number.isFinite(y) && y > 0) capturedScrollY = y;
+              } catch {}
+            }
+            if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+            revokeAndClearSynchronously(targetNavEpoch);
+            activeInteractive = nextInteractive;
+            activeAppearance = nextAppearance;
+            pendingRestoreScrollY = capturedScrollY;
+          }
           let curUrl = '';
           try {
             curUrl = win.isDestroyed() ? '' : (win.webContents.getURL() || '');
@@ -624,8 +635,6 @@ app.whenReady().then(() => {
             loadingNavEpoch = 0;
           }
         });
-        // Immediately advance currentNavEpoch so any older load in the queue aborts right away.
-        currentNavEpoch = targetNavEpoch;
         break;
       }
       case 'loadURL': {

@@ -3216,23 +3216,23 @@ public final class SuperspaceClient: @unchecked Sendable {
             guard let self,
                   let encodedId = Self.encodePathSegment(artifactId),
                   let url = URL(string: "/api/spaces/main/artifacts/\(encodedId)/restore", relativeTo: self.baseURL) else { return }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            self.applyAuthHeaders(to: &req)
             let body: [String: Any] = [
                 "revision": targetRevision,
                 "expectedRevision": expectedRevision,
             ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            let req = self.makeAuthenticatedPost(url: url, body: body)
             do {
                 let (_, resp) = try await self.session.data(for: req)
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if code == 409 {
+                if code < 200 || code >= 300 {
                     DispatchQueue.main.async { [weak self] in
                         guard let s = self?.state else { return }
                         s.pendingUndoArtifactId = nil
-                        s.composerStatusNote = "Artifact updated again — reload before undoing"
+                        if code == 409 {
+                            s.composerStatusNote = "Artifact updated again — reload before undoing"
+                        } else {
+                            s.composerStatusNote = "Could not restore artifact revision (HTTP \(code))"
+                        }
                         s.composerStatusExpiry = s.elapsedTime + 3.0
                         s.markDirty()
                     }
@@ -3365,6 +3365,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         let rawAppearance = (dict["appearance"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let appearance: String? = (rawAppearance == "system" || rawAppearance == "custom") ? rawAppearance : nil
         let revision = max(1, (dict["revision"] as? Int) ?? Int((dict["revision"] as? Double) ?? 1))
+        let rawPrevRev = (dict["previousRevision"] as? Int) ?? (dict["previousRevision"] as? Double).map { Int($0) }
+        let previousRevision: Int? = (rawPrevRev ?? 0) >= 1 ? rawPrevRev : nil
         var surfacePayload: NativeSurfacePayload? = nil
         if kind == "surface", let cData = content.data(using: .utf8) {
             surfacePayload = parseSurfacePayload(cData)
@@ -3379,7 +3381,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             surfacePayload: surfacePayload,
             interactive: interactive,
             appearance: appearance,
-            revision: revision
+            revision: revision,
+            previousRevision: previousRevision
         )
     }
 

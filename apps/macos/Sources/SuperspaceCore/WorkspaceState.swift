@@ -568,6 +568,7 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
     public let interactive: Bool
     public let appearance: String? // "system" | "custom"
     public let revision: Int
+    public let previousRevision: Int?
 
     public init(
         id: String,
@@ -579,7 +580,8 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         surfacePayload: NativeSurfacePayload?,
         interactive: Bool = false,
         appearance: String? = nil,
-        revision: Int = 1
+        revision: Int = 1,
+        previousRevision: Int? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -591,6 +593,7 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         self.interactive = interactive
         self.appearance = appearance
         self.revision = revision
+        self.previousRevision = previousRevision
     }
 }
 
@@ -1763,25 +1766,31 @@ public final class WorkspaceState: @unchecked Sendable {
         let prevRevisionsById = Dictionary(uniqueKeysWithValues: spaceArtifacts.map { ($0.id, $0.revision) })
         spaceArtifacts = parsed
 
-        // Surface a quiet transient Undo pill when an agent live-patches an existing visual/document/surface in place.
+        // Surface a quiet transient Undo pill ONLY when an agent live-patches an existing visual/document/surface
+        // AND the host confirms an actual restorable snapshot revision (`previousRevision`) exists.
         let editedTargetId = autoPresentArtifactId ?? prevSelected?.id
         if let tid = editedTargetId,
            let nextArt = parsed.first(where: { $0.id == tid }),
            let prevRev = prevRevisionsById[tid],
            (nextArt.kind == "visual" || nextArt.kind == "document" || nextArt.kind == "surface"),
-           nextArt.revision > prevRev {
+           nextArt.revision > prevRev,
+           let snapshotRev = nextArt.previousRevision, snapshotRev >= 1 {
             if pendingUndoArtifactId == tid {
                 pendingUndoArtifactId = nil
                 undoableArtifactEdit = nil
             } else {
                 undoableArtifactEdit = ArtifactUndoState(
                     artifactId: tid,
-                    previousRevision: prevRev,
+                    previousRevision: snapshotRev,
                     currentRevision: nextArt.revision
                 )
             }
         } else if let curUndo = undoableArtifactEdit {
-            let stillValid = parsed.first(where: { $0.id == curUndo.artifactId && $0.revision == curUndo.currentRevision }) != nil
+            let stillValid = parsed.first(where: {
+                $0.id == curUndo.artifactId &&
+                $0.revision == curUndo.currentRevision &&
+                $0.previousRevision == curUndo.previousRevision
+            }) != nil
             if !stillValid {
                 undoableArtifactEdit = nil
             }
@@ -1793,6 +1802,9 @@ public final class WorkspaceState: @unchecked Sendable {
            let art = parsed.first(where: { $0.id == targetId }),
            BackdropConfig.parse(fromArtifact: art) == nil {
             selectedArtifactId = art.id
+            if undoableArtifactEdit?.artifactId != art.id {
+                undoableArtifactEdit = nil
+            }
             artifactScrollSpring.snap(to: 0)
             artifactScrollY = 0
 

@@ -505,10 +505,14 @@ public enum SceneBuilder {
            let art = state.selectedArtifact,
            art.id == undo.artifactId,
            art.revision == undo.currentRevision,
+           art.previousRevision == undo.previousRevision,
            !state.settingsOpen {
-            let targetSlotRect: CGRect? = (art.kind == "visual")
-                ? webSlotRectPt
-                : ((art.kind == "surface" || art.kind == "document") ? surfaceSlotRectPt : nil)
+            let livePreviewOverridesVisual = (art.kind == "visual" && state.previewStatus.activePort != nil)
+            let targetSlotRect: CGRect? = livePreviewOverridesVisual
+                ? nil
+                : ((art.kind == "visual")
+                    ? webSlotRectPt
+                    : ((art.kind == "surface" || art.kind == "document") ? surfaceSlotRectPt : nil))
             if let sRect = targetSlotRect, sRect.width > 120, sRect.height > 80 {
                 let prevLayer = ctx.activeLayer
                 ctx.activeLayer = .skyTop

@@ -1886,6 +1886,15 @@ export class Spaces {
       created_at: number;
       updated_at: number;
     }[];
+    const prevRevById = new Map<string, number>();
+    const revRows = this.db.sql
+      .prepare(`SELECT artifact_id, MAX(revision) AS prev_rev FROM artifact_revisions WHERE artifact_id IN (${placeholders}) GROUP BY artifact_id`)
+      .all(...ids) as Array<{ artifact_id: string; prev_rev: number | null }>;
+    for (const rr of revRows) {
+      if (typeof rr.prev_rev === 'number' && rr.prev_rev >= 1) {
+        prevRevById.set(rr.artifact_id, rr.prev_rev);
+      }
+    }
     return rows.map((r) => {
       const reviewState =
         r.review_state && ARTIFACT_REVIEW_STATES.includes(r.review_state as ArtifactReviewState)
@@ -1903,6 +1912,7 @@ export class Spaces {
             ? r.appearance
             : detectVisualAppearance(r.content ?? undefined)
           : undefined;
+      const previousRevision = prevRevById.get(r.id);
       return {
         id: r.id,
         kind: r.kind,
@@ -1916,6 +1926,7 @@ export class Spaces {
         ...(r.review_note !== null ? { reviewNote: r.review_note } : {}),
         ...(pendingDelivery && r.review_client_id ? { reviewClientId: r.review_client_id, reviewPendingDelivery: true } : {}),
         revision: r.revision,
+        ...(previousRevision !== undefined ? { previousRevision } : {}),
         createdAt: r.created_at,
         updatedAt: r.updated_at,
       };

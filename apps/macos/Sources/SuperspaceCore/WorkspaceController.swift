@@ -562,6 +562,7 @@ public final class WorkspaceController {
             }
 
         case .activatePreviewPort(let port):
+            state.undoableArtifactEdit = nil
             if let client {
                 client.activatePreview(port: port)
             } else if let url = URL(string: "http://localhost:\(port)") {
@@ -1030,21 +1031,15 @@ public final class WorkspaceController {
                 state.markDirty()
             }
 
-        case .undoArtifactChange:
-            if let client,
-               let art = state.selectedArtifact,
-               (art.kind == "visual" || art.kind == "document" || art.kind == "surface"),
-               art.revision > 1 {
-                let targetRev = (state.undoableArtifactEdit?.artifactId == art.id && state.undoableArtifactEdit?.currentRevision == art.revision)
-                    ? state.undoableArtifactEdit!.previousRevision
-                    : (art.revision - 1)
+        case .undoArtifactChange(let artifactId, let targetRevision, let expectedRevision):
+            if let client {
                 client.restoreArtifactRevision(
-                    artifactId: art.id,
-                    targetRevision: max(1, targetRev),
-                    expectedRevision: art.revision
+                    artifactId: artifactId,
+                    targetRevision: targetRevision,
+                    expectedRevision: expectedRevision
                 )
             } else {
-                state.composerStatusNote = "No earlier revision available to undo"
+                state.composerStatusNote = "Artifact undo requires live host"
                 state.composerStatusExpiry = state.elapsedTime + 2.8
                 state.markDirty()
             }

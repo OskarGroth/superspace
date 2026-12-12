@@ -28,7 +28,7 @@ public enum PaletteAction: Equatable {
     case requestBlindReview(backend: String)
     case requestCrossModelHandoff(backend: String)
     case forkActiveSession
-    case undoArtifactChange
+    case undoArtifactChange(artifactId: String, targetRevision: Int, expectedRevision: Int)
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -358,13 +358,13 @@ public final class CommandPaletteController {
         }
         if let selArt = state.selectedArtifact,
            (selArt.kind == "visual" || selArt.kind == "document" || selArt.kind == "surface"),
-           selArt.revision > 1 {
+           let prevRev = selArt.previousRevision, prevRev >= 1 {
             orchCommands.append((
-                "cmd:undo-artifact",
+                "cmd:undo-artifact:\(selArt.id):\(prevRev):\(selArt.revision)",
                 "Undo Artifact Change",
-                "Restore “\(selArt.title)” to revision \(selArt.revision - 1)",
+                "Restore “\(selArt.title)” to revision \(prevRev)",
                 nil,
-                .undoArtifactChange,
+                .undoArtifactChange(artifactId: selArt.id, targetRevision: prevRev, expectedRevision: selArt.revision),
                 "undo revert restore artifact revision history previous",
                 80
             ))
