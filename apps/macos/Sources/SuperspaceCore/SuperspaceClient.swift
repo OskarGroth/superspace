@@ -699,6 +699,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.loadingEarlier = false
             s.entries = []
             s.toolOutputsById = [:]
+            s.toolInputsById = [:]
+            s.toolDiffHunksById = [:]
             s.toolErrorsById = []
             s.toolPatchStatsById = [:]
             s.toolAgentIdsById = [:]
@@ -1047,6 +1049,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.loadingEarlier = false
         s.entries = self.outboxChatEntries(for: sessionId)
         s.toolOutputsById = [:]
+        s.toolInputsById = [:]
+        s.toolDiffHunksById = [:]
         s.toolErrorsById = []
         s.toolPatchStatsById = [:]
         s.toolAgentIdsById = [:]
@@ -2184,14 +2188,20 @@ public final class SuperspaceClient: @unchecked Sendable {
 
             let rawEntries = obj["entries"] as? [[String: Any]] ?? []
             var toolOutputs: [String: String] = [:]
+            var toolInputs: [String: String] = [:]
+            var toolDiffHunks: [String: [String]] = [:]
             var toolErrors: Set<String> = []
             var toolPatchStats: [String: ToolPatchStats] = [:]
             var toolAgentIds: [String: String] = [:]
             for raw in rawEntries {
+                if let inp = self.parseToolUseInput(raw) {
+                    toolInputs[inp.toolUseId] = inp.summary
+                }
                 if let res = self.parseToolResult(raw) {
                     if let outText = res.text { toolOutputs[res.toolUseId] = outText }
                     if res.isError { toolErrors.insert(res.toolUseId) }
                     if let stats = res.patchStats { toolPatchStats[res.toolUseId] = stats }
+                    if let diffLines = res.diffLines { toolDiffHunks[res.toolUseId] = diffLines }
                     if let aid = res.agentId { toolAgentIds[res.toolUseId] = aid }
                 }
             }
@@ -2214,6 +2224,12 @@ public final class SuperspaceClient: @unchecked Sendable {
                       s.currentStreamId == streamId else { return }
                 for (tid, outText) in toolOutputs {
                     s.toolOutputsById[tid] = outText
+                }
+                for (tid, inText) in toolInputs {
+                    s.toolInputsById[tid] = inText
+                }
+                for (tid, diffLines) in toolDiffHunks {
+                    s.toolDiffHunksById[tid] = diffLines
                 }
                 s.toolErrorsById.formUnion(toolErrors)
                 for (tid, stats) in toolPatchStats {
@@ -3909,14 +3925,20 @@ public final class SuperspaceClient: @unchecked Sendable {
             let cursor = (rawCursor?.isEmpty == false) ? rawCursor : nil
             var inlineVis: (title: String, html: String)? = nil
             var toolOutputs: [String: String] = [:]
+            var toolInputs: [String: String] = [:]
+            var toolDiffHunks: [String: [String]] = [:]
             var toolErrors: Set<String> = []
             var toolPatchStats: [String: ToolPatchStats] = [:]
             var toolAgentIds: [String: String] = [:]
             let parsedItems = rawEntries.compactMap { raw -> ParsedServerEntry? in
+                if let inp = parseToolUseInput(raw) {
+                    toolInputs[inp.toolUseId] = inp.summary
+                }
                 if let res = parseToolResult(raw) {
                     if let outText = res.text { toolOutputs[res.toolUseId] = outText }
                     if res.isError { toolErrors.insert(res.toolUseId) }
                     if let stats = res.patchStats { toolPatchStats[res.toolUseId] = stats }
+                    if let diffLines = res.diffLines { toolDiffHunks[res.toolUseId] = diffLines }
                     if let aid = res.agentId { toolAgentIds[res.toolUseId] = aid }
                 }
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
@@ -3938,6 +3960,8 @@ public final class SuperspaceClient: @unchecked Sendable {
                     cursor: cursor,
                     parsedItems: parsedItems,
                     toolOutputs: toolOutputs,
+                    toolInputs: toolInputs,
+                    toolDiffHunks: toolDiffHunks,
                     toolErrors: toolErrors,
                     toolPatchStats: toolPatchStats,
                     toolAgentIds: toolAgentIds,
@@ -3948,14 +3972,20 @@ public final class SuperspaceClient: @unchecked Sendable {
             let rawEntries = (obj["entries"] as? [[String: Any]] ?? [])
             var inlineVis: (title: String, html: String)? = nil
             var toolOutputs: [String: String] = [:]
+            var toolInputs: [String: String] = [:]
+            var toolDiffHunks: [String: [String]] = [:]
             var toolErrors: Set<String> = []
             var toolPatchStats: [String: ToolPatchStats] = [:]
             var toolAgentIds: [String: String] = [:]
             let parsedItems = rawEntries.compactMap { raw -> ParsedServerEntry? in
+                if let inp = parseToolUseInput(raw) {
+                    toolInputs[inp.toolUseId] = inp.summary
+                }
                 if let res = parseToolResult(raw) {
                     if let outText = res.text { toolOutputs[res.toolUseId] = outText }
                     if res.isError { toolErrors.insert(res.toolUseId) }
                     if let stats = res.patchStats { toolPatchStats[res.toolUseId] = stats }
+                    if let diffLines = res.diffLines { toolDiffHunks[res.toolUseId] = diffLines }
                     if let aid = res.agentId { toolAgentIds[res.toolUseId] = aid }
                 }
                 if let text = raw["text"] as? String, let extracted = extractInlineVisual(from: text) {
@@ -3970,6 +4000,8 @@ public final class SuperspaceClient: @unchecked Sendable {
                     sessionId: sessionId,
                     parsedItems: parsedItems,
                     toolOutputs: toolOutputs,
+                    toolInputs: toolInputs,
+                    toolDiffHunks: toolDiffHunks,
                     toolErrors: toolErrors,
                     toolPatchStats: toolPatchStats,
                     toolAgentIds: toolAgentIds,
@@ -4195,6 +4227,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         cursor: String?,
         parsedItems: [ParsedServerEntry],
         toolOutputs: [String: String],
+        toolInputs: [String: String],
+        toolDiffHunks: [String: [String]],
         toolErrors: Set<String>,
         toolPatchStats: [String: ToolPatchStats],
         toolAgentIds: [String: String],
@@ -4212,6 +4246,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
         s.entries = nextEntries
         s.toolOutputsById = toolOutputs
+        s.toolInputsById = toolInputs
+        s.toolDiffHunksById = toolDiffHunks
         s.toolErrorsById = toolErrors
         s.toolPatchStatsById = toolPatchStats
         s.toolAgentIdsById = toolAgentIds
@@ -4226,6 +4262,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         sessionId: String,
         parsedItems: [ParsedServerEntry],
         toolOutputs: [String: String],
+        toolInputs: [String: String],
+        toolDiffHunks: [String: [String]],
         toolErrors: Set<String>,
         toolPatchStats: [String: ToolPatchStats],
         toolAgentIds: [String: String],
@@ -4238,6 +4276,18 @@ public final class SuperspaceClient: @unchecked Sendable {
         if !toolOutputs.isEmpty {
             for (tid, outText) in toolOutputs {
                 s.toolOutputsById[tid] = outText
+            }
+            changed = true
+        }
+        if !toolInputs.isEmpty {
+            for (tid, inText) in toolInputs {
+                s.toolInputsById[tid] = inText
+            }
+            changed = true
+        }
+        if !toolDiffHunks.isEmpty {
+            for (tid, diffLines) in toolDiffHunks {
+                s.toolDiffHunksById[tid] = diffLines
             }
             changed = true
         }
@@ -4299,7 +4349,7 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Multi-backend human-readable tool summarization across Claude Code, Antigravity (`agy acp`),
     /// and Codex tool schemas. Produces clean verb + target phrasing (never raw `run_command` pills).
-    public static func summarizeToolUse(name: String, input: [String: Any]?) -> ToolSummaryResult {
+    public static func summarizeToolUse(name: String, input: [String: Any]?, mcpServer: String? = nil) -> ToolSummaryResult {
         func cleanLine(_ raw: Any?, maxLen: Int = 84) -> String? {
             guard let str = raw as? String else { return nil }
             let collapsed = str
@@ -4363,32 +4413,126 @@ public final class SuperspaceClient: @unchecked Sendable {
             return changes.count == 1 ? "1 file" : "\(changes.count) files"
         }
 
-        func cleanToolDisplayName(_ rawName: String) -> String {
-            var n = rawName
-            if n.hasPrefix("mcp__") {
-                let parts = n.split(separator: "_", omittingEmptySubsequences: true)
-                if let last = parts.last {
-                    n = String(last)
+        func parseMcpParts(_ rawName: String) -> (server: String?, tool: String) {
+            if rawName.hasPrefix("mcp__") {
+                let body = String(rawName.dropFirst(5))
+                if let sepRange = body.range(of: "__") {
+                    let srv = String(body[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tool = String(body[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (srv.isEmpty ? nil : srv, tool.isEmpty ? body : tool)
                 }
+                return (nil, body)
             }
-            return n.replacingOccurrences(of: "_", with: " ")
+            return (nil, rawName)
         }
 
-        let lower = name.lowercased()
+        func cleanToolDisplayName(_ rawName: String) -> String {
+            let parsed = parseMcpParts(rawName)
+            return parsed.tool.replacingOccurrences(of: "_", with: " ")
+        }
+
+        let parsedMcp = parseMcpParts(name)
+        let explicitMcpServer = (mcpServer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? mcpServer?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+            ?? (input?["ServerName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? parsedMcp.server
         let mcpToolName = (input?["ToolName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let mcpLower = mcpToolName?.lowercased() ?? ""
+        let mcpArgs = input?["Arguments"] as? [String: Any]
+        let effectiveToolRaw = (mcpToolName?.isEmpty == false) ? mcpToolName! : parsedMcp.tool
+        let lower = name.lowercased()
+        let canonical = effectiveToolRaw.lowercased()
+
+        func firstArgString(_ keys: [String], maxLen: Int = 84) -> String? {
+            if let mcpArgs {
+                for k in keys {
+                    if let s = cleanLine(mcpArgs[k], maxLen: maxLen) { return s }
+                }
+            }
+            return firstString(keys, maxLen: maxLen)
+        }
 
         let verb: String
         let target: String
         let category: ToolCategory
 
-        if lower == "present_artifact" || lower.hasSuffix("__present_artifact") || mcpLower == "present_artifact" {
+        if canonical == "present_artifact" {
             verb = "Presented"
             category = .mcp
-            let args = input?["Arguments"] as? [String: Any]
-            target = cleanLine(args?["title"])
-                ?? firstString(["title", "toolSummary", "description", "kind"])
-                ?? "artifact"
+            target = firstArgString(["title", "toolSummary", "description", "kind"]) ?? "artifact"
+        } else if canonical == "patch_artifact" {
+            verb = "Patched"
+            category = .mcp
+            target = firstArgString(["title", "id"]) ?? "artifact"
+        } else if canonical == "read_artifact" {
+            verb = "Read"
+            category = .mcp
+            target = firstArgString(["id", "title"]) ?? "artifact"
+        } else if canonical == "start_session" {
+            verb = "Started"
+            category = .subagent
+            let titleStr = firstArgString(["title", "brief"], maxLen: 72)
+            let backendStr = firstArgString(["backend"], maxLen: 24)
+            if let titleStr, let backendStr {
+                target = "\(backendStr) · \(titleStr)"
+            } else {
+                target = titleStr ?? backendStr ?? "child session"
+            }
+        } else if canonical == "stop_session" {
+            verb = "Stopped"
+            category = .subagent
+            let sid = firstArgString(["id"], maxLen: 24)
+            let reason = firstArgString(["reason"], maxLen: 56)
+            if let sid, let reason {
+                target = "\(sid) · \(reason)"
+            } else {
+                target = sid ?? reason ?? "child session"
+            }
+        } else if canonical == "send_message" {
+            verb = "Messaged"
+            category = .subagent
+            let to = firstArgString(["to"], maxLen: 24)
+            let msg = firstArgString(["text"], maxLen: 60)
+            if let to, let msg {
+                target = "\(to) · \(msg)"
+            } else {
+                target = to ?? msg ?? "session"
+            }
+        } else if canonical == "list_sessions" {
+            verb = "Listed"
+            category = .subagent
+            let filter = firstArgString(["status", "backend", "parent"], maxLen: 32)
+            target = filter.map { "sessions (\($0))" } ?? "sessions"
+        } else if canonical == "read_session" {
+            verb = "Read"
+            category = .subagent
+            target = firstArgString(["id"], maxLen: 24) ?? "session"
+        } else if canonical == "list_backends" {
+            verb = "Checked"
+            category = .mcp
+            target = "backends"
+        } else if canonical == "manage_missions" {
+            verb = "Updated"
+            category = .mcp
+            target = firstArgString(["title", "action"], maxLen: 64) ?? "mission"
+        } else if canonical == "manage_goal" {
+            verb = "Updated"
+            category = .mcp
+            target = firstArgString(["summary", "action"], maxLen: 64) ?? "goal"
+        } else if canonical == "get_workspace" || canonical == "mutate_workspace" {
+            verb = canonical == "get_workspace" ? "Inspected" : "Updated"
+            category = .mcp
+            target = firstArgString(["op", "space"], maxLen: 48) ?? "workspace"
+        } else if canonical == "propose_widget" {
+            verb = "Proposed"
+            category = .mcp
+            target = firstArgString(["title"], maxLen: 64) ?? "widget"
+        } else if canonical == "list_client_apps" || canonical == "present_client_app" {
+            verb = canonical == "list_client_apps" ? "Listed" : "Presented"
+            category = .mcp
+            target = firstArgString(["appName", "query"], maxLen: 48) ?? "Mac apps"
+        } else if canonical == "submit_brief" {
+            verb = "Briefed"
+            category = .other
+            target = firstArgString(["text"], maxLen: 72) ?? "summary"
         } else if ["run_command", "bash", "shell", "exec", "exec_command", "run_shell_command", "shell_command", "terminal"].contains(lower) {
             verb = "Ran"
             category = .command
@@ -4421,15 +4565,16 @@ public final class SuperspaceClient: @unchecked Sendable {
             verb = "Delegated"
             category = .subagent
             target = firstString(["Role", "role", "description", "toolSummary", "title", "prompt", "TypeName"], maxLen: 84) ?? ""
-        } else if lower == "call_mcp_tool" || lower.hasPrefix("mcp__") {
-            verb = "Ran"
+        } else if lower == "call_mcp_tool" || lower.hasPrefix("mcp__") || explicitMcpServer != nil {
+            verb = "Used"
             category = .mcp
-            let cleanMcp = cleanToolDisplayName(mcpToolName ?? name)
-            let summary = firstString(["toolSummary", "description", "title", "focus", "query", "Query"], maxLen: 72)
+            let cleanMcp = cleanToolDisplayName(effectiveToolRaw)
+            let summary = firstArgString(["toolSummary", "description", "title", "focus", "query", "Query"], maxLen: 64)
+            let prefix = (explicitMcpServer != nil && explicitMcpServer?.lowercased() != "superspace") ? "\(explicitMcpServer!) · " : ""
             if let summary, summary.lowercased() != cleanMcp.lowercased() {
-                target = "\(cleanMcp) · \(summary)"
+                target = "\(prefix)\(cleanMcp) · \(summary)"
             } else {
-                target = cleanMcp
+                target = "\(prefix)\(cleanMcp)"
             }
         } else if ["update_focus", "update_steps", "todowrite", "todo_write"].contains(lower) {
             verb = "Updated"
@@ -4508,7 +4653,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             let name = dict["name"] as? String ?? "Tool"
             let toolUseId = (dict["toolUseId"] as? String) ?? (dict["tool_use_id"] as? String) ?? id
             let input = dict["input"] as? [String: Any]
-            let summarized = Self.summarizeToolUse(name: name, input: input)
+            let mcpServer = dict["mcpServer"] as? String
+            let summarized = Self.summarizeToolUse(name: name, input: input, mcpServer: mcpServer)
             return ChatEntry(
                 id: id,
                 kind: "tool",
@@ -4534,11 +4680,56 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Formats compact readable `key: value` parameter lines from a tool-use `input` object for inspection drawers.
+    public static func formatToolInputSummary(_ input: [String: Any]?) -> String? {
+        guard let input, !input.isEmpty else { return nil }
+        let effectiveDict: [String: Any] = (input["Arguments"] as? [String: Any]) ?? input
+        let sortedKeys = effectiveDict.keys.sorted()
+        var lines: [String] = []
+        var totalChars = 0
+        for key in sortedKeys {
+            if lines.count >= 8 || totalChars >= 900 { break }
+            let val = effectiveDict[key]
+            let rendered: String
+            if let s = val as? String {
+                let single = s.replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if single.isEmpty { continue }
+                rendered = single.count > 160 ? String(single.prefix(159)) + "…" : single
+            } else if let b = val as? Bool {
+                rendered = b ? "true" : "false"
+            } else if let n = val as? NSNumber {
+                rendered = n.stringValue
+            } else if let arr = val as? [Any] {
+                rendered = "[\(arr.count) items]"
+            } else if let sub = val as? [String: Any] {
+                rendered = "{\(sub.count) keys}"
+            } else {
+                continue
+            }
+            let line = "\(key): \(rendered)"
+            lines.append(line)
+            totalChars += line.count + 1
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    private func parseToolUseInput(_ dict: [String: Any]) -> (toolUseId: String, summary: String)? {
+        guard let kind = dict["kind"] as? String, kind == "tool-use" else { return nil }
+        guard let id = dict["id"] as? String else { return nil }
+        let toolUseId = (dict["toolUseId"] as? String) ?? (dict["tool_use_id"] as? String) ?? id
+        guard let input = dict["input"] as? [String: Any],
+              let summary = Self.formatToolInputSummary(input) else { return nil }
+        return (toolUseId, summary)
+    }
+
     private struct ParsedToolResult {
         let toolUseId: String
         let text: String?
         let isError: Bool
         let patchStats: ToolPatchStats?
+        let diffLines: [String]?
         let agentId: String?
     }
 
@@ -4553,16 +4744,25 @@ public final class SuperspaceClient: @unchecked Sendable {
         let agentId = (dict["agentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var patchStats: ToolPatchStats? = nil
+        var capturedDiffLines: [String] = []
         if let hunks = dict["patch"] as? [[String: Any]], !hunks.isEmpty {
             var added = 0
             var removed = 0
             for hunk in hunks {
+                if let oldStart = hunk["oldStart"] as? Int, let newStart = hunk["newStart"] as? Int, capturedDiffLines.count < 36 {
+                    let oldLines = (hunk["oldLines"] as? Int) ?? 0
+                    let newLines = (hunk["newLines"] as? Int) ?? 0
+                    capturedDiffLines.append("@@ -\(oldStart),\(oldLines) +\(newStart),\(newLines) @@")
+                }
                 if let lines = hunk["lines"] as? [String] {
                     for line in lines {
                         if line.hasPrefix("+") && !line.hasPrefix("+++") {
                             added += 1
                         } else if line.hasPrefix("-") && !line.hasPrefix("---") {
                             removed += 1
+                        }
+                        if capturedDiffLines.count < 40 {
+                            capturedDiffLines.append(line.count > 160 ? String(line.prefix(159)) + "…" : line)
                         }
                     }
                 }
@@ -4572,7 +4772,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
         }
 
-        guard cappedText != nil || isError || patchStats != nil || (agentId?.isEmpty == false) else {
+        let diffLines: [String]? = capturedDiffLines.isEmpty ? nil : capturedDiffLines
+        guard cappedText != nil || isError || patchStats != nil || diffLines != nil || (agentId?.isEmpty == false) else {
             return nil
         }
         return ParsedToolResult(
@@ -4580,6 +4781,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             text: cappedText,
             isError: isError,
             patchStats: patchStats,
+            diffLines: diffLines,
             agentId: (agentId?.isEmpty == false) ? agentId : nil
         )
     }

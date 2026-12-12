@@ -818,6 +818,8 @@ public enum HitAction {
     case triggerSurfaceAction(action: String, label: String)
     case focusTerminal
     case copyText(String)
+    case copyTextWithBadge(text: String, badgeId: String)
+    case scrollToLatest
     case speakEntry(entryId: String, text: String)
     case stopSpeaking
     case openURL(String)
@@ -1131,9 +1133,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var sidebarWidthPt: Float = 228
     public var chatSplitRatio: Float = 0.44
     public var toolOutputsById: [String: String] = [:]
+    public var toolInputsById: [String: String] = [:]
+    public var toolDiffHunksById: [String: [String]] = [:]
     public var toolErrorsById: Set<String> = []
     public var toolPatchStatsById: [String: ToolPatchStats] = [:]
     public var toolAgentIdsById: [String: String] = [:]
+    public var copiedBadgeId: String? = nil
+    public var copiedBadgeExpiry: Double = 0
 
     // Live Pending Requests, Permission Mode, Diffs, Terminal, Options & Previews
     public var pendingRequests: [PendingRequestModel] = []

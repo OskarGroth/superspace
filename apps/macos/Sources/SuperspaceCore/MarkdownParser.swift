@@ -28,12 +28,23 @@ public struct InlineRun: Equatable, Hashable, Sendable {
     }
 }
 
+/// Column alignment for GFM pipe tables.
+public enum TableColumnAlignment: Equatable, Hashable, Sendable {
+    case left
+    case center
+    case right
+}
+
 /// Rich Markdown block preserving structured inline runs (`bold`, `italic`, `code`, `link`)
 /// alongside plain-text fallbacks for selection and measurement.
 public enum RichMarkdownBlock: Equatable, Sendable {
     case heading(level: Int, runs: [InlineRun], plainText: String)
     case paragraph(runs: [InlineRun], plainText: String)
     case bullet(marker: String, runs: [InlineRun], plainText: String)
+    case taskItem(checked: Bool, indentLevel: Int, runs: [InlineRun], plainText: String)
+    case blockquote(runs: [InlineRun], plainText: String)
+    case horizontalRule
+    case table(headers: [[InlineRun]], alignments: [TableColumnAlignment], rows: [[[InlineRun]]])
     case codeBlock(language: String, lines: [String])
     case thinking(summary: String, lines: [String])
 }
@@ -106,6 +117,15 @@ public enum MarkdownParser {
             } else if trimmed.hasPrefix("# ") {
                 flushPara()
                 blocks.append(.heading(level: 1, text: cleanInlineMarkdown(String(trimmed.dropFirst(2)))))
+                i += 1
+                continue
+            }
+
+            // Task list checkbox items (`- [ ] `, `- [x] `) for legacy MarkdownBlock consumers
+            if let task = parseTaskListItem(line: line, trimmed: trimmed) {
+                flushPara()
+                let marker = String(repeating: "  ", count: task.depth) + (task.checked ? "✓" : "○")
+                blocks.append(.bullet(text: cleanInlineMarkdown(task.body), marker: marker))
                 i += 1
                 continue
             }
@@ -228,11 +248,54 @@ public enum MarkdownParser {
                 continue
             }
 
-            // Empty line or standalone horizontal rule breaks paragraph
-            if trimmed.isEmpty || isHorizontalRule(trimmed) {
+            // Empty line breaks paragraph
+            if trimmed.isEmpty {
                 flushPara()
                 i += 1
                 continue
+            }
+
+            // Standalone horizontal rule (`---`, `***`, `___`)
+            if isHorizontalRule(trimmed) {
+                flushPara()
+                blocks.append(.horizontalRule)
+                i += 1
+                continue
+            }
+
+            // GFM pipe table: header row containing `|` followed by delimiter row (`| --- | :---: | ---: |`)
+            if trimmed.contains("|"),
+               i + 1 < rawLines.count,
+               let alignments = parseTableDelimiterRow(rawLines[i + 1]) {
+                let headerCells = splitTableRow(trimmed)
+                if !headerCells.isEmpty {
+                    flushPara()
+                    let colCount = min(8, max(headerCells.count, alignments.count))
+                    var normAlign = Array(alignments.prefix(colCount))
+                    while normAlign.count < colCount { normAlign.append(.left) }
+                    var headers: [[InlineRun]] = []
+                    for c in 0..<colCount {
+                        let raw = c < headerCells.count ? headerCells[c] : ""
+                        headers.append(parseInlineRuns(raw))
+                    }
+                    i += 2
+                    var rows: [[[InlineRun]]] = []
+                    while i < rawLines.count && rows.count < 32 {
+                        let rowTrimmed = rawLines[i].trimmingCharacters(in: .whitespaces)
+                        if rowTrimmed.isEmpty || !rowTrimmed.contains("|") { break }
+                        let cells = splitTableRow(rowTrimmed)
+                        if cells.isEmpty { break }
+                        var parsedRow: [[InlineRun]] = []
+                        for c in 0..<colCount {
+                            let raw = c < cells.count ? cells[c] : ""
+                            parsedRow.append(parseInlineRuns(raw))
+                        }
+                        rows.append(parsedRow)
+                        i += 1
+                    }
+                    blocks.append(.table(headers: headers, alignments: normAlign, rows: rows))
+                    continue
+                }
             }
 
             // Headings (# / ## / ### / ####)
@@ -258,6 +321,15 @@ public enum MarkdownParser {
                 flushPara()
                 let runs = parseInlineRuns(String(trimmed.dropFirst(2)))
                 blocks.append(.heading(level: 1, runs: runs, plainText: plainText(from: runs)))
+                i += 1
+                continue
+            }
+
+            // Task list checkbox items (`- [ ] `, `- [x] `, `* [ ] `, `* [X] `)
+            if let task = parseTaskListItem(line: line, trimmed: trimmed) {
+                flushPara()
+                let runs = parseInlineRuns(task.body)
+                blocks.append(.taskItem(checked: task.checked, indentLevel: task.depth, runs: runs, plainText: plainText(from: runs)))
                 i += 1
                 continue
             }
@@ -294,10 +366,27 @@ public enum MarkdownParser {
                 }
             }
 
-            // Blockquote lines (`> ...`) strip leading quote marker cleanly
-            if trimmed.hasPrefix("> ") {
-                paraBuf.append(String(trimmed.dropFirst(2)))
-                i += 1
+            // Blockquote lines (`> ...`): group contiguous quoted lines into a dedicated `.blockquote` block
+            if trimmed.hasPrefix("> ") || trimmed == ">" {
+                flushPara()
+                var quoteParts: [String] = []
+                while i < rawLines.count {
+                    let qt = rawLines[i].trimmingCharacters(in: .whitespaces)
+                    if qt.hasPrefix("> ") {
+                        let inner = String(qt.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                        if !inner.isEmpty { quoteParts.append(inner) }
+                        i += 1
+                    } else if qt == ">" {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                let joinedQuote = quoteParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !joinedQuote.isEmpty {
+                    let runs = parseInlineRuns(joinedQuote)
+                    blocks.append(.blockquote(runs: runs, plainText: plainText(from: runs)))
+                }
                 continue
             }
 
@@ -617,6 +706,85 @@ public enum MarkdownParser {
         guard nonSpace.count >= 3, let first = nonSpace.first else { return false }
         guard first == "-" || first == "*" || first == "_" else { return false }
         return nonSpace.allSatisfy { $0 == first }
+    }
+
+    private static func parseTaskListItem(line: String, trimmed: String) -> (checked: Bool, depth: Int, body: String)? {
+        guard trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") else { return nil }
+        let afterDash = String(trimmed.dropFirst(2))
+        let checked: Bool
+        let rest: String
+        if afterDash.hasPrefix("[ ] ") {
+            checked = false
+            rest = String(afterDash.dropFirst(4))
+        } else if afterDash.hasPrefix("[x] ") || afterDash.hasPrefix("[X] ") {
+            checked = true
+            rest = String(afterDash.dropFirst(4))
+        } else {
+            return nil
+        }
+        return (checked, bulletIndentLevel(of: line), rest)
+    }
+
+    private static func splitTableRow(_ rawLine: String) -> [String] {
+        var s = rawLine.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("|") { s.removeFirst() }
+        if s.hasSuffix("|") && !s.hasSuffix("\\|") { s.removeLast() }
+        var cells: [String] = []
+        var cur = ""
+        var inCode = false
+        var escaped = false
+        for ch in s {
+            if escaped {
+                cur.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                continue
+            }
+            if ch == "`" {
+                inCode.toggle()
+                cur.append(ch)
+                continue
+            }
+            if ch == "|" && !inCode {
+                cells.append(cur.trimmingCharacters(in: .whitespaces))
+                cur.removeAll(keepingCapacity: true)
+            } else {
+                cur.append(ch)
+            }
+        }
+        cells.append(cur.trimmingCharacters(in: .whitespaces))
+        return cells
+    }
+
+    private static func parseTableDelimiterRow(_ rawLine: String) -> [TableColumnAlignment]? {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|") && trimmed.contains("-") else { return nil }
+        let parts = splitTableRow(trimmed)
+        guard !parts.isEmpty else { return nil }
+        var aligns: [TableColumnAlignment] = []
+        aligns.reserveCapacity(parts.count)
+        for p in parts {
+            let cell = p.trimmingCharacters(in: .whitespaces)
+            guard cell.count >= 2 else { return nil }
+            let startsColon = cell.hasPrefix(":")
+            let endsColon = cell.hasSuffix(":")
+            let innerStart = startsColon ? cell.index(after: cell.startIndex) : cell.startIndex
+            let innerEnd = endsColon ? cell.index(before: cell.endIndex) : cell.endIndex
+            guard innerStart < innerEnd else { return nil }
+            let dashes = cell[innerStart..<innerEnd]
+            guard dashes.count >= 2 && dashes.allSatisfy({ $0 == "-" }) else { return nil }
+            if startsColon && endsColon {
+                aligns.append(.center)
+            } else if endsColon {
+                aligns.append(.right)
+            } else {
+                aligns.append(.left)
+            }
+        }
+        return aligns
     }
 
     private static func findMatchingBackticks(in text: String, from start: String.Index, count: Int) -> String.Index? {

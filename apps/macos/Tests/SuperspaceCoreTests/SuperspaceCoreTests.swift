@@ -1884,7 +1884,7 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         XCTAssertEqual(groups.count, 1, "Contiguous thinking + tool entries must collapse into a single .activityGroup")
         guard let groupBlk = groups.first,
-              case .activityGroup(let groupId, let summaryTitle, let items, let isExpanded, let hasError) = groupBlk.kind else {
+              case .activityGroup(let groupId, let summaryTitle, let items, let isExpanded, let hasError, let errorCount) = groupBlk.kind else {
             XCTFail("Expected .activityGroup block")
             return
         }
@@ -1893,6 +1893,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(items.count, 4)
         XCTAssertFalse(isExpanded)
         XCTAssertFalse(hasError)
+        XCTAssertEqual(errorCount, 0)
         let collapsedHeight = virtualizer.totalContentHeight
 
         // Verify nested bullet depth & local file link detection
@@ -2780,5 +2781,125 @@ final class SuperspaceCoreTests: XCTestCase {
             sp.trackGesture(delta: -0.5, timestamp: 2.0 + Double(i) * 0.016)
         }
         XCTAssertGreaterThanOrEqual(sp.position, -0.0601)
+    }
+
+    func testWave3RichMarkdownMcpParityToolInspectionAndLatestPill() throws {
+        // 1. Rich Markdown: GFM pipe tables, blockquotes, horizontal rules, and task checkboxes
+        let md = """
+        Summary of changes:
+
+        > Keep the open obsidian canvas quiet and borderless.
+
+        ---
+
+        - [x] Fix MCP double-underscore parsing
+        - [ ] Verify Nordic Daylight parity
+
+        | Backend | Status | Latency |
+        | :--- | :---: | ---: |
+        | Claude | Ready | 42ms |
+        | Codex | Ready | 38ms |
+        """
+        let rich = MarkdownParser.parseRich(md)
+        XCTAssertTrue(rich.contains(where: { if case .blockquote = $0 { return true }; return false }))
+        XCTAssertTrue(rich.contains(where: { if case .horizontalRule = $0 { return true }; return false }))
+        let tasks = rich.compactMap { blk -> Bool? in
+            if case .taskItem(let checked, _, _, _) = blk { return checked }
+            return nil
+        }
+        XCTAssertEqual(tasks, [true, false])
+        let tables = rich.compactMap { blk -> (Int, [TableColumnAlignment], Int)? in
+            if case .table(let h, let a, let r) = blk { return (h.count, a, r.count) }
+            return nil
+        }
+        XCTAssertEqual(tables.count, 1)
+        XCTAssertEqual(tables[0].0, 3)
+        XCTAssertEqual(tables[0].1, [.left, .center, .right])
+        XCTAssertEqual(tables[0].2, 2)
+
+        // 2. MCP double-underscore parsing & Superspace host tool summarization
+        let mcpRes = SuperspaceClient.summarizeToolUse(name: "mcp__noise__get_daily_report", input: ["brand": "acme"])
+        XCTAssertEqual(mcpRes.verb, "Used")
+        XCTAssertEqual(mcpRes.target, "noise · get daily report")
+        XCTAssertEqual(mcpRes.category, .mcp)
+
+        let hostBackends = SuperspaceClient.summarizeToolUse(name: "mcp__superspace__list_backends", input: nil)
+        XCTAssertEqual(hostBackends.verb, "Checked")
+        XCTAssertEqual(hostBackends.target, "backends")
+
+        let hostStop = SuperspaceClient.summarizeToolUse(name: "mcp__superspace__stop_session", input: ["id": "child-9", "reason": "superseded"])
+        XCTAssertEqual(hostStop.verb, "Stopped")
+        XCTAssertEqual(hostStop.target, "child-9 · superseded")
+        XCTAssertEqual(hostStop.category, .subagent)
+
+        // 3. Tool input summary & ChatVirtualizer inspection drawer + error count + concurrent live tools
+        let formattedIn = SuperspaceClient.formatToolInputSummary(["path": "ChatView.swift", "limit": 20])
+        XCTAssertNotNil(formattedIn)
+        XCTAssertTrue(formattedIn!.contains("path: ChatView.swift"))
+
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virt = ChatVirtualizer()
+        let entries: [ChatEntry] = [
+            ChatEntry(id: "t1", kind: "tool", text: "Edited ChatView.swift", toolName: "edit_file", isError: false, toolUseId: "tu-1", toolVerb: "Edited", toolTarget: "ChatView.swift", toolCategory: .edit),
+            ChatEntry(id: "t2", kind: "tool", text: "Ran swift test", toolName: "run_command", isError: true, toolUseId: "tu-2", toolVerb: "Ran", toolTarget: "swift test", toolCategory: .command),
+            ChatEntry(id: "a1", kind: "assistant", text: md, toolName: nil, isError: false),
+        ]
+        let activeTools: [LiveActiveToolModel] = [
+            LiveActiveToolModel(id: "lt1", name: "read_file", summary: "Analyzing ChatView.swift", startedAt: 1000),
+            LiveActiveToolModel(id: "lt2", name: "mcp__noise__get_daily_report", summary: nil, startedAt: 2000),
+        ]
+        virt.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 480,
+            atlas: atlas,
+            expandedToolIds: ["t1"],
+            toolOutputsById: ["tu-1": "Applied cleanly", "tu-2": "exit code 1"],
+            sessionId: "wave3-test",
+            expandedActivityGroupIds: ["group-t1"],
+            toolErrorsById: ["tu-2"],
+            isWorking: true,
+            liveStatusLabel: "Working…",
+            liveTurnStartedAt: 1000,
+            toolInputsById: ["tu-1": "path: ChatView.swift"],
+            toolDiffHunksById: ["tu-1": ["@@ -1,2 +1,3 @@", "-old line", "+new line"]],
+            liveActiveTools: activeTools
+        )
+        let blks = virt.blocks
+        guard let grp = blks.first(where: { if case .activityGroup = $0.kind { return true }; return false }),
+              case .activityGroup(_, _, let items, let expanded, let hasErr, let errCount) = grp.kind else {
+            XCTFail("Expected activityGroup")
+            return
+        }
+        XCTAssertTrue(expanded)
+        XCTAssertTrue(hasErr)
+        XCTAssertEqual(errCount, 1)
+        XCTAssertEqual(items[0].inputLines, ["path: ChatView.swift"])
+        XCTAssertEqual(items[0].diffLines.count, 3)
+        XCTAssertTrue(blks.contains(where: { if case .table = $0.kind { return true }; return false }))
+        XCTAssertTrue(blks.contains(where: { if case .blockquote = $0.kind { return true }; return false }))
+        XCTAssertTrue(blks.contains(where: { if case .horizontalRule = $0.kind { return true }; return false }))
+        XCTAssertTrue(blks.contains(where: { if case .taskItem = $0.kind { return true }; return false }))
+        guard let liveBlk = blks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
+              case .liveStatus(_, _, _, _, _, let liveTools) = liveBlk.kind else {
+            XCTFail("Expected liveStatus")
+            return
+        }
+        XCTAssertEqual(liveTools.count, 2)
+
+        // 4. Controller scrollToLatest & copyTextWithBadge
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.threadScrollY = 320
+        state.scrollSpring.snap(to: 320)
+        state.elapsedTime = 10.0
+        let controller = WorkspaceController(state: state)
+        controller.handle(action: .scrollToLatest)
+        XCTAssertEqual(state.scrollSpring.target, 0, accuracy: 0.001)
+        controller.handle(action: .copyTextWithBadge(text: "hello", badgeId: "code-1"))
+        XCTAssertEqual(state.copiedBadgeId, "code-1")
+        XCTAssertGreaterThan(state.copiedBadgeExpiry, state.elapsedTime)
     }
 }

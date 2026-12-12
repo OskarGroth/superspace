@@ -485,6 +485,17 @@ public final class NativeTextSelectionController {
                     out.append(SearchableBlock(blockIndex: idx, text: plainText, isCodeBlock: false))
                 case .bullet(_, _, let plainText):
                     out.append(SearchableBlock(blockIndex: idx, text: plainText, isCodeBlock: false))
+                case .taskItem(_, _, _, let plainText):
+                    out.append(SearchableBlock(blockIndex: idx, text: plainText, isCodeBlock: false))
+                case .blockquote(_, let plainText):
+                    out.append(SearchableBlock(blockIndex: idx, text: plainText, isCodeBlock: false))
+                case .horizontalRule:
+                    break
+                case .table(let headers, _, let rows):
+                    let headerLine = headers.map { MarkdownParser.plainText(from: $0) }.joined(separator: " | ")
+                    let bodyLines = rows.map { r in r.map { MarkdownParser.plainText(from: $0) }.joined(separator: " | ") }
+                    let combined = ([headerLine] + bodyLines).joined(separator: "\n")
+                    out.append(SearchableBlock(blockIndex: idx, text: combined, isCodeBlock: false))
                 case .codeBlock(_, let codeLines):
                     out.append(SearchableBlock(blockIndex: idx, text: codeLines.joined(separator: "\n"), isCodeBlock: true))
                 case .thinking(_, let thinkLines):

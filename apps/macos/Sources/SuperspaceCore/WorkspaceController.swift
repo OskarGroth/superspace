@@ -562,6 +562,17 @@ public final class WorkspaceController {
             state.composerStatusExpiry = state.elapsedTime + 2.5
             state.markDirty()
 
+        case .copyTextWithBadge(let str, let badgeId):
+            hostDelegate?.copyToClipboard(str)
+            state.copiedBadgeId = badgeId
+            state.copiedBadgeExpiry = state.elapsedTime + 1.6
+            state.markDirty()
+
+        case .scrollToLatest:
+            state.scrollSpring.animate(to: 0)
+            state.chatScrollActivityTime = state.elapsedTime
+            state.markDirty()
+
         case .speakEntry(let entryId, let text):
             state.onSpeakEntry?(entryId, text)
 
@@ -921,6 +932,8 @@ public final class WorkspaceController {
             state.activeSessionCwd = payload.session.cwd
             state.entries = payload.entries
             state.toolOutputsById = payload.toolOutputsById
+            state.toolInputsById.removeAll()
+            state.toolDiffHunksById.removeAll()
             state.toolErrorsById.removeAll()
             state.toolPatchStatsById.removeAll()
             state.toolAgentIdsById.removeAll()
