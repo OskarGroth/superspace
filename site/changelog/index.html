@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Changelog — Superspace</title>
+    <meta name="description" content="New features, improvements, and fixes in Superspace." />
+    <meta property="og:title" content="Changelog — Superspace" />
+    <meta property="og:description" content="New features, improvements, and fixes in Superspace." />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://superspace.sh/changelog" />
+    <meta property="og:image" content="https://superspace.sh/hero-desktop.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0b0b0e" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  </head>
+  <body>
+    <header class="nav">
+      <div class="wrap nav-inner">
+        <a href="/" class="brand">
+          <img src="/favicon.svg" alt="" class="brand-mark" width="22" height="22" />
+          <span>Superspace</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary">
+          <a href="/#architecture" class="nav-hide-sm">Architecture</a>
+          <a href="/#security" class="nav-hide-sm">Security</a>
+          <a href="/changelog/" class="nav-hide-sm nav-active" aria-current="page">Changelog</a>
+          <a href="/#quickstart" class="nav-hide-sm">Quickstart</a>
+
+          <div class="segmented segmented-sm" role="group" aria-label="Appearance">
+            <button type="button" class="seg-btn active" data-theme-btn="dark" aria-pressed="true">Dark</button>
+            <button type="button" class="seg-btn" data-theme-btn="light" aria-pressed="false">Light</button>
+          </div>
+
+          <a
+            href="https://github.com/OskarGroth/superspace"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="nav-gh"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.11.78-.25.78-.55 0-.27-.01-1.16-.02-2.11-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.69 1.24 3.35.95.1-.74.4-1.24.73-1.53-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.96 10.96 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.79-.01 3.17 0 .31.21.67.79.55A11.52 11.52 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"
+              />
+            </svg>
+            <span>GitHub</span>
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="changelog-head">
+        <div class="wrap">
+          <p class="section-kicker">Changelog</p>
+          <h1 class="changelog-title">What’s new in Superspace.</h1>
+          <p class="section-lead">Milestones, architecture upgrades, and craft fixes as we build in public.</p>
+        </div>
+      </section>
+
+      <section class="changelog-list">
+        <div class="wrap">
+          <article class="release" id="0-1-0">
+            <div class="release-rail">
+              <div class="rail-sticky">
+                <a class="release-version" href="#0-1-0">v0.1</a>
+                <span class="release-date">December 2026</span>
+              </div>
+            </div>
+
+            <div class="release-body">
+              <h2>Pure-Metal OS Space, Constellation &amp; zero-flash living interfaces</h2>
+              <p class="release-lede">
+                Superspace’s macOS workspace now runs end-to-end on a custom 120Hz Metal compositor — no AppKit, no
+                SwiftUI, no Electron — paired with multi-agent Constellation orchestration and live incremental UI
+                patching.
+              </p>
+
+              <h3>OS Space &amp; Metal Compositor</h3>
+              <ul>
+                <li>
+                  <strong>Live OS-level background blur:</strong> Summon Superspace over any macOS app with
+                  <code>⌥Space</code> or a 5-finger trackpad pinch, animating WindowServer background blur smoothly in
+                  lockstep with the spring summon curve without triggering Spotlight or macOS Exposé.
+                </li>
+                <li>
+                  <strong>True 0Hz idle suspension:</strong> Runs at full 120Hz during motion and streaming, then drops
+                  to zero frame draws when idle.
+                </li>
+                <li>
+                  <strong>Full-color Apple Emoji &amp; VoiceOver fidelity:</strong> Preserves native RGB for color
+                  emoji glyphs alongside soft-wrap-accurate copy and VoiceOver reading.
+                </li>
+              </ul>
+
+              <h3>Constellation &amp; Cross-Model Orchestration</h3>
+              <ul>
+                <li>
+                  <strong>Live multi-agent graph:</strong> Watch coordinators, parallel workers, and blind cross-model
+                  auditors collaborate across Claude Code, Codex, and Antigravity with traveling handoff beads and a
+                  durable coordination stream.
+                </li>
+                <li>
+                  <strong>Step-by-step Replay &amp; Goal controls:</strong> Scrub backwards through any orchestration
+                  run pinned by event ID, or pause, resume, and stop active goals with revision-guarded controls.
+                </li>
+              </ul>
+
+              <h3>Living Interfaces, Voice &amp; Mobile</h3>
+              <ul>
+                <li>
+                  <strong>Zero-flash artifact patching:</strong> Agents update interactive HTML/SVG/JS artifacts in
+                  place over zero-copy Chromium <code>IOSurface</code> textures with 1-click Undo, alongside live macOS
+                  app windows via <code>ScreenCaptureKit</code>.
+                </li>
+                <li>
+                  <strong>Local Apple Silicon voice &amp; iPhone pairing:</strong> On-device Metal Whisper dictation,
+                  Swift MLX spoken turn briefs, and single-use 60-second QR pairing over private Tailscale Serve.
+                </li>
+              </ul>
+            </div>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="wrap footer-inner">
+        <div>Built by Oskar Groth · MIT License</div>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/#architecture">Architecture</a>
+          <a href="/#security">Security</a>
+          <a href="/#quickstart">Quickstart</a>
+          <a href="https://github.com/OskarGroth/superspace" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

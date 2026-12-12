@@ -3,15 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Superspace — The post-OS workspace for superintelligence.</title>
+    <title>Superspace — The space for superintelligence.</title>
     <meta
       name="description"
-      content="An open-source, local-first post-OS spatial workspace for Claude Code, Codex, and Antigravity. Built directly on Metal at 120Hz with zero AppKit, zero SwiftUI, and zero Electron."
+      content="Stop juggling agent threads. A quiet post-OS space where your agents plan, build, and verify work together — and only pull you in when a decision matters."
     />
-    <meta property="og:title" content="Superspace — The post-OS workspace for superintelligence." />
+    <meta property="og:title" content="Superspace — The space for superintelligence." />
     <meta
       property="og:description"
-      content="A local-first post-OS workspace rendered directly on Metal (zero AppKit, zero SwiftUI, zero Electron) where Claude Code, Codex, and Antigravity orchestrate on your Mac."
+      content="Stop juggling agent threads. A quiet post-OS space where your agents plan, build, and verify work together — and only pull you in when a decision matters."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://superspace.sh" />
@@ -23,7 +23,7 @@
   <body>
     <header class="nav">
       <div class="wrap nav-inner">
-        <a href="#" class="brand">
+        <a href="/" class="brand">
           <img src="/favicon.svg" alt="" class="brand-mark" width="22" height="22" />
           <span>Superspace</span>
         </a>
@@ -31,6 +31,7 @@
         <nav class="nav-links" aria-label="Primary">
           <a href="#architecture" class="nav-hide-sm">Architecture</a>
           <a href="#security" class="nav-hide-sm">Security</a>
+          <a href="/changelog/" class="nav-hide-sm">Changelog</a>
           <a href="#quickstart" class="nav-hide-sm">Quickstart</a>
 
           <div class="segmented segmented-sm" role="group" aria-label="Appearance">
@@ -59,12 +60,29 @@
       <!-- Hero -->
       <section class="hero">
         <div class="wrap hero-content">
+          <a
+            class="release-link"
+            href="/changelog/#0-1-0"
+            title="Pure-Metal Constellation, OS Space with live blur, and zero-flash living interfaces"
+          >
+            <span>v0.1</span>
+            Constellation &amp; OS Space
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M9 6c0 0 6 4.4189 6 6s-6 6-6 6"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="1.6"
+              />
+            </svg>
+          </a>
+
           <h1>The space for superintelligence.</h1>
 
           <p class="hero-sub">
-            A local workspace for Claude Code, Codex, and Antigravity drawn directly on Metal — no AppKit, no SwiftUI,
-            no Electron. Summon it over any Mac app, let agents coordinate and review each other, and check in from
-            your iPhone over Tailscale.
+            Stop juggling agent threads. A quiet post-OS space where your agents plan, build, and verify work together
+            — and only pull you in when a decision matters.
           </p>
 
           <div class="hero-actions">
@@ -77,7 +95,6 @@
             >
               View on GitHub
             </a>
-            <a href="#security" class="btn btn-quiet">Security model</a>
           </div>
 
           <!-- Bounded Product Viewport -->
@@ -86,7 +103,7 @@
               <img
                 id="stage-img"
                 src="/hero-desktop.png"
-                alt="Superspace pure-Metal macOS spatial workspace showing live multi-agent Constellation, rich Markdown, and floating composer"
+                alt="Superspace workspace showing live multi-agent Constellation, rich Markdown, and floating composer"
                 width="1600"
                 height="1012"
               />
@@ -111,7 +128,7 @@
                 </button>
               </div>
               <p class="stage-caption" id="stage-caption">
-                Multi-agent Constellation rendered directly in Metal — watch parallel workers, blind audits, and handoffs replay step by step.
+                Multi-agent Constellation — watch parallel workers, blind audits, and handoffs replay step by step.
               </p>
             </div>
           </div>
@@ -126,66 +143,46 @@
             <h2 class="section-title">No web wrappers. No standard desktop chrome.</h2>
             <p class="section-lead">
               Standard desktop toolkits were built for static menus and nested windows. Superspace skips AppKit,
-              SwiftUI, and Electron to render directly on the GPU as a layer you can pull over macOS anytime.
+              SwiftUI, and Electron to draw directly on Metal — a workspace you can pull over macOS anytime and fold
+              away when you’re done.
             </p>
           </div>
 
           <div class="pillars-grid">
             <article class="pillar">
-              <h3>Zero AppKit. Zero SwiftUI. Pure Metal.</h3>
+              <h3>Zero AppKit. Zero SwiftUI. Zero Electron.</h3>
               <p>
-                Every text glyph, optical blur, spring physics curve, and surface is drawn directly by a custom 120Hz
-                Metal engine with true 0Hz idle suspension. Summon Superspace above any macOS app with
-                <code>⌥Space</code> or a 5-finger trackpad pinch — melting your desktop into live OS blur — and fold it
-                back to a single floating orb.
+                Every glyph, blur, and spring curve is drawn directly on Metal at 120Hz, dropping to 0Hz when idle.
+                Summon Superspace over any Mac app with <code>⌥Space</code> or a 5-finger trackpad pinch — softening
+                your desktop into OS-level blur — and fold it back to a single floating orb.
               </p>
-              <div class="chip-row">
-                <span class="chip">Custom Metal compositor</span>
-                <span class="chip">0Hz idle suspension</span>
-                <span class="chip">OS-level spatial plane</span>
-              </div>
             </article>
 
             <article class="pillar">
-              <h3>Agents coordinate across models on their own.</h3>
+              <h3>Agents work together across models.</h3>
               <p>
                 Run Claude Code, OpenAI Codex, and Google Antigravity in isolated git worktrees behind one local host.
-                Agents spawn parallel cohorts, exchange durable host mail, and run blind read-only cross-model audits
-                under explicit budgets — visualized live on Constellation with step-by-step replay.
+                Agents spawn parallel workers, exchange durable messages, and run blind cross-model audits under
+                explicit budgets — all visible and replayable in Constellation.
               </p>
-              <div class="chip-row">
-                <span class="chip">Constellation + Replay</span>
-                <span class="chip">Blind cross-model audit</span>
-                <span class="chip">Sealed cohorts &amp; Goals</span>
-              </div>
             </article>
 
             <article class="pillar">
-              <h3>Generative UIs &amp; real Mac apps on one canvas.</h3>
+              <h3>Living interfaces beside your thread.</h3>
               <p>
-                Agents materialize interactive HTML/SVG/JS interfaces beside your thread through a zero-copy Chromium
-                <code>IOSurface</code> bridge — patched live with zero flash and 1-click Undo. Pull live macOS app
-                windows directly into your space via <code>ScreenCaptureKit</code> alongside diffs and native PTYs.
+                Agents materialize interactive tools and visuals on the fly, patching them live with zero flash and
+                1-click Undo. Pull real macOS app windows straight into your space via <code>ScreenCaptureKit</code>
+                alongside syntax-highlighted diffs and native terminals.
               </p>
-              <div class="chip-row">
-                <span class="chip">Zero-copy IOSurface</span>
-                <span class="chip">Live patch &amp; Undo</span>
-                <span class="chip">ScreenCaptureKit</span>
-              </div>
             </article>
 
             <article class="pillar">
-              <h3>Local-first host, voice, and Tailscale mobile.</h3>
+              <h3>Always on your Mac, ready on your phone.</h3>
               <p>
-                Detached per-session runners stay alive on your Mac Studio or MacBook across restarts. Speak or hear
-                concise turn briefs using 100% local Metal Whisper and Swift MLX TTS, and pair your iPhone in two
-                seconds over private Tailscale Serve with zero cloud relays.
+                Detached sessions keep running on your Mac across restarts. Speak or hear short turn briefs with local
+                Apple Silicon voice, and approve work from your iPhone in two seconds over private Tailscale Serve with
+                zero cloud relays.
               </p>
-              <div class="chip-row">
-                <span class="chip">Metal Whisper + MLX TTS</span>
-                <span class="chip">Tailscale Serve</span>
-                <span class="chip">Zero cloud relays</span>
-              </div>
             </article>
           </div>
         </div>
@@ -220,8 +217,8 @@
               <p class="byos-desc">Drives the official sandboxed ACP protocol on your Google login with quota tracking.</p>
             </div>
             <div class="byos-item">
-              <div class="byos-name">Whisper &amp; MLX TTS</div>
-              <div class="byos-proto">100% local Apple Silicon voice</div>
+              <div class="byos-name">Local voice</div>
+              <div class="byos-proto">Metal Whisper · Swift MLX TTS</div>
               <p class="byos-desc">Real-time dictation, wake-word standby, and spoken turn briefs on your own GPU.</p>
             </div>
           </div>
@@ -317,7 +314,7 @@
           <h2 class="section-title">Try it in 10 seconds without touching your real sessions.</h2>
           <p class="section-lead">
             Requires Apple Silicon macOS 14+ and Node.js 23.6+. Start with the isolated synthetic demo, install the Mac
-            host, or compile the pure-Metal <code>Superspace.app</code>.
+            host, or compile the native Metal <code>Superspace.app</code>.
           </p>
 
           <div class="cmd-block" data-cmd-block>
@@ -348,6 +345,7 @@
         <div class="footer-links">
           <a href="#architecture">Architecture</a>
           <a href="#security">Security</a>
+          <a href="/changelog/">Changelog</a>
           <a href="#quickstart">Quickstart</a>
           <a href="https://github.com/OskarGroth/superspace" target="_blank" rel="noopener noreferrer">GitHub</a>
         </div>

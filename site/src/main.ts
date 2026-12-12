@@ -13,8 +13,8 @@ let currentStageKey = 'constellation';
 const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; mobile?: boolean }> = {
   constellation: {
     src: '/hero-desktop.png',
-    alt: 'Superspace pure-Metal macOS spatial workspace showing live multi-agent Constellation, rich Markdown, and floating composer',
-    caption: 'Multi-agent Constellation rendered directly in Metal — watch parallel workers, blind audits, and handoffs replay step by step.',
+    alt: 'Superspace workspace showing live multi-agent Constellation, rich Markdown, and floating composer',
+    caption: 'Multi-agent Constellation — watch parallel workers, blind audits, and handoffs replay step by step.',
   },
   approval: {
     src: '/hero-approval.png',
@@ -23,8 +23,8 @@ const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; m
   },
   multislot: {
     src: '/hero-multislot.png',
-    alt: 'Superspace multi-slot spatial canvas with Chat, Changes diff, and bounded PTY terminal side-by-side',
-    caption: 'Spatial multi-slot canvas — Chat, syntax-highlighted Changes, and a native PTY terminal side by side at 120Hz.',
+    alt: 'Superspace multi-slot workspace with Chat, Changes diff, and bounded PTY terminal side-by-side',
+    caption: 'Multi-slot canvas — Chat, syntax-highlighted Changes, and a native PTY terminal side by side at 120Hz.',
   },
   light: {
     src: '/hero-daylight.png',
@@ -60,8 +60,25 @@ for (const btn of stageTabs) {
   });
 }
 
-function applyTheme(theme: 'dark' | 'light', syncStage = false) {
+const THEME_STORAGE_KEY = 'superspace-site-theme';
+
+function readStoredTheme(): 'dark' | 'light' {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+function applyTheme(theme: 'dark' | 'light', syncStage = false, persist = false) {
   document.documentElement.dataset.theme = theme;
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage failures
+    }
+  }
   if (themeColorMeta) {
     themeColorMeta.content = theme === 'light' ? '#f5f6f8' : '#0b0b0e';
   }
@@ -82,11 +99,11 @@ function applyTheme(theme: 'dark' | 'light', syncStage = false) {
 for (const btn of themeBtns) {
   btn.addEventListener('click', () => {
     const target = btn.dataset.themeBtn === 'light' ? 'light' : 'dark';
-    applyTheme(target, true);
+    applyTheme(target, true, true);
   });
 }
 
-applyTheme('dark', false);
+applyTheme(readStoredTheme(), true, false);
 
 const COMMANDS: Record<string, { cmd: string; note: string }> = {
   demo: {
