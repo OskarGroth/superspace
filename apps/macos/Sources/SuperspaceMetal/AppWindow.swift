@@ -1739,6 +1739,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             metalLayer.isOpaque = wantOpaque
         }
         spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
+        if !inHarnessMode && state.presentationMode == .osPlane && !fiveFingerScrubActive {
+            multitouchGesture.updateSummonPosition(Float(state.spaceSummonSpring.position))
+        }
 
         // Dispatch debounced OSR / PTY resize notifications cleanly outside GPU encoding
         controller.notifySceneLayoutIfNeeded(
@@ -2815,8 +2818,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 if !fiveFingerScrubActive {
                     fiveFingerScrubActive = true
                     fiveFingerStartSummon = state.spaceSummonSpring.target
-                    // Bring window interactive/visible right away if scrubbing in from Ambient Orb
-                    if fiveFingerStartSummon < 0.5 && progress > 0.05 {
+                    // Bring window onto the pointer's display immediately as OS blur starts melting in
+                    if fiveFingerStartSummon < 0.5 && progress > 0.015 {
                         spaceSurfaceController.willSummonOSPlane()
                     }
                     state.spaceSummonSpring.beginGesture(timestamp: CACurrentMediaTime())

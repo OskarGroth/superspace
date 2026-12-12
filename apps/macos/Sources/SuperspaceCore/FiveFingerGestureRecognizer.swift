@@ -37,8 +37,8 @@ public struct FiveFingerGestureRecognizer: Sendable {
     public static let commitRadiusThreshold: Float = 0.036
     public static let commitVelocityThreshold: Float = 0.24
     public static let fullTravelRadius: Float = 0.135
-    public static let fingerDropGraceSeconds: Double = 0.065
-    public static let postCommitCooldownSeconds: Double = 0.40
+    public static let fingerDropGraceSeconds: Double = 0.12
+    public static let postCommitCooldownSeconds: Double = 0.42
 
     private enum Phase {
         case idle
@@ -105,10 +105,13 @@ public struct FiveFingerGestureRecognizer: Sendable {
     ) -> FiveFingerGestureEvent {
         let count = activePoints.count
 
-        // Ignore post-commit finger-lift tail until all fingers clear or cooldown expires
+        // Ignore post-commit finger-lift tail until fingers drop to <=2 or cooldown expires
         if timestamp < cooldownUntil {
             if count == 0 {
                 cooldownUntil = min(cooldownUntil, timestamp + 0.08)
+            } else if count >= 4 {
+                // Keep suppressing while the user's remaining fingers are still lifting off
+                cooldownUntil = max(cooldownUntil, timestamp + 0.14)
             }
             phase = .idle
             return .none

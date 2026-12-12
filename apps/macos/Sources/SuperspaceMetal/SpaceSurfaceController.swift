@@ -19,6 +19,7 @@ final class SkyLightSpaceBridge {
     private typealias RemoveWindowsFromSpacesFn = @convention(c) (Int32, CFArray, CFArray) -> Int32
     private typealias ShowSpacesFn = @convention(c) (Int32, CFArray) -> Int32
     private typealias HideSpacesFn = @convention(c) (Int32, CFArray) -> Int32
+    private typealias SetWindowBackgroundBlurRadiusFn = @convention(c) (Int32, UInt32, Int32) -> Int32
 
     private var handle: UnsafeMutableRawPointer?
     private let mainConnectionID: MainConnectionIDFn?
@@ -29,10 +30,13 @@ final class SkyLightSpaceBridge {
     private let removeWindowsFromSpaces: RemoveWindowsFromSpacesFn?
     private let showSpaces: ShowSpacesFn?
     private let hideSpaces: HideSpacesFn?
+    private let setWindowBackgroundBlurRadius: SetWindowBackgroundBlurRadiusFn?
 
     private var activeSpaceID: UInt64 = 0
     private var attachedWindowNumber: Int = 0
     private var currentLevel: Int32 = 0
+    private var currentBlurRadius: Int32 = -1
+    private var blurWindowNumber: Int = 0
 
     var isAvailable: Bool {
         mainConnectionID != nil &&
@@ -67,6 +71,9 @@ final class SkyLightSpaceBridge {
         self.removeWindowsFromSpaces = load("SLSRemoveWindowsFromSpaces", as: RemoveWindowsFromSpacesFn.self)
         self.showSpaces = load("SLSShowSpaces", as: ShowSpacesFn.self)
         self.hideSpaces = load("SLSHideSpaces", as: HideSpacesFn.self)
+        self.setWindowBackgroundBlurRadius =
+            load("SLSSetWindowBackgroundBlurRadius", as: SetWindowBackgroundBlurRadiusFn.self)
+            ?? load("CGSSetWindowBackgroundBlurRadius", as: SetWindowBackgroundBlurRadiusFn.self)
     }
 
     deinit {
@@ -111,7 +118,21 @@ final class SkyLightSpaceBridge {
         currentLevel = absoluteLevel
     }
 
+    /// Drives real macOS WindowServer live Gaussian blur behind `windowNumber` (0 = crisp unblurred desktop).
+    func setWindowBlurRadius(_ radius: Int32, windowNumber: Int) {
+        guard windowNumber > 0, let setBlur = setWindowBackgroundBlurRadius else { return }
+        let clamped = max(0, min(80, radius))
+        if currentBlurRadius == clamped && blurWindowNumber == windowNumber { return }
+        guard let cid = mainConnectionID?(), cid != 0 else { return }
+        _ = setBlur(cid, UInt32(windowNumber), clamped)
+        currentBlurRadius = clamped
+        blurWindowNumber = windowNumber
+    }
+
     func detach() {
+        if blurWindowNumber > 0 && currentBlurRadius != 0 {
+            setWindowBlurRadius(0, windowNumber: blurWindowNumber)
+        }
         guard activeSpaceID != 0 else { return }
         if let cid = mainConnectionID?(), cid != 0 {
             let spaceArr = [NSNumber(value: activeSpaceID)] as CFArray
@@ -266,6 +287,7 @@ final class SpaceSurfaceController {
 
         guard state.presentationMode == .osPlane else {
             state.isSkyLightSpaceActive = false
+            skyLight.setWindowBlurRadius(0, windowNumber: win.windowNumber)
             if state.ambientPointerHovering {
                 state.ambientPointerHovering = false
                 state.syncAmbientPillSpring()
@@ -280,8 +302,15 @@ final class SpaceSurfaceController {
         let summonTarget = state.spaceSummonSpring.target
         let inAmbientCollapsed = (summonTarget < 0.5 && summonPos < 0.08)
 
+        // Drive live OS-level WindowServer background blur smoothly from 0pt (razor-sharp desktop behind Ambient Orb)
+        // up to 56pt frosted visionOS spatial glass as the OS Space scrubs or springs onto screen!
+        let desiredBlur: Int32 = (summonPos <= 0.015)
+            ? 0
+            : Int32((smoothstep(0.015, 0.85, Float(summonPos)) * 56.0).rounded())
+        skyLight.setWindowBlurRadius(desiredBlur, windowNumber: win.windowNumber)
+
         // Dynamically step SLSSpace / window level between Full-Bleed OS Plane (above menu bar) and Ambient Floating Sky
-        let desiredLevel: Int32 = (summonTarget >= 0.5 || summonPos > 0.15) ? summonedLevel : ambientLevel
+        let desiredLevel: Int32 = (summonTarget >= 0.5 || summonPos > 0.02) ? summonedLevel : ambientLevel
         if !skyLight.isAttached && skyLight.isAvailable && win.windowNumber > 0 {
             _ = skyLight.attach(windowNumber: win.windowNumber, absoluteLevel: desiredLevel)
         }
@@ -382,6 +411,7 @@ final class SpaceSurfaceController {
 
         case .window:
             stopAmbientMouseMonitors()
+            skyLight.setWindowBlurRadius(0, windowNumber: win.windowNumber)
             skyLight.detach()
             win.ignoresMouseEvents = false
             win.level = .normal

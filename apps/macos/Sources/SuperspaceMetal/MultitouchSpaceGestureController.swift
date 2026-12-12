@@ -50,7 +50,16 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         "showSpotlightGestureEnabled",
         "showLaunchpadGestureEnabled"
     ]
+    private static let trackpadPinchDomains: [String] = [
+        "com.apple.AppleMultitouchTrackpad",
+        "com.apple.driver.AppleBluetoothMultitouch.trackpad"
+    ]
+    private static let trackpadPinchKeys: [String] = [
+        "TrackpadFiveFingerPinchGesture",
+        "TrackpadFourFingerPinchGesture"
+    ]
     private static let claimedDockDefaultsKey = "dev.superspace.claimedDockGestures"
+    private static let claimedTrackpadPinchDefaultsKey = "dev.superspace.claimedTrackpadPinchPrefs"
     private static let trackpadDidChangeNotification = Notification.Name("com.apple.IOTrackpadPropertyDidChangeNotification")
 
     private static let stateLock = NSLock()
@@ -282,41 +291,85 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
 
     // MARK: - Live macOS Dock Show Desktop / Spotlight Handoff (CoreDockSetPreferences)
 
-    /// Temporarily yields macOS's built-in 5-finger Show Desktop / Spotlight Dock gestures
-    /// via the same live `CoreDockSetPreferences` Mach IPC used by System Settings -> Trackpad
-    /// (zero Dock restart, zero Accessibility prompt), remembering which keys were originally ON
-    /// in `UserDefaults` so they are restored cleanly when 5-finger Exposé is turned off or
-    /// Superspace quits (even across an unexpected crash).
+    /// Temporarily yields macOS's built-in 4/5-finger Show Desktop, Launchpad, and Spotlight pinch gestures
+    /// via live `CoreDockSetPreferences` Mach IPC + Trackpad HID `CFPreferences` (zero Dock restart,
+    /// zero Accessibility prompt). Absent keys in `com.apple.dock` default to ON on macOS, so they are
+    /// treated as enabled and explicitly disabled here, while saving original values in `UserDefaults`
+    /// so everything restores cleanly when 5-finger Exposé is turned off or Superspace quits.
     private func claimConflictingDockGestures() {
-        guard let copyPrefs = fnCoreDockCopyPrefs,
-              let setPrefs = fnCoreDockSetPrefs else { return }
+        var didChangeAny = false
 
-        var rawOut: Unmanaged<CFDictionary>? = nil
-        let rc = copyPrefs(Self.dockGestureKeys as CFArray, &rawOut)
-        guard rc == 0, let dict = rawOut?.takeRetainedValue() as? [String: Any] else { return }
+        // 1. Live Dock gesture flags (`showDesktop`, `showLaunchpad` / Tahoe Spotlight Apps, `showSpotlight`).
+        //    Missing keys default to TRUE in macOS Dock — never skip `nil`!
+        if let copyPrefs = fnCoreDockCopyPrefs, let setPrefs = fnCoreDockSetPrefs {
+            var rawOut: Unmanaged<CFDictionary>? = nil
+            let rc = copyPrefs(Self.dockGestureKeys as CFArray, &rawOut)
+            let dict = (rc == 0) ? (rawOut?.takeRetainedValue() as? [String: Any] ?? [:]) : [:]
 
-        var currentlyEnabled: [String] = []
-        for key in Self.dockGestureKeys {
-            guard let val = dict[key] else { continue }
-            if let b = val as? Bool, b {
-                currentlyEnabled.append(key)
-            } else if let n = val as? NSNumber, n.boolValue {
-                currentlyEnabled.append(key)
+            var persisted = Set(UserDefaults.standard.stringArray(forKey: Self.claimedDockDefaultsKey) ?? [])
+            var updates: [String: CFBoolean] = [:]
+
+            for key in Self.dockGestureKeys {
+                let isEnabled: Bool
+                if let b = dict[key] as? Bool {
+                    isEnabled = b
+                } else if let n = dict[key] as? NSNumber {
+                    isEnabled = n.boolValue
+                } else {
+                    // Absent key in `com.apple.dock` means macOS default (enabled).
+                    isEnabled = true
+                }
+                if isEnabled {
+                    persisted.insert(key)
+                    updates[key] = kCFBooleanFalse
+                }
+            }
+
+            if !updates.isEmpty {
+                UserDefaults.standard.set(Array(persisted).sorted(), forKey: Self.claimedDockDefaultsKey)
+                if setPrefs(updates as CFDictionary) == 0 {
+                    didChangeAny = true
+                }
             }
         }
-        guard !currentlyEnabled.isEmpty else { return }
 
-        var persisted = Set(UserDefaults.standard.stringArray(forKey: Self.claimedDockDefaultsKey) ?? [])
-        for key in currentlyEnabled {
-            persisted.insert(key)
+        // 2. Trackpad HID driver 4/5-finger pinch flags (stops macOS from synthesizing Spotlight / Show Desktop
+        //    pinches when 5 fingers land or lift slightly staggered, without touching 4-finger Mission Control swipes).
+        var savedTrackpad = (UserDefaults.standard.dictionary(forKey: Self.claimedTrackpadPinchDefaultsKey) as? [String: Int]) ?? [:]
+        var trackpadDirty = false
+        for domain in Self.trackpadPinchDomains {
+            let cfDom = domain as CFString
+            var domDirty = false
+            for key in Self.trackpadPinchKeys {
+                let cfKey = key as CFString
+                let rawVal = CFPreferencesCopyAppValue(cfKey, cfDom)
+                let currentInt: Int = (rawVal as? NSNumber)?.intValue ?? 2
+                if currentInt != 0 {
+                    let saveKey = "\(domain)::\(key)"
+                    if savedTrackpad[saveKey] == nil {
+                        savedTrackpad[saveKey] = currentInt
+                    }
+                    CFPreferencesSetValue(
+                        cfKey,
+                        NSNumber(value: 0),
+                        cfDom,
+                        kCFPreferencesCurrentUser,
+                        kCFPreferencesAnyHost
+                    )
+                    domDirty = true
+                    trackpadDirty = true
+                }
+            }
+            if domDirty {
+                CFPreferencesSynchronize(cfDom, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            }
         }
-        UserDefaults.standard.set(Array(persisted).sorted(), forKey: Self.claimedDockDefaultsKey)
+        if trackpadDirty {
+            UserDefaults.standard.set(savedTrackpad, forKey: Self.claimedTrackpadPinchDefaultsKey)
+            didChangeAny = true
+        }
 
-        var updates: [String: CFBoolean] = [:]
-        for key in currentlyEnabled {
-            updates[key] = kCFBooleanFalse
-        }
-        if setPrefs(updates as CFDictionary) == 0 {
+        if didChangeAny {
             DistributedNotificationCenter.default().post(
                 name: Self.trackpadDidChangeNotification,
                 object: nil
@@ -325,16 +378,47 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     }
 
     private func restoreClaimedDockGestures() {
-        guard let setPrefs = fnCoreDockSetPrefs else { return }
-        let claimed = UserDefaults.standard.stringArray(forKey: Self.claimedDockDefaultsKey) ?? []
-        guard !claimed.isEmpty else { return }
+        var didRestoreAny = false
 
-        var updates: [String: CFBoolean] = [:]
-        for key in claimed {
-            updates[key] = kCFBooleanTrue
+        if let setPrefs = fnCoreDockSetPrefs {
+            let claimed = UserDefaults.standard.stringArray(forKey: Self.claimedDockDefaultsKey) ?? []
+            if !claimed.isEmpty {
+                var updates: [String: CFBoolean] = [:]
+                for key in claimed {
+                    updates[key] = kCFBooleanTrue
+                }
+                if setPrefs(updates as CFDictionary) == 0 {
+                    UserDefaults.standard.removeObject(forKey: Self.claimedDockDefaultsKey)
+                    didRestoreAny = true
+                }
+            }
         }
-        if setPrefs(updates as CFDictionary) == 0 {
-            UserDefaults.standard.removeObject(forKey: Self.claimedDockDefaultsKey)
+
+        if let savedTrackpad = UserDefaults.standard.dictionary(forKey: Self.claimedTrackpadPinchDefaultsKey) as? [String: Int],
+           !savedTrackpad.isEmpty {
+            var syncedDomains = Set<String>()
+            for (compoundKey, origVal) in savedTrackpad {
+                let parts = compoundKey.components(separatedBy: "::")
+                guard parts.count == 2 else { continue }
+                let domain = parts[0]
+                let key = parts[1]
+                CFPreferencesSetValue(
+                    key as CFString,
+                    NSNumber(value: origVal),
+                    domain as CFString,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesAnyHost
+                )
+                syncedDomains.insert(domain)
+            }
+            for domain in syncedDomains {
+                CFPreferencesSynchronize(domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            }
+            UserDefaults.standard.removeObject(forKey: Self.claimedTrackpadPinchDefaultsKey)
+            didRestoreAny = true
+        }
+
+        if didRestoreAny {
             DistributedNotificationCenter.default().post(
                 name: Self.trackpadDidChangeNotification,
                 object: nil
