@@ -320,6 +320,8 @@ export interface LiveActiveTool {
   id: string;
   name: string;
   summary?: string;
+  /** Bounded live stdout/stderr or subagent progress tail (last ~4 lines, stripped of ANSI). */
+  outputTail?: string;
   startedAt: number;
 }
 

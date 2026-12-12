@@ -2884,7 +2884,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(blks.contains(where: { if case .horizontalRule = $0.kind { return true }; return false }))
         XCTAssertTrue(blks.contains(where: { if case .taskItem = $0.kind { return true }; return false }))
         guard let liveBlk = blks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
-              case .liveStatus(_, _, _, _, _, let liveTools) = liveBlk.kind else {
+              case .liveStatus(_, _, _, _, _, let liveTools, _) = liveBlk.kind else {
             XCTFail("Expected liveStatus")
             return
         }
@@ -2901,6 +2901,101 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .copyTextWithBadge(text: "hello", badgeId: "code-1"))
         XCTAssertEqual(state.copiedBadgeId, "code-1")
         XCTAssertGreaterThan(state.copiedBadgeExpiry, state.elapsedTime)
+    }
+
+    func testLiveTurnFeedbackWhisperOutputTailAndActivityAutoFold() throws {
+        // 1. Starting phase keeps 120Hz awake until settled
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+        state.allowLivingBackdropIdleSuspend = true
+        state.backdropConfig.style = .void
+        state.livePhase = "idle"
+        XCTAssertTrue(state.canSuspendTo0Hz)
+        state.livePhase = "starting"
+        XCTAssertFalse(state.canSuspendTo0Hz)
+
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let virt = ChatVirtualizer()
+        let entries: [ChatEntry] = [
+            ChatEntry(id: "u1", kind: "user", text: "Run tests and fix failures", toolName: nil, isError: false),
+            ChatEntry(id: "t1", kind: "tool", text: "Read ChatView.swift", toolName: "Read", isError: false, toolVerb: "Read", toolTarget: "ChatView.swift"),
+            ChatEntry(id: "t2", kind: "tool", text: "Read ChatVirtualizer.swift", toolName: "Read", isError: false, toolVerb: "Read", toolTarget: "ChatVirtualizer.swift"),
+            ChatEntry(id: "t3", kind: "tool", text: "Edit ChatView.swift", toolName: "Edit", isError: false, toolVerb: "Edited", toolTarget: "ChatView.swift"),
+            ChatEntry(id: "t4", kind: "tool", text: "Run swift test", toolName: "Bash", isError: false, toolVerb: "Ran", toolTarget: "swift test"),
+        ]
+
+        // 2. While working without partial text: trailing activity group auto-shows last 3 steps,
+        //    and liveStatus shows 2-line reasoning whisper without clicking expand.
+        virt.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            sessionId: "live-fb-1",
+            isWorking: true,
+            liveStatusLabel: "Thinking…",
+            liveTurnStartedAt: 1000,
+            liveThoughtPreview: "Checking live progress rendering across ChatView and ChatVirtualizer to ensure streaming updates appear immediately."
+        )
+        let workingBlks = virt.blocks
+        guard let liveGrp = workingBlks.first(where: { if case .activityGroup = $0.kind { return true }; return false }),
+              case .activityGroup(_, _, let liveItems, let liveExpanded, _, _) = liveGrp.kind else {
+            XCTFail("Expected trailing activityGroup")
+            return
+        }
+        XCTAssertTrue(liveExpanded)
+        XCTAssertEqual(liveItems.count, 3)
+        XCTAssertEqual(liveItems.map(\.id), ["t2", "t3", "t4"])
+
+        guard let whisperBlk = workingBlks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
+              case .liveStatus(_, _, let whisperLines, let isThoughtExp, let hasPreview, _, let outLines) = whisperBlk.kind else {
+            XCTFail("Expected liveStatus with reasoning whisper")
+            return
+        }
+        XCTAssertTrue(hasPreview)
+        XCTAssertFalse(isThoughtExp)
+        XCTAssertFalse(whisperLines.isEmpty)
+        XCTAssertLessThanOrEqual(whisperLines.count, 2)
+        XCTAssertTrue(outLines.isEmpty)
+
+        // 3. Single active tool with live outputTail surfaces compact monospace output lines
+        virt.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            sessionId: "live-fb-1",
+            isWorking: true,
+            liveStatusLabel: "Ran swift test",
+            liveTurnStartedAt: 1000,
+            liveThoughtPreview: "Building test suite",
+            liveActiveTools: [
+                LiveActiveToolModel(id: "cmd-1", name: "Bash", summary: "Ran swift test", outputTail: "Compiling SuperspaceCore\nTest Suite 'All tests' passed\nExecuted 48 tests, 0 failures", startedAt: 1000)
+            ]
+        )
+        guard let toolOutBlk = virt.blocks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
+              case .liveStatus(_, _, _, _, _, _, let renderedOutLines) = toolOutBlk.kind else {
+            XCTFail("Expected liveStatus with output tail")
+            return
+        }
+        XCTAssertEqual(renderedOutLines.count, 3)
+
+        // 4. Once turn finishes (isWorking == false), trailing activity group folds cleanly back to collapsed header
+        virt.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            sessionId: "live-fb-1",
+            isWorking: false
+        )
+        guard let settledGrp = virt.blocks.first(where: { if case .activityGroup = $0.kind { return true }; return false }),
+              case .activityGroup(_, _, _, let settledExpanded, _, _) = settledGrp.kind else {
+            XCTFail("Expected settled activityGroup")
+            return
+        }
+        XCTAssertFalse(settledExpanded)
     }
 
     func testWave4LineageSidebarChildWorkerRowsAndCrossModelPalette() throws {

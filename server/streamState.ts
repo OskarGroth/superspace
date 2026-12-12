@@ -556,6 +556,8 @@ export interface StreamState extends Omit<LiveState, 'settings'> {
   toolCalls: Map<string, ToolCall>;
   /** In-flight tools keyed by tool call id, projected onto `activeTools`. */
   activeToolsMap: Map<string, LiveActiveTool>;
+  /** Lossless bounded raw chunk buffers per active tool so mid-word/ANSI deltas reassemble cleanly. */
+  activeToolOutputBuffers?: Map<string, string>;
 }
 
 /** A call to one of Superspace's own tools, as the runner logged it. */
@@ -614,6 +616,25 @@ export function markStreamingText(s: StreamState, t: number, delta: string): voi
   s.partial = { text: (s.partial?.text ?? '') + delta, thinking: false };
 }
 
+const MAX_TOOL_OUTPUT_TAIL = 360;
+const MAX_TOOL_OUTPUT_LINES = 4;
+
+/** Strips ANSI CSI/OSC sequences and control chars while keeping clean printable lines for a live tail. */
+function formatToolOutputTail(raw: string): string | undefined {
+  const stripped = raw
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  const lines = stripped
+    .split('\n')
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+  if (!lines.length) return undefined;
+  const tail = lines.slice(-MAX_TOOL_OUTPUT_LINES).join('\n');
+  return tail.length > MAX_TOOL_OUTPUT_TAIL ? `…${tail.slice(-(MAX_TOOL_OUTPUT_TAIL - 1))}` : tail;
+}
+
 /** Tracks an in-flight tool call across Claude, Codex, and Antigravity. */
 export function startActiveTool(s: StreamState, id: string, name: string, summary: string | undefined, t: number): void {
   markWorking(s, t);
@@ -628,6 +649,7 @@ export function startActiveTool(s: StreamState, id: string, name: string, summar
     id,
     name: cleanName,
     ...(cleanSummary ? { summary: cleanSummary } : prev?.summary ? { summary: prev.summary } : {}),
+    ...(prev?.outputTail ? { outputTail: prev.outputTail } : {}),
     startedAt: prev?.startedAt ?? t,
   });
   while (s.activeToolsMap.size > MAX_ACTIVE_TOOLS) {
@@ -638,8 +660,52 @@ export function startActiveTool(s: StreamState, id: string, name: string, summar
   s.activeTools = [...s.activeToolsMap.values()];
 }
 
+/** Appends a bounded streaming stdout/stderr delta onto an already-active tool call. */
+export function appendActiveToolOutput(s: StreamState, id: string, chunk: string | undefined, t?: number): void {
+  if (!chunk) return;
+  const cur = s.activeToolsMap.get(id);
+  if (!cur) return;
+  if (t !== undefined) markWorking(s, t);
+  if (!s.activeToolOutputBuffers) s.activeToolOutputBuffers = new Map();
+  const prevRaw = s.activeToolOutputBuffers.get(id) ?? '';
+  const nextRaw = (prevRaw + chunk).slice(-1024);
+  s.activeToolOutputBuffers.set(id, nextRaw);
+  const nextTail = formatToolOutputTail(nextRaw);
+  if (!nextTail || nextTail === cur.outputTail) return;
+  s.activeToolsMap.set(id, { ...cur, outputTail: nextTail });
+  s.activeTools = [...s.activeToolsMap.values()];
+}
+
+/** Replaces an active tool's bounded live output tail from a cumulative snapshot (e.g. ACP tool_call_update). */
+export function setActiveToolOutput(s: StreamState, id: string, rawOutput: string | undefined, t?: number): void {
+  if (!rawOutput) return;
+  const cur = s.activeToolsMap.get(id);
+  if (!cur) return;
+  if (t !== undefined) markWorking(s, t);
+  const bounded = rawOutput.slice(-1024);
+  if (!s.activeToolOutputBuffers) s.activeToolOutputBuffers = new Map();
+  s.activeToolOutputBuffers.set(id, bounded);
+  const nextTail = formatToolOutputTail(bounded);
+  if (!nextTail || nextTail === cur.outputTail) return;
+  s.activeToolsMap.set(id, { ...cur, outputTail: nextTail });
+  s.activeTools = [...s.activeToolsMap.values()];
+}
+
+/** Sets a single-line live progress status (e.g. subagent step or SDK progress note) on an active tool call. */
+export function setActiveToolProgress(s: StreamState, id: string, note: string | undefined, t?: number): void {
+  const clean = cleanLiveLine(note, 140);
+  if (!clean) return;
+  const cur = s.activeToolsMap.get(id);
+  if (!cur) return;
+  if (t !== undefined) markWorking(s, t);
+  if (cur.outputTail === clean) return;
+  s.activeToolsMap.set(id, { ...cur, outputTail: clean });
+  s.activeTools = [...s.activeToolsMap.values()];
+}
+
 /** Marks an in-flight tool call finished. */
 export function endActiveTool(s: StreamState, id: string): void {
+  s.activeToolOutputBuffers?.delete(id);
   if (!s.activeToolsMap.delete(id)) return;
   s.activeTools = s.activeToolsMap.size ? [...s.activeToolsMap.values()] : undefined;
 }
@@ -654,6 +720,7 @@ export function clearLiveTurn(s: StreamState): void {
   s.focusToolCallId = undefined;
   s.checklistToolCallId = undefined;
   s.activeToolsMap.clear();
+  s.activeToolOutputBuffers?.clear();
   s.activeTools = undefined;
   s.pendingSteps?.clear();
   s.acpTracker?.clear();
@@ -801,7 +868,22 @@ export function reduce(s: StreamState, line: LogLine): void {
       if (m.subtype === 'thinking_tokens') {
         markThinking(s, line.t);
       }
+      if (m.subtype === 'task_progress' && typeof m.tool_use_id === 'string') {
+        const desc = cleanLiveLine(m.description ?? m.last_tool_name, 140);
+        if (desc) setActiveToolProgress(s, m.tool_use_id, desc, line.t);
+      }
       break;
+    case 'tool_progress': {
+      active(s, line.t);
+      if (typeof m.tool_use_id === 'string') {
+        const desc = cleanLiveLine(
+          m.output ?? m.message ?? m.description ?? (typeof m.tool_name === 'string' ? `Running ${m.tool_name}` : undefined),
+          140,
+        );
+        if (desc) setActiveToolProgress(s, m.tool_use_id, desc, line.t);
+      }
+      break;
+    }
     case 'control_request':
       if (m.request?.subtype === 'can_use_tool' && typeof m.request_id === 'string' && !s.answered.has(m.request_id)) {
         if (s.pendingById.has(m.request_id)) {
@@ -900,7 +982,14 @@ export function reduce(s: StreamState, line: LogLine): void {
     case 'stream_event': {
       const ev = m.event;
       active(s, line.t);
-      if (m.parent_tool_use_id) break; // Subagent output streams separately; show the main reply only.
+      if (typeof m.parent_tool_use_id === 'string' && m.parent_tool_use_id) {
+        // Never pollute main reply `partial`, but surface live subagent tool steps on the parent active tool.
+        if (ev?.type === 'content_block_start' && ev.content_block?.type === 'tool_use' && typeof ev.content_block?.name === 'string') {
+          const step = summarizeToolInput(ev.content_block.name, ev.content_block.input) ?? ev.content_block.name;
+          setActiveToolProgress(s, m.parent_tool_use_id, `Subagent · ${step}`, line.t);
+        }
+        break;
+      }
       if (ev?.type === 'content_block_start') {
         const block = ev.content_block?.type;
         if (block === 'text') {
@@ -951,6 +1040,19 @@ export function reduce(s: StreamState, line: LogLine): void {
         }
         const text = textOf(m.message?.content).trim();
         if (text) s.reply = text.slice(0, MAX_REPLY);
+      } else if (typeof m.parent_tool_use_id === 'string' && m.parent_tool_use_id && Array.isArray(m.message?.content)) {
+        let subStep: string | undefined;
+        for (const b of m.message.content) {
+          if (b?.type === 'tool_use' && typeof b.name === 'string') {
+            subStep = summarizeToolInput(b.name, b.input) ?? b.name;
+          }
+        }
+        if (subStep) {
+          setActiveToolProgress(s, m.parent_tool_use_id, `Subagent · ${subStep}`, line.t);
+        } else {
+          const subText = cleanLiveLine(textOf(m.message.content), 120);
+          if (subText) setActiveToolProgress(s, m.parent_tool_use_id, `Subagent · ${subText}`, line.t);
+        }
       }
       break;
     case 'result':

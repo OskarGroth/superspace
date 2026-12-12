@@ -646,12 +646,14 @@ public struct LiveActiveToolModel: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let summary: String?
+    public let outputTail: String?
     public let startedAt: Double
 
-    public init(id: String, name: String, summary: String? = nil, startedAt: Double = 0) {
+    public init(id: String, name: String, summary: String? = nil, outputTail: String? = nil, startedAt: Double = 0) {
         self.id = id
         self.name = name
         self.summary = summary
+        self.outputTail = outputTail
         self.startedAt = startedAt
     }
 }
@@ -1906,7 +1908,7 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Returns true if the compositor can safely enter true 0Hz idle suspension right now.
     public var canSuspendTo0Hz: Bool {
         if !allSpringsSettled { return false }
-        if livePhase == "working" { return false }
+        if livePhase == "working" || livePhase == "starting" { return false }
         // Keep 120Hz active for the live coral audio-reactive ring during active recording;
         // `.standbyWake` runs off-GPU on the audio thread and intentionally allows 0Hz idle suspension.
         if voiceRecording { return false }

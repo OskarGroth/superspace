@@ -389,9 +389,17 @@ public enum ChatView {
         let threadClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, threadH * scale)
         let textMaxW = CGFloat(max(80, cw - 46))
 
-        let isWorking = (state.livePhase == "working")
+        let isWorking = (state.livePhase == "working" || state.livePhase == "starting")
         let liveStatusLabel: String? = {
             guard isWorking else { return nil }
+            if state.livePhase == "starting" {
+                switch state.activeSession?.backend.lowercased() {
+                case "claude": return "Starting Claude…"
+                case "codex": return "Starting Codex…"
+                case "antigravity": return "Starting Antigravity…"
+                default: return "Starting…"
+                }
+            }
             if let f = state.liveFocus, !f.isEmpty { return f }
             if let lastTool = state.liveActiveTools.last {
                 if let sum = lastTool.summary, !sum.isEmpty { return sum }
@@ -1541,7 +1549,7 @@ public enum ChatView {
                     }
                 }
 
-            case .liveStatus(let label, let turnStartedAt, let thoughtLines, let isThoughtExpanded, let hasThoughtPreview, let activeTools):
+            case .liveStatus(let label, let turnStartedAt, let thoughtLines, let isThoughtExpanded, let hasThoughtPreview, let activeTools, let toolOutputLines):
                 func formatElapsed(_ seconds: Int) -> String {
                     let clamped = max(0, seconds)
                     if clamped < 60 { return "\(clamped)s" }
@@ -1634,6 +1642,29 @@ public enum ChatView {
                     }
                 }
 
+                if !toolOutputLines.isEmpty {
+                    let outBoxY = subY + 4
+                    let outBoxH = Float(toolOutputLines.count) * 14.5 + 10.0
+                    let outBg = mixColor(SIMD4<Float>(1, 1, 1, 0.038), SIMD4<Float>(0.07, 0.07, 0.08, 0.042), light)
+                    ctx.addSolidRect(
+                        x: cx + 32, y: outBoxY, w: max(48, cw - 54), h: outBoxH,
+                        radius: 8, fill: outBg, border: .zero, borderWidth: 0,
+                        opacity: splitChatAlpha, clipPx: threadClipPx
+                    )
+                    var oy = outBoxY + 5
+                    for oLine in toolOutputLines {
+                        if oy + 14.5 >= threadTop - 16 && oy <= threadBottom + 16 {
+                            ctx.drawLine(
+                                oLine, x: cx + 40, y: oy,
+                                role: .mono, sizePt: 10.2,
+                                color: pal.textMuted, opacity: statusAlpha * 0.86, clipPx: threadClipPx
+                            )
+                        }
+                        oy += 14.5
+                    }
+                    subY = outBoxY + outBoxH
+                }
+
                 if isThoughtExpanded && !thoughtLines.isEmpty {
                     let boxY = subY + 2
                     let boxH = Float(thoughtLines.count) * 15.5 + 10.0
@@ -1653,6 +1684,26 @@ public enum ChatView {
                             )
                         }
                         ly += 15.5
+                    }
+                } else if !thoughtLines.isEmpty {
+                    // Calm 2-line live reasoning whisper (whisper left hairline, zero box chrome)
+                    let wY = subY + 4
+                    let wH = max(14, Float(thoughtLines.count) * 15.0)
+                    ctx.addSolidRect(
+                        x: cx + 26, y: wY + 1, w: 1.5, h: wH - 2,
+                        radius: 0.75, fill: pal.hairlineColor,
+                        opacity: statusAlpha * 0.78, clipPx: threadClipPx
+                    )
+                    var ly = wY
+                    for tLine in thoughtLines {
+                        if ly + 15 >= threadTop - 16 && ly <= threadBottom + 16 {
+                            ctx.drawLine(
+                                tLine, x: cx + 34, y: ly,
+                                role: .regular, sizePt: 11.0,
+                                color: pal.textMuted, opacity: statusAlpha * 0.78, clipPx: threadClipPx
+                            )
+                        }
+                        ly += 15.0
                     }
                 }
             }

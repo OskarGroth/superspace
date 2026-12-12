@@ -1283,6 +1283,12 @@ public final class SuperspaceClient: @unchecked Sendable {
                 if !s.entries.contains(where: { $0.id == optimisticEntry.id }) {
                     s.entries.append(optimisticEntry)
                 }
+                if s.livePhase != "working" {
+                    s.livePhase = "starting"
+                    if s.liveTurnStartedAt == nil {
+                        s.liveTurnStartedAt = Date().timeIntervalSince1970 * 1000.0
+                    }
+                }
                 s.scrollSpring.animate(to: 0)
             }
             s.pendingAttachments.removeAll()
@@ -1424,12 +1430,14 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private func markOutboxMessageFailed(sessionId: String, clientId: String, reason: String) {
         var failedMessage: OutboxMessage?
+        var hasOtherSending = false
         stateLock.lock()
         if var list = outboxBySession[sessionId],
            let idx = list.firstIndex(where: { $0.clientId == clientId }) {
             list[idx].status = .failed(reason)
             failedMessage = list[idx]
             outboxBySession[sessionId] = list
+            hasOtherSending = list.contains(where: { if case .sending = $0.status { return true }; return false })
             schedulePersistOutboxLocked()
         }
         stateLock.unlock()
@@ -1439,6 +1447,10 @@ public final class SuperspaceClient: @unchecked Sendable {
 
         DispatchQueue.main.async { [weak self] in
             guard let s = self?.state, s.activeSessionId == sessionId else { return }
+            if !hasOtherSending && s.livePhase == "starting" {
+                s.livePhase = "idle"
+                s.liveTurnStartedAt = nil
+            }
             if let idx = s.entries.firstIndex(where: { $0.id == updatedEntry.id }) {
                 s.entries[idx] = updatedEntry
             } else {
@@ -4400,11 +4412,13 @@ public final class SuperspaceClient: @unchecked Sendable {
             let activeToolModels: [LiveActiveToolModel] = rawActiveTools.compactMap { t in
                 guard let tid = t["id"] as? String, let tname = t["name"] as? String else { return nil }
                 let summary = (t["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let outputTail = (t["outputTail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let startedAt = (t["startedAt"] as? Double) ?? 0
                 return LiveActiveToolModel(
                     id: tid,
                     name: tname,
                     summary: (summary?.isEmpty == false) ? summary : nil,
+                    outputTail: (outputTail?.isEmpty == false) ? outputTail : nil,
                     startedAt: startedAt
                 )
             }

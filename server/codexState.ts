@@ -5,7 +5,7 @@
 import type { Answer, ChecklistItem, PendingRequest, Question } from '../shared/types.ts';
 import type { AnswerPayload } from './backends.ts';
 import type { LogLine } from './runner.ts';
-import { byOskar, capInputWithFlag, cleanMetaString, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
+import { appendActiveToolOutput, byOskar, capInputWithFlag, cleanMetaString, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
 import { parseCodexRateLimits } from './quota.ts';
 import { redactStructuredSecrets } from './acpState.ts';
 
@@ -554,6 +554,14 @@ export function codexReduce(s: StreamState, line: LogLine): void {
     case 'item/reasoning/textDelta':
       markThinking(s, line.t, typeof p.delta === 'string' ? p.delta : undefined);
       break;
+    case 'item/commandExecution/outputDelta':
+    case 'item/fileChange/outputDelta': {
+      const itemId = typeof p.itemId === 'string' ? p.itemId : typeof p.id === 'string' ? p.id : undefined;
+      const delta = typeof p.delta === 'string' ? p.delta : undefined;
+      if (itemId && delta) appendActiveToolOutput(s, itemId, delta, line.t);
+      else active(s, line.t);
+      break;
+    }
     case 'turn/plan/updated':
       if (Array.isArray(p.plan)) {
         const items: ChecklistItem[] = p.plan

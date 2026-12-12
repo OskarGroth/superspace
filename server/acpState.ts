@@ -6,7 +6,7 @@ import type { Answer, ChecklistItem, CommandOption, ModelOption, PendingRequest,
 import type { AnswerPayload } from './backends.ts';
 import { acpInputsCompatible, AcpToolTracker, classifyAcpPermission, extractAcpRawInput, fromAcpMode } from './acp.ts';
 import type { LogLine } from './runner.ts';
-import { byOskar, capInputWithFlag, cleanLiveLine, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
+import { byOskar, capInputWithFlag, cleanLiveLine, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, setActiveToolOutput, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
 
 const MAX_REPLY = 30_000;
 
@@ -1188,6 +1188,12 @@ export function acpReduce(s: StreamState, line: LogLine): void {
               summarizeToolInput(prov.toolName, prov.summaryInput) ??
               existing?.summary;
             startActiveTool(s, callId, prov.toolName, summary, line.t);
+            const liveChunk =
+              textOfContent(u.content) ||
+              (typeof u.rawOutput === 'string' ? u.rawOutput : '');
+            if (liveChunk) {
+              setActiveToolOutput(s, callId, liveChunk, line.t);
+            }
           }
         }
         break;

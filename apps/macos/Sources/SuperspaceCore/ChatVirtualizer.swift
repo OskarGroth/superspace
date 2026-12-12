@@ -161,7 +161,8 @@ public enum VirtualBlockKind: Equatable, Sendable {
         thoughtLines: [String],
         isThoughtExpanded: Bool,
         hasThoughtPreview: Bool,
-        activeTools: [LiveActiveToolModel]
+        activeTools: [LiveActiveToolModel],
+        toolOutputLines: [String]
     )
 }
 
@@ -406,7 +407,8 @@ public final class ChatVirtualizer {
         case activityGroup(
             groupId: String,
             entries: [ChatEntry],
-            bottomGapPt: Float
+            bottomGapPt: Float,
+            isLiveTail: Bool
         )
         case childWorker(
             entryId: String,
@@ -420,7 +422,7 @@ public final class ChatVirtualizer {
         var slotId: String {
             switch self {
             case .single(let entry, _, _): return entry.id
-            case .activityGroup(let groupId, _, _): return groupId
+            case .activityGroup(let groupId, _, _, _): return groupId
             case .childWorker(let entryId, _, _, _, _, _): return entryId
             }
         }
@@ -562,6 +564,7 @@ public final class ChatVirtualizer {
     private var lastToolPatchStatsById: [String: ToolPatchStats] = [:]
     private var lastTurnCheckpoints: [TurnCheckpointModel] = []
     private var lastIsWorking: Bool = false
+    private var lastHasPartial: Bool = false
     private var lastLiveStatusLabel: String? = nil
     private var lastLiveTurnStartedAt: Double? = nil
     private var lastLiveThoughtPreview: String? = nil
@@ -965,7 +968,7 @@ public final class ChatVirtualizer {
         // Clicking an individual expanded tool input/diff/output returns only that specific tool item's text
         for suffix in ["-in", "-diff", "-out"] where blockId.hasSuffix(suffix) {
             let itemId = String(blockId.dropLast(suffix.count))
-            if sIdx < entrySlots.count, case .activityGroup(_, let groupEntries, _) = entrySlots[sIdx].row,
+            if sIdx < entrySlots.count, case .activityGroup(_, let groupEntries, _, _) = entrySlots[sIdx].row,
                let entry = groupEntries.first(where: { $0.id == itemId }) {
                 var sections: [String] = []
                 if let inp = (entry.toolUseId.flatMap { lastToolInputsById[$0] } ?? lastToolInputsById[entry.id]), !inp.isEmpty {
@@ -1126,7 +1129,8 @@ public final class ChatVirtualizer {
             toolErrorsById == lastToolErrorsById &&
             toolPatchStatsById == lastToolPatchStatsById &&
             turnCheckpoints == lastTurnCheckpoints &&
-            isWorking == lastIsWorking
+            isWorking == lastIsWorking &&
+            (normalizedPartial != nil) == lastHasPartial
         )
         let sessionUnchanged = (sessionId == lastSessionId)
         let entriesUnchanged: Bool
@@ -1259,6 +1263,7 @@ public final class ChatVirtualizer {
             from: entries,
             turnCheckpoints: turnCheckpoints,
             isWorking: isWorking,
+            hasPartial: normalizedPartial != nil,
             sessionId: sessionId,
             toolChildSessionIdsById: effectiveChildIds,
             sessionsById: sessionsById
@@ -1297,7 +1302,7 @@ public final class ChatVirtualizer {
                     return expandedOverflowIds.contains(entry.id) == lastExpandedOverflowIds.contains(entry.id)
                 case .childWorker:
                     return true
-                case .activityGroup(let gid, let groupEntries, _):
+                case .activityGroup(let gid, let groupEntries, _, _):
                     guard toolMetadataUnchanged else { return false }
                     if expandedActivityGroupIds.contains(gid) != lastExpandedActivityGroupIds.contains(gid) {
                         return false
@@ -1347,7 +1352,7 @@ public final class ChatVirtualizer {
 
             entrySlots.append(slot)
             entryIndexById[slotId] = idx
-            if case .activityGroup(_, let members, _) = row {
+            if case .activityGroup(_, let members, _, _) = row {
                 for m in members {
                     entryIndexById[m.id] = idx
                 }
@@ -1378,6 +1383,7 @@ public final class ChatVirtualizer {
         lastToolPatchStatsById = toolPatchStatsById
         lastTurnCheckpoints = turnCheckpoints
         lastIsWorking = isWorking
+        lastHasPartial = (normalizedPartial != nil)
 
         rebuildLiveTail(
             partial: normalizedPartial,
@@ -1406,6 +1412,7 @@ public final class ChatVirtualizer {
         from entries: [ChatEntry],
         turnCheckpoints: [TurnCheckpointModel],
         isWorking: Bool,
+        hasPartial: Bool = false,
         sessionId: String = "",
         toolChildSessionIdsById: [String: String] = [:],
         sessionsById: [String: SessionItem] = [:]
@@ -1518,7 +1525,8 @@ public final class ChatVirtualizer {
                 let nextIsAssistant = (i < entries.count && entries[i].kind == "assistant")
                 let bottomGap: Float = nextIsAssistant ? 10.0 : 8.0
                 let groupId = "group-\(entries[start].id)"
-                rows.append(.activityGroup(groupId: groupId, entries: grouped, bottomGapPt: bottomGap))
+                let isLiveTail = isWorking && !hasPartial && i >= entries.count
+                rows.append(.activityGroup(groupId: groupId, entries: grouped, bottomGapPt: bottomGap, isLiveTail: isLiveTail))
                 continue
             }
 
@@ -2380,7 +2388,7 @@ public final class ChatVirtualizer {
                 overflowExpanded: lastExpandedOverflowIds.contains(entry.id),
                 atlas: atlas
             )
-        case .activityGroup(let groupId, let groupEntries, let bottomGapPt):
+        case .activityGroup(let groupId, let groupEntries, let bottomGapPt, let isLiveTail):
             return buildActivityGroupLayout(
                 groupId: groupId,
                 entries: groupEntries,
@@ -2388,6 +2396,7 @@ public final class ChatVirtualizer {
                 maxWidthPt: lastBucketWidthPt,
                 atlas: atlas,
                 isExpanded: lastExpandedActivityGroupIds.contains(groupId),
+                isLiveTail: isLiveTail,
                 expandedToolIds: lastExpandedToolIds,
                 expandedOverflowIds: lastExpandedOverflowIds,
                 toolOutputsById: lastToolOutputsById,
@@ -2484,22 +2493,26 @@ public final class ChatVirtualizer {
         toolOutputsById: [String: String]
     ) -> EntrySlot {
         switch row {
-        case .activityGroup(let groupId, let groupEntries, let bottomGapPt):
-            let isExpanded = expandedActivityGroupIds.contains(groupId)
+        case .activityGroup(let groupId, let groupEntries, let bottomGapPt, let isLiveTail):
+            let manuallyExpanded = expandedActivityGroupIds.contains(groupId)
+            let showItems = manuallyExpanded || isLiveTail
+            let visibleCount = manuallyExpanded ? groupEntries.count : min(3, groupEntries.count)
             var fixedH: Float = Self.activityHeaderHeightPt + bottomGapPt
             var wrapArea: Float = 0
-            if isExpanded {
-                fixedH += 4.0 + Float(groupEntries.count) * Self.activityItemRowHeightPt
-                for item in groupEntries where expandedToolIds.contains(item.id) {
-                    let rawOut: String = {
-                        if item.kind == "thinking" { return item.text }
-                        return (item.toolUseId.flatMap { toolOutputsById[$0] } ?? toolOutputsById[item.id]) ?? ""
-                    }()
-                    let isFull = expandedOverflowIds.contains(Self.toolOverflowKey(for: item.id))
-                    let cap = isFull ? Self.expandedToolOutputMaxLines : Self.collapsedToolOutputMaxLines
-                    let estLines = min(cap, max(1, Self.estimateWrappedLineCount(utf8: rawOut.utf8, charsPerLine: max(14, Int((widthPt - 44) / 6.3)))))
-                    fixedH += 16.0
-                    wrapArea += Float(estLines) * Self.activityOutputLineHeightPt * widthPt
+            if showItems && visibleCount > 0 {
+                fixedH += 4.0 + Float(visibleCount) * Self.activityItemRowHeightPt
+                if manuallyExpanded {
+                    for item in groupEntries where expandedToolIds.contains(item.id) {
+                        let rawOut: String = {
+                            if item.kind == "thinking" { return item.text }
+                            return (item.toolUseId.flatMap { toolOutputsById[$0] } ?? toolOutputsById[item.id]) ?? ""
+                        }()
+                        let isFull = expandedOverflowIds.contains(Self.toolOverflowKey(for: item.id))
+                        let cap = isFull ? Self.expandedToolOutputMaxLines : Self.collapsedToolOutputMaxLines
+                        let estLines = min(cap, max(1, Self.estimateWrappedLineCount(utf8: rawOut.utf8, charsPerLine: max(14, Int((widthPt - 44) / 6.3)))))
+                        fixedH += 16.0
+                        wrapArea += Float(estLines) * Self.activityOutputLineHeightPt * widthPt
+                    }
                 }
             }
             let h = fixedH + wrapArea / max(60, widthPt)
@@ -2748,25 +2761,66 @@ public final class ChatVirtualizer {
         }
 
         if let label = liveStatusLabel, !label.isEmpty {
-            let hasPreview = (liveThoughtPreview?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            let trimmedPreview = liveThoughtPreview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hasPreview = !trimmedPreview.isEmpty
             var thoughtLines: [String] = []
             var h: Float = 26.0
             let concurrentTools = liveActiveTools.count > 1 ? Array(liveActiveTools.prefix(3)) : []
             if !concurrentTools.isEmpty {
                 h += 2.0 + Float(concurrentTools.count) * 19.0
             }
-            if liveThoughtExpanded, let preview = liveThoughtPreview, !preview.isEmpty {
+
+            // Bounded live stdout/stderr or subagent progress tail for the active tool(s)
+            var toolOutputLines: [String] = []
+            if let tailTool = liveActiveTools.last(where: { ($0.outputTail?.isEmpty == false) }),
+               let rawTail = tailTool.outputTail, !rawTail.isEmpty {
+                let rawLines = rawTail.split(separator: "\n", omittingEmptySubsequences: true).suffix(4)
+                let tailMaxW = max(60, maxWidthPt - 46)
+                for line in rawLines {
+                    let fitted = atlas.truncateSingleLine(
+                        text: String(line),
+                        role: .mono,
+                        sizePt: 10.2,
+                        maxWidthPt: tailMaxW
+                    )
+                    if !fitted.isEmpty {
+                        toolOutputLines.append(fitted)
+                    }
+                }
+                if !toolOutputLines.isEmpty {
+                    h += 4.0 + Float(toolOutputLines.count) * 14.5 + 10.0
+                }
+            }
+
+            // Show a quiet 2-line live reasoning whisper automatically while thinking (before reply text streams),
+            // or expand up to 10 lines when explicitly toggled open.
+            let showExpandedThought = liveThoughtExpanded && hasPreview
+            let showWhisperThought = !showExpandedThought && hasPreview && (partial == nil) && toolOutputLines.isEmpty
+            if showExpandedThought {
                 let wrapped = atlas.wrapLines(
-                    text: preview,
+                    text: trimmedPreview,
                     role: .regular,
                     sizePt: 11.0,
                     maxWidthPt: max(60, maxWidthPt - 30),
                     maxLines: 10,
                     ellipsisOnTruncate: true
                 )
-                thoughtLines = wrapped.isEmpty ? [preview] : wrapped
+                thoughtLines = wrapped.isEmpty ? [trimmedPreview] : wrapped
                 h += 6.0 + Float(thoughtLines.count) * 15.5 + 10.0
+            } else if showWhisperThought {
+                let wrapped = atlas.wrapLines(
+                    text: trimmedPreview,
+                    role: .regular,
+                    sizePt: 11.0,
+                    maxWidthPt: max(60, maxWidthPt - 34),
+                    maxLines: 12,
+                    ellipsisOnTruncate: false
+                )
+                let tailWrapped = Array(wrapped.suffix(2))
+                thoughtLines = tailWrapped.isEmpty ? [trimmedPreview] : tailWrapped
+                h += 4.0 + Float(thoughtLines.count) * 15.0 + 4.0
             }
+
             liveTailBlocks.append(MeasuredBlock(
                 id: "live-status-0",
                 entryId: "live-status",
@@ -2774,9 +2828,10 @@ public final class ChatVirtualizer {
                     label: label,
                     turnStartedAt: liveTurnStartedAt,
                     thoughtLines: thoughtLines,
-                    isThoughtExpanded: liveThoughtExpanded && !thoughtLines.isEmpty,
+                    isThoughtExpanded: showExpandedThought && !thoughtLines.isEmpty,
                     hasThoughtPreview: hasPreview,
-                    activeTools: concurrentTools
+                    activeTools: concurrentTools,
+                    toolOutputLines: toolOutputLines
                 ),
                 yOffset: cursorY,
                 height: h,
@@ -2796,6 +2851,7 @@ public final class ChatVirtualizer {
         maxWidthPt: CGFloat,
         atlas: CoreTextAtlas,
         isExpanded: Bool,
+        isLiveTail: Bool = false,
         expandedToolIds: Set<String>,
         expandedOverflowIds: Set<String>,
         toolOutputsById: [String: String],
@@ -2812,23 +2868,34 @@ public final class ChatVirtualizer {
             maxWidthPt: max(60, maxWidthPt - 78)
         )
 
+        let showBody = isExpanded || (isLiveTail && !entries.isEmpty)
+        let displayedEntries: [ChatEntry] = isExpanded
+            ? entries
+            : (isLiveTail ? Array(entries.suffix(3)) : entries)
+
         var errorCount = 0
+        for entry in entries {
+            let tid = entry.toolUseId ?? entry.id
+            if entry.isError || toolErrorsById.contains(tid) || toolErrorsById.contains(entry.id) {
+                errorCount += 1
+            }
+        }
+
         var items: [ActivityGroupItem] = []
-        items.reserveCapacity(entries.count)
+        items.reserveCapacity(displayedEntries.count)
 
         var totalH: Float = Self.activityHeaderHeightPt
         var fixedH: Float = Self.activityHeaderHeightPt + bottomGapPt
         var wrappingH: Float = 0
 
-        if isExpanded {
+        if showBody {
             totalH += 4.0
             fixedH += 4.0
         }
 
-        for entry in entries {
+        for entry in displayedEntries {
             let tid = entry.toolUseId ?? entry.id
             let itemErr = entry.isError || toolErrorsById.contains(tid) || toolErrorsById.contains(entry.id)
-            if itemErr { errorCount += 1 }
 
             let patchStats = toolPatchStatsById[tid] ?? toolPatchStatsById[entry.id]
             let rawInput: String? = (entry.kind == "thinking")
@@ -2878,7 +2945,7 @@ public final class ChatVirtualizer {
             var outputLineJoins: [LineJoinSeparator] = []
             var hiddenLineCount = 0
             let isOverflowExpanded = expandedOverflowIds.contains(Self.toolOverflowKey(for: entry.id))
-            if isExpanded {
+            if showBody {
                 totalH += Self.activityItemRowHeightPt
                 fixedH += Self.activityItemRowHeightPt
                 if itemExpanded {
@@ -2982,7 +3049,7 @@ public final class ChatVirtualizer {
                 groupId: groupId,
                 summaryTitle: summaryTitle,
                 items: items,
-                isExpanded: isExpanded,
+                isExpanded: showBody,
                 hasError: errorCount > 0,
                 errorCount: errorCount
             ),
