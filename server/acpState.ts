@@ -27,6 +27,27 @@ function trackerOf(s: StreamState): AcpToolTracker {
   return s.acpTracker;
 }
 
+function extractAcpLiveToolOutput(u: any): string {
+  const parts: string[] = [];
+  if (typeof u?.content === 'string' && u.content) {
+    parts.push(u.content);
+  } else if (Array.isArray(u?.content)) {
+    for (const c of u.content) {
+      if (typeof c?.text === 'string' && c.text) parts.push(c.text);
+      else if (c?.content?.type === 'text' && typeof c.content.text === 'string' && c.content.text) parts.push(c.content.text);
+      else if (typeof c?.diff === 'string' && c.diff) parts.push(c.diff);
+    }
+  }
+  if (typeof u?.rawOutput === 'string' && u.rawOutput) {
+    parts.push(u.rawOutput);
+  } else if (u?.rawOutput && typeof u.rawOutput === 'object') {
+    const ro = u.rawOutput as Record<string, unknown>;
+    const text = ro.combinedOutput ?? ro.combined_output ?? ro.output ?? ro.stdout ?? ro.stderr ?? ro.text ?? ro.error;
+    if (typeof text === 'string' && text) parts.push(text);
+  }
+  return parts.join('\n').trim();
+}
+
 function active(s: StreamState, t?: number): void {
   if (t !== undefined) markWorking(s, t);
   else if (s.phase !== 'exited') s.phase = 'working';
@@ -1188,11 +1209,9 @@ export function acpReduce(s: StreamState, line: LogLine): void {
               summarizeToolInput(prov.toolName, prov.summaryInput) ??
               existing?.summary;
             startActiveTool(s, callId, prov.toolName, summary, line.t);
-            const liveChunk =
-              textOfContent(u.content) ||
-              (typeof u.rawOutput === 'string' ? u.rawOutput : '');
+            const liveChunk = extractAcpLiveToolOutput(u);
             if (liveChunk) {
-              setActiveToolOutput(s, callId, liveChunk, line.t);
+              setActiveToolOutput(s, callId, redactJsonText(liveChunk), line.t);
             }
           }
         }

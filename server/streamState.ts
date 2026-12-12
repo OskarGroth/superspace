@@ -619,14 +619,34 @@ export function markStreamingText(s: StreamState, t: number, delta: string): voi
 const MAX_TOOL_OUTPUT_TAIL = 360;
 const MAX_TOOL_OUTPUT_LINES = 4;
 
-/** Strips ANSI CSI/OSC sequences and control chars while keeping clean printable lines for a live tail. */
+const LIVE_SECRET_JSON_RE =
+  /("(?:[a-z0-9_.-]*(?:token|secret|password|passwd|authorization|cookie|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|bearer|credential)[a-z0-9_.-]*)"\s*:\s*)"(?:\\.|[^"\\])*"/gi;
+const LIVE_SECRET_KV_RE =
+  /\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|AUTHORIZATION|COOKIE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTH_?KEY|CREDENTIAL)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi;
+const LIVE_SECRET_PREFIX_RE =
+  /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|Basic\s+[A-Za-z0-9+/=]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g;
+const LIVE_SECRET_URL_CRED_RE = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi;
+const LIVE_SECRET_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+
+/** Redacts credentials, tokens, env assignments, URL auth, and private keys before surfacing live output tails. */
+export function redactLiveOutputText(raw: string): string {
+  return raw
+    .replace(LIVE_SECRET_PEM_RE, '[redacted]')
+    .replace(LIVE_SECRET_JSON_RE, '$1"[redacted]"')
+    .replace(LIVE_SECRET_KV_RE, '$1$2[redacted]')
+    .replace(LIVE_SECRET_PREFIX_RE, '[redacted]')
+    .replace(LIVE_SECRET_URL_CRED_RE, '$1[redacted]@');
+}
+
+/** Strips ANSI CSI/OSC sequences, redacts secrets, and bounds to clean printable lines for a live tail. */
 function formatToolOutputTail(raw: string): string | undefined {
   const stripped = raw
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
-  const lines = stripped
+  const safe = redactLiveOutputText(stripped);
+  const lines = safe
     .split('\n')
     .map((l) => l.trimEnd())
     .filter((l) => l.trim().length > 0);
@@ -693,7 +713,8 @@ export function setActiveToolOutput(s: StreamState, id: string, rawOutput: strin
 
 /** Sets a single-line live progress status (e.g. subagent step or SDK progress note) on an active tool call. */
 export function setActiveToolProgress(s: StreamState, id: string, note: string | undefined, t?: number): void {
-  const clean = cleanLiveLine(note, 140);
+  if (!note) return;
+  const clean = cleanLiveLine(redactLiveOutputText(note), 140);
   if (!clean) return;
   const cur = s.activeToolsMap.get(id);
   if (!cur) return;
@@ -868,14 +889,14 @@ export function reduce(s: StreamState, line: LogLine): void {
       if (m.subtype === 'thinking_tokens') {
         markThinking(s, line.t);
       }
-      if (m.subtype === 'task_progress' && typeof m.tool_use_id === 'string') {
+      if (m.subtype === 'task_progress' && s.phase === 'working' && typeof m.tool_use_id === 'string' && s.activeToolsMap.has(m.tool_use_id)) {
         const desc = cleanLiveLine(m.description ?? m.last_tool_name, 140);
         if (desc) setActiveToolProgress(s, m.tool_use_id, desc, line.t);
       }
       break;
     case 'tool_progress': {
-      active(s, line.t);
-      if (typeof m.tool_use_id === 'string') {
+      // Never resurrect a completed (`idle`/`exited`) turn on a late progress event; only update active in-flight tools.
+      if (s.phase === 'working' && typeof m.tool_use_id === 'string' && s.activeToolsMap.has(m.tool_use_id)) {
         const desc = cleanLiveLine(
           m.output ?? m.message ?? m.description ?? (typeof m.tool_name === 'string' ? `Running ${m.tool_name}` : undefined),
           140,
@@ -1040,7 +1061,8 @@ export function reduce(s: StreamState, line: LogLine): void {
         }
         const text = textOf(m.message?.content).trim();
         if (text) s.reply = text.slice(0, MAX_REPLY);
-      } else if (typeof m.parent_tool_use_id === 'string' && m.parent_tool_use_id && Array.isArray(m.message?.content)) {
+      } else if (s.phase === 'working' && typeof m.parent_tool_use_id === 'string' && m.parent_tool_use_id && s.activeToolsMap.has(m.parent_tool_use_id) && Array.isArray(m.message?.content)) {
+        // Surface only subagent tool-call summaries (never raw child assistant prose) on the parent active tool.
         let subStep: string | undefined;
         for (const b of m.message.content) {
           if (b?.type === 'tool_use' && typeof b.name === 'string') {
@@ -1049,9 +1071,6 @@ export function reduce(s: StreamState, line: LogLine): void {
         }
         if (subStep) {
           setActiveToolProgress(s, m.parent_tool_use_id, `Subagent · ${subStep}`, line.t);
-        } else {
-          const subText = cleanLiveLine(textOf(m.message.content), 120);
-          if (subText) setActiveToolProgress(s, m.parent_tool_use_id, `Subagent · ${subText}`, line.t);
         }
       }
       break;

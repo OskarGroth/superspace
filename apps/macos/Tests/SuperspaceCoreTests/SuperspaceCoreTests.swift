@@ -2959,7 +2959,39 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(whisperLines.count, 2)
         XCTAssertTrue(outLines.isEmpty)
 
-        // 3. Single active tool with live outputTail surfaces compact monospace output lines
+        // 3. Expanding a tool row inside a live-tail activity group actually expands its details
+        //    even before the group itself is manually expanded; long reasoning always shows trailing text.
+        let longReasoning = String(repeating: "Inspecting older step details in background. ", count: 25) + "FINAL_LATEST_PROGRESS_MARKER"
+        virt.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            expandedToolIds: ["t4"],
+            toolOutputsById: ["t4": "Executed 48 tests, 0 failures"],
+            sessionId: "live-fb-1",
+            isWorking: true,
+            liveStatusLabel: "Thinking…",
+            liveTurnStartedAt: 1000,
+            liveThoughtPreview: longReasoning
+        )
+        guard let expandedTailGrp = virt.blocks.first(where: { if case .activityGroup = $0.kind { return true }; return false }),
+              case .activityGroup(_, _, let expandedTailItems, _, _, _) = expandedTailGrp.kind,
+              let t4Item = expandedTailItems.first(where: { $0.id == "t4" }) else {
+            XCTFail("Expected live-tail t4 item")
+            return
+        }
+        XCTAssertTrue(t4Item.isExpanded)
+        XCTAssertEqual(t4Item.outputLines.first, "Executed 48 tests, 0 failures")
+
+        guard let longWhisperBlk = virt.blocks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
+              case .liveStatus(_, _, let longWhisperLines, _, _, _, _) = longWhisperBlk.kind else {
+            XCTFail("Expected liveStatus")
+            return
+        }
+        XCTAssertTrue(longWhisperLines.joined(separator: " ").contains("FINAL_LATEST_PROGRESS_MARKER"))
+
+        // 4. Single active tool with live outputTail surfaces compact monospace output lines
         virt.update(
             entries: entries,
             livePartialText: nil,
@@ -2981,7 +3013,7 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         XCTAssertEqual(renderedOutLines.count, 3)
 
-        // 4. Once turn finishes (isWorking == false), trailing activity group folds cleanly back to collapsed header
+        // 5. Once turn finishes (isWorking == false), trailing activity group folds cleanly back to collapsed header
         virt.update(
             entries: entries,
             livePartialText: nil,

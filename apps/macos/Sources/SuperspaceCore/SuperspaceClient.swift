@@ -404,6 +404,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var eventsTask: Task<Void, Never>?
     private var sessionStreamTask: Task<Void, Never>?
     private var spacesTask: Task<Void, Never>?
+    private var optimisticStartingToken: UInt64 = 0
 
     /// Thread-safe active `URLSession`, automatically recreated if previously invalidated by `stop()`.
     private var session: URLSession {
@@ -1278,7 +1279,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         // 2. Append optimistic entry and clear composer only after durable outbox insertion.
         let optimisticEntry = outboxMessage.toChatEntry()
         let applyOptimisticUI = { [weak self] in
-            guard let s = self?.state else { return }
+            guard let self, let s = self.state else { return }
             if s.activeSessionId == sid {
                 if !s.entries.contains(where: { $0.id == optimisticEntry.id }) {
                     s.entries.append(optimisticEntry)
@@ -1287,6 +1288,16 @@ public final class SuperspaceClient: @unchecked Sendable {
                     s.livePhase = "starting"
                     if s.liveTurnStartedAt == nil {
                         s.liveTurnStartedAt = Date().timeIntervalSince1970 * 1000.0
+                    }
+                    self.optimisticStartingToken &+= 1
+                    let watchToken = self.optimisticStartingToken
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+                        guard let self, self.optimisticStartingToken == watchToken,
+                              let st = self.state, st.activeSessionId == sid,
+                              st.livePhase == "starting" else { return }
+                        st.livePhase = "idle"
+                        st.liveTurnStartedAt = nil
+                        st.markDirty()
                     }
                 }
                 s.scrollSpring.animate(to: 0)
@@ -4474,6 +4485,7 @@ public final class SuperspaceClient: @unchecked Sendable {
 
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
+                self.optimisticStartingToken &+= 1
                 let wasWorking = (s.livePhase == "working")
                 s.livePhase = phase
                 s.livePartialText = partialText
