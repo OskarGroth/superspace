@@ -3657,5 +3657,25 @@ final class SuperspaceCoreTests: XCTestCase {
         let copied = selection.selectedText()
         XCTAssertTrue(copied.contains("Streaming answer without synthetic cursor"))
         XCTAssertFalse(copied.contains("▍"), "Mid-stream copy must never include the synthetic streaming cursor glyph")
+
+        // 2. Full-color Apple Emoji glyphs emit explicit color-emoji sentinel (`color.x < 0`) so
+        //    dark/neutral emoji pixels (🔍 handle, 🔭 tripod) keep native RGB instead of tinting white.
+        var emojiVerts: [TextVertexGPU] = []
+        atlas.appendGlyphQuads(
+            text: "Hi 🔍 🔭",
+            xPt: 0,
+            yPt: 0,
+            role: .regular,
+            sizePt: 13.5,
+            color: SIMD4<Float>(0.9, 0.9, 0.9, 0.8),
+            clipPx: .zero,
+            scale: 2.0,
+            into: &emojiVerts
+        )
+        let colorEmojiVerts = emojiVerts.filter { $0.color.x < 0 }
+        let tintedTextVerts = emojiVerts.filter { $0.color.x >= 0 }
+        XCTAssertEqual(colorEmojiVerts.count, 12, "Expected 2 emoji quads (12 vertices) marked as full-color emoji")
+        XCTAssertGreaterThan(tintedTextVerts.count, 0, "Expected regular glyphs to retain tinted text vertex color")
+        XCTAssertEqual(colorEmojiVerts.first?.color.w ?? 0, 0.8, accuracy: 0.001, "Emoji vertices must preserve opacity")
     }
 }

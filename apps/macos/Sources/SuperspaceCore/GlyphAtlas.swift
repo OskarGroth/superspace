@@ -654,13 +654,20 @@ public final class CoreTextAtlas {
                 let x1 = x0 + entry.widthPt * scale
                 let y1 = y0 + entry.heightPt * scale
 
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y0), uv: SIMD2<Float>(entry.u0, entry.v0), color: color, clipRect: clipPx))
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: color, clipRect: clipPx))
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: color, clipRect: clipPx))
+                // Signal full-color emoji glyphs (Apple Color Emoji) via negative RGB sentinel so
+                // `textFragment` preserves native dark handles, gray shading, and eyes untouched
+                // while still applying `color.w` opacity for smooth fades.
+                let vertColor = entry.isColorEmoji
+                    ? SIMD4<Float>(-1.0, -1.0, -1.0, color.w)
+                    : color
 
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: color, clipRect: clipPx))
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(entry.u1, entry.v1), color: color, clipRect: clipPx))
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: color, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y0), uv: SIMD2<Float>(entry.u0, entry.v0), color: vertColor, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: vertColor, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: vertColor, clipRect: clipPx))
+
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: vertColor, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(entry.u1, entry.v1), color: vertColor, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: vertColor, clipRect: clipPx))
             }
         }
     }

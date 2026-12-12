@@ -1430,9 +1430,9 @@ fragment float4 textFragment(
     float alpha = sampleVal.a * in.color.a;
     if (alpha < 0.004) discard_fragment();
     float3 rgb = sampleVal.rgb / max(sampleVal.a, 0.0001);
-    // Tint monochrome white glyphs by in.color.rgb; preserve colorful emoji pixels
-    float isColor = step(0.05, max(abs(rgb.r - rgb.g), abs(rgb.g - rgb.b)));
-    float3 finalRGB = mix(in.color.rgb, rgb, isColor);
+    // Negative vertex RGB explicitly marks native full-color emoji glyphs (Apple Color Emoji),
+    // preserving neutral/dark shading (e.g. 🔍 handle, 🔭 tripod, 😀 eyes) instead of tinting them.
+    float3 finalRGB = (in.color.r < 0.0) ? rgb : in.color.rgb;
     return float4(finalRGB, alpha);
 }
 """#
