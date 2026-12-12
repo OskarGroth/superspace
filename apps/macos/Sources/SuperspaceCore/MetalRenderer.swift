@@ -105,6 +105,7 @@ public final class MetalRenderer {
         self.terminalProvider = terminalProvider
         self.appWindowProvider = appWindowProvider
         self.imageCache = ChatImageTextureCache(device: device)
+        self.selection.chatVirtualizer = self.chatVirtualizer
         self.ctx = RenderContext(atlas: self.atlas, selection: self.selection)
 
         // Prefer precompiled Shaders.metallib beside executable (or inside .app Resources)
@@ -248,7 +249,8 @@ public final class MetalRenderer {
         windowH: Float,
         scale: Float,
         useNativeOverlayComposer: Bool = false,
-        appWindowProvider: AppWindowTextureProvider? = nil
+        appWindowProvider: AppWindowTextureProvider? = nil,
+        selectionDragUpdatePt: CGPoint? = nil
     ) -> RenderScene {
         // Proactively reset glyph atlas BEFORE frame geometry if nearly full (>80%)
         atlas.resetIfNearlyFull()
@@ -272,7 +274,8 @@ public final class MetalRenderer {
             scale: scale,
             useNativeOverlayComposer: useNativeOverlayComposer,
             onRequestSessionImage: onRequestSessionImage,
-            appWindowProvider: effectiveAppWindowProvider
+            appWindowProvider: effectiveAppWindowProvider,
+            selectionDragUpdatePt: selectionDragUpdatePt
         )
 
         // If an emergency mid-frame atlas reset occurred, rebuild geometry ONCE on the fresh atlas
@@ -293,7 +296,8 @@ public final class MetalRenderer {
                 scale: scale,
                 useNativeOverlayComposer: useNativeOverlayComposer,
                 onRequestSessionImage: onRequestSessionImage,
-                appWindowProvider: effectiveAppWindowProvider
+                appWindowProvider: effectiveAppWindowProvider,
+                selectionDragUpdatePt: selectionDragUpdatePt
             )
         }
 

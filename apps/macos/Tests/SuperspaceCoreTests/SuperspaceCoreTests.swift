@@ -3037,4 +3037,263 @@ final class SuperspaceCoreTests: XCTestCase {
             XCTFail("Expected .table block")
         }
     }
+
+    func testChatVirtualizerRemovesSilentProseMaxLinesClippingAndSupportsShowMoreToggles() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virt = ChatVirtualizer()
+
+        // 1. Ellipsis on intentional capped wrapLines + wrapRichRuns + linear long-token wrapping
+        let capped = atlas.wrapLines(
+            text: (1...8).map { "Preview line \($0) with enough words to fill" }.joined(separator: "\n"),
+            role: .regular,
+            sizePt: 12.0,
+            maxWidthPt: 260,
+            maxLines: 3,
+            ellipsisOnTruncate: true
+        )
+        XCTAssertEqual(capped.count, 3)
+        XCTAssertTrue(capped.last?.hasSuffix("…") == true, "Explicitly truncated wrapLines must render an ellipsis")
+
+        let longInlineToken = String(repeating: "x", count: 2400)
+        let richCapped = ChatVirtualizer.wrapRichRuns(
+            [InlineRun(text: longInlineToken, kind: .code)],
+            maxWidthPt: 220,
+            atlas: atlas,
+            maxLines: 6
+        )
+        XCTAssertEqual(richCapped.count, 6)
+        XCTAssertTrue(richCapped.last?.plainText.hasSuffix("…") == true, "Truncated styled rich runs must emit an ellipsis")
+
+        // 2. Long assistant prose (55-line paragraph + 28-line bullet + 28-line blockquote) is never silently clipped
+        let longParagraph = (1...55).map { "Sentence \($0) of a very long assistant paragraph verifying zero silent line clipping." }.joined(separator: " ")
+        let longBullet = "- " + (1...28).map { "Clause \($0) inside a single long bullet point that previously got cut off at 20 lines." }.joined(separator: " ")
+        let longQuote = "> " + (1...28).map { "Quoted segment \($0) verifying blockquotes exceed the old 24-line limit cleanly." }.joined(separator: " ")
+        let assistantMd = "\(longParagraph)\n\n\(longBullet)\n\n\(longQuote)"
+
+        // 3. Long 32-line user prompt defaults to collapsed 24 lines + Show more toggle, expands cleanly
+        let longUserPrompt = (1...32).map { "User prompt line \($0)" }.joined(separator: "\n")
+
+        // 4. Expanded tool drawer with 26 output lines defaults to 14 lines + Show more toggle, expands cleanly
+        let longToolOut = (1...26).map { "tool output line \($0)" }.joined(separator: "\n")
+
+        let entries: [ChatEntry] = [
+            ChatEntry(id: "u-long", kind: "user", text: longUserPrompt, toolName: nil, isError: false),
+            ChatEntry(id: "t-long", kind: "tool", text: "Ran command", toolName: "Bash", isError: false, toolUseId: "tu-long"),
+            ChatEntry(id: "a-long", kind: "assistant", text: assistantMd, toolName: nil, isError: false),
+        ]
+
+        virt.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 340,
+            atlas: atlas,
+            expandedToolIds: ["t-long"],
+            toolOutputsById: ["tu-long": longToolOut],
+            sessionId: "no-clip-test",
+            expandedActivityGroupIds: ["group-t-long"],
+            expandedOverflowIds: []
+        )
+        let collapsedBlocks = virt.blocks
+        let collapsedHeight = virt.totalContentHeight
+
+        // Verify prose blocks were NOT clipped at old 40 / 20 / 24 caps
+        let paraLines = collapsedBlocks.compactMap { b -> [WrappedRichLine]? in
+            if case .paragraph(let lines) = b.kind { return lines }; return nil
+        }.first ?? []
+        XCTAssertGreaterThan(paraLines.count, 45, "Long assistant paragraph must not silently clip at 40 lines")
+        XCTAssertTrue(paraLines.last?.plainText.contains("clipping.") == true)
+
+        let bulletLines = collapsedBlocks.compactMap { b -> [WrappedRichLine]? in
+            if case .bullet(_, _, let lines) = b.kind { return lines }; return nil
+        }.first ?? []
+        XCTAssertGreaterThan(bulletLines.count, 22, "Long assistant bullet must not silently clip at 20 lines")
+
+        let quoteLines = collapsedBlocks.compactMap { b -> [WrappedRichLine]? in
+            if case .blockquote(let lines) = b.kind { return lines }; return nil
+        }.first ?? []
+        XCTAssertGreaterThan(quoteLines.count, 25, "Long blockquote must not silently clip at 24 lines")
+
+        // Verify user prompt starts collapsed with exact hiddenLineCount
+        guard let userBlk = collapsedBlocks.first(where: { $0.entryId == "u-long" }),
+              case .user(let uLinesCollapsed, _, _, _, _, _, let uHidden, let uExpanded) = userBlk.kind else {
+            return XCTFail("Expected .user block")
+        }
+        XCTAssertEqual(uLinesCollapsed.count, ChatVirtualizer.collapsedUserMaxLines)
+        XCTAssertEqual(uHidden, 32 - ChatVirtualizer.collapsedUserMaxLines)
+        XCTAssertFalse(uExpanded)
+
+        // Verify tool output starts collapsed with exact hiddenLineCount
+        guard let agBlk = collapsedBlocks.first(where: { if case .activityGroup = $0.kind { return true }; return false }),
+              case .activityGroup(_, _, let agItems, _, _, _) = agBlk.kind,
+              let firstTool = agItems.first else {
+            return XCTFail("Expected expanded .activityGroup block")
+        }
+        XCTAssertEqual(firstTool.outputLines.count, ChatVirtualizer.collapsedToolOutputMaxLines)
+        XCTAssertEqual(firstTool.hiddenLineCount, 26 - ChatVirtualizer.collapsedToolOutputMaxLines)
+        XCTAssertFalse(firstTool.isOverflowExpanded)
+
+        // Expand both via expandedOverflowIds and verify full lines + height increase
+        virt.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 340,
+            atlas: atlas,
+            expandedToolIds: ["t-long"],
+            toolOutputsById: ["tu-long": longToolOut],
+            sessionId: "no-clip-test",
+            expandedActivityGroupIds: ["group-t-long"],
+            expandedOverflowIds: ["u-long", ChatVirtualizer.toolOverflowKey(for: "t-long")]
+        )
+        let expandedBlocks = virt.blocks
+        XCTAssertGreaterThan(virt.totalContentHeight, collapsedHeight)
+
+        if let userBlk2 = expandedBlocks.first(where: { $0.entryId == "u-long" }),
+           case .user(let uLinesExpanded, _, _, _, _, _, let uHidden2, let uExpanded2) = userBlk2.kind {
+            XCTAssertEqual(uLinesExpanded.count, 32)
+            XCTAssertEqual(uHidden2, 0)
+            XCTAssertTrue(uExpanded2)
+            XCTAssertEqual(uLinesExpanded.last, "User prompt line 32")
+        } else {
+            XCTFail("Expected expanded .user block")
+        }
+
+        if let agBlk2 = expandedBlocks.first(where: { if case .activityGroup = $0.kind { return true }; return false }),
+           case .activityGroup(_, _, let agItems2, _, _, _) = agBlk2.kind,
+           let expandedTool = agItems2.first {
+            XCTAssertEqual(expandedTool.outputLines.count, 26)
+            XCTAssertEqual(expandedTool.hiddenLineCount, 0)
+            XCTAssertTrue(expandedTool.isOverflowExpanded)
+            XCTAssertEqual(expandedTool.outputLines.last, "tool output line 26")
+        } else {
+            XCTFail("Expected expanded tool drawer")
+        }
+    }
+
+    func testCrossViewportChatSelectionExtractFullRangeSelectAllAndTurnMarkdown() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virt = ChatVirtualizer()
+        let selection = NativeTextSelectionController()
+        selection.chatVirtualizer = virt
+
+        // Build a genuinely lazy 40-entry thread (NEVER call `virt.blocks` upfront!)
+        var entries: [ChatEntry] = [
+            ChatEntry(id: "u-first", kind: "user", text: "First prompt alpha", toolName: nil, isError: false),
+            ChatEntry(id: "a-first", kind: "assistant", text: "Reply one paragraph.\n\nSecond paragraph middle.", toolName: nil, isError: false),
+        ]
+        for i in 1...36 {
+            entries.append(ChatEntry(id: "mid-\(i)", kind: "assistant", text: "Middle filler entry \(i) with enough prose to scroll off screen cleanly.", toolName: nil, isError: false))
+        }
+        entries.append(ChatEntry(id: "u-last", kind: "user", text: "Follow-up beta", toolName: nil, isError: false))
+        entries.append(ChatEntry(id: "a-last", kind: "assistant", text: "Final reply omega.", toolName: nil, isError: false))
+
+        virt.update(entries: entries, livePartialText: nil, maxWidthPt: 420, atlas: atlas, sessionId: "sel-sess-A")
+
+        // Materialize ONLY the bottom viewport (~300pt tall) lazily
+        let bottomVisible = virt.resolveVisibleBlocks(viewportHeight: 300, scrollYFromBottom: 0, driftY: 0, overscan: 40)
+        let materializedBeforeCopy = virt.materializedEntryCount
+        let totalHeightBeforeCopy = virt.totalContentHeight
+        XCTAssertLessThan(materializedBeforeCopy, entries.count / 2, "Virtualizer must remain genuinely lazy before selection queries")
+
+        guard let aLastBlk = bottomVisible.blocks.first(where: { $0.entryId == "a-last" }) else {
+            return XCTFail("Expected a-last visible at bottom of thread")
+        }
+
+        // Register ONLY the visible bottom lines
+        selection.beginFrame()
+        selection.registerLine(
+            surface: "chat",
+            blockId: "u-last",
+            lineOrdinal: 0,
+            text: "Follow-up beta",
+            rectPt: CGRect(x: 40, y: 100, width: 120, height: 18),
+            role: .medium,
+            sizePt: ChatVirtualizer.userFontSizePt
+        )
+        selection.registerLine(
+            surface: "chat",
+            blockId: aLastBlk.id,
+            lineOrdinal: 0,
+            text: "Final reply omega.",
+            rectPt: CGRect(x: 40, y: 140, width: 140, height: 18),
+            role: .regular,
+            sizePt: ChatVirtualizer.bodyFontSizePt
+        )
+
+        // Anchor off-screen in `a-first-0`, focus on-screen in `a-last`
+        selection.activeSurface = "chat"
+        selection.anchor = SelectionAnchor(surface: "chat", blockId: "a-first-0", lineOrdinal: 0, utf16Offset: 6)
+        selection.focus = SelectionAnchor(surface: "chat", blockId: aLastBlk.id, lineOrdinal: 0, utf16Offset: 11)
+
+        // Highlight rects cover visible lines WITHOUT mutating lazy virtualization metrics
+        let rects = selection.selectionRects(forSurface: "chat", atlas: atlas)
+        XCTAssertEqual(rects.count, 2, "Cross-viewport selection must highlight all visible lines in range")
+
+        // Extracted text spans off-screen `a-first` through all 36 middle entries to on-screen `a-last`
+        let copied = selection.selectedText()
+        XCTAssertTrue(copied.hasPrefix("one paragraph.\nSecond paragraph middle."))
+        XCTAssertTrue(copied.hasSuffix("Follow-up beta\nFinal reply"))
+        XCTAssertEqual(virt.materializedEntryCount, materializedBeforeCopy, "Off-screen copy must not mutate lazy slot materialization")
+        XCTAssertEqual(virt.totalContentHeight, totalHeightBeforeCopy, accuracy: 0.001, "Off-screen copy must not mutate Fenwick tree heights")
+
+        // Reversed drag direction produces identical text
+        let savedAnchor = selection.anchor
+        selection.anchor = selection.focus
+        selection.focus = savedAnchor
+        XCTAssertEqual(selection.selectedText(), copied)
+
+        // Select All spans entire thread while keeping virtualization metrics untouched
+        selection.selectAll(inSurface: "chat", activeSessionId: "sel-sess-A", isChatVisible: true)
+        let allCopied = selection.selectedText()
+        XCTAssertTrue(allCopied.hasPrefix("First prompt alpha"))
+        XCTAssertTrue(allCopied.hasSuffix("Final reply omega."))
+        XCTAssertEqual(virt.materializedEntryCount, materializedBeforeCopy, "Select All + Copy must not force-materialize middle slots")
+
+        // Hidden chat (e.g. fullscreen) or mismatched session must NEVER copy a previous session's transcript
+        selection.selectAll(inSurface: "chat", activeSessionId: "sel-sess-B", isChatVisible: true)
+        XCTAssertEqual(selection.selectedText(), "", "Select All with mismatched session must clear selection")
+        selection.selectAll(inSurface: "chat", activeSessionId: "sel-sess-A", isChatVisible: false)
+        XCTAssertEqual(selection.selectedText(), "", "Select All while chat is hidden must clear selection")
+
+        // Resetting virtualizer on session change immediately invalidates stale anchors
+        selection.selectAll(inSurface: "chat", activeSessionId: "sel-sess-A", isChatVisible: true)
+        virt.resetForSessionChange(sessionId: "sel-sess-B")
+        XCTAssertEqual(selection.selectedText(), "", "Resetting virtualizer on session switch must invalidate stale selection")
+
+        // Collapsing an expanded prompt invalidates endpoints on removed lines instead of returning mismatched text
+        let longPrompt = (1...32).map { "Prompt line \($0)" }.joined(separator: "\n")
+        let collapseEntries = [ChatEntry(id: "u-collapse", kind: "user", text: longPrompt, toolName: nil, isError: false)]
+        virt.update(entries: collapseEntries, livePartialText: nil, maxWidthPt: 340, atlas: atlas, sessionId: "collapse-sess", expandedOverflowIds: ["u-collapse"])
+        _ = virt.resolveVisibleBlocks(viewportHeight: 400, scrollYFromBottom: 0, driftY: 0, overscan: 40)
+        selection.clearSelection()
+        selection.beginFrame()
+        selection.activeSurface = "chat"
+        selection.anchor = SelectionAnchor(surface: "chat", blockId: "u-collapse", lineOrdinal: 0, utf16Offset: 0)
+        selection.focus = SelectionAnchor(surface: "chat", blockId: "u-collapse", lineOrdinal: 30, utf16Offset: 14)
+        XCTAssertTrue(selection.selectedText().contains("Prompt line 31"))
+
+        // Collapse prompt back to 24 lines -> endpoint at lineOrdinal 30 no longer exists!
+        virt.update(entries: collapseEntries, livePartialText: nil, maxWidthPt: 340, atlas: atlas, sessionId: "collapse-sess", expandedOverflowIds: [])
+        XCTAssertEqual(selection.selectedText(), "", "Collapsed/removed endpoint must never return truncated or mismatched text")
+
+        // Turn Markdown resolution returns the canonical turn text (including live partial tail when working)
+        virt.update(
+            entries: [
+                ChatEntry(id: "u1", kind: "user", text: "Question", toolName: nil, isError: false),
+                ChatEntry(id: "a1", kind: "assistant", text: "Part one.", toolName: nil, isError: false),
+            ],
+            livePartialText: "Part two streaming",
+            maxWidthPt: 420,
+            atlas: atlas,
+            sessionId: "turn-md-sess",
+            isWorking: true
+        )
+        let md = virt.turnMarkdown(forBlockId: "a1-0")
+        XCTAssertEqual(md, "Part one.\n\nPart two streaming")
+    }
 }

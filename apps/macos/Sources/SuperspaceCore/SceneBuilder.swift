@@ -20,7 +20,8 @@ public enum SceneBuilder {
         scale: Float,
         useNativeOverlayComposer: Bool,
         onRequestSessionImage: ((String, String) -> Void)?,
-        appWindowProvider: AppWindowTextureProvider? = nil
+        appWindowProvider: AppWindowTextureProvider? = nil,
+        selectionDragUpdatePt: CGPoint? = nil
     ) -> RenderScene {
         let W = max(1, windowW)
         let H = max(1, windowH)
@@ -349,7 +350,8 @@ public enum SceneBuilder {
         ctx.renderSelectionAndSearchHighlights(
             chatClipPx: chatResult.clipPx,
             diffSlotClipPx: diffSlotClipPx,
-            splitChatAlpha: splitChatAlpha
+            splitChatAlpha: splitChatAlpha,
+            selectionDragPreviewPt: selectionDragUpdatePt
         )
 
         // 2B. Floating 120Hz hover-only column resize handles — drawn strictly AFTER all `.base` ContentBlurLayers
@@ -443,15 +445,18 @@ public enum SceneBuilder {
             ))
         }
         var approvalTopY = Float(capsuleRect.minY) - (state.pendingAttachments.isEmpty ? 0 : 36)
+        var approvalCardRectPt: CGRect? = nil
         if let pendingReq = state.pendingRequests.first {
             let prevTop = approvalTopY
-            approvalTopY = ApprovalCardView.render(
+            let approvalOut = ApprovalCardView.render(
                 ctx: ctx,
                 req: pendingReq,
                 state: state,
                 capsuleRect: capsuleRect,
                 windowW: W
             )
+            approvalTopY = approvalOut.topY
+            approvalCardRectPt = approvalOut.cardRectPt
             if approvalTopY < prevTop {
                 ambientInteractiveRectsPt.append(CGRect(
                     x: capsuleRect.minX - 12,
@@ -579,6 +584,7 @@ public enum SceneBuilder {
             composerClampedScrollY: composerOut.clampedScrollY,
             composerLayout: composerOut.layout,
             capsuleRectPt: capsuleRect,
+            approvalCardRectPt: approvalCardRectPt,
             modalPromptRectPt: modalPromptRectPt,
             commandPaletteRectPt: commandPaletteRectPt,
             settingsSheetRectPt: settingsSheetRectPt,
@@ -591,6 +597,8 @@ public enum SceneBuilder {
             slotRectsPt: slotRectsPt,
             activeArtifactRectPt: activeArtifactRectPt,
             chatColumnRectPt: chatRect,
+            chatThreadViewportRectPt: chatResult.viewportRectPt,
+            activeSessionId: state.activeSessionId,
             sidebarWidthPt: sidebarW,
             webSlotGeo: webSlotGeo,
             shaderSlotGeo: shaderSlotGeo,

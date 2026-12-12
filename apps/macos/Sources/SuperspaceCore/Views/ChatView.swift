@@ -21,8 +21,8 @@ public enum ChatView {
         splitChatAlpha: Float,
         imageCache: ChatImageTextureCache? = nil,
         onRequestSessionImage: ((String, String) -> Void)? = nil
-    ) -> (clipPx: SIMD4<Float>, maxScrollY: Double, anchoredScrollY: Double?) {
-        guard splitChatAlpha > 0.01 else { return (.zero, state.threadMaxScrollY, nil) }
+    ) -> (clipPx: SIMD4<Float>, maxScrollY: Double, anchoredScrollY: Double?, viewportRectPt: CGRect) {
+        guard splitChatAlpha > 0.01 else { return (.zero, state.threadMaxScrollY, nil, .zero) }
 
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -387,7 +387,9 @@ public enum ChatView {
             liveActiveTools: state.liveActiveTools,
             toolAgentIdsById: state.toolAgentIdsById,
             toolChildSessionIdsById: state.toolChildSessionIdsById,
-            sessionsById: Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) })
+            sessionsById: Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) }),
+            expandedOverflowIds: state.expandedOverflowIds,
+            toolMetadataVersion: state.toolMetadataVersion
         )
         let resolvedVisible = virtualizer.resolveVisibleBlocks(
             viewportHeight: threadH,
@@ -560,20 +562,23 @@ public enum ChatView {
             let blockAlpha = splitChatAlpha * threadEdgeFade(yMid: curY + min(h, 40) * 0.5)
 
             switch blk.kind {
-            case .user(let lines, let maxLineWidthPt, let fromAgent, _, _, let isError):
+            case .user(let lines, let maxLineWidthPt, let fromAgent, _, _, let isError, let hiddenLineCount, let isOverflowExpanded):
                 let pillFill = isError
                     ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14)
                     : mixColor(SIMD4<Float>(1, 1, 1, 0.072), SIMD4<Float>(0.07, 0.07, 0.08, 0.058), light)
+                let showOverflowToggle = (hiddenLineCount > 0 || isOverflowExpanded)
 
                 if let source = fromAgent {
                     // Cross-agent message: left-aligned with quiet muted attribution header
                     let sourceLabel = "From \(source.title ?? source.session)"
-                    ctx.drawLine(
-                        atlas.truncateSingleLine(text: sourceLabel, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(max(60, cw - 44))),
-                        x: cx + 22, y: curY + 1,
-                        role: .medium, sizePt: 11.0,
-                        color: pal.textMuted, opacity: blockAlpha * 0.92, clipPx: threadClipPx
-                    )
+                    if curY + 18 >= threadTop - 24 && curY <= threadBottom + 24 {
+                        ctx.drawLine(
+                            atlas.truncateSingleLine(text: sourceLabel, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(max(60, cw - 44))),
+                            x: cx + 22, y: curY + 1,
+                            role: .medium, sizePt: 11.0,
+                            color: pal.textMuted, opacity: blockAlpha * 0.92, clipPx: threadClipPx
+                        )
+                    }
                     let boxY = curY + 18
                     let boxH = max(28, h - 18)
                     ctx.addSolidRect(
@@ -583,20 +588,47 @@ public enum ChatView {
                     )
                     var ly = boxY + 9
                     for (lineIdx, line) in lines.enumerated() {
-                        if splitChatAlpha > 0.5 && ly + 19 >= threadTop && ly <= threadBottom {
-                            let lw = max(12, atlas.measureWidth(text: line, role: .medium, sizePt: ChatVirtualizer.userFontSizePt))
-                            selection.registerLine(
-                                surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
-                                rectPt: CGRect(x: CGFloat(cx + 30), y: CGFloat(ly), width: lw, height: 18),
-                                role: .medium, sizePt: ChatVirtualizer.userFontSizePt
-                            )
+                        if ly + ChatVirtualizer.bodyLineHeightPt >= threadTop - 24 && ly <= threadBottom + 24 {
+                            let lineAlpha = splitChatAlpha * threadEdgeFade(yMid: ly + ChatVirtualizer.bodyLineHeightPt * 0.5)
+                            if lineAlpha > 0.01 {
+                                if lineAlpha > 0.4 && ly + 19 >= threadTop && ly <= threadBottom {
+                                    let lw = max(12, atlas.measureWidth(text: line, role: .medium, sizePt: ChatVirtualizer.userFontSizePt))
+                                    selection.registerLine(
+                                        surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
+                                        rectPt: CGRect(x: CGFloat(cx + 30), y: CGFloat(ly), width: lw, height: 18),
+                                        role: .medium, sizePt: ChatVirtualizer.userFontSizePt
+                                    )
+                                }
+                                ctx.drawLine(
+                                    line, x: cx + 30, y: ly,
+                                    role: .medium, sizePt: ChatVirtualizer.userFontSizePt,
+                                    color: pal.textPrimary, opacity: lineAlpha, clipPx: threadClipPx
+                                )
+                            }
                         }
-                        ctx.drawLine(
-                            line, x: cx + 30, y: ly,
-                            role: .medium, sizePt: ChatVirtualizer.userFontSizePt,
-                            color: pal.textPrimary, opacity: splitChatAlpha, clipPx: threadClipPx
-                        )
                         ly += ChatVirtualizer.bodyLineHeightPt
+                    }
+                    if showOverflowToggle {
+                        let toggleY = ly + 2
+                        if toggleY + 18 >= threadTop - 16 && toggleY <= threadBottom + 16 {
+                            let tAlpha = splitChatAlpha * threadEdgeFade(yMid: toggleY + 9)
+                            let pillRect = UIPrimitives.drawOverflowToggle(
+                                ctx: ctx,
+                                hiddenLineCount: hiddenLineCount,
+                                isExpanded: isOverflowExpanded,
+                                x: cx + 30,
+                                y: toggleY,
+                                maxW: max(48, cw - 60),
+                                opacity: tAlpha,
+                                clipPx: threadClipPx
+                            )
+                            if tAlpha > 0.4 && toggleY + Float(pillRect.height) >= threadTop && toggleY <= threadBottom {
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: pillRect,
+                                    action: .toggleOverflowExpand(blk.entryId)
+                                ))
+                            }
+                        }
                     }
                 } else {
                     // Normal user turn: right-aligned content-hugging soft tonal pill (radius: 14)
@@ -611,21 +643,48 @@ public enum ChatView {
                     var ly = curY + 9
                     let textX = bubbleX + 12
                     for (lineIdx, line) in lines.enumerated() {
-                        if splitChatAlpha > 0.5 && ly + 19 >= threadTop && ly <= threadBottom {
-                            let lw = max(12, atlas.measureWidth(text: line, role: .medium, sizePt: ChatVirtualizer.userFontSizePt))
-                            selection.registerLine(
-                                surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
-                                rectPt: CGRect(x: CGFloat(textX), y: CGFloat(ly), width: lw, height: 18),
-                                role: .medium, sizePt: ChatVirtualizer.userFontSizePt
-                            )
+                        if ly + ChatVirtualizer.bodyLineHeightPt >= threadTop - 24 && ly <= threadBottom + 24 {
+                            let lineAlpha = splitChatAlpha * threadEdgeFade(yMid: ly + ChatVirtualizer.bodyLineHeightPt * 0.5)
+                            if lineAlpha > 0.01 {
+                                if lineAlpha > 0.4 && ly + 19 >= threadTop && ly <= threadBottom {
+                                    let lw = max(12, atlas.measureWidth(text: line, role: .medium, sizePt: ChatVirtualizer.userFontSizePt))
+                                    selection.registerLine(
+                                        surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
+                                        rectPt: CGRect(x: CGFloat(textX), y: CGFloat(ly), width: lw, height: 18),
+                                        role: .medium, sizePt: ChatVirtualizer.userFontSizePt
+                                    )
+                                }
+                                ctx.drawLine(
+                                    line, x: textX, y: ly,
+                                    role: .medium, sizePt: ChatVirtualizer.userFontSizePt,
+                                    color: isError ? pal.badRose : pal.textPrimary,
+                                    opacity: lineAlpha, clipPx: threadClipPx
+                                )
+                            }
                         }
-                        ctx.drawLine(
-                            line, x: textX, y: ly,
-                            role: .medium, sizePt: ChatVirtualizer.userFontSizePt,
-                            color: isError ? pal.badRose : pal.textPrimary,
-                            opacity: splitChatAlpha, clipPx: threadClipPx
-                        )
                         ly += ChatVirtualizer.bodyLineHeightPt
+                    }
+                    if showOverflowToggle {
+                        let toggleY = ly + 2
+                        if toggleY + 18 >= threadTop - 16 && toggleY <= threadBottom + 16 {
+                            let tAlpha = splitChatAlpha * threadEdgeFade(yMid: toggleY + 9)
+                            let pillRect = UIPrimitives.drawOverflowToggle(
+                                ctx: ctx,
+                                hiddenLineCount: hiddenLineCount,
+                                isExpanded: isOverflowExpanded,
+                                x: textX,
+                                y: toggleY,
+                                maxW: max(48, bubbleW - 24),
+                                opacity: tAlpha,
+                                clipPx: threadClipPx
+                            )
+                            if tAlpha > 0.4 && toggleY + Float(pillRect.height) >= threadTop && toggleY <= threadBottom {
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: pillRect,
+                                    action: .toggleOverflowExpand(blk.entryId)
+                                ))
+                            }
+                        }
                     }
                 }
 
@@ -774,10 +833,12 @@ public enum ChatView {
                         rowY += ChatVirtualizer.activityItemRowHeightPt
 
                         if item.isExpanded && (!item.inputLines.isEmpty || !item.diffLines.isEmpty || !item.outputLines.isEmpty) {
+                            let showItemToggle = (item.hiddenLineCount > 0 || item.isOverflowExpanded)
+                            let toggleH: Float = showItemToggle ? ChatVirtualizer.overflowToggleRowHeightPt : 0.0
                             let totalLines = item.inputLines.count + item.diffLines.count + item.outputLines.count
                             let sectionCount = (item.inputLines.isEmpty ? 0 : 1) + (item.diffLines.isEmpty ? 0 : 1) + (item.outputLines.isEmpty ? 0 : 1)
                             let sectionGaps = Float(max(0, sectionCount - 1)) * 7.0
-                            let drawerH = Float(totalLines) * ChatVirtualizer.activityOutputLineHeightPt + sectionGaps + 14.0
+                            let drawerH = Float(totalLines) * ChatVirtualizer.activityOutputLineHeightPt + sectionGaps + 14.0 + toggleH
                             let drawerW = max(48, cw - 58)
                             let drawerBg = mixColor(SIMD4<Float>(1, 1, 1, 0.042), SIMD4<Float>(0.07, 0.07, 0.08, 0.045), light)
                             ctx.addSolidRect(
@@ -891,6 +952,28 @@ public enum ChatView {
                                     ly += ChatVirtualizer.activityOutputLineHeightPt
                                 }
                             }
+                            if showItemToggle {
+                                let toggleY = ly + 3
+                                if toggleY + 18 >= threadTop - 16 && toggleY <= threadBottom + 16 {
+                                    let tAlpha = splitChatAlpha * threadEdgeFade(yMid: toggleY + 9)
+                                    let pillRect = UIPrimitives.drawOverflowToggle(
+                                        ctx: ctx,
+                                        hiddenLineCount: item.hiddenLineCount,
+                                        isExpanded: item.isOverflowExpanded,
+                                        x: cx + 46,
+                                        y: toggleY,
+                                        maxW: max(48, drawerW - 16),
+                                        opacity: tAlpha,
+                                        clipPx: threadClipPx
+                                    )
+                                    if tAlpha > 0.4 && toggleY + Float(pillRect.height) >= threadTop && toggleY <= threadBottom {
+                                        ctx.hitRegions.append(HitRegion(
+                                            rectPt: pillRect,
+                                            action: .toggleOverflowExpand(ChatVirtualizer.toolOverflowKey(for: item.id))
+                                        ))
+                                    }
+                                }
+                            }
                             rowY += drawerH + 4.0
                         }
                     }
@@ -916,7 +999,9 @@ public enum ChatView {
                     ctx.addSolidRect(x: cx + 24, y: drawerY, w: cw - 48, h: drawerH, radius: 8, fill: drawerBg, border: .zero, borderWidth: 0, opacity: splitChatAlpha, clipPx: threadClipPx)
                     var ly = drawerY + 7
                     for outLine in outputLines {
-                        ctx.drawLine(outLine, x: cx + 34, y: ly, role: .mono, sizePt: 10.5, color: pal.textSecondary, opacity: splitChatAlpha * 0.92, clipPx: threadClipPx)
+                        if ly + 15 >= threadTop - 16 && ly <= threadBottom + 16 {
+                            ctx.drawLine(outLine, x: cx + 34, y: ly, role: .mono, sizePt: 10.5, color: pal.textSecondary, opacity: splitChatAlpha * 0.92, clipPx: threadClipPx)
+                        }
                         ly += 15.0
                     }
                 }
@@ -926,15 +1011,20 @@ public enum ChatView {
                 let lh = Float(sz + 6)
                 var ly = curY + 4
                 for (lineIdx, line) in lines.enumerated() {
-                    if splitChatAlpha > 0.5 && ly + lh >= threadTop && ly <= threadBottom {
-                        let lw = max(12, atlas.measureWidth(text: line, role: .semibold, sizePt: sz))
-                        selection.registerLine(
-                            surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
-                            rectPt: CGRect(x: CGFloat(cx + 22), y: CGFloat(ly), width: lw, height: CGFloat(lh - 2)),
-                            role: .semibold, sizePt: sz
-                        )
+                    if ly + lh >= threadTop - 24 && ly <= threadBottom + 24 {
+                        let lineAlpha = splitChatAlpha * threadEdgeFade(yMid: ly + lh * 0.5)
+                        if lineAlpha > 0.01 {
+                            if lineAlpha > 0.4 && ly + lh >= threadTop && ly <= threadBottom {
+                                let lw = max(12, atlas.measureWidth(text: line, role: .semibold, sizePt: sz))
+                                selection.registerLine(
+                                    surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: line,
+                                    rectPt: CGRect(x: CGFloat(cx + 22), y: CGFloat(ly), width: lw, height: CGFloat(lh - 2)),
+                                    role: .semibold, sizePt: sz
+                                )
+                            }
+                            ctx.drawLine(line, x: cx + 22, y: ly, role: .semibold, sizePt: sz, color: pal.textPrimary, opacity: lineAlpha, clipPx: threadClipPx)
+                        }
                     }
-                    ctx.drawLine(line, x: cx + 22, y: ly, role: .semibold, sizePt: sz, color: pal.textPrimary, opacity: splitChatAlpha, clipPx: threadClipPx)
                     ly += lh
                 }
 
@@ -1122,7 +1212,7 @@ public enum ChatView {
                     ly += ChatVirtualizer.codeLineHeightPt
                 }
 
-            case .notice(let text, let isError):
+            case .notice(let nLines, let isError):
                 let noticeBg = isError
                     ? SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14)
                     : mixColor(SIMD4<Float>(1, 1, 1, 0.045), SIMD4<Float>(0.07, 0.07, 0.08, 0.045), light)
@@ -1131,23 +1221,27 @@ public enum ChatView {
                     radius: 10, fill: noticeBg, border: .zero, borderWidth: 0,
                     opacity: splitChatAlpha, clipPx: threadClipPx
                 )
-                let nLines = atlas.wrapLines(text: text, role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt, maxWidthPt: max(40, textMaxW - 24), maxLines: 6)
                 var ly = curY + 7
                 for (lineIdx, nLine) in nLines.enumerated() {
-                    if splitChatAlpha > 0.5 && ly + 16 >= threadTop && ly <= threadBottom {
-                        let lw = max(12, atlas.measureWidth(text: nLine, role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt))
-                        selection.registerLine(
-                            surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: nLine,
-                            rectPt: CGRect(x: CGFloat(cx + 32), y: CGFloat(ly), width: lw, height: 15),
-                            role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt
-                        )
+                    if ly + 16 >= threadTop - 24 && ly <= threadBottom + 24 {
+                        let lineAlpha = splitChatAlpha * threadEdgeFade(yMid: ly + 8)
+                        if lineAlpha > 0.01 {
+                            if lineAlpha > 0.4 && ly + 16 >= threadTop && ly <= threadBottom {
+                                let lw = max(12, atlas.measureWidth(text: nLine, role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt))
+                                selection.registerLine(
+                                    surface: "chat", blockId: blk.id, lineOrdinal: lineIdx, text: nLine,
+                                    rectPt: CGRect(x: CGFloat(cx + 32), y: CGFloat(ly), width: lw, height: 15),
+                                    role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt
+                                )
+                            }
+                            ctx.drawLine(
+                                nLine, x: cx + 32, y: ly,
+                                role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt,
+                                color: isError ? pal.badRose : pal.textMuted,
+                                opacity: lineAlpha * 0.95, clipPx: threadClipPx
+                            )
+                        }
                     }
-                    ctx.drawLine(
-                        nLine, x: cx + 32, y: ly,
-                        role: .medium, sizePt: ChatVirtualizer.noticeFontSizePt,
-                        color: isError ? pal.badRose : pal.textMuted,
-                        opacity: splitChatAlpha * 0.95, clipPx: threadClipPx
-                    )
                     ly += 16.0
                 }
 
@@ -1497,6 +1591,7 @@ public enum ChatView {
             )
         }
 
-        return (threadClipPx, computedMaxScrollY, resolvedVisible.anchoredScrollY.map(Double.init))
+        let viewportRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(threadH))
+        return (threadClipPx, computedMaxScrollY, resolvedVisible.anchoredScrollY.map(Double.init), viewportRect)
     }
 }

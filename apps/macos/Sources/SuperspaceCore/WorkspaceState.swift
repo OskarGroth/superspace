@@ -840,7 +840,7 @@ public enum HitAction {
     case focusSlot(Int)
     case approveRequest(requestId: String, remember: String?, mode: String?, revision: String?, ended: Bool)
     case denyRequest(requestId: String, cancel: Bool, revision: String?, ended: Bool)
-    case selectQuestionOption(requestId: String, question: String, option: String)
+    case selectQuestionOption(requestId: String, question: String, option: String, revision: String? = nil, ended: Bool = false)
     case submitQuestionAnswers(requestId: String, revision: String?, ended: Bool)
     case selectDiffFile(String)
     case refreshDiffs
@@ -862,6 +862,7 @@ public enum HitAction {
     // Flagship UX hooks: Expandable tools, Activity groups, Live status, Steps, Checkpoints, Voice Orb, Settings Sheet, OSR shutdown & Column Splitters
     case toggleToolExpand(String)
     case toggleActivityGroup(String)
+    case toggleOverflowExpand(String)
     case toggleLiveThoughtPreview
     case toggleChecklistExpanded
     case revertCheckpoint(Int)
@@ -890,10 +891,12 @@ public enum HitAction {
 public struct HitRegion {
     public let rectPt: CGRect // top-left origin in points
     public let action: HitAction
+    public let accessibilityLabel: String?
 
-    public init(rectPt: CGRect, action: HitAction) {
+    public init(rectPt: CGRect, action: HitAction, accessibilityLabel: String? = nil) {
         self.rectPt = rectPt
         self.action = action
+        self.accessibilityLabel = accessibilityLabel
     }
 }
 
@@ -935,6 +938,7 @@ public struct RenderScene {
     public let composerClampedScrollY: Float
     public let composerLayout: TextEditorLayout?
     public let capsuleRectPt: CGRect
+    public let approvalCardRectPt: CGRect?
     public let modalPromptRectPt: CGRect?
     public let commandPaletteRectPt: CGRect
     public let settingsSheetRectPt: CGRect
@@ -947,6 +951,8 @@ public struct RenderScene {
     public let slotRectsPt: [CGRect]
     public let activeArtifactRectPt: CGRect
     public let chatColumnRectPt: CGRect
+    public let chatThreadViewportRectPt: CGRect
+    public let activeSessionId: String?
     public let sidebarWidthPt: Float
     public let webSlotGeo: Pass0SlotGeometry?
     public let shaderSlotGeo: Pass0SlotGeometry?
@@ -984,6 +990,7 @@ public struct RenderScene {
         composerClampedScrollY: Float = 0,
         composerLayout: TextEditorLayout? = nil,
         capsuleRectPt: CGRect,
+        approvalCardRectPt: CGRect? = nil,
         modalPromptRectPt: CGRect?,
         commandPaletteRectPt: CGRect = .zero,
         settingsSheetRectPt: CGRect = .zero,
@@ -996,6 +1003,8 @@ public struct RenderScene {
         slotRectsPt: [CGRect],
         activeArtifactRectPt: CGRect,
         chatColumnRectPt: CGRect,
+        chatThreadViewportRectPt: CGRect = .zero,
+        activeSessionId: String? = nil,
         sidebarWidthPt: Float,
         webSlotGeo: Pass0SlotGeometry?,
         shaderSlotGeo: Pass0SlotGeometry?,
@@ -1032,6 +1041,7 @@ public struct RenderScene {
         self.composerClampedScrollY = composerClampedScrollY
         self.composerLayout = composerLayout
         self.capsuleRectPt = capsuleRectPt
+        self.approvalCardRectPt = approvalCardRectPt
         self.modalPromptRectPt = modalPromptRectPt
         self.commandPaletteRectPt = commandPaletteRectPt
         self.settingsSheetRectPt = settingsSheetRectPt
@@ -1044,6 +1054,8 @@ public struct RenderScene {
         self.slotRectsPt = slotRectsPt
         self.activeArtifactRectPt = activeArtifactRectPt
         self.chatColumnRectPt = chatColumnRectPt
+        self.chatThreadViewportRectPt = chatThreadViewportRectPt
+        self.activeSessionId = activeSessionId
         self.sidebarWidthPt = sidebarWidthPt
         self.webSlotGeo = webSlotGeo
         self.shaderSlotGeo = shaderSlotGeo
@@ -1171,11 +1183,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var modalPromptRectPt: CGRect? = nil
     public var expandedToolIds: Set<String> = []
     public var expandedActivityGroupIds: Set<String> = []
+    public var expandedOverflowIds: Set<String> = []
     public var sidebarWidthPt: Float = 228
     public var chatSplitRatio: Float = 0.44
     public var toolOutputsById: [String: String] = [:]
     public var toolInputsById: [String: String] = [:]
     public var toolDiffHunksById: [String: [String]] = [:]
+    public var toolMetadataVersion: UInt64 = 0
     public var toolErrorsById: Set<String> = []
     public var toolPatchStatsById: [String: ToolPatchStats] = [:]
     public var toolAgentIdsById: [String: String] = [:]
