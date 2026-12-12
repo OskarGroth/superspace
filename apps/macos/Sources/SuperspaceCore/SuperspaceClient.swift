@@ -3316,6 +3316,10 @@ public final class SuperspaceClient: @unchecked Sendable {
         let content = (dict["content"] as? String) ?? ""
         let sessionId = dict["sessionId"] as? String
         let updatedAt = (dict["updatedAt"] as? Double) ?? 0
+        let interactive = (dict["interactive"] as? Bool) ?? false
+        let rawAppearance = (dict["appearance"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appearance: String? = (rawAppearance == "system" || rawAppearance == "custom") ? rawAppearance : nil
+        let revision = max(1, (dict["revision"] as? Int) ?? Int((dict["revision"] as? Double) ?? 1))
         var surfacePayload: NativeSurfacePayload? = nil
         if kind == "surface", let cData = content.data(using: .utf8) {
             surfacePayload = parseSurfacePayload(cData)
@@ -3327,7 +3331,10 @@ public final class SuperspaceClient: @unchecked Sendable {
             content: content,
             sessionId: sessionId,
             updatedAt: updatedAt,
-            surfacePayload: surfacePayload
+            surfacePayload: surfacePayload,
+            interactive: interactive,
+            appearance: appearance,
+            revision: revision
         )
     }
 

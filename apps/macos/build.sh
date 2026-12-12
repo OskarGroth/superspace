@@ -21,7 +21,21 @@ PY
 xcrun -sdk macosx metal -O2 -ffast-math -c "$TMP_MSL" -o "$TMP_AIR"
 xcrun -sdk macosx metallib "$TMP_AIR" -o .build/release/Shaders.metallib
 
-echo "[3/3] Compiling zero-copy Chromium IOSurface N-API sender (osr-helper/iosurface_sender.node)..."
+echo "[3/4] Bundling shared visual sandbox renderer (osr-helper/visual-sandbox.mjs)..."
+REPO_ROOT="$(cd ../.. && pwd)"
+if [ -x "$REPO_ROOT/node_modules/.bin/rolldown" ]; then
+    "$REPO_ROOT/node_modules/.bin/rolldown" \
+        "$REPO_ROOT/shared/visualSandbox.ts" \
+        --format esm \
+        --platform node \
+        --file osr-helper/visual-sandbox.mjs
+    echo "Built: osr-helper/visual-sandbox.mjs"
+else
+    echo "Error: rolldown not found at $REPO_ROOT/node_modules/.bin/rolldown (run npm install at repo root)." >&2
+    exit 1
+fi
+
+echo "[4/4] Compiling zero-copy Chromium IOSurface N-API sender (osr-helper/iosurface_sender.node)..."
 NODE_INC=""
 for candidate in /opt/homebrew/include/node /usr/local/include/node; do
     if [ -f "$candidate/node_api.h" ]; then

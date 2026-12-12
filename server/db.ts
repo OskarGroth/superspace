@@ -474,6 +474,11 @@ const DATA_MIGRATIONS: string[] = [
       stopped_at INTEGER NOT NULL
     );
   `,
+  // Visual artifact appearance mode ('system' | 'custom') persisted across artifacts & revision snapshots.
+  `
+    ALTER TABLE artifacts ADD COLUMN appearance TEXT;
+    ALTER TABLE artifact_revisions ADD COLUMN appearance TEXT;
+  `,
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

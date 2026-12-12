@@ -39,6 +39,7 @@ OSR_DIR="$RESOURCES_DIR/osr-helper"
 BINARY_SRC="$SCRIPT_DIR/.build/release/superspace-metal"
 METALLIB_SRC="$SCRIPT_DIR/.build/release/Shaders.metallib"
 OSR_MAIN_SRC="$SCRIPT_DIR/osr-helper/main.mjs"
+OSR_SANDBOX_SRC="$SCRIPT_DIR/osr-helper/visual-sandbox.mjs"
 OSR_NODE_SRC="$SCRIPT_DIR/osr-helper/iosurface_sender.node"
 
 DESKTOP_ASSETS_DIR="$REPO_ROOT/desktop/assets"
@@ -70,7 +71,7 @@ else
     echo "[1/5] Skipping build (--no-build)..."
 fi
 
-for required in "$BINARY_SRC" "$METALLIB_SRC" "$OSR_MAIN_SRC"; do
+for required in "$BINARY_SRC" "$METALLIB_SRC" "$OSR_MAIN_SRC" "$OSR_SANDBOX_SRC"; do
     if [ ! -f "$required" ]; then
         echo "Error: Missing required artifact: $required" >&2
         echo "Run ./build.sh (or omit --no-build) first." >&2
@@ -87,6 +88,7 @@ cp "$BINARY_SRC" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$METALLIB_SRC" "$RESOURCES_DIR/Shaders.metallib"
 cp "$OSR_MAIN_SRC" "$OSR_DIR/main.mjs"
+cp "$OSR_SANDBOX_SRC" "$OSR_DIR/visual-sandbox.mjs"
 if [ -f "$OSR_NODE_SRC" ]; then
     cp "$OSR_NODE_SRC" "$OSR_DIR/iosurface_sender.node"
 else

@@ -779,6 +779,22 @@ export interface DecisionPayload {
   resolvedBy?: string;
 }
 
+export const VISUAL_APPEARANCES = ['system', 'custom'] as const;
+export type VisualAppearance = (typeof VISUAL_APPEARANCES)[number];
+
+/**
+ * Resolves the default visual styling mode from authored HTML when `appearance` is not explicitly set:
+ * - Full documents (`<!doctype` / `<html`) default to `'custom'` (clean blank canvas, zero injected kit resets).
+ * - HTML fragments default to `'system'` (Superspace's layered Quiet Obsidian / Nordic Daylight Design Kit).
+ */
+export function detectVisualAppearance(rawHtml: string | undefined): VisualAppearance {
+  if (!rawHtml) return 'system';
+  const trimmed = rawHtml.replace(/^\uFEFF/, '').trimStart();
+  // Ignore leading HTML comments before checking for full-document markers.
+  const withoutComments = trimmed.replace(/^(?:<!--[\s\S]*?-->\s*)+/, '');
+  return /^<!doctype\b|^<html(?:\s|>|$)/i.test(withoutComments) ? 'custom' : 'system';
+}
+
 export interface Artifact {
   id: string;
   kind: ArtifactKind;
@@ -789,6 +805,8 @@ export interface Artifact {
   content?: string;
   /** When true on a `visual` artifact, runs inside an opaque-origin `<iframe sandbox="allow-scripts">` (never `allow-same-origin`, zero network). */
   interactive?: boolean;
+  /** Visual styling mode for `visual` artifacts: `'system'` (Quiet Obsidian/Nordic kit) or `'custom'` (authored blank canvas). */
+  appearance?: VisualAppearance;
   /** Optional review workflow state for reviewable `document`/plan and `decision` artifacts. */
   reviewState?: ArtifactReviewState;
   /** True when the artifact requests Oskar's explicit Proceed / Request changes feedback. */

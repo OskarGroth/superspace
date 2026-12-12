@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
+import { buildVisualDocument, INTERACTIVE_SANDBOX_CSP, SANDBOX_CSP } from './visual-sandbox.mjs';
 
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -29,8 +30,8 @@ function parseArgs(argv) {
 
 const cfg = parseArgs(process.argv);
 
-const HTML_SANDBOX_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:";
+const STATIC_HTML_SANDBOX_CSP = SANDBOX_CSP;
+const INTERACTIVE_HTML_SANDBOX_CSP = INTERACTIVE_SANDBOX_CSP;
 
 function isLoopbackHost(hostname) {
   const h = String(hostname || '').toLowerCase();
@@ -123,6 +124,7 @@ app.dock?.hide();
 app.whenReady().then(() => {
   let authenticated = false;
   let currentMode = 'html';
+  let activeHtmlCsp = STATIC_HTML_SANDBOX_CSP;
   let activeAllowedOrigin = '';
   let pendingAllowedOrigin = '';
   let stagedOriginNavEpoch = 0;
@@ -172,7 +174,7 @@ app.whenReady().then(() => {
           delete headers[k];
         }
       }
-      headers['Content-Security-Policy'] = [HTML_SANDBOX_CSP];
+      headers['Content-Security-Policy'] = [activeHtmlCsp];
       cb({ responseHeaders: headers });
     } else {
       cb({ responseHeaders: details.responseHeaders });
@@ -509,6 +511,7 @@ app.whenReady().then(() => {
         });
         break;
       }
+      case 'loadVisual':
       case 'loadHTML': {
         const targetNavEpoch = resolveNextNavEpoch(cmd.navEpoch);
         if (targetNavEpoch === null) break;
@@ -517,7 +520,25 @@ app.whenReady().then(() => {
         originSeq++;
         // Synchronously revoke any prior URL origin, suppress paint, and stop any in-flight load.
         revokeAndClearSynchronously(targetNavEpoch);
-        const html = typeof cmd.html === 'string' ? cmd.html : '';
+        let html = '';
+        if (cmd.type === 'loadVisual') {
+          const rawHtml = typeof cmd.rawHtml === 'string' ? cmd.rawHtml : '';
+          const interactive = cmd.interactive === true;
+          const appearance = cmd.appearance === 'system' || cmd.appearance === 'custom' ? cmd.appearance : undefined;
+          const scheme = cmd.scheme === 'light' ? 'light' : 'dark';
+          const built = buildVisualDocument({
+            rawHtml,
+            interactive,
+            appearance,
+            scheme,
+            opaqueBackground: true,
+          });
+          html = built.html;
+          activeHtmlCsp = built.csp;
+        } else {
+          html = typeof cmd.html === 'string' ? cmd.html : '';
+          activeHtmlCsp = cmd.interactive === true ? INTERACTIVE_HTML_SANDBOX_CSP : STATIC_HTML_SANDBOX_CSP;
+        }
         const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
         loadChain = loadChain.then(async () => {
           if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;

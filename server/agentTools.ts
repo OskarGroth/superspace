@@ -48,7 +48,7 @@ Living Generative Surface Guide:
 - Keep every spawned artifact calm, sculptural, and minimal (*Ex Machina* / *Her* / visionOS): monochrome obsidian, crisp typography, generous whitespace, and ONE focused idea per surface — NEVER build dense multi-KPI dashboards, ALL-CAPS telemetry headers, or rainbow status walls.
 - Call present_artifact with stage="side" (or "focus" / "takeover") to materialize onto the user's open canvas in 1 call (Stage Undo restores slot layout).
 - Tier-1 (kind="surface", stage="side"): instant native calm surfaces from structured blocks (compare, steps, callout, kv, metrics, bars) — use only the 1-2 blocks that genuinely clarify the moment.
-- Tier-2 (kind="visual", interactive=true, stage="side"): bespoke interactive HTML/SVG/JS artifacts in a zero-network sandbox inheriting Superspace's Quiet Obsidian Design Kit (ss-stack, ss-grid, ss-panel, ss-label, ss-value, ss-pill, ss-btn, ss-table, ss-kv, ss-mono, and --ss-bg, --ss-text, --ss-muted, --ss-hairline, --ss-amber CSS vars).
+- Tier-2 (kind="visual", interactive=true, stage="side"): bespoke HTML/SVG/JS artifacts in a zero-network opaque-origin sandbox. Set appearance="system" (default for HTML fragments) to inherit Superspace's layered Quiet Obsidian / Nordic Daylight Design Kit (ss-stack, ss-grid, ss-panel, ss-label, ss-value, ss-pill, ss-btn, ss-table, ss-kv, ss-mono, and --ss-bg, --ss-text, --ss-muted, --ss-hairline, --ss-amber CSS vars — wrapped in @layer superspace-kit so any custom <style> wins cleanly). Set appearance="custom" (default for full <!doctype html> documents) for standalone landing pages, brand prototypes, games, or custom themes with zero injected resets or wrappers.
 - Two-way artifact intents & safe DOM: inside real click handlers, call window.superspaceEmit(action, detail?) to show the user a 1-click host confirmation pill to send their choice to the active thread (requires user activation; never auto-sends). Build dynamic DOM with document.createElement / textContent rather than innerHTML under Trusted Types.
 - Inspect existing Space artifacts with list_artifacts / read_artifact before editing them, and prefer surgical patch_artifact ({ old, new } edits) over rewriting an entire artifact. Every patch snapshots the prior revision so the user can step back at any time.
 - Live-patch your own existing surface, visual, or document in place by passing id to present_artifact (or use patch_artifact for targeted edits to any Space visual, document, or surface).
@@ -144,6 +144,12 @@ export const TOOL_SPECS: ToolSpec[] = [
         interactive: {
           type: 'boolean',
           description: 'For visual artifacts: enable inline JavaScript/Canvas interactivity inside an opaque-origin zero-network sandbox (default false)',
+        },
+        appearance: {
+          type: 'string',
+          enum: ['system', 'custom'],
+          description:
+            'For visual artifacts: "system" (default for HTML fragments — Superspace layered Obsidian/Nordic Design Kit) or "custom" (default for full <!doctype html> documents — blank authored canvas with optional --ss-* tokens only)',
         },
         requestFeedback: {
           type: 'boolean',
@@ -529,6 +535,11 @@ export const TOOL_SPECS: ToolSpec[] = [
         },
         title: { type: 'string', description: 'Optional new title for the artifact' },
         interactive: { type: 'boolean', description: 'Optional interactive sandbox flag for visual artifacts' },
+        appearance: {
+          type: 'string',
+          enum: ['system', 'custom'],
+          description: 'Optional visual styling mode override ("system" for Superspace Design Kit, "custom" for blank authored canvas)',
+        },
         space: { type: 'string', description: 'Optional Space id (defaults to main)' },
       },
       required: ['id', 'edits'],
@@ -680,6 +691,10 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .boolean()
             .optional()
             .describe('For visual artifacts: enable inline JavaScript/Canvas interactivity inside an opaque-origin zero-network sandbox'),
+          appearance: z
+            .enum(['system', 'custom'])
+            .optional()
+            .describe('For visual artifacts: "system" (default for fragments — Superspace Design Kit) or "custom" (default for full documents — blank canvas)'),
           requestFeedback: z
             .boolean()
             .optional()
@@ -940,6 +955,7 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .describe('Ordered exact search/replace edits'),
           title: z.string().optional().describe('Optional new title'),
           interactive: z.boolean().optional().describe('Optional interactive sandbox flag for visual artifacts'),
+          appearance: z.enum(['system', 'custom']).optional().describe('Optional visual styling mode override ("system" or "custom")'),
           space: z.string().optional().describe('Optional Space id (defaults to main)'),
         },
         async (args, extra) => run('patch_artifact', args, extra),

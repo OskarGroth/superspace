@@ -117,6 +117,7 @@ export interface MessagingOptions {
       title: string;
       content?: string;
       interactive?: boolean;
+      appearance?: 'system' | 'custom';
       space?: string;
       requestFeedback?: boolean;
       decision?: unknown;
@@ -132,6 +133,7 @@ export interface MessagingOptions {
     title: string;
     revision: number;
     interactive?: boolean;
+    appearance?: 'system' | 'custom';
     sessionId?: string;
     bytes: number;
     updatedAt: number;
@@ -146,6 +148,7 @@ export interface MessagingOptions {
     title: string;
     revision: number;
     interactive?: boolean;
+    appearance?: 'system' | 'custom';
     sessionId?: string;
     content: string;
     truncated: boolean;
@@ -162,6 +165,7 @@ export interface MessagingOptions {
       edits: Array<{ old: string; new: string; replaceAll?: boolean }>;
       title?: string;
       interactive?: boolean;
+      appearance?: 'system' | 'custom';
       space?: string;
     },
   ) => { id: string; title: string; kind: string; spaceIds: string[]; revision: number; applied: number; replayed: boolean };
@@ -918,6 +922,13 @@ export class Messaging extends EventEmitter {
         }
         const pinned = typeof args.pinned === 'boolean' ? args.pinned : undefined;
         const interactive = kind === 'visual' && typeof args.interactive === 'boolean' ? args.interactive : undefined;
+        let appearance: 'system' | 'custom' | undefined;
+        if (args.appearance !== undefined) {
+          if (args.appearance !== 'system' && args.appearance !== 'custom') {
+            return { text: 'appearance must be "system" or "custom".', error: true };
+          }
+          if (kind === 'visual') appearance = args.appearance;
+        }
         const requestFeedback = args.requestFeedback === true ? true : undefined;
         const decision = kind === 'decision' ? args.decision : undefined;
         const preview = kind === 'preview' ? args.preview : undefined;
@@ -931,6 +942,7 @@ export class Messaging extends EventEmitter {
             title,
             content,
             interactive,
+            appearance,
             space,
             requestFeedback,
             decision,
@@ -1002,9 +1014,16 @@ export class Messaging extends EventEmitter {
         }));
         const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
         const interactive = typeof args.interactive === 'boolean' ? args.interactive : undefined;
+        let appearance: 'system' | 'custom' | undefined;
+        if (args.appearance !== undefined) {
+          if (args.appearance !== 'system' && args.appearance !== 'custom') {
+            return { text: 'appearance must be "system" or "custom".', error: true };
+          }
+          appearance = args.appearance;
+        }
         const space = typeof args.space === 'string' && /^[\w-]{1,64}$/.test(args.space) ? args.space : undefined;
         try {
-          const res = this.patchArtifact(caller, key, { id, edits, title, interactive, space });
+          const res = this.patchArtifact(caller, key, { id, edits, title, interactive, appearance, space });
           return {
             text: `Patched ${res.kind} “${res.title}” (${res.id}, rev ${res.revision}, ${res.applied} edit${res.applied === 1 ? '' : 's'} applied). Prior revision saved for 1-click Undo.`,
           };

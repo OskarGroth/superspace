@@ -379,6 +379,7 @@ export function ArtifactSurface(props: ArtifactSurfaceProps) {
                 html={props.artifact.content || '<p style="font-family:system-ui;padding:16px;opacity:.6">Empty visual</p>'}
                 title={props.artifact.title}
                 interactive={props.artifact.interactive}
+                appearance={props.artifact.appearance}
                 fillPane
                 onIntent={
                   props.onSendIntent

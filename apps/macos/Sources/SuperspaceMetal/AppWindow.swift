@@ -1525,17 +1525,19 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // 2. Selected "visual" HTML/Canvas/SVG Space artifact
+        // 2. Selected "visual" HTML/Canvas/SVG Space artifact (shared visual-sandbox.mjs contract; ignores title/timestamp churn)
         if let art = state.selectedArtifact, art.kind == "visual" {
             lastSyncedArtifactId = art.id
-            let html = ChromiumOSRBridge.wrapVisualFragment(
-                title: art.title,
-                bodyHTML: art.content,
-                lightMode: light
-            )
             let contentHash = Self.fnv1a64(art.content)
-            let titleHash = Self.fnv1a64(art.title)
-            osrBridge.loadHTML(html, contentKey: "artifact:\(art.id):\(art.updatedAt):\(titleHash):\(contentHash):\(light ? 1 : 0)")
+            let appTag = art.appearance ?? "auto"
+            let themeKey = (art.appearance == "custom") ? "custom" : (light ? "1" : "0")
+            osrBridge.loadVisual(
+                rawHtml: art.content,
+                interactive: art.interactive,
+                appearance: art.appearance,
+                lightMode: light,
+                contentKey: "artifact:\(art.id):\(art.interactive ? 1 : 0):\(appTag):\(contentHash):\(themeKey)"
+            )
             return
         }
 
@@ -1558,22 +1560,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // 5. Latest inline visual HTML block from the active chat thread
+        // 5. Latest inline visual HTML block from the active chat thread (strictly static)
         if let vis = state.inlineVisualHTML {
-            let html = ChromiumOSRBridge.wrapVisualFragment(
-                title: vis.title,
-                bodyHTML: vis.html,
-                lightMode: light
-            )
             let contentHash = Self.fnv1a64(vis.html)
-            osrBridge.loadHTML(html, contentKey: "inline:\(vis.title):\(vis.html.count):\(contentHash):\(light ? 1 : 0)")
+            osrBridge.loadVisual(
+                rawHtml: vis.html,
+                interactive: false,
+                appearance: nil,
+                lightMode: light,
+                contentKey: "inline:\(vis.html.count):\(contentHash):\(light ? 1 : 0)"
+            )
             return
         }
 
         // 6. Built-in calm static fallback surface
         osrBridge.loadHTML(
             ChromiumOSRBridge.builtInInteractiveHTML,
-            contentKey: "builtin-live-web-stress"
+            contentKey: "builtin-live-web-stress",
+            interactive: true
         )
     }
 

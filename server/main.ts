@@ -331,13 +331,14 @@ const messaging = new Messaging(driver, {
       { id: 'antigravity' as const, label: 'Antigravity', ready: agyAuth.ok, models: safeModels('antigravity', agyModels) },
     ];
   },
-  presentArtifact: (caller, callKey, { id, kind, title, content, interactive, space, requestFeedback, decision, preview, file, surface }) => {
+  presentArtifact: (caller, callKey, { id, kind, title, content, interactive, appearance, space, requestFeedback, decision, preview, file, surface }) => {
     const res = spaces.presentFromAgent(caller, callKey, {
       id,
       kind,
       title,
       content,
       interactive,
+      appearance,
       space,
       requestFeedback,
       decision,
@@ -352,8 +353,8 @@ const messaging = new Messaging(driver, {
   },
   listArtifacts: (space) => spaces.listSpaceArtifacts(space),
   readArtifact: (artifactId, opts) => spaces.readArtifactById(artifactId, opts),
-  patchArtifact: (caller, callKey, { id, edits, title, interactive, space }) => {
-    const res = spaces.patchFromAgent(caller, callKey, { id, edits, title, interactive, space });
+  patchArtifact: (caller, callKey, { id, edits, title, interactive, appearance, space }) => {
+    const res = spaces.patchFromAgent(caller, callKey, { id, edits, title, interactive, appearance, space });
     if (!res.replayed) {
       for (const sid of res.spaceIds) {
         scheduleSpaceBroadcast(sid, { artifactId: res.id, sessionId: caller, kind: res.kind, fromAgent: true });
@@ -2067,12 +2068,21 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       if (sessionId && (!SESSION_ID.test(sessionId) || !driver.has(sessionId))) {
         throw new DriveError(404, 'Session not found');
       }
+      const appearance =
+        body.appearance === undefined
+          ? undefined
+          : body.appearance === 'system' || body.appearance === 'custom'
+            ? body.appearance
+            : (() => {
+                throw new DriveError(400, 'appearance must be "system" or "custom".');
+              })();
       const created = spaces.createArtifact(spaceId, {
         kind: body.kind,
         title: typeof body.title === 'string' ? body.title : '',
         sessionId,
         content: typeof body.content === 'string' ? body.content : undefined,
         interactive: body.interactive === true ? true : undefined,
+        appearance,
         decision: body.decision,
         surface: body.surface,
         preview: body.preview,
@@ -2113,7 +2123,14 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       if (!SAFE_ID.test(artifactId)) throw new DriveError(404, 'Not found');
       const targetRev = typeof body.revision === 'number' && Number.isInteger(body.revision) ? body.revision : 0;
       if (targetRev < 1) throw new DriveError(400, 'Provide a valid positive revision number');
-      const { artifact, spaceIds } = spaces.restoreArtifactRevision(spaceId, artifactId, targetRev);
+      const expectedRevision =
+        body.expectedRevision === undefined
+          ? undefined
+          : typeof body.expectedRevision === 'number' && Number.isInteger(body.expectedRevision) && body.expectedRevision >= 1
+            ? body.expectedRevision
+            : -1;
+      if (expectedRevision === -1) throw new DriveError(400, 'expectedRevision must be a positive integer');
+      const { artifact, spaceIds } = spaces.restoreArtifactRevision(spaceId, artifactId, targetRev, expectedRevision);
       for (const sid of spaceIds) scheduleSpaceBroadcast(sid, { artifactId: artifact.id, kind: artifact.kind });
       return json(res, { artifact });
     }

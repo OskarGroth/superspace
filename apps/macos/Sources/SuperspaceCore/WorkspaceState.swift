@@ -565,8 +565,22 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
     public let sessionId: String?
     public let updatedAt: Double
     public let surfacePayload: NativeSurfacePayload?
+    public let interactive: Bool
+    public let appearance: String? // "system" | "custom"
+    public let revision: Int
 
-    public init(id: String, kind: String, title: String, content: String, sessionId: String?, updatedAt: Double, surfacePayload: NativeSurfacePayload?) {
+    public init(
+        id: String,
+        kind: String,
+        title: String,
+        content: String,
+        sessionId: String?,
+        updatedAt: Double,
+        surfacePayload: NativeSurfacePayload?,
+        interactive: Bool = false,
+        appearance: String? = nil,
+        revision: Int = 1
+    ) {
         self.id = id
         self.kind = kind
         self.title = title
@@ -574,6 +588,9 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         self.sessionId = sessionId
         self.updatedAt = updatedAt
         self.surfacePayload = surfacePayload
+        self.interactive = interactive
+        self.appearance = appearance
+        self.revision = revision
     }
 }
 

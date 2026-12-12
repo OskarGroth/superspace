@@ -120,11 +120,13 @@ describe('Interactive sandboxed artifacts & Mermaid blocks', () => {
       token,
     );
 
-    // Strict CSP placed FIRST in <head>, before any untrusted bytes.
+    // Strict CSP placed FIRST in <head>, before any untrusted bytes (full <!doctype html> defaults to custom canvas).
     const cspIdx = doc.indexOf(INTERACTIVE_SANDBOX_CSP);
-    const rootIdx = doc.indexOf('<div id="sp-root"');
+    const rootIdx = doc.indexOf('<body');
     expect(cspIdx).toBeGreaterThan(0);
     expect(cspIdx).toBeLessThan(rootIdx);
+    const sysDoc = buildInteractiveDocument('<div>Fragment</div>', { '--accent': '#0071e3' }, 'dark', token);
+    expect(sysDoc).toContain('<div id="sp-root"');
 
     // Host vars, chart palette, and bootstrap message/ResizeObserver wiring present.
     expect(doc).toContain('--accent: #0071e3;');

@@ -1001,7 +1001,7 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
 
     // MARK: - Content & Fail-Closed Navigation
 
-    func loadHTML(_ html: String, contentKey: String) {
+    func loadHTML(_ html: String, contentKey: String, interactive: Bool = false) {
         stateLock.lock()
         guard _isRunning else {
             stateLock.unlock()
@@ -1019,7 +1019,58 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         advanceNavEpochLocked(to: targetNavEpoch, clearTexture: hadPriorContent)
         stateLock.unlock()
 
-        guard let data = Self.encodeCommand(["type": "loadHTML", "html": html, "navEpoch": targetNavEpoch]) else { return }
+        guard let data = Self.encodeCommand([
+            "type": "loadHTML",
+            "html": html,
+            "interactive": interactive,
+            "navEpoch": targetNavEpoch,
+        ]) else { return }
+        lifecycleQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let run = (self._currentEpoch == targetEpoch && self._isRunning && self._navEpoch == targetNavEpoch) ? self._activeRun : nil
+            self.stateLock.unlock()
+            run?.enqueueCommand(data, coalesceKey: .none, isCritical: true)
+        }
+    }
+
+    /// Loads an agent/Space visual artifact through the shared `visual-sandbox.mjs` renderer in `osr-helper`,
+    /// enforcing `script-src 'none'` by default (`interactive == false`) and `@layer superspace-kit` vs custom canvas parity.
+    func loadVisual(
+        rawHtml: String,
+        interactive: Bool,
+        appearance: String?,
+        lightMode: Bool,
+        contentKey: String
+    ) {
+        stateLock.lock()
+        guard _isRunning else {
+            stateLock.unlock()
+            return
+        }
+        if _lastContentKey == contentKey {
+            stateLock.unlock()
+            return
+        }
+        let hadPriorContent = !_lastContentKey.isEmpty
+        _lastContentKey = contentKey
+        let targetEpoch = _currentEpoch
+        _navEpoch &+= 1
+        let targetNavEpoch = _navEpoch
+        advanceNavEpochLocked(to: targetNavEpoch, clearTexture: hadPriorContent)
+        stateLock.unlock()
+
+        var payload: [String: Any] = [
+            "type": "loadVisual",
+            "rawHtml": rawHtml,
+            "interactive": interactive,
+            "scheme": lightMode ? "light" : "dark",
+            "navEpoch": targetNavEpoch,
+        ]
+        if let app = appearance, app == "system" || app == "custom" {
+            payload["appearance"] = app
+        }
+        guard let data = Self.encodeCommand(payload) else { return }
         lifecycleQueue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
@@ -1542,7 +1593,7 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
 
         if isDefaultLoaded {
             let html = Self.makeBuiltInInteractiveHTML(animate: Self.shouldAnimateBuiltInFallback, accentIndex: clamped)
-            loadHTML(html, contentKey: "builtin-live-web-stress:\(clamped)")
+            loadHTML(html, contentKey: "builtin-live-web-stress:\(clamped)", interactive: true)
         }
     }
 
@@ -1553,7 +1604,7 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             return _demoAccentIndex
         }()
         let html = Self.makeBuiltInInteractiveHTML(animate: Self.shouldAnimateBuiltInFallback, accentIndex: accent)
-        loadHTML(html, contentKey: "builtin-live-web-stress")
+        loadHTML(html, contentKey: "builtin-live-web-stress", interactive: true)
     }
 
     private func loadDefaultInteractiveArtifactOnLifecycleQueue(expectedEpoch: UInt64) {
@@ -1571,94 +1622,8 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         stateLock.unlock()
 
         let html = Self.makeBuiltInInteractiveHTML(animate: Self.shouldAnimateBuiltInFallback, accentIndex: accent)
-        guard let data = Self.encodeCommand(["type": "loadHTML", "html": html, "navEpoch": targetNavEpoch]) else { return }
+        guard let data = Self.encodeCommand(["type": "loadHTML", "html": html, "interactive": true, "navEpoch": targetNavEpoch]) else { return }
         run?.enqueueCommand(data, coalesceKey: .none, isCritical: true)
-    }
-
-    // MARK: - CSP Fragment Wrapper
-
-    /// Inserts a CSP `<meta>` cleanly into a full HTML document without ever matching tags inside `<!-- ... -->` comments.
-    private static func insertCSPMeta(_ cspMeta: String, intoFullDocument html: String) -> String {
-        var idx = html.startIndex
-        let end = html.endIndex
-        var afterDoctype: String.Index?
-        var afterHtmlOpen: String.Index?
-
-        while idx < end {
-            while idx < end && (html[idx] == " " || html[idx] == "\t" || html[idx] == "\r" || html[idx] == "\n") {
-                idx = html.index(after: idx)
-            }
-            guard idx < end, html[idx] == "<" else { break }
-
-            if html[idx...].hasPrefix("<!--") {
-                if let closeComment = html.range(
-                    of: "-->",
-                    range: html.index(idx, offsetBy: 4, limitedBy: end).map { $0..<end } ?? idx..<end
-                ) {
-                    idx = closeComment.upperBound
-                    continue
-                } else {
-                    break
-                }
-            }
-
-            guard let tagEnd = html[idx..<end].firstIndex(of: ">") else { break }
-            let afterTag = html.index(after: tagEnd)
-            let tagContent = html[html.index(after: idx)..<tagEnd].trimmingCharacters(in: .whitespacesAndNewlines)
-            let lowerTag = tagContent.lowercased()
-
-            if lowerTag.hasPrefix("!doctype") {
-                afterDoctype = afterTag
-                idx = afterTag
-                continue
-            }
-            if lowerTag == "html" || lowerTag.hasPrefix("html ") || lowerTag.hasPrefix("html\t") || lowerTag.hasPrefix("html\n") {
-                afterHtmlOpen = afterTag
-                idx = afterTag
-                continue
-            }
-            if lowerTag == "head" || lowerTag.hasPrefix("head ") || lowerTag.hasPrefix("head\t") || lowerTag.hasPrefix("head\n") {
-                var out = html
-                out.insert(contentsOf: cspMeta, at: afterTag)
-                return out
-            }
-            break
-        }
-
-        let insertPos = afterHtmlOpen ?? afterDoctype ?? html.startIndex
-        var out = html
-        out.insert(contentsOf: cspMeta, at: insertPos)
-        return out
-    }
-
-    /// Wraps a raw agent `superspace-ui` / `visual` HTML fragment in Superspace's quiet obsidian visual shell.
-    static func wrapVisualFragment(title: String, bodyHTML: String, lightMode: Bool) -> String {
-        let cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;\">"
-        let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
-        let trimmed = bodyHTML.trimmingCharacters(in: trimChars)
-        let lower = trimmed.lowercased()
-        if lower.contains("<!doctype") || lower.contains("<html") {
-            return insertCSPMeta(cspMeta, intoFullDocument: trimmed)
-        }
-        let bg = lightMode ? "#f5f7fb" : "#0a0d16"
-        let fg = lightMode ? "#111827" : "#f1f5f9"
-        let muted = lightMode ? "#64748b" : "#94a3b8"
-        let fill = lightMode ? "rgba(15,23,42,0.05)" : "rgba(255,255,255,0.06)"
-        let border = lightMode ? "rgba(15,23,42,0.10)" : "rgba(255,255,255,0.10)"
-        return """
-        <!doctype html>
-        <html><head><meta charset="utf-8">\(cspMeta)<style>
-        :root { --bg:\(bg); --fg:\(fg); --muted:\(muted); --fill:\(fill); --border:\(border); --add-fg:#34d399; }
-        * { box-sizing:border-box; }
-        html,body { margin:0; padding:0; min-height:100vh; background:var(--bg); color:var(--fg); font:-apple-system,BlinkMacSystemFont,'SF Pro Text',sans-serif; -webkit-font-smoothing:antialiased; }
-        .wrap { max-width:860px; margin:0 auto; padding:56px 32px 120px; }
-        h1 { font-size:20px; font-weight:600; letter-spacing:-0.02em; margin:0 0 18px; }
-        table { width:100%; border-collapse:collapse; font-size:13px; }
-        th,td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--border); }
-        th { color:var(--muted); font-weight:500; font-size:11px; text-transform:uppercase; letter-spacing:0.04em; }
-        </style></head>
-        <body><div class="wrap"><h1>\(title.replacingOccurrences(of: "<", with: "&lt;"))</h1>\(trimmed)</div></body></html>
-        """
     }
 
     // MARK: - Lock-Protected Texture Pool & Mach Zero-Copy Receive Loop

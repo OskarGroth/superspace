@@ -12,7 +12,8 @@
 
 import { createEffect, createMemo, createSignal, onSettled, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
-import type { ArtifactIntent } from '../../shared/types.ts';
+import type { ArtifactIntent, VisualAppearance } from '../../shared/types.ts';
+import { detectVisualAppearance } from '../../shared/types.ts';
 import {
   buildInteractiveDocument,
   buildSandboxedDocument,
@@ -76,6 +77,7 @@ export interface SandboxFrameProps {
   title?: string;
   height?: number;
   interactive?: boolean;
+  appearance?: VisualAppearance;
   mermaid?: string;
   fillPane?: boolean;
   /** Optional host callback invoked ONLY after Oskar explicitly confirms an emitted intent. */
@@ -145,6 +147,9 @@ export function SandboxFrame(props: SandboxFrameProps) {
 
   const isMermaid = createMemo(() => props.mermaid !== undefined);
   const isInteractive = createMemo(() => Boolean(props.interactive) && !isMermaid());
+  const resolvedAppearance = createMemo<VisualAppearance>(() =>
+    isMermaid() ? 'system' : (props.appearance ?? detectVisualAppearance(props.html)),
+  );
 
   const sendLabel = createMemo(() => {
     if (!props.onIntent) return 'Open a thread to send';
@@ -297,19 +302,20 @@ export function SandboxFrame(props: SandboxFrameProps) {
       [
         isInteractive(),
         isMermaid(),
+        resolvedAppearance(),
         props.html,
         props.mermaid,
         showSource(),
-        isInteractive() ? 0 : themeRev(),
+        isInteractive() || resolvedAppearance() === 'custom' ? 0 : themeRev(),
       ] as const,
-    ([interactive, mermaidMode, html, mermaidCode, source]) => {
+    ([interactive, mermaidMode, appearance, html, mermaidCode, source]) => {
       if (source || !frameEl) return;
       const { vars, scheme } = readTheme();
       try {
         if (mermaidMode) {
           const rendered = renderMermaidSvg(mermaidCode ?? '');
           if (rendered.svg) {
-            frameEl.srcdoc = buildSandboxedDocument(rendered.svg, vars, scheme);
+            frameEl.srcdoc = buildSandboxedDocument(rendered.svg, vars, scheme, 'system');
           } else {
             const note = escapeHtmlText(rendered.error ?? 'Unsupported Mermaid syntax.');
             const code = escapeHtmlText(mermaidCode ?? '');
@@ -318,19 +324,21 @@ export function SandboxFrame(props: SandboxFrameProps) {
                 `<pre style="margin:0;padding:10px 12px;border-radius:8px;background:var(--fill);overflow:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace">${code}</pre>`,
               vars,
               scheme,
+              'system',
             );
           }
         } else if (interactive) {
           setAutoHeight(undefined);
-          frameEl.srcdoc = buildInteractiveDocument(html, vars, scheme, instanceToken);
+          frameEl.srcdoc = buildInteractiveDocument(html, vars, scheme, instanceToken, appearance);
         } else {
-          frameEl.srcdoc = buildSandboxedDocument(html, vars, scheme);
+          frameEl.srcdoc = buildSandboxedDocument(html, vars, scheme, appearance);
         }
       } catch {
         frameEl.srcdoc = buildSandboxedDocument(
           '<p style="opacity:.65">Visual could not be rendered safely.</p>',
           vars,
           scheme,
+          'system',
         );
       }
     },

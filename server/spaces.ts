@@ -12,6 +12,8 @@ import {
   EDGE_RELATIONS,
   SURFACE_STEP_STATUSES,
   SURFACE_TONES,
+  VISUAL_APPEARANCES,
+  detectVisualAppearance,
   type Artifact,
   type ArtifactKind,
   type ArtifactReviewState,
@@ -32,6 +34,7 @@ import {
   type SurfaceStepItem,
   type SurfaceStepStatus,
   type SurfaceTone,
+  type VisualAppearance,
 } from '../shared/types.ts';
 import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
@@ -731,6 +734,7 @@ export class Spaces {
       sessionId?: string;
       content?: string;
       interactive?: boolean;
+      appearance?: VisualAppearance;
       decision?: unknown;
       surface?: unknown;
       preview?: unknown;
@@ -751,6 +755,17 @@ export class Spaces {
     const title = (opts.title || 'Untitled').replace(/\s+/g, ' ').trim().slice(0, 160);
     let content = typeof opts.content === 'string' ? opts.content : undefined;
     const interactive = opts.kind === 'visual' && opts.interactive === true;
+    let appearance: VisualAppearance | null = null;
+    if (opts.kind === 'visual') {
+      if (opts.appearance !== undefined) {
+        if (!(VISUAL_APPEARANCES as readonly string[]).includes(opts.appearance)) {
+          throw new DriveError(400, 'appearance must be "system" or "custom".');
+        }
+        appearance = opts.appearance;
+      } else {
+        appearance = detectVisualAppearance(content);
+      }
+    }
     let requestFeedback = opts.requestFeedback === true;
     let reviewState: ArtifactReviewState | undefined =
       opts.reviewState && ARTIFACT_REVIEW_STATES.includes(opts.reviewState) ? opts.reviewState : undefined;
@@ -848,11 +863,11 @@ export class Spaces {
     try {
       this.db.sql
         .prepare(
-          `INSERT INTO artifacts (id, kind, title, session_id, content, interactive, review_state, request_feedback, review_note, revision, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET title = excluded.title, content = COALESCE(excluded.content, artifacts.content), interactive = CASE WHEN excluded.interactive != 0 THEN excluded.interactive ELSE artifacts.interactive END, review_state = COALESCE(excluded.review_state, artifacts.review_state), request_feedback = CASE WHEN excluded.request_feedback != 0 THEN excluded.request_feedback ELSE artifacts.request_feedback END, review_note = COALESCE(excluded.review_note, artifacts.review_note), revision = artifacts.revision + 1, updated_at = excluded.updated_at`,
+          `INSERT INTO artifacts (id, kind, title, session_id, content, interactive, appearance, review_state, request_feedback, review_note, revision, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET title = excluded.title, content = COALESCE(excluded.content, artifacts.content), interactive = CASE WHEN excluded.interactive != 0 THEN excluded.interactive ELSE artifacts.interactive END, appearance = COALESCE(excluded.appearance, artifacts.appearance), review_state = COALESCE(excluded.review_state, artifacts.review_state), request_feedback = CASE WHEN excluded.request_feedback != 0 THEN excluded.request_feedback ELSE artifacts.request_feedback END, review_note = COALESCE(excluded.review_note, artifacts.review_note), revision = artifacts.revision + 1, updated_at = excluded.updated_at`,
         )
-        .run(artId, opts.kind, title, opts.sessionId ?? null, content ?? null, interactive ? 1 : 0, reviewState ?? null, requestFeedback ? 1 : 0, reviewNote ?? null, now, now);
+        .run(artId, opts.kind, title, opts.sessionId ?? null, content ?? null, interactive ? 1 : 0, appearance, reviewState ?? null, requestFeedback ? 1 : 0, reviewNote ?? null, now, now);
       this.db.sql.prepare('DELETE FROM space_dismissed WHERE space_id = ? AND artifact_id = ?').run(space.id, artId);
       this.db.sql
         .prepare(
@@ -894,6 +909,7 @@ export class Spaces {
       title: string;
       content?: string;
       interactive?: boolean;
+      appearance?: VisualAppearance;
       space?: string;
       requestFeedback?: boolean;
       decision?: unknown;
@@ -927,6 +943,7 @@ export class Spaces {
 
     let serializedContent: string;
     let interactive = false;
+    let appearance: VisualAppearance | null = null;
     let requestFeedback = false;
     let reviewState: ArtifactReviewState | null = null;
     let boundSessionId: string | null = null;
@@ -959,6 +976,14 @@ export class Spaces {
     } else {
       serializedContent = typeof opts.content === 'string' ? opts.content : '';
       interactive = opts.interactive === true;
+      if (opts.appearance !== undefined) {
+        if (!(VISUAL_APPEARANCES as readonly string[]).includes(opts.appearance)) {
+          throw new DriveError(400, 'appearance must be "system" or "custom".');
+        }
+        appearance = opts.appearance;
+      } else {
+        appearance = detectVisualAppearance(serializedContent);
+      }
     }
 
     const bytes = assertArtifactBytes(serializedContent);
@@ -1016,6 +1041,12 @@ export class Spaces {
               ? opts.interactive === true
               : Boolean(existing.interactive)
             : false;
+        const nextAppearance: VisualAppearance | null =
+          opts.kind === 'visual'
+            ? opts.appearance !== undefined
+              ? opts.appearance
+              : existing.appearance ?? detectVisualAppearance(serializedContent)
+            : null;
         const nextRevision = existing.revision + 1;
         this.snapshotRevision(existing, caller, now);
         const contentChanged = serializedContent !== existing.content;
@@ -1030,13 +1061,13 @@ export class Spaces {
           const resetState: ArtifactReviewState = nextReqFeedback ? 'review' : 'draft';
           this.db.sql
             .prepare(
-              'UPDATE artifacts SET title = ?, content = ?, interactive = ?, review_state = ?, request_feedback = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
+              'UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, review_state = ?, request_feedback = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
             )
-            .run(title, serializedContent, nextInteractive ? 1 : 0, resetState, nextReqFeedback ? 1 : 0, now, existing.id);
+            .run(title, serializedContent, nextInteractive ? 1 : 0, nextAppearance, resetState, nextReqFeedback ? 1 : 0, now, existing.id);
         } else {
           this.db.sql
-            .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-            .run(title, serializedContent, nextInteractive ? 1 : 0, now, existing.id);
+            .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+            .run(title, serializedContent, nextInteractive ? 1 : 0, nextAppearance, now, existing.id);
         }
 
         const existingPlacements = this.readPlacements(space.id);
@@ -1093,9 +1124,9 @@ export class Spaces {
 
       this.db.sql
         .prepare(
-          'INSERT INTO artifacts (id, kind, title, session_id, content, interactive, review_state, request_feedback, review_note, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+          'INSERT INTO artifacts (id, kind, title, session_id, content, interactive, appearance, review_state, request_feedback, review_note, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)',
         )
-        .run(artId, opts.kind, title, boundSessionId, serializedContent, interactive ? 1 : 0, reviewState, requestFeedback ? 1 : 0, now, now);
+        .run(artId, opts.kind, title, boundSessionId, serializedContent, interactive ? 1 : 0, appearance, reviewState, requestFeedback ? 1 : 0, now, now);
       this.db.sql
         .prepare(
           'INSERT INTO placements (id, space_id, artifact_id, x, y, w, h, z, pinned, collapsed, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)',
@@ -1281,7 +1312,7 @@ export class Spaces {
     if (existing.kind !== 'visual' && existing.kind !== 'document' && existing.kind !== 'surface') return;
     this.db.sql
       .prepare(
-        'INSERT OR IGNORE INTO artifact_revisions (artifact_id, revision, title, content, interactive, edited_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        'INSERT OR IGNORE INTO artifact_revisions (artifact_id, revision, title, content, interactive, appearance, edited_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
         existing.id,
@@ -1289,6 +1320,7 @@ export class Spaces {
         existing.title,
         existing.content ?? null,
         existing.interactive ? 1 : 0,
+        existing.appearance ?? null,
         editedBy ?? null,
         existing.updatedAt || at,
       );
@@ -1310,6 +1342,7 @@ export class Spaces {
     title: string;
     revision: number;
     interactive?: boolean;
+    appearance?: VisualAppearance;
     sessionId?: string;
     bytes: number;
     updatedAt: number;
@@ -1326,6 +1359,7 @@ export class Spaces {
         title: a.title,
         revision: a.revision,
         ...(a.interactive ? { interactive: true } : {}),
+        ...(a.appearance ? { appearance: a.appearance } : {}),
         ...(a.sessionId ? { sessionId: a.sessionId } : {}),
         bytes: Buffer.byteLength(a.content ?? '', 'utf8'),
         updatedAt: a.updatedAt,
@@ -1342,6 +1376,7 @@ export class Spaces {
     title: string;
     revision: number;
     interactive?: boolean;
+    appearance?: VisualAppearance;
     sessionId?: string;
     content: string;
     truncated: boolean;
@@ -1365,6 +1400,7 @@ export class Spaces {
       title: existing.title,
       revision: existing.revision,
       ...(existing.interactive ? { interactive: true } : {}),
+      ...(existing.appearance ? { appearance: existing.appearance } : {}),
       ...(existing.sessionId ? { sessionId: existing.sessionId } : {}),
       content: truncated ? full.slice(0, cap) : full,
       truncated,
@@ -1386,6 +1422,7 @@ export class Spaces {
       edits: Array<{ old: string; new: string; replaceAll?: boolean }>;
       title?: string;
       interactive?: boolean;
+      appearance?: VisualAppearance;
       space?: string;
     },
   ): { id: string; title: string; kind: ArtifactKind; spaceIds: string[]; revision: number; applied: number; replayed: boolean } {
@@ -1478,6 +1515,17 @@ export class Spaces {
             ? opts.interactive === true
             : Boolean(existing.interactive)
           : false;
+      let nextAppearance: VisualAppearance | null = null;
+      if (existing.kind === 'visual') {
+        if (opts.appearance !== undefined) {
+          if (!(VISUAL_APPEARANCES as readonly string[]).includes(opts.appearance)) {
+            throw new DriveError(400, 'appearance must be "system" or "custom".');
+          }
+          nextAppearance = opts.appearance;
+        } else {
+          nextAppearance = existing.appearance ?? detectVisualAppearance(nextContent);
+        }
+      }
 
       this.snapshotRevision(existing, caller, now);
 
@@ -1490,13 +1538,13 @@ export class Spaces {
         const resetState: ArtifactReviewState = existing.requestFeedback ? 'review' : 'draft';
         this.db.sql
           .prepare(
-            'UPDATE artifacts SET title = ?, content = ?, interactive = ?, review_state = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
+            'UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, review_state = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
           )
-          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, resetState, now, existing.id);
+          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, nextAppearance, resetState, now, existing.id);
       } else {
         this.db.sql
-          .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, now, existing.id);
+          .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, nextAppearance, now, existing.id);
       }
 
       const spaceRows = this.db.sql
@@ -1550,25 +1598,35 @@ export class Spaces {
     spaceId: string,
     artifactId: string,
     targetRevision: number,
+    expectedRevision?: number,
   ): { artifact: Artifact; spaceIds: string[] } {
     const space = this.needSpace(spaceId);
     const member = this.db.sql
       .prepare('SELECT 1 FROM placements WHERE space_id = ? AND artifact_id = ?')
       .get(space.id, artifactId);
     if (!member) throw new DriveError(404, 'Artifact not found in this space');
-    const existing = this.readArtifacts([artifactId])[0];
-    if (!existing) throw new DriveError(404, 'Artifact not found');
-    const snap = this.db.sql
-      .prepare('SELECT title, content, interactive FROM artifact_revisions WHERE artifact_id = ? AND revision = ?')
-      .get(artifactId, targetRevision) as { title: string; content: string | null; interactive: number } | undefined;
-    if (!snap) throw new DriveError(404, `Revision ${targetRevision} not found for artifact "${artifactId}".`);
     const now = Date.now();
     this.db.sql.exec('BEGIN IMMEDIATE');
     try {
+      const existing = this.readArtifacts([artifactId])[0];
+      if (!existing) throw new DriveError(404, 'Artifact not found');
+      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+        throw new DriveError(409, `Artifact "${artifactId}" moved to revision ${existing.revision}; reload before restoring.`);
+      }
+      const snap = this.db.sql
+        .prepare('SELECT title, content, interactive, appearance FROM artifact_revisions WHERE artifact_id = ? AND revision = ?')
+        .get(artifactId, targetRevision) as { title: string; content: string | null; interactive: number; appearance: string | null } | undefined;
+      if (!snap) throw new DriveError(404, `Revision ${targetRevision} not found for artifact "${artifactId}".`);
+      const restoredAppearance =
+        existing.kind === 'visual'
+          ? snap.appearance === 'system' || snap.appearance === 'custom'
+            ? snap.appearance
+            : detectVisualAppearance(snap.content ?? undefined)
+          : null;
       this.snapshotRevision(existing, 'restore', now);
       this.db.sql
-        .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-        .run(snap.title, snap.content, snap.interactive, now, artifactId);
+        .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+        .run(snap.title, snap.content, snap.interactive, restoredAppearance, now, artifactId);
       this.db.sql.exec('COMMIT');
     } catch (err) {
       this.db.sql.exec('ROLLBACK');
@@ -1809,7 +1867,7 @@ export class Spaces {
     const placeholders = ids.map(() => '?').join(',');
     const rows = this.db.sql
       .prepare(
-        `SELECT id, kind, title, session_id, content, interactive, review_state, request_feedback, review_note, review_client_id, review_delivered, revision, created_at, updated_at FROM artifacts WHERE id IN (${placeholders})`,
+        `SELECT id, kind, title, session_id, content, interactive, appearance, review_state, request_feedback, review_note, review_client_id, review_delivered, revision, created_at, updated_at FROM artifacts WHERE id IN (${placeholders})`,
       )
       .all(...ids) as {
       id: string;
@@ -1818,6 +1876,7 @@ export class Spaces {
       session_id: string | null;
       content: string | null;
       interactive: number | null;
+      appearance: string | null;
       review_state: string | null;
       request_feedback: number | null;
       review_note: string | null;
@@ -1838,6 +1897,12 @@ export class Spaces {
           r.review_delivered === 0 &&
           (reviewState === 'approved' || reviewState === 'changes_requested'),
       );
+      const appearance: VisualAppearance | undefined =
+        r.kind === 'visual'
+          ? r.appearance === 'system' || r.appearance === 'custom'
+            ? r.appearance
+            : detectVisualAppearance(r.content ?? undefined)
+          : undefined;
       return {
         id: r.id,
         kind: r.kind,
@@ -1845,6 +1910,7 @@ export class Spaces {
         ...(r.session_id ? { sessionId: r.session_id } : {}),
         ...(r.content !== null ? { content: r.content } : {}),
         ...(r.interactive ? { interactive: true } : {}),
+        ...(appearance ? { appearance } : {}),
         ...(reviewState ? { reviewState } : {}),
         ...(r.request_feedback ? { requestFeedback: true } : {}),
         ...(r.review_note !== null ? { reviewNote: r.review_note } : {}),
