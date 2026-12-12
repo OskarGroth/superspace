@@ -485,7 +485,7 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
   const queue: QueuedTurn[] = [];
 
   const appendItem = (item: Record<string, unknown>) => {
-    const safeItem = scrubMsgToken(redactStructuredSecrets(item)) as Record<string, unknown>;
+    const safeItem = scrubMsgToken(redactStructuredSecrets(item, { scrubJsonStrings: true })) as Record<string, unknown>;
     const lineData = JSON.stringify({ t: Date.now(), item: safeItem }) + '\n';
     let persisted = false;
     for (let attempt = 0; attempt < 2 && !persisted; attempt++) {

@@ -109,13 +109,16 @@ public enum ChatView {
         }
         headerRightX -= (modeW + 8)
 
-        // Subtle monochrome active model/backend label left of Permission Mode pill (zero boxed pill!)
+        // Subtle monochrome active model/backend (+ connected MCP count) left of Permission Mode pill (zero boxed pill!)
         if let activeSess = state.activeSession {
-            let modelTag: String
+            var modelTag: String
             if let lm = state.liveModel, !lm.isEmpty {
                 modelTag = "\(activeSess.backendBadge) · \(lm)"
             } else {
                 modelTag = activeSess.backendBadge
+            }
+            if !state.liveMcpServers.isEmpty {
+                modelTag += " · \(state.liveMcpServers.count) MCP"
             }
             let modelMaxW = CGFloat(max(40, min(160, (headerRightX - (cx + 150)))))
             if modelMaxW > 46 {
@@ -383,6 +386,7 @@ public enum ChatView {
             toolDiffHunksById: state.toolDiffHunksById,
             liveActiveTools: state.liveActiveTools,
             toolAgentIdsById: state.toolAgentIdsById,
+            toolChildSessionIdsById: state.toolChildSessionIdsById,
             sessionsById: Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) })
         )
         let resolvedVisible = virtualizer.resolveVisibleBlocks(
@@ -1019,15 +1023,18 @@ public enum ChatView {
                             role: role, sizePt: sz, color: col,
                             opacity: rAlpha * (isHeader ? 0.96 : 0.92), clipPx: threadClipPx
                         )
+                        if rAlpha > 0.4 && !fitted.isEmpty && rowY + rowH >= threadTop && rowY <= threadBottom {
+                            selection.registerLine(
+                                surface: "chat",
+                                blockId: "\(blk.id)-r\(lineOrd)-c\(cIdx)",
+                                lineOrdinal: 0,
+                                text: fitted,
+                                rectPt: CGRect(x: CGFloat(drawX), y: CGFloat(rowY + 4), width: CGFloat(max(12, textW)), height: 16),
+                                role: role,
+                                sizePt: sz
+                            )
+                        }
                         colX += colW
-                    }
-                    if rAlpha > 0.4 && rowY + rowH >= threadTop && rowY <= threadBottom {
-                        let rowPlain = cells.joined(separator: "  ")
-                        selection.registerLine(
-                            surface: "chat", blockId: blk.id, lineOrdinal: lineOrd, text: rowPlain,
-                            rectPt: CGRect(x: CGFloat(tableX + 8), y: CGFloat(rowY + 4), width: CGFloat(max(24, tableW - 16)), height: 16),
-                            role: role, sizePt: sz
-                        )
                     }
                 }
 

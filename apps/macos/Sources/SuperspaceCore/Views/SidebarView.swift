@@ -32,8 +32,9 @@ public struct SidebarSessionRow: Equatable, Sendable {
 /// Stateless frameless open-canvas Lineage Sidebar view (`Sessions`, `+ New`, and `Artifacts`).
 public enum SidebarView {
     /// Builds deterministic lineage-ordered session rows:
-    /// - Pins root sessions that need attention (or have a child needing attention) at the top
-    /// - Nests direct `parent` / `reviewOf` children indented cleanly beneath their parent
+    /// - Recursively traverses grandchildren and deeper worker trees (with cycle protection)
+    /// - Aggregates `needsAttention` and `runningChildCount` upward across the entire subtree
+    /// - Pins root sessions that need attention (or have any descendant needing attention) at the top
     public static func orderedLineageRows(from sessions: [SessionItem]) -> [SidebarSessionRow] {
         guard !sessions.isEmpty else { return [] }
         let byId = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
@@ -48,41 +49,79 @@ public enum SidebarView {
             }
         }
 
-        // Partition roots: Needs-You threads (or parents with a Needs-You child) pinned at top, preserving recency order within each group.
-        var urgentRoots: [SessionItem] = []
-        var normalRoots: [SessionItem] = []
+        // Guard against any cyclic parent references by promoting unvisited cycle nodes to roots.
+        var reachable = Set<String>()
+        func markReachable(_ id: String) {
+            guard reachable.insert(id).inserted else { return }
+            for child in childrenByParent[id] ?? [] {
+                markReachable(child.id)
+            }
+        }
+        for r in roots { markReachable(r.id) }
+        for s in sessions where !reachable.contains(s.id) {
+            roots.append(s)
+            markReachable(s.id)
+        }
+
+        func subtreeStats(_ id: String, seen: inout Set<String>) -> (anyAttention: Bool, runningDescendants: Int) {
+            guard seen.insert(id).inserted else { return (false, 0) }
+            let node = byId[id]
+            var anyAttn = node?.needsAttention ?? false
+            var running = 0
+            for child in childrenByParent[id] ?? [] {
+                if child.status == "working" { running += 1 }
+                let sub = subtreeStats(child.id, seen: &seen)
+                if sub.anyAttention { anyAttn = true }
+                running += sub.runningDescendants
+            }
+            return (anyAttn, running)
+        }
+
+        var urgentRoots: [(SessionItem, Int)] = []
+        var normalRoots: [(SessionItem, Int)] = []
         for root in roots {
-            let kids = childrenByParent[root.id] ?? []
-            if root.needsAttention || kids.contains(where: \.needsAttention) {
-                urgentRoots.append(root)
+            var seen = Set<String>()
+            let stats = subtreeStats(root.id, seen: &seen)
+            if stats.anyAttention {
+                urgentRoots.append((root, stats.runningDescendants))
             } else {
-                normalRoots.append(root)
+                normalRoots.append((root, stats.runningDescendants))
             }
         }
 
         var rows: [SidebarSessionRow] = []
         rows.reserveCapacity(sessions.count)
-        for root in urgentRoots + normalRoots {
-            let kids = childrenByParent[root.id] ?? []
-            let runningKids = kids.filter { $0.status == "working" }.count
+        var emitted = Set<String>()
+
+        func appendDescendants(of parentId: String, depth: Int) {
+            let kids = childrenByParent[parentId] ?? []
+            for (idx, child) in kids.enumerated() {
+                guard emitted.insert(child.id).inserted else { continue }
+                var seen = Set<String>()
+                let childStats = subtreeStats(child.id, seen: &seen)
+                rows.append(SidebarSessionRow(
+                    session: child,
+                    depth: depth,
+                    runningChildCount: childStats.runningDescendants,
+                    isReview: child.reviewOf != nil,
+                    isLastChild: idx == kids.count - 1 && (childrenByParent[child.id]?.isEmpty != false),
+                    needsAttention: child.needsAttention
+                ))
+                appendDescendants(of: child.id, depth: depth + 1)
+            }
+        }
+
+        for (root, runningCount) in urgentRoots + normalRoots {
+            guard emitted.insert(root.id).inserted else { continue }
             rows.append(SidebarSessionRow(
                 session: root,
                 depth: 0,
-                runningChildCount: runningKids,
+                runningChildCount: runningCount,
                 isReview: root.reviewOf != nil,
                 isLastChild: false,
                 needsAttention: root.needsAttention
             ))
-            for (idx, child) in kids.enumerated() {
-                rows.append(SidebarSessionRow(
-                    session: child,
-                    depth: 1,
-                    runningChildCount: 0,
-                    isReview: child.reviewOf != nil,
-                    isLastChild: idx == kids.count - 1,
-                    needsAttention: child.needsAttention
-                ))
-            }
+            appendDescendants(of: root.id, depth: 1)
         }
         return rows
     }
@@ -186,7 +225,8 @@ public enum SidebarView {
 
             if cursorY + rowH >= listTopY - 8 && cursorY <= sessionsBottomY + 8 {
                 let isActive = session.id == state.activeSession?.id
-                let leftInset: Float = isChild ? 22 : 10
+                let visualDepth = min(row.depth, 2)
+                let leftInset: Float = isChild ? (10 + Float(visualDepth) * 11) : 10
                 let rowRectPt = CGRect(
                     x: CGFloat(leftInset + sideShift),
                     y: CGFloat(cursorY),
@@ -194,11 +234,12 @@ public enum SidebarView {
                     height: CGFloat(rowH)
                 )
 
-                // Whisper 1pt vertical lineage thread hairline for nested child/review sessions (zero boxes)
+                // Whisper 1pt vertical lineage thread hairline for nested child/grandchild sessions (zero boxes)
                 if isChild {
+                    let railX = (10 + Float(visualDepth) * 11 - 6) + sideShift
                     let railH: Float = row.isLastChild ? (rowH * 0.55) : rowStep
                     ctx.addSolidRect(
-                        x: 16 + sideShift, y: cursorY - 2, w: 1.0, h: railH,
+                        x: railX, y: cursorY - 2, w: 1.0, h: railH,
                         radius: 0.5, fill: pal.hairlineColor,
                         opacity: splitChromeAlpha * 0.85, clipPx: listClipPx
                     )
@@ -221,15 +262,15 @@ public enum SidebarView {
                 } else {
                     sDot = pal.textMuted
                 }
-                let dotX = (isChild ? 28 : 20) + sideShift
+                let dotX = (leftInset + (isChild ? 6 : 10)) + sideShift
                 let dotSize: Float = isChild ? 5.5 : 6.5
                 ctx.addSolidRect(
                     x: dotX, y: cursorY + (isChild ? 10.5 : 12), w: dotSize, h: dotSize,
                     radius: dotSize * 0.5, fill: sDot, opacity: splitChromeAlpha, clipPx: listClipPx
                 )
 
-                let textX = (isChild ? 39 : 33) + sideShift
-                let textMaxW = CGFloat(max(40, sW - (isChild ? 52 : 46)))
+                let textX = (dotX + dotSize + 5.5)
+                let textMaxW = CGFloat(max(40, (sW + sideShift) - textX - 12))
                 let titleSize: CGFloat = isChild ? 11.8 : 12.5
                 let titleStr = atlas.truncateSingleLine(
                     text: session.title, role: isActive ? .semibold : .medium, sizePt: titleSize,

@@ -356,6 +356,9 @@ export class GoalEngine {
     }
     this.ticking.add(sessionId);
     try {
+      // Reconcile any abandoned unlaunched cohort reservations BEFORE opening the Goal SQLite transaction
+      // so we never nest BEGIN IMMEDIATE transactions!
+      this.deps.reconcileAbandonedCohorts?.(sessionId);
       const created = this.tx(() => {
         if (cleanClientId) {
           const prev = this.deps.db.sql.prepare('SELECT sig, goal_id FROM goal_requests WHERE client_id = ?').get(cleanClientId) as
@@ -377,8 +380,6 @@ export class GoalEngine {
 
         const id = randomUUID();
         const ts = this.now();
-        // Reconcile any abandoned unlaunched cohort reservations before deciding whether to defer Turn 1.
-        this.deps.reconcileAbandonedCohorts?.(sessionId);
         // Human-initiated Goal creation has explicit resume intent: notice-only mail must not stall Turn 1.
         const deferInitialTurn = this.deps.hasUnsettledWorkers(sessionId, { allowExitedResume: true });
         const dispatchCid = deferInitialTurn ? null : `goal-${id.slice(0, 8)}-1`;
@@ -1223,7 +1224,7 @@ export class GoalEngine {
         if (this.deps.hasUnsettledWorkers(sessionId, { allowExitedResume: allowResumeRow })) return undefined;
 
         const sameDigest = Boolean(fp && row.last_progress_digest && fp === row.last_progress_digest);
-        const nextStagnant = sameDigest ? Number(row.stagnant_turns) + 1 : 0;
+        const nextStagnant = row.pending_dispatch_prompt ? 0 : (sameDigest ? Number(row.stagnant_turns) + 1 : 0);
         if (nextStagnant >= STAGNANT_TURN_LIMIT) {
           this.deps.db.sql
             .prepare(
@@ -1252,6 +1253,7 @@ export class GoalEngine {
           cid,
           expectedRevision: Number(row.revision) + 1,
           allowResume: allowResumeRow,
+          preservedPrompt: row.pending_dispatch_prompt ?? null,
         };
       });
 
@@ -1263,7 +1265,7 @@ export class GoalEngine {
       }
 
       this.deps.onChange?.(sessionId);
-      const prompt = buildGoalContinuationPrompt(reserved.goal);
+      const prompt = reserved.preservedPrompt || buildGoalContinuationPrompt(reserved.goal);
       let preWriteRejected = false;
       try {
         await this.deps.sendToSession(
@@ -1520,10 +1522,11 @@ export class GoalEngine {
           const provenPreWrite = preWriteRejected || (err instanceof DriveError && err.beforeWrite === true);
           const res = this.deps.db.sql
             .prepare(
-              `UPDATE goals SET status = 'needs_human', pause_reason = ?, turns_used = CASE WHEN ? THEN MAX(0, turns_used - 1) ELSE turns_used END, pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'active' AND revision = ? AND pending_dispatch_cid = ?`,
+              `UPDATE goals SET status = 'needs_human', pause_reason = ?, turns_used = CASE WHEN ? THEN MAX(0, turns_used - 1) ELSE turns_used END, pending_dispatch_cid = NULL, pending_dispatch_prompt = CASE WHEN ? THEN pending_dispatch_prompt ELSE NULL END, allow_exited_resume = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'active' AND revision = ? AND pending_dispatch_cid = ?`,
             )
             .run(
               `Could not deliver audit findings: ${msg.slice(0, 240)}`,
+              provenPreWrite ? 1 : 0,
               provenPreWrite ? 1 : 0,
               this.now(),
               outcome.goal.id,

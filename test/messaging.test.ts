@@ -103,8 +103,13 @@ describe('Agent messaging', { timeout: 60_000 }, () => {
     const { driver: d, stateDir } = await host('spawn');
     const parent = await d.start({ cwd: root, prompt: 'hello', title: 'Orchestrator', settings: { permissionMode: 'acceptEdits', effort: 'high' } });
     await idle(d, parent);
-    // An extra field asking for approvals off is not something the tool takes.
+    // An extra field asking for approvals off is explicitly rejected rather than silently stripped.
     await d.send(parent, call('start_session', { brief: 'Fix the login bug', title: 'Login fix', permissionMode: 'bypassPermissions' }));
+    await idle(d, parent);
+    expect(children(d, parent)).toEqual([]);
+    expect(answers(stateDir, parent)[0]).toMatch(/Unexpected argument for start_session: permissionMode/);
+
+    await d.send(parent, call('start_session', { brief: 'Fix the login bug', title: 'Login fix' }));
     const [child] = await until(() => (children(d, parent).length ? children(d, parent) : undefined), 15_000, 'a child');
     const meta = d.meta(child)!;
     expect(meta).toMatchObject({ parent, title: 'Login fix', cwd: root });
@@ -122,7 +127,7 @@ describe('Agent messaging', { timeout: 60_000 }, () => {
     const notice = await until(() => inputs(stateDir, parent).map(unwrap).find((e) => e?.[0].kind === 'notice'), 15_000, 'a notice');
     expect(notice[0]).toMatchObject({ kind: 'notice', from: child, event: 'turn', title: 'Login fix' });
     expect(notice[0].body).toContain('You said: Fix the login bug');
-    expect(answers(stateDir, parent)[0]).toMatch(/^Started “Login fix” \(/);
+    expect(answers(stateDir, parent).some((a) => /^Started “Login fix” \(/.test(a))).toBe(true);
     // And the transcript shows who wrote it.
     const transcript = join(root, 'claude', 'projects', root.replace(/[^A-Za-z0-9]/g, '-'), `${child}.jsonl`);
     const first = readFileSync(transcript, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).flatMap(toEntries).find((e) => e.kind === 'user');
@@ -130,10 +135,10 @@ describe('Agent messaging', { timeout: 60_000 }, () => {
     // The parent can read the child's result in full, and the list says who started whom.
     await idle(d, parent);
     await d.send(parent, [call('read_session', { id: child }), call('list_sessions')].join('\n'));
-    await until(() => answers(stateDir, parent).length === 3, 15_000, 'read and list');
-    expect(answers(stateDir, parent)[1]).toMatch(new RegExp(`^“Login fix” \\(${child}\\) is idle\\.`));
-    expect(answers(stateDir, parent)[1]).toContain('Its latest reply, in full:\n\nHello from the fake Claude. You said: Fix the login bug');
-    expect(answers(stateDir, parent)[2]).toContain(`- ${child} [claude] “Login fix”: idle; in ${root}; you started it`);
+    await until(() => answers(stateDir, parent).length === 4, 15_000, 'read and list');
+    expect(answers(stateDir, parent)[2]).toMatch(new RegExp(`^“Login fix” \\(${child}\\) is idle\\.`));
+    expect(answers(stateDir, parent)[2]).toContain('Its latest reply, in full:\n\nHello from the fake Claude. You said: Fix the login bug');
+    expect(answers(stateDir, parent)[3]).toContain(`- ${child} [claude] “Login fix”: idle; in ${root}; you started it`);
   });
 
   it('gives Claude Code the tools and allows them without asking, through the SDK', async () => {

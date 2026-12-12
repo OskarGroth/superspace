@@ -558,6 +558,7 @@ public final class ChatVirtualizer {
         toolDiffHunksById: [String: [String]] = [:],
         liveActiveTools: [LiveActiveToolModel] = [],
         toolAgentIdsById: [String: String] = [:],
+        toolChildSessionIdsById: [String: String] = [:],
         sessionsById: [String: SessionItem] = [:]
     ) {
         let clampedWidth = max(60, maxWidthPt)
@@ -573,11 +574,12 @@ public final class ChatVirtualizer {
         let effectiveThought: String? = isWorking ? liveThoughtPreview : nil
         let effectiveThoughtExpanded = isWorking && liveThoughtExpanded
         let effectiveActiveTools: [LiveActiveToolModel] = isWorking ? Array(liveActiveTools.prefix(3)) : []
+        let effectiveChildIds = toolChildSessionIdsById.isEmpty ? toolAgentIdsById : toolChildSessionIdsById
         let childWorkerDigest: String = {
-            guard !toolAgentIdsById.isEmpty else { return "" }
-            return toolAgentIdsById.values.sorted().map { sid in
+            guard !effectiveChildIds.isEmpty else { return "" }
+            return effectiveChildIds.values.sorted().map { sid in
                 if let s = sessionsById[sid] {
-                    return "\(sid):\(s.status):\(s.title):\(s.backend)"
+                    return "\(sid):\(s.status):\(s.title):\(s.backend):\(s.parent ?? "")"
                 }
                 return sid
             }.joined(separator: "|")
@@ -591,7 +593,7 @@ public final class ChatVirtualizer {
             toolOutputsById.count == lastToolOutputsCount &&
             toolInputsById.count == lastToolInputsCount &&
             toolDiffHunksById.count == lastToolDiffHunksCount &&
-            toolAgentIdsById == lastToolAgentIdsById &&
+            effectiveChildIds == lastToolAgentIdsById &&
             childWorkerDigest == lastChildWorkerDigest &&
             toolErrorsById == lastToolErrorsById &&
             toolPatchStatsById == lastToolPatchStatsById &&
@@ -701,7 +703,8 @@ public final class ChatVirtualizer {
             from: entries,
             turnCheckpoints: turnCheckpoints,
             isWorking: isWorking,
-            toolAgentIdsById: toolAgentIdsById,
+            sessionId: sessionId,
+            toolChildSessionIdsById: effectiveChildIds,
             sessionsById: sessionsById
         )
 
@@ -803,7 +806,7 @@ public final class ChatVirtualizer {
         lastToolInputsCount = toolInputsById.count
         lastToolDiffHunksById = toolDiffHunksById
         lastToolDiffHunksCount = toolDiffHunksById.count
-        lastToolAgentIdsById = toolAgentIdsById
+        lastToolAgentIdsById = effectiveChildIds
         lastChildWorkerDigest = childWorkerDigest
         lastToolErrorsById = toolErrorsById
         lastToolPatchStatsById = toolPatchStatsById
@@ -837,7 +840,8 @@ public final class ChatVirtualizer {
         from entries: [ChatEntry],
         turnCheckpoints: [TurnCheckpointModel],
         isWorking: Bool,
-        toolAgentIdsById: [String: String] = [:],
+        sessionId: String = "",
+        toolChildSessionIdsById: [String: String] = [:],
         sessionsById: [String: SessionItem] = [:]
     ) -> [VirtualRow] {
         guard !entries.isEmpty else { return [] }
@@ -900,13 +904,20 @@ public final class ChatVirtualizer {
         func resolvedChildWorker(for entry: ChatEntry) -> VirtualRow? {
             guard entry.kind == "tool" else { return nil }
             let rawName = (entry.toolName ?? "").lowercased()
-            let isSpawn = rawName == "start_session" || rawName.hasSuffix("__start_session")
+            let isSpawn = (entry.hostTool == "start_session")
+                || rawName == "start_session"
+                || rawName == "mcp__superspace__start_session"
+                || (rawName == "call_mcp_tool" && entry.toolVerb == "Started" && entry.toolCategory == .subagent)
             guard isSpawn else { return nil }
             let tid = entry.toolUseId ?? entry.id
-            guard let childId = toolAgentIdsById[tid] ?? toolAgentIdsById[entry.id], !childId.isEmpty else {
+            guard let childId = toolChildSessionIdsById[tid] ?? toolChildSessionIdsById[entry.id], !childId.isEmpty else {
                 return nil
             }
             let childSession = sessionsById[childId]
+            // Verify parent-child ownership when session metadata is loaded so unrelated IDs are never linked.
+            if let childSession, !sessionId.isEmpty, let parent = childSession.parent, parent != sessionId {
+                return nil
+            }
             let title = childSession?.title ?? (entry.toolTarget?.isEmpty == false ? entry.toolTarget! : "Child session")
             let badge = childSession?.backendBadge ?? "Agent"
             let status = childSession?.status ?? "idle"
@@ -2724,8 +2735,11 @@ public final class ChatVirtualizer {
 
             case .table(let headers, let alignments, let rows):
                 let colCount = max(1, headers.count)
-                let availW = Float(max(120, maxWidthPt - 8))
-                var naturalWidths = [Float](repeating: 44, count: colCount)
+                let availW = Float(max(80, maxWidthPt - 8))
+                // Reserve equal minimum floor per column FIRST, then distribute remaining space proportionally
+                // to excess natural widths so `sum(colWidths)` NEVER overflows `availW` and clips columns!
+                let minColW = min(40.0, availW / Float(colCount))
+                var naturalWidths = [Float](repeating: minColW, count: colCount)
                 for c in 0..<colCount {
                     let hw = Float(atlas.measureWidth(text: headers[c], role: .semibold, sizePt: 11.5)) + 16
                     if hw > naturalWidths[c] { naturalWidths[c] = hw }
@@ -2736,8 +2750,16 @@ public final class ChatVirtualizer {
                         if cw > naturalWidths[c] { naturalWidths[c] = cw }
                     }
                 }
-                let sumW = max(1, naturalWidths.reduce(0, +))
-                let colWidths: [Float] = naturalWidths.map { max(40, ($0 / sumW) * availW) }
+                let reservedBase = minColW * Float(colCount)
+                let remaining = max(0, availW - reservedBase)
+                let excesses = naturalWidths.map { max(0, $0 - minColW) }
+                let excessSum = excesses.reduce(0, +)
+                let colWidths: [Float]
+                if excessSum > 0.01 {
+                    colWidths = excesses.map { minColW + remaining * ($0 / excessSum) }
+                } else {
+                    colWidths = [Float](repeating: availW / Float(colCount), count: colCount)
+                }
                 let headerH: Float = 26
                 let rowH: Float = 24
                 let h = headerH + Float(rows.count) * rowH + 4

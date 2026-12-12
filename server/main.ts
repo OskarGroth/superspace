@@ -713,6 +713,62 @@ interface TranscriptReader {
   poll(): Promise<ConversationEvent | undefined>;
 }
 
+const START_SESSION_RESULT_RE = /^Started “[^”]*” \(([a-zA-Z0-9_-]{8,64})(?:,\s*[^)]+)?\)/;
+
+function isStartSessionToolUse(e: Extract<Entry, { kind: 'tool-use' }>): boolean {
+  if (e.mcpServer) return false;
+  if (e.hostTool === 'start_session') return true;
+  if (e.name === 'start_session' || e.name === 'mcp__superspace__start_session') return true;
+  if (e.name === 'call_mcp_tool') {
+    const srv = typeof e.input?.ServerName === 'string' ? e.input.ServerName.trim().toLowerCase() : '';
+    const tn = typeof e.input?.ToolName === 'string' ? e.input.ToolName.trim().toLowerCase() : '';
+    if ((!srv || srv === 'superspace') && tn === 'start_session') return true;
+  }
+  return false;
+}
+
+/**
+ * Wraps a TranscriptReader to attach host-verified `childSessionId` onto `start_session` tool-result
+ * entries across Claude, Codex, and Antigravity (checking authoritative `driver.meta(child).parent === parentId`).
+ */
+function withChildSessionEnrichment(parentId: string, inner: TranscriptReader): TranscriptReader {
+  const startToolUseIds = new Set<string>();
+  const enrich = (entries: Entry[]): Entry[] => {
+    for (const e of entries) {
+      if (e.kind === 'tool-use' && isStartSessionToolUse(e)) {
+        startToolUseIds.add(e.toolUseId);
+      }
+    }
+    return entries.map((e) => {
+      if (e.kind !== 'tool-result' || e.isError || e.childSessionId) return e;
+      if (!startToolUseIds.has(e.toolUseId)) return e;
+      const m = START_SESSION_RESULT_RE.exec(e.text.trim());
+      const candidate = m?.[1];
+      if (!candidate) return e;
+      if (driver.meta(candidate)?.parent !== parentId) return e;
+      return { ...e, childSessionId: candidate };
+    });
+  };
+  return {
+    async load() {
+      const page = await inner.load();
+      return { ...page, entries: enrich(page.entries) };
+    },
+    async earlier(cursor: string) {
+      const page = await inner.earlier(cursor);
+      return { ...page, entries: enrich(page.entries) };
+    },
+    async poll() {
+      const ev = await inner.poll();
+      if (!ev) return undefined;
+      if (ev.type === 'reset' || ev.type === 'append') {
+        return { ...ev, entries: enrich(ev.entries) };
+      }
+      return ev;
+    },
+  };
+}
+
 function codexReader(sessionDir: string): TranscriptReader {
   const ct = new CodexTranscript(sessionDir);
   return {
@@ -771,7 +827,8 @@ const liveChanged = (id: string) => {
         const parentId = meta.parent;
         setImmediate(() => {
           const parentPhase = driver.live(parentId)?.phase;
-          const hasExplicitResume = goals.hasPendingExitedResume(parentId);
+          const hasExplicitResume =
+            goals.hasPendingExitedResume(parentId) || goals.activeGoalForSession(parentId)?.status === 'verifying';
           if (
             (parentPhase === 'idle' && messaging.waiting(parentId).length === 0) ||
             ((parentPhase === 'exited' || parentPhase === 'idle') && hasExplicitResume)
@@ -797,7 +854,8 @@ const liveChanged = (id: string) => {
         // turn/cohort notice before GoalEngine checks mailbox & idle readiness.
         setImmediate(() => {
           const parentPhase = driver.live(parentId)?.phase;
-          const hasExplicitResume = goals.hasPendingExitedResume(parentId);
+          const hasExplicitResume =
+            goals.hasPendingExitedResume(parentId) || goals.activeGoalForSession(parentId)?.status === 'verifying';
           if (
             (parentPhase === 'idle' && messaging.waiting(parentId).length === 0) ||
             ((parentPhase === 'exited' || parentPhase === 'idle') && hasExplicitResume)
@@ -857,7 +915,10 @@ async function openStream(id: string, req: IncomingMessage, res: ServerResponse)
   let file = path;
 
   const streamId = randomUUID();
-  let transcript: TranscriptReader = usesItems ? codexReader(driver.sessionDir(id)) : new Transcript(file);
+  let transcript: TranscriptReader = withChildSessionEnrichment(
+    id,
+    usesItems ? codexReader(driver.sessionDir(id)) : new Transcript(file),
+  );
   sseHeaders(res);
   send(res, 'hello', JSON.stringify({ streamId }));
 
@@ -880,7 +941,7 @@ async function openStream(id: string, req: IncomingMessage, res: ServerResponse)
     const now = drivenPath(id);
     if (now && now !== file) {
       file = now;
-      transcript = new Transcript(file);
+      transcript = withChildSessionEnrichment(id, new Transcript(file));
       if (streams.has(streamId)) {
         streams.set(streamId, { sessionId: id, transcript, res });
       }
@@ -2155,6 +2216,9 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (!driver.has(id)) throw new DriveError(404, 'Not found');
     const srcMeta = driver.meta(id);
     if (srcMeta?.reviewOf) throw new DriveError(409, 'Second-opinion sessions are read-only and cannot be forked');
+    if ((srcMeta?.backend ?? 'claude') !== 'claude') {
+      throw new DriveError(400, 'Forking is currently supported for Claude Code sessions only');
+    }
     if (await driver.isBusy(id)) throw new DriveError(409, 'Wait for the current turn and open prompts to finish before copying this session');
     await refreshList();
     const original = (JSON.parse(listJson) as SessionSummary[]).find((s) => s.id === id);
@@ -2174,7 +2238,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const carriedSettings: SessionSettings = { ...(srcMeta?.settings ?? {}), permissionMode: carriedMode };
     // Carried on in another profile, it keeps its name (the menu says which profile); a copy in the same one is "Copy of".
     const title = forkPath || original.title.startsWith('Copy of ') ? original.title : `Copy of ${original.title}`.slice(0, 160);
-    const forkId = await driver.start({ cwd: original.cwd, prompt, forkOf: id, forkPath, profile, title, settings: carriedSettings, by, clientId });
+    const forkId = await driver.start({ backend: 'claude', cwd: original.cwd, prompt, forkOf: id, forkPath, profile, title, settings: carriedSettings, by, clientId });
     return json(res, { id: forkId });
   }
   if (action === 'handoff') {

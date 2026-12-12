@@ -343,15 +343,17 @@ public final class CommandPaletteController {
                     79 - idx
                 ))
             }
-            orchCommands.append((
-                "cmd:fork-session",
-                "Fork Session",
-                "Create a branched copy of “\(active.title)”",
-                nil,
-                .forkActiveSession,
-                "fork branch copy duplicate session",
-                77
-            ))
+            if active.backend == "claude" {
+                orchCommands.append((
+                    "cmd:fork-session",
+                    "Fork Session",
+                    "Create a branched copy of “\(active.title)”",
+                    nil,
+                    .forkActiveSession,
+                    "fork branch copy duplicate session",
+                    77
+                ))
+            }
         }
 
         // 6. Core Workspace Commands

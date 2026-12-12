@@ -2989,5 +2989,52 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(workerBlocks[0].1, "Audit sidebar math")
         XCTAssertEqual(workerBlocks[0].2, "Codex")
         XCTAssertEqual(workerBlocks[0].3, "working")
+
+        // 4. Must-Fix #4: Grandchildren (3-level delegation) are preserved and bubble attention up to root
+        let grandchildWaiting = SessionItem(
+            id: "grand-1", title: "Deep researcher", projectName: "superspace", cwd: "/repo",
+            backend: "claude", status: "waiting", attention: "approval", outcome: nil, glance: nil,
+            lastActivity: 1200, pendingCount: 1, parent: "child-1"
+        )
+        let deepRows = SidebarView.orderedLineageRows(from: [rootIdle, childWorking, grandchildWaiting])
+        XCTAssertEqual(deepRows.map(\.session.id), ["root-1", "child-1", "grand-1"])
+        XCTAssertEqual(deepRows[2].depth, 2)
+        XCTAssertTrue(deepRows[2].needsAttention)
+
+        // 5. Must-Fix #7: Fork Session is only offered for Claude Code sessions (never Codex or Antigravity)
+        state.activeSessionId = childWorking.id // Codex
+        palette.updateQuery("fork", state: state)
+        XCTAssertFalse(palette.results.contains(where: { $0.action == .forkActiveSession }))
+
+        // 6. Must-Fix #8: External MCP provenance takes precedence over familiar tool names (`read_file`, `start_session`)
+        let extRead = SuperspaceClient.summarizeToolUse(name: "read_file", input: ["path": "/tmp/x"], mcpServer: "acme")
+        XCTAssertEqual(extRead.verb, "Used")
+        XCTAssertEqual(extRead.category, .mcp)
+        XCTAssertTrue(extRead.target.hasPrefix("acme · "))
+        let extSpawn = SuperspaceClient.summarizeToolUse(name: "mcp__acme__start_session", input: ["brief": "hi"])
+        XCTAssertEqual(extSpawn.verb, "Used")
+        XCTAssertEqual(extSpawn.category, .mcp)
+        XCTAssertTrue(extSpawn.target.hasPrefix("acme · "))
+
+        // 7. Must-Fix #9: Narrow 4-column Markdown table never overflows available width
+        let wideTableMd = """
+        | Very Long Description Column Header | A | B | C |
+        | :--- | :---: | :---: | ---: |
+        | This is a very long description that should never push columns A B C off screen | 1 | 2 | 3 |
+        """
+        virt.update(
+            entries: [ChatEntry(id: "tbl-1", kind: "assistant", text: wideTableMd, toolName: nil, isError: false)],
+            livePartialText: nil,
+            maxWidthPt: 260,
+            atlas: atlas,
+            sessionId: "tbl-test"
+        )
+        if let tblBlk = virt.blocks.first(where: { if case .table = $0.kind { return true }; return false }),
+           case .table(_, _, _, let colWidths) = tblBlk.kind {
+            let totalW = colWidths.reduce(0, +)
+            XCTAssertLessThanOrEqual(totalW, 252.5, "Table columns must never overflow available viewport width")
+        } else {
+            XCTFail("Expected .table block")
+        }
     }
 }

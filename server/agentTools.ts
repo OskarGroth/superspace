@@ -654,6 +654,7 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .enum(PERMISSION_MODES)
             .optional()
             .describe('Optional permission mode strictly equal to or more restrictive than yours (e.g. "plan" for read-only workers)'),
+          permissionMode: z.unknown().optional().describe('Unsupported; use mode instead'),
         cohortId: z.string().optional().describe('Optional cohort id to group parallel children for a single batched settlement wake'),
         cohortSize: z.number().int().min(1).max(8).optional().describe('Optional expected member count for cohortId'),
         taskId: z.string().optional().describe('Optional Mission Board task id to link this worker to as ownerSession'),

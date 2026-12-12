@@ -937,6 +937,7 @@ public final class WorkspaceController {
             state.toolErrorsById.removeAll()
             state.toolPatchStatsById.removeAll()
             state.toolAgentIdsById.removeAll()
+            state.toolChildSessionIdsById.removeAll()
             state.expandedToolIds.removeAll()
             state.expandedActivityGroupIds.removeAll()
             state.turnCheckpoints.removeAll()

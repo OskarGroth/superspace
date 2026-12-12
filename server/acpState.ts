@@ -204,8 +204,11 @@ export function redactJsonText(s: string, depth = 0): string {
       const ln = rawLine.trim();
       if (!ln) return rawLine;
       const lineStartsStructured = ln.startsWith('{') || ln.startsWith('[');
-      // Only flag genuine dangling JSON key-value or standalone closing delimiters (never plain text like `list[0]`).
-      const lineHasFragment = /"[^"\n]+"\s*:/.test(ln) || ln === '}' || ln === ']' || /^:\s*/.test(ln);
+      // Only flag genuine dangling JSON key-value fragments (never ordinary JS/Swift/C code blocks ending in `}` or `]`).
+      const lineHasFragment =
+        /"[^"\n]+"\s*:/.test(ln) ||
+        /^:\s*/.test(ln) ||
+        (hasJsonKvFragment && (ln === '}' || ln === ']'));
       if (!lineStartsStructured) {
         nonStructuredLines.push(ln);
         let parsedScalar = false;
@@ -437,7 +440,16 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
       const childExcluded = Boolean(inExcludedInput || (!inOutput && jsonDepth === 0 && (k === 'arguments' || k === 'input')));
       const childInOutput = childExcluded
         ? false
-        : Boolean(inOutput || k === 'result' || k === 'contentItems' || k === 'structuredContent' || k === 'error');
+        : Boolean(
+            inOutput ||
+              k === 'result' ||
+              k === 'output' ||
+              k === 'rawOutput' ||
+              k === 'content' ||
+              k === 'contentItems' ||
+              k === 'structuredContent' ||
+              k === 'error',
+          );
       if (typeof v !== 'boolean' && ((k === 'value' && isSecretEnvEntry) || isSecretKeyName(k))) {
         dst[k] = '[redacted]';
         changed = true;
@@ -461,7 +473,7 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
 }
 
 export function acpRedactLog(line: LogLine): string {
-  const safeLine = redactStructuredSecrets(line);
+  const safeLine = redactStructuredSecrets(line, { scrubJsonStrings: true });
   return JSON.stringify(safeLine, (_key, value) => {
     if (typeof value === 'string' && value.startsWith('data:') && value.length > 256) {
       return `data:[omitted ${value.length} chars]`;

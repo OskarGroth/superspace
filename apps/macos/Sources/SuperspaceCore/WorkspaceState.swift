@@ -768,6 +768,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
     public let toolVerb: String?
     public let toolTarget: String?
     public let toolCategory: ToolCategory
+    public let hostTool: String?
 
     public init(
         id: String,
@@ -783,7 +784,8 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
         files: [String] = [],
         toolVerb: String? = nil,
         toolTarget: String? = nil,
-        toolCategory: ToolCategory = .other
+        toolCategory: ToolCategory = .other,
+        hostTool: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -799,6 +801,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
         self.toolVerb = toolVerb
         self.toolTarget = toolTarget
         self.toolCategory = toolCategory
+        self.hostTool = hostTool
     }
 }
 
@@ -1176,6 +1179,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var toolErrorsById: Set<String> = []
     public var toolPatchStatsById: [String: ToolPatchStats] = [:]
     public var toolAgentIdsById: [String: String] = [:]
+    public var toolChildSessionIdsById: [String: String] = [:]
     public var copiedBadgeId: String? = nil
     public var copiedBadgeExpiry: Double = 0
 
@@ -1648,6 +1652,9 @@ public final class WorkspaceState: @unchecked Sendable {
         if voiceRecording { return false }
         if newSessionSheet.isOpen || pairHostSheet.isOpen { return false }
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
+            return false
+        }
+        if copiedBadgeId != nil && elapsedTime < copiedBadgeExpiry {
             return false
         }
         // Keep living animated backdrops (`Contours` / `Aurora`) drifting smoothly in foreground unless explicitly suspended or collapsed to Ambient Sky
@@ -2289,7 +2296,8 @@ public final class WorkspaceState: @unchecked Sendable {
             "o2": "1. [done] Benchmark Claude SDK WAL commit latency\n2. [done] Benchmark Codex App-Server Seatbelt p50/p99\n3. [done] Verify Antigravity ACP host MCP bridge",
             "o5": "Mach port IOSurface bound (BGRA8Unorm zero-copy MTLTexture)\nFrame pacing: 120.0 Hz · GPU pass: 1.42 ms",
         ]
-        toolAgentIdsById = ["o-spawn": "offline-4"]
+        toolAgentIdsById = [:]
+        toolChildSessionIdsById = ["o-spawn": "offline-4"]
         liveModel = (sessionId == "offline-4") ? "gpt-6.3-astra" : (sessionId == "offline-3" ? "gemini-4-neon" : "claude-opus-4-6")
     }
 

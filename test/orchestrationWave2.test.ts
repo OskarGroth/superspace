@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { acpRedactLog, redactStructuredSecrets } from '../server/acpState.ts';
 import { Db } from '../server/db.ts';
 import { DriveError } from '../server/driver.ts';
 import { GoalEngine } from '../server/goals.ts';
@@ -195,9 +196,32 @@ describe('Wave 2: Cross-model agent orchestration reliability & primitives', () 
     const callHandler = (srv.instance as any).server._requestHandlers.get('tools/call');
     const okBackends = await callHandler({ method: 'tools/call', params: { name: 'list_backends', arguments: {} } }, {});
     const okStop = await callHandler({ method: 'tools/call', params: { name: 'stop_session', arguments: { id: 'c1' } } }, {});
+    // Must-Fix #1: Claude MCP SDK must forward `permissionMode` (not strip it) so the host rejects misspelled downgrades!
+    const permStart = await callHandler(
+      { method: 'tools/call', params: { name: 'start_session', arguments: { brief: 'audit', permissionMode: 'plan' } } },
+      {},
+    );
     expect(okBackends.isError).toBeUndefined();
     expect(okStop.isError).toBeUndefined();
-    expect(seenCalls.map((c) => c.tool)).toEqual(['list_backends', 'stop_session']);
+    expect(permStart.isError).toBeUndefined();
+    expect(seenCalls.map((c) => c.tool)).toEqual(['list_backends', 'stop_session', 'start_session']);
+    expect(seenCalls[2]!.args.permissionMode).toBe('plan');
+
+    // Must-Fix #2 + Nice-to-Have #1: ACP log/item redaction scrubs JSON-encoded secrets in `output`/`rawOutput`
+    // while preserving ordinary multiline JavaScript/Swift functions ending in `}`.
+    const redactedLog = acpRedactLog({
+      t: 1,
+      dir: 'out',
+      msg: { method: 'session/update', params: { update: { rawOutput: '{"token":"FAKE-canary-secret"}' } } },
+    });
+    expect(redactedLog).not.toContain('FAKE-canary-secret');
+    expect(redactedLog).toContain('[redacted]');
+    const safeCode = redactStructuredSecrets(
+      { type: 'toolCall', output: 'function greet() {\n  return 42;\n}' },
+      { scrubJsonStrings: true },
+    ) as { output: string };
+    expect(safeCode.output).toContain('function greet()');
+    expect(safeCode.output).not.toContain('malformed structured output');
   });
 
   it('enforces monotone-downgrade permissionMode on start_session (including live downgrade ceiling) and auto-starts ready linked tasks', async () => {
@@ -1275,6 +1299,60 @@ describe('Wave 2: Cross-model agent orchestration reliability & primitives', () 
       fakeNow += 6 * 60_000;
       await expGoals.onSessionIdle(bExp.id);
       expect(expGoals.getGoal(gExp.id)?.status).toBe('exhausted');
+
+      // 8. Must-Fix #5: createGoal with an abandoned cohort reconciles BEFORE opening Goal's SQLite tx (no nested BEGIN IMMEDIATE!).
+      const pAbandGoal = driver.add({
+        id: 'p-aband-goal',
+        cwd: dir,
+        backend: 'claude',
+        live: { phase: 'idle', pending: [] },
+      });
+      missions.sealCohort('coh-aband-goal', pAbandGoal.id, 2);
+      const wAband1 = driver.add({ id: 'w-aband-1', cwd: dir, parent: pAbandGoal.id, live: { phase: 'idle', pending: [] } });
+      missions.registerCohortMember('coh-aband-goal', pAbandGoal.id, wAband1.id);
+      missions.recordCohortChildSettled(wAband1.id, 'Done');
+      expect(missions.hasUnsettledCohortForParent(pAbandGoal.id)).toBe(true);
+      const gAband = await recGoals.createGoal(pAbandGoal.id, 'main', { objective: 'Run cleanly after abandoned cohort', maxTurns: 2 }, 'oskar');
+      expect(gAband.status).toBe('active');
+      expect(gAband.turnsUsed).toBe(1);
+      expect(missions.hasUnsettledCohortForParent(pAbandGoal.id)).toBe(false);
+
+      // 9. Must-Fix #6: Corrective audit findings survive pre-write delivery failure on exited builder and are sent on Resume!
+      const bCorr = driver.add({ id: 'b-corr-exited', cwd: dir, backend: 'claude', live: { phase: 'idle', pending: [] } });
+      const corrPrompts: string[] = [];
+      let failWhenExited = true;
+      const corrGoals = new GoalEngine({
+        db,
+        sendToSession: async (_sid, prompt, _cid, assertBeforeWrite, opts) => {
+          assertBeforeWrite?.();
+          if (failWhenExited && bCorr.live.phase === 'exited' && !opts?.allowResume) {
+            throw new DriveError(409, 'Session has exited', { beforeWrite: true });
+          }
+          corrPrompts.push(prompt);
+        },
+        deliveryState: () => 'unknown',
+        isStopPending: () => false,
+        sessionMeta: (sid) => driver.meta(sid),
+        sessionLive: (sid) => driver.live(sid),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        sessionChecklist: () => undefined,
+        progressFingerprint: async () => `fp-corr-${corrPrompts.length}`,
+        quotaStatus: () => 'ok',
+        launchBlindAudit: async () => ({ auditorSessionId: 'aud-corr-1', backend: 'codex' }),
+      });
+      const gCorr = await corrGoals.createGoal(bCorr.id, 'main', { objective: 'Fix bug', maxTurns: 3, verifyBackend: 'codex' }, 'oskar');
+      corrGoals.handleGoalTool(bCorr.id, { action: 'complete', summary: 'Initial attempt' });
+      await corrGoals.onSessionIdle(bCorr.id);
+      expect(corrGoals.getGoal(gCorr.id)?.status).toBe('verifying');
+      // Builder exits before auditor returns CHANGES_REQUIRED
+      bCorr.live = { ...bCorr.live, phase: 'exited' };
+      await corrGoals.onAuditorTurnEnded('aud-corr-1', 'Fix null dereference in parser.\n\nVERDICT: CHANGES_REQUIRED');
+      expect(corrGoals.getGoal(gCorr.id)?.status).toBe('needs_human');
+      // Explicit Resume delivers the preserved corrective audit findings (NOT a generic continuation)!
+      failWhenExited = false;
+      await corrGoals.resumeGoal(gCorr.id, 'oskar');
+      expect(corrPrompts.some((p) => p.includes('Fix null dereference in parser'))).toBe(true);
     } finally {
       messaging.close();
       db.close();

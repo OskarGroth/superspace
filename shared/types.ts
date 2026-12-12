@@ -598,6 +598,7 @@ export type Entry =
       truncated: boolean;
       patch?: DiffHunk[];
       agentId?: string;
+      childSessionId?: string;
     })
   | (EntryBase & { kind: 'notice'; tone: 'info' | 'error'; text: string })
   /** Something a session shows beyond messages and tool calls, named by its extension; the UI shows it only with a renderer for it (web/src/extensions.ts). */
