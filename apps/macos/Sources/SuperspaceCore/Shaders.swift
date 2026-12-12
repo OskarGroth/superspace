@@ -859,16 +859,25 @@ fragment float4 artifactTextureFragment(
 
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float2 sampleUV = in.localUV;
+    bool outsideContain = false;
+    float edgeFeather = 1.0;
     if (u.texSize.x > 1.0 && u.texSize.y > 1.0) {
         if (u.sceneMode < 4.5) {
             // Live OSR web & macOS app surfaces: exact aspect-preserving contain across any DPR (1x or 2x),
-            // filling 100% edge-to-edge when settled and smoothly centering with clamp_to_edge background
-            // extension during 120Hz pinch transitions (zero 2x zoom-in, zero half-size DPR shrink).
+            // filling 100% edge-to-edge when settled. During 120Hz pinch transitions when aspect ratios differ,
+            // never smear edge pixels with clamp_to_edge — fill outside [0,1] with a clean 4-corner trimmed-mean
+            // background matte so comets/asteroids/cards near the edge never streak horizontally or vertically.
             float fitScale = min(u.rectSize.x / u.texSize.x, u.rectSize.y / u.texSize.y);
             float2 drawnSize = u.texSize * fitScale;
             float2 relPx = pixelPos - u.rectOrigin;
             float2 originOffset = (u.rectSize - drawnSize) * 0.5;
             sampleUV = (relPx - originOffset) / max(drawnSize, float2(1.0));
+            float2 distOutsidePx = max(float2(0.0), max(originOffset - relPx, relPx - (originOffset + drawnSize)));
+            float outPx = max(distOutsidePx.x, distOutsidePx.y);
+            if (outPx > 0.0) {
+                outsideContain = true;
+                edgeFeather = 1.0 - smoothstep(0.0, 2.0, outPx);
+            }
         } else {
             // Inline chat images & thumbnails: aspect-fill inside rounded frame
             float rectAspect = u.rectSize.x / max(u.rectSize.y, 1.0);
@@ -883,6 +892,17 @@ fragment float4 artifactTextureFragment(
         }
     }
     float4 texSample = webTex.sample(s, clamp(sampleUV, float2(0.0), float2(1.0)));
+    if (outsideContain) {
+        // 4-corner trimmed mean (drops brightest + darkest corner outlier, averages middle 2) -> exact page bg, zero edge streaks!
+        float3 c00 = webTex.sample(s, float2(0.006, 0.006)).rgb;
+        float3 c10 = webTex.sample(s, float2(0.994, 0.006)).rgb;
+        float3 c01 = webTex.sample(s, float2(0.006, 0.994)).rgb;
+        float3 c11 = webTex.sample(s, float2(0.994, 0.994)).rgb;
+        float3 cMin = min(min(c00, c10), min(c01, c11));
+        float3 cMax = max(max(c00, c10), max(c01, c11));
+        float3 matteBg = (c00 + c10 + c01 + c11 - cMin - cMax) * 0.5;
+        texSample.rgb = mix(matteBg, texSample.rgb, edgeFeather);
+    }
 
     // Mode 5+: Inline chat image & attachment thumbnail quads (premultiplied BGRA8, opacity in pad.x, no web rim)
     if (u.sceneMode > 4.5) {
