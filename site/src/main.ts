@@ -6,27 +6,37 @@ if (canvas) {
   mountContoursHero(canvas);
 }
 
-// Interactive Hero Surface Switcher (Mac App / 2s QR Pairing / iPhone over Tailscale)
+// Interactive Hero Surface Switcher (Constellation / Approvals / Daylight / Diffs + PTY / iPhone + Tailscale)
 const stageTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-stage-tab]'));
 const stageImg = document.getElementById('stage-img') as HTMLImageElement | null;
 const stageCaption = document.getElementById('stage-caption');
 const stageFrame = document.getElementById('stage-frame');
 
 const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; mobile?: boolean }> = {
-  desktop: {
+  constellation: {
     src: '/hero-desktop.png',
-    alt: 'Superspace macOS Desktop App — calm studio workspace with explicit Bash approval card',
-    caption: 'Superspace.app on macOS — calm studio workspace, explicit Bash approval card, and native Dock/Tray badges.',
+    alt: 'Superspace native macOS Metal app — live Constellation multi-agent orb topology, rich Markdown, and Liquid Glass Sky Capsule',
+    caption: 'Live 120Hz GPU Constellation — 3D Glassen Orbs, molten amber needs-you beacons, Goal contracts, and step-by-step handoff replay.',
   },
-  qr: {
-    src: '/hero-qr.png',
-    alt: 'Superspace Settings — single-use 60-second QR code and 6-digit pairing code for iPhone over Tailscale',
-    caption: 'Settings → Pair a device — point your iPhone Camera at a single-use 60-second QR code. Permanent keys stay off QR links.',
+  approval: {
+    src: '/hero-approval.png',
+    alt: 'Superspace native Apple Liquid Glass approval card floating over live syntax-highlighted git diff',
+    caption: 'Explicit Apple Liquid Glass approvals — high-risk shell commands lead with Deny over live syntax-highlighted diffs.',
+  },
+  daylight: {
+    src: '/hero-daylight.png',
+    alt: 'Superspace Nordic Daylight theme with Constellation Replay scrubber mid-run',
+    caption: 'Nordic Daylight parity — full light-theme craft with step-by-step Constellation Replay scrubbing through agent handoffs.',
+  },
+  multislot: {
+    src: '/hero-multislot.png',
+    alt: 'Superspace multi-slot open canvas with Chat, Changes diff, and bounded native PTY Terminal side-by-side',
+    caption: 'Open-canvas multi-slot stage — Chat, syntax-highlighted Changes, and a bounded native PTY terminal side-by-side at 120Hz.',
   },
   mobile: {
     src: '/hero-mobile.png',
-    alt: 'Superspace on iPhone Safari over Tailscale — full thread, approvals, and local Metal Whisper dictation',
-    caption: 'iPhone over Tailscale Serve — full threads, 1-tap approvals, and local Metal Whisper dictation with zero cloud relays.',
+    alt: 'Superspace on iPhone Safari over Tailscale — full thread, 1-tap approvals, and local Metal Whisper dictation',
+    caption: 'iPhone over Tailscale Serve — pair in 2 seconds via single-use 60s QR code for 1-tap approvals and local Metal Whisper dictation.',
     mobile: true,
   },
 };
@@ -60,6 +70,10 @@ const COMMANDS: Record<string, { cmd: string; note: string }> = {
   install: {
     cmd: 'git clone https://github.com/OskarGroth/superspace.git && cd superspace && npm i && node tools/service.ts install',
     note: 'Installs local Mac background host (then enable Tailscale Serve for remote iPhone access).',
+  },
+  macos: {
+    cmd: './apps/macos/bundle-app.sh && open apps/macos/dist/Superspace.app',
+    note: 'Compiles and signs the native 120Hz Swift + Metal Superspace.app with zero-copy Chromium IOSurface support.',
   },
 };
 
