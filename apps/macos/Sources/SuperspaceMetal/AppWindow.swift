@@ -2425,6 +2425,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
         }
 
+        // Route scroll wheel to the Lineage Sidebar when hovering left of the chat column
+        if state.expansionSpring.position < 0.5,
+           let scene = renderer.lastScene,
+           pt.x >= 0 && pt.x < CGFloat(scene.sidebarWidthPt) {
+            let delta = -Double(event.scrollingDeltaY) * scrollScale
+            applyScrollDelta(delta, precise: isPrecise, spring: &state.sidebarScrollSpring, currentValue: &state.sidebarScrollY, maxScroll: state.sidebarMaxScrollY)
+            state.sidebarScrollActivityTime = state.elapsedTime
+            return
+        }
+
         // Direct 1:1 trackpad scroll (or crisp critically-damped wheel scroll) + lazy `/api/sessions/:id/earlier` pagination
         if state.expansionSpring.position < 0.5 {
             let delta = Double(event.scrollingDeltaY) * scrollScale

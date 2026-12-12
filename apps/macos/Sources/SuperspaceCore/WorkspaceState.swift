@@ -684,6 +684,13 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
     public let lastActivity: Double
     public let pendingCount: Int
     public let checklist: [ChecklistItemModel]
+    public let parent: String?
+    public let handoffFrom: String?
+    public let reviewOf: String?
+    public let profile: String?
+    public let waitingFor: String?
+    public let error: String?
+    public let agentNote: String?
 
     public init(
         id: String,
@@ -697,7 +704,14 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
         glance: String?,
         lastActivity: Double,
         pendingCount: Int,
-        checklist: [ChecklistItemModel] = []
+        checklist: [ChecklistItemModel] = [],
+        parent: String? = nil,
+        handoffFrom: String? = nil,
+        reviewOf: String? = nil,
+        profile: String? = nil,
+        waitingFor: String? = nil,
+        error: String? = nil,
+        agentNote: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -711,6 +725,23 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
         self.lastActivity = lastActivity
         self.pendingCount = pendingCount
         self.checklist = checklist
+        self.parent = parent
+        self.handoffFrom = handoffFrom
+        self.reviewOf = reviewOf
+        self.profile = profile
+        self.waitingFor = waitingFor
+        self.error = error
+        self.agentNote = agentNote
+    }
+
+    public var needsAttention: Bool {
+        status == "waiting" || pendingCount > 0 || (error?.isEmpty == false) || (agentNote?.isEmpty == false)
+    }
+
+    public var parentOrReviewId: String? {
+        if let p = parent, !p.isEmpty { return p }
+        if let r = reviewOf, !r.isEmpty { return r }
+        return nil
     }
 
     public var backendBadge: String {
@@ -926,6 +957,7 @@ public struct RenderScene {
     public let artifactMaxScrollY: Double?
     public let diffMaxScrollY: Double?
     public let settingsMaxScrollY: Double?
+    public let sidebarMaxScrollY: Double?
     public let appWindowMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
@@ -974,6 +1006,7 @@ public struct RenderScene {
         artifactMaxScrollY: Double? = nil,
         diffMaxScrollY: Double? = nil,
         settingsMaxScrollY: Double? = nil,
+        sidebarMaxScrollY: Double? = nil,
         appWindowMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
@@ -1021,6 +1054,7 @@ public struct RenderScene {
         self.artifactMaxScrollY = artifactMaxScrollY
         self.diffMaxScrollY = diffMaxScrollY
         self.settingsMaxScrollY = settingsMaxScrollY
+        self.sidebarMaxScrollY = sidebarMaxScrollY
         self.appWindowMaxScrollY = appWindowMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
@@ -1099,6 +1133,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var liveActiveTools: [LiveActiveToolModel] = []
     public var liveQueuedMessages: [String] = []
     public var liveAgentNote: String? = nil
+    public var liveModel: String? = nil
+    public var liveError: String? = nil
+    public var liveLimit: String? = nil
+    public var liveMcpServers: [String] = []
     public var liveThoughtExpanded: Bool = false
     public var checklistExpanded: Bool = false
     public var turnCheckpoints: [TurnCheckpointModel] = []
@@ -1275,11 +1313,14 @@ public final class WorkspaceState: @unchecked Sendable {
     public var artifactMaxScrollY: Double = 0
     public var settingsScrollY: Double = 0
     public var settingsMaxScrollY: Double = 0
+    public var sidebarScrollY: Double = 0
+    public var sidebarMaxScrollY: Double = 0
     /// Elapsed timestamps of most recent scroll activity per scrollable view (drives auto-fading macOS overlay scrollbars)
     public var chatScrollActivityTime: Double = -10.0
     public var diffScrollActivityTime: Double = -10.0
     public var surfaceScrollActivityTime: Double = -10.0
     public var settingsScrollActivityTime: Double = -10.0
+    public var sidebarScrollActivityTime: Double = -10.0
 
     /// Returns `[0.0, 1.0]` overlay scrollbar opacity: crisp `1.0` for `0.75s` after scrolling,
     /// then smoothly fades to `0.0` by `1.20s` (completing cleanly before 0Hz idle suspension).
@@ -1312,6 +1353,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var artifactScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
     /// Crisp critically-damped Settings surface scroll spring
     public var settingsScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+    /// Crisp critically-damped Lineage Sidebar scroll spring
+    public var sidebarScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
     /// 120Hz floating resize handle position & hover focus springs
     public var sidebarHandleYSpring = Spring1D.apple(response: 0.16, dampingFraction: 0.88, initial: 420.0)
     public var chatHandleYSpring = Spring1D.apple(response: 0.16, dampingFraction: 0.88, initial: 420.0)
@@ -1403,6 +1446,10 @@ public final class WorkspaceState: @unchecked Sendable {
         if let maxSettings = scene.settingsMaxScrollY {
             settingsMaxScrollY = maxSettings
             settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollY))
+        }
+        if let maxSidebar = scene.sidebarMaxScrollY {
+            sidebarMaxScrollY = maxSidebar
+            sidebarScrollY = max(0, min(sidebarMaxScrollY, sidebarScrollY))
         }
         if let maxApp = scene.appWindowMaxScrollY {
             appWindowMaxScrollY = Float(maxApp)
@@ -1570,6 +1617,7 @@ public final class WorkspaceState: @unchecked Sendable {
         artifactScrollSpring.isSettled &&
         diffScrollSpring.isSettled &&
         settingsScrollSpring.isSettled &&
+        sidebarScrollSpring.isSettled &&
         sidebarHandleYSpring.isSettled &&
         chatHandleYSpring.isSettled &&
         sidebarHandleFocusSpring.isSettled &&
@@ -1991,6 +2039,7 @@ public final class WorkspaceState: @unchecked Sendable {
         artifactScrollSpring.step(dt: dt)
         diffScrollSpring.step(dt: dt)
         settingsScrollSpring.step(dt: dt)
+        sidebarScrollSpring.step(dt: dt)
         sidebarHandleYSpring.step(dt: dt)
         chatHandleYSpring.step(dt: dt)
         sidebarHandleFocusSpring.step(dt: dt)
@@ -2016,6 +2065,7 @@ public final class WorkspaceState: @unchecked Sendable {
         artifactScrollY = max(0, min(artifactMaxScrollY, artifactScrollSpring.position))
         diffScrollY = max(0, min(diffMaxScrollY, diffScrollSpring.position))
         settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollSpring.position))
+        sidebarScrollY = max(0, min(sidebarMaxScrollY, sidebarScrollSpring.position))
     }
 
     /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck.
@@ -2232,6 +2282,90 @@ public final class WorkspaceState: @unchecked Sendable {
         note: nil
     )
 
+    /// Restores synthetic offline demo transcript entries when switching between `offline-*` demo sessions.
+    public func restoreOfflineFallbackEntries(for sessionId: String) {
+        entries = Self.offlineDemoEntries
+        toolOutputsById = [
+            "o2": "1. [done] Benchmark Claude SDK WAL commit latency\n2. [done] Benchmark Codex App-Server Seatbelt p50/p99\n3. [done] Verify Antigravity ACP host MCP bridge",
+            "o5": "Mach port IOSurface bound (BGRA8Unorm zero-copy MTLTexture)\nFrame pacing: 120.0 Hz · GPU pass: 1.42 ms",
+        ]
+        toolAgentIdsById = ["o-spawn": "offline-4"]
+        liveModel = (sessionId == "offline-4") ? "gpt-6.3-astra" : (sessionId == "offline-3" ? "gemini-4-neon" : "claude-opus-4-6")
+    }
+
+    private static let offlineDemoEntries: [ChatEntry] = [
+        ChatEntry(
+            id: "o1",
+            kind: "user",
+            text: "Coordinate a cross-model latency audit and verify the Metal IOSurface web compositor.",
+            toolName: nil,
+            isError: false
+        ),
+        ChatEntry(
+            id: "o-spawn",
+            kind: "tool",
+            text: "Started codex · Benchmark WAL p99",
+            toolName: "mcp__superspace__start_session",
+            isError: false,
+            toolUseId: "o-spawn",
+            toolVerb: "Started",
+            toolTarget: "codex · Benchmark WAL p99",
+            toolCategory: .subagent
+        ),
+        ChatEntry(
+            id: "o2",
+            kind: "tool",
+            text: "TodoWrite · 3 steps tracked",
+            toolName: "TodoWrite",
+            isError: false
+        ),
+        ChatEntry(
+            id: "o3",
+            kind: "assistant",
+            text: """
+            ## Cross-Model Audit Summary
+            > All three local backends pass Seatbelt & deny-rule isolation checks.
+
+            | Backend | Median WAL | Sandbox |
+            | :--- | :---: | ---: |
+            | Claude SDK | 1.4 ms | deny-rules |
+            | Codex App-Server | 1.8 ms | Seatbelt |
+            | Antigravity ACP | 1.6 ms | MCP bridge |
+
+            - [x] Verify zero-copy `IOSurface` binding
+            - [x] Confirm 120Hz lazy resize virtualizer
+
+            ```swift
+            let tex = device.makeTexture(descriptor: desc, iosurface: ioSurface, plane: 0)
+            // Zero-copy Chromium GPU -> Metal Pass 0B -> Kawase Blur -> Sky Smoke
+            ```
+            """,
+            toolName: nil,
+            isError: false
+        ),
+        ChatEntry(
+            id: "o4",
+            kind: "user",
+            text: "Pinch into the live Chromium artifact and confirm Sky Smoke clamps pure white DOM pixels.",
+            toolName: nil,
+            isError: false
+        ),
+        ChatEntry(
+            id: "o5",
+            kind: "tool",
+            text: "ChromiumOSR · Mach port IOSurface bound",
+            toolName: "ChromiumOSR",
+            isError: false
+        ),
+        ChatEntry(
+            id: "o6",
+            kind: "assistant",
+            text: "Pinch outward on the right tile (or press `⌘↵`) to morph at 120Hz into fullscreen Sky mode over live Chromium HTML/CSS/JS. Press `1–6` to switch between Live Web, Native Surface, and GPU stress scenes.",
+            toolName: nil,
+            isError: false
+        )
+    ]
+
     public func populateOfflineFallbackIfEmpty() {
         guard sessions.isEmpty else { return }
         let defaultCwd = FileManager.default.currentDirectoryPath
@@ -2248,6 +2382,20 @@ public final class WorkspaceState: @unchecked Sendable {
                 glance: nil,
                 lastActivity: Date().timeIntervalSince1970 * 1000,
                 pendingCount: 0
+            ),
+            SessionItem(
+                id: "offline-4",
+                title: "Benchmark WAL p99",
+                projectName: "acme-app",
+                cwd: defaultCwd,
+                backend: "codex",
+                status: "working",
+                attention: nil,
+                outcome: nil,
+                glance: "Profiling SQLite WAL fsync latency",
+                lastActivity: Date().timeIntervalSince1970 * 1000 - 15_000,
+                pendingCount: 0,
+                parent: "offline-1"
             ),
             SessionItem(
                 id: "offline-2",
@@ -2273,71 +2421,13 @@ public final class WorkspaceState: @unchecked Sendable {
                 outcome: "Verified all three backends pass Seatbelt & deny-rule guards.",
                 glance: nil,
                 lastActivity: Date().timeIntervalSince1970 * 1000 - 300_000,
-                pendingCount: 0
+                pendingCount: 0,
+                reviewOf: "offline-1"
             )
         ]
         activeSessionId = "offline-1"
         activeSessionCwd = defaultCwd
-        entries = [
-            ChatEntry(
-                id: "o1",
-                kind: "user",
-                text: "Coordinate a cross-model latency audit and verify the Metal IOSurface web compositor.",
-                toolName: nil,
-                isError: false
-            ),
-            ChatEntry(
-                id: "o2",
-                kind: "tool",
-                text: "TodoWrite · 3 steps tracked",
-                toolName: "TodoWrite",
-                isError: false
-            ),
-            ChatEntry(
-                id: "o3",
-                kind: "assistant",
-                text: """
-                ## Cross-Model Audit Summary
-                Verified all three backends and benchmarked the native Metal shell:
-
-                - **Claude SDK**: 1.4 ms median WAL commit (`deny-rules` active)
-                - **Codex App-Server**: 1.8 ms median (`Seatbelt` sandboxed)
-                - **Antigravity ACP**: 1.6 ms median with host MCP bridge
-
-                ```swift
-                let tex = device.makeTexture(descriptor: desc, iosurface: ioSurface, plane: 0)
-                // Zero-copy Chromium GPU -> Metal Pass 0B -> Kawase Blur -> Sky Smoke
-                ```
-                """,
-                toolName: nil,
-                isError: false
-            ),
-            ChatEntry(
-                id: "o4",
-                kind: "user",
-                text: "Pinch into the live Chromium artifact and confirm Sky Smoke clamps pure white DOM pixels.",
-                toolName: nil,
-                isError: false
-            ),
-            ChatEntry(
-                id: "o5",
-                kind: "tool",
-                text: "ChromiumOSR · Mach port IOSurface bound",
-                toolName: "ChromiumOSR",
-                isError: false
-            ),
-            ChatEntry(
-                id: "o6",
-                kind: "assistant",
-                text: "Pinch outward on the right tile (or press `⌘↵`) to morph at 120Hz into fullscreen Sky mode over live Chromium HTML/CSS/JS. Press `1–6` to switch between Live Web, Native Surface, and GPU stress scenes.",
-                toolName: nil,
-                isError: false
-            )
-        ]
-        if toolOutputsById.isEmpty {
-            toolOutputsById["o2"] = "1. [done] Benchmark Claude SDK WAL commit latency\n2. [done] Benchmark Codex App-Server Seatbelt p50/p99\n3. [done] Verify Antigravity ACP host MCP bridge"
-            toolOutputsById["o5"] = "Mach port IOSurface bound (BGRA8Unorm zero-copy MTLTexture)\nFrame pacing: 120.0 Hz · GPU pass: 1.42 ms"
-        }
+        restoreOfflineFallbackEntries(for: "offline-1")
         if spaceArtifacts.isEmpty {
             spaceArtifacts = [Self.defaultNativeSurface]
             selectedArtifactId = Self.defaultNativeSurface.id

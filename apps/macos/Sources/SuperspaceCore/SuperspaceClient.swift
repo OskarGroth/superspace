@@ -718,6 +718,10 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.liveActiveTools = []
             s.liveQueuedMessages = []
             s.liveAgentNote = nil
+            s.liveModel = nil
+            s.liveError = nil
+            s.liveLimit = nil
+            s.liveMcpServers = []
             s.liveThoughtExpanded = false
             s.checklistExpanded = false
             s.turnCheckpoints = []
@@ -1068,13 +1072,19 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.liveActiveTools = []
         s.liveQueuedMessages = []
         s.liveAgentNote = nil
+        s.liveModel = nil
+        s.liveError = nil
+        s.liveLimit = nil
+        s.liveMcpServers = []
         s.liveThoughtExpanded = false
         s.checklistExpanded = false
         s.turnCheckpoints = []
         s.pendingRequests = []
         s.questionDraftAnswers = [:]
         s.activePermissionMode = "default"
-        if !sessionId.hasPrefix("offline-") {
+        if sessionId.hasPrefix("offline-") {
+            s.restoreOfflineFallbackEntries(for: sessionId)
+        } else {
             s.sessionChanges = nil
             s.selectedDiffFilePath = nil
             s.diffScrollSpring.snap(to: 0)
@@ -1871,6 +1881,82 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
             } catch {
                 self.setStatusNote("Archive failed")
+            }
+        }
+    }
+
+    /// Launches a blind read-only cross-model second opinion (`POST /api/sessions/:id/review`).
+    public func requestBlindReview(sessionId: String, targetBackend: String) {
+        postSessionOrchestrationAction(
+            sessionId: sessionId,
+            actionPath: "review",
+            body: ["backend": targetBackend, "clientId": "rev-\(UUID().uuidString.prefix(12))"],
+            progressNote: "Starting blind \(targetBackend) review…",
+            successNote: "Blind review started"
+        )
+    }
+
+    /// Hands off the current thread to another backend (`POST /api/sessions/:id/handoff`).
+    public func requestCrossModelHandoff(sessionId: String, targetBackend: String) {
+        postSessionOrchestrationAction(
+            sessionId: sessionId,
+            actionPath: "handoff",
+            body: ["backend": targetBackend, "clientId": "ho-\(UUID().uuidString.prefix(12))"],
+            progressNote: "Handing off to \(targetBackend)…",
+            successNote: "Handed off to \(targetBackend)"
+        )
+    }
+
+    /// Forks the active session into a branched copy (`POST /api/sessions/:id/fork`).
+    public func forkSession(sessionId: String) {
+        postSessionOrchestrationAction(
+            sessionId: sessionId,
+            actionPath: "fork",
+            body: ["clientId": "fork-\(UUID().uuidString.prefix(12))"],
+            progressNote: "Forking session…",
+            successNote: "Session forked"
+        )
+    }
+
+    private func postSessionOrchestrationAction(
+        sessionId: String,
+        actionPath: String,
+        body: [String: Any],
+        progressNote: String,
+        successNote: String
+    ) {
+        guard !sessionId.hasPrefix("offline-") else {
+            setStatusNote("Requires live Superspace host")
+            return
+        }
+        setStatusNote(progressNote)
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let encodedSid = Self.encodePathSegment(sessionId),
+                  let url = URL(string: "/api/sessions/\(encodedSid)/\(actionPath)", relativeTo: self.baseURL) else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: body)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if status >= 200 && status < 300 {
+                    let newId = (obj?["id"] as? String) ?? (obj?["sessionId"] as? String)
+                    self.setStatusNote(successNote)
+                    if let newId, !newId.isEmpty {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.selectSession(newId)
+                        }
+                    }
+                } else {
+                    let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                    if status == 401 { self.markNeedsPairing() }
+                    self.setStatusNote("Host: \(errMsg)")
+                }
+            } catch {
+                self.setStatusNote("Action failed")
             }
         }
     }
@@ -3861,10 +3947,24 @@ public final class SuperspaceClient: @unchecked Sendable {
             let st = (item["state"] as? String) ?? "todo"
             return ChecklistItemModel(text: text, state: st)
         }
+        let parent = (dict["parent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handoffFrom = (dict["handoffFrom"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reviewOf = (dict["reviewOf"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = (dict["profile"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let waitingFor = (dict["waitingFor"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let error = (dict["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let agentNote = (dict["agentNote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return SessionItem(
             id: id, title: title, projectName: projectName, cwd: cwd, backend: backend,
             status: status, attention: attention, outcome: outcome, glance: glance,
-            lastActivity: lastActivity, pendingCount: pendingCount, checklist: checklist
+            lastActivity: lastActivity, pendingCount: pendingCount, checklist: checklist,
+            parent: (parent?.isEmpty == false) ? parent : nil,
+            handoffFrom: (handoffFrom?.isEmpty == false) ? handoffFrom : nil,
+            reviewOf: (reviewOf?.isEmpty == false) ? reviewOf : nil,
+            profile: (profile?.isEmpty == false) ? profile : nil,
+            waitingFor: (waitingFor?.isEmpty == false) ? waitingFor : nil,
+            error: (error?.isEmpty == false) ? error : nil,
+            agentNote: (agentNote?.isEmpty == false) ? agentNote : nil
         )
     }
 
@@ -4038,6 +4138,30 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return t.isEmpty ? nil : t
             }
             let agentNote = (live?["agentNote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let liveModel = (live?["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let liveError = (live?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let liveLimit: String? = {
+                if let lStr = live?["limit"] as? String, !lStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return lStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if let lDict = live?["limit"] as? [String: Any] {
+                    if let msg = (lDict["message"] as? String) ?? (lDict["reason"] as? String) ?? (lDict["resets"] as? String),
+                       !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return msg.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return "Usage limit reached"
+                }
+                return nil
+            }()
+            let liveMcpServers: [String] = {
+                if let arr = live?["mcpServers"] as? [String] {
+                    return arr.filter { !$0.isEmpty }
+                }
+                if let arr = live?["mcpServers"] as? [[String: Any]] {
+                    return arr.compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                }
+                return []
+            }()
             let activeDeviceId = (live?["activeDeviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let settingsObj = live?["settings"] as? [String: Any]
             let permissionMode = (live?["permissionMode"] as? String) ?? (settingsObj?["permissionMode"] as? String)
@@ -4067,6 +4191,10 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.liveActiveTools = activeToolModels
                 s.liveQueuedMessages = queued
                 s.liveAgentNote = (agentNote?.isEmpty == false) ? agentNote : nil
+                s.liveModel = (liveModel?.isEmpty == false) ? liveModel : nil
+                s.liveError = (liveError?.isEmpty == false) ? liveError : nil
+                s.liveLimit = liveLimit
+                s.liveMcpServers = liveMcpServers
                 s.activeSessionDeviceId = (activeDeviceId?.isEmpty == false) ? activeDeviceId : nil
                 if phase != "working" {
                     s.liveThoughtExpanded = false

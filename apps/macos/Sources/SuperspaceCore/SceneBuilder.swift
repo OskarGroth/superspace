@@ -321,7 +321,7 @@ public enum SceneBuilder {
 
         // 1. Sidebar & 2. Split Chat Thread (`.base`)
         let sidebarTopPush: Float = (state.presentationMode == .osPlane) ? nonNotchMenuPush : 0.0
-        SidebarView.render(
+        let sidebarMaxScrollY = SidebarView.render(
             ctx: ctx,
             state: state,
             sidebarRect: sidebarRect,
@@ -604,6 +604,7 @@ public enum SceneBuilder {
             artifactMaxScrollY: artifactMaxScrollY,
             diffMaxScrollY: diffMaxScrollY,
             settingsMaxScrollY: settingsMaxScrollY,
+            sidebarMaxScrollY: sidebarMaxScrollY,
             appWindowMaxScrollY: appWindowMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
             backdropConfig: state.backdropConfig,

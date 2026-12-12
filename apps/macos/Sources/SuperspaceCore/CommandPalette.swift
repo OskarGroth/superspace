@@ -25,6 +25,9 @@ public enum PaletteAction: Equatable {
     case toggleOSPlane
     case toggleAppWindowSlot
     case captureAppWindow(UInt32)
+    case requestBlindReview(backend: String)
+    case requestCrossModelHandoff(backend: String)
+    case forkActiveSession
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -305,8 +308,54 @@ public final class CommandPaletteController {
             ))
         }
 
-        // 5. Core Workspace Commands
-        let commands: [(id: String, title: String, subtitle: String, shortcut: String?, action: PaletteAction, keywords: String, priority: Int)] = [
+        // 5. Cross-Model Orchestration Commands (when an active non-review session exists)
+        var orchCommands: [(id: String, title: String, subtitle: String, shortcut: String?, action: PaletteAction, keywords: String, priority: Int)] = []
+        if let active = state.activeSession, (active.reviewOf?.isEmpty != false) {
+            let allBackends: [(id: String, label: String)] = [
+                ("claude", "Claude"),
+                ("codex", "Codex"),
+                ("antigravity", "Gemini"),
+            ]
+            let otherBackends = allBackends.filter { b in
+                guard b.id != active.backend else { return false }
+                if let opt = state.startOptions.backends.first(where: { $0.id == b.id }) {
+                    return opt.ready
+                }
+                return true
+            }
+            for (idx, b) in otherBackends.enumerated() {
+                orchCommands.append((
+                    "cmd:review:\(b.id)",
+                    "Request Blind Second Opinion · \(b.label)",
+                    "Launch read-only blind audit with \(b.label)",
+                    nil,
+                    .requestBlindReview(backend: b.id),
+                    "review second opinion audit blind cross-model verify \(b.id) \(b.label)",
+                    82 - idx
+                ))
+                orchCommands.append((
+                    "cmd:handoff:\(b.id)",
+                    "Cross-Model Handoff · \(b.label)",
+                    "Continue this thread seamlessly on \(b.label)",
+                    nil,
+                    .requestCrossModelHandoff(backend: b.id),
+                    "handoff transfer switch continue cross-model \(b.id) \(b.label)",
+                    79 - idx
+                ))
+            }
+            orchCommands.append((
+                "cmd:fork-session",
+                "Fork Session",
+                "Create a branched copy of “\(active.title)”",
+                nil,
+                .forkActiveSession,
+                "fork branch copy duplicate session",
+                77
+            ))
+        }
+
+        // 6. Core Workspace Commands
+        let commands: [(id: String, title: String, subtitle: String, shortcut: String?, action: PaletteAction, keywords: String, priority: Int)] = orchCommands + [
             (
                 "cmd:new-session",
                 "New Session",

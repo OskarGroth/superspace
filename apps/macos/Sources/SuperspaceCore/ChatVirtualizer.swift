@@ -104,6 +104,7 @@ public enum VirtualBlockKind: Equatable, Sendable {
     case table(headers: [String], alignments: [TableColumnAlignment], rows: [[String]], colWidthsPt: [Float])
     case codeBlock(language: String, lines: [String], fullCode: String, highlighted: [[SyntaxSpan]])
     case notice(text: String, isError: Bool)
+    case childWorker(sessionId: String, title: String, backendBadge: String, status: String, isReview: Bool)
     case image(sessionId: String, imageKey: String)
     case turnFooter(
         turnId: String,
@@ -345,11 +346,20 @@ public final class ChatVirtualizer {
             entries: [ChatEntry],
             bottomGapPt: Float
         )
+        case childWorker(
+            entryId: String,
+            sessionId: String,
+            title: String,
+            backendBadge: String,
+            status: String,
+            isReview: Bool
+        )
 
         var slotId: String {
             switch self {
             case .single(let entry, _, _): return entry.id
             case .activityGroup(let groupId, _, _): return groupId
+            case .childWorker(let entryId, _, _, _, _, _): return entryId
             }
         }
     }
@@ -464,6 +474,8 @@ public final class ChatVirtualizer {
     private var lastToolInputsCount: Int = 0
     private var lastToolDiffHunksById: [String: [String]] = [:]
     private var lastToolDiffHunksCount: Int = 0
+    private var lastToolAgentIdsById: [String: String] = [:]
+    private var lastChildWorkerDigest: String = ""
     private var lastToolErrorsById: Set<String> = []
     private var lastToolPatchStatsById: [String: ToolPatchStats] = [:]
     private var lastTurnCheckpoints: [TurnCheckpointModel] = []
@@ -544,7 +556,9 @@ public final class ChatVirtualizer {
         liveThoughtExpanded: Bool = false,
         toolInputsById: [String: String] = [:],
         toolDiffHunksById: [String: [String]] = [:],
-        liveActiveTools: [LiveActiveToolModel] = []
+        liveActiveTools: [LiveActiveToolModel] = [],
+        toolAgentIdsById: [String: String] = [:],
+        sessionsById: [String: SessionItem] = [:]
     ) {
         let clampedWidth = max(60, maxWidthPt)
         let widthBucket = max(1, Int(clampedWidth / 4))
@@ -559,6 +573,15 @@ public final class ChatVirtualizer {
         let effectiveThought: String? = isWorking ? liveThoughtPreview : nil
         let effectiveThoughtExpanded = isWorking && liveThoughtExpanded
         let effectiveActiveTools: [LiveActiveToolModel] = isWorking ? Array(liveActiveTools.prefix(3)) : []
+        let childWorkerDigest: String = {
+            guard !toolAgentIdsById.isEmpty else { return "" }
+            return toolAgentIdsById.values.sorted().map { sid in
+                if let s = sessionsById[sid] {
+                    return "\(sid):\(s.status):\(s.title):\(s.backend)"
+                }
+                return sid
+            }.joined(separator: "|")
+        }()
 
         activeAtlas = atlas
 
@@ -568,6 +591,8 @@ public final class ChatVirtualizer {
             toolOutputsById.count == lastToolOutputsCount &&
             toolInputsById.count == lastToolInputsCount &&
             toolDiffHunksById.count == lastToolDiffHunksCount &&
+            toolAgentIdsById == lastToolAgentIdsById &&
+            childWorkerDigest == lastChildWorkerDigest &&
             toolErrorsById == lastToolErrorsById &&
             toolPatchStatsById == lastToolPatchStatsById &&
             turnCheckpoints == lastTurnCheckpoints &&
@@ -675,7 +700,9 @@ public final class ChatVirtualizer {
         let rows = Self.buildVirtualRows(
             from: entries,
             turnCheckpoints: turnCheckpoints,
-            isWorking: isWorking
+            isWorking: isWorking,
+            toolAgentIdsById: toolAgentIdsById,
+            sessionsById: sessionsById
         )
 
         let prevSlotsById: [String: EntrySlot] = sessionUnchanged
@@ -706,7 +733,7 @@ public final class ChatVirtualizer {
             let canReusePrev: Bool = {
                 guard let prev = prevSlotsById[slotId], prev.row == row else { return false }
                 switch row {
-                case .single:
+                case .single, .childWorker:
                     return true
                 case .activityGroup(let gid, let groupEntries, _):
                     guard toolMetadataUnchanged else { return false }
@@ -776,6 +803,8 @@ public final class ChatVirtualizer {
         lastToolInputsCount = toolInputsById.count
         lastToolDiffHunksById = toolDiffHunksById
         lastToolDiffHunksCount = toolDiffHunksById.count
+        lastToolAgentIdsById = toolAgentIdsById
+        lastChildWorkerDigest = childWorkerDigest
         lastToolErrorsById = toolErrorsById
         lastToolPatchStatsById = toolPatchStatsById
         lastTurnCheckpoints = turnCheckpoints
@@ -807,7 +836,9 @@ public final class ChatVirtualizer {
     private static func buildVirtualRows(
         from entries: [ChatEntry],
         turnCheckpoints: [TurnCheckpointModel],
-        isWorking: Bool
+        isWorking: Bool,
+        toolAgentIdsById: [String: String] = [:],
+        sessionsById: [String: SessionItem] = [:]
     ) -> [VirtualRow] {
         guard !entries.isEmpty else { return [] }
 
@@ -864,16 +895,46 @@ public final class ChatVirtualizer {
         }
         flushTurnFooter(isFinalTurn: true)
 
-        // Second pass: collapse contiguous tool + thinking runs into `.activityGroup`
+        // Second pass: promote `start_session` tool entries with resolved child session IDs into
+        // clickable `.childWorker` rows, and collapse contiguous remaining tool + thinking runs into `.activityGroup`.
+        func resolvedChildWorker(for entry: ChatEntry) -> VirtualRow? {
+            guard entry.kind == "tool" else { return nil }
+            let rawName = (entry.toolName ?? "").lowercased()
+            let isSpawn = rawName == "start_session" || rawName.hasSuffix("__start_session")
+            guard isSpawn else { return nil }
+            let tid = entry.toolUseId ?? entry.id
+            guard let childId = toolAgentIdsById[tid] ?? toolAgentIdsById[entry.id], !childId.isEmpty else {
+                return nil
+            }
+            let childSession = sessionsById[childId]
+            let title = childSession?.title ?? (entry.toolTarget?.isEmpty == false ? entry.toolTarget! : "Child session")
+            let badge = childSession?.backendBadge ?? "Agent"
+            let status = childSession?.status ?? "idle"
+            let isReview = (childSession?.reviewOf != nil)
+            return .childWorker(
+                entryId: entry.id,
+                sessionId: childId,
+                title: title,
+                backendBadge: badge,
+                status: status,
+                isReview: isReview
+            )
+        }
+
         var rows: [VirtualRow] = []
         rows.reserveCapacity(entries.count)
         var i = 0
         while i < entries.count {
             let e = entries[i]
+            if let childRow = resolvedChildWorker(for: e) {
+                rows.append(childRow)
+                i += 1
+                continue
+            }
             if e.kind == "tool" || e.kind == "thinking" {
                 let start = i
                 var grouped: [ChatEntry] = []
-                while i < entries.count && (entries[i].kind == "tool" || entries[i].kind == "thinking") {
+                while i < entries.count && (entries[i].kind == "tool" || entries[i].kind == "thinking") && resolvedChildWorker(for: entries[i]) == nil {
                     grouped.append(entries[i])
                     i += 1
                 }
@@ -1690,6 +1751,18 @@ public final class ChatVirtualizer {
                 toolErrorsById: lastToolErrorsById,
                 toolPatchStatsById: lastToolPatchStatsById
             )
+        case .childWorker(let entryId, let sessionId, let title, let backendBadge, let status, let isReview):
+            let h: Float = 32
+            let gap: Float = 8
+            let blk = MeasuredBlock(
+                id: "child-\(entryId)",
+                entryId: entryId,
+                kind: .childWorker(sessionId: sessionId, title: title, backendBadge: backendBadge, status: status, isReview: isReview),
+                yOffset: 0,
+                height: h,
+                bottomSpacing: gap
+            )
+            layout = CachedEntryLayout(blocks: [blk], totalHeight: h + gap, fixedHeight: h + gap, wrappingArea: 0)
         }
 
         let oldH = entrySlots[index].height
@@ -1780,6 +1853,17 @@ public final class ChatVirtualizer {
                 blocks: [],
                 fixedHeightHint: fixedH,
                 wrappingAreaHint: wrapArea,
+                isZeroHeight: false
+            )
+
+        case .childWorker:
+            return EntrySlot(
+                row: row,
+                measuredWidthBucket: -1,
+                height: 40,
+                blocks: [],
+                fixedHeightHint: 40,
+                wrappingAreaHint: 0,
                 isZeroHeight: false
             )
 

@@ -968,6 +968,33 @@ public final class WorkspaceController {
             state.composerStatusNote = "Loaded 200-turn stress thread (\(payload.entries.count) entries)"
             state.composerStatusExpiry = state.elapsedTime + 3.5
             state.markDirty()
+
+        case .requestBlindReview(let backend):
+            if let client, let sid = activeSessionId, !sid.isEmpty {
+                client.requestBlindReview(sessionId: sid, targetBackend: backend)
+            } else {
+                state.composerStatusNote = "Blind second opinion (\(backend)) requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
+        case .requestCrossModelHandoff(let backend):
+            if let client, let sid = activeSessionId, !sid.isEmpty {
+                client.requestCrossModelHandoff(sessionId: sid, targetBackend: backend)
+            } else {
+                state.composerStatusNote = "Cross-model handoff (\(backend)) requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
+        case .forkActiveSession:
+            if let client, let sid = activeSessionId, !sid.isEmpty {
+                client.forkSession(sessionId: sid)
+            } else {
+                state.composerStatusNote = "Fork session requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
         }
     }
 }

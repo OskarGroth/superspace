@@ -2902,4 +2902,92 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.copiedBadgeId, "code-1")
         XCTAssertGreaterThan(state.copiedBadgeExpiry, state.elapsedTime)
     }
+
+    func testWave4LineageSidebarChildWorkerRowsAndCrossModelPalette() throws {
+        // 1. Lineage sidebar ordering: pins Needs-You sessions first, nests direct children & blind reviews, counts running children
+        let rootIdle = SessionItem(
+            id: "root-1", title: "Ship Wave 4", projectName: "superspace", cwd: "/repo",
+            backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 1000, pendingCount: 0
+        )
+        let childWorking = SessionItem(
+            id: "child-1", title: "Audit sidebar math", projectName: "superspace", cwd: "/repo",
+            backend: "codex", status: "working", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 1100, pendingCount: 0, parent: "root-1"
+        )
+        let childReview = SessionItem(
+            id: "rev-1", title: "Second opinion", projectName: "superspace", cwd: "/repo",
+            backend: "antigravity", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 1150, pendingCount: 0, reviewOf: "root-1"
+        )
+        let rootNeedsYou = SessionItem(
+            id: "root-2", title: "Production deploy", projectName: "superspace", cwd: "/repo",
+            backend: "claude", status: "waiting", attention: "approval", outcome: nil, glance: nil,
+            lastActivity: 900, pendingCount: 1
+        )
+        let rows = SidebarView.orderedLineageRows(from: [rootIdle, childWorking, childReview, rootNeedsYou])
+        XCTAssertEqual(rows.map(\.session.id), ["root-2", "root-1", "child-1", "rev-1"])
+        XCTAssertTrue(rows[0].needsAttention)
+        XCTAssertEqual(rows[0].depth, 0)
+        XCTAssertEqual(rows[1].runningChildCount, 1)
+        XCTAssertEqual(rows[2].depth, 1)
+        XCTAssertFalse(rows[2].isReview)
+        XCTAssertFalse(rows[2].isLastChild)
+        XCTAssertEqual(rows[3].depth, 1)
+        XCTAssertTrue(rows[3].isReview)
+        XCTAssertTrue(rows[3].isLastChild)
+
+        // 2. Command Palette surfaces Blind Second Opinion, Cross-Model Handoff, and Fork Session for active non-review session
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.sessions = [rootIdle, childWorking, childReview, rootNeedsYou]
+        state.activeSessionId = rootIdle.id
+        let palette = CommandPaletteController()
+        palette.updateQuery("opinion", state: state)
+        XCTAssertTrue(palette.results.contains(where: { $0.action == .requestBlindReview(backend: "codex") }))
+        XCTAssertTrue(palette.results.contains(where: { $0.action == .requestBlindReview(backend: "antigravity") }))
+        XCTAssertFalse(palette.results.contains(where: { $0.action == .requestBlindReview(backend: "claude") }))
+
+        palette.updateQuery("handoff", state: state)
+        XCTAssertTrue(palette.results.contains(where: { $0.action == .requestCrossModelHandoff(backend: "codex") }))
+
+        palette.updateQuery("fork", state: state)
+        XCTAssertTrue(palette.results.contains(where: { $0.action == .forkActiveSession }))
+
+        // Read-only blind review sessions must NOT expose Fork / Review / Handoff actions
+        state.activeSessionId = childReview.id
+        palette.updateQuery("fork", state: state)
+        XCTAssertFalse(palette.results.contains(where: { $0.action == .forkActiveSession }))
+
+        // 3. Inline clickable Child Worker row promoted from `start_session` tool entry
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virt = ChatVirtualizer()
+        let spawnEntry = ChatEntry(
+            id: "spawn-1", kind: "tool", text: "Started codex · Audit sidebar math",
+            toolName: "mcp__superspace__start_session", isError: false, toolUseId: "tu-spawn",
+            toolVerb: "Started", toolTarget: "codex · Audit sidebar math", toolCategory: .subagent
+        )
+        virt.update(
+            entries: [spawnEntry],
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            sessionId: "root-1",
+            toolAgentIdsById: ["tu-spawn": "child-1"],
+            sessionsById: Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) })
+        )
+        let workerBlocks = virt.blocks.compactMap { blk -> (String, String, String, String)? in
+            if case .childWorker(let sid, let title, let badge, let st, _) = blk.kind {
+                return (sid, title, badge, st)
+            }
+            return nil
+        }
+        XCTAssertEqual(workerBlocks.count, 1)
+        XCTAssertEqual(workerBlocks[0].0, "child-1")
+        XCTAssertEqual(workerBlocks[0].1, "Audit sidebar math")
+        XCTAssertEqual(workerBlocks[0].2, "Codex")
+        XCTAssertEqual(workerBlocks[0].3, "working")
+    }
 }

@@ -109,7 +109,29 @@ public enum ChatView {
         }
         headerRightX -= (modeW + 8)
 
-        // Active session title
+        // Subtle monochrome active model/backend label left of Permission Mode pill (zero boxed pill!)
+        if let activeSess = state.activeSession {
+            let modelTag: String
+            if let lm = state.liveModel, !lm.isEmpty {
+                modelTag = "\(activeSess.backendBadge) · \(lm)"
+            } else {
+                modelTag = activeSess.backendBadge
+            }
+            let modelMaxW = CGFloat(max(40, min(160, (headerRightX - (cx + 150)))))
+            if modelMaxW > 46 {
+                let fittedModel = atlas.truncateSingleLine(text: modelTag, role: .regular, sizePt: 10.5, maxWidthPt: modelMaxW)
+                let mw = Float(atlas.measureWidth(text: fittedModel, role: .regular, sizePt: 10.5))
+                ctx.drawLine(
+                    fittedModel,
+                    x: headerRightX - mw, y: headerY + 4.5,
+                    role: .regular, sizePt: 10.5,
+                    color: pal.textMuted, opacity: splitChatAlpha * 0.80
+                )
+                headerRightX -= (mw + 10)
+            }
+        }
+
+        // Active session title + optional clickable `← Parent` / `Blind review` lineage breadcrumb
         let activeTitle = state.activeSession?.title ?? "Superspace Thread"
         let titleMaxW = CGFloat(max(60, headerRightX - (cx + 20)))
         ctx.drawLine(
@@ -119,12 +141,88 @@ public enum ChatView {
             color: pal.textPrimary, opacity: splitChatAlpha
         )
 
-        // Reserve bottom dock space for optional Queued notice & collapsible Steps strip above composer
-        let threadTop: Float = 56 + topInset
+        var headerExtraH: Float = 0
+        if let activeSess = state.activeSession, let parentId = activeSess.parentOrReviewId {
+            let parentTitle = state.sessions.first(where: { $0.id == parentId })?.title ?? "Parent session"
+            let prefix = activeSess.reviewOf != nil ? "Blind review · ← " : "← "
+            let crumbStr = atlas.truncateSingleLine(
+                text: "\(prefix)\(parentTitle)",
+                role: .medium, sizePt: 10.5,
+                maxWidthPt: CGFloat(max(80, cw - 44))
+            )
+            let crumbW = Float(atlas.measureWidth(text: crumbStr, role: .medium, sizePt: 10.5))
+            let crumbY = headerY + 22
+            ctx.drawLine(
+                crumbStr,
+                x: cx + 20, y: crumbY,
+                role: .medium, sizePt: 10.5,
+                color: pal.textMuted, opacity: splitChatAlpha * 0.86
+            )
+            if splitChatAlpha > 0.5 {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: CGRect(x: CGFloat(cx + 16), y: CGFloat(crumbY - 2), width: CGFloat(crumbW + 10), height: 18),
+                    action: .selectSession(parentId)
+                ))
+            }
+            headerExtraH = 16
+        }
+
+        // Reserve bottom dock space for optional Live Error/Limit banner, Queued notice & collapsible Steps strip above composer
+        let threadTop: Float = 56 + headerExtraH + topInset
         var dockCursorY: Float = windowH - composerH - 28
         let dockW = max(80, cw - 40)
         let dockX = cx + 20
         let subtleSurfaceFill = mixColor(SIMD4<Float>(1, 1, 1, 0.052), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
+
+        if let limitMsg = state.liveLimit, !limitMsg.isEmpty {
+            let banH: Float = 26
+            let bY = dockCursorY - banH
+            ctx.addContentBlur(x: dockX - 2, y: bY - 2, w: dockW + 4, h: banH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
+            ctx.addSolidRect(
+                x: dockX, y: bY, w: dockW, h: banH,
+                radius: 9, fill: SIMD4<Float>(0.98, 0.64, 0.14, 0.14), border: .zero, borderWidth: 0,
+                opacity: splitChatAlpha
+            )
+            ctx.drawLine(
+                atlas.truncateSingleLine(text: limitMsg, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(max(40, dockW - 20))),
+                x: dockX + 10, y: bY + 6,
+                role: .medium, sizePt: 11.0,
+                color: pal.warnAmber, opacity: splitChatAlpha * 0.96
+            )
+            dockCursorY = bY - 6
+        } else if let errMsg = state.liveError, !errMsg.isEmpty {
+            let banH: Float = 26
+            let bY = dockCursorY - banH
+            ctx.addContentBlur(x: dockX - 2, y: bY - 2, w: dockW + 4, h: banH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
+            ctx.addSolidRect(
+                x: dockX, y: bY, w: dockW, h: banH,
+                radius: 9, fill: SIMD4<Float>(0.92, 0.30, 0.34, 0.14), border: .zero, borderWidth: 0,
+                opacity: splitChatAlpha
+            )
+            ctx.drawLine(
+                atlas.truncateSingleLine(text: errMsg, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(max(40, dockW - 20))),
+                x: dockX + 10, y: bY + 6,
+                role: .medium, sizePt: 11.0,
+                color: pal.badRose, opacity: splitChatAlpha * 0.96
+            )
+            dockCursorY = bY - 6
+        } else if let noteMsg = state.liveAgentNote, !noteMsg.isEmpty {
+            let banH: Float = 26
+            let bY = dockCursorY - banH
+            ctx.addContentBlur(x: dockX - 2, y: bY - 2, w: dockW + 4, h: banH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
+            ctx.addSolidRect(
+                x: dockX, y: bY, w: dockW, h: banH,
+                radius: 9, fill: subtleSurfaceFill, border: .zero, borderWidth: 0,
+                opacity: splitChatAlpha
+            )
+            ctx.drawLine(
+                atlas.truncateSingleLine(text: noteMsg, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(max(40, dockW - 20))),
+                x: dockX + 10, y: bY + 6,
+                role: .medium, sizePt: 11.0,
+                color: pal.textSecondary, opacity: splitChatAlpha * 0.94
+            )
+            dockCursorY = bY - 6
+        }
 
         if !state.liveQueuedMessages.isEmpty {
             let queuedH: Float = 24
@@ -283,7 +381,9 @@ public enum ChatView {
             liveThoughtExpanded: state.liveThoughtExpanded,
             toolInputsById: state.toolInputsById,
             toolDiffHunksById: state.toolDiffHunksById,
-            liveActiveTools: state.liveActiveTools
+            liveActiveTools: state.liveActiveTools,
+            toolAgentIdsById: state.toolAgentIdsById,
+            sessionsById: Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) })
         )
         let resolvedVisible = virtualizer.resolveVisibleBlocks(
             viewportHeight: threadH,
@@ -1042,6 +1142,52 @@ public enum ChatView {
                         opacity: splitChatAlpha * 0.95, clipPx: threadClipPx
                     )
                     ly += 16.0
+                }
+
+            case .childWorker(let childSessionId, let childTitle, let backendBadge, let status, let isReview):
+                // Calm borderless clickable inline Child Worker row (flat-tonal wash, zero box border)
+                let rowAlpha = splitChatAlpha * threadEdgeFade(yMid: curY + h * 0.5)
+                let rowBg = mixColor(SIMD4<Float>(1, 1, 1, 0.048), SIMD4<Float>(0.07, 0.07, 0.08, 0.046), light)
+                let rowX = cx + 20
+                let rowW = max(80, cw - 40)
+                ctx.addSolidRect(
+                    x: rowX, y: curY, w: rowW, h: h,
+                    radius: 10, fill: rowBg, border: .zero, borderWidth: 0,
+                    opacity: rowAlpha, clipPx: threadClipPx
+                )
+                let dotCol: SIMD4<Float>
+                if status == "waiting" {
+                    dotCol = pal.warnAmber
+                } else if status == "working" {
+                    dotCol = pal.accentBlue
+                } else {
+                    dotCol = pal.goodGreen
+                }
+                ctx.addSolidRect(
+                    x: rowX + 12, y: curY + (h - 6.0) * 0.5, w: 6.0, h: 6.0,
+                    radius: 3.0, fill: dotCol, opacity: rowAlpha * 0.94, clipPx: threadClipPx
+                )
+                let openStr = "Open ›"
+                let openW = Float(atlas.measureWidth(text: openStr, role: .medium, sizePt: 10.5))
+                ctx.drawLine(
+                    openStr, x: rowX + rowW - openW - 12, y: curY + 9.5,
+                    role: .medium, sizePt: 10.5,
+                    color: pal.textMuted, opacity: rowAlpha * 0.82, clipPx: threadClipPx
+                )
+                let rolePrefix = isReview ? "Blind review · \(backendBadge)" : backendBadge
+                let workerLabel = "\(rolePrefix) · \(childTitle)"
+                let labelMaxW = CGFloat(max(40, rowW - openW - 44))
+                ctx.drawLine(
+                    atlas.truncateSingleLine(text: workerLabel, role: .medium, sizePt: 11.5, maxWidthPt: labelMaxW),
+                    x: rowX + 25, y: curY + 9,
+                    role: .medium, sizePt: 11.5,
+                    color: pal.textPrimary, opacity: rowAlpha * 0.94, clipPx: threadClipPx
+                )
+                if splitChatAlpha > 0.5 && curY + h >= threadTop && curY <= threadBottom {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: CGRect(x: CGFloat(rowX), y: CGFloat(curY), width: CGFloat(rowW), height: CGFloat(h)),
+                        action: .selectSession(childSessionId)
+                    ))
                 }
 
             case .image(let sid, let imageKey):
