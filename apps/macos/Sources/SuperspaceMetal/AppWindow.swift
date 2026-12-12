@@ -50,7 +50,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var osrPressedButton: String = "left"
     private var lastOsrMousePt: (x: Double, y: Double) = (0, 0)
     private var textSelectionDragging: Bool = false
+    private var textSelectionPointerDownPt: CGPoint = .zero
+    private var textSelectionDidMove: Bool = false
+    private var lastTextSelectionDragPt: CGPoint = .zero
+    private var pendingContextMenuMarkdown: String? = nil
     private var composerSelectionDragging: Bool = false
+    private lazy var accessibilityBridge = WorkspaceAccessibilityBridge(hostView: self)
+    private var lastAXComposerFocused: Bool = false
+    private var lastAXComposerText: String = ""
+    private var lastAXComposerSelection: NSRange = NSRange(location: 0, length: 0)
     private var activeResizeDivider: String? = nil
     private var isWindowLiveResizing: Bool = false
     private var lastCommittedExpansionTarget: Double = 0
@@ -1642,6 +1650,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         state.stepSprings(dt: clampedDt)
 
+        let didAutoScrollSelection = stepTextSelectionAutoScroll(dt: clampedDt)
+
         // Target-Size Pre-Sizing on Frame 0: the instant `expansionSpring.target` commits to fullscreen
         // or split (via pinch release, `⌘↩`, double-click, or Escape), immediately resize Chromium to
         // the exact final target viewport so it reflows asynchronously during the ~250ms spring flight!
@@ -1670,17 +1680,37 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         // Phase 1: Pure CPU scene preparation (100% pure-Metal composer — zero AppKit overlay!)
+        // Pass `selectionDragUpdatePt` as a pure read-only highlight preview while keeping `SceneBuilder`
+        // strictly non-mutating, then commit the persistent selection focus cleanly after `prepareScene`.
         let scene = renderer.prepareScene(
             state: state,
             windowW: Float(sizePt.width),
             windowH: Float(sizePt.height),
             scale: Float(scale),
             useNativeOverlayComposer: false,
-            appWindowProvider: appWindowBridge
+            appWindowProvider: appWindowBridge,
+            selectionDragUpdatePt: didAutoScrollSelection ? lastTextSelectionDragPt : nil
         )
+        if didAutoScrollSelection {
+            renderer.selection.updateSelection(at: lastTextSelectionDragPt, atlas: renderer.atlas)
+        }
 
         // Sync layout-derived scroll bounds, pure-Metal composer metrics & OS Space / Ambient click-through BEFORE GPU encode
         state.applyScrollMetrics(from: scene)
+        if state.composerFocused != lastAXComposerFocused {
+            lastAXComposerFocused = state.composerFocused
+            NSAccessibility.post(element: self, notification: .focusedUIElementChanged)
+        }
+        let curComposerText = state.composerEditor.text
+        if curComposerText != lastAXComposerText {
+            lastAXComposerText = curComposerText
+            accessibilityBridge.postComposerValueChanged()
+        }
+        let curComposerSel = state.composerEditor.selectedNSRange
+        if curComposerSel != lastAXComposerSelection {
+            lastAXComposerSelection = curComposerSel
+            accessibilityBridge.postComposerSelectionChanged()
+        }
         let wantOpaque = (state.presentationMode == .window)
         if metalLayer.isOpaque != wantOpaque {
             metalLayer.isOpaque = wantOpaque
@@ -1714,11 +1744,65 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         frameIndex += 1
 
         // True damage-driven 0Hz idle suspension when settled and calm
-        if !inHarnessMode && !pinchActive && !renderer.hasPendingTargetResize && state.canSuspendTo0Hz {
+        // Keep displayLink awake only while edge auto-scroll is actively moving, not for stationary held drags.
+        if !inHarnessMode && !pinchActive && !didAutoScrollSelection && !renderer.hasPendingTargetResize && state.canSuspendTo0Hz {
             displayLink?.isPaused = true
             state.isDisplaySuspended = true
             state.idleSuspensionCount += 1
         }
+    }
+
+    /// Smoothly auto-scrolls the chat thread at 120Hz when actively dragging a text selection
+    /// near/beyond the exact top or bottom edge of the chat thread viewport.
+    private func stepTextSelectionAutoScroll(dt: Double) -> Bool {
+        guard textSelectionDragging,
+              textSelectionDidMove,
+              renderer.selection.isDragging,
+              renderer.selection.activeSurface == "chat",
+              state.expansionSpring.position < 0.5,
+              let scene = renderer.lastScene else {
+            return false
+        }
+        let viewport = scene.chatThreadViewportRectPt
+        guard viewport.width > 1, viewport.height > 1 else { return false }
+
+        let threadTop = viewport.minY
+        let threadBottom = viewport.maxY
+        let edgeZone: CGFloat = min(34.0, viewport.height * 0.22)
+
+        var scrollDelta: Double = 0
+        if lastTextSelectionDragPt.y < threadTop + edgeZone {
+            let overshoot = min(160.0, Double((threadTop + edgeZone) - lastTextSelectionDragPt.y))
+            let normalized = overshoot / max(1.0, Double(edgeZone))
+            let speedPtPerSec = 140.0 + normalized * normalized * 180.0
+            scrollDelta = min(1400.0, speedPtPerSec) * dt
+        } else if lastTextSelectionDragPt.y > threadBottom - edgeZone {
+            let overshoot = min(160.0, Double(lastTextSelectionDragPt.y - (threadBottom - edgeZone)))
+            let normalized = overshoot / max(1.0, Double(edgeZone))
+            let speedPtPerSec = 140.0 + normalized * normalized * 180.0
+            scrollDelta = -min(1400.0, speedPtPerSec) * dt
+        }
+
+        guard abs(scrollDelta) > 0.01 else { return false }
+
+        // Evaluate earlier-history pagination even if already clamped at current `threadMaxScrollY`
+        if scrollDelta > 0 &&
+            state.threadMaxScrollY > 0 &&
+            state.threadScrollY >= state.threadMaxScrollY - 120 &&
+            state.earlierCursor != nil &&
+            !state.loadingEarlier {
+            client.loadEarlierEntries()
+        }
+
+        guard state.threadMaxScrollY > 0 else { return false }
+        let nextY = max(0.0, min(state.threadMaxScrollY, state.threadScrollY + scrollDelta))
+        guard abs(nextY - state.threadScrollY) > 0.01 else { return false }
+
+        state.threadScrollY = nextY
+        state.scrollSpring.snap(to: nextY)
+        state.chatScrollActivityTime = state.elapsedTime
+        state.markDirty()
+        return true
     }
 
     // MARK: - Continuous Trackpad Pinch Gesture (`NSMagnificationGestureRecognizer`)
@@ -1969,7 +2053,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
         if textSelectionDragging {
+            lastTextSelectionDragPt = pt
+            if !textSelectionDidMove {
+                let dist = hypot(pt.x - textSelectionPointerDownPt.x, pt.y - textSelectionPointerDownPt.y)
+                if dist >= 4.0 {
+                    textSelectionDidMove = true
+                }
+            }
             renderer.selection.updateSelection(at: pt, atlas: renderer.atlas)
+            requestRender()
             return
         }
         if osrMouseDownActive, let webRect = webSlotRectPt() {
@@ -2076,7 +2168,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         // Check native text selection in Chat / Diffs
         if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
             controller.setFocus(.none)
-            textSelectionDragging = true
+            textSelectionDragging = renderer.selection.isDragging
+            textSelectionPointerDownPt = pt
+            textSelectionDidMove = false
+            lastTextSelectionDragPt = pt
             window?.makeFirstResponder(self)
             return
         }
@@ -2127,7 +2222,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if kind == .diffs {
                 if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
                     controller.setFocus(.none)
-                    textSelectionDragging = true
+                    textSelectionDragging = renderer.selection.isDragging
+                    textSelectionPointerDownPt = pt
+                    textSelectionDidMove = false
+                    lastTextSelectionDragPt = pt
                     window?.makeFirstResponder(self)
                     return
                 }
@@ -2179,7 +2277,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if hitSlot.kind == .diffs {
                 if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
                     controller.setFocus(.none)
-                    textSelectionDragging = true
+                    textSelectionDragging = renderer.selection.isDragging
+                    textSelectionPointerDownPt = pt
+                    textSelectionDidMove = false
+                    lastTextSelectionDragPt = pt
                     window?.makeFirstResponder(self)
                     return
                 }
@@ -2213,6 +2314,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if textSelectionDragging {
             renderer.selection.endSelection()
             textSelectionDragging = false
+            textSelectionDidMove = false
         }
         if osrMouseDownActive {
             osrMouseDownActive = false
@@ -2258,7 +2360,79 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 break
             }
         }
+        if state.expansionSpring.position < 0.5,
+           !state.newSessionSheet.isOpen,
+           !state.pairHostSheet.isOpen,
+           !renderer.commandPalette.isOpen,
+           !state.settingsOpen,
+           let scene = renderer.lastScene,
+           scene.chatColumnRectPt.contains(pt),
+           !scene.capsuleRectPt.contains(pt) {
+            presentChatContextMenu(at: pt, event: event)
+            return
+        }
         super.rightMouseDown(with: event)
+    }
+
+    private func presentChatContextMenu(at pt: CGPoint, event: NSEvent) {
+        if textSelectionDragging {
+            renderer.selection.endSelection()
+            textSelectionDragging = false
+            textSelectionDidMove = false
+        }
+        let clickedLine = renderer.selection.line(at: pt)
+        let hasChatSelection = renderer.selection.hasSelection && (renderer.selection.activeSurface == "chat")
+        // Require an unambiguous chat line under the right-click pointer (never pull an unrelated selection)
+        let turnMd: String? = {
+            guard let line = clickedLine, line.surface == "chat" else { return nil }
+            return renderer.chatVirtualizer.turnMarkdown(forBlockId: line.blockId)
+        }()
+        pendingContextMenuMarkdown = turnMd
+
+        let menu = NSMenu(title: "Chat")
+        menu.autoenablesItems = false
+
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(contextMenuCopySelection(_:)), keyEquivalent: "")
+        copyItem.target = self
+        copyItem.isEnabled = hasChatSelection
+        menu.addItem(copyItem)
+
+        let copyTurnItem = NSMenuItem(title: "Copy Turn as Markdown", action: #selector(contextMenuCopyTurnMarkdown(_:)), keyEquivalent: "")
+        copyTurnItem.target = self
+        copyTurnItem.isEnabled = (turnMd?.isEmpty == false)
+        menu.addItem(copyTurnItem)
+
+        menu.addItem(.separator())
+
+        let selectAllItem = NSMenuItem(title: "Select All", action: #selector(contextMenuSelectAllChat(_:)), keyEquivalent: "")
+        selectAllItem.target = self
+        selectAllItem.isEnabled = !state.entries.isEmpty || (state.livePartialText?.isEmpty == false)
+        menu.addItem(selectAllItem)
+
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        pendingContextMenuMarkdown = nil
+    }
+
+    @objc private func contextMenuCopySelection(_ sender: Any?) {
+        guard renderer.selection.activeSurface == "chat", renderer.selection.hasSelection else { return }
+        let text = renderer.selection.selectedText()
+        guard !text.isEmpty else { return }
+        copyToClipboard(text)
+    }
+
+    @objc private func contextMenuCopyTurnMarkdown(_ sender: Any?) {
+        guard let md = pendingContextMenuMarkdown, !md.isEmpty else { return }
+        copyToClipboard(md)
+    }
+
+    @objc private func contextMenuSelectAllChat(_ sender: Any?) {
+        controller.setFocus(.none)
+        renderer.selection.selectAll(
+            inSurface: "chat",
+            activeSessionId: state.activeSessionId,
+            isChatVisible: state.expansionSpring.position < 0.5
+        )
+        state.markDirty()
     }
 
     override func rightMouseDragged(with event: NSEvent) {
@@ -3610,9 +3784,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.markDirty()
             return
         }
+        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || renderer.commandPalette.isOpen || state.settingsOpen || state.focusTarget == .settings {
+            return
+        }
         if !state.terminalFocused && !renderer.selection.searchOpen {
-            let surface = renderer.selection.activeSurface ?? "chat"
-            renderer.selection.selectAll(inSurface: surface)
+            let isChatVisible = (state.expansionSpring.position < 0.5)
+            let surface = renderer.selection.activeSurface ?? (isChatVisible ? "chat" : "diff")
+            renderer.selection.selectAll(
+                inSurface: surface,
+                activeSessionId: state.activeSessionId,
+                isChatVisible: isChatVisible
+            )
             state.markDirty()
         }
     }
@@ -3817,6 +3999,41 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             osrBridge.sendKeyEvent(type: "char", keyCode: chars, modifiers: mods)
         }
         osrBridge.sendKeyEvent(type: "keyUp", keyCode: keyCodeStr, modifiers: mods)
+    }
+
+    // MARK: - Thin Lazy `NSAccessibility` Bridge (VoiceOver, Raycast, TextExpander, Homerow, Dictation)
+
+    override func resignFirstResponder() -> Bool {
+        if textSelectionDragging {
+            renderer.selection.endSelection()
+            textSelectionDragging = false
+            textSelectionDidMove = false
+        }
+        return super.resignFirstResponder()
+    }
+
+    override func isAccessibilityElement() -> Bool {
+        false
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .group
+    }
+
+    override func accessibilityLabel() -> String? {
+        "Superspace Workspace"
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        accessibilityBridge.children()
+    }
+
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        accessibilityBridge.hitTest(point)
+    }
+
+    override var accessibilityFocusedUIElement: Any? {
+        accessibilityBridge.focusedUIElement()
     }
 }
 

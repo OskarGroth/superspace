@@ -707,6 +707,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.toolChildSessionIdsById = [:]
             s.expandedToolIds = []
             s.expandedActivityGroupIds = []
+            s.expandedOverflowIds = []
             s.livePartialText = nil
             s.livePhase = "idle"
             s.livePendingCount = 0
@@ -1062,6 +1063,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.toolChildSessionIdsById = [:]
         s.expandedToolIds = []
         s.expandedActivityGroupIds = []
+        s.expandedOverflowIds = []
         s.livePartialText = nil
         s.livePhase = "idle"
         s.livePendingCount = 0
@@ -2320,6 +2322,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
                 for (tid, diffLines) in toolDiffHunks {
                     s.toolDiffHunksById[tid] = diffLines
+                }
+                if !toolOutputs.isEmpty || !toolInputs.isEmpty || !toolDiffHunks.isEmpty {
+                    s.toolMetadataVersion &+= 1
                 }
                 s.toolErrorsById.formUnion(toolErrors)
                 for (tid, stats) in toolPatchStats {
@@ -4390,6 +4395,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.toolOutputsById = toolOutputs
         s.toolInputsById = toolInputs
         s.toolDiffHunksById = toolDiffHunks
+        s.toolMetadataVersion &+= 1
         s.toolErrorsById = toolErrors
         s.toolPatchStatsById = toolPatchStats
         s.toolAgentIdsById = toolAgentIds
@@ -4421,18 +4427,21 @@ public final class SuperspaceClient: @unchecked Sendable {
             for (tid, outText) in toolOutputs {
                 s.toolOutputsById[tid] = outText
             }
+            s.toolMetadataVersion &+= 1
             changed = true
         }
         if !toolInputs.isEmpty {
             for (tid, inText) in toolInputs {
                 s.toolInputsById[tid] = inText
             }
+            s.toolMetadataVersion &+= 1
             changed = true
         }
         if !toolDiffHunks.isEmpty {
             for (tid, diffLines) in toolDiffHunks {
                 s.toolDiffHunksById[tid] = diffLines
             }
+            s.toolMetadataVersion &+= 1
             changed = true
         }
         if !toolErrors.isEmpty {
@@ -4858,7 +4867,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         var lines: [String] = []
         var totalChars = 0
         for key in sortedKeys {
-            if lines.count >= 8 || totalChars >= 900 { break }
+            if lines.count >= 40 || totalChars >= 6000 { break }
             let val = effectiveDict[key]
             let rendered: String
             if let s = val as? String {
@@ -4910,7 +4919,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             return nil
         }
         let rawText = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let cappedText: String? = rawText.isEmpty ? nil : (rawText.count > 4000 ? String(rawText.prefix(4000)) + "\n…" : rawText)
+        let cappedText: String? = rawText.isEmpty ? nil : (rawText.count > 48_000 ? String(rawText.prefix(48_000)) + "\n…" : rawText)
         let isError = (dict["isError"] as? Bool) ?? false
         let agentId = (dict["agentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let childSessionId = (dict["childSessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4921,7 +4930,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             var added = 0
             var removed = 0
             for hunk in hunks {
-                if let oldStart = hunk["oldStart"] as? Int, let newStart = hunk["newStart"] as? Int, capturedDiffLines.count < 36 {
+                if let oldStart = hunk["oldStart"] as? Int, let newStart = hunk["newStart"] as? Int, capturedDiffLines.count < 396 {
                     let oldLines = (hunk["oldLines"] as? Int) ?? 0
                     let newLines = (hunk["newLines"] as? Int) ?? 0
                     capturedDiffLines.append("@@ -\(oldStart),\(oldLines) +\(newStart),\(newLines) @@")
@@ -4933,8 +4942,8 @@ public final class SuperspaceClient: @unchecked Sendable {
                         } else if line.hasPrefix("-") && !line.hasPrefix("---") {
                             removed += 1
                         }
-                        if capturedDiffLines.count < 40 {
-                            capturedDiffLines.append(line.count > 160 ? String(line.prefix(159)) + "…" : line)
+                        if capturedDiffLines.count < 400 {
+                            capturedDiffLines.append(line.count > 240 ? String(line.prefix(239)) + "…" : line)
                         }
                     }
                 }

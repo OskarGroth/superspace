@@ -350,6 +350,50 @@ public enum UIPrimitives {
         return rects
     }
 
+    /// Draws a compact borderless inline overflow toggle (`Show more · N lines` / `Show less`)
+    /// with fitted text, shared Dark/Light theme tokens, and zero stroke borders.
+    @discardableResult
+    public static func drawOverflowToggle(
+        ctx: RenderContext,
+        hiddenLineCount: Int,
+        isExpanded: Bool,
+        x: Float,
+        y: Float,
+        maxW: Float,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) -> CGRect {
+        let pal = ctx.pal
+        let label = isExpanded
+            ? "Show less"
+            : "Show more · \(hiddenLineCount) \(hiddenLineCount == 1 ? "line" : "lines")"
+        let sizePt: CGFloat = 10.8
+        let role: FontRole = .medium
+        let padX: Float = 8
+        let h: Float = 18
+        let availTextW = CGFloat(max(16, maxW - padX * 2))
+        let fitted = ctx.atlas.truncateSingleLine(text: label, role: role, sizePt: sizePt, maxWidthPt: availTextW)
+        let labelW = Float(ctx.atlas.measureWidth(text: fitted, role: role, sizePt: sizePt))
+        let pillW = min(maxW, max(44, labelW + padX * 2))
+        let fill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.08),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.075),
+            pal.light
+        )
+        ctx.addSolidRect(
+            x: x, y: y, w: pillW, h: h,
+            radius: 7, fill: fill, border: .zero, borderWidth: 0,
+            opacity: opacity, clipPx: clipPx
+        )
+        ctx.drawLine(
+            fitted, x: x + padX, y: y + 2.4,
+            role: role, sizePt: sizePt,
+            color: pal.textSecondary, opacity: opacity * 0.94,
+            clipPx: clipPx
+        )
+        return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(pillW), height: CGFloat(h))
+    }
+
     /// Draws a borderless compact chip (`h: 24`, `radius: 12`, `borderWidth: 0`) with a subtle
     /// monochrome lift when selected (or soft warm amber wash when `selected && amberAccent`).
     @discardableResult

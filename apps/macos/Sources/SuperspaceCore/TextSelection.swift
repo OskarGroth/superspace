@@ -100,10 +100,13 @@ public final class NativeTextSelectionController {
     public var lines: [SelectableLine] = []
     private var keyToLineIndex: [SelectableLineKey: Int] = [:]
     private var nextOrdinalByBlock: [String: Int] = [:]
+    public weak var chatVirtualizer: ChatVirtualizer?
     public var anchor: SelectionAnchor?
     public var focus: SelectionAnchor?
     public var isDragging: Bool = false
     public var activeSurface: String?
+    public private(set) var selectionSessionId: String?
+    public private(set) var selectionLayoutEpoch: UInt64 = 0
 
     public var searchOpen: Bool = false
     public var searchQuery: String = ""
@@ -195,6 +198,13 @@ public final class NativeTextSelectionController {
         let localX = pt.x - line.rectPt.minX
         let offset = atlas.characterIndex(in: line.text, atXPt: localX, role: line.role, sizePt: line.sizePt)
         activeSurface = line.surface
+        if line.surface == "chat", let virt = chatVirtualizer {
+            selectionSessionId = virt.currentSessionId
+            selectionLayoutEpoch = virt.layoutEpoch
+        } else {
+            selectionSessionId = nil
+            selectionLayoutEpoch = 0
+        }
 
         if clickCount >= 3 {
             let utf16Len = (line.text as NSString).length
@@ -231,9 +241,42 @@ public final class NativeTextSelectionController {
         focus = nil
         isDragging = false
         activeSurface = nil
+        selectionSessionId = nil
+        selectionLayoutEpoch = 0
     }
 
-    public func selectAll(inSurface surface: String) {
+    /// Returns the selectable line directly under (or within small vertical forgiveness of) `pt`.
+    public func line(at pt: CGPoint) -> SelectableLine? {
+        guard let idx = hitTestLine(at: pt), idx < lines.count else { return nil }
+        return lines[idx]
+    }
+
+    public func selectAll(
+        inSurface surface: String,
+        activeSessionId: String? = nil,
+        isChatVisible: Bool = true
+    ) {
+        if surface == "chat" {
+            guard isChatVisible else {
+                clearSelection()
+                return
+            }
+            if let virt = chatVirtualizer {
+                if let expectedSid = activeSessionId, virt.currentSessionId != expectedSid {
+                    clearSelection()
+                    return
+                }
+                if let bounds = virt.fullThreadSelectionBounds() {
+                    activeSurface = surface
+                    selectionSessionId = virt.currentSessionId
+                    selectionLayoutEpoch = virt.layoutEpoch
+                    anchor = bounds.start
+                    focus = bounds.end
+                    isDragging = false
+                    return
+                }
+            }
+        }
         var firstIdx: Int?
         var lastIdx: Int?
         for (idx, line) in lines.enumerated() where line.surface == surface {
@@ -248,14 +291,37 @@ public final class NativeTextSelectionController {
         let lastLine = lines[endIdx]
         let endLen = (lastLine.text as NSString).length
         activeSurface = surface
+        selectionSessionId = (surface == "chat") ? chatVirtualizer?.currentSessionId : nil
+        selectionLayoutEpoch = (surface == "chat") ? (chatVirtualizer?.layoutEpoch ?? 0) : 0
         anchor = SelectionAnchor(surface: firstLine.surface, blockId: firstLine.blockId, lineOrdinal: firstLine.lineOrdinal, utf16Offset: 0)
         focus = SelectionAnchor(surface: lastLine.surface, blockId: lastLine.blockId, lineOrdinal: lastLine.lineOrdinal, utf16Offset: endLen)
         isDragging = false
     }
 
+    private func isChatSelectionValid(_ virtualizer: ChatVirtualizer) -> Bool {
+        if let boundSid = selectionSessionId, boundSid != virtualizer.currentSessionId {
+            return false
+        }
+        if selectionLayoutEpoch != 0 && selectionLayoutEpoch != virtualizer.layoutEpoch {
+            return false
+        }
+        return true
+    }
+
     /// Concatenates selected text slices across lines/blocks separated by `\n`.
+    /// When selecting in `"chat"` and either endpoint has scrolled off-screen, resolves the full
+    /// spanned range directly against `chatVirtualizer` (returning `""` if invalidated by session
+    /// switch, reflow, collapse, or live-tail commit).
     public func selectedText() -> String {
-        guard let (startLine, startOff, endLine, endOff) = resolvedOrderedSelection(), !lines.isEmpty else { return "" }
+        guard let a = anchor, let f = focus, a != f else { return "" }
+        if a.surface == "chat", let virtualizer = chatVirtualizer {
+            guard isChatSelectionValid(virtualizer) else { return "" }
+            if keyToLineIndex[a.key] == nil || keyToLineIndex[f.key] == nil {
+                guard virtualizer.anchorExists(a), virtualizer.anchorExists(f) else { return "" }
+                return virtualizer.extractSelectedText(from: a, to: f)
+            }
+        }
+        guard let (startLine, startOff, endLine, endOff) = resolvedOrderedSelection(forSurface: a.surface), !lines.isEmpty else { return "" }
         guard startLine <= endLine else { return "" }
 
         var parts: [String] = []
@@ -276,8 +342,19 @@ public final class NativeTextSelectionController {
     }
 
     /// Returns exact highlight rects in points for Metal to draw behind selected text.
-    public func selectionRects(forSurface surface: String, atlas: CoreTextAtlas) -> [CGRect] {
-        guard let (startLine, startOff, endLine, endOff) = resolvedOrderedSelection(), !lines.isEmpty else { return [] }
+    /// Optional `previewDragPointPt` computes a pure read-only focus preview without mutating `focus`.
+    public func selectionRects(
+        forSurface surface: String,
+        atlas: CoreTextAtlas,
+        previewDragPointPt: CGPoint? = nil
+    ) -> [CGRect] {
+        let effectiveFocus: SelectionAnchor?
+        if let dragPt = previewDragPointPt, isDragging, activeSurface == surface {
+            effectiveFocus = hitTestOrNearestLine(at: dragPt, inSurface: surface, atlas: atlas) ?? focus
+        } else {
+            effectiveFocus = focus
+        }
+        guard let (startLine, startOff, endLine, endOff) = resolvedOrderedSelection(forSurface: surface, focusOverride: effectiveFocus), !lines.isEmpty else { return [] }
         if let active = activeSurface, active != surface { return [] }
         guard startLine <= endLine else { return [] }
 
@@ -543,14 +620,75 @@ public final class NativeTextSelectionController {
 
     // MARK: - Private helpers
 
-    private func resolvedOrderedSelection() -> (startLine: Int, startOff: Int, endLine: Int, endOff: Int)? {
-        guard let a = anchor, let f = focus, a != f else { return nil }
-        guard let aIdx = keyToLineIndex[a.key], let fIdx = keyToLineIndex[f.key] else { return nil }
-        if aIdx < fIdx || (aIdx == fIdx && a.utf16Offset <= f.utf16Offset) {
-            return (aIdx, a.utf16Offset, fIdx, f.utf16Offset)
-        } else {
-            return (fIdx, f.utf16Offset, aIdx, a.utf16Offset)
+    private func resolvedOrderedSelection(
+        forSurface surface: String,
+        focusOverride: SelectionAnchor? = nil
+    ) -> (startLine: Int, startOff: Int, endLine: Int, endOff: Int)? {
+        guard let a = anchor, let f = (focusOverride ?? focus), a != f else { return nil }
+        guard a.surface == surface, f.surface == surface else { return nil }
+        if surface == "chat", let virtualizer = chatVirtualizer {
+            guard isChatSelectionValid(virtualizer) else { return nil }
         }
+        if let aIdx = keyToLineIndex[a.key], let fIdx = keyToLineIndex[f.key] {
+            if aIdx < fIdx || (aIdx == fIdx && a.utf16Offset <= f.utf16Offset) {
+                return (aIdx, a.utf16Offset, fIdx, f.utf16Offset)
+            } else {
+                return (fIdx, f.utf16Offset, aIdx, a.utf16Offset)
+            }
+        }
+
+        // Cross-viewport resolution for `"chat"`: clamp an off-screen start/end anchor against
+        // the currently visible chat lines in O(1) via `chatVirtualizer.compareAnchors`.
+        guard surface == "chat", let virtualizer = chatVirtualizer else { return nil }
+        if keyToLineIndex[a.key] == nil && !virtualizer.anchorExists(a) { return nil }
+        if keyToLineIndex[f.key] == nil && !virtualizer.anchorExists(f) { return nil }
+        var firstVisibleIdx: Int?
+        var lastVisibleIdx: Int?
+        for (idx, line) in lines.enumerated() where line.surface == surface {
+            if firstVisibleIdx == nil { firstVisibleIdx = idx }
+            lastVisibleIdx = idx
+        }
+        guard let firstIdx = firstVisibleIdx, let lastIdx = lastVisibleIdx else { return nil }
+
+        guard let order = virtualizer.compareAnchors(a, f) else { return nil }
+        let lo = (order == .orderedDescending) ? f : a
+        let hi = (order == .orderedDescending) ? a : f
+
+        let firstLine = lines[firstIdx]
+        let lastLine = lines[lastIdx]
+        let firstVisAnchor = SelectionAnchor(surface: surface, blockId: firstLine.blockId, lineOrdinal: firstLine.lineOrdinal, utf16Offset: 0)
+        let lastVisLen = (lastLine.text as NSString).length
+        let lastVisAnchor = SelectionAnchor(surface: surface, blockId: lastLine.blockId, lineOrdinal: lastLine.lineOrdinal, utf16Offset: lastVisLen)
+
+        if let cmpHiFirst = virtualizer.compareAnchors(hi, firstVisAnchor), cmpHiFirst == .orderedAscending {
+            return nil
+        }
+        if let cmpLoLast = virtualizer.compareAnchors(lo, lastVisAnchor), cmpLoLast == .orderedDescending {
+            return nil
+        }
+
+        let resolvedStartLine: Int
+        let resolvedStartOff: Int
+        if let loIdx = keyToLineIndex[lo.key] {
+            resolvedStartLine = loIdx
+            resolvedStartOff = lo.utf16Offset
+        } else {
+            resolvedStartLine = firstIdx
+            resolvedStartOff = 0
+        }
+
+        let resolvedEndLine: Int
+        let resolvedEndOff: Int
+        if let hiIdx = keyToLineIndex[hi.key] {
+            resolvedEndLine = hiIdx
+            resolvedEndOff = hi.utf16Offset
+        } else {
+            resolvedEndLine = lastIdx
+            resolvedEndOff = lastVisLen
+        }
+
+        guard resolvedStartLine <= resolvedEndLine else { return nil }
+        return (resolvedStartLine, resolvedStartOff, resolvedEndLine, resolvedEndOff)
     }
 
     private func hitTestLine(at pt: CGPoint) -> Int? {

@@ -375,6 +375,7 @@ public final class WorkspaceController {
         case .selectSession(let sid):
             setFocus(.none)
             selection.clearSelection()
+            chatVirtualizer?.resetForSessionChange(sessionId: sid)
             if sid == StressTestFixtures.sessionId {
                 executePaletteCommand(.loadChatStressTest)
                 return
@@ -478,8 +479,11 @@ public final class WorkspaceController {
                 ended: ended
             )
 
-        case .selectQuestionOption(let reqId, let question, let option):
-            if state.pendingRequests.first(where: { $0.requestId == reqId })?.ended == true {
+        case .selectQuestionOption(let reqId, let question, let option, let revision, let ended):
+            if ended { return }
+            guard let liveReq = state.pendingRequests.first(where: { $0.requestId == reqId }),
+                  !liveReq.ended,
+                  (revision == nil || liveReq.revision == revision) else {
                 return
             }
             state.selectQuestionOption(requestId: reqId, question: question, option: option)
@@ -606,6 +610,17 @@ public final class WorkspaceController {
                 state.expandedActivityGroupIds.remove(groupId)
             } else {
                 state.expandedActivityGroupIds.insert(groupId)
+            }
+            state.markDirty()
+
+        case .toggleOverflowExpand(let overflowId):
+            if state.expandedOverflowIds.contains(overflowId) {
+                state.expandedOverflowIds.remove(overflowId)
+            } else {
+                state.expandedOverflowIds.insert(overflowId)
+            }
+            if selection.activeSurface == "chat" {
+                selection.clearSelection()
             }
             state.markDirty()
 
@@ -940,6 +955,10 @@ public final class WorkspaceController {
             state.toolChildSessionIdsById.removeAll()
             state.expandedToolIds.removeAll()
             state.expandedActivityGroupIds.removeAll()
+            state.expandedOverflowIds.removeAll()
+            state.toolMetadataVersion &+= 1
+            selection.clearSelection()
+            chatVirtualizer?.resetForSessionChange(sessionId: payload.session.id)
             state.turnCheckpoints.removeAll()
             state.liveFocus = nil
             state.liveThoughtPreview = nil

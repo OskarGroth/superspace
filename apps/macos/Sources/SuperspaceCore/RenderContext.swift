@@ -420,7 +420,12 @@ public final class RenderContext {
     }
 
     /// Emits selection & `⌘F` search-match highlight quads over Chat and Diffs.
-    public func renderSelectionAndSearchHighlights(chatClipPx: SIMD4<Float>, diffSlotClipPx: SIMD4<Float>, splitChatAlpha: Float) {
+    public func renderSelectionAndSearchHighlights(
+        chatClipPx: SIMD4<Float>,
+        diffSlotClipPx: SIMD4<Float>,
+        splitChatAlpha: Float,
+        selectionDragPreviewPt: CGPoint? = nil
+    ) {
         if selection.searchOpen && !selection.searchQuery.isEmpty {
             selection.recomputeSearchMatches(atlas: atlas)
         } else if selection.searchQuery.isEmpty {
@@ -433,7 +438,7 @@ public final class RenderContext {
 
         func emitForSurface(_ surface: String, layer: RenderLayer, clipPx: SIMD4<Float>, alpha: Float) {
             activeLayer = layer
-            for r in selection.selectionRects(forSurface: surface, atlas: atlas) {
+            for r in selection.selectionRects(forSurface: surface, atlas: atlas, previewDragPointPt: selectionDragPreviewPt) {
                 addSolidRect(x: Float(r.minX), y: Float(r.minY), w: Float(r.width), h: Float(r.height), radius: 3, fill: selFill, opacity: alpha, clipPx: clipPx)
             }
             for (mi, m) in selection.searchMatches.enumerated() where m.lineIndex < selection.lines.count && selection.lines[m.lineIndex].surface == surface {

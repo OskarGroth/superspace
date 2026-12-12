@@ -108,6 +108,7 @@ public final class CoreTextAtlas {
         let sizeTenths: Int
         let maxWidthInt: Int
         let maxLines: Int
+        let ellipsisOnTruncate: Bool
     }
 
     private static func makeZeroedTexture(device: MTLDevice, width: Int, height: Int) -> MTLTexture {
@@ -213,20 +214,24 @@ public final class CoreTextAtlas {
     }
 
     /// Wraps text cleanly into lines fitting `maxWidthPt`, respecting explicit newlines and word boundaries.
+    /// When `ellipsisOnTruncate` is true and content exceeds `maxLines`, the final line is cleanly ellipsized.
     public func wrapLines(
         text: String,
         role: FontRole,
         sizePt: CGFloat,
         maxWidthPt: CGFloat,
-        maxLines: Int = 64
+        maxLines: Int = 64,
+        ellipsisOnTruncate: Bool = false
     ) -> [String] {
+        guard maxLines > 0 else { return [] }
         let cleanMaxW = max(24, Int(maxWidthPt.rounded(.down)))
         let key = WrapCacheKey(
             text: text,
             role: role,
             sizeTenths: Int((sizePt * 10).rounded()),
             maxWidthInt: cleanMaxW,
-            maxLines: maxLines
+            maxLines: maxLines,
+            ellipsisOnTruncate: ellipsisOnTruncate
         )
         if let cached = wrapCache[key] { return cached }
         if wrapCache.count > 2048 { wrapCache.removeAll(keepingCapacity: true) }
@@ -235,12 +240,20 @@ public final class CoreTextAtlas {
         let paragraphs = text.split(separator: "\n", omittingEmptySubsequences: false)
         var result: [String] = []
         result.reserveCapacity(min(paragraphs.count * 2, maxLines))
+        var truncated = false
 
-        for paraSub in paragraphs {
-            if result.count >= maxLines { break }
+        for (pIdx, paraSub) in paragraphs.enumerated() {
+            if result.count >= maxLines {
+                truncated = true
+                break
+            }
             let para = String(paraSub)
             if para.isEmpty {
                 result.append("")
+                if result.count >= maxLines && pIdx + 1 < paragraphs.count {
+                    truncated = true
+                    break
+                }
                 continue
             }
             let attr = NSAttributedString(
@@ -264,10 +277,27 @@ public final class CoreTextAtlas {
                 result.append(lineStr)
                 start += count
             }
+            if start < utf16Len {
+                truncated = true
+                break
+            }
+            if result.count >= maxLines && pIdx + 1 < paragraphs.count {
+                truncated = true
+                break
+            }
         }
 
-        if result.count == maxLines && text.count > 4 {
-            // Check if truncated; add ellipsis cleanly on last line if needed
+        if truncated && ellipsisOnTruncate && !result.isEmpty {
+            let lastIdx = result.count - 1
+            let lastLine = result[lastIdx].trimmingCharacters(in: .whitespaces)
+            let ellipsisW = measureWidth(text: "…", role: role, sizePt: sizePt)
+            if lastLine.isEmpty {
+                result[lastIdx] = "…"
+            } else if measureWidth(text: lastLine, role: role, sizePt: sizePt) + ellipsisW <= CGFloat(cleanMaxW) {
+                result[lastIdx] = lastLine + "…"
+            } else {
+                result[lastIdx] = truncateSingleLine(text: lastLine + " …", role: role, sizePt: sizePt, maxWidthPt: CGFloat(cleanMaxW))
+            }
         }
         wrapCache[key] = result
         return result
@@ -323,6 +353,46 @@ public final class CoreTextAtlas {
         let prefix = ns.substring(to: count)
         let remainder = count < utf16Len ? ns.substring(from: count) : ""
         return (prefix, remainder)
+    }
+
+    /// Linearly splits a long uninterrupted token into chunks fitting `maxWidthPt` using a single
+    /// `CTTypesetter` and UTF-16 cursor (O(L) instead of quadratic suffix slicing/caching).
+    public func splitLongTokenIntoChunks(
+        text: String,
+        role: FontRole,
+        sizePt: CGFloat,
+        maxWidthPt: CGFloat,
+        maxChunks: Int
+    ) -> (chunks: [(text: String, widthPt: Float)], truncated: Bool) {
+        guard !text.isEmpty, maxChunks > 0 else { return ([], !text.isEmpty) }
+        let avail = max(8, maxWidthPt)
+        let ns = text as NSString
+        let utf16Len = ns.length
+        let ctFont = font(role: role, sizePt: sizePt)
+        let attr = NSAttributedString(
+            string: text,
+            attributes: [NSAttributedString.Key(kCTFontAttributeName as String): ctFont]
+        )
+        let typesetter = CTTypesetterCreateWithAttributedString(attr)
+        var chunks: [(text: String, widthPt: Float)] = []
+        chunks.reserveCapacity(min(16, maxChunks))
+
+        var start = 0
+        while start < utf16Len && chunks.count < maxChunks {
+            var count = CTTypesetterSuggestClusterBreak(typesetter, start, Double(avail))
+            if count <= 0 {
+                let firstRange = ns.rangeOfComposedCharacterSequence(at: start)
+                count = max(1, firstRange.length)
+            }
+            count = min(count, utf16Len - start)
+            let range = CFRange(location: start, length: count)
+            let ctLine = CTTypesetterCreateLine(typesetter, range)
+            let width = Float(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            let chunkStr = ns.substring(with: NSRange(location: start, length: count))
+            chunks.append((chunkStr, width))
+            start += count
+        }
+        return (chunks, start < utf16Len)
     }
 
     private func cachedLine(text: String, role: FontRole, sizePt: CGFloat) -> CachedLine {

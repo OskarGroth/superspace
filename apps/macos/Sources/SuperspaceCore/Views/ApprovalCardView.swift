@@ -23,7 +23,7 @@ public enum ApprovalCardView {
             lower.hasPrefix("execute")
     }
 
-    private static func formattedHeaderTitle(for req: PendingRequestModel) -> String {
+    public static func formattedHeaderTitle(for req: PendingRequestModel) -> String {
         if let explicit = req.title?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
             return explicit
         }
@@ -46,14 +46,15 @@ public enum ApprovalCardView {
         return "Allow \(req.toolName)?"
     }
 
-    /// Renders the pending request card above `capsuleRect` and returns the card's top Y coordinate in points.
+    /// Renders the pending request card above `capsuleRect` and returns the card's top Y coordinate
+    /// and full bounding rect in points.
     public static func render(
         ctx: RenderContext,
         req: PendingRequestModel,
         state: WorkspaceState,
         capsuleRect: CGRect,
         windowW: Float
-    ) -> Float {
+    ) -> (topY: Float, cardRectPt: CGRect) {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let scale = ctx.scale
@@ -280,7 +281,7 @@ public enum ApprovalCardView {
                     )
                     ctx.drawLine(opt.label, x: ox + 9, y: cy + 7.5, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip)
                     if !req.ended {
-                        ctx.hitRegions.append(HitRegion(rectPt: oRect, action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label)))
+                        ctx.hitRegions.append(HitRegion(rectPt: oRect, action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label, revision: req.revision, ended: false)))
                     }
                     ox += ow + 6
                 }
@@ -347,6 +348,6 @@ public enum ApprovalCardView {
             }
         }
 
-        return cardY
+        return (cardY, CGRect(x: CGFloat(cardX), y: CGFloat(cardY), width: CGFloat(cardW), height: CGFloat(bodyH)))
     }
 }
