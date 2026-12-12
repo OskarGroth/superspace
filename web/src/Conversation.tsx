@@ -228,7 +228,13 @@ export function Conversation(props: {
 
   const running = createMemo(() => (phase() ? phase() === 'working' : props.session.status === 'working' || props.session.status === 'waiting'));
   const hasStepsStrip = createMemo(() => Boolean(props.session.checklist?.length));
-  const view = createMemo(() => toRows(entries(), running(), { suppressInlineSteps: hasStepsStrip() }));
+  const view = createMemo(() =>
+    toRows(entries(), running(), {
+      suppressInlineSteps: hasStepsStrip(),
+      backend: props.session.backend,
+      isReview: Boolean(props.session.reviewOf),
+    }),
+  );
   const rows = createMemo(() => (phase() === 'working' ? [...view().rows, STREAMING] : view().rows));
   const edge = createMemo(() => (state().cursor ? (state().earlierFailed ? 'Couldn’t load earlier messages' : 'Loading earlier…') : ''));
   const [atEnd, setAtEnd] = createSignal(true);

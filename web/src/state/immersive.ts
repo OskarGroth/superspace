@@ -3,7 +3,8 @@
 // while workspace UI recedes into a Sky-inspired stacked frosted glass card + floating action strip.
 // Intentionally local-only (never mutates WorkspaceSpec or pollutes Workspace Undo history).
 
-import type { Entry, LiveState, WorkspaceSlot } from '../../../shared/types.ts';
+import type { BackendId, Entry, LiveState, WorkspaceSlot } from '../../../shared/types.ts';
+import { classifyToolUse, pairTurnToolResults } from '../rows.ts';
 import { Store } from './store.ts';
 
 export type ImmersiveHudState = 'collapsed' | 'card' | 'history';
@@ -130,9 +131,9 @@ export function pickImmersibleSlot(visibleSlots: readonly WorkspaceSlot[]): Work
   return preferred ?? candidates[0];
 }
 
-function summarizeToolLabel(name: string, input?: Record<string, unknown>): string {
-  const cleanName = name.replace(/^mcp__[^_]+__/, '');
-  if (!input) return cleanName;
+function summarizeClassifiedToolLabel(name: string, input?: Record<string, unknown>, externalServer?: string): string {
+  const baseName = externalServer ? `${externalServer} · ${name}` : name.replace(/^mcp__superspace__/, '');
+  if (!input) return baseName;
   const raw =
     (typeof input.description === 'string' && input.description) ||
     (typeof input.file_path === 'string' && input.file_path.split('/').pop()) ||
@@ -140,31 +141,21 @@ function summarizeToolLabel(name: string, input?: Record<string, unknown>): stri
     (typeof input.pattern === 'string' && input.pattern) ||
     (typeof input.query === 'string' && input.query) ||
     (typeof input.command === 'string' && input.command.split('\n')[0]);
-  if (!raw) return cleanName;
+  if (!raw) return baseName;
   const compact = raw.trim().slice(0, 32);
-  return compact ? `${cleanName} · ${compact}${raw.trim().length > 32 ? '…' : ''}` : cleanName;
+  return compact ? `${baseName} · ${compact}${raw.trim().length > 32 ? '…' : ''}` : baseName;
 }
 
 /**
  * Extracts the latest prompt, compact tool pills, and reply for the Sky-style single-turn card
  * without duplicating full conversation state.
  */
-export function extractLatestSkyTurn(entries: readonly Entry[], live: LiveState | null): SkyTurnSummary {
-  const resultsById = new Map<string, Extract<Entry, { kind: 'tool-result' }>>();
-  for (const e of entries) {
-    if (e.kind === 'tool-result') resultsById.set(e.toolUseId, e);
-  }
-
-  const turns: Entry[][] = [];
-  for (const e of entries) {
-    if (e.kind === 'user' || e.kind === 'compact-summary') {
-      turns.push([e]);
-    } else if (turns.length > 0) {
-      turns[turns.length - 1]!.push(e);
-    } else if (e.kind === 'assistant' || e.kind === 'tool-use') {
-      turns.push([e]);
-    }
-  }
+export function extractLatestSkyTurn(
+  entries: readonly Entry[],
+  live: LiveState | null,
+  opts?: { backend?: BackendId; isReview?: boolean },
+): SkyTurnSummary {
+  const { turns, results: resultsByUseId } = pairTurnToolResults(entries);
 
   const buildTurnCard = (turn: Entry[], isLatest: boolean, idx: number): SkyTurnCard => {
     let promptText: string | undefined;
@@ -176,11 +167,13 @@ export function extractLatestSkyTurn(entries: readonly Entry[], live: LiveState 
         promptText = stripImmersiveContextPrefix(e.text.trim());
       } else if (e.kind === 'assistant' && e.text.trim()) {
         lastAssistant = e.text.trim();
-      } else if (e.kind === 'tool-use' && !IGNORED_META_TOOLS.has(e.name)) {
-        const res = resultsById.get(e.toolUseId);
+      } else if (e.kind === 'tool-use') {
+        const cls = classifyToolUse(e, opts?.backend, Boolean(opts?.isReview));
+        if (!cls.externalServer && IGNORED_META_TOOLS.has(cls.name)) continue;
+        const res = resultsByUseId.get(e.id);
         allTools.push({
           id: e.toolUseId,
-          label: summarizeToolLabel(e.name, e.input),
+          label: summarizeClassifiedToolLabel(cls.name, cls.input, cls.externalServer),
           done: Boolean(res),
           ...(res?.isError ? { failed: true } : {}),
         });
@@ -188,13 +181,40 @@ export function extractLatestSkyTurn(entries: readonly Entry[], live: LiveState 
     }
 
     if (isLatest && live?.activeTools?.length) {
-      const seen = new Set(allTools.map((t) => t.id));
+      const exactIdxById = new Map<string, number>();
+      const aliasIdxById = new Map<string, number>();
+      allTools.forEach((t, idx) => {
+        exactIdxById.set(t.id, idx);
+        // Normalize turn-prefixed transcript IDs strictly according to backend so derived aliases
+        // never overwrite unrelated exact IDs (e.g. Claude `a` vs `t1:a`).
+        const stripped =
+          opts?.backend === 'codex'
+            ? t.id.replace(/^t\d+:/, '')
+            : opts?.backend === 'antigravity'
+              ? t.id.replace(/^t\d+:/, '').replace(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:/i, '')
+              : t.id;
+        if (stripped && stripped !== t.id && !aliasIdxById.has(stripped)) {
+          aliasIdxById.set(stripped, idx);
+        }
+      });
       for (const active of live.activeTools) {
-        if (seen.has(active.id) || IGNORED_META_TOOLS.has(active.name)) continue;
+        const isExtActive = active.name.startsWith('mcp__');
         const summary = active.summary?.trim();
         const label = summary
           ? `${active.name} · ${summary.slice(0, 32)}${summary.length > 32 ? '…' : ''}`
           : active.name;
+        const existingIdx = exactIdxById.get(active.id) ?? aliasIdxById.get(active.id);
+        if (existingIdx !== undefined) {
+          // Only reconcile with an unfinished transcript entry so a new running tool reusing a
+          // completed tool's ID never overwrites the completed outcome or inherits `done`/`failed`.
+          if (!allTools[existingIdx]!.done) {
+            if (isExtActive && !active.name.startsWith('mcp__superspace__')) {
+              allTools[existingIdx] = { ...allTools[existingIdx]!, label };
+            }
+            continue;
+          }
+        }
+        if (!isExtActive && IGNORED_META_TOOLS.has(active.name)) continue;
         allTools.push({ id: active.id, label, done: false });
       }
     }

@@ -2,10 +2,91 @@
 // of thinking and ordinary tool work fold cleanly ("Worked for …" / "Working · …") while keeping
 // mid-turn assistant narration, subagents, artifacts, errors, and the active live tail unfolded.
 
-import type { Entry } from '../../shared/types.ts';
+import { SUPERSPACE_TOOLS, type BackendId, type Entry } from '../../shared/types.ts';
 import { canRender } from './extensions.ts';
 
 export type ToolResult = Extract<Entry, { kind: 'tool-result' }>;
+export type ToolUseEntry = Extract<Entry, { kind: 'tool-use' }>;
+
+export interface ClassifiedToolUse {
+  name: string;
+  input: Record<string, any>;
+  isHostSuperspace: boolean;
+  hostTool?: string;
+  externalServer?: string;
+}
+
+const HOST_SUPERSPACE_TOOLS = new Set<string>(SUPERSPACE_TOOLS);
+
+/**
+ * Single authoritative UI classifier for tool-use provenance across Claude, Codex, and Antigravity.
+ * Prevents external MCP tools from receiving native UI treatment (`Agent`, `Edit`, `Bash`, `TodoWrite`,
+ * or Superspace host labels/rows) and unwraps ACP `call_mcp_tool` wrappers consistently even when
+ * structured `mcpServer` is present.
+ */
+export function classifyToolUse(use: ToolUseEntry, backend?: BackendId, isReview = false): ClassifiedToolUse {
+  const raw = (use.input && typeof use.input === 'object' ? use.input : {}) as Record<string, any>;
+  if (use.mcpServer) {
+    if (backend === 'antigravity' && use.name === 'call_mcp_tool' && typeof raw.ToolName === 'string' && raw.ToolName.trim()) {
+      const innerArgs = raw.Arguments && typeof raw.Arguments === 'object' && !Array.isArray(raw.Arguments) ? raw.Arguments : raw;
+      return { name: raw.ToolName.trim(), input: innerArgs, isHostSuperspace: false, externalServer: use.mcpServer };
+    }
+    const matchingExtPrefix = `mcp__${use.mcpServer}__`;
+    let stripped = use.name;
+    if (stripped.startsWith(matchingExtPrefix) && stripped.length > matchingExtPrefix.length) {
+      stripped = stripped.slice(matchingExtPrefix.length);
+    } else if (stripped.startsWith('mcp__superspace__')) {
+      stripped = stripped.slice('mcp__superspace__'.length);
+    }
+    return { name: stripped || use.name, input: raw, isHostSuperspace: false, externalServer: use.mcpServer };
+  }
+  if (backend === 'antigravity' && use.name === 'call_mcp_tool' && typeof raw.ServerName === 'string' && typeof raw.ToolName === 'string') {
+    const rawSrv = raw.ServerName;
+    const rawTn = raw.ToolName;
+    const srv = rawSrv.trim();
+    const tn = rawTn.trim();
+    if (srv && tn) {
+      const hasArgs = Object.prototype.hasOwnProperty.call(raw, 'Arguments') && raw.Arguments !== undefined;
+      const validArgs = !hasArgs || (raw.Arguments !== null && typeof raw.Arguments === 'object' && !Array.isArray(raw.Arguments));
+      // Require positive runner-persisted `hostTool` provenance so ambiguous legacy kind-only
+      // records (`kind: 'call_mcp_tool'` with no name) can never acquire trusted host UI treatment.
+      const exactHost =
+        !isReview &&
+        validArgs &&
+        use.hostTool === rawTn &&
+        rawSrv === 'superspace' &&
+        rawTn === tn &&
+        HOST_SUPERSPACE_TOOLS.has(rawTn);
+      const innerArgs = validArgs && hasArgs ? (raw.Arguments as Record<string, any>) : validArgs ? {} : raw;
+      if (exactHost) return { name: `mcp__superspace__${tn}`, input: innerArgs, isHostSuperspace: true, hostTool: tn };
+      return { name: tn, input: innerArgs, isHostSuperspace: false, externalServer: srv === 'superspace' ? 'external:superspace' : srv };
+    }
+  }
+  // Direct `mcp__superspace__*` is host-owned ONLY on non-review Claude sessions (absent backend === Claude).
+  if (use.name.startsWith('mcp__superspace__')) {
+    const suffix = use.name.slice('mcp__superspace__'.length);
+    const isHost = !isReview && (backend === undefined || backend === 'claude') && HOST_SUPERSPACE_TOOLS.has(suffix);
+    if (!isHost) {
+      return { name: suffix, input: raw, isHostSuperspace: false, externalServer: 'external:superspace' };
+    }
+    return { name: use.name, input: raw, isHostSuperspace: true, hostTool: suffix };
+  }
+  // Direct external `mcp__<server>__<tool>` identifiers (never treat as native tools).
+  const mcpMatch = use.name.match(/^mcp__(.+?)__(.+)$/);
+  if (mcpMatch) {
+    const rest = use.name.slice(5);
+    const ambiguous = mcpMatch[2].includes('__');
+    if (ambiguous) {
+      return { name: rest, input: raw, isHostSuperspace: false, externalServer: 'external' };
+    }
+    const srv = mcpMatch[1] === 'superspace' ? 'external:superspace' : mcpMatch[1];
+    return { name: mcpMatch[2], input: raw, isHostSuperspace: false, externalServer: srv };
+  }
+  // Bare host tool names are host-owned ONLY on non-review Codex (`dynamicToolCall`) sessions;
+  // absent backend defaults to Claude Code (where host tools are prefixed `mcp__superspace__`).
+  const isHostBare = !isReview && backend === 'codex' && HOST_SUPERSPACE_TOOLS.has(use.name);
+  return { name: use.name, input: raw, isHostSuperspace: isHostBare, ...(isHostBare ? { hostTool: use.name } : {}) };
+}
 
 export type Row =
   | { kind: 'entry'; id: string; entry: Entry; live: boolean }
@@ -15,26 +96,26 @@ export type Row =
 export interface ToRowsOptions {
   /** When the pinned hairline Steps strip is active, suppress redundant inline TodoWrite/update_steps/update_focus rows in the latest turn. */
   suppressInlineSteps?: boolean;
+  /** Session backend, used to distinguish host-owned MCP tools from external spoofs on Antigravity/Codex. */
+  backend?: BackendId;
+  /** True for immutable read-only review sessions (which register zero Superspace host tools). */
+  isReview?: boolean;
 }
 
 const isPrompt = (e: Entry) => e.kind === 'user' || e.kind === 'compact-summary';
 const LIVE_KEEP_TAIL = 3;
 
-const NARRATIVE_TOOL_NAMES = new Set([
-  'mcp__superspace__start_session',
-  'start_session',
-  'mcp__superspace__present_artifact',
-  'present_artifact',
-  'Agent',
-  'Task',
-]);
-
 const INLINE_STEP_META_TOOLS = new Set(['TodoWrite', 'update_steps', 'update_focus']);
+const HOST_NARRATIVE_TOOL_NAMES = new Set(['start_session', 'present_artifact']);
 
-function isNarrativePinned(e: Entry): boolean {
+function isNarrativePinned(e: Entry, backend?: BackendId, isReview = false): boolean {
   if (e.kind === 'assistant') return true;
   if (e.kind === 'notice' && e.tone === 'error') return true;
-  if (e.kind === 'tool-use' && NARRATIVE_TOOL_NAMES.has(e.name)) return true;
+  if (e.kind === 'tool-use') {
+    const cls = classifyToolUse(e, backend, isReview);
+    if (cls.isHostSuperspace && cls.hostTool && HOST_NARRATIVE_TOOL_NAMES.has(cls.hostTool)) return true;
+    if (!cls.externalServer && (cls.name === 'Agent' || cls.name === 'Task')) return true;
+  }
   return false;
 }
 
@@ -52,23 +133,53 @@ function stepCount(entries: Entry[]): number {
  * batches once they grow past the visible tail while keeping mid-turn narration, subagents,
  * artifacts, recent activity, and errors unfolded.
  */
+/**
+ * Pairs tool-result entries with their preceding tool-use entries scoped per turn (with safe
+ * fallback to an immediately preceding turn's still-unmatched tool-use when a mixed Claude user
+ * record emitted user text before tool_results). Results are keyed by the matched `tool-use` entry
+ * `id` so reused `toolUseId`s across turns never cross provenance boundaries.
+ */
+export function pairTurnToolResults(entries: readonly Entry[]): { turns: Entry[][]; visible: Entry[]; results: Map<string, ToolResult> } {
+  const rawTurns: Entry[][] = [];
+  for (const e of entries) {
+    if (isPrompt(e) || rawTurns.length === 0) rawTurns.push([e]);
+    else rawTurns[rawTurns.length - 1].push(e);
+  }
+
+  const results = new Map<string, ToolResult>();
+  const turns: Entry[][] = [];
+  const visible: Entry[] = [];
+
+  for (const rawTurn of rawTurns) {
+    const pendingUses = new Map<string, ToolUseEntry[]>();
+    const consumedResultIds = new Set<string>();
+    for (const e of rawTurn) {
+      if (e.kind === 'tool-use') {
+        const list = pendingUses.get(e.toolUseId) ?? [];
+        list.push(e);
+        pendingUses.set(e.toolUseId, list);
+      } else if (e.kind === 'tool-result') {
+        const matchedUse = pendingUses.get(e.toolUseId)?.shift();
+        if (matchedUse) {
+          results.set(matchedUse.id, e);
+          consumedResultIds.add(e.id);
+        }
+      }
+    }
+    const visibleTurn = rawTurn.filter((e) => e.kind !== 'tool-result' || !consumedResultIds.has(e.id));
+    if (visibleTurn.length) {
+      turns.push(visibleTurn);
+      visible.push(...visibleTurn);
+    }
+  }
+
+  return { turns, visible, results };
+}
+
 export function toRows(all: Entry[], running: boolean, opts?: ToRowsOptions): { rows: Row[]; results: Map<string, ToolResult> } {
   // An extension entry this page can't render isn't shown at all, not even as an empty row.
   const entries = all.filter((e) => e.kind !== 'extension' || canRender(e.extension));
-  const results = new Map<string, ToolResult>();
-  const uses = new Set<string>();
-  for (const e of entries) {
-    if (e.kind === 'tool-result') results.set(e.toolUseId, e);
-    else if (e.kind === 'tool-use') uses.add(e.toolUseId);
-  }
-  const visible = entries.filter((e) => e.kind !== 'tool-result' || !uses.has(e.toolUseId));
-
-  // Split into turns, each starting at a prompt (the first may start mid-turn after paging).
-  const turns: Entry[][] = [];
-  for (const e of visible) {
-    if (isPrompt(e) || turns.length === 0) turns.push([e]);
-    else turns[turns.length - 1].push(e);
-  }
+  const { turns, results } = pairTurnToolResults(entries);
 
   const rows: Row[] = [];
   turns.forEach((turn, i) => {
@@ -78,7 +189,11 @@ export function toRows(all: Entry[], running: boolean, opts?: ToRowsOptions): { 
     const rawBody = turn.slice(head.length);
     const body =
       opts?.suppressInlineSteps && isLastTurn
-        ? rawBody.filter((e) => !(e.kind === 'tool-use' && INLINE_STEP_META_TOOLS.has(e.name) && !results.get(e.toolUseId)?.isError))
+        ? rawBody.filter((e) => {
+            if (e.kind !== 'tool-use' || results.get(e.id)?.isError) return true;
+            const cls = classifyToolUse(e, opts?.backend, Boolean(opts?.isReview));
+            return !(!cls.externalServer && INLINE_STEP_META_TOOLS.has(cls.name));
+          })
         : rawBody;
     for (const e of head) rows.push({ kind: 'entry', id: e.id, entry: e, live });
 
@@ -93,7 +208,7 @@ export function toRows(all: Entry[], running: boolean, opts?: ToRowsOptions): { 
         if (!run.length) return;
         const hasWork = run.some((e) => e.kind === 'tool-use' || e.kind === 'thinking');
         if (hasWork && run.length >= options.minFoldLen) {
-          const failed = run.filter((e) => e.kind === 'tool-use' && results.get(e.toolUseId)?.isError).length;
+          const failed = run.filter((e) => e.kind === 'tool-use' && results.get(e.id)?.isError).length;
           const timingScope = [...(isFirstRun ? head : []), ...run, ...(nextBoundary ? [nextBoundary] : [])];
           rows.push({
             kind: 'fold',
@@ -113,9 +228,9 @@ export function toRows(all: Entry[], running: boolean, opts?: ToRowsOptions): { 
 
       for (const e of items) {
         const foldable =
-          !isNarrativePinned(e) &&
+          !isNarrativePinned(e, opts?.backend, Boolean(opts?.isReview)) &&
           (options.liveFold
-            ? e.kind === 'thinking' || (e.kind === 'tool-use' && results.has(e.toolUseId))
+            ? e.kind === 'thinking' || (e.kind === 'tool-use' && results.has(e.id))
             : e.kind === 'thinking' || e.kind === 'tool-use' || e.kind === 'notice');
         if (foldable) {
           run.push(e);
@@ -150,7 +265,7 @@ export function toRows(all: Entry[], running: boolean, opts?: ToRowsOptions): { 
       return;
     }
     const work = body.slice(0, lastAssistant);
-    const worthFolding = work.some((e) => !isNarrativePinned(e) && (e.kind === 'tool-use' || e.kind === 'thinking'));
+    const worthFolding = work.some((e) => !isNarrativePinned(e, opts?.backend, Boolean(opts?.isReview)) && (e.kind === 'tool-use' || e.kind === 'thinking'));
     if (!worthFolding) {
       for (const e of body) rows.push({ kind: 'entry', id: e.id, entry: e, live });
       return;

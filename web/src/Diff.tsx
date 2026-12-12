@@ -38,8 +38,9 @@ function fromStrings(oldText: string, newText: string): FileDiff {
   return fromHunks(structuredPatch('a', 'b', oldText, newText, '', '', { context: 3 }).hunks);
 }
 
-/** Diffs for edit-like tool calls, preferring the patch Claude Code recorded with the result. */
-export function editDiffs(use: ToolUse, result?: ToolResult): FileDiff[] | undefined {
+/** Diffs for native edit-like tool calls, preferring the patch Claude Code recorded with the result. */
+export function editDiffs(use: ToolUse, result?: ToolResult, isExternal = false): FileDiff[] | undefined {
+  if (isExternal || use.mcpServer) return undefined;
   const i = use.input as Record<string, any>;
   if (!['Edit', 'MultiEdit', 'Write'].includes(use.name)) return undefined;
   if (result?.patch?.length) return [fromHunks(result.patch)];

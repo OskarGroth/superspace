@@ -726,13 +726,13 @@ function QuestionCard(props: PendingCardProps) {
           <fieldset class="question">
             <legend class="card-title">{question().question}</legend>
             <div class="options">
-              <For each={question().options} keyed={(o) => o.label}>
+              <For each={question().options} keyed={(o) => o.value ?? o.label}>
                 {(option) => (
                   <button
                     type="button"
-                    class={['option', { on: picked()[question().question]?.includes(option().label) ?? false }]}
-                    aria-pressed={picked()[question().question]?.includes(option().label) ? 'true' : 'false'}
-                    onClick={() => toggle(question().question, option().label, question().multiSelect)}
+                    class={['option', { on: picked()[question().question]?.includes(option().value ?? option().label) ?? false }]}
+                    aria-pressed={picked()[question().question]?.includes(option().value ?? option().label) ? 'true' : 'false'}
+                    onClick={() => toggle(question().question, option().value ?? option().label, question().multiSelect)}
                   >
                     <span class="option-label">{option().label}</span>
                     <Show when={option().description}>

@@ -439,11 +439,24 @@ export function runClaude(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO): 
   const guardedFiles = launchOpts.guardedFiles?.filter(Boolean) ?? [];
   const isInteractivePrompt = (toolName: string) => toolName === 'AskUserQuestion' || toolName === 'ExitPlanMode';
 
+  const retiredRequestIds = new Set<string>();
   // The request itself was logged off the wire (see spawn); here it waits for Oskar, auto-denies in
-  // review mode, or auto-allows unguarded executable tools immediately in live Super mode.
+  // review mode or on malformed/duplicate requests, or auto-allows unguarded executable tools in Super mode.
   const canUseTool: CanUseTool = (toolName, input, o) => {
     if (isReview) {
+      retiredRequestIds.add(o.requestId);
       const deny: PermissionResult = { behavior: 'deny', message: 'Read-only second opinion: not available.' };
+      io.log({ dir: 'in', by: 'runner', msg: { type: 'control_response', matched: true, response: { subtype: 'success', request_id: o.requestId, response: deny } } });
+      return Promise.resolve(deny);
+    }
+    if (typeof toolName !== 'string' || !toolName.trim() || retiredRequestIds.has(o.requestId) || waiting.has(o.requestId)) {
+      retiredRequestIds.add(o.requestId);
+      const prev = waiting.get(o.requestId);
+      if (prev) {
+        waiting.delete(o.requestId);
+        prev.resolve({ behavior: 'deny', message: 'Duplicate permission request invalidated.' });
+      }
+      const deny: PermissionResult = { behavior: 'deny', message: 'Invalid or duplicate tool request.' };
       io.log({ dir: 'in', by: 'runner', msg: { type: 'control_response', matched: true, response: { subtype: 'success', request_id: o.requestId, response: deny } } });
       return Promise.resolve(deny);
     }
@@ -451,11 +464,13 @@ export function runClaude(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO): 
       if (guardedPaths.length || guardedFiles.length) {
         const verdict = checkGuardedToolCall(toolName, input, launch.cwd, guardedPaths, guardedFiles);
         if (verdict.blocked) {
+          retiredRequestIds.add(o.requestId);
           const deny: PermissionResult = { behavior: 'deny', message: verdict.reason ?? 'Blocked by Superspace guard.' };
           io.log({ dir: 'in', by: 'runner', msg: { type: 'control_response', matched: true, response: { subtype: 'success', request_id: o.requestId, response: deny } } });
           return Promise.resolve(deny);
         }
       }
+      retiredRequestIds.add(o.requestId);
       const allow: PermissionResult = { behavior: 'allow', updatedInput: input };
       io.log({ dir: 'in', by: 'runner', msg: { type: 'control_response', matched: true, response: { subtype: 'success', request_id: o.requestId, response: allow } } });
       return Promise.resolve(allow);
@@ -463,7 +478,7 @@ export function runClaude(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO): 
     return new Promise((resolve) => {
       waiting.set(o.requestId, { resolve, toolName, input });
       // Claude Code withdrew it (its turn was stopped): nothing is sent back for it.
-      o.signal.addEventListener('abort', () => (waiting.delete(o.requestId), resolve(null)), { once: true });
+      o.signal.addEventListener('abort', () => (waiting.delete(o.requestId), retiredRequestIds.add(o.requestId), resolve(null)), { once: true });
     });
   };
 
@@ -563,7 +578,11 @@ export function runClaude(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO): 
       }),
   );
 
-  io.log({ dir: 'in', by: 'runner', msg: { type: 'control_request', request_id: INIT_ID, request: { subtype: 'initialize', permissionMode: launchedMode } } });
+  io.log({
+    dir: 'in',
+    by: 'runner',
+    msg: { type: 'control_request', request_id: INIT_ID, request: { subtype: 'initialize', permissionMode: launchedMode, ...(isReview ? { review: true } : {}) } },
+  });
   const q = query({ prompt: inbox, options: sdkOptions(launch, env, canUseTool, spawn, isReview ? undefined : tools) });
   q.initializationResult().then(
     (response) => {
@@ -602,6 +621,7 @@ export function runClaude(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO): 
     answer(requestId, response, by) {
       const r = response as PermissionResult;
       const result: PermissionResult = r?.behavior === 'allow' ? r : { behavior: 'deny', message: typeof (r as any)?.message === 'string' ? (r as any).message : 'Denied in Superspace.' };
+      retiredRequestIds.add(requestId);
       const entry = waiting.get(requestId);
       waiting.delete(requestId);
       const matched = Boolean(entry);
@@ -628,12 +648,21 @@ export function runClaude(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO): 
             // non-plan, unguarded executable permission prompts already waiting on screen.
             if (nextMode === 'super') {
               for (const [reqId, entry] of [...waiting.entries()]) {
+                if (typeof entry.toolName !== 'string' || !entry.toolName.trim()) {
+                  waiting.delete(reqId);
+                  retiredRequestIds.add(reqId);
+                  const deny: PermissionResult = { behavior: 'deny', message: 'Invalid tool request: missing tool name.' };
+                  entry.resolve(deny);
+                  io.log({ dir: 'in', by, msg: { type: 'control_response', matched: true, response: { subtype: 'success', request_id: reqId, response: deny } } });
+                  continue;
+                }
                 if (isInteractivePrompt(entry.toolName)) continue;
                 if (guardedPaths.length || guardedFiles.length) {
                   const verdict = checkGuardedToolCall(entry.toolName, entry.input, launch.cwd, guardedPaths, guardedFiles);
                   if (verdict.blocked) continue;
                 }
                 waiting.delete(reqId);
+                retiredRequestIds.add(reqId);
                 const allow: PermissionResult = { behavior: 'allow', updatedInput: entry.input };
                 entry.resolve(allow);
                 io.log({ dir: 'in', by, msg: { type: 'control_response', matched: true, response: { subtype: 'success', request_id: reqId, response: allow } } });

@@ -4,6 +4,27 @@
 export const BACKENDS = ['claude', 'codex', 'antigravity'] as const;
 export type BackendId = (typeof BACKENDS)[number];
 
+/** Canonical Superspace host-owned tool names (dependency-free so host reducers, runners, and web share one list). */
+export const SUPERSPACE_TOOLS = [
+  'list_sessions',
+  'read_session',
+  'send_message',
+  'start_session',
+  'present_artifact',
+  'mission_tasks',
+  'propose_widget',
+  'get_workspace',
+  'mutate_workspace',
+  'goal',
+  'list_artifacts',
+  'read_artifact',
+  'patch_artifact',
+  'list_client_apps',
+  'present_client_app',
+  'submit_brief',
+] as const;
+export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
+
 /** Where one of Superspace's sessions stands. */
 export type SessionStatus = 'working' | 'waiting' | 'idle' | 'not-running';
 
@@ -94,6 +115,8 @@ export interface ChecklistMeta {
 
 export interface QuestionOption {
   label: string;
+  /** Optional opaque backend option identifier (e.g. ACP `optionId`) so submissions never confuse labels with IDs. */
+  value?: string;
   description?: string;
 }
 
@@ -284,6 +307,12 @@ export interface LiveActiveTool {
   startedAt: number;
 }
 
+/** Read-only summary of an external MCP server reported by a session backend (zero credentials/args). */
+export interface LiveMcpServer {
+  name: string;
+  status: 'connected' | 'failed' | 'pending' | 'unknown';
+}
+
 /** Live state of a session Superspace drives. */
 export interface LiveState {
   phase: 'starting' | 'working' | 'idle' | 'exited';
@@ -300,6 +329,8 @@ export interface LiveState {
   focus?: string;
   /** Tools currently executing mid-turn across Claude, Codex, and Antigravity. */
   activeTools?: LiveActiveTool[];
+  /** Connected external MCP servers reported by this session (read-only status metadata only). */
+  mcpServers?: LiveMcpServer[];
   /** Designated client device that most recently prompted this session (for single-device audio cues). */
   activeDeviceId?: string;
   /** The model actually running (a full id), as Claude Code reports it. */
@@ -540,7 +571,7 @@ export type Entry =
   | (EntryBase & { kind: 'compact-summary'; text: string })
   | (EntryBase & { kind: 'assistant'; text: string })
   | (EntryBase & { kind: 'thinking'; text: string })
-  | (EntryBase & { kind: 'tool-use'; toolUseId: string; name: string; input: Record<string, unknown> })
+  | (EntryBase & { kind: 'tool-use'; toolUseId: string; name: string; mcpServer?: string; hostTool?: string; input: Record<string, unknown> })
   | (EntryBase & {
       kind: 'tool-result';
       toolUseId: string;

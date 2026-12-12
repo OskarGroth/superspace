@@ -37,6 +37,8 @@ export interface AgentIO {
   log(line: Omit<LogLine, 't'>): void;
   /** Starts the agent's process. The runner watches it: its stderr, and its exit ends the session. */
   spawn(command: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv): ChildProcessByStdio<Writable, Readable, Readable>;
+  /** Registers an ephemeral runtime secret (e.g. local bridge token) to scrub from runner logs and stderr. */
+  redactSecret?(secret: string): void;
 }
 
 /** A running agent, as the runner drives it on the host's commands. Each call is logged. */

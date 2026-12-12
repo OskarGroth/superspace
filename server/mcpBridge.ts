@@ -7,7 +7,7 @@
 // baked in and zero local imports) into the runner's private `tmpdir` socket folder guarantees
 // the bridge always loads cleanly without ever weakening Seatbelt's guard on `STATE_DIR`.
 
-import { SERVER, TOOL_SPECS, TOOLS } from './agentTools.ts';
+import { INSTRUCTIONS, SERVER, TOOL_SPECS, TOOLS } from './agentTools.ts';
 
 /** Returns standalone ESM source for the runner-local stdio MCP bridge. */
 export function buildMcpBridgeSource(): string {
@@ -21,18 +21,23 @@ export function buildMcpBridgeSource(): string {
   );
   const toolsJson = JSON.stringify([...TOOLS]);
   const serverNameJson = JSON.stringify(SERVER);
+  const instructionsJson = JSON.stringify(INSTRUCTIONS);
 
   return `// Auto-generated runner-local Superspace MCP stdio bridge (zero external imports).
 import { connect } from 'node:net';
-import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 
 const SOCKET = process.env.SUPERSPACE_MCP_SOCKET ?? '';
 const TOKEN = process.env.SUPERSPACE_MCP_TOKEN ?? '';
 const SERVER_NAME = ${serverNameJson};
+const SERVER_INSTRUCTIONS = ${instructionsJson};
 const ALLOWED_TOOLS = new Set(${toolsJson});
 const TOOL_DEFS = ${specsJson};
-const MAX_LINE_BYTES = 256 * 1024;
+// 8 MiB accommodates valid multi-edit patch_artifact and 256 KiB UTF-8 payloads even under worst-case JSON escaping.
+const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const CALL_TIMEOUT_MS = Number(process.env.SUPERSPACE_TOOL_WAIT_MS) || 10 * 60_000;
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIG = BigInt(Number.MIN_SAFE_INTEGER);
 
 const inFlight = new Map();
 
@@ -48,6 +53,128 @@ function stripToolSummary(args) {
     out[k] = v;
   }
   return out;
+}
+
+function isValidRpcId(id) {
+  return typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id));
+}
+
+function idKey(id) {
+  return (typeof id === 'number' ? 'n:' : 's:') + String(id);
+}
+
+/**
+ * Inspects a JSON object string in a single O(N) pass for all occurrences of a property name at a
+ * target object nesting depth (targetDepth === 1 for top-level 'id', targetDepth === 2 inside
+ * 'params' for 'requestId'). Rejects duplicate occurrences and unsafe/fractional numeric tokens.
+ */
+function inspectJsonIdToken(line, propName, parentProp) {
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let i = 0;
+  const n = line.length;
+  let count = 0;
+  let firstResult = { found: false };
+  let inTargetParent = !parentProp;
+  let parentDepth = 0;
+  while (i < n) {
+    const ch = line.charCodeAt(i);
+    if (inStr) {
+      if (esc) { esc = false; }
+      else if (ch === 92) { esc = true; }
+      else if (ch === 34) { inStr = false; }
+      i++;
+      continue;
+    }
+    if (ch === 34) {
+      let endStr = i + 1;
+      let sEsc = false;
+      while (endStr < n) {
+        const c = line.charCodeAt(endStr);
+        if (sEsc) { sEsc = false; }
+        else if (c === 92) { sEsc = true; }
+        else if (c === 34) { break; }
+        endStr++;
+      }
+      if (endStr >= n) return count === 1 && firstResult.found && firstResult.valid ? firstResult : { found: count > 0, valid: false };
+      const targetDepth = parentProp ? 2 : 1;
+      let key;
+      if ((depth === 1 || depth === 2) && endStr - i <= 64) {
+        try { key = JSON.parse(line.slice(i, endStr + 1)); } catch { key = undefined; }
+      }
+      let j = endStr + 1;
+      while (j < n && (line.charCodeAt(j) === 32 || line.charCodeAt(j) === 9 || line.charCodeAt(j) === 13 || line.charCodeAt(j) === 10)) j++;
+      if (line.charCodeAt(j) === 58) {
+        j++;
+        while (j < n && (line.charCodeAt(j) === 32 || line.charCodeAt(j) === 9 || line.charCodeAt(j) === 13 || line.charCodeAt(j) === 10)) j++;
+        if (parentProp && depth === 1 && key === parentProp && line.charCodeAt(j) === 123) {
+          inTargetParent = true;
+          parentDepth = 2;
+          depth++;
+          i = j + 1;
+          continue;
+        }
+        if (depth === targetDepth && inTargetParent && key === propName) {
+          count++;
+          if (count > 1) return { found: true, valid: false };
+          if (line.charCodeAt(j) === 34) {
+            let k = j + 1;
+            let vEsc = false;
+            while (k < n) {
+              const c = line.charCodeAt(k);
+              if (vEsc) { vEsc = false; }
+              else if (c === 92) { vEsc = true; }
+              else if (c === 34) {
+                try { firstResult = { found: true, valid: true, id: JSON.parse(line.slice(j, k + 1)) }; } catch { firstResult = { found: true, valid: false }; }
+                i = k + 1;
+                break;
+              }
+              k++;
+            }
+            if (!firstResult.found) return { found: true, valid: false };
+            continue;
+          }
+          let k = j;
+          while (k < n && k - j < 1024) {
+            const c = line.charCodeAt(k);
+            if (c === 44 || c === 125 || c === 93 || c === 32 || c === 9 || c === 13 || c === 10) break;
+            k++;
+          }
+          // Require an explicit JSON delimiter after a numeric token so truncated oversized prefixes (e.g. "31" of "319") never pass as complete IDs.
+          if (k >= n) {
+            return { found: true, valid: false };
+          }
+          const rawTok = line.slice(j, k);
+          if (/^-?(?:0|[1-9]\\d*)$/.test(rawTok)) {
+            try {
+              const big = BigInt(rawTok);
+              firstResult = big > MAX_SAFE_BIG || big < MIN_SAFE_BIG ? { found: true, valid: false } : { found: true, valid: true, id: Number(rawTok) };
+            } catch {
+              firstResult = { found: true, valid: false };
+            }
+          } else {
+            firstResult = { found: true, valid: false };
+          }
+          i = k;
+          continue;
+        }
+      }
+      i = endStr + 1;
+      continue;
+    }
+    if (ch === 123 || ch === 91) depth++;
+    else if (ch === 125 || ch === 93) {
+      if (parentProp && inTargetParent && depth === parentDepth) inTargetParent = false;
+      depth--;
+    }
+    i++;
+  }
+  return count > 0 ? firstResult : { found: false };
+}
+
+function inspectTopLevelJsonRpcId(line) {
+  return inspectJsonIdToken(line, 'id', null);
 }
 
 function callRunner(reqKey, tool, args) {
@@ -70,12 +197,12 @@ function callRunner(reqKey, tool, args) {
     timer.unref();
 
     sock.on('connect', () => {
-      sock.write(JSON.stringify({ token: TOKEN, tool, args }) + '\\n');
+      sock.write(JSON.stringify({ token: TOKEN, reqId: reqKey, tool, args }) + '\\n');
     });
     sock.setEncoding('utf8');
     sock.on('data', (chunk) => {
       buf += chunk;
-      if (buf.length > MAX_LINE_BYTES) return done({ text: 'Oversized response from Superspace runner', error: true });
+      if (Buffer.byteLength(buf, 'utf8') > MAX_LINE_BYTES) return done({ text: 'Oversized response from Superspace runner', error: true });
       const nl = buf.indexOf('\\n');
       if (nl < 0) return;
       try {
@@ -90,28 +217,188 @@ function callRunner(reqKey, tool, args) {
   });
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+// Streaming O(1)-memory top-level JSON-RPC id tracker for oversized lines where "id" may appear
+// either before or AFTER a multi-megabyte payload.
+function createStreamingTopLevelIdScanner() {
+  const decoder = new StringDecoder('utf8');
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let strBuf = '';
+  let strTooLong = false;
+  let expectColon = false;
+  let expectIdValue = false;
+  let readingNum = false;
+  let numBuf = '';
+  let readingIdStr = false;
+  let idStrBuf = '';
+  let count = 0;
+  let first = { found: false };
 
-rl.on('line', (line) => {
+  function finishNum() {
+    readingNum = false;
+    if (/^-?(?:0|[1-9]\\d*)$/.test(numBuf)) {
+      try {
+        const big = BigInt(numBuf);
+        first = big > MAX_SAFE_BIG || big < MIN_SAFE_BIG ? { found: true, valid: false } : { found: true, valid: true, id: Number(numBuf) };
+      } catch {
+        first = { found: true, valid: false };
+      }
+    } else {
+      first = { found: true, valid: false };
+    }
+    numBuf = '';
+  }
+
+  function appendKeyChar(chStr) {
+    if (depth !== 1 || strTooLong) return;
+    if (strBuf.length < 64) strBuf += chStr;
+    else strTooLong = true;
+  }
+
+  function feedText(s) {
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charCodeAt(i);
+      if (readingIdStr) {
+        if (idStrBuf.length < 2048) idStrBuf += s[i];
+        if (esc) { esc = false; }
+        else if (ch === 92) { esc = true; }
+        else if (ch === 34) {
+          readingIdStr = false;
+          try { first = { found: true, valid: true, id: JSON.parse(idStrBuf) }; } catch { first = { found: true, valid: false }; }
+          idStrBuf = '';
+        }
+        continue;
+      }
+      if (readingNum) {
+        if (ch === 44 || ch === 125 || ch === 93 || ch === 32 || ch === 9 || ch === 13 || ch === 10) {
+          finishNum();
+          // fall through to process delimiter ch
+        } else {
+          if (numBuf.length < 1024) numBuf += s[i];
+          continue;
+        }
+      }
+      if (inStr) {
+        if (esc) { esc = false; appendKeyChar(s[i]); }
+        else if (ch === 92) { esc = true; appendKeyChar(s[i]); }
+        else if (ch === 34) {
+          inStr = false;
+          if (depth === 1 && !strTooLong) {
+            try {
+              if (JSON.parse('"' + strBuf + '"') === 'id') expectColon = true;
+            } catch {}
+          }
+          strBuf = '';
+          strTooLong = false;
+        } else {
+          appendKeyChar(s[i]);
+        }
+        continue;
+      }
+      if (expectIdValue) {
+        if (ch === 32 || ch === 9 || ch === 13 || ch === 10) continue;
+        expectIdValue = false;
+        count++;
+        if (count > 1) {
+          first = { found: true, valid: false };
+          // still process structural char below
+        } else if (ch === 34) {
+          readingIdStr = true;
+          idStrBuf = '"';
+          esc = false;
+          continue;
+        } else if ((ch >= 48 && ch <= 57) || ch === 45) {
+          readingNum = true;
+          numBuf = s[i];
+          continue;
+        } else {
+          first = { found: true, valid: false };
+        }
+      }
+      if (expectColon) {
+        if (ch === 32 || ch === 9 || ch === 13 || ch === 10) continue;
+        expectColon = false;
+        if (ch === 58) { expectIdValue = true; continue; }
+      }
+      if (ch === 34) { inStr = true; esc = false; strBuf = ''; strTooLong = false; }
+      else if (ch === 123 || ch === 91) depth++;
+      else if (ch === 125 || ch === 93) depth--;
+    }
+  }
+
+  function feed(buf) {
+    feedText(decoder.write(buf));
+  }
+
+  function finish() {
+    const tail = decoder.end();
+    if (tail) feedText(tail);
+    if (readingNum || readingIdStr || expectIdValue) return { found: true, valid: false };
+    return count === 1 ? first : count > 1 ? { found: true, valid: false } : { found: false };
+  }
+
+  return { feed, finish };
+}
+
+function handleOversizedLine(inspected) {
+  if (inspected.found && inspected.valid) {
+    writeJson({
+      jsonrpc: '2.0',
+      id: inspected.id,
+      error: { code: -32600, message: 'Request exceeds maximum bridge payload size (8 MiB)' },
+    });
+  } else {
+    writeJson({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Request exceeds maximum bridge payload size (8 MiB)' },
+    });
+  }
+}
+
+function handleLine(line) {
   if (!line.trim()) return;
-  if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) return;
+  const inspectedId = inspectTopLevelJsonRpcId(line);
   let msg;
   try {
     msg = JSON.parse(line);
   } catch {
     return;
   }
-  if (!msg || typeof msg !== 'object') return;
-  const hasId = msg.id !== undefined && msg.id !== null;
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+  const hasOwnId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
   const method = typeof msg.method === 'string' ? msg.method : '';
 
-  // Handle MCP cancellation notifications so cancelled calls immediately close their runner socket.
-  if (!hasId) {
-    if (method === 'notifications/cancelled' && msg.params?.requestId !== undefined && msg.params?.requestId !== null) {
-      const cancel = inFlight.get(String(msg.params.requestId));
-      if (cancel) cancel();
+  // Handle MCP cancellation notifications using strict raw-token validation so fractional or duplicate IDs never round into an active ID.
+  if (!hasOwnId) {
+    if (method === 'notifications/cancelled') {
+      const inspectedCancel = inspectJsonIdToken(line, 'requestId', 'params');
+      if (inspectedCancel.found && inspectedCancel.valid && isValidRpcId(msg.params?.requestId) && inspectedCancel.id === msg.params.requestId) {
+        const cancel = inFlight.get(idKey(inspectedCancel.id));
+        if (cancel) cancel();
+      }
     }
     return;
+  }
+
+  // Strictly validate JSON-RPC id: only strings and safe integers (never null, objects, booleans, floats, duplicate id keys, or unsafe >2^53 ints).
+  if (!isValidRpcId(msg.id) || (inspectedId.found && !inspectedId.valid)) {
+    return writeJson({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid JSON-RPC request id' },
+    });
+  }
+
+  // Enforce in-flight request ID uniqueness BEFORE ALL method handlers (including ping/initialize/tools/list).
+  const reqKey = idKey(msg.id);
+  if (inFlight.has(reqKey)) {
+    return writeJson({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32600, message: 'Duplicate in-flight request id' },
+    });
   }
 
   if (method === 'initialize') {
@@ -123,6 +410,7 @@ rl.on('line', (line) => {
         protocolVersion: version,
         capabilities: { tools: {} },
         serverInfo: { name: SERVER_NAME, version: '0.1.0' },
+        instructions: SERVER_INSTRUCTIONS,
       },
     });
   }
@@ -144,7 +432,6 @@ rl.on('line', (line) => {
         result: { content: [{ type: 'text', text: 'Unknown Superspace tool: ' + name }], isError: true },
       });
     }
-    const reqKey = String(msg.id);
     const args = stripToolSummary(msg.params?.arguments);
     void callRunner(reqKey, name, args).then((ans) => {
       writeJson({
@@ -160,6 +447,65 @@ rl.on('line', (line) => {
   }
 
   writeJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found: ' + method } });
+}
+
+// Bounded streaming byte line reader: never buffers more than MAX_LINE_BYTES per line.
+let chunks = [];
+let bufferedBytes = 0;
+let droppingOversized = false;
+let oversizedScanner = null;
+
+function flushCurrentLine() {
+  if (droppingOversized) {
+    handleOversizedLine(oversizedScanner ? oversizedScanner.finish() : { found: false });
+    droppingOversized = false;
+    oversizedScanner = null;
+    chunks = [];
+    bufferedBytes = 0;
+    return;
+  }
+  if (bufferedBytes === 0) return;
+  const full = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes);
+  chunks = [];
+  bufferedBytes = 0;
+  let end = full.length;
+  if (end > 0 && full[end - 1] === 13) end--;
+  handleLine(full.subarray(0, end).toString('utf8'));
+}
+
+process.stdin.on('data', (chunk) => {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+  let offset = 0;
+  while (offset < buf.length) {
+    const nl = buf.indexOf(10, offset);
+    const segEnd = nl >= 0 ? nl : buf.length;
+    const seg = buf.subarray(offset, segEnd);
+    if (!droppingOversized) {
+      if (bufferedBytes + seg.length > MAX_LINE_BYTES) {
+        oversizedScanner = createStreamingTopLevelIdScanner();
+        for (const prev of chunks) oversizedScanner.feed(prev);
+        oversizedScanner.feed(seg);
+        chunks = [];
+        bufferedBytes = 0;
+        droppingOversized = true;
+      } else if (seg.length > 0) {
+        chunks.push(seg);
+        bufferedBytes += seg.length;
+      }
+    } else if (seg.length > 0 && oversizedScanner) {
+      oversizedScanner.feed(seg);
+    }
+    if (nl >= 0) {
+      flushCurrentLine();
+      offset = nl + 1;
+    } else {
+      offset = buf.length;
+    }
+  }
+});
+
+process.stdin.on('end', () => {
+  if (droppingOversized || bufferedBytes > 0) flushCurrentLine();
 });
 `;
 }

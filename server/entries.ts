@@ -4,6 +4,7 @@
 import type { DiffHunk, Entry } from '../shared/types.ts';
 import { unwrap } from '../shared/envelope.ts';
 import { attachedFileName } from './attachments.ts';
+import { resolveClaudeBlockExternalServer } from './streamState.ts';
 
 export type RawRecord = Record<string, any>;
 
@@ -140,7 +141,9 @@ export function toEntries(rec: RawRecord): Entry[] {
         });
       }
     });
-    if (text || images || files.length) out.unshift(...userTextEntries(`${uuid}:t`, ts, text, images, files, imageKeys));
+    // Emit tool_result blocks BEFORE accompanying user text so results answer the prior turn's
+    // tool_use blocks and the user text cleanly starts the next turn.
+    if (text || images || files.length) out.push(...userTextEntries(`${uuid}:t`, ts, text, images, files, imageKeys));
     return out;
   }
 
@@ -159,12 +162,14 @@ export function toEntries(rec: RawRecord): Entry[] {
       } else if (block?.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
         out.push({ id, ts, kind: 'thinking', text: block.thinking });
       } else if (block?.type === 'tool_use') {
+        const mcpServer = resolveClaudeBlockExternalServer(block as Record<string, unknown>);
         out.push({
           id,
           ts,
           kind: 'tool-use',
           toolUseId: String(block.id ?? ''),
           name: String(block.name ?? 'tool'),
+          ...(mcpServer ? { mcpServer } : {}),
           input: (capInput(block.input ?? {}) as Record<string, unknown>) ?? {},
         });
       }

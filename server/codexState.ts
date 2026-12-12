@@ -5,8 +5,9 @@
 import type { Answer, ChecklistItem, PendingRequest, Question } from '../shared/types.ts';
 import type { AnswerPayload } from './backends.ts';
 import type { LogLine } from './runner.ts';
-import { byOskar, capInputWithFlag, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
+import { byOskar, capInputWithFlag, cleanMetaString, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
 import { parseCodexRateLimits } from './quota.ts';
+import { redactStructuredSecrets } from './acpState.ts';
 
 const MAX_REPLY = 30_000;
 
@@ -58,10 +59,11 @@ function codexQuestions(params: any): { ui: Question[]; meta: { id: string; ques
  * answers marked `isSecret` so secrets never sit in plaintext inside stream.jsonl.
  */
 export function codexRedactLog(line: LogLine): string {
-  const json = JSON.stringify(line);
-  if (!json.includes('data:') && !json.includes('"base64"') && !json.includes('"secretKeys"')) return json;
   const secretKeys = new Set<string>(Array.isArray(line.msg?.secretKeys) ? line.msg.secretKeys : []);
-  return JSON.stringify(line, (key, value) => {
+  const itemType = line.msg?.params?.item?.type;
+  const isToolItem = itemType === 'mcpToolCall' || itemType === 'dynamicToolCall';
+  const safeLine = redactStructuredSecrets(line, { scrubJsonStrings: isToolItem });
+  return JSON.stringify(safeLine, (key, value) => {
     if (secretKeys.size && key === 'answers' && value && typeof value === 'object') {
       const redacted: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
@@ -120,6 +122,41 @@ export function codexBuildAnswer(pending: PendingRequest | undefined, stale: boo
   }
   const decision = answer.remember === 'session' ? 'acceptForSession' : 'accept';
   return { response: { method, result: { decision } } };
+}
+
+const CODEX_ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
+/**
+ * Shared Codex item external-server identity resolver used identically by `codexAgent.ts`,
+ * `codexState.ts`, and `codexEntries.ts`. Returns a collision-free internal identity key:
+ * `'conflicted'`, `'absent'`, or `'srv:' + rawServer` (complete, untruncated).
+ */
+export function resolveCodexItemExternalServer(item: Record<string, unknown>): string | undefined {
+  const hasOwnServer = Object.prototype.hasOwnProperty.call(item, 'server') && item.server !== undefined;
+  const rawSrv = typeof item.server === 'string' ? item.server.replace(CODEX_ANSI_ESCAPE, '').trim() : '';
+  if (item.type === 'mcpToolCall') {
+    return !rawSrv ? (hasOwnServer ? 'conflicted' : 'absent') : `srv:${rawSrv}`;
+  }
+  if (item.type === 'dynamicToolCall' && hasOwnServer) {
+    return !rawSrv ? 'conflicted' : `srv:${rawSrv}`;
+  }
+  return undefined;
+}
+
+export function displayCodexServer(key: string): string {
+  if (key === 'conflicted') return 'external:conflicted';
+  if (key === 'absent') return 'external';
+  const raw = key.startsWith('srv:') ? key.slice(4) : key;
+  if (raw === 'superspace') return 'external:superspace';
+  return raw.length > 120 ? raw.slice(0, 120) : raw;
+}
+
+function codexQualifiedMcpName(server: string, rawTool: string): string {
+  const exact = `mcp__${server}__`;
+  if (rawTool.startsWith(exact) && rawTool.length > exact.length) return rawTool;
+  const m = rawTool.match(/^mcp__(.+?)__(.+)$/);
+  const bare = m ? m[2] : rawTool;
+  return `${exact}${bare}`;
 }
 
 export function codexInitialState(): StreamState {
@@ -283,12 +320,24 @@ export function codexReduce(s: StreamState, line: LogLine): void {
     return finish(s);
   }
 
+  // Runner cancelled/declined a waiting request due to duplicate ID or provenance conflict.
+  if (m.type === 'codex_request_cancelled' && typeof m.requestId === 'string') {
+    s.pendingById.delete(m.requestId);
+    s.inputs.delete(m.requestId);
+    s.stale.delete(m.requestId);
+    return finish(s);
+  }
+
   // Server-initiated requests (have both `method` and non-null `id`, including numeric 0).
   const hasId = m.id !== undefined && m.id !== null;
   if (typeof m.method === 'string' && hasId) {
     const reqKey = String(m.id);
     if (!s.pendingById.has(reqKey) && !s.answered.has(reqKey)) {
       const p = m.params ?? {};
+      const itemIdStr = typeof p.itemId === 'string' && p.itemId ? p.itemId : undefined;
+      const extMcpName = itemIdStr ? s.codexExternalServers?.get(itemIdStr) : undefined;
+      const extMcp = extMcpName ? { name: displayCodexServer(extMcpName), source: 'codex' } : undefined;
+      const extConflicted = extMcpName === 'conflicted';
       if (m.method === 'item/commandExecution/requestApproval' || m.method === 'execCommandApproval') {
         active(s);
         const approvalId = typeof p.approvalId === 'string' && p.approvalId.trim() ? p.approvalId.trim().slice(0, 120) : undefined;
@@ -301,13 +350,16 @@ export function codexReduce(s: StreamState, line: LogLine): void {
           if (host || protocol) networkContext = { ...(host ? { host } : {}), ...(protocol ? { protocol } : {}) };
         }
         const isV2Command = m.method === 'item/commandExecution/requestApproval';
-        s.inputs.set(reqKey, { method: m.method, params: p, ...(approvalId ? { approvalId } : {}) });
+        s.inputs.set(reqKey, { rawId: m.id, method: m.method, params: p, ...(approvalId ? { approvalId } : {}) });
         const capped = capInputWithFlag({ command: p.command, cwd: p.cwd });
+        if (extConflicted) s.stale.add(reqKey);
         s.pendingById.set(reqKey, {
           requestId: reqKey,
           kind: 'permission',
           toolName: 'Command',
-          toolUseId: typeof p.itemId === 'string' ? p.itemId : undefined,
+          toolUseId: itemIdStr,
+          ...(extMcp ? { mcpServer: extMcp } : {}),
+          ...(extConflicted ? { ended: true, defaultToNo: true } : {}),
           description: typeof p.reason === 'string' ? p.reason : typeof p.command === 'string' ? p.command : undefined,
           ...(decisionReason ? { decisionReason } : {}),
           ...(networkContext ? { networkContext } : {}),
@@ -320,13 +372,16 @@ export function codexReduce(s: StreamState, line: LogLine): void {
         });
       } else if (m.method === 'item/fileChange/requestApproval' || m.method === 'applyPatchApproval') {
         active(s);
-        s.inputs.set(reqKey, { method: m.method, params: p });
+        s.inputs.set(reqKey, { rawId: m.id, method: m.method, params: p });
         const capped = capInputWithFlag(p);
+        if (extConflicted) s.stale.add(reqKey);
         s.pendingById.set(reqKey, {
           requestId: reqKey,
           kind: 'permission',
           toolName: 'File edit',
-          toolUseId: typeof p.itemId === 'string' ? p.itemId : undefined,
+          toolUseId: itemIdStr,
+          ...(extMcp ? { mcpServer: extMcp } : {}),
+          ...(extConflicted ? { ended: true, defaultToNo: true } : {}),
           description: typeof p.reason === 'string' ? p.reason : undefined,
           input: capped.input,
           ...(capped.truncated ? { inputTruncated: true } : {}),
@@ -335,12 +390,16 @@ export function codexReduce(s: StreamState, line: LogLine): void {
         });
       } else if (m.method === 'item/permissions/requestApproval') {
         active(s);
-        s.inputs.set(reqKey, { method: m.method, params: p });
+        s.inputs.set(reqKey, { rawId: m.id, method: m.method, params: p });
         const capped = capInputWithFlag(p.permissions);
+        if (extConflicted) s.stale.add(reqKey);
         s.pendingById.set(reqKey, {
           requestId: reqKey,
           kind: 'permission',
           toolName: 'Permissions',
+          ...(itemIdStr ? { toolUseId: itemIdStr } : {}),
+          ...(extMcp ? { mcpServer: extMcp } : {}),
+          ...(extConflicted ? { ended: true, defaultToNo: true } : {}),
           description: typeof p.reason === 'string' ? p.reason : 'Codex requested additional permissions',
           input: capped.input,
           ...(capped.truncated ? { inputTruncated: true } : {}),
@@ -351,7 +410,7 @@ export function codexReduce(s: StreamState, line: LogLine): void {
         active(s);
         const parsed = codexQuestions(p);
         if (parsed) {
-          s.inputs.set(reqKey, { method: m.method, questionMeta: parsed.meta });
+          s.inputs.set(reqKey, { rawId: m.id, method: m.method, questionMeta: parsed.meta });
           const capped = capInputWithFlag(p);
           s.pendingById.set(reqKey, {
             requestId: reqKey,
@@ -410,8 +469,47 @@ export function codexReduce(s: StreamState, line: LogLine): void {
           startActiveTool(s, itemId ?? `cmd:${line.t}`, 'Command', summarizeToolInput('Command', item), line.t);
         } else if (item.type === 'fileChange') {
           startActiveTool(s, itemId ?? `edit:${line.t}`, 'File edit', summarizeToolInput('File edit', item), line.t);
+        } else if (item.type === 'dynamicToolCall') {
+          const rawTool = typeof item.tool === 'string' && item.tool ? item.tool : typeof item.name === 'string' && item.name ? item.name : 'Tool';
+          const priorExt = itemId ? s.codexExternalServers?.get(itemId) : undefined;
+          const incExt = resolveCodexItemExternalServer(item as Record<string, unknown>);
+          const extSrv = priorExt && incExt && priorExt !== incExt ? 'conflicted' : (incExt ?? priorExt);
+          if (itemId && extSrv) {
+            if (!s.codexExternalServers) s.codexExternalServers = new Map();
+            s.codexExternalServers.set(itemId, extSrv);
+            const dispSrv = displayCodexServer(extSrv);
+            for (const [rk, p] of s.pendingById) {
+              if (p.kind !== 'permission' || p.toolUseId !== itemId) continue;
+              if (extSrv === 'conflicted') {
+                s.stale.add(rk);
+                s.pendingById.set(rk, { ...p, ended: true, defaultToNo: true, mcpServer: { name: dispSrv, source: 'codex' } });
+              } else if (p.mcpServer?.name !== dispSrv) {
+                s.pendingById.set(rk, { ...p, mcpServer: { name: dispSrv, source: 'codex' } });
+              }
+            }
+          }
+          const toolName = extSrv ? codexQualifiedMcpName(displayCodexServer(extSrv), rawTool) : rawTool;
+          startActiveTool(s, itemId ?? `dyn:${line.t}`, toolName, summarizeToolInput(toolName, item.arguments ?? item.input), line.t);
         } else if (item.type === 'mcpToolCall') {
-          const toolName = typeof item.tool === 'string' && item.tool ? item.tool : typeof item.name === 'string' && item.name ? item.name : 'MCP tool';
+          const rawTool = typeof item.tool === 'string' && item.tool ? item.tool : typeof item.name === 'string' && item.name ? item.name : 'MCP tool';
+          const incExt = resolveCodexItemExternalServer(item as Record<string, unknown>) ?? 'absent';
+          const priorExt = itemId ? s.codexExternalServers?.get(itemId) : undefined;
+          const safeServer = priorExt && priorExt !== incExt ? 'conflicted' : incExt;
+          const dispSafe = displayCodexServer(safeServer);
+          if (itemId) {
+            if (!s.codexExternalServers) s.codexExternalServers = new Map();
+            s.codexExternalServers.set(itemId, safeServer);
+            for (const [rk, p] of s.pendingById) {
+              if (p.kind !== 'permission' || p.toolUseId !== itemId) continue;
+              if (safeServer === 'conflicted') {
+                s.stale.add(rk);
+                s.pendingById.set(rk, { ...p, ended: true, defaultToNo: true, mcpServer: { name: dispSafe, source: 'codex' } });
+              } else if (p.mcpServer?.name !== dispSafe) {
+                s.pendingById.set(rk, { ...p, mcpServer: { name: dispSafe, source: 'codex' } });
+              }
+            }
+          }
+          const toolName = codexQualifiedMcpName(dispSafe, rawTool);
           startActiveTool(s, itemId ?? `mcp:${line.t}`, toolName, summarizeToolInput(toolName, item.arguments ?? item.input), line.t);
         } else if (item.type === 'webSearch') {
           startActiveTool(s, itemId ?? `web:${line.t}`, 'Web search', summarizeToolInput('Web search', item), line.t);
@@ -419,6 +517,25 @@ export function codexReduce(s: StreamState, line: LogLine): void {
           markThinking(s, line.t);
         }
       } else if (m.method === 'item/completed') {
+        if (itemId && (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall')) {
+          const incExt = resolveCodexItemExternalServer(item as Record<string, unknown>);
+          if (incExt) {
+            const priorExt = s.codexExternalServers?.get(itemId);
+            const effExt = priorExt && priorExt !== incExt ? 'conflicted' : incExt;
+            const dispEff = displayCodexServer(effExt);
+            if (!s.codexExternalServers) s.codexExternalServers = new Map();
+            s.codexExternalServers.set(itemId, effExt);
+            for (const [rk, p] of s.pendingById) {
+              if (p.kind !== 'permission' || p.toolUseId !== itemId) continue;
+              if (effExt === 'conflicted') {
+                s.stale.add(rk);
+                s.pendingById.set(rk, { ...p, ended: true, defaultToNo: true, mcpServer: { name: dispEff, source: 'codex' } });
+              } else if (p.mcpServer?.name !== dispEff) {
+                s.pendingById.set(rk, { ...p, mcpServer: { name: dispEff, source: 'codex' } });
+              }
+            }
+          }
+        }
         if (itemId) endActiveTool(s, itemId);
         if (item.type === 'agentMessage') {
           active(s, line.t);

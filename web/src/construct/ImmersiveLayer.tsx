@@ -214,7 +214,12 @@ function ImmersiveSessionHud(props: {
   const isWorking = createMemo(() => live()?.phase === 'working' || props.session.status === 'working');
   const isWaiting = createMemo(() => hasPending() || props.session.status === 'waiting');
 
-  const rawTurnSummary = createMemo(() => extractLatestSkyTurn(entries(), live()));
+  const rawTurnSummary = createMemo(() =>
+    extractLatestSkyTurn(entries(), live(), {
+      backend: props.session.backend,
+      isReview: Boolean(props.session.reviewOf),
+    }),
+  );
 
   // Clear optimistic launch turn as soon as the real transcript advances past it.
   createEffect(

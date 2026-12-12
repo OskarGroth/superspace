@@ -8,6 +8,7 @@ import { sessions as sessionsState } from './state/sessions.ts';
 import { fromStore } from './adapter.ts';
 import { DiffView, editDiffs } from './Diff.tsx';
 import { canRender, extensionRenderers } from './extensions.ts';
+import { classifyToolUse, pairTurnToolResults } from './rows.ts';
 
 export type ToolResult = Extract<Entry, { kind: 'tool-result' }>;
 type ToolUse = Extract<Entry, { kind: 'tool-use' }>;
@@ -71,7 +72,7 @@ export function EntryView(props: EntryProps) {
           {(e) => (
             <ToolCall
               use={e()}
-              result={props.results.get(e().toolUseId)}
+              result={props.results.get(e().id)}
               session={props.session}
               live={props.live ?? false}
               onOpenCompanionSession={props.onOpenCompanionSession}
@@ -206,25 +207,44 @@ function firstLine(v: unknown, max = 120): string {
 }
 
 /** Display name and one-line summary for a tool call. */
-function describe(use: ToolUse, cwd: string): { name: string; summary: string } {
-  const i = use.input as Record<string, any>;
-  // Superspace's own tools for reaching its other sessions.
-  if (use.name === 'mcp__superspace__send_message' || use.name === 'send_message') return { name: 'Message', summary: firstLine(i.text) };
-  if (use.name === 'mcp__superspace__start_session' || use.name === 'start_session') return { name: 'Worker', summary: firstLine(i.title || i.brief) };
-  if (use.name === 'mcp__superspace__list_sessions' || use.name === 'list_sessions') return { name: 'Sessions', summary: '' };
-  if (use.name === 'mcp__superspace__goal' || use.name === 'goal') return { name: 'Goal', summary: firstLine(i.action ? `${i.action}${i.evidence ? ` · ${i.evidence}` : i.question ? ` · ${i.question}` : ''}` : '') };
-  if (use.name === 'mcp__superspace__present_artifact' || use.name === 'present_artifact') return { name: 'Artifact', summary: firstLine(i.title || i.path || i.kind) };
-  if (use.name === 'update_focus') return { name: 'Focus', summary: firstLine(i.focus) };
-  if (use.name === 'update_steps') {
+function describe(use: ToolUse, cwd: string, backend?: SessionSummary['backend'], isReview = false): { name: string; summary: string } {
+  const { name: toolName, input: i, isHostSuperspace, hostTool, externalServer } = classifyToolUse(use, backend, isReview);
+  if (externalServer) {
+    const firstArg = Object.values(i).find((v) => typeof v === 'string');
+    return { name: `${externalServer} · ${toolName}`, summary: firstArg ? firstLine(firstArg) : '' };
+  }
+  const ssName = isHostSuperspace ? (hostTool ?? '') : '';
+  // Superspace's own host tools across Claude, Codex, and Antigravity.
+  if (ssName === 'send_message') return { name: 'Message', summary: firstLine(i.text) };
+  if (ssName === 'start_session') return { name: 'Worker', summary: firstLine(i.title || i.brief) };
+  if (ssName === 'list_sessions') return { name: 'Sessions', summary: '' };
+  if (ssName === 'read_session') return { name: 'Read session', summary: firstLine(i.id) };
+  if (ssName === 'goal') return { name: 'Goal', summary: firstLine(i.action ? `${i.action}${i.evidence ? ` · ${i.evidence}` : i.question ? ` · ${i.question}` : ''}` : '') };
+  if (ssName === 'present_artifact') return { name: 'Artifact', summary: firstLine(i.title || i.path || i.kind) };
+  if (ssName === 'patch_artifact') return { name: 'Patch artifact', summary: firstLine(i.id || i.title) };
+  if (ssName === 'list_artifacts') return { name: 'Artifacts', summary: '' };
+  if (ssName === 'read_artifact') return { name: 'Read artifact', summary: firstLine(i.id) };
+  if (ssName === 'mission_tasks') return { name: 'Mission tasks', summary: firstLine(i.title || i.action) };
+  if (ssName === 'propose_widget') return { name: 'Widget', summary: firstLine(i.name) };
+  if (ssName === 'get_workspace') return { name: 'Workspace', summary: '' };
+  if (ssName === 'mutate_workspace') return { name: 'Layout', summary: firstLine(i.title || i.mode) };
+  if (ssName === 'list_client_apps') return { name: 'Mac apps', summary: '' };
+  if (ssName === 'present_client_app') return { name: 'Show app', summary: firstLine(i.appName) };
+  if (ssName === 'submit_brief') return { name: 'Spoken brief', summary: firstLine(i.text) };
+  if (toolName === 'update_focus') return { name: 'Focus', summary: firstLine(i.focus) };
+  if (toolName === 'update_steps') {
     const list = Array.isArray(i.steps) ? i.steps : [];
     return {
       name: 'Steps',
       summary: list.length ? `${list.filter((s: any) => s?.status === 'done' || s?.status === 'completed').length}/${list.length} done` : '',
     };
   }
-  const mcp = use.name.match(/^mcp__(.+?)__(.+)$/);
-  if (mcp) return { name: mcp[2], summary: firstLine(Object.values(i).find((v) => typeof v === 'string') ?? mcp[1]) };
-  switch (use.name) {
+  const mcp = toolName.match(/^mcp__(.+?)__(.+)$/);
+  if (mcp) {
+    const firstArg = Object.values(i).find((v) => typeof v === 'string');
+    return { name: `${mcp[1]} · ${mcp[2]}`, summary: firstArg ? firstLine(firstArg) : '' };
+  }
+  switch (toolName) {
     case 'Bash':
       return { name: 'Bash', summary: firstLine(i.description || i.command) };
     case 'Read':
@@ -232,10 +252,10 @@ function describe(use: ToolUse, cwd: string): { name: string; summary: string } 
     case 'Edit':
     case 'MultiEdit':
     case 'NotebookEdit':
-      return { name: use.name, summary: shortPath(i.file_path ?? i.notebook_path, cwd) };
+      return { name: toolName, summary: shortPath(i.file_path ?? i.notebook_path, cwd) };
     case 'Grep':
     case 'Glob':
-      return { name: use.name, summary: firstLine(i.pattern) };
+      return { name: toolName, summary: firstLine(i.pattern) };
     case 'WebFetch':
       return { name: 'Fetch', summary: firstLine(i.url) };
     case 'WebSearch':
@@ -251,7 +271,7 @@ function describe(use: ToolUse, cwd: string): { name: string; summary: string } 
     }
     default: {
       const first = Object.values(i).find((v) => typeof v === 'string');
-      return { name: use.name, summary: first ? firstLine(first) : '' };
+      return { name: toolName, summary: first ? firstLine(first) : '' };
     }
   }
 }
@@ -265,7 +285,7 @@ function ChildWorkerRow(props: {
   onOpenCompanionSession?: (sessionId: string) => void;
 }) {
   const feed = fromStore(sessionsState);
-  const input = createMemo(() => props.use.input as Record<string, any>);
+  const input = createMemo(() => classifyToolUse(props.use, props.session.backend, Boolean(props.session.reviewOf)).input);
   const childSession = createMemo(() => {
     const list = feed().sessions ?? [];
     const text = props.result?.text ?? '';
@@ -329,14 +349,20 @@ function ToolCall(props: {
 }) {
   // Show compact 1-line child row for successful/in-flight worker spawns; preserve full expandable
   // Collapsible view when a spawn was refused/errored so quota/security details stay inspectable.
+  const isReview = () => Boolean(props.session.reviewOf);
+  const unwrapped = createMemo(() => classifyToolUse(props.use, props.session.backend, isReview()));
   const isChildSpawn = () =>
-    (props.use.name === 'mcp__superspace__start_session' || props.use.name === 'start_session') && !props.result?.isError;
-  const described = createMemo(() => describe(props.use, props.session.cwd));
-  const diffs = createMemo(() => editDiffs(props.use, props.result));
+    unwrapped().isHostSuperspace &&
+    unwrapped().hostTool === 'start_session' &&
+    !props.result?.isError;
+  const described = createMemo(() => describe(props.use, props.session.cwd, props.session.backend, isReview()));
+  const diffs = createMemo(() => editDiffs(props.use, props.result, Boolean(unwrapped().externalServer)));
   const state = createMemo(() => (!props.result ? (props.live ? 'running' : 'unknown') : props.result.isError ? 'error' : 'done'));
   const stats = createMemo(() => diffs()?.reduce((a, d) => ({ add: a.add + d.added, del: a.del + d.removed }), { add: 0, del: 0 }));
-  const isAgent = createMemo(() => props.use.name === 'Agent' || props.use.name === 'Task');
-  const isArtifactTool = createMemo(() => props.use.name === 'mcp__superspace__present_artifact' || props.use.name === 'present_artifact');
+  const isAgent = createMemo(() => !unwrapped().externalServer && (unwrapped().name === 'Agent' || unwrapped().name === 'Task'));
+  const isArtifactTool = createMemo(
+    () => unwrapped().isHostSuperspace && unwrapped().hostTool === 'present_artifact',
+  );
   const detail = createMemo(() =>
     state() === 'unknown' ? (
       <span class="muted">Outcome unknown</span>
@@ -380,7 +406,7 @@ function ToolCall(props: {
         }
         detail={detail()}
       >
-        <Show when={diffs()} fallback={<ToolInput use={props.use} />}>
+        <Show when={diffs()} fallback={<ToolInput use={props.use} backend={props.session.backend} isReview={isReview()} />}>
           {(list) => <For each={list()}>{(d) => <DiffView diff={d} />}</For>}
         </Show>
         <Show when={isAgent()}>
@@ -392,19 +418,21 @@ function ToolCall(props: {
   );
 }
 
-function ToolInput(props: { use: ToolUse }) {
-  const input = createMemo(() => props.use.input as Record<string, any>);
+function ToolInput(props: { use: ToolUse; backend?: SessionSummary['backend']; isReview?: boolean }) {
+  const unwrapped = createMemo(() => classifyToolUse(props.use, props.backend, Boolean(props.isReview)));
+  const input = createMemo(() => unwrapped().input);
+  const isNative = () => !unwrapped().externalServer;
   return (
     <Switch fallback={<pre class="code-block">{JSON.stringify(input(), null, 2)}</pre>}>
-      <Match when={props.use.name === 'Bash' && typeof input().command === 'string'}>
+      <Match when={isNative() && unwrapped().name === 'Bash' && typeof input().command === 'string'}>
         <pre class="code-block">$ {input().command}</pre>
       </Match>
-      <Match when={(props.use.name === 'Agent' || props.use.name === 'Task') && typeof input().prompt === 'string'}>
+      <Match when={isNative() && (unwrapped().name === 'Agent' || unwrapped().name === 'Task') && typeof input().prompt === 'string'}>
         <div class="tool-prompt">
           <Markdown text={input().prompt} />
         </div>
       </Match>
-      <Match when={props.use.name === 'TodoWrite'}>
+      <Match when={isNative() && unwrapped().name === 'TodoWrite'}>
         <TaskList todos={todosOf(input())} />
       </Match>
       <Match when={Object.keys(input()).length === 0}>{null}</Match>
@@ -544,10 +572,8 @@ function Subagent(props: { toolUseId: string; agentId?: string; running: boolean
   );
   const view = createMemo(() => {
     const entries = (page()?.entries ?? []).filter((e) => e.kind !== 'extension' || canRender(e.extension));
-    const results = new Map<string, ToolResult>();
-    for (const e of entries) if (e.kind === 'tool-result') results.set(e.toolUseId, e);
-    const uses = new Set(entries.flatMap((e) => (e.kind === 'tool-use' ? [e.toolUseId] : [])));
-    return { rows: entries.filter((e) => e.kind !== 'tool-result' || !uses.has(e.toolUseId)), results };
+    const { visible, results } = pairTurnToolResults(entries);
+    return { rows: visible, results };
   });
   return (
     <div class="subagent">

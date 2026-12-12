@@ -97,10 +97,20 @@ export class Conversation {
         // Avoid destroying & remounting VirtualList on warm/reconnect snapshots when entries match.
         const prev = s.entries;
         const next = ev.entries;
-        const sameTail =
+        let sameTail =
           s.loaded &&
           prev.length === next.length &&
           (prev.length === 0 || (prev[0]!.id === next[0]!.id && prev[prev.length - 1]!.id === next[next.length - 1]!.id));
+        if (sameTail) {
+          for (let i = 0; i < prev.length; i++) {
+            const a = prev[i]!;
+            const b = next[i]!;
+            if (a.id !== b.id || (a.kind === 'tool-use' && b.kind === 'tool-use' && (a.mcpServer !== b.mcpServer || a.hostTool !== b.hostTool))) {
+              sameTail = false;
+              break;
+            }
+          }
+        }
         if (sameTail && s.cursor === ev.cursor && !s.missing) {
           return s.earlierFailed ? { ...s, earlierFailed: false } : s;
         }

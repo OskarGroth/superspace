@@ -162,7 +162,15 @@ async function main(dir: string): Promise<void> {
   // Once the exit is logged, nothing more is: another runner may own the session by then.
   let closed = false;
   let formatLog: (line: LogLine) => string = logLine;
-  const log = (line: Omit<LogLine, 't'>) => !closed && appendFileSync(logPath, formatLog({ t: Date.now(), ...line }) + '\n');
+  const secrets = new Set<string>();
+  const scrubSecrets = (text: string): string => {
+    let out = text;
+    for (const secret of secrets) {
+      if (secret && out.includes(secret)) out = out.split(secret).join('[redacted]');
+    }
+    return out;
+  };
+  const log = (line: Omit<LogLine, 't'>) => !closed && appendFileSync(logPath, scrubSecrets(formatLog({ t: Date.now(), ...line })) + '\n');
   let model: string | undefined;
   let carriedChecklist: unknown;
   let carriedChecklistMeta: unknown;
@@ -225,19 +233,47 @@ async function main(dir: string): Promise<void> {
   })();
   // The last few lines, to say why it stopped if it stops unexpectedly.
   let stderrTail = '';
-  const keepStderr = (d: Buffer) => {
-    stderrTail = (stderrTail + d.toString('utf8')).slice(-4000);
+  // Boundary-aware streaming holdback buffer so secrets split across adjacent stderr chunks are always scrubbed.
+  let stderrPending = '';
+  const writeStderrChunk = (cleanText: string) => {
+    if (!cleanText) return;
+    stderrTail = (stderrTail + cleanText).slice(-4000);
+    const outBuf = Buffer.from(cleanText, 'utf8');
     try {
-      if (stderrBytes + d.length > STDERR_MAX) {
+      if (stderrBytes + outBuf.length > STDERR_MAX) {
         stderrBytes = 0;
         // Gone already (removed by hand): just start a new one.
         if (existsSync(stderrPath)) renameSync(stderrPath, join(dir, 'stderr.1.log'));
       }
-      appendFileSync(stderrPath, d);
-      stderrBytes += d.length;
+      appendFileSync(stderrPath, outBuf);
+      stderrBytes += outBuf.length;
     } catch {
       // Not kept; the tail still says why it stopped.
     }
+  };
+  const keepStderr = (d: Buffer) => {
+    const combined = scrubSecrets(stderrPending + d.toString('utf8'));
+    let maxSecretLen = 0;
+    for (const s of secrets) if (s.length > maxSecretLen) maxSecretLen = s.length;
+    const holdback = maxSecretLen > 1 ? maxSecretLen - 1 : 0;
+    if (holdback === 0 || combined.length <= holdback) {
+      if (holdback === 0) {
+        stderrPending = '';
+        writeStderrChunk(combined);
+      } else {
+        stderrPending = combined;
+      }
+      return;
+    }
+    const safePrefix = combined.slice(0, combined.length - holdback);
+    stderrPending = combined.slice(combined.length - holdback);
+    writeStderrChunk(safePrefix);
+  };
+  const flushStderr = () => {
+    if (!stderrPending) return;
+    const rem = scrubSecrets(stderrPending);
+    stderrPending = '';
+    writeStderrChunk(rem);
   };
 
   let child: ChildProcessByStdio<Writable, Readable, Readable> | undefined;
@@ -253,6 +289,7 @@ async function main(dir: string): Promise<void> {
     // Release the session before reporting the exit, so whoever reads the exit can start it again.
     server.close();
     release();
+    flushStderr();
     const tail = stderrTail.split('\n').map((l) => l.trim()).filter(Boolean).slice(-5);
     log({ dir: 'exit', code, signal, requested: stopping, ...(tail.length ? { stderr: tail } : {}) });
     closed = true;
@@ -261,6 +298,9 @@ async function main(dir: string): Promise<void> {
   const carryState = backend.initialState();
   const io: AgentIO = {
     dir,
+    redactSecret(secret) {
+      if (typeof secret === 'string' && secret.length > 0) secrets.add(secret);
+    },
     log(line) {
       const m = backend.modelFromLog(line);
       if (m) model = m;
@@ -269,6 +309,9 @@ async function main(dir: string): Promise<void> {
         if (carryState.checklist?.length) {
           carriedChecklist = carryState.checklist;
           carriedChecklistMeta = carryState.checklistMeta;
+        } else {
+          carriedChecklist = undefined;
+          carriedChecklistMeta = undefined;
         }
       } catch {
         // Never let carry-state tracking break runner logging.

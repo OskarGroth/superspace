@@ -13,34 +13,19 @@ import {
   EFFORTS,
   MISSION_TASK_STATUSES,
   PRESENT_STAGE_MODES,
+  SUPERSPACE_TOOLS,
   SURFACE_STEP_STATUSES,
   SURFACE_TONES,
   WIDGET_SCOPES,
   WORKSPACE_ENVIRONMENTS,
   WORKSPACE_MODES,
   WORKSPACE_SLOT_KINDS,
+  type SuperspaceToolName,
 } from '../shared/types.ts';
 
 export const SERVER = 'superspace';
-export const TOOLS = [
-  'list_sessions',
-  'read_session',
-  'send_message',
-  'start_session',
-  'present_artifact',
-  'mission_tasks',
-  'propose_widget',
-  'get_workspace',
-  'mutate_workspace',
-  'goal',
-  'list_artifacts',
-  'read_artifact',
-  'patch_artifact',
-  'list_client_apps',
-  'present_client_app',
-  'submit_brief',
-] as const;
-export type ToolName = (typeof TOOLS)[number];
+export const TOOLS = SUPERSPACE_TOOLS;
+export type ToolName = SuperspaceToolName;
 /** The names Claude Code knows them by; they are allowed without asking (they never approve anything). */
 export const ALLOWED = TOOLS.map((t) => `mcp__${SERVER}__${t}`);
 
@@ -161,17 +146,144 @@ export const TOOL_SPECS: ToolSpec[] = [
               maxItems: 12,
               description: '1 to 12 ordered precision blocks',
               items: {
-                type: 'object',
-                properties: {
-                  kind: { type: 'string', enum: ['metrics', 'compare', 'bars', 'steps', 'kv', 'callout'] },
-                  title: { type: 'string', description: 'Optional block title (max 80 chars, or 100 chars for callout)' },
-                  items: { type: 'array', description: 'Block items for metrics (1..8), bars (1..12), steps (1..16), or kv (1..16)' },
-                  columns: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 5, description: 'Column headers for compare (2..5)' },
-                  rows: { type: 'array', minItems: 1, maxItems: 20, description: 'Rows for compare (1..20)' },
-                  body: { type: 'string', description: 'Callout body text (max 800 chars)' },
-                  tone: { type: 'string', enum: [...SURFACE_TONES], description: 'Semantic tone for callout' },
-                },
-                required: ['kind'],
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: { type: 'string', enum: ['metrics'] },
+                      title: { type: 'string', maxLength: 80, description: 'Optional block title (max 80 chars)' },
+                      items: {
+                        type: 'array',
+                        minItems: 1,
+                        maxItems: 8,
+                        items: {
+                          type: 'object',
+                          properties: {
+                            label: { type: 'string', minLength: 1, maxLength: 60, description: 'Metric label (max 60 chars)' },
+                            value: { type: 'string', minLength: 1, maxLength: 60, description: 'Metric value (max 60 chars)' },
+                            delta: { type: 'string', maxLength: 40, description: 'Optional delta text (max 40 chars)' },
+                            tone: { type: 'string', enum: [...SURFACE_TONES] },
+                          },
+                          required: ['label', 'value'],
+                        },
+                      },
+                    },
+                    required: ['kind', 'items'],
+                  },
+                  ...[2, 3, 4, 5].map((colCount) => ({
+                    type: 'object',
+                    properties: {
+                      kind: { type: 'string', enum: ['compare'] },
+                      title: { type: 'string', maxLength: 80, description: 'Optional block title (max 80 chars)' },
+                      columns: {
+                        type: 'array',
+                        items: { type: 'string', minLength: 1, maxLength: 48 },
+                        minItems: colCount,
+                        maxItems: colCount,
+                        description: `${colCount} column headers (each max 48 chars)`,
+                      },
+                      rows: {
+                        type: 'array',
+                        minItems: 1,
+                        maxItems: 20,
+                        items: {
+                          type: 'object',
+                          properties: {
+                            label: { type: 'string', minLength: 1, maxLength: 80, description: 'Row label (max 80 chars)' },
+                            cells: {
+                              type: 'array',
+                              minItems: colCount,
+                              maxItems: colCount,
+                              items: { type: 'string', maxLength: 200 },
+                              description: `Exactly ${colCount} cell values (each max 200 chars)`,
+                            },
+                            highlight: { type: 'integer', minimum: 0, maximum: colCount - 1, description: `Optional 0-based highlighted column index (0..${colCount - 1})` },
+                          },
+                          required: ['label', 'cells'],
+                        },
+                      },
+                    },
+                    required: ['kind', 'columns', 'rows'],
+                  })),
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: { type: 'string', enum: ['bars'] },
+                      title: { type: 'string', maxLength: 80, description: 'Optional block title (max 80 chars)' },
+                      items: {
+                        type: 'array',
+                        minItems: 1,
+                        maxItems: 12,
+                        items: {
+                          type: 'object',
+                          properties: {
+                            label: { type: 'string', minLength: 1, maxLength: 80, description: 'Bar label (max 80 chars)' },
+                            value: { type: 'number', minimum: 0, description: 'Non-negative finite numeric value' },
+                            max: { type: 'number', exclusiveMinimum: 0, description: 'Optional positive max value' },
+                            display: { type: 'string', maxLength: 40, description: 'Optional formatted display string (max 40 chars)' },
+                            tone: { type: 'string', enum: [...SURFACE_TONES] },
+                          },
+                          required: ['label', 'value'],
+                        },
+                      },
+                    },
+                    required: ['kind', 'items'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: { type: 'string', enum: ['steps'] },
+                      title: { type: 'string', maxLength: 80, description: 'Optional block title (max 80 chars)' },
+                      items: {
+                        type: 'array',
+                        minItems: 1,
+                        maxItems: 16,
+                        items: {
+                          type: 'object',
+                          properties: {
+                            title: { type: 'string', minLength: 1, maxLength: 120, description: 'Step title (max 120 chars)' },
+                            detail: { type: 'string', maxLength: 240, description: 'Optional step detail (max 240 chars)' },
+                            status: { type: 'string', enum: [...SURFACE_STEP_STATUSES] },
+                          },
+                          required: ['title', 'status'],
+                        },
+                      },
+                    },
+                    required: ['kind', 'items'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: { type: 'string', enum: ['kv'] },
+                      title: { type: 'string', maxLength: 80, description: 'Optional block title (max 80 chars)' },
+                      items: {
+                        type: 'array',
+                        minItems: 1,
+                        maxItems: 16,
+                        items: {
+                          type: 'object',
+                          properties: {
+                            key: { type: 'string', minLength: 1, maxLength: 60, description: 'Key label (max 60 chars)' },
+                            value: { type: 'string', minLength: 1, maxLength: 240, description: 'Value text (max 240 chars)' },
+                            mono: { type: 'boolean', description: 'Render value in monospace' },
+                          },
+                          required: ['key', 'value'],
+                        },
+                      },
+                    },
+                    required: ['kind', 'items'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: { type: 'string', enum: ['callout'] },
+                      title: { type: 'string', maxLength: 100, description: 'Optional callout title (max 100 chars)' },
+                      body: { type: 'string', minLength: 1, maxLength: 800, description: 'Callout body text (max 800 chars)' },
+                      tone: { type: 'string', enum: [...SURFACE_TONES] },
+                    },
+                    required: ['kind', 'body'],
+                  },
+                ],
               },
             },
           },
@@ -340,7 +452,11 @@ export const TOOL_SPECS: ToolSpec[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'complete', 'blocked'] },
+        action: {
+          type: 'string',
+          enum: ['status', 'complete', 'blocked'],
+          description: 'Goal operation: status (check progress), complete (submit verification proof), or blocked (ask user one question)',
+        },
         evidence: { type: 'string', description: 'For complete: concrete verification proof (tests, build, files changed)' },
         question: { type: 'string', description: 'For blocked: one concise question needed from the user' },
       },
@@ -525,7 +641,7 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
               subtitle: z.string().optional().describe('Optional concise subtitle (max 200 chars)'),
               blocks: z
                 .array(
-                  z.discriminatedUnion('kind', [
+                  z.union([
                     z.object({
                       kind: z.literal('metrics'),
                       title: z.string().optional().describe('Optional block title (max 80 chars)'),
@@ -541,21 +657,23 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
                         .min(1)
                         .max(8),
                     }),
-                    z.object({
-                      kind: z.literal('compare'),
-                      title: z.string().optional().describe('Optional block title (max 80 chars)'),
-                      columns: z.array(z.string()).min(2).max(5).describe('2 to 5 column headers (each max 48 chars)'),
-                      rows: z
-                        .array(
-                          z.object({
-                            label: z.string().describe('Row label (max 80 chars)'),
-                            cells: z.array(z.string()).describe('Cell values matching columns.length (each max 200 chars)'),
-                            highlight: z.number().int().min(0).optional().describe('Optional 0-based highlighted column index'),
-                          }),
-                        )
-                        .min(1)
-                        .max(20),
-                    }),
+                    ...([2, 3, 4, 5] as const).map((colCount) =>
+                      z.object({
+                        kind: z.literal('compare'),
+                        title: z.string().optional().describe('Optional block title (max 80 chars)'),
+                        columns: z.array(z.string()).min(colCount).max(colCount).describe(`${colCount} column headers (each max 48 chars)`),
+                        rows: z
+                          .array(
+                            z.object({
+                              label: z.string().describe('Row label (max 80 chars)'),
+                              cells: z.array(z.string()).min(colCount).max(colCount).describe(`Exactly ${colCount} cell values (each max 200 chars)`),
+                              highlight: z.number().int().min(0).max(colCount - 1).optional().describe(`Optional 0-based highlighted column index (0..${colCount - 1})`),
+                            }),
+                          )
+                          .min(1)
+                          .max(20),
+                      }),
+                    ),
                     z.object({
                       kind: z.literal('bars'),
                       title: z.string().optional().describe('Optional block title (max 80 chars)'),

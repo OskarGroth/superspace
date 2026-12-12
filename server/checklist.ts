@@ -9,6 +9,7 @@
 // long session may miss tasks made before it.
 
 import type { ChecklistItem } from '../shared/types.ts';
+import { resolveClaudeBlockExternalServer } from './streamState.ts';
 
 const MAX_ITEMS = 50;
 const MAX_TEXT = 200;
@@ -81,6 +82,13 @@ export function followChecklist(state: ChecklistState, rec: any): void {
   if (rec.type === 'assistant') {
     for (const b of rec.message.content) {
       if (b?.type !== 'tool_use') continue;
+      // Never allow externally attributed MCP tools (e.g. external `TodoWrite` or `mcp__*`) to mutate native checklists.
+      if (
+        (typeof b.name === 'string' && b.name.startsWith('mcp__')) ||
+        resolveClaudeBlockExternalServer(b as Record<string, unknown>) !== undefined
+      ) {
+        continue;
+      }
       const input = b.input ?? {};
       if (b.name === 'TodoWrite' && Array.isArray(input.todos)) {
         state.todos = input.todos

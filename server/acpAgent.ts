@@ -19,8 +19,8 @@ import { join } from 'node:path';
 import { PERMISSION_MODES, type Effort, type ModelOption, type PermissionMode } from '../shared/types.ts';
 import type { AgentIO, AgentRun } from './backends.ts';
 import { INSTRUCTIONS, SERVER, TOOLS, type ToolAnswer } from './agentTools.ts';
-import { acpMode, acpSeatbeltProfile, acpThoughtLevel, classifyAcpPermission, fromAcpMode, isGuardedPermission, type AcpLaunch } from './acp.ts';
-import { ACP_CONTROL_RES, ACP_INIT_ID, ACP_MODELS_META, ACP_SESSION_META } from './acpState.ts';
+import { acpInputsCompatible, acpMode, acpSeatbeltProfile, acpThoughtLevel, AcpToolTracker, classifyAcpPermission, extractAcpRawInput, fromAcpMode, isGuardedPermission, type AcpLaunch } from './acp.ts';
+import { ACP_CONTROL_RES, ACP_INIT_ID, ACP_MODELS_META, ACP_SESSION_META, redactStructuredSecrets } from './acpState.ts';
 import { attachedFileName } from './attachments.ts';
 import { codexItemsPath } from './codexEntries.ts';
 import { buildMcpBridgeSource } from './mcpBridge.ts';
@@ -30,11 +30,37 @@ import { TOOL_CALL, TOOL_DONE } from './streamState.ts';
 
 const TOOL_WAIT_MS = Number(process.env.SUPERSPACE_TOOL_WAIT_MS) || 10 * 60_000;
 const RPC_TIMEOUT_MS = Number(process.env.SUPERSPACE_ACP_RPC_TIMEOUT_MS) || 60_000;
-const MAX_BRIDGE_FRAME = 256 * 1024;
+const MAX_BRIDGE_FRAME = 8 * 1024 * 1024;
 const MAX_BRIDGE_CONCURRENCY = 16;
 const ALLOWED_TOOLS = new Set<string>(TOOLS);
 
 type JsonRpcId = string | number;
+
+function jsonRpcIdKey(id: JsonRpcId): string {
+  return typeof id === 'number' ? `n:${id}` : `s:${id}`;
+}
+
+const VALID_ACP_OPTION_KINDS = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always']);
+
+function findSafeRejectOptionId(options: unknown): string | undefined {
+  if (!Array.isArray(options) || options.length === 0) return undefined;
+  const seen = new Set<string>();
+  const seenTrimmed = new Set<string>();
+  let rejectId: string | undefined;
+  for (const opt of options) {
+    if (!opt || typeof opt !== 'object') return undefined;
+    const rawId = typeof (opt as any).optionId === 'string' ? (opt as any).optionId : '';
+    const trimmed = rawId.trim();
+    const kind = typeof (opt as any).kind === 'string' ? (opt as any).kind : '';
+    // Require exact recognized ACP option kinds and unique non-empty IDs; otherwise cancel.
+    if (!trimmed || !VALID_ACP_OPTION_KINDS.has(kind) || seen.has(rawId) || seenTrimmed.has(trimmed)) return undefined;
+    seen.add(rawId);
+    seenTrimmed.add(trimmed);
+    // Preserve exact opaque optionId (never trim away whitespace that was part of the offered ID).
+    if (!rejectId && (kind === 'reject_once' || kind === 'reject_always')) rejectId = rawId;
+  }
+  return rejectId;
+}
 
 interface QueuedTurn {
   uuid: string;
@@ -47,6 +73,8 @@ interface TrackedToolCall {
   name: string;
   kind?: string;
   title?: string;
+  mcpServer?: string;
+  hostTool?: string;
   input: Record<string, unknown>;
   output: string;
   status: string;
@@ -161,100 +189,259 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
 
   // Runner-local messaging-only Unix socket + standalone zero-import MCP bridge script placed in
   // a private `0700` temp dir OUTSIDE STATE_DIR so Seatbelt never blocks loading the bridge in
-  // installed LaunchAgent releases.
-  const mcpToken = randomBytes(32).toString('hex');
-  const scrubToken = (s: string) => (s.includes(mcpToken) ? s.split(mcpToken).join('[redacted]') : s);
-  const sockDir = mkdtempSync(join(tmpdir(), 'superspace-mcp-'));
-  chmodSync(sockDir, 0o700);
-  const sockPath = join(sockDir, 'mcp.sock');
-  const bridgeScript = join(sockDir, 'bridge.mjs');
-  writeFileSync(bridgeScript, buildMcpBridgeSource(), { mode: 0o600 });
+  // installed LaunchAgent releases. Skipped entirely in read-only `review` mode.
+  const mcpToken = o.review ? '' : randomBytes(32).toString('hex');
+  if (mcpToken) io.redactSecret?.(mcpToken);
+  // Sliding 8-hex-char windows (32-bit entropy each) prevent cross-turn, cross-failure, or
+  // persisted-history reconstruction of `mcpToken` at any arbitrary offset/chunk size >= 8.
+  const mcpTokenWindows: string[] = [];
+  if (mcpToken) {
+    mcpTokenWindows.push(mcpToken);
+    for (let i = 0; i <= mcpToken.length - 8; i++) {
+      mcpTokenWindows.push(mcpToken.slice(i, i + 8));
+    }
+  }
+  const scrubToken = (s: string) => {
+    if (!mcpTokenWindows.length) return s;
+    let out = s;
+    for (const seg of mcpTokenWindows) {
+      if (out.includes(seg)) out = out.split(seg).join('[redacted]');
+    }
+    return out;
+  };
+  /** Boundary-aware prefix-matching holdback so a bridge token split across adjacent text chunks never leaks. */
+  const splitSafeStreamScrub = (pendingRef: { buf: string }, incoming: string): string => {
+    if (!mcpToken) return incoming;
+    const combined = scrubToken(pendingRef.buf + incoming);
+    let holdLen = 0;
+    const maxCheck = Math.min(7, combined.length);
+    for (let len = maxCheck; len >= 1; len--) {
+      const tail = combined.slice(combined.length - len);
+      if (mcpTokenWindows.some((seg) => len < seg.length && seg.startsWith(tail))) {
+        holdLen = len;
+        break;
+      }
+    }
+    pendingRef.buf = holdLen > 0 ? combined.slice(combined.length - holdLen) : '';
+    return holdLen > 0 ? combined.slice(0, combined.length - holdLen) : combined;
+  };
+  const flushStreamHoldback = (pendingRef: { buf: string }, sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk'): string => {
+    if (!pendingRef.buf) return '';
+    // Never emit a non-trivial pending token prefix (>= 6 hex chars) verbatim across turn boundaries.
+    const raw = pendingRef.buf;
+    pendingRef.buf = '';
+    const text = raw.length >= 6 ? '[redacted]' : scrubToken(raw);
+    if (!text) return '';
+    io.log({
+      dir: 'out',
+      msg: {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { update: { sessionUpdate, content: { type: 'text', text } } },
+      },
+    });
+    return text;
+  };
+  const assistantHoldback = { buf: '' };
+  const thoughtHoldback = { buf: '' };
+  const flushAllChunkHoldbacks = () => {
+    const flushedAssistant = flushStreamHoldback(assistantHoldback, 'agent_message_chunk');
+    const flushedThought = flushStreamHoldback(thoughtHoldback, 'agent_thought_chunk');
+    if (activeTurn) {
+      if (flushedAssistant) activeTurn.assistantText = scrubToken(activeTurn.assistantText + flushedAssistant);
+      if (flushedThought) activeTurn.thoughtText = scrubToken(activeTurn.thoughtText + flushedThought);
+    }
+  };
+  /** Structurally scrubs string values and keys without touching numeric/boolean JSON primitives. */
+  const scrubMsgToken = (val: unknown): unknown => {
+    if (!mcpTokenWindows.length || val === null || val === undefined) return val;
+    if (typeof val === 'string') return scrubToken(val);
+    if (typeof val !== 'object') return val;
+    const root: any = Array.isArray(val) ? new Array(val.length) : {};
+    const clones = new WeakMap<object, unknown>();
+    clones.set(val as object, root);
+    const stack: Array<{ src: object; dst: any }> = [{ src: val as object, dst: root }];
+    let changed = false;
+    while (stack.length > 0) {
+      const { src, dst } = stack.pop()!;
+      if (Array.isArray(src)) {
+        for (let i = 0; i < src.length; i++) {
+          const item = src[i];
+          if (typeof item === 'string') {
+            const safe = scrubToken(item);
+            dst[i] = safe;
+            if (safe !== item) changed = true;
+          } else if (!item || typeof item !== 'object') {
+            dst[i] = item;
+          } else if (clones.has(item)) {
+            dst[i] = clones.get(item);
+          } else {
+            const child: any = Array.isArray(item) ? new Array(item.length) : {};
+            clones.set(item, child);
+            dst[i] = child;
+            stack.push({ src: item, dst: child });
+          }
+        }
+        continue;
+      }
+      for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+        const safeKey = scrubToken(k);
+        if (safeKey !== k) changed = true;
+        if (typeof v === 'string') {
+          const safe = scrubToken(v);
+          dst[safeKey] = safe;
+          if (safe !== v) changed = true;
+        } else if (!v || typeof v !== 'object') {
+          dst[safeKey] = v;
+        } else if (clones.has(v)) {
+          dst[safeKey] = clones.get(v);
+        } else {
+          const child: any = Array.isArray(v) ? new Array(v.length) : {};
+          clones.set(v, child);
+          dst[safeKey] = child;
+          stack.push({ src: v, dst: child });
+        }
+      }
+    }
+    return changed ? root : val;
+  };
+  let sockDir: string | undefined;
+  let sockPath = '';
+  let bridgeScript = '';
 
-  const toolCalls = new Map<string, { sock: Socket; timer: NodeJS.Timeout }>();
+  const toolCalls = new Map<string, { sock: Socket; timer: NodeJS.Timeout; bridgeReqId?: string }>();
+  const activeBridgeReqIds = new Set<string>();
+  const pendingBridgeSockets = new Set<Socket>();
+  let turnGen = 0;
   const cleanupSockDir = () => {
     try {
       mcpServer?.close();
     } catch {
       // Already closed.
     }
-    rmSync(sockDir, { recursive: true, force: true });
+    if (sockDir) rmSync(sockDir, { recursive: true, force: true });
   };
-  process.once('exit', cleanupSockDir);
 
   let mcpServer: Server | undefined;
-  await new Promise<void>((resolve, reject) => {
-    const srv = createServer((conn) => {
-      let buf = '';
-      let handled = false;
-      conn.setEncoding('utf8');
-      conn.on('data', (chunk: string) => {
-        if (handled) return;
-        buf += chunk;
-        if (buf.length > MAX_BRIDGE_FRAME) {
-          handled = true;
-          conn.end(JSON.stringify({ text: 'Tool request too large', error: true }) + '\n');
-          return;
-        }
-        const nl = buf.indexOf('\n');
-        if (nl < 0) return;
-        handled = true;
-        let req: any;
-        try {
-          req = JSON.parse(buf.slice(0, nl));
-        } catch {
-          conn.end(JSON.stringify({ text: 'Malformed tool request', error: true }) + '\n');
-          return;
-        }
-        if (!tokenEquals(mcpToken, req?.token)) {
-          conn.end(JSON.stringify({ text: 'Unauthorized tool request', error: true }) + '\n');
-          return;
-        }
-        const tool = typeof req?.tool === 'string' ? req.tool : '';
-        if (!ALLOWED_TOOLS.has(tool)) {
-          conn.end(JSON.stringify({ text: `Unsupported tool: ${tool}`, error: true }) + '\n');
-          return;
-        }
-        if (toolCalls.size >= MAX_BRIDGE_CONCURRENCY) {
-          conn.end(JSON.stringify({ text: 'Too many concurrent Superspace tool calls', error: true }) + '\n');
-          return;
-        }
-        const callArgs = req?.args && typeof req.args === 'object' && !Array.isArray(req.args) ? req.args : {};
-        const id = randomUUID();
-        const timer = setTimeout(() => {
-          if (!toolCalls.delete(id)) return;
-          io.log({ dir: 'meta', msg: { type: TOOL_DONE, id, expired: true } });
-          if (!conn.destroyed) {
-            conn.end(
-              JSON.stringify({
-                text: 'Superspace did not answer in time, and won’t do it now. Check list_sessions before trying again.',
-                error: true,
-              }) + '\n',
-            );
-          }
-        }, TOOL_WAIT_MS);
-        timer.unref();
-        toolCalls.set(id, { sock: conn, timer });
-        conn.once('close', () => {
-          const entry = toolCalls.get(id);
-          if (!entry) return;
-          toolCalls.delete(id);
-          clearTimeout(entry.timer);
-          io.log({ dir: 'meta', msg: { type: TOOL_DONE, id, expired: true } });
+  if (!o.review) {
+    sockDir = mkdtempSync(join(tmpdir(), 'superspace-mcp-'));
+    chmodSync(sockDir, 0o700);
+    sockPath = join(sockDir, 'mcp.sock');
+    bridgeScript = join(sockDir, 'bridge.mjs');
+    writeFileSync(bridgeScript, buildMcpBridgeSource(), { mode: 0o600 });
+    process.once('exit', cleanupSockDir);
+
+    await new Promise<void>((resolve, reject) => {
+      const srv = createServer((conn) => {
+        conn.on('error', () => {
+          pendingBridgeSockets.delete(conn);
+          if (!conn.destroyed) conn.destroy();
         });
-        io.log({ dir: 'meta', msg: { type: TOOL_CALL, id, tool, args: callArgs } });
+        // Bind incoming bridge connection immediately to the current active turn generation
+        // so partial frames started in one turn can never execute in a subsequent turn.
+        const connTurnGen = activeTurn && !activeTurn.cancelling && !closing && !ended ? turnGen : -1;
+        if (connTurnGen < 0) {
+          conn.end(JSON.stringify({ text: 'No active turn.', error: true }) + '\n');
+          return;
+        }
+        pendingBridgeSockets.add(conn);
+        conn.once('close', () => pendingBridgeSockets.delete(conn));
+        let buf = '';
+        let handled = false;
+        conn.setEncoding('utf8');
+        conn.on('data', (chunk: string) => {
+          if (handled) return;
+          if (!activeTurn || activeTurn.cancelling || closing || ended || turnGen !== connTurnGen) {
+            handled = true;
+            pendingBridgeSockets.delete(conn);
+            conn.end(JSON.stringify({ text: 'No active turn.', error: true }) + '\n');
+            return;
+          }
+          buf += chunk;
+          if (Buffer.byteLength(buf, 'utf8') > MAX_BRIDGE_FRAME) {
+            handled = true;
+            pendingBridgeSockets.delete(conn);
+            conn.end(JSON.stringify({ text: 'Tool request too large', error: true }) + '\n');
+            return;
+          }
+          const nl = buf.indexOf('\n');
+          if (nl < 0) return;
+          handled = true;
+          pendingBridgeSockets.delete(conn);
+          let req: any;
+          try {
+            req = JSON.parse(buf.slice(0, nl));
+          } catch {
+            conn.end(JSON.stringify({ text: 'Malformed tool request', error: true }) + '\n');
+            return;
+          }
+          if (!tokenEquals(mcpToken, req?.token)) {
+            conn.end(JSON.stringify({ text: 'Unauthorized tool request', error: true }) + '\n');
+            return;
+          }
+          // Reject bridge tool calls arriving outside their originating active, non-cancelling, unsettled turn.
+          if (!activeTurn || activeTurn.cancelling || activeTurn.rpcSettled || closing || ended || turnGen !== connTurnGen) {
+            conn.end(JSON.stringify({ text: 'No active turn.', error: true }) + '\n');
+            return;
+          }
+          const tool = typeof req?.tool === 'string' ? req.tool : '';
+          if (!ALLOWED_TOOLS.has(tool)) {
+            conn.end(JSON.stringify({ text: `Unsupported tool: ${tool}`, error: true }) + '\n');
+            return;
+          }
+          const bridgeReqId = typeof req?.reqId === 'string' && req.reqId ? req.reqId : undefined;
+          if (bridgeReqId && activeBridgeReqIds.has(bridgeReqId)) {
+            conn.end(JSON.stringify({ text: 'Duplicate in-flight tool request', error: true }) + '\n');
+            return;
+          }
+          if (toolCalls.size >= MAX_BRIDGE_CONCURRENCY) {
+            conn.end(JSON.stringify({ text: 'Too many concurrent Superspace tool calls', error: true }) + '\n');
+            return;
+          }
+          const callArgs = req?.args && typeof req.args === 'object' && !Array.isArray(req.args) ? req.args : {};
+          const id = randomUUID();
+          if (bridgeReqId) activeBridgeReqIds.add(bridgeReqId);
+          const releaseBridgeReq = () => {
+            if (bridgeReqId) activeBridgeReqIds.delete(bridgeReqId);
+          };
+          const timer = setTimeout(() => {
+            if (!toolCalls.delete(id)) return;
+            releaseBridgeReq();
+            io.log({ dir: 'meta', msg: { type: TOOL_DONE, id, expired: true } });
+            if (!conn.destroyed) {
+              conn.end(
+                JSON.stringify({
+                  text: 'Superspace did not answer in time, and won’t do it now. Check list_sessions before trying again.',
+                  error: true,
+                }) + '\n',
+              );
+            }
+          }, TOOL_WAIT_MS);
+          timer.unref();
+          toolCalls.set(id, { sock: conn, timer, bridgeReqId });
+          conn.once('close', () => {
+            const entry = toolCalls.get(id);
+            if (!entry) return;
+            toolCalls.delete(id);
+            releaseBridgeReq();
+            clearTimeout(entry.timer);
+            io.log({ dir: 'meta', msg: { type: TOOL_DONE, id, expired: true } });
+          });
+          io.log({ dir: 'meta', msg: { type: TOOL_CALL, id, tool, args: callArgs } });
+        });
+      });
+      mcpServer = srv;
+      srv.once('error', reject);
+      srv.listen(sockPath, () => {
+        try {
+          chmodSync(sockPath, 0o600);
+        } catch {
+          // Best-effort permission tightening.
+        }
+        resolve();
       });
     });
-    mcpServer = srv;
-    srv.once('error', reject);
-    srv.listen(sockPath, () => {
-      try {
-        chmodSync(sockPath, 0o600);
-      } catch {
-        // Best-effort permission tightening.
-      }
-      resolve();
-    });
-  });
+  }
 
   // Spawn unmodified `agy acp --stdio --disable-telemetry` (with `--sandbox` outside Super),
   // ALWAYS wrapped in macOS Seatbelt when guarded paths/files (or read-only review repo) are configured.
@@ -270,8 +457,10 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
   const itemsPath = codexItemsPath(io.dir);
 
   let nextRpcId = 1;
+  let nextReqSeq = 0;
   const pendingRpc = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void; timer?: NodeJS.Timeout }>();
-  const waiting = new Map<string, { rawId: JsonRpcId; method: string; params: any }>();
+  const waiting = new Map<string, { rawId: JsonRpcId; rawKey: string; method: string; params: any; observedInput?: Record<string, unknown> }>();
+  const outstandingRawKeys = new Set<string>();
 
   let sessionId: string | undefined = o.sessionId;
   let supportsClose = false;
@@ -285,15 +474,19 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
     content: unknown;
     acked: boolean;
     cancelling: boolean;
+    rpcSettled: boolean;
+    promptRpcKey?: string;
     userPersisted: boolean;
     assistantText: string;
     thoughtText: string;
     tools: Map<string, TrackedToolCall>;
+    tracker: AcpToolTracker;
   } | undefined;
   const queue: QueuedTurn[] = [];
 
   const appendItem = (item: Record<string, unknown>) => {
-    const lineData = JSON.stringify({ t: Date.now(), item }) + '\n';
+    const safeItem = scrubMsgToken(redactStructuredSecrets(item)) as Record<string, unknown>;
+    const lineData = JSON.stringify({ t: Date.now(), item: safeItem }) + '\n';
     let persisted = false;
     for (let attempt = 0; attempt < 2 && !persisted; attempt++) {
       try {
@@ -327,14 +520,25 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
     for (const tc of t.tools.values()) {
       if (tc.persisted) continue;
       tc.persisted = true;
+      persistUserIfNeeded();
+      const conflicted = t.tracker.isConflicted(tc.id);
+      const mcpServer = conflicted
+        ? 'external:conflicted'
+        : (tc.mcpServer ??
+          t.tracker.externalServerOf(tc.id) ??
+          (!tc.hostTool &&
+          (Object.prototype.hasOwnProperty.call(tc.input, 'ServerName') || Object.prototype.hasOwnProperty.call(tc.input, 'ToolName'))
+            ? 'external:unverified'
+            : undefined));
       appendItem({
         type: 'toolCall',
-        id: tc.id,
+        id: `${t.uuid}:${tc.id}`,
         name: tc.name,
         ...(tc.title ? { title: tc.title } : {}),
+        ...(mcpServer ? { mcpServer } : tc.hostTool ? { hostTool: tc.hostTool } : {}),
         input: tc.input,
         output: tc.output,
-        failed: tc.status === 'failed' || markPartialCancelled,
+        failed: tc.status === 'failed' || tc.status === 'cancelled' || (markPartialCancelled && tc.status !== 'completed'),
       });
     }
     if (t.thoughtText.trim()) {
@@ -381,12 +585,19 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
   const cancelPendingPermissions = () => {
     for (const [key, entry] of [...waiting.entries()]) {
       waiting.delete(key);
+      outstandingRawKeys.delete(entry.rawKey);
       rpcRespond(entry.rawId, { outcome: { outcome: 'cancelled' } });
       io.log({ dir: 'out', msg: { type: 'acp_request_cancelled', requestId: key } });
     }
   };
 
   const expireAllToolCalls = (reason: string) => {
+    turnGen++;
+    activeBridgeReqIds.clear();
+    for (const sock of [...pendingBridgeSockets]) {
+      pendingBridgeSockets.delete(sock);
+      if (!sock.destroyed) sock.end(JSON.stringify({ text: reason, error: true }) + '\n');
+    }
     for (const [id, tc] of [...toolCalls.entries()]) {
       toolCalls.delete(id);
       clearTimeout(tc.timer);
@@ -416,23 +627,31 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
   const pumpQueue = () => {
     if (!ready || ended || closing || turnBusy || awaitingCheckpoint || !sessionId || !queue.length) return;
     const next = queue.shift()!;
+    // Reset any stale holdback buffers BEFORE assigning `activeTurn` so inter-turn fragments never contaminate the next turn.
+    assistantHoldback.buf = '';
+    thoughtHoldback.buf = '';
     turnBusy = true;
+    turnGen++;
     activeTurn = {
       uuid: next.uuid,
       content: next.content,
       acked: false,
       cancelling: false,
+      rpcSettled: false,
+      promptRpcKey: String(nextRpcId),
       userPersisted: false,
       assistantText: '',
       thoughtText: '',
       tools: new Map(),
+      tracker: new AcpToolTracker(Boolean(o.review)),
     };
     // Prompt turns can run indefinitely (waiting on approvals/tools): no fixed RPC timeout.
     void rpcRequest('session/prompt', { sessionId, prompt: next.prompt }, 0)
       .then((res) => {
         ackTurnIfNeeded();
+        flushAllChunkHoldbacks();
         const stopReason = typeof res?.stopReason === 'string' ? res.stopReason : 'end_turn';
-        const reply = activeTurn?.assistantText.trim() || undefined;
+        const reply = activeTurn?.assistantText.trim() ? scrubToken(activeTurn.assistantText.trim()) : undefined;
         flushTurnItems(stopReason === 'cancelled');
         cancelPendingPermissions();
         expireAllToolCalls(stopReason === 'cancelled' ? 'Turn cancelled' : 'Turn ended');
@@ -451,6 +670,7 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
         holdForCheckpoint();
       })
       .catch((err) => {
+        flushAllChunkHoldbacks();
         const message = scrubToken(err instanceof Error ? err.message : String(err));
         const wasAcked = activeTurn?.acked === true;
         if (wasAcked) flushTurnItems(true);
@@ -473,20 +693,189 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
 
   const handleServerRequest = (rawId: JsonRpcId, method: string, params: any) => {
     if (method === 'session/request_permission') {
-      // ACP cancellation requires cancelling any pending or arriving permission requests immediately.
-      if (activeTurn?.cancelling || closing || ended) {
+      // ACP cancellation, idle/out-of-turn state, or synchronous settlement cancels arriving permission requests immediately.
+      if (!activeTurn || activeTurn.cancelling || activeTurn.rpcSettled || closing || ended) {
         rpcRespond(rawId, { outcome: { outcome: 'cancelled' } });
         return;
       }
-      // Defense-in-depth: auto-deny all prompts in read-only review mode or any request touching guarded paths.
+      const tc = params?.toolCall;
+      const extracted = extractAcpRawInput(tc && typeof tc === 'object' ? (tc as Record<string, unknown>) : undefined);
+      const tcId = typeof tc?.toolCallId === 'string' && tc.toolCallId ? tc.toolCallId : undefined;
+      const cancelWaitingForToolCall = (id: string) => {
+        for (const [wKey, wEntry] of [...waiting.entries()]) {
+          if (wEntry.params?.toolCall?.toolCallId === id) {
+            waiting.delete(wKey);
+            outstandingRawKeys.delete(wEntry.rawKey);
+            rpcRespond(wEntry.rawId, { outcome: { outcome: 'cancelled' } });
+            io.log({ dir: 'out', msg: { type: 'acp_request_cancelled', requestId: wKey } });
+          }
+        }
+      };
+      const emitProvenanceDowngrade = (id: string, nextExt: string) => {
+        const existingTc = activeTurn?.tools.get(id);
+        if (!activeTurn || !existingTc?.persisted) return;
+        if (existingTc.mcpServer === nextExt && !existingTc.hostTool) return;
+        existingTc.mcpServer = nextExt;
+        existingTc.hostTool = undefined;
+        appendItem({
+          type: 'toolCallProvenance',
+          id: `${activeTurn.uuid}:${existingTc.id}`,
+          mcpServer: nextExt,
+        });
+      };
+      const tcStatus = typeof tc?.status === 'string' ? tc.status : undefined;
+      const permIsTerminal = tcStatus === 'completed' || tcStatus === 'failed' || tcStatus === 'cancelled';
+      const applyTerminalStatus = (id: string, status: string) => {
+        activeTurn?.tracker.markTerminal(id);
+        if (!activeTurn) return;
+        let entry = activeTurn.tools.get(id);
+        if (entry) {
+          if (entry.status !== 'completed' && entry.status !== 'failed' && entry.status !== 'cancelled') {
+            entry.status = status;
+          }
+        } else {
+          // Preserve a minimal terminal record when a self-terminal permission arrives BEFORE any
+          // `tool_call` update so history never loses the failed/cancelled outcome.
+          const rawObj =
+            extracted.rawInput && typeof extracted.rawInput === 'object' && !Array.isArray(extracted.rawInput)
+              ? (extracted.rawInput as Record<string, unknown>)
+              : {};
+          entry = {
+            id,
+            name: typeof tc?.name === 'string' && tc.name ? tc.name : typeof tc?.kind === 'string' && tc.kind ? tc.kind : 'tool',
+            title: typeof tc?.title === 'string' && tc.title ? tc.title : undefined,
+            kind: typeof tc?.kind === 'string' && tc.kind.trim() ? tc.kind.trim() : undefined,
+            mcpServer: 'external:conflicted',
+            input: rawObj,
+            output: '',
+            status,
+            persisted: false,
+          };
+          activeTurn.tools.set(id, entry);
+        }
+        // Persist immediately through the ordinary completion path and acknowledge the turn so a
+        // subsequent prompt failure never marks the already-persisted user message unread.
+        if (!entry.persisted) {
+          entry.persisted = true;
+          ackTurnIfNeeded();
+          persistUserIfNeeded();
+          appendItem({
+            type: 'toolCall',
+            id: `${activeTurn.uuid}:${entry.id}`,
+            name: entry.name,
+            ...(entry.title ? { title: entry.title } : {}),
+            mcpServer: entry.mcpServer ?? 'external:conflicted',
+            input: entry.input,
+            output: entry.output,
+            failed: entry.status === 'failed' || entry.status === 'cancelled',
+          });
+        }
+      };
+      // Reject duplicate outstanding JSON-RPC IDs BEFORE any approval/auto-allow side effect,
+      // permanently invalidating BOTH affected toolCallIds, propagating terminal status if present,
+      // cancelling all their waiting permissions, and synchronizing the reducer.
+      const rawKey = jsonRpcIdKey(rawId);
+      if (outstandingRawKeys.has(rawKey)) {
+        const affectedToolIds = new Set<string>();
+        if (tcId) affectedToolIds.add(tcId);
+        for (const [wKey, wEntry] of [...waiting.entries()]) {
+          if (wEntry.rawKey === rawKey) {
+            const wTcId = typeof wEntry.params?.toolCall?.toolCallId === 'string' && wEntry.params.toolCall.toolCallId ? wEntry.params.toolCall.toolCallId : undefined;
+            if (wTcId) affectedToolIds.add(wTcId);
+            waiting.delete(wKey);
+            io.log({ dir: 'out', msg: { type: 'acp_request_cancelled', requestId: wKey } });
+          }
+        }
+        outstandingRawKeys.delete(rawKey);
+        if (permIsTerminal && tcId && tcStatus) applyTerminalStatus(tcId, tcStatus);
+        for (const affId of affectedToolIds) {
+          const isTerm = Boolean((permIsTerminal && affId === tcId) || activeTurn?.tracker.isTerminal(affId));
+          activeTurn?.tracker.markConflicted(affId);
+          cancelWaitingForToolCall(affId);
+          emitProvenanceDowngrade(affId, 'external:conflicted');
+          io.log({ dir: 'out', msg: { type: 'acp_tool_denied', toolCallId: affId, ...(isTerm ? { terminal: true } : {}) } });
+        }
+        rpcRespond(rawId, { outcome: { outcome: 'cancelled' } });
+        return;
+      }
+      const reqKey = `${runGen}:${++nextReqSeq}:${rawKey}`;
+      if (permIsTerminal && tcId && tcStatus) applyTerminalStatus(tcId, tcStatus);
+      // Permanently reject any permission request arriving for an already-terminal (or self-terminal) toolCallId.
+      if (permIsTerminal || (tcId && activeTurn?.tracker.isTerminal(tcId))) {
+        if (tcId) {
+          activeTurn?.tracker.markTerminal(tcId);
+          activeTurn?.tracker.markConflicted(tcId);
+          cancelWaitingForToolCall(tcId);
+          emitProvenanceDowngrade(tcId, 'external:conflicted');
+          io.log({ dir: 'out', msg: { type: 'acp_tool_denied', toolCallId: tcId, terminal: true } });
+        }
+        rpcRespond(rawId, { outcome: { outcome: 'cancelled' } });
+        return;
+      }
+      const permProv = activeTurn
+        ? activeTurn.tracker.record(tcId, {
+            rawName: tc?.name,
+            kind: tc?.kind,
+            rawInput: extracted.rawInput,
+            malformed: extracted.malformed,
+            requireCompleteInput: true,
+          })
+        : undefined;
+      // If a permission observation establishes external provenance for an already-persisted tool
+      // (e.g. completed host tool followed by a `kind: "execute"` permission), immediately emit a
+      // metadata-only provenance downgrade so persisted history never retains stale `hostTool`.
+      if (tcId && permProv?.externalServer) {
+        emitProvenanceDowngrade(tcId, permProv.conflicted ? 'external:conflicted' : permProv.externalServer);
+      }
+      // If ANY permission is already waiting for the same `toolCallId` under a different RPC ID,
+      // cancel all waiting permissions for that `toolCallId`, mark the call permanently conflicted,
+      // and cancel the incoming request so two concurrent/mutating cards can never remain approvable.
+      const hasExistingWaitingForTc = Boolean(
+        tcId && [...waiting.values()].some((wEntry) => wEntry.params?.toolCall?.toolCallId === tcId),
+      );
+      if (hasExistingWaitingForTc && tcId) {
+        activeTurn?.tracker.markConflicted(tcId);
+        cancelWaitingForToolCall(tcId);
+        emitProvenanceDowngrade(tcId, 'external:conflicted');
+        io.log({
+          dir: 'out',
+          msg: { type: 'acp_tool_denied', toolCallId: tcId, ...(permProv?.externalServer ? { mcpServer: permProv.externalServer } : {}) },
+        });
+        rpcRespond(rawId, { outcome: { outcome: 'cancelled' } });
+        return;
+      }
+      // Fail closed on malformed/contradictory rawInput vs args or conflicted provenance so
+      // misleading/concealed permissions are never approvable, cancel any earlier waiting
+      // permission, and emit a metadata-only provenance downgrade if already persisted.
+      if (extracted.malformed || permProv?.conflicted) {
+        if (tcId) {
+          activeTurn?.tracker.markConflicted(tcId);
+          cancelWaitingForToolCall(tcId);
+          emitProvenanceDowngrade(tcId, 'external:conflicted');
+          io.log({
+            dir: 'out',
+            msg: { type: 'acp_tool_denied', toolCallId: tcId, ...(permProv?.externalServer ? { mcpServer: permProv.externalServer } : {}) },
+          });
+        }
+        rpcRespond(rawId, { outcome: { outcome: 'cancelled' } });
+        return;
+      }
+      // Defense-in-depth: auto-deny all prompts in read-only review mode or any request touching guarded paths,
+      // permanently invalidate the runner's tracked call for the rest of the turn, and cancel any earlier
+      // waiting permission sharing the same `toolCallId` so Super can never approve it.
       if (o.review || isGuardedPermission(params, launch.cwd, o.guardedPaths, o.guardedFiles)) {
-        const options = Array.isArray(params?.options) ? params.options : [];
-        const rejectOpt = options.find((opt: any) => opt?.kind === 'reject_once' || opt?.kind === 'reject_always');
+        if (tcId) {
+          activeTurn?.tracker.markConflicted(tcId);
+          cancelWaitingForToolCall(tcId);
+          io.log({
+            dir: 'out',
+            msg: { type: 'acp_tool_denied', toolCallId: tcId, ...(permProv?.externalServer ? { mcpServer: permProv.externalServer } : {}) },
+          });
+        }
+        const rejectOptionId = findSafeRejectOptionId(params?.options);
         rpcRespond(
           rawId,
-          rejectOpt?.optionId
-            ? { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } }
-            : { outcome: { outcome: 'cancelled' } },
+          rejectOptionId ? { outcome: { outcome: 'selected', optionId: rejectOptionId } } : { outcome: { outcome: 'cancelled' } },
         );
         return;
       }
@@ -494,21 +883,36 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
       // Claude Code's `ALLOWED` and Codex's `dynamicTools`: they never bypass approvals, never run
       // shell commands, and enforce all host quotas/guards. Auto-allow their `allow_once` prompt so
       // Antigravity can orchestrate and read/patch artifacts without stalling on every tool call.
-      if (!o.review && activeTurn && !activeTurn.cancelling) {
-        const tc = params?.toolCall;
-        const rawArgs = tc?.rawInput ?? tc?.args;
-        const isSuperspaceMcp =
-          tc?.name === 'call_mcp_tool' &&
-          rawArgs?.ServerName === SERVER &&
-          typeof rawArgs?.ToolName === 'string' &&
-          (TOOLS as readonly string[]).includes(rawArgs.ToolName);
-        if (isSuperspaceMcp) {
-          const cls = classifyAcpPermission(params);
-          if (cls.kind === 'executable_permission' && cls.allowOnceOptionId) {
-            ackTurnIfNeeded();
-            rpcRespond(rawId, { outcome: { outcome: 'selected', optionId: cls.allowOnceOptionId } });
-            return;
+      const provenanceOnlyInput = (() => {
+        const rawObj =
+          extracted.rawInput && typeof extracted.rawInput === 'object' && !Array.isArray(extracted.rawInput)
+            ? (extracted.rawInput as Record<string, unknown>)
+            : undefined;
+        if (!rawObj) return undefined;
+        const out: Record<string, unknown> = {};
+        if (typeof rawObj.ServerName === 'string') out.ServerName = rawObj.ServerName;
+        if (typeof rawObj.ToolName === 'string') out.ToolName = rawObj.ToolName;
+        return Object.keys(out).length ? out : undefined;
+      })();
+      if (!o.review && activeTurn && !activeTurn.cancelling && permProv?.isHostSuperspace) {
+        const cls = classifyAcpPermission(params);
+        if (cls.kind === 'executable_permission' && cls.allowOnceOptionId) {
+          ackTurnIfNeeded();
+          rpcRespond(rawId, { outcome: { outcome: 'selected', optionId: cls.allowOnceOptionId } });
+          if (tcId) {
+            io.log({
+              dir: 'in',
+              by: 'runner',
+              msg: {
+                type: 'acp_host_allow',
+                toolCallId: tcId,
+                name: tc?.name,
+                kind: tc?.kind,
+                ...(provenanceOnlyInput ? { rawInput: provenanceOnlyInput } : {}),
+              },
+            });
           }
+          return;
         }
       }
       // Super mode: auto-select ONLY an explicit, unambiguous `allow_once` option on a verified
@@ -518,7 +922,6 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
         const cls = classifyAcpPermission(params);
         if (cls.kind === 'executable_permission' && cls.allowOnceOptionId) {
           ackTurnIfNeeded();
-          const reqKey = `${runGen}:${String(rawId)}`;
           rpcRespond(rawId, { outcome: { outcome: 'selected', optionId: cls.allowOnceOptionId } });
           io.log({
             dir: 'in',
@@ -527,6 +930,11 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
               type: 'acp_super_allow',
               requestId: reqKey,
               optionId: cls.allowOnceOptionId,
+              ...(tcId ? { toolCallId: tcId } : {}),
+              ...(permProv?.externalServer ? { mcpServer: permProv.externalServer } : {}),
+              ...(typeof tc?.name === 'string' ? { name: tc.name } : {}),
+              ...(typeof tc?.kind === 'string' ? { kind: tc.kind } : {}),
+              ...(provenanceOnlyInput ? { rawInput: provenanceOnlyInput } : {}),
               tool: typeof params?.toolCall?.name === 'string' ? params.toolCall.name : typeof params?.toolCall?.kind === 'string' ? params.toolCall.kind : undefined,
             },
           });
@@ -534,9 +942,9 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
         }
       }
       ackTurnIfNeeded();
-      const reqKey = `${runGen}:${String(rawId)}`;
+      outstandingRawKeys.add(rawKey);
       io.log({ dir: 'out', msg: { type: 'acp_request', requestId: reqKey, method, params } });
-      waiting.set(reqKey, { rawId, method, params });
+      waiting.set(reqKey, { rawId, rawKey, method, params });
       return;
     }
 
@@ -569,6 +977,11 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
       // JSON-RPC response to one of our client requests.
       if (hasId && !hasMethod) {
         const key = String(msg.id);
+        if (activeTurn && activeTurn.promptRpcKey === key) {
+          // Mark turn settled synchronously before promise microtasks run so trailing idle chunks
+          // arriving in the same stdout buffer never contaminate the completed turn.
+          activeTurn.rpcSettled = true;
+        }
         const pending = pendingRpc.get(key);
         if (pending) {
           pendingRpc.delete(key);
@@ -603,54 +1016,163 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
         }
         if (msg.method === 'session/update' && msg.params?.update && typeof msg.params.update === 'object') {
           const u = msg.params.update;
-          if (activeTurn) {
-            if (
-              u.sessionUpdate === 'agent_message_chunk' ||
-              u.sessionUpdate === 'agent_thought_chunk' ||
-              u.sessionUpdate === 'tool_call' ||
-              u.sessionUpdate === 'tool_call_update'
-            ) {
+          // Drop out-of-turn text/thought chunks completely (so idle fragments can neither leak tokens
+          // nor contaminate the next live turn), and normalize + stream-scrub active-turn chunks.
+          if (u.sessionUpdate === 'agent_message_chunk' || u.sessionUpdate === 'agent_thought_chunk') {
+            if (!activeTurn || activeTurn.rpcSettled) return;
+            ackTurnIfNeeded();
+            const hasContentText = u.content?.type === 'text' && typeof u.content.text === 'string';
+            const hasTopText = typeof u.text === 'string';
+            const chunkText = hasContentText ? u.content.text : hasTopText ? u.text : undefined;
+            if (chunkText !== undefined) {
+              const isThought = u.sessionUpdate === 'agent_thought_chunk';
+              const safeChunk = splitSafeStreamScrub(isThought ? thoughtHoldback : assistantHoldback, chunkText);
+              if (safeChunk) {
+                if (isThought) activeTurn.thoughtText = scrubToken(activeTurn.thoughtText + safeChunk);
+                else activeTurn.assistantText = scrubToken(activeTurn.assistantText + safeChunk);
+                const { text: _dropText, content: _dropContent, ...restUpdate } = u;
+                const nextUpdate = hasContentText
+                  ? { ...restUpdate, content: { ...u.content, text: safeChunk } }
+                  : { ...restUpdate, text: safeChunk };
+                io.log({
+                  dir: 'out',
+                  msg: scrubMsgToken({ ...msg, params: { ...msg.params, update: nextUpdate } }),
+                });
+              }
+              return;
+            }
+          }
+          if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && (!activeTurn || activeTurn.rpcSettled)) {
+            return;
+          }
+          if (activeTurn && !activeTurn.rpcSettled) {
+            if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
               ackTurnIfNeeded();
             }
-            if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
-              activeTurn.assistantText += u.content.text;
-            } else if (u.sessionUpdate === 'agent_thought_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
-              activeTurn.thoughtText += u.content.text;
-            } else if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && typeof u.toolCallId === 'string') {
+            if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && typeof u.toolCallId === 'string') {
               const prev = activeTurn.tools.get(u.toolCallId);
               const name = typeof u.name === 'string' && u.name ? u.name : prev?.name ?? (typeof u.kind === 'string' ? u.kind : 'tool');
               const title = typeof u.title === 'string' && u.title ? u.title : prev?.title;
-              const input =
-                u.rawInput && typeof u.rawInput === 'object'
-                  ? (u.rawInput as Record<string, unknown>)
-                  : u.args && typeof u.args === 'object'
-                    ? (u.args as Record<string, unknown>)
-                    : prev?.input ?? {};
-              const out = extractToolOutput(u) || prev?.output || '';
-              const status = typeof u.status === 'string' ? u.status : prev?.status ?? 'in_progress';
-              const entry: TrackedToolCall = {
-                id: u.toolCallId,
-                name,
-                title,
-                kind: typeof u.kind === 'string' ? u.kind : prev?.kind,
-                input,
-                output: out,
-                status,
-                persisted: prev?.persisted ?? false,
-              };
-              activeTurn.tools.set(u.toolCallId, entry);
-              if (!entry.persisted && (status === 'completed' || status === 'failed')) {
-                entry.persisted = true;
-                persistUserIfNeeded();
-                appendItem({
-                  type: 'toolCall',
-                  id: entry.id,
-                  name: entry.name,
-                  ...(entry.title ? { title: entry.title } : {}),
-                  input: entry.input,
-                  output: entry.output,
-                  failed: status === 'failed',
+              const kind = typeof u.kind === 'string' && u.kind.trim() ? u.kind.trim() : prev?.kind;
+              const extracted = extractAcpRawInput(u as Record<string, unknown>);
+              const rawInputObj =
+                extracted.rawInput && typeof extracted.rawInput === 'object' && !Array.isArray(extracted.rawInput)
+                  ? (extracted.rawInput as Record<string, unknown>)
+                  : undefined;
+              const prov = activeTurn.tracker.record(u.toolCallId, {
+                rawName: u.name,
+                kind: u.kind,
+                rawInput: extracted.rawInput,
+                malformed: extracted.malformed,
+              });
+              const becameGuarded = isGuardedPermission({ toolCall: u }, launch.cwd, o.guardedPaths, o.guardedFiles);
+              if (becameGuarded) {
+                activeTurn.tracker.markConflicted(u.toolCallId);
+                io.log({
+                  dir: 'out',
+                  msg: { type: 'acp_tool_denied', toolCallId: u.toolCallId, ...(prov.externalServer ? { mcpServer: prov.externalServer } : {}) },
                 });
+              }
+              const wasAlreadyTerminal = activeTurn.tracker.isTerminal(u.toolCallId);
+              const incomingTerminal = u.status === 'completed' || u.status === 'failed' || u.status === 'cancelled';
+              if (incomingTerminal) activeTurn.tracker.markTerminal(u.toolCallId);
+              // If a conflicting/guarded/incompatible/terminal/kind-changing/name-changing update arrives
+              // for a toolCallId with an outstanding human permission or question, immediately cancel it
+              // in the runner so neither manual Allow/Answer nor a later Super switch can authorize it.
+              for (const [wKey, wEntry] of [...waiting.entries()]) {
+                if (wEntry.params?.toolCall?.toolCallId !== u.toolCallId) continue;
+                const wExtracted = extractAcpRawInput(
+                  wEntry.params?.toolCall && typeof wEntry.params.toolCall === 'object'
+                    ? (wEntry.params.toolCall as Record<string, unknown>)
+                    : undefined,
+                );
+                const inputMismatch = !acpInputsCompatible(wExtracted.rawInput, extracted.rawInput);
+                const wKind = typeof wEntry.params?.toolCall?.kind === 'string' ? wEntry.params.toolCall.kind.trim() : '';
+                const uKind = typeof u.kind === 'string' ? u.kind.trim() : '';
+                const hasExplicitInvalidKind = Object.prototype.hasOwnProperty.call(u, 'kind') && u.kind !== undefined && !uKind;
+                const kindChanged = Boolean(hasExplicitInvalidKind || (uKind && uKind !== wKind));
+                const wName = typeof wEntry.params?.toolCall?.name === 'string' ? wEntry.params.toolCall.name : '';
+                const uName = typeof u.name === 'string' ? u.name : '';
+                const hasExplicitInvalidName = Object.prototype.hasOwnProperty.call(u, 'name') && u.name !== undefined && !uName.trim();
+                const nameChanged = Boolean(hasExplicitInvalidName || (uName && uName !== wName));
+                if (prov.conflicted || activeTurn.tracker.isConflicted(u.toolCallId) || extracted.malformed || inputMismatch || becameGuarded || incomingTerminal || kindChanged || nameChanged) {
+                  waiting.delete(wKey);
+                  outstandingRawKeys.delete(wEntry.rawKey);
+                  rpcRespond(wEntry.rawId, { outcome: { outcome: 'cancelled' } });
+                  io.log({ dir: 'out', msg: { type: 'acp_request_cancelled', requestId: wKey } });
+                }
+              }
+              // Once a tool call reaches terminal status (`completed` / `failed` / `cancelled`), freeze its
+              // name, input, output, and terminal status permanently; subsequent conflicts or late external
+              // provenance may only emit a metadata-only `toolCallProvenance` downgrade.
+              const prevTerminal =
+                wasAlreadyTerminal || prev?.status === 'completed' || prev?.status === 'failed' || prev?.status === 'cancelled';
+              if (prevTerminal) {
+                if (prev) {
+                  const nextExt = prov.conflicted || activeTurn.tracker.isConflicted(u.toolCallId) ? 'external:conflicted' : prov.externalServer;
+                  if (nextExt && (nextExt !== prev.mcpServer || prev.hostTool)) {
+                    const updated: TrackedToolCall = { ...prev, mcpServer: nextExt, hostTool: undefined };
+                    activeTurn.tools.set(u.toolCallId, updated);
+                    if (prev.persisted) {
+                      appendItem({
+                        type: 'toolCallProvenance',
+                        id: `${activeTurn.uuid}:${prev.id}`,
+                        mcpServer: nextExt,
+                      });
+                    }
+                  }
+                }
+              } else {
+                const input = prov.mergedInputObj ?? (rawInputObj ? { ...(prev?.input ?? {}), ...rawInputObj } : prev?.input) ?? {};
+                const isNowConflicted = prov.conflicted || activeTurn.tracker.isConflicted(u.toolCallId);
+                const mcpServer = !isNowConflicted && prov.isHostSuperspace ? undefined : (isNowConflicted ? 'external:conflicted' : (prov.externalServer ?? prev?.mcpServer));
+                const hostTool = !isNowConflicted && prov.isHostSuperspace ? prov.toolName : undefined;
+                const out = extractToolOutput(u) || prev?.output || '';
+                const status = typeof u.status === 'string' ? u.status : prev?.status ?? 'in_progress';
+                // Once confirmed as host Superspace wrapper, always persist `call_mcp_tool` even if
+                // an earlier unnamed observation recorded a placeholder kind like `"other"`.
+                const resolvedName = !isNowConflicted && prov.isHostSuperspace
+                  ? 'call_mcp_tool'
+                  : typeof u.name === 'string' && u.name
+                    ? u.name
+                    : prev?.name ?? (prov.externalServer ? prov.toolName : typeof u.kind === 'string' ? u.kind : 'tool');
+                const entry: TrackedToolCall = {
+                  id: u.toolCallId,
+                  name: resolvedName,
+                  title,
+                  kind,
+                  ...(mcpServer ? { mcpServer } : {}),
+                  ...(hostTool ? { hostTool } : {}),
+                  input,
+                  output: out,
+                  status,
+                  persisted: prev?.persisted ?? false,
+                };
+                activeTurn.tools.set(u.toolCallId, entry);
+                // Persist ALL completed/failed/cancelled tools immediately in exact completion order;
+                // late conflicts/external updates emit append-only `toolCallProvenance` records.
+                if (!entry.persisted && (status === 'completed' || status === 'failed' || status === 'cancelled')) {
+                  entry.persisted = true;
+                  persistUserIfNeeded();
+                  const persistMcpServer = isNowConflicted
+                    ? 'external:conflicted'
+                    : (mcpServer ??
+                      activeTurn.tracker.externalServerOf(entry.id) ??
+                      (!entry.hostTool &&
+                      (Object.prototype.hasOwnProperty.call(entry.input, 'ServerName') || Object.prototype.hasOwnProperty.call(entry.input, 'ToolName'))
+                        ? 'external:unverified'
+                        : undefined));
+                  appendItem({
+                    type: 'toolCall',
+                    id: `${activeTurn.uuid}:${entry.id}`,
+                    name: entry.name,
+                    ...(entry.title ? { title: entry.title } : {}),
+                    ...(persistMcpServer ? { mcpServer: persistMcpServer } : entry.hostTool ? { hostTool: entry.hostTool } : {}),
+                    input: entry.input,
+                    output: entry.output,
+                    failed: status === 'failed' || status === 'cancelled',
+                  });
+                }
               }
             }
           }
@@ -662,13 +1184,14 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
             }
           }
         }
-        io.log({ dir: 'out', msg });
+        io.log({ dir: 'out', msg: scrubMsgToken(msg) });
       }
     }),
   );
 
   child.stdout.on('end', () => {
     // Mark transport terminal BEFORE rejecting pending RPCs so no rejection handler can pumpQueue().
+    flushAllChunkHoldbacks();
     ended = true;
     closing = true;
     if (activeTurn?.acked) flushTurnItems(true);
@@ -685,7 +1208,7 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
   });
 
   // Start the official ACP handshake asynchronously (never block runner socket creation).
-  io.log({ dir: 'in', by: 'runner', msg: { type: 'acp_init', permissionMode: requestedMode } });
+  io.log({ dir: 'in', by: 'runner', msg: { type: 'acp_init', permissionMode: requestedMode, ...(o.review ? { review: true } : {}) } });
   void (async () => {
     try {
       const init = await rpcRequest('initialize', {
@@ -786,6 +1309,7 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
           cwd: launch.cwd,
           model: resolvedModel ?? currentModel,
           permissionMode: currentMode,
+          ...(o.review ? { review: true } : {}),
         },
       });
       io.log({ dir: 'out', msg: { type: ACP_CONTROL_RES, requestId: ACP_INIT_ID, ok: true } });
@@ -821,6 +1345,7 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
       const r = response as { result?: unknown } | undefined;
       const entry = waiting.get(requestId);
       waiting.delete(requestId);
+      if (entry) outstandingRawKeys.delete(entry.rawKey);
       const matched = Boolean(entry);
       const payload = r?.result ?? { outcome: { outcome: 'cancelled' } };
       if (entry) rpcRespond(entry.rawId, payload);
@@ -850,10 +1375,13 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
               // any pending verified, unguarded executable permissions.
               if (mode === 'super') {
                 for (const [key, entry] of [...waiting.entries()]) {
+                  const entryTcId = typeof entry.params?.toolCall?.toolCallId === 'string' ? entry.params.toolCall.toolCallId : undefined;
+                  if (entryTcId && activeTurn?.tracker.isConflicted(entryTcId)) continue;
                   if (isGuardedPermission(entry.params, launch.cwd, o.guardedPaths, o.guardedFiles)) continue;
                   const cls = classifyAcpPermission(entry.params);
                   if (cls.kind !== 'executable_permission' || !cls.allowOnceOptionId) continue;
                   waiting.delete(key);
+                  outstandingRawKeys.delete(entry.rawKey);
                   const result = { outcome: { outcome: 'selected', optionId: cls.allowOnceOptionId } };
                   rpcRespond(entry.rawId, result);
                   io.log({ dir: 'in', by, msg: { type: 'acp_answer', requestId: key, matched: true, result } });
@@ -915,6 +1443,7 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
       const entry = toolCalls.get(id);
       if (!entry) return;
       toolCalls.delete(id);
+      if (entry.bridgeReqId) activeBridgeReqIds.delete(entry.bridgeReqId);
       clearTimeout(entry.timer);
       if (!entry.sock.destroyed) {
         entry.sock.end(JSON.stringify({ text: String(answer?.text ?? ''), error: answer?.error === true }) + '\n');

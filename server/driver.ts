@@ -355,6 +355,7 @@ export class Driver extends EventEmitter {
     await this.saveMeta(d, { ...d.meta, compactedAt: now });
     // Read again from the start of the shorter log.
     d.state = backendOf(d.meta.backend).initialState();
+    if (d.meta.reviewOf) d.state.review = true;
     d.offset = 0;
     await this.catchUp(d);
     d.noted = { phase: d.state.phase, error: d.state.error };
@@ -1354,7 +1355,9 @@ export class Driver extends EventEmitter {
   private async attach(meta: DrivenMeta): Promise<void> {
     if (this.sessions.has(meta.id)) return;
     const dir = join(this.sessionsDir, meta.id);
-    const d: Driven = { meta, dir, state: backendOf(meta.backend).initialState(), offset: 0, answering: new Set(), sending: new Map(), ticks: 0, configuring: 0, toolsSeen: new Set() };
+    const initState = backendOf(meta.backend).initialState();
+    if (meta.reviewOf) initState.review = true;
+    const d: Driven = { meta, dir, state: initState, offset: 0, answering: new Set(), sending: new Map(), ticks: 0, configuring: 0, toolsSeen: new Set() };
     this.sessions.set(meta.id, d);
     // The previous log first (kept after a rotation): a message sent there and never read
     // must still count after a restart.

@@ -16,7 +16,8 @@ import type { AgentIO, AgentRun } from './backends.ts';
 import { INSTRUCTIONS, TOOL_SPECS, type ToolAnswer } from './agentTools.ts';
 import { isGuardedPermission } from './acp.ts';
 import { codexApprovalPolicy, codexEffort, codexGuardConfigArgs, type CodexLaunch } from './codex.ts';
-import { CODEX_CONTROL_RES, CODEX_INIT_ID, CODEX_MODELS_META, CODEX_RATE_LIMITS_META, CODEX_THREAD_META } from './codexState.ts';
+import { CODEX_CONTROL_RES, CODEX_INIT_ID, CODEX_MODELS_META, CODEX_RATE_LIMITS_META, CODEX_THREAD_META, resolveCodexItemExternalServer } from './codexState.ts';
+import { redactStructuredSecrets } from './acpState.ts';
 import { codexItemsPath } from './codexEntries.ts';
 import { attachedFileName } from './attachments.ts';
 import { lines, type Launch } from './runner.ts';
@@ -121,6 +122,41 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
     writeRpc({ jsonrpc: '2.0', id, error: { code, message } });
   };
 
+  const turnExternalServers = new Map<string, string>();
+  /** Request keys retired once answered, cancelled, completed, or conflicted: never reusable by replacement requests. */
+  const retiredRequestKeys = new Set<string>();
+  /** Dynamic tool call RPC keys already seen in this session so duplicate wire requests never execute twice. */
+  const seenToolCallKeys = new Set<string>();
+  const declineWaitingEntry = (key: string, entry: { rawId: JsonRpcId; method: string; params: any }, emitCancelled = true) => {
+    waiting.delete(key);
+    retiredRequestKeys.add(key);
+    if (entry.method === 'item/permissions/requestApproval') rpcRespond(entry.rawId, { permissions: {} });
+    else if (entry.method === 'item/tool/requestUserInput') rpcRespond(entry.rawId, { answers: {} });
+    else rpcRespond(entry.rawId, { decision: 'decline' });
+    if (emitCancelled) io.log({ dir: 'out', msg: { type: 'codex_request_cancelled', requestId: key } });
+  };
+  const expireToolCallsForRpcKey = (rpcKey: string, collidingRawId?: JsonRpcId) => {
+    for (const [id, tc] of [...toolCalls.entries()]) {
+      if (String(tc.rawId) === rpcKey) {
+        toolCalls.delete(id);
+        clearTimeout(tc.timer);
+        io.log({ dir: 'meta', msg: { type: TOOL_DONE, id, expired: true } });
+        // If a cross-type alias collision retired a distinct original dynamic-tool wire ID, respond
+        // explicitly with failure so the original RPC is never left stranded.
+        if (collidingRawId !== undefined && tc.rawId !== collidingRawId) {
+          rpcRespond(tc.rawId, {
+            contentItems: [{ type: 'inputText', text: 'Tool call cancelled due to colliding request id.' }],
+            success: false,
+          });
+        }
+      }
+    }
+  };
+  const cancelAllWaitingPermissions = () => {
+    for (const [key, entry] of [...waiting.entries()]) {
+      declineWaitingEntry(key, entry, true);
+    }
+  };
   let awaitingCheckpoint = false;
   let checkpointTimer: NodeJS.Timeout | undefined;
   const releaseCheckpoint = () => {
@@ -258,16 +294,76 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
   };
 
   const handleServerRequest = (rawId: JsonRpcId, method: string, params: any) => {
+    // Preserve the protocol-3 `String(rawId)` host key contract while enforcing unified
+    // cross-method RPC ID reservation, collision detection, and permanent retirement BEFORE
+    // any method-specific dispatch, guarded-path decline, or Super auto-approval.
     const reqKey = String(rawId);
+    const failClosedForMethod = () => {
+      if (method === 'item/tool/call') {
+        return rpcRespond(rawId, {
+          contentItems: [{ type: 'inputText', text: 'Duplicate or retired tool call request id.' }],
+          success: false,
+        });
+      }
+      if (method === 'item/permissions/requestApproval') return rpcRespond(rawId, { permissions: {} });
+      if (method === 'item/tool/requestUserInput') return rpcRespond(rawId, { answers: {} });
+      if (method === 'mcpServer/elicitation/request') return rpcRespond(rawId, { action: 'decline' });
+      if (
+        method === 'item/commandExecution/requestApproval' ||
+        method === 'item/fileChange/requestApproval' ||
+        method === 'execCommandApproval' ||
+        method === 'applyPatchApproval'
+      ) {
+        return rpcRespond(rawId, { decision: 'decline' });
+      }
+      return rpcRespondError(rawId, -32600, 'Duplicate or retired request id');
+    };
+    if (waiting.has(reqKey)) {
+      const existing = waiting.get(reqKey)!;
+      waiting.delete(reqKey);
+      retiredRequestKeys.add(reqKey);
+      expireToolCallsForRpcKey(reqKey, rawId);
+      io.log({ dir: 'out', msg: { type: 'codex_request_cancelled', requestId: reqKey } });
+      if (existing.rawId !== rawId) {
+        if (existing.method === 'item/permissions/requestApproval') rpcRespond(existing.rawId, { permissions: {} });
+        else if (existing.method === 'item/tool/requestUserInput') rpcRespond(existing.rawId, { answers: {} });
+        else rpcRespond(existing.rawId, { decision: 'decline' });
+      }
+      return failClosedForMethod();
+    }
+    if (retiredRequestKeys.has(reqKey)) {
+      expireToolCallsForRpcKey(reqKey, rawId);
+      return failClosedForMethod();
+    }
 
     // 1. Superspace's own dynamic tools (agent messaging): disabled in review mode, otherwise log & wait for host.
     if (method === 'item/tool/call') {
+      retiredRequestKeys.add(reqKey);
       if (o.review) {
         return rpcRespond(rawId, {
           contentItems: [{ type: 'inputText', text: 'Superspace tools are disabled in read-only second-opinion mode.' }],
           success: false,
         });
       }
+      const typedToolKey = `${typeof rawId === 'number' ? 'n:' : 's:'}${String(rawId)}`;
+      const callIdRaw = typeof params?.callId === 'string' && params.callId ? params.callId : undefined;
+      const callIdKey = callIdRaw ? `call:${callIdRaw}` : undefined;
+      // Refuse dynamic-tool dispatch if an earlier item/started/completed already established external/conflicted provenance for this callId.
+      if (callIdRaw && turnExternalServers.has(callIdRaw)) {
+        return rpcRespond(rawId, {
+          contentItems: [{ type: 'inputText', text: 'Refused: tool call provenance conflicted.' }],
+          success: false,
+        });
+      }
+      if (seenToolCallKeys.has(typedToolKey) || seenToolCallKeys.has(`raw:${reqKey}`) || (callIdKey && seenToolCallKeys.has(callIdKey))) {
+        return rpcRespond(rawId, {
+          contentItems: [{ type: 'inputText', text: 'Duplicate tool call request id.' }],
+          success: false,
+        });
+      }
+      seenToolCallKeys.add(typedToolKey);
+      seenToolCallKeys.add(`raw:${reqKey}`);
+      if (callIdKey) seenToolCallKeys.add(callIdKey);
       const tool = typeof params?.tool === 'string' ? params.tool : '';
       const callArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
       const id = randomUUID();
@@ -288,9 +384,11 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
 
     // 2. Requests Superspace explicitly refuses/declines automatically.
     if (method === 'mcpServer/elicitation/request') {
+      retiredRequestKeys.add(reqKey);
       return rpcRespond(rawId, { action: 'decline' });
     }
     if (method === 'account/chatgptAuthTokens/refresh' || method === 'attestation/generate') {
+      retiredRequestKeys.add(reqKey);
       return rpcRespondError(rawId, -32601, `Superspace does not implement ${method}`);
     }
 
@@ -304,6 +402,7 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
       method === 'applyPatchApproval'
     ) {
       if (o.review) {
+        retiredRequestKeys.add(reqKey);
         if (method === 'item/permissions/requestApproval') {
           return rpcRespond(rawId, { permissions: {} });
         }
@@ -312,18 +411,29 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
         }
         return rpcRespond(rawId, { decision: 'decline' });
       }
-      // Defense-in-depth: never allow or auto-approve executable requests targeting guarded paths.
+      // Defense-in-depth: never allow or auto-approve executable requests targeting guarded paths,
+      // and permanently retire the request ID so a replacement request cannot reuse it.
       if (isExecutableApproval(method) && isCodexGuardedRequest(params)) {
+        retiredRequestKeys.add(reqKey);
+        return rpcRespond(rawId, { decision: 'decline' });
+      }
+      const reqItemId = typeof params?.itemId === 'string' && params.itemId ? params.itemId : undefined;
+      if (reqItemId && turnExternalServers.get(reqItemId) === 'conflicted') {
+        retiredRequestKeys.add(reqKey);
+        if (method === 'item/permissions/requestApproval') return rpcRespond(rawId, { permissions: {} });
+        if (method === 'item/tool/requestUserInput') return rpcRespond(rawId, { answers: {} });
         return rpcRespond(rawId, { decision: 'decline' });
       }
       // Mid-turn live mode enforcement: when switched to Super or Plan mid-turn (before idle Seatbelt swap),
       // immediately auto-approve unguarded executable requests or decline writes in Plan (never questions).
       if (isExecutableApproval(method) && currentMode === 'super') {
+        retiredRequestKeys.add(reqKey);
         rpcRespond(rawId, { decision: 'accept' });
         io.log({ dir: 'in', by: 'runner', msg: { type: 'codex_super_allow', requestId: reqKey, method } });
         return;
       }
       if (isExecutableApproval(method) && currentMode === 'plan') {
+        retiredRequestKeys.add(reqKey);
         rpcRespond(rawId, { decision: 'decline' });
         return;
       }
@@ -333,6 +443,7 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
     }
 
     // 4. Unknown server request: fail explicitly with Method Not Found (never hang).
+    retiredRequestKeys.add(reqKey);
     rpcRespondError(rawId, -32601, `Unsupported server request: ${method}`);
   };
 
@@ -376,8 +487,47 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
 
       // Server notification.
       if (hasMethod) {
+        const recordCodexExternal = (item: any) => {
+          const itemId = typeof item?.id === 'string' && item.id ? item.id : undefined;
+          if (!itemId) return;
+          const safeSrv = resolveCodexItemExternalServer(item as Record<string, unknown>);
+          if (!safeSrv) return;
+          const prev = turnExternalServers.get(itemId);
+          const next = prev && prev !== safeSrv ? 'conflicted' : safeSrv;
+          turnExternalServers.set(itemId, next);
+          if (next === 'conflicted') {
+            for (const [wKey, wEntry] of [...waiting.entries()]) {
+              if (wEntry.params?.itemId !== itemId) continue;
+              waiting.delete(wKey);
+              retiredRequestKeys.add(wKey);
+              io.log({ dir: 'out', msg: { type: 'codex_request_cancelled', requestId: wKey } });
+              if (wEntry.method === 'item/permissions/requestApproval') rpcRespond(wEntry.rawId, { permissions: {} });
+              else if (wEntry.method === 'item/tool/requestUserInput') rpcRespond(wEntry.rawId, { answers: {} });
+              else rpcRespond(wEntry.rawId, { decision: 'decline' });
+            }
+          }
+        };
+        if (msg.method === 'item/started' && msg.params?.item) {
+          recordCodexExternal(msg.params.item);
+        }
         if (msg.method === 'item/completed' && msg.params?.item) {
           let storedItem = msg.params.item;
+          if (storedItem && typeof storedItem === 'object' && Object.prototype.hasOwnProperty.call(storedItem, 'externalAbsentServer')) {
+            const { externalAbsentServer: _dropUntrusted, ...cleanItem } = storedItem;
+            storedItem = cleanItem;
+          }
+          const completedId = typeof storedItem.id === 'string' && storedItem.id ? storedItem.id : undefined;
+          recordCodexExternal(storedItem);
+          const effectiveExt = completedId ? turnExternalServers.get(completedId) : undefined;
+          if (effectiveExt && (storedItem.type === 'dynamicToolCall' || storedItem.type === 'mcpToolCall')) {
+            if (effectiveExt === 'conflicted') {
+              storedItem = { ...storedItem, server: '' };
+            } else if (effectiveExt.startsWith('srv:')) {
+              storedItem = { ...storedItem, server: effectiveExt.slice(4) };
+            } else if (effectiveExt === 'absent' && storedItem.type === 'dynamicToolCall') {
+              storedItem = { ...storedItem, externalAbsentServer: true };
+            }
+          }
           if (storedItem.type === 'userMessage' && Array.isArray(storedItem.content)) {
             storedItem = {
               ...storedItem,
@@ -390,7 +540,9 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
               }),
             };
           }
-          const lineData = JSON.stringify({ t: Date.now(), item: storedItem }) + '\n';
+          const isToolItem = storedItem?.type === 'mcpToolCall' || storedItem?.type === 'dynamicToolCall';
+          const safeStoredItem = redactStructuredSecrets(storedItem, { scrubJsonStrings: isToolItem });
+          const lineData = JSON.stringify({ t: Date.now(), item: safeStoredItem }) + '\n';
           let persisted = false;
           for (let attempt = 0; attempt < 2 && !persisted; attempt++) {
             try {
@@ -406,21 +558,33 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
         }
         if (msg.method === 'turn/started' && typeof msg.params?.turn?.id === 'string') {
           activeTurnId = msg.params.turn.id;
+          turnExternalServers.clear();
           turnBusy = true;
           triggerPendingDowngradeInterrupt();
         }
         if (msg.method === 'serverRequest/resolved' && msg.params?.requestId !== undefined && msg.params?.requestId !== null) {
-          const resolvedKey = String(msg.params.requestId);
-          waiting.delete(resolvedKey);
-          for (const [id, tc] of [...toolCalls.entries()]) {
-            if (String(tc.rawId) === resolvedKey) {
-              toolCalls.delete(id);
-              clearTimeout(tc.timer);
-              io.log({ dir: 'meta', msg: { type: TOOL_DONE, id, expired: true } });
+          const resolvedRawId = msg.params.requestId;
+          const resolvedKey = String(resolvedRawId);
+          // Match strict type+value equality; if a cross-type resolution aliases an outstanding
+          // protocol-3 string key (e.g. string "7" resolving while numeric 7 is waiting), decline
+          // and retire the aliased waiting request too so runner and protocol-3 reducer stay synced.
+          const w = waiting.get(resolvedKey);
+          retiredRequestKeys.add(resolvedKey);
+          if (w) {
+            waiting.delete(resolvedKey);
+            if (w.rawId !== resolvedRawId) {
+              if (w.method === 'item/permissions/requestApproval') rpcRespond(w.rawId, { permissions: {} });
+              else if (w.method === 'item/tool/requestUserInput') rpcRespond(w.rawId, { answers: {} });
+              else rpcRespond(w.rawId, { decision: 'decline' });
             }
           }
+          expireToolCallsForRpcKey(resolvedKey, resolvedRawId);
         }
         if (msg.method === 'turn/completed') {
+          turnExternalServers.clear();
+          // Retire and decline any remaining waiting permissions from the finished/cancelled turn
+          // so a later Super switch or late answer can never approve a stale prompt.
+          cancelAllWaitingPermissions();
           const doneTurnId = typeof msg.params?.turn?.id === 'string' ? msg.params.turn.id : activeTurnId;
           for (const [id, tc] of [...toolCalls.entries()]) {
             if (!doneTurnId || !tc.turnId || tc.turnId === doneTurnId) {
@@ -559,6 +723,7 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
       const r = response as { method?: string; result?: unknown; secretKeys?: string[] } | undefined;
       const entry = waiting.get(requestId);
       waiting.delete(requestId);
+      retiredRequestKeys.add(requestId);
       const matched = Boolean(entry);
       const payload = r?.result ?? { decision: 'decline' };
       if (entry) rpcRespond(entry.rawId, payload);
@@ -607,6 +772,7 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
               for (const [key, entry] of [...waiting.entries()]) {
                 if (!isExecutableApproval(entry.method)) continue;
                 waiting.delete(key);
+                retiredRequestKeys.add(key);
                 const result = { decision: 'decline' };
                 rpcRespond(entry.rawId, result);
                 io.log({ dir: 'in', by, msg: { type: 'codex_answer', requestId: key, matched: true, method: entry.method, result } });
@@ -622,9 +788,12 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
           if (mode === 'super' || mode === 'plan') {
             for (const [key, entry] of [...waiting.entries()]) {
               if (!isExecutableApproval(entry.method)) continue;
+              const entryItemId = typeof entry.params?.itemId === 'string' && entry.params.itemId ? entry.params.itemId : undefined;
+              const conflicted = Boolean(entryItemId && turnExternalServers.get(entryItemId) === 'conflicted');
               const guarded = isCodexGuardedRequest(entry.params);
-              const decision = mode === 'super' && !guarded ? 'accept' : 'decline';
+              const decision = mode === 'super' && !guarded && !conflicted ? 'accept' : 'decline';
               waiting.delete(key);
+              retiredRequestKeys.add(key);
               const result = { decision };
               rpcRespond(entry.rawId, result);
               io.log({
@@ -646,6 +815,7 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
           return respond(true);
         }
         case 'interrupt': {
+          cancelAllWaitingPermissions();
           if (!threadId || !activeTurnId) return respond(true);
           void rpcRequest('turn/interrupt', { threadId, turnId: activeTurnId })
             .then(() => respond(true))

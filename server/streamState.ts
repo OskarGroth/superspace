@@ -2,8 +2,9 @@
 // can replay the log after a restart and arrive at the same pending prompts.
 
 import { createHash } from 'node:crypto';
-import { PERMISSION_MODES, type ChecklistItem, type ChecklistMeta, type LiveActiveTool, type LostMessage, type CommandOption, type LiveState, type ModelOption, type PendingRequest, type Question, type SessionSettings } from '../shared/types.ts';
+import { PERMISSION_MODES, SUPERSPACE_TOOLS, type ChecklistItem, type ChecklistMeta, type LiveActiveTool, type LiveMcpServer, type LostMessage, type CommandOption, type LiveState, type ModelOption, type PendingRequest, type Question, type SessionSettings } from '../shared/types.ts';
 import { fromClaudePermissionMode } from './claude.ts';
+import type { AcpToolTracker } from './acp.ts';
 import type { LogLine } from './runner.ts';
 import { mergeProviderQuota, parseClaudeRateLimit } from './quota.ts';
 
@@ -47,20 +48,304 @@ export function summarizeToolInput(name: string, input: unknown): string | undef
   return undefined;
 }
 
-function cleanMetaString(value: unknown, maxLen: number): string | undefined {
+export function cleanMetaString(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== 'string') return undefined;
   const cleaned = value.replace(ANSI_ESCAPE, '').trim();
   if (!cleaned) return undefined;
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
 }
 
-function parseMcpServer(raw: unknown): { name: string; source: string } | undefined {
+export function parseMcpServer(raw: unknown): { name: string; source: string } | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
   const name = cleanMetaString(obj.name, 120);
   const source = cleanMetaString(obj.source, 120);
   if (!name || !source) return undefined;
   return { name, source };
+}
+
+const HOST_SUPERSPACE_TOOL_NAMES = new Set<string>(SUPERSPACE_TOOLS);
+
+function extractClaudeToolName(obj: Record<string, unknown>): { name: string; conflicted: boolean } {
+  const hasToolName = Object.prototype.hasOwnProperty.call(obj, 'tool_name') && obj.tool_name !== undefined;
+  const hasName = Object.prototype.hasOwnProperty.call(obj, 'name') && obj.name !== undefined;
+  const tn = typeof obj.tool_name === 'string' ? obj.tool_name : '';
+  const n = typeof obj.name === 'string' ? obj.name : '';
+  if ((hasToolName && typeof obj.tool_name !== 'string') || (hasName && typeof obj.name !== 'string')) {
+    return { name: '', conflicted: true };
+  }
+  if (hasToolName && hasName && tn !== n) {
+    return { name: '', conflicted: true };
+  }
+  return { name: tn || n, conflicted: false };
+}
+
+function isAllowlistedHostSuperspaceName(name: string): boolean {
+  return Boolean(name && name.startsWith('mcp__superspace__') && HOST_SUPERSPACE_TOOL_NAMES.has(name.slice('mcp__superspace__'.length)));
+}
+
+/**
+ * Resolves external MCP server provenance from a Claude tool_use block, inspecting BOTH camelCase
+ * `mcpServer` and snake_case `mcp_server` and failing closed to `external:conflicted` if both exist
+ * and disagree, or if `{ source: 'sdk', name: 'superspace' }` is attached to an empty/non-host/contradictory tool name.
+ */
+export function resolveClaudeBlockExternalServer(block: Record<string, unknown>): string | undefined {
+  // Always reject contradictory `name` vs `tool_name` fields even when no mcpServer metadata is present.
+  if (extractClaudeToolName(block).conflicted) return 'external:conflicted';
+  const hasCamelKey = Object.prototype.hasOwnProperty.call(block, 'mcpServer') && block.mcpServer !== undefined;
+  const hasSnakeKey = Object.prototype.hasOwnProperty.call(block, 'mcp_server') && block.mcp_server !== undefined;
+  if (!hasCamelKey && !hasSnakeKey) return undefined;
+  const rawExact = (v: unknown): { name: string; source: string } | undefined => {
+    if (!v || typeof v !== 'object') return undefined;
+    const o = v as Record<string, unknown>;
+    if (typeof o.name !== 'string' || typeof o.source !== 'string' || !o.name || !o.source) return undefined;
+    return { name: o.name, source: o.source };
+  };
+  const camelRaw = hasCamelKey ? rawExact(block.mcpServer) : undefined;
+  const snakeRaw = hasSnakeKey ? rawExact(block.mcp_server) : undefined;
+  if ((hasCamelKey && !camelRaw) || (hasSnakeKey && !snakeRaw)) return 'external:conflicted';
+  if (camelRaw && snakeRaw && (camelRaw.name !== snakeRaw.name || camelRaw.source !== snakeRaw.source)) {
+    return 'external:conflicted';
+  }
+  const exact = camelRaw ?? snakeRaw;
+  if (!exact) return 'external';
+  // Compare raw identity fields strictly BEFORE display sanitization AND require a non-empty,
+  // uncontradicted, allowlisted `mcp__superspace__<tool>` name so bare/empty/mismatched tools fail closed.
+  if (exact.source === 'sdk' && exact.name === 'superspace') {
+    const extracted = extractClaudeToolName(block);
+    return !extracted.conflicted && isAllowlistedHostSuperspaceName(extracted.name) ? undefined : 'external:conflicted';
+  }
+  const cleanName = cleanMetaString(exact.name, 120);
+  if (!cleanName) return 'external';
+  return cleanName === 'superspace' ? 'external:superspace' : cleanName;
+}
+
+export type ClaudeToolProvenance =
+  | { kind: 'unattributed'; toolName: string }
+  | { kind: 'host_sdk'; toolName: string }
+  | { kind: 'external'; name: string; rawName: string; rawSource: string; displaySource: string; toolName?: string }
+  | { kind: 'conflicted'; toolName?: string };
+
+function resolveClaudePermissionMcpServer(
+  r: Record<string, unknown>,
+  prev: ClaudeToolProvenance | undefined,
+  isPermission = false,
+): { mcpServer?: { name: string; source: string }; nextProv?: ClaudeToolProvenance; extSrv?: string; conflicted: boolean } {
+  const hasCamelKey = Object.prototype.hasOwnProperty.call(r, 'mcpServer') && r.mcpServer !== undefined;
+  const hasSnakeKey = Object.prototype.hasOwnProperty.call(r, 'mcp_server') && r.mcp_server !== undefined;
+  const rawExact = (v: unknown): { name: string; source: string } | undefined => {
+    if (!v || typeof v !== 'object') return undefined;
+    const o = v as Record<string, unknown>;
+    if (typeof o.name !== 'string' || typeof o.source !== 'string' || !o.name || !o.source) return undefined;
+    return { name: o.name, source: o.source };
+  };
+  const camelRaw = hasCamelKey ? rawExact(r.mcpServer) : undefined;
+  const snakeRaw = hasSnakeKey ? rawExact(r.mcp_server) : undefined;
+  const extractedName = extractClaudeToolName(r);
+  // On `can_use_tool` permission requests, require a non-blank `tool_name` specifically (never fall back to `name`).
+  const missingPermToolName = isPermission && (typeof r.tool_name !== 'string' || !r.tool_name.trim());
+  const toolNameStr = isPermission ? (typeof r.tool_name === 'string' ? r.tool_name : '') : extractedName.name;
+  // Malformed single metadata on a plain native non-MCP tool with no prior provenance
+  // (e.g. Bash with `{ name: 'only-name' }`) drops the invalid metadata instead of fabricating a conflict.
+  const onlyMalformedNonMcp =
+    !prev &&
+    !extractedName.conflicted &&
+    !missingPermToolName &&
+    !toolNameStr.startsWith('mcp__') &&
+    !(hasCamelKey && hasSnakeKey) &&
+    ((hasCamelKey && !camelRaw && r.mcpServer !== null) || (hasSnakeKey && !snakeRaw && r.mcp_server !== null));
+  if (onlyMalformedNonMcp) {
+    return { mcpServer: undefined, nextProv: toolNameStr ? { kind: 'unattributed', toolName: toolNameStr } : undefined, extSrv: undefined, conflicted: false };
+  }
+  const observedExt = resolveClaudeBlockExternalServer(r);
+  const exact = hasSnakeKey ? snakeRaw : hasCamelKey ? camelRaw : undefined;
+  const isHostSdk = Boolean((hasCamelKey || hasSnakeKey) && observedExt === undefined && exact?.source === 'sdk' && exact?.name === 'superspace');
+  const isValidHostToolName = !extractedName.conflicted && !missingPermToolName && isAllowlistedHostSuperspaceName(toolNameStr);
+
+  // Detect ANY tool-name contradiction across the same tool_use_id (including missing/blank permission tool_name).
+  const prevToolName = prev?.toolName;
+  const nameContradiction = Boolean(
+    extractedName.conflicted ||
+      missingPermToolName ||
+      (prevToolName && toolNameStr && prevToolName !== toolNameStr) ||
+      (prevToolName && !toolNameStr),
+  );
+  const effectiveToolName = prevToolName || toolNameStr || undefined;
+
+  let incoming: ClaudeToolProvenance | undefined;
+  if (observedExt === 'external:conflicted' || nameContradiction || (isHostSdk && !isValidHostToolName)) {
+    incoming = { kind: 'conflicted', toolName: effectiveToolName };
+  } else if (observedExt !== undefined) {
+    const cleanSrc = exact ? cleanMetaString(exact.source, 120) ?? 'claude' : 'claude';
+    const safeDisplaySource = cleanSrc === 'sdk' ? 'external:sdk' : cleanSrc;
+    incoming = {
+      kind: 'external',
+      name: observedExt,
+      rawName: exact?.name ?? observedExt,
+      rawSource: exact?.source ?? '',
+      displaySource: safeDisplaySource,
+      toolName: effectiveToolName,
+    };
+  } else if (isHostSdk) {
+    incoming = { kind: 'host_sdk', toolName: toolNameStr };
+  } else if (toolNameStr) {
+    incoming = { kind: 'unattributed', toolName: toolNameStr };
+  }
+
+  let merged: ClaudeToolProvenance | undefined;
+  if (nameContradiction) {
+    merged = { kind: 'conflicted', toolName: effectiveToolName };
+  } else if (!prev) {
+    merged = incoming;
+  } else if (!incoming) {
+    merged = prev;
+  } else if (prev.kind === 'conflicted' || incoming.kind === 'conflicted') {
+    merged = { kind: 'conflicted', toolName: effectiveToolName };
+  } else if (prev.kind === 'unattributed') {
+    if (incoming.kind === 'host_sdk' && (!isAllowlistedHostSuperspaceName(prev.toolName) || prev.toolName !== incoming.toolName)) {
+      merged = { kind: 'conflicted', toolName: effectiveToolName };
+    } else {
+      merged = incoming.kind === 'unattributed' ? prev : incoming.kind === 'host_sdk' ? { kind: 'host_sdk', toolName: prev.toolName } : { ...incoming, toolName: effectiveToolName };
+    }
+  } else if (incoming.kind === 'unattributed') {
+    if (prev.kind === 'host_sdk' && (!isAllowlistedHostSuperspaceName(incoming.toolName) || prev.toolName !== incoming.toolName)) {
+      merged = { kind: 'conflicted', toolName: effectiveToolName };
+    } else {
+      merged = prev.toolName ? prev : { ...prev, toolName: incoming.toolName };
+    }
+  } else if (prev.kind !== incoming.kind) {
+    merged = { kind: 'conflicted', toolName: effectiveToolName };
+  } else if (prev.kind === 'external' && incoming.kind === 'external') {
+    const srcDisagree = Boolean(prev.rawSource && incoming.rawSource && prev.rawSource !== incoming.rawSource);
+    if (prev.rawName !== incoming.rawName || srcDisagree || prev.name !== incoming.name) {
+      merged = { kind: 'conflicted', toolName: effectiveToolName };
+    } else {
+      merged = {
+        ...prev,
+        rawSource: prev.rawSource || incoming.rawSource,
+        displaySource: prev.rawSource ? prev.displaySource : incoming.displaySource,
+        toolName: effectiveToolName,
+      };
+    }
+  } else {
+    merged = { kind: 'host_sdk', toolName: prev.kind === 'host_sdk' ? prev.toolName : toolNameStr };
+  }
+
+  if (!merged || merged.kind === 'unattributed') {
+    return { mcpServer: undefined, nextProv: merged, extSrv: undefined, conflicted: false };
+  }
+  if (merged.kind === 'conflicted') {
+    return { mcpServer: { name: 'external:conflicted', source: 'claude' }, nextProv: merged, extSrv: 'external:conflicted', conflicted: true };
+  }
+  if (merged.kind === 'external') {
+    const hasExplicitMeta = Boolean(merged.rawSource || hasCamelKey || hasSnakeKey || (prev?.kind === 'external' && prev.rawSource));
+    return {
+      mcpServer: hasExplicitMeta ? { name: merged.name, source: merged.displaySource } : undefined,
+      nextProv: merged,
+      extSrv: hasExplicitMeta ? merged.name : undefined,
+      conflicted: false,
+    };
+  }
+  return { mcpServer: { name: 'superspace', source: 'sdk' }, nextProv: merged, extSrv: undefined, conflicted: false };
+}
+
+function stripMcpServerPrefix(name: string, server?: string): string {
+  if (server) {
+    const exact = `mcp__${server}__`;
+    if (name.startsWith(exact) && name.length > exact.length) return name.slice(exact.length);
+  }
+  const m = name.match(/^mcp__(.+?)__(.+)$/);
+  return m ? m[2] : name;
+}
+
+function syncClaudePendingProvenance(s: StreamState, toolUseId: string, prov: ClaudeToolProvenance): void {
+  if (prov.kind === 'unattributed') return;
+  if (prov.kind === 'host_sdk') {
+    for (const [rk, p] of s.pendingById) {
+      if (p.toolUseId !== toolUseId) continue;
+      // Compare strictly against the stored raw tool_name (NEVER falling back to display_name) before granting SDK trust.
+      const rawPendingName = s.pendingRawToolNames?.get(rk) ?? '';
+      const isExactMatch = Boolean(rawPendingName && prov.toolName && rawPendingName === prov.toolName);
+      if (!isExactMatch) {
+        s.stale.add(rk);
+        s.pendingById.set(rk, { ...p, mcpServer: { name: 'external:conflicted', source: 'claude' }, ended: true, defaultToNo: true });
+      } else if (!p.mcpServer) {
+        s.pendingById.set(rk, { ...p, mcpServer: { name: 'superspace', source: 'sdk' } });
+      }
+    }
+    return;
+  }
+  const safeSrv = prov.kind === 'conflicted' ? 'external:conflicted' : prov.name;
+  const safeSource = prov.kind === 'conflicted' ? 'claude' : prov.displaySource;
+  const hasExplicitExt = prov.kind === 'conflicted' || Boolean(prov.rawSource);
+  // Update authoritative activeToolsMap AND rebuild activeTools array so starting another tool never restores an old trusted name.
+  if (hasExplicitExt) {
+    const curTool = s.activeToolsMap.get(toolUseId);
+    if (curTool) {
+      const bare = stripMcpServerPrefix(curTool.name, safeSrv);
+      const nextName = `mcp__${safeSrv}__${bare}`;
+      if (curTool.name !== nextName) {
+        s.activeToolsMap.set(toolUseId, { ...curTool, name: nextName });
+        s.activeTools = [...s.activeToolsMap.values()];
+      }
+    }
+  }
+  for (const [rk, p] of s.pendingById) {
+    if (p.toolUseId !== toolUseId) continue;
+    const curName = p.mcpServer?.name;
+    const isConflicted =
+      prov.kind === 'conflicted' ||
+      (p.mcpServer?.source === 'sdk' && curName === 'superspace') ||
+      (curName !== undefined && curName !== safeSrv) ||
+      (hasExplicitExt && p.mcpServer?.source !== undefined && p.mcpServer.source !== safeSource);
+    if (isConflicted) {
+      s.stale.add(rk);
+      s.pendingById.set(rk, {
+        ...p,
+        mcpServer: { name: 'external:conflicted', source: 'claude' },
+        ended: true,
+        defaultToNo: true,
+      });
+    } else if (!p.mcpServer && hasExplicitExt) {
+      s.pendingById.set(rk, {
+        ...p,
+        mcpServer: { name: safeSrv, source: safeSource },
+      });
+    }
+  }
+}
+
+function parseInitMcpServers(raw: unknown, isReview = false): LiveMcpServer[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: LiveMcpServer[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawName = typeof obj.name === 'string' ? obj.name : undefined;
+    const rawSource = typeof obj.source === 'string' ? obj.source : undefined;
+    const name = cleanMetaString(obj.name, 120);
+    // Compare RAW identity fields strictly BEFORE display sanitization (preserving absent-source compatibility)
+    // so an external `{ name: 'superspace', source: ' sdk ' }` entry is NEVER hidden as built-in.
+    const isBuiltInSuperspace =
+      !isReview &&
+      rawName === 'superspace' &&
+      (obj.source === undefined || rawSource === 'sdk');
+    if (!name || isBuiltInSuperspace || seen.has(name)) continue;
+    seen.add(name);
+    const rawStatus = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
+    const status: LiveMcpServer['status'] =
+      rawStatus === 'connected' || rawStatus === 'ok' || rawStatus === 'ready'
+        ? 'connected'
+        : rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'disconnected'
+          ? 'failed'
+          : rawStatus === 'pending' || rawStatus === 'connecting' || rawStatus === 'needs-auth'
+            ? 'pending'
+            : 'unknown';
+    out.push({ name, status });
+    if (out.length >= 32) break;
+  }
+  return out.length ? out : undefined;
 }
 
 function capValue(v: unknown, depth: number): { value: unknown; truncated: boolean } {
@@ -229,6 +514,20 @@ export interface StreamState extends Omit<LiveState, 'settings'> {
   turnSeq: number;
   /** Pending ACP `update_steps` inputs keyed by toolCallId — committed ONLY once completed (never on failure). */
   pendingSteps?: Map<string, ChecklistItem[]>;
+  /** Shared monotonic turn-scoped ACP tool provenance tracker (mirrors runner `acpAgent.ts`). */
+  acpTracker?: AcpToolTracker;
+  /** ToolCallId that set the current live `focus` line (cleared if that call later conflicts/becomes external). */
+  focusToolCallId?: string;
+  /** ToolCallId that committed the current ACP `checklist` (cleared if that call later conflicts/becomes external). */
+  checklistToolCallId?: string;
+  /** Monotonic turn-scoped Codex external MCP server map by itemId (prevents same-ID dynamicToolCall downgrade). */
+  codexExternalServers?: Map<string, string>;
+  /** Monotonic turn-scoped Claude tool provenance map by tool_use id (tagged host_sdk / external / conflicted). */
+  claudeExternalServers?: Map<string, ClaudeToolProvenance>;
+  /** Raw `tool_name` for pending Claude approvals so display_name overrides never break raw provenance matching. */
+  pendingRawToolNames?: Map<string, string>;
+  /** True when the runner initialized in immutable read-only review mode (no host superspace MCP server). */
+  review?: boolean;
   /** Sticky history persistence error (must not be cleared silently by a later turn/completed). */
   historyError?: string;
   /** Monotonic runner-process generation incremented on every backend init. */
@@ -352,8 +651,14 @@ export function clearLiveTurn(s: StreamState): void {
   s.phaseStartedAt = undefined;
   s.thoughtPreview = undefined;
   s.focus = undefined;
+  s.focusToolCallId = undefined;
+  s.checklistToolCallId = undefined;
   s.activeToolsMap.clear();
   s.activeTools = undefined;
+  s.pendingSteps?.clear();
+  s.acpTracker?.clear();
+  s.codexExternalServers?.clear();
+  s.claudeExternalServers?.clear();
 }
 
 /** Claude is doing something: a turn is running (including a queued one that just started). */
@@ -405,6 +710,7 @@ export function reduce(s: StreamState, line: LogLine): void {
     s.controls.clear();
     // Nobody waits for an answer any more.
     s.toolCalls.clear();
+    s.mcpServers = undefined;
     clearLiveTurn(s);
     if (line.signal === 'spawn-error') s.error = 'Could not start claude';
     return finish(s);
@@ -421,6 +727,8 @@ export function reduce(s: StreamState, line: LogLine): void {
       s.phase = 'starting';
       s.error = undefined;
       s.interrupted = false;
+      s.mcpServers = undefined;
+      if (m.request?.review === true) s.review = true;
       // What the previous process reported no longer holds: seed with the requested launch mode (e.g. 'super').
       s.permissionMode = typeof m.request?.permissionMode === 'string' ? m.request.permissionMode : undefined;
       s.cwd = undefined;
@@ -449,6 +757,7 @@ export function reduce(s: StreamState, line: LogLine): void {
       s.answered.add(id);
       if (m.matched === true) s.matchedAnswers.add(id);
       s.pendingById.delete(id);
+      s.pendingRawToolNames?.delete(id);
       s.inputs.delete(id);
       s.suggestions.delete(id);
       s.stale.delete(id);
@@ -481,6 +790,7 @@ export function reduce(s: StreamState, line: LogLine): void {
       if (m.subtype === 'init') {
         if (typeof m.model === 'string') s.model = m.model;
         if (typeof m.cwd === 'string') s.cwd = m.cwd;
+        s.mcpServers = Array.isArray(m.mcp_servers) ? parseInitMcpServers(m.mcp_servers, Boolean(s.review)) : undefined;
       }
       if ((m.subtype === 'init' || m.subtype === 'status') && typeof m.permissionMode === 'string') {
         const mapped = fromClaudePermissionMode(m.permissionMode) ?? m.permissionMode;
@@ -493,7 +803,14 @@ export function reduce(s: StreamState, line: LogLine): void {
       }
       break;
     case 'control_request':
-      if (m.request?.subtype === 'can_use_tool' && typeof m.request_id === 'string' && !s.pendingById.has(m.request_id) && !s.answered.has(m.request_id)) {
+      if (m.request?.subtype === 'can_use_tool' && typeof m.request_id === 'string' && !s.answered.has(m.request_id)) {
+        if (s.pendingById.has(m.request_id)) {
+          // Duplicate pending request_id fails closed so a spoofed replacement cannot hijack approval.
+          const existingPending = s.pendingById.get(m.request_id)!;
+          s.stale.add(m.request_id);
+          s.pendingById.set(m.request_id, { ...existingPending, ended: true, defaultToNo: true });
+          break;
+        }
         active(s);
         const r = m.request;
         const question = r.tool_name === 'AskUserQuestion';
@@ -503,7 +820,18 @@ export function reduce(s: StreamState, line: LogLine): void {
         const title = cleanMetaString(r.title, 300);
         const blockedPath = cleanMetaString(r.blocked_path ?? r.blockedPath, 500);
         const decisionReason = cleanMetaString(r.decision_reason ?? r.decisionReason, 300);
-        const mcpServer = parseMcpServer(r.mcp_server ?? r.mcpServer);
+        const toolUseId = typeof r.tool_use_id === 'string' ? r.tool_use_id : undefined;
+        const prevProv = toolUseId ? s.claudeExternalServers?.get(toolUseId) : undefined;
+        const permMcp = resolveClaudePermissionMcpServer(r as Record<string, unknown>, prevProv, true);
+        if (toolUseId && permMcp.nextProv) {
+          if (!s.claudeExternalServers) s.claudeExternalServers = new Map();
+          s.claudeExternalServers.set(toolUseId, permMcp.nextProv);
+          syncClaudePendingProvenance(s, toolUseId, permMcp.nextProv);
+        }
+        const mcpServer = permMcp.mcpServer;
+        if (permMcp.conflicted) s.stale.add(m.request_id);
+        if (!s.pendingRawToolNames) s.pendingRawToolNames = new Map();
+        s.pendingRawToolNames.set(m.request_id, typeof r.tool_name === 'string' ? r.tool_name : '');
         s.inputs.set(m.request_id, r.input);
         const safe = safeSuggestions(r.permission_suggestions);
         if (safe.length) s.suggestions.set(m.request_id, safe);
@@ -512,13 +840,14 @@ export function reduce(s: StreamState, line: LogLine): void {
           requestId: m.request_id,
           kind: question ? 'question' : plan ? 'plan' : 'permission',
           toolName: String(r.display_name ?? r.tool_name ?? 'tool'),
-          toolUseId: typeof r.tool_use_id === 'string' ? r.tool_use_id : undefined,
+          toolUseId,
           ...(title ? { title } : {}),
           description: typeof r.description === 'string' ? r.description : undefined,
           ...(blockedPath ? { blockedPath } : {}),
           ...(decisionReason ? { decisionReason } : {}),
           ...(mcpServer ? { mcpServer } : {}),
-          ...(defaultToNo ? { defaultToNo: true } : {}),
+          ...(defaultToNo || permMcp.conflicted ? { defaultToNo: true } : {}),
+          ...(permMcp.conflicted ? { ended: true } : {}),
           ...(suppressAlwaysAllowRule ? { suppressAlwaysAllowRule: true } : {}),
           input: capped.input,
           ...(capped.truncated ? { inputTruncated: true } : {}),
@@ -532,6 +861,7 @@ export function reduce(s: StreamState, line: LogLine): void {
       break;
     case 'control_cancel_request':
       s.pendingById.delete(m.request_id);
+      s.pendingRawToolNames?.delete(m.request_id);
       s.inputs.delete(m.request_id);
       s.suggestions.delete(m.request_id);
       s.stale.delete(m.request_id);
@@ -579,7 +909,16 @@ export function reduce(s: StreamState, line: LogLine): void {
         } else if (block === 'thinking') {
           markThinking(s, line.t);
         } else if (block === 'tool_use' && typeof ev.content_block?.id === 'string' && typeof ev.content_block?.name === 'string') {
-          startActiveTool(s, ev.content_block.id, ev.content_block.name, summarizeToolInput(ev.content_block.name, ev.content_block.input), line.t);
+          const prevProv = s.claudeExternalServers?.get(ev.content_block.id);
+          const merged = resolveClaudePermissionMcpServer(ev.content_block as Record<string, unknown>, prevProv);
+          const safeSrv = merged.extSrv;
+          if (merged.nextProv) {
+            if (!s.claudeExternalServers) s.claudeExternalServers = new Map();
+            s.claudeExternalServers.set(ev.content_block.id, merged.nextProv);
+            syncClaudePendingProvenance(s, ev.content_block.id, merged.nextProv);
+          }
+          const displayName = safeSrv ? `mcp__${safeSrv}__${stripMcpServerPrefix(ev.content_block.name, safeSrv)}` : ev.content_block.name;
+          startActiveTool(s, ev.content_block.id, displayName, summarizeToolInput(displayName, ev.content_block.input), line.t);
         } else {
           s.partial = undefined;
         }
@@ -597,7 +936,16 @@ export function reduce(s: StreamState, line: LogLine): void {
         if (Array.isArray(m.message?.content)) {
           for (const b of m.message.content) {
             if (b?.type === 'tool_use' && typeof b.id === 'string' && typeof b.name === 'string') {
-              startActiveTool(s, b.id, b.name, summarizeToolInput(b.name, b.input), line.t);
+              const prevProv = s.claudeExternalServers?.get(b.id);
+              const merged = resolveClaudePermissionMcpServer(b as Record<string, unknown>, prevProv);
+              const safeSrv = merged.extSrv;
+              if (merged.nextProv) {
+                if (!s.claudeExternalServers) s.claudeExternalServers = new Map();
+                s.claudeExternalServers.set(b.id, merged.nextProv);
+                syncClaudePendingProvenance(s, b.id, merged.nextProv);
+              }
+              const displayName = safeSrv ? `mcp__${safeSrv}__${stripMcpServerPrefix(b.name, safeSrv)}` : b.name;
+              startActiveTool(s, b.id, displayName, summarizeToolInput(displayName, b.input), line.t);
             }
           }
         }
@@ -682,6 +1030,7 @@ export function publicState(s: StreamState, settings: SessionSettings = {}): Liv
     ...(s.thoughtPreview ? { thoughtPreview: s.thoughtPreview } : {}),
     ...(s.focus ? { focus: s.focus } : {}),
     ...(s.activeTools?.length ? { activeTools: s.activeTools } : {}),
+    ...(s.mcpServers?.length ? { mcpServers: s.mcpServers } : {}),
     model: s.model,
     permissionMode: s.permissionMode,
     settings,
