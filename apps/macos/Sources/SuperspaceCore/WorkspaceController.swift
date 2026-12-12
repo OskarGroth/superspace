@@ -396,6 +396,20 @@ public final class WorkspaceController {
             state.selectArtifact(aid)
             hostDelegate?.syncOSRLifecycle()
 
+        case .undoArtifactRevision(let artifactId, let targetRevision, let expectedRevision):
+            if let client {
+                client.restoreArtifactRevision(
+                    artifactId: artifactId,
+                    targetRevision: targetRevision,
+                    expectedRevision: expectedRevision
+                )
+            } else {
+                state.undoableArtifactEdit = nil
+                state.composerStatusNote = "Artifact undo requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
         case .focusComposer:
             setFocus(.composer)
 
@@ -1012,6 +1026,25 @@ public final class WorkspaceController {
                 client.forkSession(sessionId: sid)
             } else {
                 state.composerStatusNote = "Fork session requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
+        case .undoArtifactChange:
+            if let client,
+               let art = state.selectedArtifact,
+               (art.kind == "visual" || art.kind == "document" || art.kind == "surface"),
+               art.revision > 1 {
+                let targetRev = (state.undoableArtifactEdit?.artifactId == art.id && state.undoableArtifactEdit?.currentRevision == art.revision)
+                    ? state.undoableArtifactEdit!.previousRevision
+                    : (art.revision - 1)
+                client.restoreArtifactRevision(
+                    artifactId: art.id,
+                    targetRevision: max(1, targetRev),
+                    expectedRevision: art.revision
+                )
+            } else {
+                state.composerStatusNote = "No earlier revision available to undo"
                 state.composerStatusExpiry = state.elapsedTime + 2.8
                 state.markDirty()
             }

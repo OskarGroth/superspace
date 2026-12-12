@@ -28,6 +28,7 @@ public enum PaletteAction: Equatable {
     case requestBlindReview(backend: String)
     case requestCrossModelHandoff(backend: String)
     case forkActiveSession
+    case undoArtifactChange
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -354,6 +355,19 @@ public final class CommandPaletteController {
                     77
                 ))
             }
+        }
+        if let selArt = state.selectedArtifact,
+           (selArt.kind == "visual" || selArt.kind == "document" || selArt.kind == "surface"),
+           selArt.revision > 1 {
+            orchCommands.append((
+                "cmd:undo-artifact",
+                "Undo Artifact Change",
+                "Restore “\(selArt.title)” to revision \(selArt.revision - 1)",
+                nil,
+                .undoArtifactChange,
+                "undo revert restore artifact revision history previous",
+                80
+            ))
         }
 
         // 6. Core Workspace Commands

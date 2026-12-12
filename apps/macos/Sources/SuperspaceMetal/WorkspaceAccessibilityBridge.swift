@@ -506,6 +506,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "focus-captured-app", title: explicit ?? "Focus Captured App", approvalSnapshot: nil)
         case .clearSelectedAppWindow:
             return ButtonDescriptor(key: "clear-appwin", title: explicit ?? "Clear Captured Window", approvalSnapshot: nil)
+        case .undoArtifactRevision(let aid, let rev, _):
+            return ButtonDescriptor(key: "undo-artifact:\(aid):\(rev)", title: explicit ?? "Undo Artifact Change", approvalSnapshot: nil)
         }
     }
 
@@ -577,6 +579,7 @@ final class WorkspaceAccessibilityBridge {
         case .requestBlindReview(let backend): return "Request Blind Review (\(backend))"
         case .requestCrossModelHandoff(let backend): return "Handoff to \(backend)"
         case .forkActiveSession: return "Fork Active Session"
+        case .undoArtifactChange: return "Undo Artifact Change"
         }
     }
 
@@ -675,6 +678,8 @@ final class WorkspaceAccessibilityBridge {
         case (.requestScreenCapturePermission, .requestScreenCapturePermission): return true
         case (.focusCapturedApp, .focusCapturedApp): return true
         case (.clearSelectedAppWindow, .clearSelectedAppWindow): return true
+        case (.undoArtifactRevision(let a1, let r1, let e1), .undoArtifactRevision(let a2, let r2, let e2)):
+            return a1 == a2 && r1 == r2 && e1 == e2
         default:
             return false
         }

@@ -3296,4 +3296,50 @@ final class SuperspaceCoreTests: XCTestCase {
         let md = virt.turnMarkdown(forBlockId: "a1-0")
         XCTAssertEqual(md, "Part one.\n\nPart two streaming")
     }
+
+    func testLivingArtifactMetadataUndoStateAndCommandPalette() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        let v1 = SpaceArtifact(
+            id: "visual:landing",
+            kind: "visual",
+            title: "Bakery Landing",
+            content: "<!doctype html><html><body><h1>V1</h1></body></html>",
+            sessionId: nil,
+            updatedAt: 1000,
+            surfacePayload: nil,
+            interactive: false,
+            appearance: "custom",
+            revision: 1
+        )
+        state.applySpaceSnapshot([v1], autoPresentArtifactId: v1.id)
+        XCTAssertEqual(state.selectedArtifact?.appearance, "custom")
+        XCTAssertEqual(state.selectedArtifact?.interactive, false)
+        XCTAssertEqual(state.selectedArtifact?.revision, 1)
+        XCTAssertNil(state.undoableArtifactEdit)
+
+        let v2 = SpaceArtifact(
+            id: "visual:landing",
+            kind: "visual",
+            title: "Bakery Landing",
+            content: "<!doctype html><html><body><h1>V2</h1></body></html>",
+            sessionId: nil,
+            updatedAt: 2000,
+            surfacePayload: nil,
+            interactive: false,
+            appearance: "custom",
+            revision: 2
+        )
+        state.applySpaceSnapshot([v2], autoPresentArtifactId: v2.id)
+        XCTAssertEqual(state.undoableArtifactEdit, WorkspaceState.ArtifactUndoState(artifactId: "visual:landing", previousRevision: 1, currentRevision: 2))
+
+        let palette = CommandPaletteController()
+        palette.updateQuery("undo artifact", state: state)
+        XCTAssertTrue(palette.results.contains(where: { $0.action == .undoArtifactChange }))
+
+        // Switching artifacts clears the transient undo pill.
+        let other = SpaceArtifact(id: "surface:other", kind: "surface", title: "Other", content: "{}", sessionId: nil, updatedAt: 2500, surfacePayload: nil, revision: 1)
+        state.applySpaceSnapshot([v2, other])
+        state.selectArtifact(other.id)
+        XCTAssertNil(state.undoableArtifactEdit)
+    }
 }

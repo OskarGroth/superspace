@@ -855,6 +855,7 @@ public enum HitAction {
     // Multi-slot & interactive session actions
     case toggleSlot(CompanionSlotKind)
     case focusSlot(Int)
+    case undoArtifactRevision(artifactId: String, targetRevision: Int, expectedRevision: Int)
     case approveRequest(requestId: String, remember: String?, mode: String?, revision: String?, ended: Bool)
     case denyRequest(requestId: String, cancel: Bool, revision: String?, ended: Bool)
     case selectQuestionOption(requestId: String, question: String, option: String, revision: String? = nil, ended: Bool = false)
@@ -1269,8 +1270,22 @@ public final class WorkspaceState: @unchecked Sendable {
     }()
 
     // Real Space artifacts fetched from GET /api/spaces?space=main (+ inline superspace-ui visuals)
+    public struct ArtifactUndoState: Equatable, Sendable {
+        public let artifactId: String
+        public let previousRevision: Int
+        public let currentRevision: Int
+
+        public init(artifactId: String, previousRevision: Int, currentRevision: Int) {
+            self.artifactId = artifactId
+            self.previousRevision = previousRevision
+            self.currentRevision = currentRevision
+        }
+    }
+
     public var spaceArtifacts: [SpaceArtifact] = []
     public var selectedArtifactId: String? = nil
+    public var undoableArtifactEdit: ArtifactUndoState? = nil
+    public var pendingUndoArtifactId: String? = nil
     public var inlineVisualHTML: (title: String, html: String)? = nil
 
     // Pure-Metal composer text editor state (driven by NSTextInputClient — zero NSTextView!)
@@ -1745,7 +1760,32 @@ public final class WorkspaceState: @unchecked Sendable {
         }
 
         let prevSelected = selectedArtifact
+        let prevRevisionsById = Dictionary(uniqueKeysWithValues: spaceArtifacts.map { ($0.id, $0.revision) })
         spaceArtifacts = parsed
+
+        // Surface a quiet transient Undo pill when an agent live-patches an existing visual/document/surface in place.
+        let editedTargetId = autoPresentArtifactId ?? prevSelected?.id
+        if let tid = editedTargetId,
+           let nextArt = parsed.first(where: { $0.id == tid }),
+           let prevRev = prevRevisionsById[tid],
+           (nextArt.kind == "visual" || nextArt.kind == "document" || nextArt.kind == "surface"),
+           nextArt.revision > prevRev {
+            if pendingUndoArtifactId == tid {
+                pendingUndoArtifactId = nil
+                undoableArtifactEdit = nil
+            } else {
+                undoableArtifactEdit = ArtifactUndoState(
+                    artifactId: tid,
+                    previousRevision: prevRev,
+                    currentRevision: nextArt.revision
+                )
+            }
+        } else if let curUndo = undoableArtifactEdit {
+            let stillValid = parsed.first(where: { $0.id == curUndo.artifactId && $0.revision == curUndo.currentRevision }) != nil
+            if !stillValid {
+                undoableArtifactEdit = nil
+            }
+        }
 
         let sessionMatches = (sourceSessionId == nil || sourceSessionId!.isEmpty || sourceSessionId == activeSessionId)
         if sessionMatches,
@@ -2032,6 +2072,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public func selectArtifact(_ id: String) {
         let hadWeb = hasWebSlotOpen
         selectedArtifactId = id
+        if undoableArtifactEdit?.artifactId != id {
+            undoableArtifactEdit = nil
+        }
         artifactScrollSpring.snap(to: 0)
         artifactScrollY = 0
         if let art = spaceArtifacts.first(where: { $0.id == id }) {

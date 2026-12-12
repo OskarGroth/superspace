@@ -500,6 +500,55 @@ public enum SceneBuilder {
             imageCache: imageCache
         )
 
+        // 5G2. Quiet transient borderless Undo pill after an agent live-patches the active visual/surface/document.
+        if let undo = state.undoableArtifactEdit,
+           let art = state.selectedArtifact,
+           art.id == undo.artifactId,
+           art.revision == undo.currentRevision,
+           !state.settingsOpen {
+            let targetSlotRect: CGRect? = (art.kind == "visual")
+                ? webSlotRectPt
+                : ((art.kind == "surface" || art.kind == "document") ? surfaceSlotRectPt : nil)
+            if let sRect = targetSlotRect, sRect.width > 120, sRect.height > 80 {
+                let prevLayer = ctx.activeLayer
+                ctx.activeLayer = .skyTop
+                let pillW: Float = 52
+                let pillH: Float = 24
+                let pillX = Float(sRect.maxX) - pillW - 12
+                let pillY = Float(sRect.minY) + 12
+                let fill = mixColor(
+                    SIMD4<Float>(0.11, 0.12, 0.14, 0.88),
+                    SIMD4<Float>(1.0, 1.0, 1.0, 0.88),
+                    light
+                )
+                ctx.addSolidRect(
+                    x: pillX, y: pillY, w: pillW, h: pillH, radius: 12,
+                    fill: fill, border: .zero, borderWidth: 0,
+                    opacity: 1.0
+                )
+                let label = "Undo"
+                let lw = Float(ctx.atlas.measureWidth(text: label, role: .medium, sizePt: 11.5))
+                ctx.drawLine(
+                    label,
+                    x: pillX + (pillW - lw) * 0.5,
+                    y: pillY + 5,
+                    role: .medium,
+                    sizePt: 11.5,
+                    color: ctx.pal.textPrimary,
+                    opacity: 0.94
+                )
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: CGRect(x: CGFloat(pillX), y: CGFloat(pillY), width: CGFloat(pillW), height: CGFloat(pillH)),
+                    action: .undoArtifactRevision(
+                        artifactId: undo.artifactId,
+                        targetRevision: undo.previousRevision,
+                        expectedRevision: undo.currentRevision
+                    )
+                ))
+                ctx.activeLayer = prevLayer
+            }
+        }
+
         // 5H. Liquid Glass `⌘K` Command Palette or Modal Sheets (`⌘N` / `⌘P`)
         var modalPromptRectPt: CGRect? = nil
         var commandPaletteRectPt: CGRect = .zero

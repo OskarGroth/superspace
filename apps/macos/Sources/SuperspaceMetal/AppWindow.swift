@@ -63,6 +63,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var isWindowLiveResizing: Bool = false
     private var lastCommittedExpansionTarget: Double = 0
     private var lastSyncedArtifactId: String? = nil
+    private var lastSyncedVisualKey: (id: String, interactive: Bool, appearance: String, contentHash: String)? = nil
     private var trackingAreaRef: NSTrackingArea?
     private var windowCloseObserver: NSObjectProtocol?
     private var windowOcclusionObserver: NSObjectProtocol?
@@ -1530,16 +1531,33 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             lastSyncedArtifactId = art.id
             let contentHash = Self.fnv1a64(art.content)
             let appTag = art.appearance ?? "auto"
+            let policyKey = "artifact:\(art.id):\(art.interactive ? 1 : 0)"
             let themeKey = (art.appearance == "custom") ? "custom" : (light ? "1" : "0")
+            let contentKey = "\(policyKey):\(appTag):\(contentHash):\(themeKey)"
+            let sameVisualContent = (
+                lastSyncedVisualKey?.id == art.id &&
+                lastSyncedVisualKey?.interactive == art.interactive &&
+                lastSyncedVisualKey?.appearance == appTag &&
+                lastSyncedVisualKey?.contentHash == contentHash
+            )
+            // Theme-only toggle on an interactive `system` visual updates CSS vars live without reloading JS state!
+            if sameVisualContent && art.interactive && art.appearance != "custom" {
+                if osrBridge.updateVisualTheme(lightMode: light, artifactPolicyKey: policyKey, contentKey: contentKey) {
+                    return
+                }
+            }
+            lastSyncedVisualKey = (art.id, art.interactive, appTag, contentHash)
             osrBridge.loadVisual(
                 rawHtml: art.content,
                 interactive: art.interactive,
                 appearance: art.appearance,
                 lightMode: light,
-                contentKey: "artifact:\(art.id):\(art.interactive ? 1 : 0):\(appTag):\(contentHash):\(themeKey)"
+                artifactPolicyKey: policyKey,
+                contentKey: contentKey
             )
             return
         }
+        lastSyncedVisualKey = nil
 
         // 3. Selected "preview" Space artifact
         if let art = state.selectedArtifact, art.kind == "preview" {

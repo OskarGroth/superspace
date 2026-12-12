@@ -3203,6 +3203,51 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Restores an artifact to a prior revision with an atomic `expectedRevision` conflict guard.
+    public func restoreArtifactRevision(artifactId: String, targetRevision: Int, expectedRevision: Int) {
+        guard !artifactId.isEmpty, targetRevision >= 1, expectedRevision >= 1 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self?.state else { return }
+            s.pendingUndoArtifactId = artifactId
+            s.undoableArtifactEdit = nil
+            s.markDirty()
+        }
+        Task { [weak self] in
+            guard let self,
+                  let encodedId = Self.encodePathSegment(artifactId),
+                  let url = URL(string: "/api/spaces/main/artifacts/\(encodedId)/restore", relativeTo: self.baseURL) else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            self.applyAuthHeaders(to: &req)
+            let body: [String: Any] = [
+                "revision": targetRevision,
+                "expectedRevision": expectedRevision,
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            do {
+                let (_, resp) = try await self.session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 409 {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let s = self?.state else { return }
+                        s.pendingUndoArtifactId = nil
+                        s.composerStatusNote = "Artifact updated again — reload before undoing"
+                        s.composerStatusExpiry = s.elapsedTime + 3.0
+                        s.markDirty()
+                    }
+                }
+                await self.fetchSpaceSnapshot()
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.pendingUndoArtifactId = nil
+                    s.markDirty()
+                }
+            }
+        }
+    }
+
     // MARK: - Live Workspace Environment & Agent-Editable Backdrop Sync
 
     public func fetchWorkspaceEnvironment() async {

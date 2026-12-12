@@ -95,8 +95,13 @@ type ReviewedIntent = {
 };
 
 export function SandboxFrame(props: SandboxFrameProps) {
+  let stageEl: HTMLDivElement | undefined;
   let frameEl: HTMLIFrameElement | undefined;
-  const instanceToken = makeInstanceToken();
+  let instanceToken = makeInstanceToken();
+  let activeInteractive: boolean | undefined;
+  let stagedFrame: HTMLIFrameElement | undefined;
+  let swapTimer: ReturnType<typeof setTimeout> | undefined;
+  let swapSeq = 0;
 
   const [showSource, setShowSource] = createSignal(false);
   const [expanded, setExpanded] = createSignal(false);
@@ -218,6 +223,26 @@ export function SandboxFrame(props: SandboxFrameProps) {
     }
   };
 
+  const clearStagedSwap = () => {
+    if (swapTimer !== undefined) {
+      clearTimeout(swapTimer);
+      swapTimer = undefined;
+    }
+    if (stagedFrame) {
+      stagedFrame.remove();
+      stagedFrame = undefined;
+    }
+  };
+
+  const teardownFrames = () => {
+    clearStagedSwap();
+    if (frameEl) {
+      frameEl.remove();
+      frameEl = undefined;
+    }
+    activeInteractive = undefined;
+  };
+
   // Follow live light/dark theme changes, verified interactive height posts, and Escape-to-close fullscreen.
   onSettled(() => {
     const mo = new MutationObserver(() => setThemeRev((n) => n + 1));
@@ -265,6 +290,7 @@ export function SandboxFrame(props: SandboxFrameProps) {
 
     return () => {
       clearIntentTimers();
+      teardownFrames();
       mo.disconnect();
       mq.removeEventListener('change', onMq);
       window.removeEventListener('message', onMessage);
@@ -294,9 +320,10 @@ export function SandboxFrame(props: SandboxFrameProps) {
     },
   );
 
-  // Load `iframe.srcdoc` strictly via DOM property.
-  // In interactive mode, `themeRev()` is intentionally NOT tracked here so live theme switches
-  // update CSS custom properties via postMessage without resetting widget JS state.
+  // Load `iframe.srcdoc` strictly via DOM property using double-buffered replacement when
+  // updating an existing frame with the same execution policy (zero blank flash on patch_artifact).
+  // In interactive mode (and static custom canvases), `themeRev()` is intentionally NOT tracked here
+  // so live theme switches update CSS custom properties via postMessage without resetting widget JS state.
   createEffect(
     () =>
       [
@@ -309,17 +336,23 @@ export function SandboxFrame(props: SandboxFrameProps) {
         isInteractive() || resolvedAppearance() === 'custom' ? 0 : themeRev(),
       ] as const,
     ([interactive, mermaidMode, appearance, html, mermaidCode, source]) => {
-      if (source || !frameEl) return;
+      if (source) {
+        teardownFrames();
+        return;
+      }
+      if (!stageEl) return;
       const { vars, scheme } = readTheme();
+      const nextToken = makeInstanceToken();
+      let doc: string;
       try {
         if (mermaidMode) {
           const rendered = renderMermaidSvg(mermaidCode ?? '');
           if (rendered.svg) {
-            frameEl.srcdoc = buildSandboxedDocument(rendered.svg, vars, scheme, 'system');
+            doc = buildSandboxedDocument(rendered.svg, vars, scheme, 'system');
           } else {
             const note = escapeHtmlText(rendered.error ?? 'Unsupported Mermaid syntax.');
             const code = escapeHtmlText(mermaidCode ?? '');
-            frameEl.srcdoc = buildSandboxedDocument(
+            doc = buildSandboxedDocument(
               `<div style="font-size:12.5px;color:var(--muted);margin-bottom:8px">Mermaid preview fallback: ${note}</div>` +
                 `<pre style="margin:0;padding:10px 12px;border-radius:8px;background:var(--fill);overflow:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace">${code}</pre>`,
               vars,
@@ -329,18 +362,86 @@ export function SandboxFrame(props: SandboxFrameProps) {
           }
         } else if (interactive) {
           setAutoHeight(undefined);
-          frameEl.srcdoc = buildInteractiveDocument(html, vars, scheme, instanceToken, appearance);
+          doc = buildInteractiveDocument(html, vars, scheme, nextToken, appearance);
         } else {
-          frameEl.srcdoc = buildSandboxedDocument(html, vars, scheme, appearance);
+          doc = buildSandboxedDocument(html, vars, scheme, appearance);
         }
       } catch {
-        frameEl.srcdoc = buildSandboxedDocument(
+        doc = buildSandboxedDocument(
           '<p style="opacity:.65">Visual could not be rendered safely.</p>',
           vars,
           scheme,
           'system',
         );
       }
+
+      const seq = ++swapSeq;
+      clearStagedSwap();
+
+      const nextFrame = document.createElement('iframe');
+      nextFrame.className = 'sandbox-frame';
+      nextFrame.title = props.title ?? pillLabel();
+      nextFrame.setAttribute('sandbox', interactive ? 'allow-scripts' : '');
+      nextFrame.referrerPolicy = 'no-referrer';
+      const h = frameHeight();
+      if (h !== undefined) nextFrame.style.height = `${h}px`;
+
+      const canDoubleBuffer = Boolean(frameEl && frameEl.isConnected && activeInteractive === interactive);
+      if (!canDoubleBuffer) {
+        teardownFrames();
+        frameEl = nextFrame;
+        instanceToken = nextToken;
+        activeInteractive = interactive;
+        nextFrame.addEventListener(
+          'load',
+          () => {
+            if (frameEl === nextFrame && interactive) postThemeToFrame();
+          },
+          { once: true },
+        );
+        stageEl.appendChild(nextFrame);
+        nextFrame.srcdoc = doc;
+        return;
+      }
+
+      // Stage behind the currently visible frame, then atomically promote on load (with bounded fallback).
+      stagedFrame = nextFrame;
+      nextFrame.classList.add('is-staging');
+      const commitSwap = () => {
+        if (seq !== swapSeq || stagedFrame !== nextFrame) return;
+        if (swapTimer !== undefined) {
+          clearTimeout(swapTimer);
+          swapTimer = undefined;
+        }
+        stagedFrame = undefined;
+        const prev = frameEl;
+        nextFrame.classList.remove('is-staging');
+        frameEl = nextFrame;
+        instanceToken = nextToken;
+        activeInteractive = interactive;
+        if (prev && prev !== nextFrame) prev.remove();
+        if (interactive) postThemeToFrame();
+      };
+      nextFrame.addEventListener(
+        'load',
+        () => {
+          requestAnimationFrame(commitSwap);
+        },
+        { once: true },
+      );
+      swapTimer = setTimeout(commitSwap, 1200);
+      stageEl.appendChild(nextFrame);
+      nextFrame.srcdoc = doc;
+    },
+  );
+
+  // Keep imperative iframe height synced when frameHeight() updates (resize / expand / fullscreen).
+  createEffect(
+    () => frameHeight(),
+    (h) => {
+      const val = h !== undefined ? `${h}px` : '';
+      if (frameEl) frameEl.style.height = val;
+      if (stagedFrame) stagedFrame.style.height = val;
     },
   );
 
@@ -425,6 +526,7 @@ export function SandboxFrame(props: SandboxFrameProps) {
         fallback={<pre class="code-block sandbox-source">{sourceText()}</pre>}
       >
         <div
+          ref={(el) => (stageEl = el)}
           class={[
             'sandbox-stage',
             {
@@ -433,20 +535,7 @@ export function SandboxFrame(props: SandboxFrameProps) {
               'sandbox-stage-fill': Boolean(props.fillPane) || fullscreen(),
             },
           ]}
-        >
-          <iframe
-            ref={(el) => (frameEl = el)}
-            class="sandbox-frame"
-            title={props.title ?? pillLabel()}
-            sandbox={isInteractive() ? 'allow-scripts' : ''}
-            referrerpolicy="no-referrer"
-            loading="lazy"
-            onLoad={() => {
-              if (isInteractive()) postThemeToFrame();
-            }}
-            style={frameHeight() !== undefined ? { height: `${frameHeight()}px` } : undefined}
-          />
-        </div>
+        />
       </Show>
       <Show when={pendingReviewed() || sentNotice()}>
         <div class="intent-confirm-bar" role="status">

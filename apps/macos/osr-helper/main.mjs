@@ -125,6 +125,9 @@ app.whenReady().then(() => {
   let authenticated = false;
   let currentMode = 'html';
   let activeHtmlCsp = STATIC_HTML_SANDBOX_CSP;
+  let activeInteractive = false;
+  let activeAppearance = 'system';
+  let pendingRestoreScrollY = 0;
   let activeAllowedOrigin = '';
   let pendingAllowedOrigin = '';
   let stagedOriginNavEpoch = 0;
@@ -358,6 +361,13 @@ app.whenReady().then(() => {
   win.webContents.on('did-finish-load', () => {
     const seq = loadingLoadSeq;
     const navEpoch = loadingNavEpoch;
+    const restoreY = pendingRestoreScrollY;
+    pendingRestoreScrollY = 0;
+    if (restoreY > 0 && currentMode === 'html' && activeInteractive && !win.isDestroyed()) {
+      win.webContents
+        .executeJavaScript(`try { window.scrollTo(0, ${Math.max(0, Math.round(restoreY))}); } catch {}`)
+        .catch(() => {});
+    }
     markDocumentReady(seq, navEpoch, true);
     if (loadingLoadSeq === seq && loadingNavEpoch === navEpoch) {
       loadingLoadSeq = 0;
@@ -511,37 +521,77 @@ app.whenReady().then(() => {
         });
         break;
       }
+      case 'updateTheme': {
+        if (currentMode !== 'html' || !activeInteractive || activeAppearance === 'custom' || win.isDestroyed()) break;
+        const nextScheme = cmd.scheme === 'light' ? 'light' : 'dark';
+        const charts =
+          nextScheme === 'dark'
+            ? ['#0a84ff', '#30d158', '#ff9f0a', '#bf5af2', '#ff375f', '#64d2ff']
+            : ['#0071e3', '#248a3d', '#c96a00', '#8944ab', '#d70015', '#007aff'];
+        const js = `(() => {
+          const r = document.documentElement;
+          r.dataset.theme = ${JSON.stringify(nextScheme)};
+          r.style.colorScheme = ${JSON.stringify(nextScheme)};
+          const c = ${JSON.stringify(charts)};
+          for (let i = 0; i < c.length; i++) r.style.setProperty('--chart-' + (i + 1), c[i]);
+        })();`;
+        win.webContents
+          .executeJavaScript(js)
+          .then(() => {
+            if (!win.isDestroyed()) win.webContents.invalidate();
+          })
+          .catch(() => {});
+        break;
+      }
       case 'loadVisual':
       case 'loadHTML': {
         const targetNavEpoch = resolveNextNavEpoch(cmd.navEpoch);
         if (targetNavEpoch === null) break;
         const wasUrlMode = currentMode !== 'html';
+        const wasInteractiveHtml = !wasUrlMode && activeInteractive;
+        const preserveScroll = cmd.type === 'loadVisual' && cmd.preserveScroll === true && wasInteractiveHtml && cmd.interactive === true;
         const seq = ++loadSeq;
         originSeq++;
-        // Synchronously revoke any prior URL origin, suppress paint, and stop any in-flight load.
-        revokeAndClearSynchronously(targetNavEpoch);
         let html = '';
+        let nextInteractive = false;
+        let nextAppearance = 'system';
         if (cmd.type === 'loadVisual') {
           const rawHtml = typeof cmd.rawHtml === 'string' ? cmd.rawHtml : '';
-          const interactive = cmd.interactive === true;
+          nextInteractive = cmd.interactive === true;
           const appearance = cmd.appearance === 'system' || cmd.appearance === 'custom' ? cmd.appearance : undefined;
           const scheme = cmd.scheme === 'light' ? 'light' : 'dark';
           const built = buildVisualDocument({
             rawHtml,
-            interactive,
+            interactive: nextInteractive,
             appearance,
             scheme,
             opaqueBackground: true,
           });
           html = built.html;
           activeHtmlCsp = built.csp;
+          nextAppearance = built.appearance;
         } else {
           html = typeof cmd.html === 'string' ? cmd.html : '';
-          activeHtmlCsp = cmd.interactive === true ? INTERACTIVE_HTML_SANDBOX_CSP : STATIC_HTML_SANDBOX_CSP;
+          nextInteractive = cmd.interactive === true;
+          activeHtmlCsp = nextInteractive ? INTERACTIVE_HTML_SANDBOX_CSP : STATIC_HTML_SANDBOX_CSP;
+          nextAppearance = 'system';
         }
         const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
         loadChain = loadChain.then(async () => {
           if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+          let capturedScrollY = 0;
+          if (preserveScroll && !win.isDestroyed()) {
+            try {
+              const y = await win.webContents.executeJavaScript('Number(window.scrollY || 0)');
+              if (Number.isFinite(y) && y > 0) capturedScrollY = y;
+            } catch {}
+          }
+          if (seq !== loadSeq || targetNavEpoch !== currentNavEpoch) return;
+          // Synchronously revoke any prior URL origin, suppress paint, and stop any in-flight load.
+          revokeAndClearSynchronously(targetNavEpoch);
+          activeInteractive = nextInteractive;
+          activeAppearance = nextAppearance;
+          pendingRestoreScrollY = capturedScrollY;
           let curUrl = '';
           try {
             curUrl = win.isDestroyed() ? '' : (win.webContents.getURL() || '');
@@ -562,6 +612,7 @@ app.whenReady().then(() => {
             if (loadingLoadSeq === seq && loadingNavEpoch === targetNavEpoch) {
               loadingLoadSeq = 0;
               loadingNavEpoch = 0;
+              pendingRestoreScrollY = 0;
               surfaceCleared = true;
               activeLoadedNavEpoch = 0;
             }
@@ -573,6 +624,8 @@ app.whenReady().then(() => {
             loadingNavEpoch = 0;
           }
         });
+        // Immediately advance currentNavEpoch so any older load in the queue aborts right away.
+        currentNavEpoch = targetNavEpoch;
         break;
       }
       case 'loadURL': {

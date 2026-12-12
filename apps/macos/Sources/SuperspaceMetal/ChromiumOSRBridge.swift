@@ -346,6 +346,9 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
     private var _idleShutdownGen: UInt64 = 0
     private var _idleShutdownWorkItem: DispatchWorkItem?
     private var _lastContentKey: String = ""
+    private var _lastVisualPolicyKey: String = ""
+    private var _swappingNavEpoch: UInt64 = 0
+    private var _swapFallbackWorkItem: DispatchWorkItem?
     private var _lastRequestedSizePt: (Int, Int) = (0, 0)
     private var _lastRequestedScale: Double = 0
     private var _desiredSizePt: (Int, Int) = (0, 0)
@@ -669,6 +672,10 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         _resizeSettleWorkItem?.cancel()
         _resizeSettleWorkItem = nil
         _lastContentKey = ""
+        _lastVisualPolicyKey = ""
+        _swappingNavEpoch = 0
+        _swapFallbackWorkItem?.cancel()
+        _swapFallbackWorkItem = nil
         resetTextureGenerationsForNewRunLocked(activeEpoch: targetEpoch)
         stateLock.unlock()
 
@@ -875,6 +882,10 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             _isAvailable = false
             _statusNote = note
             _lastContentKey = ""
+        _lastVisualPolicyKey = ""
+        _swappingNavEpoch = 0
+        _swapFallbackWorkItem?.cancel()
+        _swapFallbackWorkItem = nil
             _idleShutdownGen &+= 1
             _idleShutdownWorkItem?.cancel()
             _idleShutdownWorkItem = nil
@@ -949,6 +960,10 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         _isAvailable = false
         _statusNote = "Chromium OSR idle (on-demand · 0 MB)"
         _lastContentKey = ""
+        _lastVisualPolicyKey = ""
+        _swappingNavEpoch = 0
+        _swapFallbackWorkItem?.cancel()
+        _swapFallbackWorkItem = nil
         let detached = _activeRun
         _activeRun = nil
         if hadActivity {
@@ -987,6 +1002,11 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             stateLock.unlock()
             return
         }
+        // Suspend non-critical input during a hold-last-frame swap so clicks cannot land on stale pixels.
+        if !isCritical && _swappingNavEpoch != 0 {
+            stateLock.unlock()
+            return
+        }
         let targetEpoch = _currentEpoch
         stateLock.unlock()
 
@@ -1013,6 +1033,10 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         }
         let hadPriorContent = !_lastContentKey.isEmpty
         _lastContentKey = contentKey
+        _lastVisualPolicyKey = ""
+        _swappingNavEpoch = 0
+        _swapFallbackWorkItem?.cancel()
+        _swapFallbackWorkItem = nil
         let targetEpoch = _currentEpoch
         _navEpoch &+= 1
         let targetNavEpoch = _navEpoch
@@ -1034,15 +1058,53 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         }
     }
 
+    /// Updates Dark/Light theme tokens in-place on an interactive `system` visual without reloading its JS runtime.
+    /// Returns true if the live update was dispatched; false if a full load is needed instead.
+    @discardableResult
+    func updateVisualTheme(lightMode: Bool, artifactPolicyKey: String, contentKey: String) -> Bool {
+        stateLock.lock()
+        guard _isRunning,
+              !artifactPolicyKey.isEmpty,
+              _lastVisualPolicyKey == artifactPolicyKey,
+              _swappingNavEpoch == 0 else {
+            stateLock.unlock()
+            return false
+        }
+        if _lastContentKey == contentKey {
+            stateLock.unlock()
+            return true
+        }
+        _lastContentKey = contentKey
+        let targetEpoch = _currentEpoch
+        stateLock.unlock()
+
+        guard let data = Self.encodeCommand([
+            "type": "updateTheme",
+            "scheme": lightMode ? "light" : "dark",
+        ]) else { return false }
+        lifecycleQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let run = (self._currentEpoch == targetEpoch && self._isRunning) ? self._activeRun : nil
+            self.stateLock.unlock()
+            run?.enqueueCommand(data, coalesceKey: .none, isCritical: true)
+        }
+        return true
+    }
+
     /// Loads an agent/Space visual artifact through the shared `visual-sandbox.mjs` renderer in `osr-helper`,
     /// enforcing `script-src 'none'` by default (`interactive == false`) and `@layer superspace-kit` vs custom canvas parity.
+    /// For same-artifact, same-policy updates (`artifactPolicyKey` unchanged), holds the previous GPU texture
+    /// until the first valid frame of the new `navEpoch` arrives (zero flash) while suspending input briefly.
     func loadVisual(
         rawHtml: String,
         interactive: Bool,
         appearance: String?,
         lightMode: Bool,
+        artifactPolicyKey: String = "",
         contentKey: String
     ) {
+        var fallbackSchedule: DispatchWorkItem?
         stateLock.lock()
         guard _isRunning else {
             stateLock.unlock()
@@ -1053,18 +1115,54 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             return
         }
         let hadPriorContent = !_lastContentKey.isEmpty
+        let canHoldFrame = hadPriorContent && !artifactPolicyKey.isEmpty && _lastVisualPolicyKey == artifactPolicyKey
         _lastContentKey = contentKey
+        _lastVisualPolicyKey = artifactPolicyKey
+        _swapFallbackWorkItem?.cancel()
+        _swapFallbackWorkItem = nil
         let targetEpoch = _currentEpoch
         _navEpoch &+= 1
         let targetNavEpoch = _navEpoch
-        advanceNavEpochLocked(to: targetNavEpoch, clearTexture: hadPriorContent)
+        advanceNavEpochLocked(to: targetNavEpoch, clearTexture: hadPriorContent && !canHoldFrame)
+        if canHoldFrame {
+            _swappingNavEpoch = targetNavEpoch
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                var notify: (() -> Void)?
+                self.stateLock.lock()
+                if self._currentEpoch == targetEpoch &&
+                    self._navEpoch == targetNavEpoch &&
+                    self._swappingNavEpoch == targetNavEpoch {
+                    self._swappingNavEpoch = 0
+                    self._swapFallbackWorkItem = nil
+                    self.textureLock.lock()
+                    self._latestTexture = nil
+                    self._latestSizePx = (0, 0)
+                    self.textureLock.unlock()
+                    notify = self._onNewFrame
+                }
+                self.stateLock.unlock()
+                if let cb = notify {
+                    DispatchQueue.main.async { cb() }
+                }
+            }
+            _swapFallbackWorkItem = item
+            fallbackSchedule = item
+        } else {
+            _swappingNavEpoch = 0
+        }
         stateLock.unlock()
+
+        if let fallbackSchedule {
+            lifecycleQueue.asyncAfter(deadline: .now() + 1.5, execute: fallbackSchedule)
+        }
 
         var payload: [String: Any] = [
             "type": "loadVisual",
             "rawHtml": rawHtml,
             "interactive": interactive,
             "scheme": lightMode ? "light" : "dark",
+            "preserveScroll": canHoldFrame,
             "navEpoch": targetNavEpoch,
         ]
         if let app = appearance, app == "system" || app == "custom" {
@@ -1112,6 +1210,10 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             let targetEpoch = _currentEpoch
             let runningNow = _isRunning
             _lastContentKey = ""
+        _lastVisualPolicyKey = ""
+        _swappingNavEpoch = 0
+        _swapFallbackWorkItem?.cancel()
+        _swapFallbackWorkItem = nil
             _navEpoch &+= 1
             let targetNavEpoch = _navEpoch
             if runningNow {
@@ -1140,6 +1242,10 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             return false
         }
         _lastContentKey = contentKey
+        _lastVisualPolicyKey = ""
+        _swappingNavEpoch = 0
+        _swapFallbackWorkItem?.cancel()
+        _swapFallbackWorkItem = nil
         _statusNote = "Chromium GPU IOSurface active"
         let targetEpoch = _currentEpoch
         _navEpoch &+= 1
@@ -1865,6 +1971,11 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
                 self.textureLock.unlock()
 
                 if updated {
+                    if self._swappingNavEpoch == frameNavEpoch {
+                        self._swappingNavEpoch = 0
+                        self._swapFallbackWorkItem?.cancel()
+                        self._swapFallbackWorkItem = nil
+                    }
                     self._frameCount &+= 1
                     notifyCallback = self._onNewFrame
                 }

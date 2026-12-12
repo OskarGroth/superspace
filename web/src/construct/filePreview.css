@@ -83,10 +83,18 @@
 }
 
 .sandbox-stage {
+  position: relative;
   width: 100%;
   background: var(--surface);
   display: flex;
   justify-content: center;
+}
+
+.sandbox-frame.is-staging {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .sandbox-stage.sandbox-stage-fill {
