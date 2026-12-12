@@ -3625,4 +3625,37 @@ final class SuperspaceCoreTests: XCTestCase {
         SuperspaceClient.applyOrchestrationSnapshot(shiftedSnap, sessionId: "r", to: state)
         XCTAssertEqual(state.orchestrationReplayStep, 1, "Rolling window shift must remap paused replay index to the same event ID (ev-c)")
     }
+
+    func testMidStreamCopyExcludesSyntheticCursorAndCollapsedUserPromptCapsWrap() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let virt = ChatVirtualizer()
+        let selection = NativeTextSelectionController()
+        selection.chatVirtualizer = virt
+
+        // 1. Mid-stream partial reply must NEVER bake synthetic `" ▍"` into selectable / copied text
+        let longPrompt = (1...120).map { "Line \($0) of a very long pasted user prompt for collapse check." }.joined(separator: "\n")
+        virt.update(
+            entries: [ChatEntry(id: "u-long", kind: "user", text: longPrompt, toolName: nil, isError: false)],
+            livePartialText: "Streaming answer without synthetic cursor",
+            maxWidthPt: 420,
+            atlas: atlas,
+            sessionId: "stream-clean-sess"
+        )
+        // Collapsed user prompt shows exactly 24 lines and reports positive hiddenLineCount without wrapping all 120+ lines
+        if case .user(let lines, _, _, _, _, _, _, let hiddenCount, let expanded) = virt.blocks.first?.kind {
+            XCTAssertEqual(lines.count, ChatVirtualizer.collapsedUserMaxLines)
+            XCTAssertGreaterThan(hiddenCount, 0)
+            XCTAssertFalse(expanded)
+        } else {
+            return XCTFail("Expected collapsed user block")
+        }
+
+        selection.selectAll(inSurface: "chat", activeSessionId: "stream-clean-sess", isChatVisible: true)
+        let copied = selection.selectedText()
+        XCTAssertTrue(copied.contains("Streaming answer without synthetic cursor"))
+        XCTAssertFalse(copied.contains("▍"), "Mid-stream copy must never include the synthetic streaming cursor glyph")
+    }
 }

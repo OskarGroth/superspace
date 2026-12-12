@@ -479,6 +479,8 @@ public enum ChatView {
             return topFade * botFade
         }
 
+        let lastLivePartialBlockId: String? = visibleBlocks.last(where: { $0.entryId == "live-partial" })?.id
+
         func renderRichLines(
             blockId: String,
             lines: [WrappedRichLine],
@@ -645,6 +647,17 @@ public enum ChatView {
                                 clipPx: threadClipPx
                             )
                         }
+                    }
+                    // Render streaming block cursor purely visually at end of live partial tail (never baked into selectable/copied text)
+                    if blockId == lastLivePartialBlockId && lineIdx == lines.count - 1 {
+                        let tailX = baseX + (richLine.segments.last.map { $0.xOffsetPt + $0.widthPt } ?? 0)
+                        ctx.drawLine(
+                            " ▍",
+                            x: tailX, y: ly,
+                            role: .regular, sizePt: ChatVirtualizer.bodyFontSizePt,
+                            color: pal.textMuted, opacity: lineAlpha * 0.80,
+                            clipPx: threadClipPx
+                        )
                     }
                 }
                 ly += ChatVirtualizer.bodyLineHeightPt

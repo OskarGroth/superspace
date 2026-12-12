@@ -220,23 +220,24 @@ final class WorkspaceAccessibilityBridge {
         var activeBlockKeys: Set<String> = []
         if scope == .none && host.state.expansionSpring.position < 0.5 {
             var blockOrder: [String] = []
-            var blockTexts: [String: [String]] = [:]
+            var blockSlices: [String: [(text: String, blockId: String, trailingJoin: LineJoinSeparator)]] = [:]
             var blockRects: [String: CGRect] = [:]
 
             for line in host.renderer.selection.lines where line.surface == "chat" {
-                if blockTexts[line.blockId] == nil {
+                let slice = (text: line.text, blockId: line.blockId, trailingJoin: line.trailingJoin)
+                if blockSlices[line.blockId] == nil {
                     blockOrder.append(line.blockId)
-                    blockTexts[line.blockId] = [line.text]
+                    blockSlices[line.blockId] = [slice]
                     blockRects[line.blockId] = line.rectPt
                 } else {
-                    blockTexts[line.blockId]?.append(line.text)
+                    blockSlices[line.blockId]?.append(slice)
                     blockRects[line.blockId] = (blockRects[line.blockId] ?? line.rectPt).union(line.rectPt)
                 }
             }
 
             for blockId in blockOrder {
-                guard let lines = blockTexts[blockId], let rectPt = blockRects[blockId] else { continue }
-                let joined = lines.joined(separator: "\n")
+                guard let slices = blockSlices[blockId], let rectPt = blockRects[blockId] else { continue }
+                let joined = NativeTextSelectionController.joinSelectedSlices(slices)
                 guard !joined.isEmpty else { continue }
                 let scopedKey = "\(activeSid ?? ""):\(blockId)"
                 activeBlockKeys.insert(scopedKey)
@@ -778,7 +779,8 @@ private final class ComposerAccessibilityElement: NSAccessibilityElement {
     }
 
     override func setAccessibilitySelectedTextRange(_ range: NSRange) {
-        guard let bridge, let host = bridge.hostView else { return }
+        guard let bridge, let host = bridge.hostView,
+              bridge.currentModalScope(for: host) == .none else { return }
         guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: host.state.composerEditor.utf16Length) else {
             return
         }

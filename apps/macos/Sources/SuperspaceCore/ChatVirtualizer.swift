@@ -2704,8 +2704,9 @@ public final class ChatVirtualizer {
         var cursorY: Float = 0
 
         if let partial, !partial.isEmpty {
-            let liveText = partial + " ▍"
-            let mdBlocks = MarkdownParser.parseRich(liveText)
+            // Parse live streaming text cleanly WITHOUT appending synthetic `" ▍"` so copy, selection,
+            // VoiceOver, and open Markdown constructs stay 100% pure (ChatView renders the cursor visually).
+            let mdBlocks = MarkdownParser.parseRich(partial)
             let parsedItems = Self.buildParsedAssistantItems(from: mdBlocks)
             let built = buildAssistantLayout(
                 entryId: "live-partial",
@@ -2716,7 +2717,7 @@ public final class ChatVirtualizer {
             )
             if built.blocks.isEmpty {
                 let fallbackLines = Self.wrapRichRuns(
-                    [InlineRun(text: liveText, kind: .plain)],
+                    [InlineRun(text: partial, kind: .plain)],
                     maxWidthPt: maxWidthPt,
                     atlas: atlas,
                     maxLines: Self.maxProseLines
@@ -3166,13 +3167,17 @@ public final class ChatVirtualizer {
                     if let cmd = command, !cmd.isEmpty { return "/\(cmd)" }
                     return files.joined(separator: " ")
                 }()
+                // While collapsed, cap CoreText wrapping at `collapsedUserMaxLines + 1` (25 lines)
+                // instead of wrapping up to 2,000 lines on every width resize, using the fast line
+                // estimator for `hiddenLineCount` whenever the cap trips.
+                let wrapLimit = overflowExpanded ? Self.maxProseLines : (Self.collapsedUserMaxLines + 1)
                 let fullWrapped = atlas.wrapLinesDetailed(
                     text: displaySource,
                     role: .medium,
                     sizePt: Self.userFontSizePt,
                     maxWidthPt: wrapBudget,
-                    maxLines: Self.maxProseLines,
-                    ellipsisOnTruncate: true
+                    maxLines: wrapLimit,
+                    ellipsisOnTruncate: overflowExpanded
                 )
                 let allDetailed = fullWrapped.isEmpty ? [WrappedPlainLine(text: displaySource, trailingJoin: .newline)] : fullWrapped
                 let canCollapse = allDetailed.count > Self.collapsedUserMaxLines
@@ -3181,7 +3186,9 @@ public final class ChatVirtualizer {
                 let hiddenLineCount: Int
                 if canCollapse && !isExpanded {
                     visibleDetailed = Array(allDetailed.prefix(Self.collapsedUserMaxLines))
-                    hiddenLineCount = allDetailed.count - visibleDetailed.count
+                    let cpl = max(12, Int(wrapBudget / 7.2))
+                    let estTotal = Self.estimateWrappedLineCount(utf8: displaySource.utf8, charsPerLine: cpl)
+                    hiddenLineCount = max(1, estTotal - visibleDetailed.count)
                 } else {
                     visibleDetailed = allDetailed
                     hiddenLineCount = 0

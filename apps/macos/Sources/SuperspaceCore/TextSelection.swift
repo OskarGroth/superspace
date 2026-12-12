@@ -452,7 +452,7 @@ public final class NativeTextSelectionController {
         if a.surface == "chat", let virtualizer = chatVirtualizer {
             guard isChatSelectionValid(virtualizer) else { return "" }
             if keyToLineIndex[a.key] == nil || keyToLineIndex[f.key] == nil {
-                guard virtualizer.anchorExists(a), virtualizer.anchorExists(f) else { return "" }
+                guard anchorExistsCached(a, in: virtualizer), anchorExistsCached(f, in: virtualizer) else { return "" }
                 return virtualizer.extractSelectedText(from: a, to: f)
             }
         }
@@ -752,6 +752,27 @@ public final class NativeTextSelectionController {
         return (snippet, lower..<upper)
     }
 
+    private var cachedAnchorExistsEpoch: UInt64 = 0
+    private var cachedAnchorExistsSessionId: String? = nil
+    private var cachedAnchorExists: [String: Bool] = [:]
+
+    private func anchorExistsCached(_ anchor: SelectionAnchor, in virtualizer: ChatVirtualizer) -> Bool {
+        let epoch = virtualizer.layoutEpoch
+        let sid = virtualizer.currentSessionId
+        if cachedAnchorExistsEpoch != epoch || cachedAnchorExistsSessionId != sid {
+            cachedAnchorExistsEpoch = epoch
+            cachedAnchorExistsSessionId = sid
+            cachedAnchorExists.removeAll(keepingCapacity: true)
+        }
+        let cacheKey = "\(anchor.blockId)#\(anchor.lineOrdinal)"
+        if let hit = cachedAnchorExists[cacheKey] {
+            return hit
+        }
+        let exists = virtualizer.anchorExists(anchor)
+        cachedAnchorExists[cacheKey] = exists
+        return exists
+    }
+
     // MARK: - Private helpers
 
     private func resolvedOrderedSelection(
@@ -774,8 +795,8 @@ public final class NativeTextSelectionController {
         // Cross-viewport resolution for `"chat"`: clamp an off-screen start/end anchor against
         // the currently visible chat lines in O(1) via `chatVirtualizer.compareAnchors`.
         guard surface == "chat", let virtualizer = chatVirtualizer else { return nil }
-        if keyToLineIndex[a.key] == nil && !virtualizer.anchorExists(a) { return nil }
-        if keyToLineIndex[f.key] == nil && !virtualizer.anchorExists(f) { return nil }
+        if keyToLineIndex[a.key] == nil && !anchorExistsCached(a, in: virtualizer) { return nil }
+        if keyToLineIndex[f.key] == nil && !anchorExistsCached(f, in: virtualizer) { return nil }
         var firstVisibleIdx: Int?
         var lastVisibleIdx: Int?
         for (idx, line) in lines.enumerated() where line.surface == surface {
