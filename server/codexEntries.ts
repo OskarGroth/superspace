@@ -68,7 +68,11 @@ export function codexItemToEntries(rec: StoredCodexItem, fallbackIdx = 0, idPref
           files.push(sanitizeAttachmentName(typeof c.title === 'string' ? c.title : 'document'));
         }
       }
-      const joined = texts.join('\n').trim();
+      const joined = texts
+        .join('\n')
+        .trim()
+        .replace(/^<superspace-voice-context>[\s\S]*?<\/superspace-voice-context>\s*/, '')
+        .trim();
       const envelopes = images || files.length ? undefined : unwrap(joined);
       if (envelopes) {
         return envelopes.map((env, i) => ({

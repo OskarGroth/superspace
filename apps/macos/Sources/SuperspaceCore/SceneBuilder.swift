@@ -128,6 +128,19 @@ public enum SceneBuilder {
 
         let voiceT = Float(clamp01(state.voiceModeSpring.position))
         let voiceWorkspaceReveal = 1.0 - smoothstep(0.0, 0.72, voiceT)
+        let voicePeekSlotIdx: Int? = (displayFSIdx < displayCount && displaySlots[displayFSIdx] != .settings)
+            ? displayFSIdx
+            : displaySlots.lastIndex(where: { $0 != .settings })
+        let voicePeekT: Float = (voicePeekSlotIdx != nil && W >= 680)
+            ? (Float(clamp01(state.voiceModePeekSpring.position)) * smoothstep(0.15, 0.85, voiceT))
+            : 0.0
+        let voiceColW: Float = min(440, max(300, W * 0.42))
+        let voicePeekSlotRect = CGRect(
+            x: CGFloat(voiceColW + 18),
+            y: CGFloat(max(54, safeTopPt + 48)),
+            width: max(220, CGFloat(W - voiceColW - 38)),
+            height: max(180, CGFloat(H - max(54, safeTopPt + 48) - max(22, safeBottomPt + 18)))
+        )
         let splitChromeAlpha = (1.0 - smoothstep(0.04, 0.48, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
         let splitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
 
@@ -139,23 +152,26 @@ public enum SceneBuilder {
             let kind = displaySlots[i]
             let p = state.slotPresence(kind)
             let baseSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
+            let isPeekTarget = (voicePeekSlotIdx == i && voicePeekT > 0.005)
             if i == displayFSIdx {
                 let morphed = lerpRect(baseSlotRect, fullWindowRect, t: CGFloat(expClamped))
                 let slideX = CGFloat((1.0 - p) * 20.0 * (1.0 - expClamped))
-                displaySlotRectsPt.append(CGRect(
+                let normalRect = CGRect(
                     x: max(0, morphed.origin.x + slideX),
                     y: max(0, morphed.origin.y),
                     width: min(CGFloat(W), max(60, morphed.width)),
                     height: min(CGFloat(H), max(120, morphed.height))
-                ))
+                )
+                displaySlotRectsPt.append(isPeekTarget ? lerpRect(normalRect, voicePeekSlotRect, t: CGFloat(voicePeekT)) : normalRect)
             } else {
                 let slideX = CGFloat((1.0 - p) * 20.0)
-                displaySlotRectsPt.append(CGRect(
+                let normalRect = CGRect(
                     x: baseSlotRect.origin.x + slideX,
                     y: baseSlotRect.origin.y,
                     width: max(40, baseSlotRect.width),
                     height: baseSlotRect.height
-                ))
+                )
+                displaySlotRectsPt.append(isPeekTarget ? lerpRect(normalRect, voicePeekSlotRect, t: CGFloat(voicePeekT)) : normalRect)
             }
         }
         // Map active `state.companionSlots` order into `slotRectsPt` so slot indices stay 100% stable
@@ -210,7 +226,10 @@ public enum SceneBuilder {
             let isFS = (idx == displayFSIdx)
             let presence = state.slotPresence(kind)
             let presenceAlpha = smoothstep(0.0, 0.72, presence)
-            let slotAlpha: Float = (isFS ? workspaceAlpha : splitChromeAlpha) * presenceAlpha * voiceWorkspaceReveal
+            let isPeekedSlot = (voicePeekSlotIdx == idx && kind != .settings)
+            let slotVoiceAlpha = isPeekedSlot ? max(voiceWorkspaceReveal, voicePeekT) : voiceWorkspaceReveal
+            let baseAlpha: Float = (isFS || (isPeekedSlot && voicePeekT > 0.01)) ? workspaceAlpha : splitChromeAlpha
+            let slotAlpha: Float = baseAlpha * presenceAlpha * slotVoiceAlpha
             if slotAlpha <= 0.01 || rectPt.width < 48 { continue }
 
             let slotRadiusPt: Float = isFS ? fsRadiusPt : 14.0
@@ -514,11 +533,27 @@ public enum SceneBuilder {
         var approvalCardRectPt: CGRect? = nil
         if let pendingReq = state.pendingRequests.first {
             let prevTop = approvalTopY
+            // When Voice Mode is active, anchor ApprovalCard cleanly above Voice Mode's 56pt bottom dock
+            // so approval buttons and the Voice Mode dock never overlap at any window height.
+            let approvalAnchorRect: CGRect
+            if voiceT > 0.05 {
+                let voiceDockTopY = CGFloat(H) - CGFloat(96 + safeBottomPt)
+                let colW: CGFloat = (voicePeekT > 0.25) ? CGFloat(voiceColW) : CGFloat(W)
+                let cardAnchorW = min(520, max(240, colW - 36))
+                approvalAnchorRect = CGRect(
+                    x: (colW - cardAnchorW) * 0.5,
+                    y: voiceDockTopY - 8,
+                    width: cardAnchorW,
+                    height: 44
+                )
+            } else {
+                approvalAnchorRect = capsuleRect
+            }
             let approvalOut = ApprovalCardView.render(
                 ctx: ctx,
                 req: pendingReq,
                 state: state,
-                capsuleRect: capsuleRect,
+                capsuleRect: approvalAnchorRect,
                 windowW: W
             )
             approvalTopY = approvalOut.topY
@@ -580,12 +615,18 @@ public enum SceneBuilder {
         // 5V. Dedicated Serene Full-Canvas Voice Mode (ChatGPT-style Living Glass Companion stage)
         if voiceT > 0.01 {
             if voiceT > 0.55 {
-                // Keep only pending approval/question hit regions active beneath Voice Mode
+                // Keep pending approval/question hit regions AND non-obscured peeked slot hit regions interactive!
                 ctx.hitRegions.removeAll { hit in
                     switch hit.action {
                     case .approveRequest, .denyRequest, .selectQuestionOption, .submitQuestionAnswers:
                         return false
                     default:
+                        if let appRect = approvalCardRectPt, hit.rectPt.intersects(appRect) {
+                            return true
+                        }
+                        if voicePeekT > 0.45 && hit.rectPt.intersects(voicePeekSlotRect) {
+                            return false
+                        }
                         return true
                     }
                 }
@@ -598,7 +639,10 @@ public enum SceneBuilder {
                 safeTopPt: safeTopPt,
                 safeBottomPt: safeBottomPt,
                 voiceT: voiceT,
-                hasApprovalCard: approvalCardRectPt != nil
+                hasApprovalCard: approvalCardRectPt != nil,
+                approvalCardRectPt: approvalCardRectPt,
+                peekT: voicePeekT,
+                voiceColWidth: voiceColW
             )
         }
 

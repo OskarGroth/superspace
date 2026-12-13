@@ -145,12 +145,51 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _onWakeTriggered: ((String) -> Void)?
     private var _onCommitTranscript: ((String, Bool) -> Void)?
     private var _onVoiceBargeIn: (() -> Void)?
+    private var _onAcousticSoftDuckChanged: ((Bool) -> Void)?
     private var _onFallbackRequired: ((String) -> Void)?
+
+    // Clean-AEC 60Hz acoustic onset soft-duck state (protected by `lock`)
+    private var _aecOnsetFrames: Int = 0
+    private var _aecSoftDuckActive: Bool = false
+    private var _aecQuietSince: CFAbsoluteTime = 0
+
+    var onAcousticSoftDuckChanged: ((Bool) -> Void)? {
+        get { withLock { _onAcousticSoftDuckChanged } }
+        set { withLock { _onAcousticSoftDuckChanged = newValue } }
+    }
+
+    /// Shared full-duplex playback nodes attached to the active Hardware AEC `AVAudioEngine`
+    /// so macOS `VoiceProcessingIO` uses Ari's exact speaker waveform as its AEC reference signal.
+    struct SharedAECPlaybackNodes: @unchecked Sendable {
+        let engine: AVAudioEngine
+        let playerNode: AVAudioPlayerNode
+        let timePitchNode: AVAudioUnitTimePitch
+        let sampleRate: Double
+    }
 
     // Audio engine owned exclusively by `audioQueue` (and torn down in `deinit`)
     private var _engine: AVAudioEngine?
     private var _tapInstalled: Bool = false
     private var _engineUsingBuiltInOverride: Bool = false
+    private var _engineConfigObserver: NSObjectProtocol?
+    private var _pendingConfigRecycleWork: DispatchWorkItem?
+    // Protected by `lock` so `VoiceOutputEngine` can safely read/detach across threads
+    private var _sharedPlaybackNodes: SharedAECPlaybackNodes?
+    private var _isHardwareAECActive: Bool = false
+    private var _onSharedAudioEngineWillTeardown: (() -> Void)?
+
+    var isHardwareAECActive: Bool {
+        withLock { _isHardwareAECActive }
+    }
+
+    func currentSharedAECPlaybackNodes() -> SharedAECPlaybackNodes? {
+        withLock { _sharedPlaybackNodes }
+    }
+
+    var onSharedAudioEngineWillTeardown: (() -> Void)? {
+        get { withLock { _onSharedAudioEngineWillTeardown } }
+        set { withLock { _onSharedAudioEngineWillTeardown = newValue } }
+    }
 
     // Type-erased `@available(macOS 26.0, *)` analyzer session handle
     private var _analyzerSessionBox: AnyObject?
@@ -348,7 +387,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             }
 
             // Warm promotion from active standby session (<20ms latency!)
-            if _mode == .standbyWake, let existing = _analyzerSessionBox, !_isCommitting {
+            // Skip warm promotion when entering continuous Voice Mode on built-in speakers without Hardware AEC,
+            // so Voice Mode gets a fresh full-duplex `VoiceProcessingIO` engine!
+            let needsFreshAECEngine = continuousMode && Self.canUseHardwareVoiceProcessingAEC() && !_isHardwareAECActive
+            if _mode == .standbyWake, let existing = _analyzerSessionBox, !_isCommitting, !needsFreshAECEngine {
                 _mode = .streaming
                 _autoCommitOnSilence = autoCommitOnSilence
                 _continuousMode = continuousMode
@@ -420,7 +462,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 generation: gen,
                 targetMode: .streaming,
                 vocabulary: vocabulary,
-                preferBuiltInMicForBluetooth: continuousMode
+                preferBuiltInMicForBluetooth: continuousMode,
+                enableHardwareAEC: continuousMode
             )
             return true
         }
@@ -804,7 +847,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         generation: UInt64,
         targetMode: VoiceListeningMode,
         vocabulary: [String],
-        preferBuiltInMicForBluetooth: Bool
+        preferBuiltInMicForBluetooth: Bool,
+        enableHardwareAEC: Bool = false
     ) {
         tearDownActiveSession(cancelAnalyzer: true)
 
@@ -814,7 +858,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 generation: generation,
                 targetMode: targetMode,
                 vocabulary: vocabulary,
-                preferBuiltInMicForBluetooth: preferBuiltInMicForBluetooth
+                preferBuiltInMicForBluetooth: preferBuiltInMicForBluetooth,
+                enableHardwareAEC: enableHardwareAEC
             )
         }
         withLock {
@@ -831,7 +876,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         generation: UInt64,
         targetMode: VoiceListeningMode,
         vocabulary: [String],
-        preferBuiltInMicForBluetooth: Bool
+        preferBuiltInMicForBluetooth: Bool,
+        enableHardwareAEC: Bool = false
     ) async {
         // 1. Verify microphone permission cleanly
         let micGranted = await ensureMicrophoneAccess(generation: generation)
@@ -947,11 +993,12 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             return
         }
 
-        // 6. Prepare AVAudioEngine (with AirPods/Bluetooth Hi-Fi protection in standby mode)
-        let preparedAudio: (engine: AVAudioEngine, hardwareFormat: AVAudioFormat)
+        // 6. Prepare AVAudioEngine (with AirPods/Bluetooth Hi-Fi protection & optional Hardware AEC)
+        let preparedAudio: (engine: AVAudioEngine, hardwareFormat: AVAudioFormat, sharedNodes: SharedAECPlaybackNodes?)
         do {
             preparedAudio = try await prepareAudioEngine(
-                preferBuiltInMicForBluetooth: preferBuiltInMicForBluetooth
+                preferBuiltInMicForBluetooth: preferBuiltInMicForBluetooth,
+                enableHardwareAEC: enableHardwareAEC
             )
         } catch {
             await analyzer.cancelAndFinishNow()
@@ -1081,24 +1128,52 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             return
         }
 
-        // 9. Install AVAudioEngine input tap & start capturing
+        // 9. Install AVAudioEngine input tap & start capturing (with automatic non-VP retry if CoreAudio VP fails on start)
         do {
             try await startAudioCaptureTap(
                 engine: preparedAudio.engine,
                 hardwareFormat: preparedAudio.hardwareFormat,
+                sharedNodes: preparedAudio.sharedNodes,
                 targetFormat: targetFormat,
                 continuation: continuation,
                 generation: generation
             )
         } catch {
-            handle.cancelImmediately()
-            handleSessionFailure(
-                generation: generation,
-                targetMode: targetMode,
-                message: error.localizedDescription.isEmpty ? "Could not start microphone capture" : error.localizedDescription,
-                triggerFallback: false
-            )
-            return
+            if preparedAudio.sharedNodes != nil, isGenerationCurrent(generation) {
+                // Retry once without VoiceProcessingIO so unusual CoreAudio setups never fail to capture mic!
+                do {
+                    let plainAudio = try await prepareAudioEngine(
+                        preferBuiltInMicForBluetooth: preferBuiltInMicForBluetooth,
+                        enableHardwareAEC: false
+                    )
+                    try await startAudioCaptureTap(
+                        engine: plainAudio.engine,
+                        hardwareFormat: plainAudio.hardwareFormat,
+                        sharedNodes: nil,
+                        targetFormat: targetFormat,
+                        continuation: continuation,
+                        generation: generation
+                    )
+                } catch {
+                    handle.cancelImmediately()
+                    handleSessionFailure(
+                        generation: generation,
+                        targetMode: targetMode,
+                        message: error.localizedDescription.isEmpty ? "Could not start microphone capture" : error.localizedDescription,
+                        triggerFallback: false
+                    )
+                    return
+                }
+            } else {
+                handle.cancelImmediately()
+                handleSessionFailure(
+                    generation: generation,
+                    targetMode: targetMode,
+                    message: error.localizedDescription.isEmpty ? "Could not start microphone capture" : error.localizedDescription,
+                    triggerFallback: false
+                )
+                return
+            }
         }
 
         ensureWatchdogRunning()
@@ -1229,33 +1304,74 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 if _continuousMode {
                     let ttsGuarded = _isTTSPlaybackActive || now < _ttsAcousticTailUntil
                     if ttsGuarded {
-                        let decision = VoiceBargeInFilter.evaluate(
-                            candidateText: combined,
-                            ttsSpokenWords: _ttsRecentWords,
-                            usingBuiltInSpeaker: Self.isDefaultOutputBuiltInSpeaker()
-                        )
-                        switch decision {
-                        case .dropEcho:
-                            // Confirmed echo: consume cleanly so speaker leakage never contaminates captions or the next prompt
-                            _consumedCommittedCount = _rawCommitted.count
-                            _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
-                            _hasUnconfirmedEchoCandidate = false
-                            _lastDisplayFinal = ""
-                            _lastDisplayVolatile = ""
-                            return .none
-                        case .uncertain:
-                            // Single non-echo word on built-in speakers: keep accumulating without consuming so progressive ASR
-                            // can deliver the second word and confirm genuine barge-in, while blocking auto-commit!
-                            _hasUnconfirmedEchoCandidate = true
-                            return .none
-                        case .allowBargeIn:
-                            // Real user barge-in detected over TTS! Drop TTS echo gate immediately so the full sentence flows cleanly.
-                            _isTTSPlaybackActive = false
-                            _ttsAcousticTailUntil = 0
-                            _hasUnconfirmedEchoCandidate = false
-                            if !_bargeInFiredForUtterance {
-                                _bargeInFiredForUtterance = true
-                                shouldBargeIn = true
+                        if _isHardwareAECActive {
+                            // Hardware VoiceProcessingIO AEC already subtracted Ari's speaker playback in CoreAudio!
+                            // Only guard against brief non-interruptive backchannels ("mhm", "yeah") or extreme speaker overdrive.
+                            if !_bargeInFiredForUtterance && VoiceTurnEndpointer.isBackchannelOnly(combined) {
+                                _hasUnconfirmedEchoCandidate = true
+                                return .none
+                            }
+                            let candWords = VoiceBargeInFilter.words(in: combined, minLength: 3)
+                            let overdriveEcho: Bool = {
+                                guard candWords.count >= 3, !_ttsRecentWords.isEmpty else { return false }
+                                let hits = candWords.filter { _ttsRecentWords.contains($0) }.count
+                                return Double(hits) / Double(candWords.count) >= 0.80
+                            }()
+                            if overdriveEcho {
+                                _consumedCommittedCount = _rawCommitted.count
+                                _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                                _hasUnconfirmedEchoCandidate = false
+                                _lastDisplayFinal = ""
+                                _lastDisplayVolatile = ""
+                                return .none
+                            }
+                            if combined.count >= 2 && combined.rangeOfCharacter(from: .alphanumerics) != nil {
+                                _isTTSPlaybackActive = false
+                                _ttsAcousticTailUntil = 0
+                                _hasUnconfirmedEchoCandidate = false
+                                _aecOnsetFrames = 0
+                                _aecSoftDuckActive = false
+                                _aecQuietSince = 0
+                                if !_bargeInFiredForUtterance {
+                                    _bargeInFiredForUtterance = true
+                                    shouldBargeIn = true
+                                }
+                            } else {
+                                return .none
+                            }
+                        } else {
+                            if !_bargeInFiredForUtterance && VoiceTurnEndpointer.isBackchannelOnly(combined) {
+                                _hasUnconfirmedEchoCandidate = true
+                                return .none
+                            }
+                            let decision = VoiceBargeInFilter.evaluate(
+                                candidateText: combined,
+                                ttsSpokenWords: _ttsRecentWords,
+                                usingBuiltInSpeaker: Self.isDefaultOutputBuiltInSpeaker()
+                            )
+                            switch decision {
+                            case .dropEcho:
+                                // Confirmed echo: consume cleanly so speaker leakage never contaminates captions or the next prompt
+                                _consumedCommittedCount = _rawCommitted.count
+                                _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                                _hasUnconfirmedEchoCandidate = false
+                                _lastDisplayFinal = ""
+                                _lastDisplayVolatile = ""
+                                return .none
+                            case .uncertain:
+                                // Single non-echo word on built-in speakers: keep accumulating without consuming so progressive ASR
+                                // can deliver the second word and confirm genuine barge-in, while blocking auto-commit!
+                                _hasUnconfirmedEchoCandidate = true
+                                return .none
+                            case .allowBargeIn:
+                                // Real user barge-in detected over TTS! Drop TTS echo gate immediately so the full sentence flows cleanly.
+                                _isTTSPlaybackActive = false
+                                _ttsAcousticTailUntil = 0
+                                _hasUnconfirmedEchoCandidate = false
+                                if !_bargeInFiredForUtterance {
+                                    _bargeInFiredForUtterance = true
+                                    shouldBargeIn = true
+                                }
                             }
                         }
                     } else {
@@ -1459,7 +1575,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         if uttAge >= Self.maxStreamingDurationSeconds {
                             return .softCommitContinuous
                         }
-                        if !_speechDetected && (now - _lastVoiceActivityTime) >= Self.continuousSilenceAutoCommitSeconds {
+                        let combinedPrompt = Self.joinTranscript(projected.finalText, projected.volatileText)
+                        let adaptiveSilence = VoiceTurnEndpointer.recommendedSilenceTimeout(for: combinedPrompt)
+                        if !_speechDetected && (now - _lastVoiceActivityTime) >= adaptiveSilence {
                             return .softCommitContinuous
                         }
                     } else if _sessionStartTime > 0,
@@ -1526,7 +1644,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     generation: gen,
                     targetMode: .streaming,
                     vocabulary: vocab,
-                    preferBuiltInMicForBluetooth: true
+                    preferBuiltInMicForBluetooth: true,
+                    enableHardwareAEC: true
                 )
             }
         case .recycleStandby(let gen, _, let vocab):
@@ -1566,8 +1685,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     }
 
     private func prepareAudioEngine(
-        preferBuiltInMicForBluetooth: Bool
-    ) async throws -> (engine: AVAudioEngine, hardwareFormat: AVAudioFormat) {
+        preferBuiltInMicForBluetooth: Bool,
+        enableHardwareAEC: Bool = false
+    ) async throws -> (engine: AVAudioEngine, hardwareFormat: AVAudioFormat, sharedNodes: SharedAECPlaybackNodes?) {
         try await withCheckedThrowingContinuation { cont in
             audioQueue.async { [weak self] in
                 guard let self else {
@@ -1576,11 +1696,12 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 }
                 self.tearDownEngineOnAudioQueue()
 
-                let engine = AVAudioEngine()
-                let inputNode = engine.inputNode
+                var engine = AVAudioEngine()
+                var inputNode = engine.inputNode
                 var usedBuiltInOverride = false
+                var sharedNodes: SharedAECPlaybackNodes? = nil
 
-                // AirPods / Bluetooth Hi-Fi protection in always-on standby wake mode:
+                // AirPods / Bluetooth Hi-Fi protection:
                 // Prefer MacBook built-in microphone so Bluetooth headphones stay in stereo AAC instead of HFP!
                 if preferBuiltInMicForBluetooth,
                    let defaultIn = Self.defaultAudioDevice(selector: kAudioHardwarePropertyDefaultInputDevice),
@@ -1602,6 +1723,48 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     }
                 }
 
+                // Hardware Acoustic Echo Cancellation (Apple VoiceProcessingIO):
+                // Enabled ONLY in full-duplex continuous Voice Mode on built-in / same-device speakers
+                // (never on Bluetooth headphones, preserving AirPods A2DP Hi-Fi!).
+                if enableHardwareAEC && !usedBuiltInOverride && Self.canUseHardwareVoiceProcessingAEC() {
+                    if let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1) {
+                        let playerNode = AVAudioPlayerNode()
+                        let timePitchNode = AVAudioUnitTimePitch()
+                        timePitchNode.rate = 1.0
+                        timePitchNode.pitch = 0
+                        timePitchNode.bypass = true
+                        engine.attach(playerNode)
+                        engine.attach(timePitchNode)
+                        engine.connect(playerNode, to: timePitchNode, format: playbackFormat)
+                        engine.connect(timePitchNode, to: engine.mainMixerNode, format: playbackFormat)
+                        do {
+                            try inputNode.setVoiceProcessingEnabled(true)
+                            inputNode.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                                enableAdvancedDucking: false,
+                                duckingLevel: .min
+                            )
+                            let vpFormat = inputNode.outputFormat(forBus: 0)
+                            if vpFormat.sampleRate > 0 && vpFormat.channelCount > 0 {
+                                sharedNodes = SharedAECPlaybackNodes(
+                                    engine: engine,
+                                    playerNode: playerNode,
+                                    timePitchNode: timePitchNode,
+                                    sampleRate: 24_000
+                                )
+                            } else {
+                                engine.reset()
+                                engine = AVAudioEngine()
+                                inputNode = engine.inputNode
+                            }
+                        } catch {
+                            // Graceful fallback to plain AVAudioEngine if VoiceProcessingIO is rejected
+                            engine.reset()
+                            engine = AVAudioEngine()
+                            inputNode = engine.inputNode
+                        }
+                    }
+                }
+
                 let hardwareFormat = inputNode.outputFormat(forBus: 0)
                 guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
                     engine.reset()
@@ -1610,7 +1773,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 }
 
                 self._engineUsingBuiltInOverride = usedBuiltInOverride
-                cont.resume(returning: (engine, hardwareFormat))
+                cont.resume(returning: (engine, hardwareFormat, sharedNodes))
             }
         }
     }
@@ -1619,6 +1782,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private func startAudioCaptureTap(
         engine: AVAudioEngine,
         hardwareFormat: AVAudioFormat,
+        sharedNodes: SharedAECPlaybackNodes?,
         targetFormat: AVAudioFormat,
         continuation: AsyncStream<AnalyzerInput>.Continuation,
         generation: UInt64
@@ -1680,12 +1844,69 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         cont.resume(throwing: VoiceRecorderError.cancelled)
                         return
                     }
+                    self.withLock {
+                        self._sharedPlaybackNodes = sharedNodes
+                        self._isHardwareAECActive = (sharedNodes != nil)
+                    }
+                    self._engineConfigObserver = NotificationCenter.default.addObserver(
+                        forName: .AVAudioEngineConfigurationChange,
+                        object: engine,
+                        queue: nil
+                    ) { [weak self] _ in
+                        self?.handleAudioEngineConfigurationChange(expectedGeneration: generation)
+                    }
                     cont.resume(returning: ())
                 } catch {
                     self.tearDownEngineOnAudioQueue()
                     cont.resume(throwing: error)
                 }
             }
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func handleAudioEngineConfigurationChange(expectedGeneration: UInt64) {
+        // Coalesce rapid CoreAudio route changes (e.g. AirPods connect/disconnect flaps) onto a single
+        // 0.35s debounced recycle so we NEVER drop the final route notification and stall the mic!
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self._pendingConfigRecycleWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let recycle: (gen: UInt64, vocab: [String], pendingText: String)? = self.withLock {
+                    guard self._generation == expectedGeneration,
+                          self._mode == .streaming,
+                          self._continuousMode,
+                          !self._isCommitting,
+                          !self._isShuttingDown else { return nil }
+                    let projected = self.projectCurrentDisplayTranscriptLocked()
+                    var combined = Self.joinTranscript(projected.finalText, projected.volatileText)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if self._hasUnconfirmedEchoCandidate || combined.rangeOfCharacter(from: .alphanumerics) == nil {
+                        combined = ""
+                    }
+                    self._generation &+= 1
+                    self.resetTranscriptTrackingLocked()
+                    self._bargeInFiredForUtterance = false
+                    self._utteranceStartTime = 0
+                    return (self._generation, self._continuousVocabulary, combined)
+                }
+                guard let recycle else { return }
+                self.emitLiveTranscript("", "")
+                if !recycle.pendingText.isEmpty {
+                    let isCancel = WakePhraseMatcher.isCancelPhrase(recycle.pendingText)
+                    self.emitCommitTranscript(recycle.pendingText, autoSendEligible: !isCancel)
+                }
+                self.launchSession(
+                    generation: recycle.gen,
+                    targetMode: .streaming,
+                    vocabulary: recycle.vocab,
+                    preferBuiltInMicForBluetooth: true,
+                    enableHardwareAEC: true
+                )
+            }
+            self._pendingConfigRecycleWork = work
+            self.audioQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
     }
 
@@ -1701,9 +1922,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         guard buffer.frameLength > 0 else { return }
 
         // 1. Compute perceptual RMS amplitude for the Liquid Glass Pearl Orb (~47-60 Hz)
+        //    and drive <80ms clean-AEC acoustic soft-ducking with false-interrupt recovery!
         let rawLevel = Self.normalizedRMSLevel(buffer: buffer)
         let now = CFAbsoluteTimeGetCurrent()
         var emitLevel: Float? = nil
+        var softDuckEvent: Bool? = nil
         var active = false
 
         lock.lock()
@@ -1716,11 +1939,45 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     _lastMeterTime = now
                     emitLevel = _smoothedLevel
                 }
+
+                // When Hardware AEC is stripping Ari's speakers in CoreAudio, raw mic energy above 0.14
+                // for ~65ms (3 buffers) is genuine human acoustic onset -> immediately soft-duck Ari to 18%!
+                // If no real speech confirms within 480ms of quiet (cough / desk bump / "mhm"), smoothly swell back to 100%!
+                if _continuousMode && _isHardwareAECActive && _isTTSPlaybackActive && !_bargeInFiredForUtterance {
+                    if rawLevel >= 0.14 {
+                        _aecOnsetFrames += 1
+                        _aecQuietSince = 0
+                        if !_aecSoftDuckActive && _aecOnsetFrames >= 3 {
+                            _aecSoftDuckActive = true
+                            softDuckEvent = true
+                        }
+                    } else if rawLevel < 0.08 {
+                        _aecOnsetFrames = 0
+                        if _aecSoftDuckActive {
+                            if _aecQuietSince == 0 {
+                                _aecQuietSince = now
+                            } else if (now - _aecQuietSince) >= 0.48 {
+                                _aecSoftDuckActive = false
+                                _aecQuietSince = 0
+                                softDuckEvent = false
+                            }
+                        }
+                    }
+                } else if _aecSoftDuckActive {
+                    _aecSoftDuckActive = false
+                    _aecOnsetFrames = 0
+                    _aecQuietSince = 0
+                    softDuckEvent = false
+                }
             }
         }
         lock.unlock()
 
         guard active else { return }
+        if let duck = softDuckEvent {
+            let cb = withLock { _onAcousticSoftDuckChanged }
+            DispatchQueue.main.async { cb?(duck) }
+        }
         if let level = emitLevel {
             emitAudioLevel(level)
         }
@@ -1799,6 +2056,20 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     }
 
     private func tearDownEngineOnAudioQueue() {
+        _pendingConfigRecycleWork?.cancel()
+        _pendingConfigRecycleWork = nil
+        if let obs = _engineConfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+            _engineConfigObserver = nil
+        }
+        let teardownCb: (() -> Void)? = withLock {
+            let hadShared = (_sharedPlaybackNodes != nil)
+            _sharedPlaybackNodes = nil
+            _isHardwareAECActive = false
+            return hadShared ? _onSharedAudioEngineWillTeardown : nil
+        }
+        teardownCb?()
+
         guard let engine = _engine else { return }
         if _tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
@@ -2123,6 +2394,29 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             return true
         }
         return transportType(for: outID) == kAudioDeviceTransportTypeBuiltIn
+    }
+
+    private static func isDefaultOutputBluetooth() -> Bool {
+        guard let outID = defaultAudioDevice(selector: kAudioHardwarePropertyDefaultOutputDevice),
+              let transport = transportType(for: outID) else {
+            return false
+        }
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    /// True when default input & output share the same physical device or built-in Mac audio context
+    /// (and output is NOT Bluetooth), allowing macOS `VoiceProcessingIO` hardware AEC without
+    /// split-device aggregate failures or AirPods HFP audio degradation.
+    private static func canUseHardwareVoiceProcessingAEC() -> Bool {
+        guard !isDefaultOutputBluetooth() else { return false }
+        guard let inID = defaultAudioDevice(selector: kAudioHardwarePropertyDefaultInputDevice),
+              let outID = defaultAudioDevice(selector: kAudioHardwarePropertyDefaultOutputDevice) else {
+            return false
+        }
+        if inID == outID { return true }
+        let inBuiltIn = transportType(for: inID) == kAudioDeviceTransportTypeBuiltIn
+        let outBuiltIn = transportType(for: outID) == kAudioDeviceTransportTypeBuiltIn
+        return inBuiltIn && outBuiltIn
     }
 
     private static func deviceHasInputChannels(_ deviceID: AudioDeviceID) -> Bool {

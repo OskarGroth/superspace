@@ -805,32 +805,73 @@ public enum SkyOverlayView {
                 glassStrength: 1.0
             )
 
-            // Living Glass Canvas Sky Orb (Mode 2): smoothly SDF-morphs across cognitive states,
-            // scaling from 20pt inside the expanded Sky Capsule to 34pt inside the tucked 44pt floating medallion!
+            // Living Glass Canvas Sky Orb (Mode 2): ONE unified 3D sphere smoothly flying between:
+            // - 20pt seated inside the expanded Sky Capsule
+            // - 34pt inside the tucked 44pt floating desktop medallion
+            // - 116pt centered Empty-Stage Hero Companion (zero duplicate orbs during flight!)
+            // Uses a C1-continuous envelope during fullscreen & ambient transitions so flight never snaps,
+            // and yields ownership cleanly to VoiceModeView during Voice Mode entrance.
             let orbTuckT = ambientBlend * (1.0 - smoothstep(0.0, 0.75, ambientPillExpand))
-            let orbSize = mixFloat(20, 34, orbTuckT)
-            let orbX = cx + mixFloat(12, max(5, (cw - orbSize) * 0.5), orbTuckT)
-            let orbY = cy + mixFloat(ch - 32, (ch - orbSize) * 0.5, orbTuckT)
+            let baseCapsuleOrbSize = mixFloat(20, 34, orbTuckT)
+            let baseCapsuleOrbX = cx + mixFloat(12, max(5, (cw - baseCapsuleOrbSize) * 0.5), orbTuckT)
+            let baseCapsuleOrbY = cy + mixFloat(ch - 32, (ch - baseCapsuleOrbSize) * 0.5, orbTuckT)
+
+            let voiceT = Float(clamp01(state.voiceModeSpring.position))
+            // Strictly mutually exclusive Voice Mode handoff at `voiceT == 0.25`:
+            // SkyOverlay renders ONLY while `voiceT < 0.25`; VoiceModeView renders its orb ONLY when `voiceT >= 0.25`.
+            let voiceHandoffAlpha = (voiceT < 0.25) ? (1.0 - smoothstep(0.0, 0.25, voiceT)) : 0.0
+            let hasApprovalCard = !state.pendingRequests.isEmpty || state.livePendingCount > 0
+            let heroEnvelope: Float = (state.heroOrbAnchorRectPt.width > 1 && !hasApprovalCard)
+                ? (1.0 - smoothstep(0.0, 0.35, ambientBlend)) * (1.0 - smoothstep(0.0, 0.35, expClamped)) * voiceHandoffAlpha
+                : 0.0
+            let flightT: Float = Float(clamp01(state.heroOrbFlightSpring.position)) * heroEnvelope
+            let heroRect = state.heroOrbAnchorRectPt
+            let arcLift: Float = -sin(flightT * Float.pi) * 14.0
+
+            let rawOrbSize = mixFloat(baseCapsuleOrbSize, Float(heroRect.width), flightT)
+            let recoilScale = max(0.86, min(1.12, 1.0 + Float(state.orbTapRecoilSpring.position) * 0.095))
+            let orbSize = rawOrbSize * recoilScale
+            let rawCenterX = mixFloat(baseCapsuleOrbX + baseCapsuleOrbSize * 0.5, Float(heroRect.midX), flightT)
+            let rawCenterY = mixFloat(baseCapsuleOrbY + baseCapsuleOrbSize * 0.5, Float(heroRect.midY), flightT) + arcLift
+            let orbX = rawCenterX - orbSize * 0.5
+            let orbY = rawCenterY - orbSize * 0.5
             let orbRect = CGRect(x: CGFloat(orbX), y: CGFloat(orbY), width: CGFloat(orbSize), height: CGFloat(orbSize))
-            if !state.heroCompanionVisible {
+
+            // Single owner of gaze center & hit-testing: yield immediately once Voice Mode begins entering
+            let ownsOrb = !state.voiceModeActive && voiceT < 0.25
+            if ownsOrb {
                 state.lastSkyOrbCenterPt = CGPoint(x: orbRect.midX, y: orbRect.midY)
             }
-            let effectiveOrbLevel: Float = state.voiceRecording
-                ? state.voiceAudioLevel
-                : (state.isSpeakingReply ? max(0.18, state.speakingAudioLevel) : (state.agentPresenceProgress ?? 0))
-            ctx.addLivingOrb(
-                x: Float(orbRect.minX), y: Float(orbRect.minY), size: orbSize,
-                time: Float(state.elapsedTime),
-                params: state.skyOrbAnimator.params(audioLevel: effectiveOrbLevel),
-                opacity: 1.0
-            )
-            if ambientBlend > 0.5 {
-                let summonHitRect = (ambientPillExpand < 0.4)
-                    ? capsuleRect.insetBy(dx: -4, dy: -4)
-                    : orbRect.insetBy(dx: -6, dy: -6)
-                ctx.hitRegions.append(HitRegion(rectPt: summonHitRect, action: .toggleSpaceSummon))
-            } else if expClamped > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
+
+            if voiceHandoffAlpha > 0.001 {
+                if flightT > 0.04 {
+                    let heroShadowAlpha = mixFloat(0.18, 0.14, light) * flightT * workspaceAlpha * voiceHandoffAlpha
+                    ctx.addShadowRect(
+                        x: orbX + orbSize * 0.08, y: orbY + orbSize * 0.14,
+                        w: orbSize * 0.84, h: orbSize * 0.84,
+                        radius: orbSize * 0.42, spread: 24, opacity: heroShadowAlpha
+                    )
+                }
+
+                ctx.addLivingOrb(
+                    x: orbX, y: orbY, size: orbSize,
+                    time: Float(state.elapsedTime),
+                    params: state.skyOrbAnimator.params(audioLevel: state.effectiveAudioLevelForDisplayedOrb()),
+                    opacity: voiceHandoffAlpha
+                )
+            }
+            if ownsOrb {
+                if ambientBlend > 0.5 {
+                    let summonHitRect = (ambientPillExpand < 0.4)
+                        ? capsuleRect.insetBy(dx: -4, dy: -4)
+                        : orbRect.insetBy(dx: -6, dy: -6)
+                    ctx.hitRegions.append(HitRegion(rectPt: summonHitRect, action: .toggleSpaceSummon))
+                } else if expClamped > 0.5 {
+                    ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
+                } else if !hasApprovalCard {
+                    let pokePad: CGFloat = (flightT > 0.4) ? 6 : 4
+                    ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -pokePad, dy: -pokePad), action: .tapCompanionOrb))
+                }
             }
 
             let pillContentReveal = (ambientBlend > 0.05) ? smoothstep(0.32, 0.88, ambientPillExpand) : 1.0

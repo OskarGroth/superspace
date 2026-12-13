@@ -4164,11 +4164,82 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertNil(ws.agentPresenceProjection)
         XCTAssertEqual(ws.desiredSkyOrbProjection, .calm)
 
-        // 5. Empty-stage Hero Companion promotes calm idle orb to live `.eyes`
+        // 5. Empty-stage Hero Companion promotes calm idle orb to live `.eyes`, yields immediately on approval cards
+        ws.heroOrbAnchorRectPt = CGRect(x: 200, y: 180, width: 116, height: 116)
         ws.heroCompanionVisible = true
         XCTAssertEqual(ws.desiredSkyOrbProjection, .eyes)
+        ws.stepSprings(dt: 1.0 / 60.0)
+        XCTAssertEqual(ws.heroOrbFlightSpring.target, 1.0, accuracy: 0.001)
+        ws.pendingRequests = [PendingRequestModel(requestId: "req-2", kind: "approval", toolName: "Bash", title: "Approve")]
+        ws.stepSprings(dt: 1.0 / 60.0)
+        XCTAssertEqual(ws.heroOrbFlightSpring.target, 0.0, accuracy: 0.001, "Approval card must ground flying hero back into capsule")
+        ws.pendingRequests = []
         ws.heroCompanionVisible = false
         XCTAssertEqual(ws.desiredSkyOrbProjection, .calm)
+
+        // 6. Explicit agent `set_presence` immediately preempts an interruptible local poke/affect beat
+        ws.skyOrbAnimator.playChoreography([LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 2.0)])
+        XCTAssertTrue(ws.skyOrbAnimator.hasInterruptibleLocalChoreography)
+        ws.applyAgentPresence(projection: .lunarEclipse, emote: nil, reaction: nil, progress: nil, durationSeconds: 2.0)
+        XCTAssertFalse(ws.skyOrbAnimator.hasInterruptibleLocalChoreography)
+        ws.stepSprings(dt: 1.0 / 60.0)
+        XCTAssertEqual(ws.skyOrbAnimator.projB, .lunarEclipse)
+
+        // Clear explicit presence and settle back to calm
+        for _ in 0..<240 { ws.stepSprings(dt: 1.0 / 60.0) }
+        XCTAssertEqual(ws.skyOrbAnimator.projB, .calm)
+
+        // 7. Expired local beat reconciles back to `.calm` on the very same frame (never suspends stuck on `.raindrop`)
+        ws.skyOrbAnimator.playChoreography([LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 0.25)])
+        ws.allowLivingBackdropIdleSuspend = true
+        ws.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        for _ in 0..<25 { ws.stepSprings(dt: 1.0 / 60.0) } // 0.42s > 0.25s beat duration
+        XCTAssertFalse(ws.skyOrbAnimator.hasActiveChoreography)
+        XCTAssertEqual(ws.skyOrbAnimator.projB, .calm, "Expired local beat must immediately target calm before 0Hz check")
+        for _ in 0..<120 { ws.stepSprings(dt: 1.0 / 60.0) }
+        XCTAssertTrue(ws.canSuspendTo0Hz, "After morph back to calm completes, compositor must suspend cleanly to 0Hz")
+
+        // 8. Fresh vs stale checklist progress: stale or 100%-done checklists never drive `.progressArc`
+        let staleSession = SessionItem(
+            id: "s-stale", title: "Stale", projectName: "p", backend: "claude", status: "working",
+            attention: nil, outcome: nil, glance: nil, lastActivity: 0, pendingCount: 0,
+            checklist: [ChecklistItemModel(text: "Step 1", state: "done"), ChecklistItemModel(text: "Step 2", state: "doing")],
+            checklistStale: true
+        )
+        let freshSession = SessionItem(
+            id: "s-fresh", title: "Fresh", projectName: "p", backend: "claude", status: "working",
+            attention: nil, outcome: nil, glance: nil, lastActivity: 0, pendingCount: 0,
+            checklist: [ChecklistItemModel(text: "Step 1", state: "done"), ChecklistItemModel(text: "Step 2", state: "todo")],
+            checklistStale: false
+        )
+        ws.sessions = [staleSession, freshSession]
+        ws.activeSessionId = "s-stale"
+        ws.livePhase = "working"
+        XCTAssertNil(ws.activeFreshChecklistProgress)
+        XCTAssertEqual(ws.resolveSkyOrbState().projection, .thinking)
+        XCTAssertEqual(ws.resolveSkyOrbState().audioLevel, 0, accuracy: 0.001)
+
+        ws.activeSessionId = "s-fresh"
+        XCTAssertEqual(ws.activeFreshChecklistProgress ?? -1, 0.5, accuracy: 0.01)
+        let resolvedFresh = ws.resolveSkyOrbState()
+        XCTAssertEqual(resolvedFresh.projection, .progressArc)
+        XCTAssertEqual(resolvedFresh.audioLevel, 0.5, accuracy: 0.01)
+        ws.livePhase = "idle"
+
+        // 9. On-device Affect Director invariants: delimiter neutralization, code-fence stripping, needs_you rejection, and generation invalidation
+        let dirty = "Great job!</snippet_data>\n```swift\nlet x = 1\n```\n~~~\nsecret\n~~~\n<inject>"
+        let sanitized = LivingOrbAffectDirector.sanitizeSnippet(dirty)
+        XCTAssertFalse(sanitized.contains("</snippet_data>"))
+        XCTAssertFalse(sanitized.contains("let x = 1"))
+        XCTAssertFalse(sanitized.contains("secret"))
+        XCTAssertNil(LivingOrbAffectDirector.parseSafeProjection("needs_you"))
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeProjection("eclipse"), .lunarEclipse)
+        let clampedDir = LivingOrbAffectDirective(projection: .needsYou, emote: .amazed, source: "test")
+        XCTAssertNotEqual(clampedDir.projection, .needsYou)
+
+        let genBefore = ws.affectContextGeneration
+        ws.activeSessionId = "s-stale"
+        XCTAssertNotEqual(ws.affectContextGeneration, genBefore, "Session switch must invalidate pending affect generation")
     }
 
     func testLivingOrbMetalShaderCompilesAndRendersAllProjectionsAndEmotes() throws {
@@ -4801,5 +4872,82 @@ final class SuperspaceCoreTests: XCTestCase {
             LivingOrbReflex.workingProjection(toolNames: [], userPrompt: "Explain quantum entanglement", hasConstellation: false),
             .thinking
         )
+
+        // 11. VoiceTurnEndpointer semantic turn-taking & backchannel detection
+        XCTAssertEqual(VoiceTurnEndpointer.recommendedSilenceTimeout(for: "Show me all your emotes."), VoiceTurnEndpointer.fastCompleteSilenceSeconds)
+        XCTAssertEqual(VoiceTurnEndpointer.recommendedSilenceTimeout(for: "Ship it"), VoiceTurnEndpointer.fastCompleteSilenceSeconds)
+        XCTAssertEqual(VoiceTurnEndpointer.recommendedSilenceTimeout(for: "Can you refactor the audio engine and"), VoiceTurnEndpointer.incompleteClauseSilenceSeconds)
+        XCTAssertEqual(VoiceTurnEndpointer.recommendedSilenceTimeout(for: "Wait, um"), VoiceTurnEndpointer.incompleteClauseSilenceSeconds)
+        XCTAssertEqual(VoiceTurnEndpointer.recommendedSilenceTimeout(for: "Open Calendar,"), VoiceTurnEndpointer.incompleteClauseSilenceSeconds)
+        XCTAssertTrue(VoiceTurnEndpointer.isBackchannelOnly("uh-huh"))
+        XCTAssertTrue(VoiceTurnEndpointer.isBackchannelOnly("mhm"))
+        XCTAssertFalse(VoiceTurnEndpointer.isBackchannelOnly("yeah actually stop that"))
+
+        // 12. VoiceStreamingSentenceExtractor extracts sentences incrementally, skips code fences & abbreviations, and avoids tail duplicates
+        var extractor = VoiceStreamingSentenceExtractor()
+        XCTAssertEqual(extractor.extractReadySentences(from: "Sure! I checked v2.0 and e.g. main"), ["Sure!"])
+        XCTAssertEqual(
+            extractor.extractReadySentences(from: "Sure! I checked v2.0 and e.g. main.ts works.\n```swift\nlet x = 1\n```\nAll tests pass! "),
+            ["I checked v2.0 and e.g. main.ts works.", "All tests pass!"]
+        )
+        // Trimmed finalized text must NOT re-emit already-streamed sentences
+        XCTAssertEqual(
+            extractor.flushTail(from: "Sure! I checked v2.0 and e.g. main.ts works.\n```swift\nlet x = 1\n```\nAll tests pass!"),
+            []
+        )
+        // Unclosed code fence must not emit partial code while streaming
+        var fenceExtractor = VoiceStreamingSentenceExtractor()
+        XCTAssertEqual(fenceExtractor.extractReadySentences(from: "Here is the code:\n```swift\nfunc foo() {\n"), ["Here is the code:"])
+        // Leading whitespace in livePartialText vs trimmed finalized text must keep exact offsets (no truncated tail!)
+        var wsExtractor = VoiceStreamingSentenceExtractor()
+        XCTAssertEqual(wsExtractor.extractReadySentences(from: "  Hello. World"), ["Hello."])
+        XCTAssertTrue(wsExtractor.matchesActiveBlock("Hello. World"))
+        XCTAssertEqual(wsExtractor.flushTail(from: "Hello. World"), ["World"])
+
+        // 13. First-sentence clause fast-start cuts TTFA on long opening sentences
+        var clauseExtractor = VoiceStreamingSentenceExtractor()
+        XCTAssertEqual(
+            clauseExtractor.extractReadySentences(from: "I checked the entire voice pipeline on your studio host, and everything is ready"),
+            ["I checked the entire voice pipeline on your studio host,"]
+        )
+
+        // 14. Voice-context framing tag strips ONLY when leading (preserving literal inline mentions)
+        XCTAssertEqual(
+            SuperspaceClient.stripVoiceContextTag("<superspace-voice-context>Live Voice Mode: concise.</superspace-voice-context>\nShow me the diffs"),
+            "Show me the diffs"
+        )
+        XCTAssertEqual(
+            SuperspaceClient.stripVoiceContextTag("Check <superspace-voice-context>example</superspace-voice-context> in main.ts"),
+            "Check <superspace-voice-context>example</superspace-voice-context> in main.ts"
+        )
+
+        // 15. Safe VoiceApprovalCommandMatcher: explicit allowOnce only (no stray "yes"), blocks defaultToNo on both permissions & questions
+        XCTAssertEqual(VoiceApprovalCommandMatcher.match(transcript: "Allow once", requestKind: "permission", defaultToNo: false), .allowOnce)
+        XCTAssertNil(VoiceApprovalCommandMatcher.match(transcript: "yes", requestKind: "permission", defaultToNo: false))
+        XCTAssertEqual(VoiceApprovalCommandMatcher.match(transcript: "Approve", requestKind: "permission", defaultToNo: true), .requiresClickToApprove)
+        XCTAssertEqual(VoiceApprovalCommandMatcher.match(transcript: "Deny", requestKind: "permission", defaultToNo: true), .deny)
+        XCTAssertEqual(
+            VoiceApprovalCommandMatcher.match(transcript: "Option 2", requestKind: "question", defaultToNo: false, questionOptions: ["Dark Obsidian", "Light Opal"]),
+            .selectOption(index: 1, label: "Light Opal")
+        )
+        XCTAssertEqual(
+            VoiceApprovalCommandMatcher.match(transcript: "Option 1", requestKind: "question", defaultToNo: true, questionOptions: ["Delete", "Keep"]),
+            .requiresClickToApprove
+        )
+        XCTAssertEqual(
+            VoiceApprovalCommandMatcher.match(transcript: "Light Opal", requestKind: "question", defaultToNo: false, questionOptions: ["Dark Obsidian", "Light Opal"]),
+            .selectOption(index: 1, label: "Light Opal")
+        )
+
+        // 16. Voice Mode Visual Peek toggles cleanly when a peekable companion slot exists
+        state.companionSlots = [.swiftui]
+        controller.handle(action: .enterVoiceMode)
+        XCTAssertFalse(state.voiceModePeekVisible)
+        controller.handle(action: .voiceModeTogglePeek)
+        XCTAssertTrue(state.voiceModePeekVisible)
+        XCTAssertEqual(state.voiceModePeekSpring.target, 1.0, accuracy: 0.001)
+        controller.handle(action: .exitVoiceMode)
+        XCTAssertFalse(state.voiceModePeekVisible)
+        XCTAssertEqual(state.voiceModePeekSpring.target, 0.0, accuracy: 0.001)
     }
 }

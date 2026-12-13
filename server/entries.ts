@@ -31,7 +31,10 @@ function tag(text: string, name: string): string | undefined {
 }
 
 function stripReminders(text: string): string {
-  return text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  return text
+    .replace(/^<superspace-voice-context>[\s\S]*?<\/superspace-voice-context>\s*/, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+    .trim();
 }
 
 /** User text: Oskar's, or messages and notices from other Superspace sessions (each its own entry). */

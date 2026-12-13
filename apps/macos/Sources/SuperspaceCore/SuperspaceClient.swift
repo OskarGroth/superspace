@@ -107,6 +107,8 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         case preSendServerEntryIds
         case postConfirmed
         case voicePrompt
+        case voiceMode
+        case interruptedAfterSpoken
     }
 
     public var id: String { clientId }
@@ -119,6 +121,8 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
     public var preSendServerEntryIds: Set<String>
     public var postConfirmed: Bool
     public let voicePrompt: Bool
+    public let voiceMode: Bool
+    public let interruptedAfterSpoken: String?
 
     public init(
         clientId: String,
@@ -129,7 +133,9 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         createdAt: Date = Date(),
         preSendServerEntryIds: Set<String> = [],
         postConfirmed: Bool = false,
-        voicePrompt: Bool = false
+        voicePrompt: Bool = false,
+        voiceMode: Bool = false,
+        interruptedAfterSpoken: String? = nil
     ) {
         self.clientId = clientId
         self.sessionId = sessionId
@@ -140,6 +146,8 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         self.preSendServerEntryIds = preSendServerEntryIds
         self.postConfirmed = postConfirmed
         self.voicePrompt = voicePrompt
+        self.voiceMode = voiceMode
+        self.interruptedAfterSpoken = interruptedAfterSpoken
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,6 +162,8 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         self.preSendServerEntryIds = try c.decodeIfPresent(Set<String>.self, forKey: .preSendServerEntryIds) ?? []
         self.postConfirmed = try c.decodeIfPresent(Bool.self, forKey: .postConfirmed) ?? false
         self.voicePrompt = try c.decodeIfPresent(Bool.self, forKey: .voicePrompt) ?? false
+        self.voiceMode = try c.decodeIfPresent(Bool.self, forKey: .voiceMode) ?? false
+        self.interruptedAfterSpoken = try c.decodeIfPresent(String.self, forKey: .interruptedAfterSpoken)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -167,6 +177,12 @@ public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
         try c.encode(preSendServerEntryIds, forKey: .preSendServerEntryIds)
         try c.encode(postConfirmed, forKey: .postConfirmed)
         try c.encode(voicePrompt, forKey: .voicePrompt)
+        if voiceMode {
+            try c.encode(voiceMode, forKey: .voiceMode)
+        }
+        if let interruptedAfterSpoken, !interruptedAfterSpoken.isEmpty {
+            try c.encode(interruptedAfterSpoken, forKey: .interruptedAfterSpoken)
+        }
     }
 
     public var optimisticDisplayText: String {
@@ -321,6 +337,7 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Optional hook called on the main queue when a session's `live` SSE state updates (`isBaseline == true` on initial connect/reconnect).
     public var onLiveStateUpdated: ((_ sessionId: String, _ isBaseline: Bool) -> Void)?
+    public var onAssistantEntriesAppended: ((_ sessionId: String, _ newAssistantEntries: [ChatEntry]) -> Void)?
 
     /// Stable client device ID advertised via `X-Superspace-Device-Id` on prompts and heartbeats.
     public var clientDeviceId: String? {
@@ -1134,6 +1151,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         text: String,
         attachments: [PendingAttachment] = [],
         voicePrompt: Bool = false,
+        voiceMode: Bool = false,
+        interruptedAfterSpoken: String? = nil,
         clearComposer: Bool = true,
         targetSessionId explicitSessionId: String? = nil
     ) -> Bool {
@@ -1255,7 +1274,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             createdAt: Date(),
             preSendServerEntryIds: preSendIds,
             postConfirmed: false,
-            voicePrompt: voicePrompt
+            voicePrompt: voicePrompt,
+            voiceMode: voiceMode,
+            interruptedAfterSpoken: interruptedAfterSpoken
         )
         outboxBySession[sid, default: []].append(outboxMessage)
         shouldPersistToDisk = !_allowDemoFallback
@@ -1298,6 +1319,10 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
                 if s.livePhase != "working" {
                     s.livePhase = "starting"
+                    s.pendingTurnFinishAffectSessionId = nil
+                    s.pendingTurnFinishAffectDeadline = 0
+                    s.invalidatePendingAffect()
+                    s.recordAssistantTurnBoundary()
                     if s.liveTurnStartedAt == nil {
                         s.liveTurnStartedAt = Date().timeIntervalSince1970 * 1000.0
                     }
@@ -1410,6 +1435,13 @@ public final class SuperspaceClient: @unchecked Sendable {
         ]
         if message.voicePrompt {
             body["voicePrompt"] = true
+        }
+        if message.voiceMode {
+            body["voiceMode"] = true
+        }
+        if let excerpt = message.interruptedAfterSpoken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !excerpt.isEmpty {
+            body["interruptedAfterSpoken"] = String(excerpt.prefix(180))
         }
         if !message.attachments.isEmpty {
             body["attachments"] = message.attachments.map { $0.apiPayload }
@@ -4523,6 +4555,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             let st = (item["state"] as? String) ?? "todo"
             return ChecklistItemModel(text: text, state: st)
         }
+        let checklistStale = (dict["checklistMeta"] as? [String: Any])?["stale"] as? Bool ?? false
         let parent = (dict["parent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let handoffFrom = (dict["handoffFrom"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reviewOf = (dict["reviewOf"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4534,6 +4567,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             id: id, title: title, projectName: projectName, cwd: cwd, backend: backend,
             status: status, attention: attention, outcome: outcome, glance: glance,
             lastActivity: lastActivity, pendingCount: pendingCount, checklist: checklist,
+            checklistStale: checklistStale,
             parent: (parent?.isEmpty == false) ? parent : nil,
             handoffFrom: (handoffFrom?.isEmpty == false) ? handoffFrom : nil,
             reviewOf: (reviewOf?.isEmpty == false) ? reviewOf : nil,
@@ -4793,8 +4827,46 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.pendingRequests = pendingModels
                 s.livePendingCount = pendingModels.count
                 s.activeToolNames = tools
-                if wasWorking && phase != "working" && pendingModels.isEmpty {
-                    s.triggerSkyOrbReaction((s.liveError != nil) ? .turnError : .turnSuccess)
+                if phase == "working" || phase == "starting" || !pendingModels.isEmpty {
+                    let enteredActiveTurn = !wasWorking && (phase == "working" || phase == "starting")
+                    s.pendingTurnFinishAffectSessionId = nil
+                    s.pendingTurnFinishAffectDeadline = 0
+                    if enteredActiveTurn {
+                        s.recordAssistantTurnBoundary()
+                    }
+                    if enteredActiveTurn || !pendingModels.isEmpty {
+                        s.invalidatePendingAffect()
+                    }
+                } else if wasWorking && phase != "working" && phase != "starting" && pendingModels.isEmpty && !isBaseline {
+                    if s.liveError != nil {
+                        s.pendingTurnFinishAffectSessionId = nil
+                        s.pendingTurnFinishAffectDeadline = 0
+                        s.triggerSkyOrbReaction(.turnError)
+                    } else {
+                        // Only classify an assistant entry that strictly arrived AFTER this turn started
+                        // (not present in the pre-turn/reconnect baseline and not already evaluated).
+                        let lastUserIdx = s.entries.lastIndex(where: { $0.kind == "user" }) ?? -1
+                        let lastAsstIdx = s.entries.lastIndex(where: { $0.kind == "assistant" }) ?? -1
+                        if lastAsstIdx > lastUserIdx,
+                           lastAsstIdx >= 0, lastAsstIdx < s.entries.count {
+                            let entry = s.entries[lastAsstIdx]
+                            if !s.turnBaselineAssistantIds.contains(entry.id),
+                               entry.id != s.lastEvaluatedAssistantEntryId,
+                               !entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                s.lastEvaluatedAssistantEntryId = entry.id
+                                s.turnBaselineAssistantIds.insert(entry.id)
+                                s.pendingTurnFinishAffectSessionId = nil
+                                s.pendingTurnFinishAffectDeadline = 0
+                                s.evaluateAffect(text: entry.text, trigger: .assistantTurnFinished)
+                            } else {
+                                s.pendingTurnFinishAffectSessionId = sessionId
+                                s.pendingTurnFinishAffectDeadline = s.elapsedTime + 2.5
+                            }
+                        } else {
+                            s.pendingTurnFinishAffectSessionId = sessionId
+                            s.pendingTurnFinishAffectDeadline = s.elapsedTime + 2.5
+                        }
+                    }
                 }
                 if let pm = permissionMode, !pm.isEmpty {
                     s.activePermissionMode = pm
@@ -4968,6 +5040,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             nextEntries.append(contentsOf: remainingOutbox.map { $0.toChatEntry() })
         }
         s.entries = nextEntries
+        // Mark every assistant entry in the initial/reconnect snapshot as historical so a subsequent turn
+        // finishing before its own transcript arrives can never classify an older reply.
+        s.recordAssistantTurnBoundary()
         s.toolOutputsById = toolOutputs
         s.toolInputsById = toolInputs
         s.toolDiffHunksById = toolDiffHunks
@@ -5060,6 +5135,26 @@ public final class SuperspaceClient: @unchecked Sendable {
             if !fresh.isEmpty, let vis = inlineVis {
                 s.inlineVisualHTML = vis
                 s.onWebContentChanged?()
+            }
+            let freshAssistants = fresh.filter { $0.kind == "assistant" }
+            if !freshAssistants.isEmpty {
+                self.onAssistantEntriesAppended?(sessionId, freshAssistants)
+                if s.pendingTurnFinishAffectSessionId == sessionId,
+                   s.elapsedTime <= s.pendingTurnFinishAffectDeadline,
+                   s.livePhase != "working",
+                   s.livePhase != "starting",
+                   s.pendingRequests.isEmpty,
+                   s.liveError == nil,
+                   let latestFresh = freshAssistants.last,
+                   !s.turnBaselineAssistantIds.contains(latestFresh.id),
+                   latestFresh.id != s.lastEvaluatedAssistantEntryId,
+                   !latestFresh.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    s.pendingTurnFinishAffectSessionId = nil
+                    s.pendingTurnFinishAffectDeadline = 0
+                    s.lastEvaluatedAssistantEntryId = latestFresh.id
+                    s.turnBaselineAssistantIds.insert(latestFresh.id)
+                    s.evaluateAffect(text: latestFresh.text, trigger: .assistantTurnFinished)
+                }
             }
             changed = true
         }
@@ -5362,7 +5457,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         let ts = dict["ts"] as? String
         switch kind {
         case "user":
-            let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawText = (dict["text"] as? String ?? "")
+            let text = Self.stripVoiceContextTag(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
             let imageKeys = (dict["imageKeys"] as? [String] ?? []).filter { !$0.isEmpty }
             let command = (dict["command"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let files = (dict["files"] as? [String] ?? []).filter { !$0.isEmpty }
@@ -5577,6 +5673,18 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
         }
         return (title, htmlBody)
+    }
+
+    /// Strips ONLY a leading `<superspace-voice-context>...</superspace-voice-context>` tag injected at
+    /// position 0 on Voice Mode turns (preserving literal inline mentions in ordinary typed messages!).
+    public static func stripVoiceContextTag(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("<superspace-voice-context>"),
+              let end = trimmed.range(of: "</superspace-voice-context>") else {
+            return raw
+        }
+        let remainder = String(trimmed[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return remainder.isEmpty ? raw : remainder
     }
 
     /// Byte-level SSE parser preserving empty-line event delimiters (`URLSession.AsyncBytes.lines` drops blank lines!).

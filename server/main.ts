@@ -74,6 +74,29 @@ const DEV = process.argv.includes('--dev');
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
 
+/**
+ * Prepends lightweight voice-native conversational framing (and optional interruption truncation
+ * excerpt, matching Realtime `conversation.item.truncate`) when a turn originates from dedicated
+ * Voice Mode. Clients strip `<superspace-voice-context>...</superspace-voice-context>` on display.
+ */
+function formatVoiceModeTurnText(
+  rawText: string,
+  voiceMode: boolean,
+  interruptedAfterSpoken?: unknown,
+): string {
+  if (!voiceMode || !rawText.trim()) return rawText;
+  const rawExcerpt = typeof interruptedAfterSpoken === 'string' ? interruptedAfterSpoken : '';
+  const cleanExcerpt = rawExcerpt
+    .replace(/[\r\n<>]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  const interruptNote = cleanExcerpt
+    ? ` The user interrupted your previous spoken reply right after: "${cleanExcerpt}" — continue naturally from what they actually heard.`
+    : '';
+  return `<superspace-voice-context>Live Voice Mode: reply naturally in concise, conversational spoken English (2-4 crisp sentences; avoid reading markdown bullets, tables, code blocks, or raw file paths aloud — put code, tables, or UI into artifacts/previews instead).${interruptNote}</superspace-voice-context>\n${rawText}`;
+}
+
 /** Running as the background service (tools/service.ts sets this). */
 const SERVICE = process.env.SUPERSPACE_SERVICE === '1';
 // As a service, the host keeps its own rotating log (tools/service.ts sets the path).
@@ -1806,14 +1829,20 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   }
   if (parts[1] === 'sessions' && parts.length === 2) {
     const cwd = String(body.cwd ?? '');
-    const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+    const rawPrompt = typeof body.prompt === 'string' ? body.prompt : '';
+    const prompt = formatVoiceModeTurnText(
+      rawPrompt,
+      body.voiceMode === true,
+      body.interruptedAfterSpoken,
+    );
     const attachments = attachmentsOf(body.attachments);
-    if (!prompt.trim() && !attachments.length) throw new DriveError(400, 'Write a first message');
+    if (!rawPrompt.trim() && !attachments.length) throw new DriveError(400, 'Write a first message');
     if (!(await knownFolders()).includes(cwd)) throw new DriveError(400, 'Pick a folder you already use with Claude Code');
     const backend = backendParamOf(body);
     const worktree = body.worktree === true;
     if (worktree && !inGitRepo(cwd)) throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
-    const id = await driver.start({ cwd, backend, prompt, attachments, by, settings: settingsOf(body), worktree, profile: backend && backend !== 'claude' ? undefined : profileOf(body), clientId: clientIdOf(body) });
+    const voiceTitle = body.voiceMode === true && rawPrompt.trim() ? rawPrompt.trim().replace(/\s+/g, ' ').slice(0, 120) : undefined;
+    const id = await driver.start({ cwd, backend, prompt, attachments, title: voiceTitle, by, settings: settingsOf(body), worktree, profile: backend && backend !== 'claude' ? undefined : profileOf(body), clientId: clientIdOf(body) });
     const reqDeviceId = Array.isArray(req.headers['x-superspace-device-id'])
       ? req.headers['x-superspace-device-id'][0]
       : req.headers['x-superspace-device-id'];
@@ -2476,7 +2505,12 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       voiceRequested: body.voicePrompt === true,
     });
     try {
-      await driver.send(id, String(body.text ?? ''), by, clientIdOf(body), attachmentsOf(body.attachments));
+      const turnText = formatVoiceModeTurnText(
+        String(body.text ?? ''),
+        body.voiceMode === true,
+        body.interruptedAfterSpoken,
+      );
+      await driver.send(id, turnText, by, clientIdOf(body), attachmentsOf(body.attachments));
     } catch (err) {
       rollbackBriefInput();
       throw err;

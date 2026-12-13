@@ -13,6 +13,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func exitVoiceMode()
     func toggleVoiceModeMute()
     func handleVoiceModeOrbTap()
+    func performCompanionHaptic()
     func syncOSRLifecycle()
     func shutdownOSR()
     func selectPreviewURL(_ url: URL)
@@ -59,6 +60,7 @@ public extension WorkspaceHostDelegate {
     func exitVoiceMode() {}
     func toggleVoiceModeMute() {}
     func handleVoiceModeOrbTap() {}
+    func performCompanionHaptic() {}
     func runActiveSwiftUIPreview() {}
     func selectSwiftUIProjectPreview(_ id: String, confirmedPackageBuild: Bool) {}
     func selectSwiftUISimulator(_ udid: String) {}
@@ -702,7 +704,9 @@ public final class WorkspaceController {
         case .enterVoiceMode:
             state.voiceModeActive = true
             state.voiceModeMuted = false
+            state.voiceModePeekVisible = false
             state.voiceModeSpring.target = 1.0
+            state.syncVoiceModePeekSpring()
             setFocus(.none)
             hostDelegate?.enterVoiceMode()
             state.markDirty()
@@ -710,7 +714,9 @@ public final class WorkspaceController {
         case .exitVoiceMode:
             state.voiceModeActive = false
             state.voiceModeMuted = false
+            state.voiceModePeekVisible = false
             state.voiceModeSpring.target = 0.0
+            state.voiceModePeekSpring.target = 0.0
             hostDelegate?.exitVoiceMode()
             state.markDirty()
 
@@ -719,12 +725,30 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .voiceModeOrbTap:
+            state.orbTapRecoilSpring.velocity = -3.4
+            state.orbTapRecoilSpring.animate(to: 0.0)
+            hostDelegate?.performCompanionHaptic()
             hostDelegate?.handleVoiceModeOrbTap()
+            state.markDirty()
+
+        case .tapCompanionOrb:
+            _ = state.pokeCompanionOrb()
+            hostDelegate?.performCompanionHaptic()
             state.markDirty()
 
         case .voiceModeToggleCaptions:
             state.voiceModeShowCaptions.toggle()
             state.markDirty()
+
+        case .voiceModeTogglePeek:
+            if state.hasPeekableCompanionSlot {
+                state.voiceModePeekVisible.toggle()
+                if !state.voiceModePeekVisible {
+                    setFocus(.none)
+                }
+                state.syncVoiceModePeekSpring()
+                state.markDirty()
+            }
 
         case .voiceModeCyclePersona:
             let allPersonas: [VoiceReplyPersona] = [.ari, .jarvis, .alba, .marius]

@@ -19,12 +19,20 @@ final class VoiceOutputEngine: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    // Serializes audio-graph access (`ensurePlaybackNode`/`scheduleBuffer`/`play`) against
+    // `handleSharedEngineWillTeardown()` so capture teardown can never race with playback scheduling.
+    private let playerGraphLock = NSLock()
     private let audioQueue = DispatchQueue(label: "dev.superspace.voice-output", qos: .userInitiated)
 
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var timePitchNode: AVAudioUnitTimePitch?
     private var currentSampleRate: Double = 24_000
+    // Shared full-duplex Hardware AEC playback nodes (owned by RealtimeVoiceEngine when active)
+    var sharedAECNodesProvider: (() -> RealtimeVoiceEngine.SharedAECPlaybackNodes?)?
+    private var activeSharedNodes: RealtimeVoiceEngine.SharedAECPlaybackNodes? = nil
+    private var usingSharedAECEngine: Bool = false
+    private var playbackEngineLockedForGeneration: Bool = false
     private var activeHandle: SuperspaceClient.TTSStreamHandle?
     private var generation: UInt64 = 0
     private var activeEntryId: String?
@@ -54,10 +62,11 @@ final class VoiceOutputEngine: @unchecked Sendable {
     private var prefetchFailed: Bool = false
     private var prefetchSpokenText: String? = nil
 
-    // ~160ms jitter buffer at 24kHz s16le (24000 * 2 * 0.16 = 7680 bytes) prevents chunk underruns over Tailscale
-    private let minPrebufferBytes = 7_680
+    // ~80ms low-latency jitter buffer at 24kHz s16le (24000 * 2 * 0.08 = 3840 bytes) cuts TTFA in half over LAN/Tailscale
+    private let minPrebufferBytes = 3_840
     // Per-persona playback rate: Jarvis keeps a subtle 1.08x lift; Ari plays at natural 1.0x with time-pitch bypassed
     private var activePlaybackRate: Float = 1.0
+    private var isAcousticSoftDucked: Bool = false
 
     private static func playbackRate(for voice: VoiceReplyPersona) -> Float {
         switch voice {
@@ -109,6 +118,8 @@ final class VoiceOutputEngine: @unchecked Sendable {
             generation &+= 1
             activeEntryId = entryId
             activePlaybackRate = rate
+            playbackEngineLockedForGeneration = false
+            isAcousticSoftDucked = false
             isSpeakingFlag = true
             hasStartedPlaying = false
             receivedAnyAudio = false
@@ -190,6 +201,8 @@ final class VoiceOutputEngine: @unchecked Sendable {
             generation &+= 1
             activeEntryId = entryId
             activePlaybackRate = rate
+            playbackEngineLockedForGeneration = false
+            isAcousticSoftDucked = false
             isSpeakingFlag = true
             hasStartedPlaying = false
             receivedAnyAudio = false
@@ -215,6 +228,131 @@ final class VoiceOutputEngine: @unchecked Sendable {
         }
 
         beginSequenceItem(index: 0, generation: gen)
+    }
+
+    /// Appends live-streamed sentences to the active sequence (kicking off 1-ahead prefetch immediately)
+    /// OR starts a new sequence if currently idle — enabling sub-second Time-To-First-Audio while the LLM streams!
+    func enqueueStreamingItems(
+        _ newItems: [SpeechSequenceItem],
+        entryId: String?,
+        voice: VoiceReplyPersona,
+        using client: SuperspaceClient,
+        onItemStart: (@MainActor @Sendable (_ index: Int, _ item: SpeechSequenceItem) -> Void)? = nil,
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        let validItems = newItems.compactMap { item -> SpeechSequenceItem? in
+            let cleaned = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return nil }
+            return SpeechSequenceItem(text: cleaned, cue: item.cue, sanitize: item.sanitize)
+        }
+        guard !validItems.isEmpty else { return }
+
+        enum EnqueueResult {
+            case startFresh
+            case appended(prefetchNext: (idx: Int, gen: UInt64)?)
+        }
+
+        let res: EnqueueResult = lock.withLock {
+            guard isSpeakingFlag, !sequenceItems.isEmpty else {
+                return .startFresh
+            }
+            if activeEntryId == nil, let eid = entryId {
+                activeEntryId = eid
+            }
+            sequenceItems.append(contentsOf: validItems)
+            if let onItemStart {
+                onSequenceItemStart = onItemStart
+            }
+            if streamCompleted && prefetchIndex == nil && sequenceIndex + 1 < sequenceItems.count {
+                return .appended(prefetchNext: (sequenceIndex + 1, generation))
+            }
+            return .appended(prefetchNext: nil)
+        }
+
+        switch res {
+        case .startFresh:
+            speakSequence(
+                items: validItems,
+                entryId: entryId,
+                voice: voice,
+                using: client,
+                onItemStart: onItemStart,
+                completion: completion
+            )
+        case .appended(let prefetchNext):
+            if let p = prefetchNext {
+                startPrefetchIfNeeded(nextIndex: p.idx, generation: p.gen)
+            }
+        }
+    }
+
+    /// Smoothly ducks Ari's speaker volume to ~18% on immediate clean-AEC acoustic speech onset (<80ms)
+    /// and swells back to 100% if it turns out to be a cough, desk bump, or backchannel ("mhm").
+    func setAcousticSoftDuck(_ ducked: Bool) {
+        let shouldUpdate: Bool = lock.withLock {
+            guard isSpeakingFlag, isAcousticSoftDucked != ducked else { return false }
+            isAcousticSoftDucked = ducked
+            return true
+        }
+        guard shouldUpdate else { return }
+        let targetVol: Float = ducked ? 0.18 : 1.0
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.playerGraphLock.lock()
+            defer { self.playerGraphLock.unlock() }
+            let node: AVAudioPlayerNode? = self.lock.withLock {
+                guard self.isSpeakingFlag else { return nil }
+                return self.usingSharedAECEngine ? self.activeSharedNodes?.playerNode : self.playerNode
+            }
+            guard let node, node.isPlaying else { return }
+            let startVol = node.volume
+            let steps = 4
+            for step in 1...steps {
+                let t = Float(step) / Float(steps)
+                node.volume = startVol + (targetVol - startVol) * t
+                usleep(7_000)
+            }
+        }
+    }
+
+    /// Called synchronously by `RealtimeVoiceEngine` right before tearing down the shared AEC engine.
+    /// Synchronized with `playerGraphLock` so `scheduleBuffer`/`play` can never target a stopped engine,
+    /// and cleanly replays the interrupted sequence item on the standalone audio route instead of truncating it!
+    func handleSharedEngineWillTeardown() {
+        playerGraphLock.lock()
+        let (sharedNode, handleToCancel, replaySeq): (
+            AVAudioPlayerNode?,
+            SuperspaceClient.TTSStreamHandle?,
+            (idx: Int, gen: UInt64)?
+        ) = lock.withLock {
+            guard usingSharedAECEngine, let shared = activeSharedNodes else { return (nil, nil, nil) }
+            usingSharedAECEngine = false
+            activeSharedNodes = nil
+            playbackEngineLockedForGeneration = false
+            let wasSpeakingSeq = isSpeakingFlag && !sequenceItems.isEmpty && sequenceIndex < sequenceItems.count
+            let h = wasSpeakingSeq ? activeHandle : nil
+            if wasSpeakingSeq {
+                activeHandle = nil
+                scheduledBuffers = 0
+                streamCompleted = false
+                hasStartedPlaying = false
+                pendingPCMBytes.removeAll(keepingCapacity: true)
+                leftoverByte = nil
+            }
+            return (shared.playerNode, h, wasSpeakingSeq ? (sequenceIndex, generation) : nil)
+        }
+        if let sharedNode {
+            sharedNode.stop()
+            sharedNode.reset()
+        }
+        playerGraphLock.unlock()
+
+        handleToCancel?.cancel()
+        if let replay = replaySeq {
+            audioQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                self?.beginSequenceItem(index: replay.idx, generation: replay.gen)
+            }
+        }
     }
 
     private func clearSequenceStateLocked() {
@@ -449,10 +587,11 @@ final class VoiceOutputEngine: @unchecked Sendable {
     /// Immediately stops playback with an optional brief fade-out (default 25ms for click-free barge-in)
     /// and cancels the upstream HTTP request so Mac Studio halts MLX GPU synthesis.
     func stop(fadeMs: Int = 25) {
-        let (handleToCancel, prefetchToCancel, wasSpeaking, nodeToStop, engToStop, pendingComp): (
+        let (handleToCancel, prefetchToCancel, wasSpeaking, sharedNodeToStop, standaloneNodeToStop, standaloneEngToStop, pendingComp): (
             SuperspaceClient.TTSStreamHandle?,
             SuperspaceClient.TTSStreamHandle?,
             Bool,
+            AVAudioPlayerNode?,
             AVAudioPlayerNode?,
             AVAudioEngine?,
             (@MainActor @Sendable (Bool) -> Void)?
@@ -465,6 +604,8 @@ final class VoiceOutputEngine: @unchecked Sendable {
             clearSequenceStateLocked()
             let was = isSpeakingFlag
             isSpeakingFlag = false
+            playbackEngineLockedForGeneration = false
+            isAcousticSoftDucked = false
             activeEntryId = nil
             hasStartedPlaying = false
             receivedAnyAudio = false
@@ -474,27 +615,38 @@ final class VoiceOutputEngine: @unchecked Sendable {
             leftoverByte = nil
             let comp = activeCompletion
             activeCompletion = nil
-            return (h, ph, was, playerNode, engine, comp)
+            let sharedNode = activeSharedNodes?.playerNode
+            return (h, ph, was, sharedNode, playerNode, engine, comp)
         }
 
         handleToCancel?.cancel()
         prefetchToCancel?.cancel()
 
-        if let node = nodeToStop {
-            audioQueue.async {
-                if fadeMs > 0 && node.isPlaying {
+        if sharedNodeToStop != nil || standaloneNodeToStop != nil {
+            audioQueue.async { [weak self] in
+                guard let self else { return }
+                self.playerGraphLock.lock()
+                defer { self.playerGraphLock.unlock() }
+                let activeNodes = [sharedNodeToStop, standaloneNodeToStop].compactMap { $0 }
+                let playingNodes = activeNodes.filter { $0.isPlaying }
+                if fadeMs > 0 && !playingNodes.isEmpty {
                     let steps = 5
-                    let startVol = node.volume
+                    let startVols = playingNodes.map(\.volume)
                     let stepUs = UInt32(max(1, (fadeMs * 1000) / steps))
                     for step in 1...steps {
-                        node.volume = startVol * Float(steps - step) / Float(steps)
+                        let scale = Float(steps - step) / Float(steps)
+                        for (idx, n) in playingNodes.enumerated() {
+                            n.volume = startVols[idx] * scale
+                        }
                         usleep(stepUs)
                     }
                 }
-                node.stop()
-                node.reset()
-                node.volume = 1.0
-                if let eng = engToStop, eng.isRunning {
+                for n in activeNodes {
+                    n.stop()
+                    n.reset()
+                    n.volume = 1.0
+                }
+                if let eng = standaloneEngToStop, eng.isRunning {
                     eng.pause()
                 }
             }
@@ -618,12 +770,6 @@ final class VoiceOutputEngine: @unchecked Sendable {
         startPlayback: Bool,
         generation gen: UInt64
     ) {
-        guard ensureAudioGraph(sampleRate: sampleRate),
-              let node = lock.withLock({ playerNode }) else {
-            stop(fadeMs: 0)
-            return
-        }
-
         let frameCount = pcmData.count / MemoryLayout<Int16>.size
         guard frameCount > 0,
               let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
@@ -646,6 +792,13 @@ final class VoiceOutputEngine: @unchecked Sendable {
         let rms = sqrt(sumSq / Float(max(1, frameCount)))
         let normalizedLevel = min(1.0 as Float, rms * 3.8)
 
+        playerGraphLock.lock()
+        guard let node = ensurePlaybackNodeLocked(sampleRate: sampleRate) else {
+            playerGraphLock.unlock()
+            stop(fadeMs: 0)
+            return
+        }
+
         let (stillCurrent, itemNotification): (Bool, (Int, SpeechSequenceItem, (@MainActor @Sendable (Int, SpeechSequenceItem) -> Void)?)?) = lock.withLock {
             guard generation == gen, isSpeakingFlag else { return (false, nil) }
             receivedAnyAudio = true
@@ -657,20 +810,9 @@ final class VoiceOutputEngine: @unchecked Sendable {
             }
             return (true, notify)
         }
-        guard stillCurrent else { return }
-
-        if let (idx, item, itemStartCb) = itemNotification {
-            let spokenCb = onSpokenTextResolved
-            Task { @MainActor in
-                spokenCb?(item.text)
-                itemStartCb?(idx, item)
-            }
-        }
-
-        if let levelCb = onAudioLevel {
-            DispatchQueue.main.async {
-                levelCb(normalizedLevel)
-            }
+        guard stillCurrent else {
+            playerGraphLock.unlock()
+            return
         }
 
         node.scheduleBuffer(buffer) { [weak self] in
@@ -688,14 +830,73 @@ final class VoiceOutputEngine: @unchecked Sendable {
         }
 
         if startPlayback || !node.isPlaying {
-            node.volume = 1.0
+            let ducked = lock.withLock { isAcousticSoftDucked }
+            node.volume = ducked ? 0.18 : 1.0
             node.play()
+        }
+        playerGraphLock.unlock()
+
+        if let (idx, item, itemStartCb) = itemNotification {
+            let spokenCb = onSpokenTextResolved
+            Task { @MainActor in
+                spokenCb?(item.text)
+                itemStartCb?(idx, item)
+            }
+        }
+
+        if let levelCb = onAudioLevel {
+            DispatchQueue.main.async {
+                levelCb(normalizedLevel)
+            }
         }
     }
 
-    private func ensureAudioGraph(sampleRate: Double) -> Bool {
-        let (needsRebuild, targetRate): (Bool, Float) = lock.withLock {
-            (engine == nil || playerNode == nil || abs(currentSampleRate - sampleRate) > 1.0, activePlaybackRate)
+    /// Caller MUST hold `playerGraphLock`.
+    /// Locks the playback engine choice once per active generation so an in-flight sentence
+    /// never splits audio across both the standalone player and the shared AEC player.
+    private func ensurePlaybackNodeLocked(sampleRate: Double) -> AVAudioPlayerNode? {
+        let (targetRate, alreadyLocked, currentlyUsingShared, existingShared) = lock.withLock {
+            (activePlaybackRate, playbackEngineLockedForGeneration, usingSharedAECEngine, activeSharedNodes)
+        }
+
+        // If we already committed to the shared AEC engine for this generation and it's still running, keep using it!
+        if alreadyLocked && currentlyUsingShared,
+           let shared = existingShared,
+           abs(shared.sampleRate - sampleRate) <= 1.0,
+           shared.engine.isRunning {
+            shared.timePitchNode.rate = targetRate
+            shared.timePitchNode.bypass = abs(targetRate - 1.0) < 0.001
+            return shared.playerNode
+        }
+
+        // On first chunk of a generation (not yet locked), prefer the shared full-duplex Hardware AEC engine.
+        if !alreadyLocked,
+           let shared = sharedAECNodesProvider?(),
+           abs(shared.sampleRate - sampleRate) <= 1.0,
+           shared.engine.isRunning {
+            // Ensure standalone player is completely silent before playing on shared AEC player
+            if let oldStandalone = lock.withLock({ playerNode }), oldStandalone.isPlaying {
+                oldStandalone.stop()
+                oldStandalone.reset()
+            }
+            shared.timePitchNode.rate = targetRate
+            shared.timePitchNode.bypass = abs(targetRate - 1.0) < 0.001
+            lock.withLock {
+                activeSharedNodes = shared
+                usingSharedAECEngine = true
+                playbackEngineLockedForGeneration = true
+            }
+            return shared.playerNode
+        }
+
+        lock.withLock {
+            activeSharedNodes = nil
+            usingSharedAECEngine = false
+            playbackEngineLockedForGeneration = true
+        }
+
+        let needsRebuild = lock.withLock {
+            engine == nil || playerNode == nil || abs(currentSampleRate - sampleRate) > 1.0
         }
         if needsRebuild {
             if let old = lock.withLock({ engine }) {
@@ -710,7 +911,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             newEngine.attach(newPlayer)
             newEngine.attach(newTimePitch)
             guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
-                return false
+                return nil
             }
             newEngine.connect(newPlayer, to: newTimePitch, format: format)
             newEngine.connect(newTimePitch, to: newEngine.mainMixerNode, format: format)
@@ -718,7 +919,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             do {
                 try newEngine.start()
             } catch {
-                return false
+                return nil
             }
             lock.withLock {
                 engine = newEngine
@@ -726,7 +927,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
                 timePitchNode = newTimePitch
                 currentSampleRate = sampleRate
             }
-            return true
+            return newPlayer
         }
         if let tp = lock.withLock({ timePitchNode }) {
             tp.rate = targetRate
@@ -736,56 +937,69 @@ final class VoiceOutputEngine: @unchecked Sendable {
             do {
                 try eng.start()
             } catch {
-                return false
+                return nil
             }
         }
-        return true
+        return lock.withLock { playerNode }
     }
 
+    /// Atomically advances to the next sequence item OR finishes playback under a single lock acquisition
+    /// so an intervening `enqueueStreamingItems` append can NEVER be dropped during sequence completion!
     private func advanceSequenceOrFinishOnAudioQueue(generation gen: UInt64) {
-        let nextIdx: Int? = lock.withLock {
-            guard generation == gen, isSpeakingFlag else { return nil }
-            if !sequenceItems.isEmpty && sequenceIndex + 1 < sequenceItems.count {
-                return sequenceIndex + 1
-            }
-            return nil
+        enum NextStep {
+            case ignore
+            case advance(index: Int, hasCueChange: Bool)
+            case finish(hadAudio: Bool, isShared: Bool, comp: (@MainActor @Sendable (Bool) -> Void)?)
         }
-        if let nextIdx {
-            // Brief 110ms natural conversational pause between mode/emote beats (keeping engine warm!)
-            audioQueue.asyncAfter(deadline: .now() + 0.11) { [weak self] in
-                self?.beginSequenceItem(index: nextIdx, generation: gen)
-            }
-            return
-        }
-        finishIfDone(generation: gen)
-    }
 
-    private func finishIfDone(generation gen: UInt64) {
-        let (didFinish, hadAudio, comp): (Bool, Bool, (@MainActor @Sendable (Bool) -> Void)?) = lock.withLock {
-            guard generation == gen, isSpeakingFlag else { return (false, false, nil) }
+        let step: NextStep = lock.withLock {
+            guard generation == gen, isSpeakingFlag else { return .ignore }
+            if !sequenceItems.isEmpty && sequenceIndex + 1 < sequenceItems.count {
+                let nextIdx = sequenceIndex + 1
+                let curCue = sequenceItems[sequenceIndex].cue?.key
+                let nextCue = sequenceItems[nextIdx].cue?.key
+                return .advance(index: nextIdx, hasCueChange: (nextCue != nil && nextCue != curCue))
+            }
             isSpeakingFlag = false
+            playbackEngineLockedForGeneration = false
+            isAcousticSoftDucked = false
             activeEntryId = nil
             activeHandle = nil
             clearSequenceStateLocked()
             hasStartedPlaying = false
             let audio = receivedAnyAudio
             receivedAnyAudio = false
+            let shared = usingSharedAECEngine
             let c = activeCompletion
             activeCompletion = nil
-            return (true, audio, c)
-        }
-        guard didFinish else { return }
-
-        if let eng = lock.withLock({ engine }), eng.isRunning {
-            eng.pause()
+            return .finish(hadAudio: audio, isShared: shared, comp: c)
         }
 
-        let stateCb = onSpeakingStateChanged
-        let levelCb = onAudioLevel
-        Task { @MainActor in
-            levelCb?(0.0)
-            stateCb?(false, nil, nil)
-            comp?(hadAudio)
+        switch step {
+        case .ignore:
+            return
+        case .advance(let nextIdx, let hasCueChange):
+            // Crisp 45ms seamless handoff between prose sentences; 95ms breath when switching orb cue!
+            let pauseSec: TimeInterval = hasCueChange ? 0.095 : 0.045
+            audioQueue.asyncAfter(deadline: .now() + pauseSec) { [weak self] in
+                self?.beginSequenceItem(index: nextIdx, generation: gen)
+            }
+        case .finish(let hadAudio, let isShared, let comp):
+            // NEVER pause the shared full-duplex AEC engine while RealtimeVoiceEngine is capturing mic audio!
+            if !isShared, let eng = lock.withLock({ engine }), eng.isRunning {
+                eng.pause()
+            }
+            let stateCb = onSpeakingStateChanged
+            let levelCb = onAudioLevel
+            Task { @MainActor in
+                levelCb?(0.0)
+                stateCb?(false, nil, nil)
+                comp?(hadAudio)
+            }
         }
+    }
+
+    private func finishIfDone(generation gen: UInt64) {
+        advanceSequenceOrFinishOnAudioQueue(generation: gen)
     }
 }

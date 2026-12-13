@@ -332,3 +332,424 @@ public enum VoiceBargeInFilter {
         return .dropEcho
     }
 }
+
+/// Pure-Swift semantic/linguistic turn-taking endpointer for continuous Voice Mode.
+/// Replaces rigid fixed silence timers with adaptive human-like turn-taking:
+/// - Fast commit (~0.68s) on clearly complete questions, commands, and punctuated sentences.
+/// - Standard (~1.05s) on neutral complete phrases.
+/// - Extended patience (~2.15s) when the speaker pauses mid-thought on a dangling clause,
+///   conjunction, preposition, filler word, or trailing comma/dash.
+public enum VoiceTurnEndpointer {
+    public static let fastCompleteSilenceSeconds: TimeInterval = 0.68
+    public static let standardSilenceSeconds: TimeInterval = 1.05
+    public static let incompleteClauseSilenceSeconds: TimeInterval = 2.15
+
+    private static let continuationTailWords: Set<String> = [
+        // Fillers / hesitations
+        "um", "uh", "hmm", "hm", "er", "erm", "ah", "uhh", "umm", "like", "well",
+        // Conjunctions & subordinators
+        "and", "or", "but", "so", "because", "since", "while", "when", "if", "unless", "although", "though", "then", "that", "which", "who", "where",
+        // Prepositions & articles
+        "to", "for", "of", "in", "on", "at", "with", "from", "into", "about", "by", "as", "than", "the", "a", "an", "my", "your", "our", "this", "these", "those",
+        // Auxiliary / modal verbs dangling before main verb
+        "could", "would", "should", "can", "will", "might", "may", "must", "is", "are", "was", "were", "have", "has", "had", "do", "does", "did"
+    ]
+
+    private static let quickCompletePhrases: Set<String> = [
+        "yes", "yeah", "yep", "sure", "no", "nope", "stop", "cancel", "wait", "pause",
+        "go ahead", "do it", "ship it", "sounds good", "looks good", "thanks", "thank you",
+        "never mind", "nevermind", "continue", "keep going", "next", "done"
+    ]
+
+    private static let backchannelOnlyPhrases: Set<String> = [
+        "mhm", "mm", "mmm", "hmm", "hm", "uh huh", "uh-huh", "aha", "uh", "um",
+        "right", "yeah", "yep", "ok", "okay", "cool", "got it", "nice"
+    ]
+
+    /// True when the spoken text is ONLY a brief conversational backchannel ("mhm", "uh-huh", "yeah", "okay")
+    /// that should not abruptly kill an active assistant explanation on its own.
+    public static func isBackchannelOnly(_ rawText: String) -> Bool {
+        let normalized = rawText
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return false }
+        return backchannelOnlyPhrases.contains(normalized)
+    }
+
+    /// Returns the adaptive silence duration (in seconds) to wait before committing `transcript`.
+    public static func recommendedSilenceTimeout(for rawTranscript: String) -> TimeInterval {
+        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return standardSilenceSeconds }
+
+        // Trailing comma, colon, semicolon, or dash signals an unfinished clause
+        if let lastChar = trimmed.last, ",;:—–-".contains(lastChar) {
+            return incompleteClauseSilenceSeconds
+        }
+
+        let words = trimmed
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard let lastWord = words.last else { return standardSilenceSeconds }
+
+        // Short decisive confirmations / commands commit immediately
+        let joined = words.joined(separator: " ")
+        if quickCompletePhrases.contains(joined) {
+            return fastCompleteSilenceSeconds
+        }
+
+        // Trailing filler, conjunction, preposition, or dangling auxiliary holds the floor
+        if continuationTailWords.contains(lastWord) {
+            return incompleteClauseSilenceSeconds
+        }
+
+        // Very short 1-word fragment (that isn't a quick command) gets a slightly gentler pause
+        if words.count == 1 && !trimmed.hasSuffix("?") && !trimmed.hasSuffix("!") && !trimmed.hasSuffix(".") {
+            return standardSilenceSeconds
+        }
+
+        // Complete punctuated question/statement commits crisply
+        if let lastChar = trimmed.last, "?!.".contains(lastChar) {
+            return fastCompleteSilenceSeconds
+        }
+
+        // Natural question openers with >= 4 words ("what is the...", "can you show me...") commit crisply
+        if words.count >= 4, let first = words.first,
+           ["what", "whats", "where", "when", "why", "how", "who", "show", "tell", "explain", "open", "run", "check"].contains(first) {
+            return fastCompleteSilenceSeconds + 0.12
+        }
+
+        return standardSilenceSeconds
+    }
+}
+
+/// Incremental sentence extractor for real-time LLM -> TTS streaming in Voice Mode.
+/// Extracts each complete speakable sentence the millisecond it finishes streaming in `livePartialText`
+/// (skipping fenced code blocks and protecting abbreviations/decimals/filenames like `v2.0` or `main.ts`),
+/// enabling sub-second Time-To-First-Audio while keeping exact tail flushing when the turn finishes.
+public struct VoiceStreamingSentenceExtractor: Equatable, Sendable {
+    public private(set) var consumedCount: Int = 0
+    public private(set) var hasExtractedAny: Bool = false
+    private var lastSourcePrefix: String = ""
+
+    private static let nonTerminalAbbreviations: Set<String> = [
+        "e.g.", "i.e.", "etc.", "vs.", "mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "jr.", "sr.", "inc.", "ltd.", "no.", "fig."
+    ]
+
+    public init() {}
+
+    public mutating func reset() {
+        consumedCount = 0
+        hasExtractedAny = false
+        lastSourcePrefix = ""
+    }
+
+    /// True if `text` belongs to the same assistant message block currently being streamed by this extractor.
+    public func matchesActiveBlock(_ text: String) -> Bool {
+        let probe = String(Self.stripLeadingWhitespace(text).prefix(32))
+        guard !lastSourcePrefix.isEmpty, !probe.isEmpty else { return false }
+        return probe.hasPrefix(lastSourcePrefix) || lastSourcePrefix.hasPrefix(probe)
+    }
+
+    private static func stripLeadingWhitespace(_ s: String) -> String {
+        guard let idx = s.firstIndex(where: { !$0.isWhitespace }) else { return "" }
+        return String(s[idx...])
+    }
+
+    /// Consumes and returns any newly completed speakable sentences from the live streaming `fullText`.
+    /// Never emits incomplete sentences or text inside an unclosed ``` code fence.
+    public mutating func extractReadySentences(from rawFullText: String) -> [String] {
+        let fullText = Self.stripLeadingWhitespace(rawFullText)
+        let prefixProbe = String(fullText.prefix(32))
+        // If a brand-new message block replaced `fullText` (prefix diverged), reset cursor cleanly;
+        // if `fullText` is simply a trailing-whitespace-trimmed finalization of the same block, keep consumedCount!
+        if !lastSourcePrefix.isEmpty && !prefixProbe.isEmpty &&
+            !prefixProbe.hasPrefix(lastSourcePrefix) && !lastSourcePrefix.hasPrefix(prefixProbe) {
+            consumedCount = 0
+            lastSourcePrefix = prefixProbe
+        } else if lastSourcePrefix.isEmpty && !prefixProbe.isEmpty {
+            lastSourcePrefix = prefixProbe
+        }
+        guard fullText.count > consumedCount else { return [] }
+
+        let chars = Array(fullText)
+        let n = chars.count
+        var inCodeFence = false
+        var lineStart = true
+        var i = 0
+        var fenceRanges: [(start: Int, end: Int)] = []
+        var activeFenceStart: Int? = nil
+
+        while i < n {
+            if lineStart && i + 2 < n && chars[i] == "`" && chars[i + 1] == "`" && chars[i + 2] == "`" {
+                if !inCodeFence {
+                    inCodeFence = true
+                    activeFenceStart = i
+                } else {
+                    // Consume to end of closing fence line
+                    var endLine = i + 3
+                    while endLine < n && chars[endLine] != "\n" { endLine += 1 }
+                    if endLine < n { endLine += 1 }
+                    if let s = activeFenceStart {
+                        fenceRanges.append((s, endLine))
+                    }
+                    inCodeFence = false
+                    activeFenceStart = nil
+                    i = endLine
+                    lineStart = true
+                    continue
+                }
+            }
+            if chars[i] == "\n" {
+                lineStart = true
+            } else if chars[i] != " " && chars[i] != "\t" {
+                lineStart = false
+            }
+            i += 1
+        }
+
+        // Stop scanning before any currently open (unclosed) fenced code block
+        let scanLimit = activeFenceStart ?? n
+        guard scanLimit > consumedCount else { return [] }
+
+        func insideClosedFence(_ idx: Int) -> Int? {
+            for r in fenceRanges where idx >= r.start && idx < r.end {
+                return r.end
+            }
+            return nil
+        }
+
+        var sentences: [String] = []
+        var segStart = consumedCount
+        var cursor = consumedCount
+
+        while cursor < scanLimit {
+            if let fenceEnd = insideClosedFence(cursor) {
+                // Flush anything complete before the code block, then jump past the code block
+                if cursor > segStart {
+                    let raw = String(chars[segStart..<cursor])
+                    if let clean = normalizeSpeakable(raw) {
+                        sentences.append(clean)
+                    }
+                }
+                cursor = min(fenceEnd, scanLimit)
+                segStart = cursor
+                consumedCount = cursor
+                continue
+            }
+
+            let ch = chars[cursor]
+            let isNewlineBreak = (ch == "\n")
+            // First-sentence clause fast-start: on the very first unspoken chunk of a turn,
+            // break at a natural clause delimiter (`, `, `; `, `: `, `— `) once we have >= 7 words
+            // so Ari starts speaking ~0.5–1.5s sooner on long opening sentences!
+            let isFirstClauseFastBreak: Bool = {
+                guard !hasExtractedAny && sentences.isEmpty else { return false }
+                guard ch == "," || ch == ";" || ch == ":" || ch == "—" || ch == "–" else { return false }
+                guard cursor + 1 < scanLimit && chars[cursor + 1].isWhitespace else { return false }
+                let candidate = String(chars[segStart...cursor])
+                let spokenOnly = LivingOrbSpeechCueParser.stripInlineTags(candidate)
+                let wordCount = spokenOnly.split(whereSeparator: { $0.isWhitespace }).count
+                return wordCount >= 7
+            }()
+            let isPunctBreak: Bool = {
+                guard ch == "." || ch == "!" || ch == "?" else { return false }
+                guard cursor + 1 < scanLimit else { return false }
+                let next = chars[cursor + 1]
+                // Require whitespace or closing quote/paren followed by whitespace after terminal punctuation
+                let followedByBoundary: Bool
+                if next.isWhitespace {
+                    followedByBoundary = true
+                } else if (next == "\"" || next == "'" || next == ")" || next == "”"),
+                          cursor + 2 < scanLimit, chars[cursor + 2].isWhitespace {
+                    followedByBoundary = true
+                } else {
+                    followedByBoundary = false
+                }
+                guard followedByBoundary else { return false }
+                if ch == "." {
+                    // Guard numbered list prefix ("1. ", "2. ")
+                    let prefix = String(chars[segStart...cursor]).trimmingCharacters(in: .whitespaces)
+                    if !prefix.isEmpty && prefix.allSatisfy({ $0.isNumber || $0 == "." }) {
+                        return false
+                    }
+                    // Guard decimals / versions ("3.14", "v2.0") and abbreviations ("e.g.", "Mr.")
+                    if cursor > segStart && chars[cursor - 1].isNumber && cursor + 1 < scanLimit && chars[cursor + 1].isNumber {
+                        return false
+                    }
+                    let tokenStart = findTokenStart(in: chars, before: cursor, floor: segStart)
+                    let token = String(chars[tokenStart...cursor]).lowercased()
+                    if Self.nonTerminalAbbreviations.contains(token) {
+                        return false
+                    }
+                }
+                return true
+            }()
+
+            if isNewlineBreak || isPunctBreak || isFirstClauseFastBreak {
+                var endIdx = cursor + 1
+                if isPunctBreak && endIdx < scanLimit && (chars[endIdx] == "\"" || chars[endIdx] == "'" || chars[endIdx] == ")" || chars[endIdx] == "”") {
+                    endIdx += 1
+                }
+                let raw = String(chars[segStart..<endIdx])
+                // For newline breaks, only emit if the line has real speakable content (skip bare markdown headers like "## Modes")
+                if let clean = normalizeSpeakable(raw) {
+                    // Don't split prematurely on an incomplete `[orb:...` tag
+                    let openBracket = clean.range(of: "[orb:", options: [.caseInsensitive, .backwards])
+                    let hasUnclosedTag = openBracket != nil && clean.range(of: "]", range: openBracket!.upperBound..<clean.endIndex) == nil
+                    if hasUnclosedTag {
+                        break
+                    }
+                    sentences.append(clean)
+                    hasExtractedAny = true
+                }
+                cursor = endIdx
+                while cursor < scanLimit && (chars[cursor] == " " || chars[cursor] == "\t" || chars[cursor] == "\n") {
+                    cursor += 1
+                }
+                segStart = cursor
+                consumedCount = cursor
+                continue
+            }
+
+            cursor += 1
+        }
+
+        return sentences
+    }
+
+    /// Flushes any unspoken tail remaining at the end of `fullText` once the turn/entry completes.
+    public mutating func flushTail(from rawFullText: String) -> [String] {
+        let fullText = Self.stripLeadingWhitespace(rawFullText)
+        var out = extractReadySentences(from: fullText)
+        let chars = Array(fullText)
+        guard consumedCount < chars.count else { return out }
+        let tail = stripFencedCodeBlocks(String(chars[consumedCount..<chars.count]))
+        consumedCount = chars.count
+        if let clean = normalizeSpeakable(tail) {
+            out.append(clean)
+            hasExtractedAny = true
+        }
+        return out
+    }
+
+    private func findTokenStart(in chars: [Character], before dotIdx: Int, floor: Int) -> Int {
+        var k = dotIdx
+        while k > floor && !chars[k - 1].isWhitespace {
+            k -= 1
+        }
+        return k
+    }
+
+    private func stripFencedCodeBlocks(_ text: String) -> String {
+        guard text.contains("```") else { return text }
+        if let re = try? NSRegularExpression(pattern: #"```[\s\S]*?(?:```|$)"#, options: []) {
+            return re.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: " ")
+        }
+        return text
+    }
+
+    private func normalizeSpeakable(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        // Strip markdown link URLs `[label](url)` -> `label`
+        if let re = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^\)]+\)"#, options: []) {
+            s = re.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "$1")
+        }
+        // Strip leading markdown bullets/headings/numbering while keeping inline `[orb:...]` tags intact for LivingOrbSpeechCueParser!
+        s = s.replacingOccurrences(of: #"^\s*(?:#{1,6}\s+|[-*•]\s+|\d+[\.)]\s+)"#, with: "", options: .regularExpression)
+        for token in ["**", "__", "`"] {
+            s = s.replacingOccurrences(of: token, with: "")
+        }
+        s = s.replacingOccurrences(of: "  +", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Must have at least 1 spoken alphanumeric char after stripping `[orb:...]` tags
+        let spokenOnly = LivingOrbSpeechCueParser.stripInlineTags(s)
+        guard spokenOnly.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
+        return s
+    }
+}
+
+/// Safe, explicit hands-free voice command matcher for host-owned approval/question/plan cards in Voice Mode.
+/// Security invariants:
+/// - Strictly invoked ONLY on live human microphone transcripts (never agent output or TTS playback).
+/// - NEVER grants `.allowAlways` by voice (at most single-action `.allowOnce`).
+/// - Refuses voice approval when `defaultToNo == true` (destructive/sensitive requests stay click-only to approve,
+///   while `"deny"` / `"cancel"` remains available by voice).
+public enum VoiceApprovalDecision: Equatable, Sendable {
+    case allowOnce
+    case deny
+    case selectOption(index: Int, label: String)
+    case requiresClickToApprove
+}
+
+public enum VoiceApprovalCommandMatcher {
+    private static let allowOncePhrases: Set<String> = [
+        "approve", "approve it", "approve once", "allow", "allow it", "allow once",
+        "yes allow", "yes approve", "go ahead", "approve plan", "looks good", "confirm"
+    ]
+
+    private static let denyPhrases: Set<String> = [
+        "deny", "deny it", "reject", "reject it", "reject plan", "no", "no deny",
+        "dont allow", "do not allow", "cancel", "block", "stop", "decline"
+    ]
+
+    public static func match(
+        transcript: String,
+        requestKind: String,
+        defaultToNo: Bool,
+        questionOptions: [String] = []
+    ) -> VoiceApprovalDecision? {
+        let normalized = transcript
+            .lowercased()
+            .replacingOccurrences(of: "’", with: "")
+            .replacingOccurrences(of: "'", with: "")
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return nil }
+
+        // Deny / cancel is always permitted by voice regardless of request kind or `defaultToNo`.
+        if denyPhrases.contains(normalized) {
+            return .deny
+        }
+
+        // 1. Multiple-choice question selection ("option 1", "first one", or exact option label)
+        // Strictly honors `defaultToNo` (sensitive questions stay click-only to approve/submit!).
+        if requestKind == "question" && !questionOptions.isEmpty {
+            let ordinalMap: [(Set<String>, Int)] = [
+                (["option 1", "option one", "number 1", "number one", "first", "first one", "the first one", "1", "one"], 0),
+                (["option 2", "option two", "number 2", "number two", "second", "second one", "the second one", "2", "two"], 1),
+                (["option 3", "option three", "number 3", "number three", "third", "third one", "the third one", "3", "three"], 2),
+                (["option 4", "option four", "number 4", "number four", "fourth", "fourth one", "the fourth one", "4", "four"], 3)
+            ]
+            for (phrases, idx) in ordinalMap where idx < questionOptions.count {
+                if phrases.contains(normalized) {
+                    return defaultToNo ? .requiresClickToApprove : .selectOption(index: idx, label: questionOptions[idx])
+                }
+            }
+            for (idx, opt) in questionOptions.enumerated() {
+                let normOpt = opt
+                    .lowercased()
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                if !normOpt.isEmpty && (normalized == normOpt || normalized == "choose \(normOpt)" || normalized == "pick \(normOpt)") {
+                    return defaultToNo ? .requiresClickToApprove : .selectOption(index: idx, label: opt)
+                }
+            }
+            return nil
+        }
+
+        // 2. Permission / Plan / Approval decision
+        if allowOncePhrases.contains(normalized) {
+            if defaultToNo {
+                return .requiresClickToApprove
+            }
+            return .allowOnce
+        }
+        return nil
+    }
+}
