@@ -318,11 +318,13 @@ public enum SettingsSurfaceView {
                 let wakeSelectedIdx: Int = {
                     guard state.wakeWordEnabled else { return 0 }
                     let norm = state.wakePhrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    return (norm == "superspace" || norm == "super space") ? 2 : 1
+                    if norm == "ari" || norm == "hey ari" { return 3 }
+                    if norm == "superspace" || norm == "super space" { return 2 }
+                    return 1
                 }()
                 let wakeRects = UIPrimitives.drawSegmentedControl(
                     ctx: ctx,
-                    labels: ["Off", "Hey Space", "Superspace"],
+                    labels: ["Off", "Hey Space", "Superspace", "Ari"],
                     selectedIndex: wakeSelectedIdx,
                     amberIndex: nil,
                     x: leftX,
@@ -331,10 +333,11 @@ public enum SettingsSurfaceView {
                     h: 30,
                     clipPx: slotClip
                 )
-                if wakeRects.count == 3 {
+                if wakeRects.count == 4 {
                     appendHit(wakeRects[0], action: .setVoiceWakePhrase(nil))
                     appendHit(wakeRects[1], action: .setVoiceWakePhrase("Hey Space"))
                     appendHit(wakeRects[2], action: .setVoiceWakePhrase("Superspace"))
+                    appendHit(wakeRects[3], action: .setVoiceWakePhrase("Ari"))
                 }
 
                 // Segmented control 3: After speaking

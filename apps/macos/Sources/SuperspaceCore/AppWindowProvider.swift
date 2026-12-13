@@ -92,6 +92,8 @@ public enum AppWindowIntentMatcher {
     private static let politePrefixes: [String] = [
         "hey superspace",
         "hey space",
+        "hey ari",
+        "ari",
         "could you please",
         "can you please",
         "would you please",

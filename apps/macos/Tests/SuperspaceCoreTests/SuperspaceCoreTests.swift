@@ -2073,6 +2073,19 @@ final class SuperspaceCoreTests: XCTestCase {
             transcript: "Um, hey super space: fix the shader",
             wakePhrase: "Hey Space"
         ))
+
+        // 2b. "Ari" wake trigger matches "Ari", "Hey Ari", and ASR phonetic variants without false-matching substrings
+        let mAri1 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "Hey Ari, show me all your emotes",
+            wakePhrase: "Ari"
+        ))
+        XCTAssertEqual(mAri1.trailingPrompt, "show me all your emotes")
+        let mAri2 = try XCTUnwrap(WakePhraseMatcher.match(
+            transcript: "Ari check the git status",
+            wakePhrase: "Ari"
+        ))
+        XCTAssertEqual(mAri2.trailingPrompt, "check the git status")
+        XCTAssertNil(WakePhraseMatcher.match(transcript: "Open Safari and check the variable", wakePhrase: "Ari"))
         XCTAssertEqual(m4.trailingPrompt, "fix the shader")
 
         // 3. Bare wake phrase yields empty trailingPrompt

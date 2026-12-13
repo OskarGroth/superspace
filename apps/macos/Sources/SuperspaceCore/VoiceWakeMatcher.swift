@@ -99,7 +99,7 @@ public enum WakePhraseMatcher {
             result.append(trimmed)
         }
 
-        for base in ["Superspace", "Claude", "Codex", "Antigravity", "Tailscale", "Metal", "Swift"] {
+        for base in ["Superspace", "Ari", "Hey Ari", "Claude", "Codex", "Antigravity", "Tailscale", "Metal", "Swift"] {
             add(base)
         }
 
@@ -195,6 +195,19 @@ public enum WakePhraseMatcher {
                 ["hay", "superspace"],
                 ["super", "space"],
                 ["superspace"]
+            ]
+        } else if base == ["ari"] || base == ["hey", "ari"] || base == ["heyari"] {
+            raw = [
+                ["hey", "ari"],
+                ["hay", "ari"],
+                ["hey", "arie"],
+                ["hay", "arie"],
+                ["hey", "ahri"],
+                ["hey", "arry"],
+                ["heyari"],
+                ["ari"],
+                ["arie"],
+                ["ahri"]
             ]
         } else {
             raw.append(base)
