@@ -911,6 +911,12 @@ public enum HitAction {
     case toggleChecklistExpanded
     case revertCheckpoint(Int)
     case toggleVoice
+    case enterVoiceMode
+    case exitVoiceMode
+    case voiceModeToggleMute
+    case voiceModeOrbTap
+    case voiceModeToggleCaptions
+    case voiceModeCyclePersona
     case toggleSettings
     case closeSettings
     case shutdownOSR
@@ -1448,6 +1454,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var isSpeakingReply: Bool = false
     public var speakingEntryId: String? = nil
     public var speakingAudioLevel: Float = 0.0
+    // Dedicated ChatGPT-style conversational Voice Mode state
+    public var voiceModeActive: Bool = false
+    public var voiceModeMuted: Bool = false
+    public var voiceModeShowCaptions: Bool = true
+    public var voiceModeLastSpokenText: String? = nil
+    public var voiceModeSpring: Spring1D = Spring1D(position: 0, target: 0, stiffness: 280, damping: 28)
     public var onVoicePreferencesChanged: (() -> Void)?
     public var onSpeakEntry: ((String, String) -> Void)?
     public var onStopSpeaking: (() -> Void)?
@@ -2062,6 +2074,7 @@ public final class WorkspaceState: @unchecked Sendable {
         chatHandleYSpring.isSettled &&
         sidebarHandleFocusSpring.isSettled &&
         chatHandleFocusSpring.isSettled &&
+        voiceModeSpring.isSettled &&
         skyOrbAnimator.isSettled &&
         slotsSettled
     }
@@ -2085,7 +2098,7 @@ public final class WorkspaceState: @unchecked Sendable {
                 hasConstellation: activeSessionHasConstellation
             )
         }
-        if ambientPointerHovering || heroCompanionVisible {
+        if voiceModeActive || ambientPointerHovering || heroCompanionVisible {
             return .eyes
         }
         return .calm
@@ -2174,9 +2187,10 @@ public final class WorkspaceState: @unchecked Sendable {
         if !allSpringsSettled { return false }
         if livePhase == "working" || livePhase == "starting" { return false }
         if companionSlots.contains(.swiftui) && swiftuiBuildPhase == .compiling { return false }
-        // Keep 120Hz active for the live coral audio-reactive ring during active recording;
+        // Keep 120Hz active for the live coral audio-reactive ring during active recording
+        // or while the monumental Voice Mode companion orb is breathing on stage;
         // `.standbyWake` runs off-GPU on the audio thread and intentionally allows 0Hz idle suspension.
-        if voiceRecording { return false }
+        if voiceRecording || voiceModeActive || isSpeakingReply { return false }
         if newSessionSheet.isOpen || pairHostSheet.isOpen { return false }
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
             return false
@@ -2689,6 +2703,7 @@ public final class WorkspaceState: @unchecked Sendable {
         chatHandleYSpring.step(dt: dt)
         sidebarHandleFocusSpring.step(dt: dt)
         chatHandleFocusSpring.step(dt: dt)
+        voiceModeSpring.step(dt: dt)
         if agentPresenceProjection != nil && elapsedTime >= agentPresenceExpiresAt {
             agentPresenceProjection = nil
             agentPresenceEmote = nil

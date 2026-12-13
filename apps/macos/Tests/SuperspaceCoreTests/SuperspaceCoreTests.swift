@@ -4453,4 +4453,210 @@ final class SuperspaceCoreTests: XCTestCase {
             }
         }
     }
+
+    func testDedicatedVoiceModeTransitionsCaptionsAndMetalRender() throws {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        let tmpPrefs = FileManager.default.temporaryDirectory.appendingPathComponent("ss-vm-prefs-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpPrefs) }
+        let controller = WorkspaceController(state: state)
+        controller.preferencesURL = tmpPrefs
+
+        XCTAssertFalse(state.voiceModeActive)
+        XCTAssertEqual(state.voiceModeSpring.target, 0, accuracy: 0.001)
+
+        // 1. Entering Voice Mode sets spring target, clears focus, and selects `.eyes` when idle
+        controller.handle(action: .enterVoiceMode)
+        XCTAssertTrue(state.voiceModeActive)
+        XCTAssertFalse(state.voiceModeMuted)
+        XCTAssertEqual(state.voiceModeSpring.target, 1.0, accuracy: 0.001)
+        XCTAssertEqual(state.desiredSkyOrbProjection, .eyes)
+        XCTAssertFalse(state.canSuspendTo0Hz)
+
+        // 2. Projection transitions cleanly across listening -> working -> speaking -> needsYou
+        state.voiceRecording = true
+        XCTAssertEqual(state.desiredSkyOrbProjection, .listening)
+        state.voiceRecording = false
+        state.livePhase = "working"
+        XCTAssertEqual(state.desiredSkyOrbProjection, .thinking)
+        state.livePhase = "idle"
+        state.isSpeakingReply = true
+        XCTAssertEqual(state.desiredSkyOrbProjection, .listening)
+        state.isSpeakingReply = false
+        state.livePendingCount = 1
+        XCTAssertEqual(state.desiredSkyOrbProjection, .needsYou)
+        state.livePendingCount = 0
+
+        // 3. Captions toggle, persona cycling & persistence, and markdown caption sanitization
+        XCTAssertTrue(state.voiceModeShowCaptions)
+        controller.handle(action: .voiceModeToggleCaptions)
+        XCTAssertFalse(state.voiceModeShowCaptions)
+        controller.handle(action: .voiceModeToggleCaptions)
+        XCTAssertTrue(state.voiceModeShowCaptions)
+
+        state.voiceReplyPersona = .jarvis
+        controller.handle(action: .voiceModeCyclePersona)
+        XCTAssertEqual(state.voiceReplyPersona, .alba)
+        XCTAssertEqual(AppPreferences.load(from: tmpPrefs).voiceReplyPersona, .alba)
+
+        let rawMd = "### Ready\nHere is **bold** `code` and a [link](https://example.com)\n```swift\nlet x = 1\n```\nAll set."
+        let cleanCaption = VoiceModeView.sanitizeCaptionText(rawMd)
+        XCTAssertEqual(cleanCaption, "Ready Here is bold code and a link All set.")
+
+        // 4. Command palette includes Voice Mode toggle
+        let palette = CommandPaletteController()
+        palette.open(state: state)
+        palette.updateQuery("voice mode", state: state)
+        XCTAssertTrue(palette.results.contains(where: { $0.action == .toggleVoiceMode }))
+
+        // 5. Render real Metal Dark Obsidian & Nordic Daylight Voice Mode frames
+        if let device = MTLCreateSystemDefaultDevice(),
+           let queue = device.makeCommandQueue() {
+            let library = try device.makeLibrary(source: MetalShaderSource.source, options: nil)
+            let uiDesc = MTLRenderPipelineDescriptor()
+            uiDesc.vertexFunction = library.makeFunction(name: "uiSurfaceVertex")
+            uiDesc.fragmentFunction = library.makeFunction(name: "uiSurfaceFragment")
+            uiDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            uiDesc.colorAttachments[0].isBlendingEnabled = true
+            uiDesc.colorAttachments[0].rgbBlendOperation = .add
+            uiDesc.colorAttachments[0].alphaBlendOperation = .add
+            uiDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            uiDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            uiDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            uiDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            let uiPipe = try device.makeRenderPipelineState(descriptor: uiDesc)
+
+            let textDesc = MTLRenderPipelineDescriptor()
+            textDesc.vertexFunction = library.makeFunction(name: "textVertex")
+            textDesc.fragmentFunction = library.makeFunction(name: "textFragment")
+            textDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            textDesc.colorAttachments[0].isBlendingEnabled = true
+            textDesc.colorAttachments[0].rgbBlendOperation = .add
+            textDesc.colorAttachments[0].alphaBlendOperation = .add
+            textDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            textDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            textDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            textDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            let textPipe = try device.makeRenderPipelineState(descriptor: textDesc)
+
+            let widthPt: Float = 960
+            let heightPt: Float = 660
+            let scale: Float = 2.0
+            let widthPx = Int(widthPt * scale)
+            let heightPx = Int(heightPt * scale)
+
+            let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: widthPx, height: heightPx, mipmapped: false)
+            texDesc.usage = [.renderTarget, .shaderRead]
+            texDesc.storageMode = .shared
+            let sceneTex = device.makeTexture(descriptor: texDesc)!
+            let blurTex = device.makeTexture(descriptor: texDesc)!
+            let outTex = device.makeTexture(descriptor: texDesc)!
+            let atlas = CoreTextAtlas(device: device)
+            let sel = NativeTextSelectionController()
+            let ctx = RenderContext(atlas: atlas, selection: sel)
+
+            let renderAndSave: (String, Float, Bool, Bool, Bool, String) throws -> Void = { name, light, recording, speaking, muted, caption in
+                state.voiceModeActive = true
+                state.voiceModeMuted = muted
+                state.voiceModeShowCaptions = true
+                state.voiceModeSpring = Spring1D(position: 1.0, target: 1.0, stiffness: 280, damping: 28)
+                state.voiceRecording = recording
+                state.voiceAudioLevel = recording ? 0.55 : 0
+                state.isSpeakingReply = speaking
+                state.speakingAudioLevel = speaking ? 0.48 : 0
+                state.voiceReplyPersona = .ari
+                state.voiceLiveFinalText = recording ? caption : ""
+                state.voiceLiveVolatileText = ""
+                state.voiceModeLastSpokenText = caption
+                state.elapsedTime = 1.8
+                state.skyOrbAnimator.setTargetProjection(recording || speaking ? .listening : .eyes)
+                state.skyOrbAnimator.setTargetEmote(.happy)
+                for _ in 0..<24 { state.skyOrbAnimator.step(dt: 1.0 / 60.0, audioLevel: recording ? 0.55 : (speaking ? 0.48 : 0)) }
+
+                ctx.clearFrameLists()
+                ctx.beginFrame(scale: scale, light: light)
+                VoiceModeView.render(
+                    ctx: ctx,
+                    state: state,
+                    windowW: widthPt,
+                    windowH: heightPt,
+                    safeTopPt: 0,
+                    safeBottomPt: 0,
+                    voiceT: 1.0,
+                    hasApprovalCard: false
+                )
+                XCTAssertTrue(ctx.hitRegions.contains(where: { if case .voiceModeOrbTap = $0.action { return true }; return false }))
+                XCTAssertTrue(ctx.hitRegions.contains(where: { if case .voiceModeToggleMute = $0.action { return true }; return false }))
+                XCTAssertTrue(ctx.hitRegions.contains(where: { if case .exitVoiceMode = $0.action { return true }; return false }))
+
+                var resPx = SIMD2<Float>(Float(widthPx), Float(heightPx))
+                let clearCol = (light > 0.5)
+                    ? MTLClearColorMake(0.955, 0.960, 0.972, 1.0)
+                    : MTLClearColorMake(0.032, 0.035, 0.045, 1.0)
+                let cmd = queue.makeCommandBuffer()!
+
+                for target in [sceneTex, blurTex, outTex] {
+                    let rp = MTLRenderPassDescriptor()
+                    rp.colorAttachments[0].texture = target
+                    rp.colorAttachments[0].loadAction = .clear
+                    rp.colorAttachments[0].storeAction = .store
+                    rp.colorAttachments[0].clearColor = clearCol
+                    cmd.makeRenderCommandEncoder(descriptor: rp)?.endEncoding()
+                }
+
+                let uiInst = ctx.layerUI[RenderLayer.skyFront.rawValue]
+                let textVerts = ctx.layerText[RenderLayer.skyFront.rawValue]
+                let rp = MTLRenderPassDescriptor()
+                rp.colorAttachments[0].texture = outTex
+                rp.colorAttachments[0].loadAction = .load
+                rp.colorAttachments[0].storeAction = .store
+                if let enc = cmd.makeRenderCommandEncoder(descriptor: rp) {
+                    if !uiInst.isEmpty {
+                        enc.setRenderPipelineState(uiPipe)
+                        let buf = device.makeBuffer(bytes: uiInst, length: MemoryLayout<UIInstanceGPU>.stride * uiInst.count, options: .storageModeShared)
+                        enc.setVertexBuffer(buf, offset: 0, index: 0)
+                        enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                        enc.setFragmentTexture(blurTex, index: 0)
+                        enc.setFragmentTexture(sceneTex, index: 1)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: uiInst.count)
+                    }
+                    if !textVerts.isEmpty {
+                        enc.setRenderPipelineState(textPipe)
+                        let tbuf = device.makeBuffer(bytes: textVerts, length: MemoryLayout<TextVertexGPU>.stride * textVerts.count, options: .storageModeShared)
+                        enc.setVertexBuffer(tbuf, offset: 0, index: 0)
+                        enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                        enc.setFragmentTexture(atlas.texture, index: 0)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
+                    }
+                    enc.endEncoding()
+                }
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                XCTAssertNil(cmd.error)
+
+                if let outDir = ProcessInfo.processInfo.environment["SUPERSPACE_RENDER_VOICE_MODE_DIR"], !outDir.isEmpty {
+                    let bpr = widthPx * 4
+                    var pixels = [UInt8](repeating: 0, count: bpr * heightPx)
+                    outTex.getBytes(&pixels, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, widthPx, heightPx), mipmapLevel: 0)
+                    let cs = CGColorSpaceCreateDeviceRGB()
+                    let bi = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue))
+                    let outPath = URL(fileURLWithPath: outDir).appendingPathComponent("\(name).png")
+                    if let provider = CGDataProvider(data: Data(pixels) as CFData),
+                       let cgImg = CGImage(width: widthPx, height: heightPx, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bpr, space: cs, bitmapInfo: bi, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent),
+                       let dest = CGImageDestinationCreateWithURL(outPath as CFURL, UTType.png.identifier as CFString, 1, nil) {
+                        CGImageDestinationAddImage(dest, cgImg, nil)
+                        XCTAssertTrue(CGImageDestinationFinalize(dest))
+                    }
+                }
+            }
+
+            try renderAndSave("voice-dark-listening", 0.0, true, false, false, "Hey Ari, let's walk through the Metal orb architecture and see what feels cleanest.")
+            try renderAndSave("voice-dark-eyes", 0.0, false, false, true, "All set. Ready whenever you want to dive into the next wave.")
+            try renderAndSave("voice-light-speaking", 1.0, false, true, false, "Everything is built and verified on the studio host. Three tests passed cleanly, and it's ready whenever you say go.")
+        }
+
+        // 6. Exiting Voice Mode clears state cleanly
+        controller.handle(action: .exitVoiceMode)
+        XCTAssertFalse(state.voiceModeActive)
+        XCTAssertEqual(state.voiceModeSpring.target, 0, accuracy: 0.001)
+    }
 }

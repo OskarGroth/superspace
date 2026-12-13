@@ -473,6 +473,18 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "revert:\(sid):\(turn)", title: explicit ?? "Revert to Checkpoint \(turn)", approvalSnapshot: nil)
         case .toggleVoice:
             return ButtonDescriptor(key: "toggle-voice", title: explicit ?? (state.voiceRecording ? "Stop Voice Recording" : "Start Voice Recording"), approvalSnapshot: nil)
+        case .enterVoiceMode:
+            return ButtonDescriptor(key: "enter-voice-mode", title: explicit ?? "Start Voice Mode", approvalSnapshot: nil)
+        case .exitVoiceMode:
+            return ButtonDescriptor(key: "exit-voice-mode", title: explicit ?? "Exit Voice Mode", approvalSnapshot: nil)
+        case .voiceModeToggleMute:
+            return ButtonDescriptor(key: "voice-mode-mute", title: explicit ?? (state.voiceModeMuted ? "Unmute Microphone" : "Mute Microphone"), approvalSnapshot: nil)
+        case .voiceModeOrbTap:
+            return ButtonDescriptor(key: "voice-mode-orb", title: explicit ?? (state.isSpeakingReply ? "Interrupt and Listen" : "Living Companion Orb"), approvalSnapshot: nil)
+        case .voiceModeToggleCaptions:
+            return ButtonDescriptor(key: "voice-mode-captions", title: explicit ?? (state.voiceModeShowCaptions ? "Hide Captions" : "Show Captions"), approvalSnapshot: nil)
+        case .voiceModeCyclePersona:
+            return ButtonDescriptor(key: "voice-mode-persona", title: explicit ?? "Voice: \(state.voiceReplyPersona.displayName)", approvalSnapshot: nil)
         case .toggleSettings:
             return ButtonDescriptor(key: "toggle-settings", title: explicit ?? "Settings", approvalSnapshot: nil)
         case .closeSettings:
@@ -616,6 +628,7 @@ final class WorkspaceAccessibilityBridge {
         case .activatePreviewPort(let port): return "Preview Port \(port)"
         case .openSettings: return "Open Settings"
         case .toggleVoice: return "Toggle Voice"
+        case .toggleVoiceMode: return "Voice Mode"
         case .retryOutbox: return "Retry Outbox"
         case .loadChatStressTest: return "Load Chat Stress Test"
         case .toggleOSPlane: return "Toggle OS Space Mode"
@@ -706,6 +719,12 @@ final class WorkspaceAccessibilityBridge {
         case (.toggleChecklistExpanded, .toggleChecklistExpanded): return true
         case (.revertCheckpoint(let a), .revertCheckpoint(let b)): return a == b
         case (.toggleVoice, .toggleVoice): return true
+        case (.enterVoiceMode, .enterVoiceMode): return true
+        case (.exitVoiceMode, .exitVoiceMode): return true
+        case (.voiceModeToggleMute, .voiceModeToggleMute): return true
+        case (.voiceModeOrbTap, .voiceModeOrbTap): return true
+        case (.voiceModeToggleCaptions, .voiceModeToggleCaptions): return true
+        case (.voiceModeCyclePersona, .voiceModeCyclePersona): return true
         case (.toggleSettings, .toggleSettings): return true
         case (.closeSettings, .closeSettings): return true
         case (.shutdownOSR, .shutdownOSR): return true

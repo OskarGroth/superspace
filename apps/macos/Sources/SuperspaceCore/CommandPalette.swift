@@ -20,6 +20,7 @@ public enum PaletteAction: Equatable {
     case activatePreviewPort(Int)
     case openSettings
     case toggleVoice
+    case toggleVoiceMode
     case retryOutbox
     case loadChatStressTest
     case toggleOSPlane
@@ -488,6 +489,15 @@ public final class CommandPaletteController {
                 .openSettings,
                 "settings preferences config host theme osr voice",
                 82
+            ),
+            (
+                "cmd:toggle-voice-mode",
+                state.voiceModeActive ? "Exit Voice Mode" : "Start Voice Mode",
+                state.voiceModeActive ? "Return to full workspace thread" : "Dedicated hands-free conversation with the Living Glass Orb",
+                "⌥⌘V",
+                .toggleVoiceMode,
+                "voice mode live orb talk conversation chatgpt ari companion hands free",
+                state.voiceModeActive ? 98 : 88
             ),
             (
                 "cmd:toggle-voice",

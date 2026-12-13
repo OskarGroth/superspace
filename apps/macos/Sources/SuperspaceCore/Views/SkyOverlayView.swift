@@ -942,7 +942,27 @@ public enum SkyOverlayView {
                 if pillContentReveal > 0.5 {
                     ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))
                 }
-                rightEdge -= (micW + 6)
+                rightEdge -= (micW + 4)
+
+                // Dedicated ChatGPT-style Voice Mode trigger (3 minimalist vertical acoustic bars, borderless)
+                let vmW: Float = 24
+                let vmRect = CGRect(x: CGFloat(rightEdge - vmW), y: CGFloat(cy + ch - 33), width: CGFloat(vmW), height: 22)
+                VoiceModeView.drawAcousticBars(
+                    ctx: ctx,
+                    centerX: Float(vmRect.midX),
+                    centerY: Float(vmRect.midY),
+                    level: state.isSpeakingReply ? max(0.35, state.speakingAudioLevel) : 0.32,
+                    time: state.isSpeakingReply ? Float(state.elapsedTime) : 0.4,
+                    color: state.isSpeakingReply ? pal.skyTextPrimary : pal.skyTextMuted,
+                    opacity: (state.isSpeakingReply ? 0.94 : 0.74) * pillContentReveal,
+                    barWidth: 1.9,
+                    barSpacing: 3.8,
+                    maxBarHeight: 11.5
+                )
+                if pillContentReveal > 0.5 {
+                    ctx.hitRegions.append(HitRegion(rectPt: vmRect, action: .enterVoiceMode))
+                }
+                rightEdge -= (vmW + 6)
 
                 let inputLeft = cx + 42
                 let inputMaxW = max(60, rightEdge - inputLeft - 4)

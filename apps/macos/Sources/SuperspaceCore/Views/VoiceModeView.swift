@@ -1,0 +1,653 @@
+import Foundation
+import CoreGraphics
+import simd
+
+/// Dedicated serene full-canvas conversational Voice Mode (`ChatGPT Voice` inspired,
+/// crafted strictly in Superspace's Quiet Obsidian / Light Opal aesthetic).
+///
+/// Features:
+/// - Monumental centered Living Glass Companion Orb (120Hz SDF morphs, 3D gaze tracking, live audio waves)
+/// - Whisper-quiet top bar (active thread context + live voice persona chip + Captions toggle)
+/// - Subtle centered editorial live captions (real-time dictation + latest spoken/streamed reply)
+/// - Two sculptural circular bottom controls (Mic / Mute / Interrupt + Close `×`)
+///
+/// Strictly AppKit-free (`Foundation`, `CoreGraphics`, `simd` only).
+public enum VoiceModeView {
+    public static func render(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        windowW: Float,
+        windowH: Float,
+        safeTopPt: Float,
+        safeBottomPt: Float,
+        voiceT: Float,
+        hasApprovalCard: Bool
+    ) {
+        let alpha = smoothstep(0.14, 0.96, voiceT)
+        guard alpha > 0.01 else { return }
+
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let light = ctx.light
+        let interactive = voiceT > 0.55
+
+        let prevLayer = ctx.activeLayer
+        ctx.activeLayer = .skyFront
+
+        // 1. Whisper-quiet top chrome (zero enclosing bar or borders)
+        let topY = max(18, safeTopPt + 14)
+        let leftX: Float = 28
+
+        let sessionTitle = state.activeSession?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleText = (sessionTitle?.isEmpty == false) ? sessionTitle! : "Voice"
+        let backendRaw = state.activeSession?.backend ?? "claude"
+        let backendLabel = displayBackendName(backendRaw)
+        let maxHeaderW = max(120, windowW - 260)
+        let clippedTitle = truncateText(titleText, maxWidth: maxHeaderW - 80, role: .medium, sizePt: 12.5, atlas: atlas)
+        ctx.drawLine(
+            clippedTitle,
+            x: leftX,
+            y: topY + 5,
+            role: .medium,
+            sizePt: 12.5,
+            color: pal.textSecondary,
+            opacity: 0.86 * alpha
+        )
+        let titleW = Float(atlas.measureWidth(text: clippedTitle, role: .medium, sizePt: 12.5))
+        ctx.drawLine(
+            "· \(backendLabel)",
+            x: leftX + titleW + 6,
+            y: topY + 5.5,
+            role: .regular,
+            sizePt: 12.0,
+            color: pal.textMuted,
+            opacity: 0.72 * alpha
+        )
+
+        // Top-right borderless controls: Captions toggle + Voice persona selector
+        var rightX = windowW - 28
+
+        let capLabel = state.voiceModeShowCaptions ? "Captions" : "Captions off"
+        let capTextW = Float(atlas.measureWidth(text: capLabel, role: .medium, sizePt: 11.5))
+        let capW = capTextW + 20
+        let capRect = CGRect(x: CGFloat(rightX - capW), y: CGFloat(topY), width: CGFloat(capW), height: 26)
+        let capFill = state.voiceModeShowCaptions ? pal.activePillFill : .zero
+        if state.voiceModeShowCaptions {
+            ctx.addSolidRect(
+                x: Float(capRect.minX), y: Float(capRect.minY), w: capW, h: 26,
+                radius: 13, fill: capFill, border: .zero, borderWidth: 0,
+                opacity: 0.85 * alpha
+            )
+        }
+        ctx.drawLine(
+            capLabel,
+            x: Float(capRect.minX) + 10,
+            y: Float(capRect.minY) + 6,
+            role: .medium,
+            sizePt: 11.5,
+            color: state.voiceModeShowCaptions ? pal.textPrimary : pal.textMuted,
+            opacity: (state.voiceModeShowCaptions ? 0.90 : 0.74) * alpha
+        )
+        if interactive {
+            ctx.hitRegions.append(HitRegion(rectPt: capRect, action: .voiceModeToggleCaptions))
+        }
+        rightX -= (capW + 8)
+
+        let personaLabel = state.voiceReplyPersona.displayName
+        let personaTextW = Float(atlas.measureWidth(text: personaLabel, role: .medium, sizePt: 11.5))
+        let personaW = personaTextW + 20
+        let personaRect = CGRect(x: CGFloat(rightX - personaW), y: CGFloat(topY), width: CGFloat(personaW), height: 26)
+        ctx.addSolidRect(
+            x: Float(personaRect.minX), y: Float(personaRect.minY), w: personaW, h: 26,
+            radius: 13, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+            opacity: 0.76 * alpha
+        )
+        ctx.drawLine(
+            personaLabel,
+            x: Float(personaRect.minX) + 10,
+            y: Float(personaRect.minY) + 6,
+            role: .medium,
+            sizePt: 11.5,
+            color: pal.textSecondary,
+            opacity: 0.88 * alpha
+        )
+        if interactive {
+            ctx.hitRegions.append(HitRegion(rectPt: personaRect, action: .voiceModeCyclePersona))
+        }
+
+        // 2. Monumental Centered Living Glass Companion Orb
+        let dockY = windowH - 96 - safeBottomPt
+        let usableTop = topY + 34
+        let usableH = max(240, dockY - usableTop)
+        let baseOrbSize: Float = min(244, max(164, min(windowW * 0.30, usableH * 0.44)))
+        let entranceScale: Float = 0.86 + 0.14 * smoothstep(0.0, 1.0, voiceT)
+        let effectiveAudio: Float = state.voiceRecording
+            ? state.voiceAudioLevel
+            : (state.isSpeakingReply ? max(0.18, state.speakingAudioLevel) : (state.agentPresenceProgress ?? 0))
+        // Subtle organic breath swell when speaking or listening
+        let audioSwell: Float = (state.voiceRecording || state.isSpeakingReply) ? (1.0 + min(0.055, effectiveAudio * 0.055)) : 1.0
+        let orbSize = baseOrbSize * entranceScale * audioSwell
+        let orbCenterX = windowW * 0.5
+        let orbCenterY = usableTop + usableH * (hasApprovalCard ? 0.30 : (state.voiceModeShowCaptions ? 0.39 : 0.48))
+        let orbX = orbCenterX - orbSize * 0.5
+        let orbY = orbCenterY - orbSize * 0.5
+        let orbRect = CGRect(x: CGFloat(orbX), y: CGFloat(orbY), width: CGFloat(orbSize), height: CGFloat(orbSize))
+
+        // Anchor 3D head rotation & eye gaze lead directly onto the monumental hero orb
+        state.lastSkyOrbCenterPt = CGPoint(x: CGFloat(orbCenterX), y: CGFloat(orbCenterY))
+
+        // Soft ambient lift shadow beneath the crystal sphere
+        let shadowOpacity = mixFloat(0.24, 0.12, light) * alpha
+        ctx.addShadowRect(
+            x: orbX + orbSize * 0.08,
+            y: orbY + orbSize * 0.14,
+            w: orbSize * 0.84,
+            h: orbSize * 0.84,
+            radius: orbSize * 0.42,
+            spread: 36,
+            opacity: shadowOpacity
+        )
+
+        ctx.addLivingOrb(
+            x: orbX,
+            y: orbY,
+            size: orbSize,
+            time: Float(state.elapsedTime),
+            params: state.skyOrbAnimator.params(audioLevel: effectiveAudio),
+            opacity: alpha
+        )
+
+        if interactive {
+            ctx.hitRegions.append(HitRegion(rectPt: orbRect, action: .voiceModeOrbTap))
+        }
+
+        // 3. Calm sentence-case status whisper beneath the orb
+        let statusY = orbY + orbSize + 24
+        let statusInfo = currentStatusLine(state: state)
+        let statusW = Float(atlas.measureWidth(text: statusInfo.text, role: .medium, sizePt: 13.0))
+        let hasDot = statusInfo.dotColor != nil
+        let dotSpan: Float = hasDot ? 13 : 0
+        let totalStatusW = statusW + dotSpan
+        let statusX = orbCenterX - totalStatusW * 0.5
+        if let dotCol = statusInfo.dotColor {
+            ctx.addSolidRect(
+                x: statusX,
+                y: statusY + 5.5,
+                w: 6,
+                h: 6,
+                radius: 3,
+                fill: dotCol,
+                border: .zero,
+                borderWidth: 0,
+                opacity: 0.92 * alpha
+            )
+        }
+        ctx.drawLine(
+            statusInfo.text,
+            x: statusX + dotSpan,
+            y: statusY,
+            role: .medium,
+            sizePt: 13.0,
+            color: statusInfo.isAmber ? pal.warnAmber : pal.textMuted,
+            opacity: (statusInfo.isAmber ? 0.95 : 0.82) * alpha
+        )
+
+        // 4. Subtle Editorial Live Captions (centered, generous breathing room, max 4 trailing lines)
+        if state.voiceModeShowCaptions && !hasApprovalCard {
+            let captionTopY = statusY + 30
+            let captionMaxH = max(0, dockY - captionTopY - 22)
+            if captionMaxH >= 48 {
+                renderEditorialCaptions(
+                    ctx: ctx,
+                    state: state,
+                    centerX: orbCenterX,
+                    topY: captionTopY,
+                    maxWidth: min(560, windowW - 96),
+                    maxHeight: captionMaxH,
+                    alpha: alpha
+                )
+            }
+        }
+
+        // 5. Iconic Minimal Bottom Dock: two sculptural 56×56pt circular controls (Mic/Mute + Close ×)
+        let btnSize: Float = 56
+        let btnGap: Float = 36
+        let totalDockW = btnSize * 2 + btnGap
+        let dockLeft = orbCenterX - totalDockW * 0.5
+
+        // Left button: Mic / Mute / Interrupt
+        let micRect = CGRect(x: CGFloat(dockLeft), y: CGFloat(dockY), width: CGFloat(btnSize), height: CGFloat(btnSize))
+        let micBg: SIMD4<Float>
+        if state.voiceRecording {
+            micBg = mixColor(
+                SIMD4<Float>(0.96, 0.34, 0.28, 0.26),
+                SIMD4<Float>(0.96, 0.28, 0.24, 0.15),
+                light
+            )
+        } else if state.isSpeakingReply {
+            micBg = mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.13),
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.92),
+                light
+            )
+        } else if state.voiceModeMuted {
+            micBg = mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.08),
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.86),
+                light
+            )
+        } else {
+            micBg = mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.11),
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.92),
+                light
+            )
+        }
+
+        ctx.addShadowRect(
+            x: Float(micRect.minX) + 5, y: Float(micRect.minY) + 7,
+            w: btnSize - 10, h: btnSize - 10,
+            radius: (btnSize - 10) * 0.5, spread: 16,
+            opacity: mixFloat(0.24, 0.08, light) * alpha
+        )
+        ctx.addSolidRect(
+            x: Float(micRect.minX), y: Float(micRect.minY), w: btnSize, h: btnSize,
+            radius: btnSize * 0.5, fill: micBg, border: .zero, borderWidth: 0,
+            opacity: alpha
+        )
+
+        let micGlyphCol: SIMD4<Float> = state.voiceRecording
+            ? mixColor(SIMD4<Float>(1.00, 0.58, 0.50, 1.0), SIMD4<Float>(0.84, 0.20, 0.16, 1.0), light)
+            : (state.voiceModeMuted ? pal.textMuted : pal.textPrimary)
+
+        if state.voiceRecording || state.isSpeakingReply {
+            drawAcousticBars(
+                ctx: ctx,
+                centerX: Float(micRect.midX),
+                centerY: Float(micRect.midY),
+                level: effectiveAudio,
+                time: Float(state.elapsedTime),
+                color: micGlyphCol,
+                opacity: 0.95 * alpha
+            )
+        } else {
+            drawMicrophoneGlyph(
+                ctx: ctx,
+                centerX: Float(micRect.midX),
+                centerY: Float(micRect.midY),
+                muted: state.voiceModeMuted,
+                color: micGlyphCol,
+                opacity: (state.voiceModeMuted ? 0.62 : 0.90) * alpha
+            )
+        }
+
+        if interactive {
+            ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .voiceModeToggleMute))
+        }
+
+        // Right button: Close (`×`)
+        let closeRect = CGRect(x: CGFloat(dockLeft + btnSize + btnGap), y: CGFloat(dockY), width: CGFloat(btnSize), height: CGFloat(btnSize))
+        let closeBg = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.09),
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.90),
+            light
+        )
+        ctx.addShadowRect(
+            x: Float(closeRect.minX) + 5, y: Float(closeRect.minY) + 7,
+            w: btnSize - 10, h: btnSize - 10,
+            radius: (btnSize - 10) * 0.5, spread: 16,
+            opacity: mixFloat(0.24, 0.08, light) * alpha
+        )
+        ctx.addSolidRect(
+            x: Float(closeRect.minX), y: Float(closeRect.minY), w: btnSize, h: btnSize,
+            radius: btnSize * 0.5, fill: closeBg, border: .zero, borderWidth: 0,
+            opacity: alpha
+        )
+        let closeGlyph = "×"
+        let closeW = Float(atlas.measureWidth(text: closeGlyph, role: .regular, sizePt: 22))
+        ctx.drawLine(
+            closeGlyph,
+            x: Float(closeRect.midX) - closeW * 0.5,
+            y: Float(closeRect.midY) - 13.5,
+            role: .regular,
+            sizePt: 22,
+            color: pal.textPrimary,
+            opacity: 0.86 * alpha
+        )
+        if interactive {
+            ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .exitVoiceMode))
+        }
+
+        ctx.activeLayer = prevLayer
+    }
+
+    // MARK: - Editorial Captions
+
+    private static func renderEditorialCaptions(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        centerX: Float,
+        topY: Float,
+        maxWidth: Float,
+        maxHeight: Float,
+        alpha: Float
+    ) {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let sizePt: CGFloat = 15.5
+        let lineH: Float = 23.0
+        let maxLines = max(1, min(4, Int(floor(maxHeight / lineH))))
+
+        let liveFinal = state.voiceLiveFinalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveVolatile = state.voiceLiveVolatileText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Priority 1: Live spoken user dictation while listening
+        if state.voiceRecording && (!liveFinal.isEmpty || !liveVolatile.isEmpty) {
+            let combined: String
+            if !liveFinal.isEmpty && !liveVolatile.isEmpty {
+                combined = liveFinal + " " + liveVolatile
+            } else {
+                combined = liveFinal.isEmpty ? liveVolatile : liveFinal
+            }
+            let lines = wrapCaptionLines(combined, maxWidth: maxWidth, role: .regular, sizePt: sizePt, atlas: atlas)
+            let visible = Array(lines.suffix(maxLines))
+            let col = liveFinal.isEmpty ? pal.textSecondary : pal.textPrimary
+            for (idx, line) in visible.enumerated() {
+                let lw = Float(atlas.measureWidth(text: line, role: .regular, sizePt: sizePt))
+                let fade: Float = (lines.count > maxLines && idx == 0) ? 0.55 : 0.92
+                ctx.drawLine(
+                    line,
+                    x: centerX - lw * 0.5,
+                    y: topY + Float(idx) * lineH,
+                    role: .regular,
+                    sizePt: sizePt,
+                    color: col,
+                    opacity: fade * alpha
+                )
+            }
+            return
+        }
+
+        // Priority 2: Active spoken brief or latest assistant reply
+        let captionRaw: String?
+        if state.isSpeakingReply, let spoken = state.voiceModeLastSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines), !spoken.isEmpty {
+            captionRaw = spoken
+        } else if let latestAssistant = latestAssistantCaption(in: state.entries) {
+            captionRaw = latestAssistant
+        } else if let spoken = state.voiceModeLastSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines), !spoken.isEmpty {
+            captionRaw = spoken
+        } else {
+            captionRaw = nil
+        }
+
+        guard let text = captionRaw, !text.isEmpty else { return }
+        let lines = wrapCaptionLines(text, maxWidth: maxWidth, role: .regular, sizePt: sizePt, atlas: atlas)
+        let visible = Array(lines.suffix(maxLines))
+        let isFresh = state.isSpeakingReply || state.livePhase == "working"
+        let baseOpacity: Float = isFresh ? 0.90 : 0.66
+        let col = isFresh ? pal.textPrimary : pal.textSecondary
+        for (idx, line) in visible.enumerated() {
+            let lw = Float(atlas.measureWidth(text: line, role: .regular, sizePt: sizePt))
+            let fade: Float = (lines.count > maxLines && idx == 0) ? 0.52 : 1.0
+            ctx.drawLine(
+                line,
+                x: centerX - lw * 0.5,
+                y: topY + Float(idx) * lineH,
+                role: .regular,
+                sizePt: sizePt,
+                color: col,
+                opacity: baseOpacity * fade * alpha
+            )
+        }
+    }
+
+    // MARK: - Pure-Metal Vector Glyphs
+
+    /// Draws 3 minimalist rounded acoustic bars (shared aesthetic for Voice Mode button & active mic).
+    public static func drawAcousticBars(
+        ctx: RenderContext,
+        centerX: Float,
+        centerY: Float,
+        level: Float,
+        time: Float,
+        color: SIMD4<Float>,
+        opacity: Float,
+        barWidth: Float = 2.6,
+        barSpacing: Float = 5.6,
+        maxBarHeight: Float = 18.0
+    ) {
+        let clamped = max(0.0, min(1.0, level))
+        let p0 = 0.5 + 0.5 * sin(time * 7.2)
+        let p1 = 0.5 + 0.5 * sin(time * 8.6 + 1.4)
+        let p2 = 0.5 + 0.5 * sin(time * 6.8 + 2.7)
+        let minH = max(4.5, maxBarHeight * 0.28)
+        let h0 = minH + (maxBarHeight * 0.68 - minH) * (0.28 + 0.72 * clamped) * (0.55 + 0.45 * p0)
+        let h1 = minH + (maxBarHeight - minH) * (0.35 + 0.65 * clamped) * (0.58 + 0.42 * p1)
+        let h2 = minH + (maxBarHeight * 0.68 - minH) * (0.28 + 0.72 * clamped) * (0.55 + 0.45 * p2)
+        let heights = [h0, h1, h2]
+        let r = barWidth * 0.5
+        for i in 0..<3 {
+            let h = heights[i]
+            let bx = centerX + Float(i - 1) * barSpacing - barWidth * 0.5
+            let by = centerY - h * 0.5
+            ctx.addSolidRect(
+                x: bx, y: by, w: barWidth, h: h,
+                radius: r, fill: color, border: .zero, borderWidth: 0,
+                opacity: opacity
+            )
+        }
+    }
+
+    /// Draws a clean pure-Metal microphone silhouette (capsule + base stem, plus subtle mute bar when muted).
+    private static func drawMicrophoneGlyph(
+        ctx: RenderContext,
+        centerX: Float,
+        centerY: Float,
+        muted: Bool,
+        color: SIMD4<Float>,
+        opacity: Float
+    ) {
+        // Capsule head
+        let capW: Float = 7.5
+        let capH: Float = 12.5
+        ctx.addSolidRect(
+            x: centerX - capW * 0.5,
+            y: centerY - 9.0,
+            w: capW,
+            h: capH,
+            radius: capW * 0.5,
+            fill: color,
+            border: .zero,
+            borderWidth: 0,
+            opacity: muted ? opacity * 0.55 : opacity
+        )
+        // Cradle horizontal bar + stem + foot
+        ctx.addSolidRect(
+            x: centerX - 6.5,
+            y: centerY + 4.5,
+            w: 13.0,
+            h: 1.8,
+            radius: 0.9,
+            fill: color,
+            border: .zero,
+            borderWidth: 0,
+            opacity: opacity * 0.85
+        )
+        ctx.addSolidRect(
+            x: centerX - 0.9,
+            y: centerY + 5.5,
+            w: 1.8,
+            h: 4.5,
+            radius: 0.9,
+            fill: color,
+            border: .zero,
+            borderWidth: 0,
+            opacity: opacity * 0.85
+        )
+        ctx.addSolidRect(
+            x: centerX - 4.0,
+            y: centerY + 9.2,
+            w: 8.0,
+            h: 1.8,
+            radius: 0.9,
+            fill: color,
+            border: .zero,
+            borderWidth: 0,
+            opacity: opacity * 0.85
+        )
+        if muted {
+            // Smooth overlapping diagonal mute slash
+            let steps = 22
+            for i in 0..<steps {
+                let t = Float(i) / Float(steps - 1)
+                let sx = (centerX - 8.5) + t * 17.0
+                let sy = (centerY - 8.5) + t * 17.0
+                ctx.addSolidRect(
+                    x: sx - 1.0, y: sy - 1.0, w: 2.0, h: 2.0,
+                    radius: 1.0, fill: color, border: .zero, borderWidth: 0,
+                    opacity: opacity
+                )
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private struct StatusLine {
+        let text: String
+        let dotColor: SIMD4<Float>?
+        let isAmber: Bool
+    }
+
+    private static func currentStatusLine(state: WorkspaceState) -> StatusLine {
+        if !state.pendingRequests.isEmpty || state.livePendingCount > 0 {
+            return StatusLine(
+                text: "Needs your input",
+                dotColor: SIMD4<Float>(0.98, 0.68, 0.24, 1.0),
+                isAmber: true
+            )
+        }
+        if state.voiceRecording {
+            return StatusLine(
+                text: "Listening",
+                dotColor: SIMD4<Float>(0.98, 0.44, 0.36, 1.0),
+                isAmber: false
+            )
+        }
+        if state.isSpeakingReply {
+            return StatusLine(
+                text: "Speaking · Tap orb to interrupt",
+                dotColor: nil,
+                isAmber: false
+            )
+        }
+        if state.livePhase == "working" || state.livePhase == "starting" {
+            if let tool = state.liveActiveTools.last {
+                let label = humanizeToolName(tool.name)
+                return StatusLine(text: label, dotColor: nil, isAmber: false)
+            }
+            if let firstActive = state.activeToolNames.last {
+                return StatusLine(text: humanizeToolName(firstActive), dotColor: nil, isAmber: false)
+            }
+            return StatusLine(text: "Thinking…", dotColor: nil, isAmber: false)
+        }
+        if state.voiceModeMuted {
+            return StatusLine(text: "Muted · Tap mic to talk", dotColor: nil, isAmber: false)
+        }
+        return StatusLine(text: "Ready · Tap orb or mic", dotColor: nil, isAmber: false)
+    }
+
+    private static func humanizeToolName(_ raw: String) -> String {
+        let clean = raw
+            .replacingOccurrences(of: "mcp__superspace__", with: "")
+            .replacingOccurrences(of: "_", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "Working…" }
+        return clean.prefix(1).uppercased() + clean.dropFirst() + "…"
+    }
+
+    private static func displayBackendName(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "antigravity", "gemini": return "Gemini"
+        default: return raw.prefix(1).uppercased() + raw.dropFirst()
+        }
+    }
+
+    /// Strips fenced code blocks & markdown punctuation so voice captions read like clean spoken prose.
+    public static func sanitizeCaptionText(_ raw: String) -> String {
+        var s = raw
+        // Remove fenced code blocks completely
+        if let re = try? NSRegularExpression(pattern: #"```[\s\S]*?```"#, options: []) {
+            s = re.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: " ")
+        }
+        // Strip markdown links `[label](url)` -> `label`
+        if let re = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^\)]+\)"#, options: []) {
+            s = re.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "$1")
+        }
+        // Strip heading/emphasis/code markers
+        for token in ["**", "__", "`", "### ", "## ", "# "] {
+            s = s.replacingOccurrences(of: token, with: "")
+        }
+        let collapsed = s
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed
+    }
+
+    private static func latestAssistantCaption(in entries: [ChatEntry]) -> String? {
+        for entry in entries.reversed() where entry.kind == "assistant" {
+            let cleaned = sanitizeCaptionText(entry.text)
+            if !cleaned.isEmpty {
+                return cleaned
+            }
+        }
+        return nil
+    }
+
+    private static func wrapCaptionLines(
+        _ text: String,
+        maxWidth: Float,
+        role: FontRole,
+        sizePt: CGFloat,
+        atlas: CoreTextAtlas
+    ) -> [String] {
+        let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return [] }
+        var lines: [String] = []
+        var current = ""
+        for word in words {
+            let candidate = current.isEmpty ? word : (current + " " + word)
+            let w = Float(atlas.measureWidth(text: candidate, role: role, sizePt: sizePt))
+            if w <= maxWidth || current.isEmpty {
+                current = candidate
+            } else {
+                lines.append(current)
+                current = word
+            }
+        }
+        if !current.isEmpty {
+            lines.append(current)
+        }
+        return lines
+    }
+
+    private static func truncateText(
+        _ text: String,
+        maxWidth: Float,
+        role: FontRole,
+        sizePt: CGFloat,
+        atlas: CoreTextAtlas
+    ) -> String {
+        if Float(atlas.measureWidth(text: text, role: role, sizePt: sizePt)) <= maxWidth {
+            return text
+        }
+        var s = text
+        while s.count > 1 && Float(atlas.measureWidth(text: s + "…", role: role, sizePt: sizePt)) > maxWidth {
+            s.removeLast()
+        }
+        return s + "…"
+    }
+}

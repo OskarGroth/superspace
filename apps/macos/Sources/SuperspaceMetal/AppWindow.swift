@@ -93,6 +93,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var briefPlaybackStatus: [String: BriefPlaybackStatus] = [:]
     private var hydratedBriefSessionId: String? = nil
     private var activeVoiceTurnSessionId: String? = nil
+    private var voiceModeSpokenEntryIds: Set<String> = []
+    private var voiceModeAutoResumeWorkItem: DispatchWorkItem? = nil
+    private var voiceModeFallbackSpeakWorkItem: DispatchWorkItem? = nil
+    private var prevLivePhaseForVoiceMode: String = "idle"
     private var announcedPendingRequestIds: Set<String> = []
     private var pendingBaselineSeenSessions: Set<String> = []
     private let attentionNotifier = AttentionNotifier()
@@ -562,8 +566,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self else { return }
             self.state.isSpeakingReply = isSpeaking
             self.state.speakingEntryId = isSpeaking ? entryId : nil
+            if isSpeaking, let text = spokenText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                self.state.voiceModeLastSpokenText = text
+            }
             if !isSpeaking {
                 self.state.speakingAudioLevel = 0
+                if self.state.voiceModeActive && !self.state.voiceModeMuted
+                    && self.state.livePhase != "working" && self.state.livePhase != "starting"
+                    && self.state.pendingRequests.isEmpty {
+                    self.scheduleVoiceModeAutoResume(delay: 0.32)
+                }
             }
             self.realtimeVoice.setTTSPlaybackActive(isSpeaking, spokenText: spokenText)
             self.state.markDirty()
@@ -571,9 +583,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         voiceOutput.onSpokenTextResolved = { [weak self] actualSpoken in
             guard let self else { return }
+            let clean = actualSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                self.state.voiceModeLastSpokenText = clean
+            }
             if self.voiceOutput.isSpeaking {
                 self.realtimeVoice.setTTSPlaybackActive(true, spokenText: actualSpoken)
             }
+            self.state.markDirty()
+            self.requestRender()
         }
         voiceOutput.onAudioLevel = { [weak self] level in
             guard let self else { return }
@@ -970,6 +988,139 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     func toggleVoiceRecording() {
         toggleVoiceDictation()
+    }
+
+    func enterVoiceMode() {
+        cancelVoiceModeTimers()
+        voiceOutput.stop(fadeMs: 25)
+        state.voiceLiveFinalText = ""
+        state.voiceLiveVolatileText = ""
+        state.voiceModeMuted = false
+        prevLivePhaseForVoiceMode = state.livePhase
+        // Mark pre-existing assistant entries as already read so entering Voice Mode never replays old history
+        for e in state.entries where e.kind == "assistant" {
+            voiceModeSpokenEntryIds.insert(e.id)
+        }
+        if !inHarnessMode && state.presentationMode == .osPlane && !state.isSummonedTarget {
+            controller.handle(action: .toggleSpaceSummon)
+        }
+        guard !inHarnessMode else {
+            state.markDirty()
+            requestRender()
+            return
+        }
+        if state.livePhase != "working" && state.livePhase != "starting" {
+            if !startRealtimeVoiceStreaming(autoCommitOnSilence: true) {
+                toggleLegacyVoiceDictation()
+            }
+        }
+        state.markDirty()
+        requestRender()
+    }
+
+    func exitVoiceMode() {
+        cancelVoiceModeTimers()
+        if realtimeVoice.mode == .streaming {
+            realtimeVoice.cancelStreaming()
+        }
+        voiceOutput.stop(fadeMs: 40)
+        state.voiceLiveFinalText = ""
+        state.voiceLiveVolatileText = ""
+        syncWakeWordStandby()
+        state.markDirty()
+        requestRender()
+    }
+
+    func toggleVoiceModeMute() {
+        cancelVoiceModeTimers()
+        if voiceOutput.isSpeaking {
+            // Instant barge-in: stop speech and listen immediately
+            voiceOutput.stop(fadeMs: 25)
+            state.voiceModeMuted = false
+            _ = startRealtimeVoiceStreaming(autoCommitOnSilence: true)
+            state.markDirty()
+            requestRender()
+            return
+        }
+        if realtimeVoice.mode == .streaming {
+            realtimeVoice.cancelStreaming()
+            state.voiceModeMuted = true
+            state.voiceLiveFinalText = ""
+            state.voiceLiveVolatileText = ""
+            state.markDirty()
+            requestRender()
+            return
+        }
+        state.voiceModeMuted = false
+        if !startRealtimeVoiceStreaming(autoCommitOnSilence: true) {
+            toggleLegacyVoiceDictation()
+        }
+        state.markDirty()
+        requestRender()
+    }
+
+    func handleVoiceModeOrbTap() {
+        cancelVoiceModeTimers()
+        if voiceOutput.isSpeaking {
+            // Barge-in: stop speaking & immediately listen
+            voiceOutput.stop(fadeMs: 25)
+            state.voiceModeMuted = false
+            _ = startRealtimeVoiceStreaming(autoCommitOnSilence: true)
+            state.markDirty()
+            requestRender()
+            return
+        }
+        if realtimeVoice.mode == .streaming {
+            let hasSpoken = !state.voiceLiveFinalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !state.voiceLiveVolatileText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasSpoken {
+                realtimeVoice.stopAndCommit()
+            } else {
+                realtimeVoice.cancelStreaming()
+                state.voiceModeMuted = true
+            }
+            state.markDirty()
+            requestRender()
+            return
+        }
+        if state.livePhase == "working" || state.livePhase == "starting" {
+            // Playful acknowledgment without aborting an in-flight turn
+            state.triggerSkyOrbReaction(.taskWink)
+            return
+        }
+        state.voiceModeMuted = false
+        if !startRealtimeVoiceStreaming(autoCommitOnSilence: true) {
+            toggleLegacyVoiceDictation()
+        }
+        state.markDirty()
+        requestRender()
+    }
+
+    private func cancelVoiceModeTimers() {
+        voiceModeAutoResumeWorkItem?.cancel()
+        voiceModeAutoResumeWorkItem = nil
+        voiceModeFallbackSpeakWorkItem?.cancel()
+        voiceModeFallbackSpeakWorkItem = nil
+    }
+
+    private func scheduleVoiceModeAutoResume(delay: TimeInterval) {
+        voiceModeAutoResumeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self,
+                  !self.inHarnessMode,
+                  self.state.voiceModeActive,
+                  !self.state.voiceModeMuted,
+                  !self.voiceOutput.isSpeaking,
+                  self.realtimeVoice.mode != .streaming,
+                  self.state.livePhase != "working",
+                  self.state.livePhase != "starting",
+                  self.state.pendingRequests.isEmpty else { return }
+            _ = self.startRealtimeVoiceStreaming(autoCommitOnSilence: true)
+            self.state.markDirty()
+            self.requestRender()
+        }
+        voiceModeAutoResumeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     func shutdownOSR() {
@@ -1573,6 +1724,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         stopDisplayLink()
         attentionNotifier.clearBadge()
         teardownHoldToTalkMonitors()
+        cancelVoiceModeTimers()
         realtimeVoice.shutdown()
         voiceOutput.stop(fadeMs: 0)
         voiceRecorder.cancel()
@@ -3046,6 +3198,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         case ",":
             controller.toggleSettingsSheet()
             return true
+        case "v" where flags.contains(.option):
+            controller.handle(action: state.voiceModeActive ? .exitVoiceMode : .enterVoiceMode)
+            return true
         case "v" where flags.contains(.shift):
             controller.handle(action: .toggleVoice)
             return true
@@ -3414,7 +3569,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             briefPlaybackStatus[brief.id] = .available
         }
 
-        guard !inHarnessMode, state.voiceReplyMode != .off else { return }
+        let isVoiceModeForSession = state.voiceModeActive && (brief.sessionId == state.activeSessionId)
+        guard !inHarnessMode, (state.voiceReplyMode != .off || isVoiceModeForSession) else { return }
 
         // Strict single designated playback device: untargeted or foreign-device briefs never auto-play.
         guard let target = brief.targetDeviceId, !target.isEmpty, target == localClientDeviceId else {
@@ -3422,16 +3578,25 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         let eligible: Bool
-        switch state.voiceReplyMode {
-        case .off:
-            eligible = false
-        case .voiceTurns:
-            eligible = brief.voiceRequested
-        case .always:
-            eligible = (brief.sessionId == state.activeSessionId)
+        if isVoiceModeForSession {
+            eligible = true
+        } else {
+            switch state.voiceReplyMode {
+            case .off:
+                eligible = false
+            case .voiceTurns:
+                eligible = brief.voiceRequested
+            case .always:
+                eligible = (brief.sessionId == state.activeSessionId)
+            }
         }
         guard eligible else { return }
 
+        if isVoiceModeForSession {
+            voiceModeFallbackSpeakWorkItem?.cancel()
+            voiceModeFallbackSpeakWorkItem = nil
+            state.voiceModeLastSpokenText = brief.text
+        }
         briefPlaybackStatus[brief.id] = .speaking
         // Match only via strict turn-interval + digest lookup (never speculatively bind to an earlier entry if transcript B is still in flight).
         let entryId: String? = (brief.sessionId == state.activeSessionId)
@@ -3440,6 +3605,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     && SuperspaceClient.matchBrief(forEntryId: entry.id, in: state.entries, briefs: [brief])?.id == brief.id
             })?.id
             : nil
+        if let entryId {
+            voiceModeSpokenEntryIds.insert(entryId)
+        }
 
         voiceOutput.speak(
             text: brief.text,
@@ -3481,6 +3649,49 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             activeVoiceTurnSessionId = nil
         }
 
+        // Dedicated Voice Mode turn-completion safety net:
+        // If the agent finished a turn cleanly without emitting a `voice_brief`, speak its latest reply
+        // after a 450ms grace window so the hands-free voice conversation never stalls in silence.
+        let prevPhase = prevLivePhaseForVoiceMode
+        prevLivePhaseForVoiceMode = state.livePhase
+        if state.voiceModeActive,
+           (prevPhase == "working" || prevPhase == "starting"),
+           state.livePhase == "idle",
+           state.pendingRequests.isEmpty {
+            voiceModeFallbackSpeakWorkItem?.cancel()
+            let fallback = DispatchWorkItem { [weak self] in
+                guard let self,
+                      !self.inHarnessMode,
+                      self.state.voiceModeActive,
+                      self.state.activeSessionId == sessionId,
+                      self.state.livePhase == "idle",
+                      self.state.pendingRequests.isEmpty,
+                      !self.voiceOutput.isSpeaking else { return }
+                if let latest = self.state.entries.last(where: { $0.kind == "assistant" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+                   !self.voiceModeSpokenEntryIds.contains(latest.id) {
+                    self.voiceModeSpokenEntryIds.insert(latest.id)
+                    let caption = VoiceModeView.sanitizeCaptionText(latest.text)
+                    if !caption.isEmpty {
+                        self.state.voiceModeLastSpokenText = caption
+                    }
+                    self.voiceOutput.speak(
+                        text: latest.text,
+                        entryId: latest.id,
+                        voice: self.state.voiceReplyPersona,
+                        sanitize: true,
+                        summaryMode: true,
+                        using: self.client
+                    )
+                    self.state.markDirty()
+                    self.requestRender()
+                } else if !self.state.voiceModeMuted {
+                    self.scheduleVoiceModeAutoResume(delay: 0.25)
+                }
+            }
+            voiceModeFallbackSpeakWorkItem = fallback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: fallback)
+        }
+
         guard let firstNew = newlyArrived.first else { return }
         // Strict single designated playback device: require an explicit, matching host-designated device.
         guard let hostDevice = state.activeSessionDeviceId,
@@ -3520,6 +3731,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if trimmed.isEmpty {
+            if state.voiceModeActive {
+                if !state.voiceModeMuted && state.livePhase != "working" && state.pendingRequests.isEmpty {
+                    scheduleVoiceModeAutoResume(delay: 0.28)
+                }
+                state.markDirty()
+                requestRender()
+                return
+            }
             state.composerStatusNote = "No speech detected"
             state.composerStatusExpiry = state.elapsedTime + 2.5
             state.markDirty()
@@ -3530,16 +3749,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if WakePhraseMatcher.isCancelPhrase(trimmed) {
             state.composerStatusNote = "Cancelled"
             state.composerStatusExpiry = state.elapsedTime + 2.5
+            if state.voiceModeActive && !state.voiceModeMuted && state.livePhase != "working" && state.pendingRequests.isEmpty {
+                scheduleVoiceModeAutoResume(delay: 0.35)
+            }
             state.markDirty()
             requestRender()
             return
         }
 
         let existingTrimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shouldAutoSend = autoSendEligible
-            && state.voiceAutoSend
-            && existingTrimmed.isEmpty
-            && state.pendingRequests.isEmpty
+        let shouldAutoSend = (state.voiceModeActive && state.pendingRequests.isEmpty)
+            || (autoSendEligible
+                && state.voiceAutoSend
+                && existingTrimmed.isEmpty
+                && state.pendingRequests.isEmpty)
 
         if shouldAutoSend {
             state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
@@ -3855,6 +4078,19 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 }
                 return
             }
+        }
+
+        if event.keyCode == 53 && state.voiceModeActive
+            && !state.newSessionSheet.isOpen && !state.pairHostSheet.isOpen && !renderer.commandPalette.isOpen {
+            controller.handle(action: .exitVoiceMode)
+            return
+        }
+
+        if event.keyCode == 49 && state.voiceModeActive
+            && !state.newSessionSheet.isOpen && !state.pairHostSheet.isOpen && !renderer.commandPalette.isOpen
+            && flags.isEmpty {
+            controller.handle(action: .voiceModeOrbTap)
+            return
         }
 
         if event.keyCode == 53 && voiceOutput.isSpeaking {

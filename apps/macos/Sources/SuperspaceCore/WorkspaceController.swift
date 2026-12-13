@@ -9,6 +9,10 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func copyToClipboard(_ text: String)
     func openExternalURL(_ url: URL)
     func toggleVoiceRecording()
+    func enterVoiceMode()
+    func exitVoiceMode()
+    func toggleVoiceModeMute()
+    func handleVoiceModeOrbTap()
     func syncOSRLifecycle()
     func shutdownOSR()
     func selectPreviewURL(_ url: URL)
@@ -51,6 +55,10 @@ public extension WorkspaceHostDelegate {
     func chatViewportHeightPt() -> Float { 0 }
     func insertChatImageData(_ data: Data, sessionId: String, imageKey: String) {}
     func syncPresentationMode(summoning: Bool) {}
+    func enterVoiceMode() {}
+    func exitVoiceMode() {}
+    func toggleVoiceModeMute() {}
+    func handleVoiceModeOrbTap() {}
     func runActiveSwiftUIPreview() {}
     func selectSwiftUIProjectPreview(_ id: String, confirmedPackageBuild: Bool) {}
     func selectSwiftUISimulator(_ udid: String) {}
@@ -691,6 +699,43 @@ public final class WorkspaceController {
         case .toggleVoice:
             hostDelegate?.toggleVoiceRecording()
 
+        case .enterVoiceMode:
+            state.voiceModeActive = true
+            state.voiceModeMuted = false
+            state.voiceModeSpring.target = 1.0
+            setFocus(.none)
+            hostDelegate?.enterVoiceMode()
+            state.markDirty()
+
+        case .exitVoiceMode:
+            state.voiceModeActive = false
+            state.voiceModeMuted = false
+            state.voiceModeSpring.target = 0.0
+            hostDelegate?.exitVoiceMode()
+            state.markDirty()
+
+        case .voiceModeToggleMute:
+            hostDelegate?.toggleVoiceModeMute()
+            state.markDirty()
+
+        case .voiceModeOrbTap:
+            hostDelegate?.handleVoiceModeOrbTap()
+            state.markDirty()
+
+        case .voiceModeToggleCaptions:
+            state.voiceModeShowCaptions.toggle()
+            state.markDirty()
+
+        case .voiceModeCyclePersona:
+            let allPersonas: [VoiceReplyPersona] = [.ari, .jarvis, .alba, .marius]
+            let idx = allPersonas.firstIndex(of: state.voiceReplyPersona) ?? 0
+            state.voiceReplyPersona = allPersonas[(idx + 1) % allPersonas.count]
+            state.currentPreferences.save(to: preferencesURL)
+            state.onVoicePreferencesChanged?()
+            state.composerStatusNote = "Voice: \(state.voiceReplyPersona.displayName)"
+            state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+
         case .toggleSettings:
             toggleSettingsSheet()
 
@@ -1165,6 +1210,8 @@ public final class WorkspaceController {
             }
         case .toggleVoice:
             handle(action: .toggleVoice)
+        case .toggleVoiceMode:
+            handle(action: state.voiceModeActive ? .exitVoiceMode : .enterVoiceMode)
         case .retryOutbox:
             handle(action: .retryOutbox)
         case .toggleOSPlane:

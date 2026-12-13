@@ -126,8 +126,10 @@ public enum SceneBuilder {
             ? lerpRect(soloChatRect, splitChatRect, t: CGFloat(companionPresence))
             : splitChatRect
 
-        let splitChromeAlpha = (1.0 - smoothstep(0.04, 0.48, expClamped)) * workspaceAlpha
-        let splitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha
+        let voiceT = Float(clamp01(state.voiceModeSpring.position))
+        let voiceWorkspaceReveal = 1.0 - smoothstep(0.0, 0.72, voiceT)
+        let splitChromeAlpha = (1.0 - smoothstep(0.04, 0.48, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
+        let splitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
 
         // Compute morphed + 120Hz spring-transitioned rects for each displayed companion slot
         var displaySlotRectsPt: [CGRect] = []
@@ -208,7 +210,7 @@ public enum SceneBuilder {
             let isFS = (idx == displayFSIdx)
             let presence = state.slotPresence(kind)
             let presenceAlpha = smoothstep(0.0, 0.72, presence)
-            let slotAlpha: Float = (isFS ? workspaceAlpha : splitChromeAlpha) * presenceAlpha
+            let slotAlpha: Float = (isFS ? workspaceAlpha : splitChromeAlpha) * presenceAlpha * voiceWorkspaceReveal
             if slotAlpha <= 0.01 || rectPt.width < 48 { continue }
 
             let slotRadiusPt: Float = isFS ? fsRadiusPt : 14.0
@@ -539,30 +541,66 @@ public enum SceneBuilder {
         )
 
         // 5. Top Chrome, Stage Bar, Port/Shader Pills, Search Bar, Morphing Sky Capsule & HUD (`.skyTop`)
-        let composerOut = SkyOverlayView.renderTopChromeAndCapsule(
-            ctx: ctx,
-            state: state,
-            slots: slots,
-            fsIdx: fsIdx,
-            webSlotRectPt: webSlotGeo?.rectPt,
-            webSlotOpacity: webSlotGeo?.opacity ?? 0,
-            shaderSlotRectPt: shaderSlotGeo?.rectPt,
-            shaderSlotOpacity: shaderSlotGeo?.opacity ?? 0,
-            appWindowSlotRectPt: appWindowSlotRectPt,
-            appWindowSlotOpacity: appWindowSlotOpacity,
-            webProvider: webProvider,
-            chatRect: chatRect,
-            capsuleRect: capsuleRect,
-            windowW: W,
-            expClamped: expClamped,
-            splitChatAlpha: splitChatAlpha,
-            workspaceAlpha: workspaceAlpha,
-            ambientBlend: ambientBlend,
-            ambientPillExpand: ambientPillExpand,
-            topInset: workspaceTopOffset,
-            useNativeOverlayComposer: useNativeOverlayComposer,
-            imageCache: imageCache
-        )
+        let composerOut: SkyOverlayView.ComposerRenderOutput
+        if voiceWorkspaceReveal > 0.02 {
+            composerOut = SkyOverlayView.renderTopChromeAndCapsule(
+                ctx: ctx,
+                state: state,
+                slots: slots,
+                fsIdx: fsIdx,
+                webSlotRectPt: webSlotGeo?.rectPt,
+                webSlotOpacity: webSlotGeo?.opacity ?? 0,
+                shaderSlotRectPt: shaderSlotGeo?.rectPt,
+                shaderSlotOpacity: shaderSlotGeo?.opacity ?? 0,
+                appWindowSlotRectPt: appWindowSlotRectPt,
+                appWindowSlotOpacity: appWindowSlotOpacity,
+                webProvider: webProvider,
+                chatRect: chatRect,
+                capsuleRect: capsuleRect,
+                windowW: W,
+                expClamped: expClamped,
+                splitChatAlpha: splitChatAlpha,
+                workspaceAlpha: workspaceAlpha * voiceWorkspaceReveal,
+                ambientBlend: ambientBlend,
+                ambientPillExpand: ambientPillExpand,
+                topInset: workspaceTopOffset,
+                useNativeOverlayComposer: useNativeOverlayComposer,
+                imageCache: imageCache
+            )
+        } else {
+            composerOut = SkyOverlayView.ComposerRenderOutput(
+                inputRectPt: .zero,
+                caretRectPt: .zero,
+                desiredHeightPt: CGFloat(composerH),
+                clampedScrollY: 0,
+                layout: nil
+            )
+        }
+
+        // 5V. Dedicated Serene Full-Canvas Voice Mode (ChatGPT-style Living Glass Companion stage)
+        if voiceT > 0.01 {
+            if voiceT > 0.55 {
+                // Keep only pending approval/question hit regions active beneath Voice Mode
+                ctx.hitRegions.removeAll { hit in
+                    switch hit.action {
+                    case .approveRequest, .denyRequest, .selectQuestionOption, .submitQuestionAnswers:
+                        return false
+                    default:
+                        return true
+                    }
+                }
+            }
+            VoiceModeView.render(
+                ctx: ctx,
+                state: state,
+                windowW: W,
+                windowH: H,
+                safeTopPt: safeTopPt,
+                safeBottomPt: safeBottomPt,
+                voiceT: voiceT,
+                hasApprovalCard: approvalCardRectPt != nil
+            )
+        }
 
         // 5G2. Quiet transient borderless Undo pill after an agent live-patches the active visual/surface/document.
         if let undo = state.undoableArtifactEdit,
