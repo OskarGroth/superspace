@@ -13,6 +13,7 @@ public struct LivingOrbAffectDirective: Equatable, Sendable {
     public let lookY: Float
     public let durationSeconds: Double
     public let source: String // "foundation_models" | "nl_embedding" | "stochastic_reflex"
+    public let latencyMs: Double
 
     public init(
         projection: LivingOrbProjection,
@@ -20,7 +21,8 @@ public struct LivingOrbAffectDirective: Equatable, Sendable {
         lookX: Float = 0,
         lookY: Float = 0,
         durationSeconds: Double = 2.6,
-        source: String
+        source: String,
+        latencyMs: Double = 0
     ) {
         // Hard security/semantic invariant: affect cues can NEVER emit `.needsYou`
         self.projection = (projection == .needsYou) ? .eyes : projection
@@ -29,6 +31,7 @@ public struct LivingOrbAffectDirective: Equatable, Sendable {
         self.lookY = max(-0.5, min(0.5, lookY))
         self.durationSeconds = max(0.8, min(6.0, durationSeconds))
         self.source = source
+        self.latencyMs = max(0, latencyMs)
     }
 }
 
@@ -219,10 +222,13 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
     public func evaluate(
         text: String,
         trigger: LivingOrbAffectTrigger,
+        recentMoodArc: [String] = [],
         preferFoundationModels: Bool = true,
         onDirective: @escaping @Sendable (LivingOrbAffectDirective) -> Void
     ) {
         let snippet = Self.sanitizeSnippet(text)
+        // Sanitize arc tokens strictly against known emote names so untrusted text can never enter via arc
+        let safeArc = recentMoodArc.suffix(3).compactMap { Self.parseSafeEmote($0).map(Self.emoteName) }
 
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
@@ -249,6 +255,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
             let directive = await self.computeDirective(
                 snippet: snippet,
                 trigger: trigger,
+                recentMoodArc: safeArc,
                 previousEmote: previousEmote,
                 preferFoundationModels: preferFoundationModels
             )
@@ -272,6 +279,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
     private func computeDirective(
         snippet: String,
         trigger: LivingOrbAffectTrigger,
+        recentMoodArc: [String],
         previousEmote: LivingOrbEmote?,
         preferFoundationModels: Bool
     ) async -> LivingOrbAffectDirective? {
@@ -279,12 +287,23 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
 
         #if canImport(FoundationModels)
         if preferFoundationModels, #available(macOS 26.0, *) {
+            let fmStart = ProcessInfo.processInfo.systemUptime
             if let fm = await evaluateWithFoundationModels(
                 snippet: snippet,
                 trigger: trigger,
+                recentMoodArc: recentMoodArc,
                 previousEmote: previousEmote
             ) {
-                return fm
+                let fmMs = max(0, (ProcessInfo.processInfo.systemUptime - fmStart) * 1000.0)
+                return LivingOrbAffectDirective(
+                    projection: fm.projection,
+                    emote: fm.emote,
+                    lookX: fm.lookX,
+                    lookY: fm.lookY,
+                    durationSeconds: fm.durationSeconds,
+                    source: fm.source,
+                    latencyMs: fmMs
+                )
             }
             // Do not perform expensive fallback scoring if we returned nil due to cancellation!
             guard !Task.isCancelled else { return nil }
@@ -294,21 +313,44 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
         guard !Task.isCancelled else { return nil }
 
         // Instant serialized on-device semantic embedding fallback (< 1 ms, cached prototype vectors)
+        let nlStart = ProcessInfo.processInfo.systemUptime
         if let nl = Self.evaluateWithNLEmbedding(
             snippet: snippet,
             trigger: trigger,
             previousEmote: previousEmote
         ) {
-            return nl
+            let nlMs = max(0, (ProcessInfo.processInfo.systemUptime - nlStart) * 1000.0)
+            return LivingOrbAffectDirective(
+                projection: nl.projection,
+                emote: nl.emote,
+                lookX: nl.lookX,
+                lookY: nl.lookY,
+                durationSeconds: nl.durationSeconds,
+                source: nl.source,
+                latencyMs: nlMs
+            )
         }
 
         guard !Task.isCancelled else { return nil }
 
-        return Self.evaluateWithStochasticFallback(
+        let fbStart = ProcessInfo.processInfo.systemUptime
+        if let fb = Self.evaluateWithStochasticFallback(
             snippet: snippet,
             trigger: trigger,
             previousEmote: previousEmote
-        )
+        ) {
+            let fbMs = max(0, (ProcessInfo.processInfo.systemUptime - fbStart) * 1000.0)
+            return LivingOrbAffectDirective(
+                projection: fb.projection,
+                emote: fb.emote,
+                lookX: fb.lookX,
+                lookY: fb.lookY,
+                durationSeconds: fb.durationSeconds,
+                source: fb.source,
+                latencyMs: fbMs
+            )
+        }
+        return nil
     }
 
     #if canImport(FoundationModels)
@@ -316,6 +358,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
     private func evaluateWithFoundationModels(
         snippet: String,
         trigger: LivingOrbAffectTrigger,
+        recentMoodArc: [String],
         previousEmote: LivingOrbEmote?
     ) async -> LivingOrbAffectDirective? {
         let model = SystemLanguageModel.default
@@ -331,8 +374,10 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
         Never choose needs_you.
         """
         let prevHint = previousEmote.map { "Avoid repeating emote '\(Self.emoteName($0))' unless clearly best." } ?? ""
+        let arcHint = recentMoodArc.isEmpty ? "" : "Recent mood arc: \(recentMoodArc.joined(separator: " -> "))"
         let prompt = """
         Event: \(trigger.rawValue)
+        \(arcHint)
         \(prevHint)
         <snippet_data>
         \(snippet)
@@ -592,7 +637,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
         }
     }
 
-    private static func emoteName(_ e: LivingOrbEmote) -> String {
+    public static func emoteName(_ e: LivingOrbEmote) -> String {
         switch e {
         case .curious: return "curious"
         case .happy: return "happy"

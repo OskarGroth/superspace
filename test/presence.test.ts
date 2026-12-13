@@ -15,6 +15,12 @@ import {
   type PermissionMode,
   type PresenceEvent,
 } from '../shared/types.ts';
+import {
+  applyPresenceEvent,
+  clearPresence,
+  presenceStore,
+  resolveWebCompanionState,
+} from '../web/src/state/presence.ts';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -208,5 +214,48 @@ describe('Living Glass Companion set_presence MCP tool', () => {
       messaging.close();
       db.close();
     }
+  });
+
+  it('validates web/mobile SSE presence store, rejects needs_you spoofing, and honors host waiting priority', () => {
+    clearPresence();
+    const now = 1_000_000;
+
+    // Rejects needs_you spoofing and invalid values
+    expect(applyPresenceEvent({ sessionId: 's1', projection: 'needs_you' }, now)).toBe(false);
+    expect(applyPresenceEvent({ sessionId: 's1', projection: 'unknown' }, now)).toBe(false);
+    expect(applyPresenceEvent({ sessionId: 's1' }, now)).toBe(false);
+    expect(presenceStore.get().bySession.s1).toBeUndefined();
+
+    // Accepts valid progress + clamps TTL and accounts for delayed `at` timestamps
+    expect(applyPresenceEvent({ sessionId: 's1', progress: 0.72, durationMs: 99_999, at: now - 2000 }, now)).toBe(true);
+    const active = presenceStore.get().bySession.s1;
+    expect(active?.projection).toBe('progress');
+    expect(active?.progress).toBeCloseTo(0.72, 3);
+    expect(active?.expiresAt).toBe(now + 13_000);
+
+    // Discards already-expired delayed mobile SSE events
+    expect(applyPresenceEvent({ sessionId: 's2', projection: 'eclipse', durationMs: 2000, at: now - 5000 }, now)).toBe(false);
+    expect(presenceStore.get().bySession.s2).toBeUndefined();
+
+    // Preserves determinate progress: 0 vs indeterminate undefined, and honors reaction semantics even alongside projection
+    expect(applyPresenceEvent({ sessionId: 's3', progress: 0, durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession.s3, now }).progress).toBe(0);
+    expect(applyPresenceEvent({ sessionId: 's4', projection: 'progress', durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession.s4, now }).progress).toBeUndefined();
+    expect(applyPresenceEvent({ sessionId: 's5', projection: 'calm', reaction: 'celebrate', durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession.s5, now })).toEqual({
+      projection: 'eyes',
+      emote: 'amazed',
+    });
+
+    // Host waiting strictly preempts agent presence
+    expect(resolveWebCompanionState({ isWaiting: true, isWorking: true, presence: active, now: now + 100 }).projection).toBe('needs_you');
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: true, presence: active, now: now + 100 }).projection).toBe('progress');
+    // Expired presence falls back cleanly to working / empty-stage eyes / calm
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: true, presence: active, now: now + 20_000 }).projection).toBe('thinking');
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, isEmptyThread: true, presence: active, now: now + 20_000 }).projection).toBe('eyes');
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, isEmptyThread: false, presence: active, now: now + 20_000 }).projection).toBe('calm');
+
+    clearPresence();
   });
 });

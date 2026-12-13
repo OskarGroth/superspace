@@ -23,7 +23,9 @@ import { desktopBridge } from '../desktop.ts';
 import { backendLabel, plainTitle } from '../format.ts';
 import { PendingCards } from '../Live.tsx';
 import { Markdown } from '../Markdown.tsx';
+import { LivingOrb } from '../LivingOrb.tsx';
 import { getConversation } from '../state/conversation.ts';
+import { presenceStore, resolveWebCompanionState } from '../state/presence.ts';
 import {
   exitImmersive,
   extractLatestSkyTurn,
@@ -265,6 +267,15 @@ function ImmersiveSessionHud(props: {
     if (hasPending() && props.hud === 'collapsed') return 'card';
     return props.hud;
   });
+
+  const presenceMap = fromStore(presenceStore);
+  const orbState = createMemo(() =>
+    resolveWebCompanionState({
+      isWaiting: isWaiting(),
+      isWorking: isWorking(),
+      presence: props.session?.id ? presenceMap().bySession[props.session.id] : undefined,
+    }),
+  );
 
   const isTypingMode = createMemo(() => inputFocused() || draft().trim().length > 0);
 
@@ -562,15 +573,12 @@ function ImmersiveSessionHud(props: {
             aria-label={effectiveHud() === 'collapsed' ? 'Show turn cards' : 'Hide turn cards'}
             onClick={() => toggleImmersiveHud()}
           >
-            <span
-              class={[
-                'sky-brand-orb',
-                {
-                  'is-waiting': isWaiting(),
-                  'is-working': !isWaiting() && isWorking(),
-                },
-              ]}
-              aria-hidden="true"
+            <LivingOrb
+              projection={orbState().projection}
+              emote={orbState().emote}
+              progress={orbState().progress}
+              size={22}
+              class="sky-brand-orb-canvas"
             />
           </button>
 

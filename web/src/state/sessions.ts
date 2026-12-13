@@ -4,6 +4,7 @@ import type { GoalRecord, SessionSummary } from '../../../shared/types.ts';
 import { openStream } from '../stream.ts';
 import { Store } from './store.ts';
 import { applyGoalEvent } from './goals.ts';
+import { applyPresenceEvent } from './presence.ts';
 
 export interface SessionsState {
   sessions?: SessionSummary[];
@@ -109,6 +110,8 @@ export function followSessions(): () => void {
         workspaceUpdates.update((cur) => ({ seq: cur.seq + 1, spaceId: ev.spaceId })),
       // Live host-owned Goal Contract updates (turns, pause/resume/stop, blind audit verdicts).
       goal: (ev: { sessionId?: string; goal?: GoalRecord | null }) => applyGoalEvent(ev),
+      // Live ephemeral Living Glass Companion presence updates (`set_presence` MCP -> SSE `presence`).
+      presence: (ev: unknown) => applyPresenceEvent(ev),
     },
     (connected) => sessions.update((s) => (s.connected === connected ? s : { ...s, connected })),
   );

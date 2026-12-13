@@ -2573,6 +2573,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     // MARK: - Continuous Trackpad Pinch Gesture (`NSMagnificationGestureRecognizer`)
 
     @objc private func handlePinch(_ rec: NSMagnificationGestureRecognizer) {
+        state.noteUserInput()
         state.markDirty()
         let loc = rec.location(in: self)
         let now = CACurrentMediaTime()
@@ -2741,6 +2742,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseMoved(with event: NSEvent) {
+        state.noteUserInput()
         let pt = convert(event.locationInWindow, from: nil)
         requestRender()
 
@@ -2788,6 +2790,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseDragged(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
         if swiftuiMouseDownActive,
@@ -2858,6 +2861,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseDown(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
 
@@ -3174,6 +3178,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
         if let webRect = webSlotRectPt(), webRect.contains(pt),
@@ -3332,6 +3337,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func scrollWheel(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
         let isPrecise = event.hasPreciseScrollingDeltas
@@ -4517,6 +4523,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     // MARK: - Keyboard Dispatch (Search, Selection, Terminal PTY, Web OSR, Composer)
 
     override func keyDown(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers ?? ""

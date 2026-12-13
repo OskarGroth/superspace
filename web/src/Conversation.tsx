@@ -23,6 +23,8 @@ import { toRows, workedFor, type Row, type ToolResult } from './rows.ts';
 import { post, requestIds, sessionPath } from './api.ts';
 import { fromStore } from './adapter.ts';
 import { sessions as sessionsState } from './state/sessions.ts';
+import { presenceStore, resolveWebCompanionState } from './state/presence.ts';
+import { LivingOrb } from './LivingOrb.tsx';
 import { select } from './state/route.ts';
 import { startOptions } from './settings.tsx';
 import { getConversation } from './state/conversation.ts';
@@ -281,6 +283,16 @@ export function Conversation(props: {
     return () => el.removeEventListener('superspace:open-file', onOpenFile);
   });
 
+  const presenceMap = fromStore(presenceStore);
+  const emptyHeroOrb = createMemo(() =>
+    resolveWebCompanionState({
+      isWaiting: (props.session.pendingCount ?? 0) > 0 || props.session.status === 'waiting',
+      isWorking: props.session.status === 'working',
+      isEmptyThread: true,
+      presence: presenceMap().bySession[props.session.id],
+    }),
+  );
+
   return (
     <div ref={(el) => (convEl = el)} class={['conversation', { embedded: !!props.embedded }]}>
       <header class="conv-head">
@@ -517,7 +529,20 @@ export function Conversation(props: {
           <Show
             when={view().rows.length > 0}
             fallback={
-              <Show when={live()} fallback={<div class="empty">No messages yet</div>}>
+              <Show
+                when={live()?.phase === 'working' ? live() : undefined}
+                fallback={
+                  <div class="empty empty-companion-hero">
+                    <LivingOrb
+                      projection={emptyHeroOrb().projection}
+                      emote={emptyHeroOrb().emote}
+                      progress={emptyHeroOrb().progress}
+                      size={88}
+                    />
+                    <span class="empty-companion-label">No messages yet</span>
+                  </div>
+                }
+              >
                 {(live) => (
                   <div class="rows">
                     <StreamingRow live={live()} />

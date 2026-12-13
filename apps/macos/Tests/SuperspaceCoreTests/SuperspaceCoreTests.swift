@@ -4240,6 +4240,25 @@ final class SuperspaceCoreTests: XCTestCase {
         let genBefore = ws.affectContextGeneration
         ws.activeSessionId = "s-stale"
         XCTAssertNotEqual(ws.affectContextGeneration, genBefore, "Session switch must invalidate pending affect generation")
+
+        // 10. Conversational monotonic mood decay + 0Hz-safe `.sleepy` idle wind-down on Empty-Stage Hero
+        let baseUptime = ProcessInfo.processInfo.systemUptime
+        ws.recordMoodSignal(forEmote: .amazed, at: baseUptime)
+        XCTAssertGreaterThan(ws.decayedMoodValence(at: baseUptime), 0.45)
+        XCTAssertEqual(ws.recentMoodArc.last, "amazed")
+        XCTAssertEqual(ws.desiredIdleEyeEmote(nowUptime: baseUptime), .happy, "Warm positive mood should hold a gentle happy idle smile")
+        XCTAssertEqual(ws.decayedMoodValence(at: baseUptime + 180.0), 0.0, accuracy: 0.001, "Mood must decay monotonically across 0Hz sleep")
+
+        ws.heroCompanionVisible = true
+        ws.livePhase = "idle"
+        ws.lastUserInputUptime = baseUptime - 75.0
+        XCTAssertEqual(ws.desiredIdleEyeEmote(nowUptime: baseUptime), .sleepy, "Untouched Empty-Stage Hero after 60s should wind down to sleepy")
+        let savedUserUptime = ws.lastUserInputUptime
+        let recentWall = CFAbsoluteTimeGetCurrent()
+        ws.lastActivityWallTime = recentWall
+        ws.wakeDisplaySilently()
+        XCTAssertEqual(ws.lastUserInputUptime, savedUserUptime, "Silent passive wake must never reset lastUserInputUptime")
+        XCTAssertGreaterThanOrEqual(ws.lastActivityWallTime, recentWall, "Silent passive wake must never shorten genuine activity grace window")
     }
 
     func testLivingOrbMetalShaderCompilesAndRendersAllProjectionsAndEmotes() throws {
