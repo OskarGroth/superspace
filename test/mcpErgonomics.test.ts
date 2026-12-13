@@ -2936,6 +2936,8 @@ describe('cross-backend tool & MCP ergonomics', () => {
     };
     expect(codexRedactLog({ t: 25, dir: 'out', msg: { method: 'item/completed', params: { item: frag17Item } } })).not.toContain('FRAG17-CANARY');
     expect((codexItemToEntries({ t: 25, item: frag17Item }).find((e) => e.kind === 'tool-result') as Extract<Entry, { kind: 'tool-result' }>).text).not.toContain('FRAG17-CANARY');
+    // Non-secret multi-block or truncated JSON outputs (e.g. `get_workspace`) stay readable without false-positive redaction,
+    // while truncated JSON containing an actual secret scrubs ONLY the secret value in place.
     const over65Item = {
       type: 'mcpToolCall',
       id: 'over-65',
@@ -2943,7 +2945,32 @@ describe('cross-backend tool & MCP ergonomics', () => {
       tool: 'read',
       result: { content: [...Array(64).fill('ok'), 'ok}'].map((text) => ({ type: 'text', text })) },
     };
-    expect((codexItemToEntries({ t: 25, item: over65Item }).find((e) => e.kind === 'tool-result') as Extract<Entry, { kind: 'tool-result' }>).text).toBe('[redacted: malformed structured output]');
+    const over65Text = (codexItemToEntries({ t: 25, item: over65Item }).find((e) => e.kind === 'tool-result') as Extract<Entry, { kind: 'tool-result' }>).text;
+    expect(over65Text).not.toContain('malformed structured output');
+    expect(over65Text).toContain('ok}');
+
+    const truncatedWorkspace = {
+      type: 'mcpToolCall',
+      id: 'trunc-ws',
+      server: 'superspace',
+      tool: 'get_workspace',
+      result: { text: '{\n  "spec": {\n    "spaceId": "main",\n    "title": "Orbital"' },
+    };
+    const truncWsText = (codexItemToEntries({ t: 25, item: truncatedWorkspace }).find((e) => e.kind === 'tool-result') as Extract<Entry, { kind: 'tool-result' }>).text;
+    expect(truncWsText).not.toContain('malformed structured output');
+    expect(truncWsText).toContain('"spaceId": "main"');
+
+    const truncatedWithSecret = {
+      type: 'mcpToolCall',
+      id: 'trunc-sec',
+      server: 'docs',
+      tool: 'read',
+      result: { text: '{\n  "spaceId": "main",\n  "api_key": "sk-trunc-secret-999' },
+    };
+    const truncSecText = (codexItemToEntries({ t: 25, item: truncatedWithSecret }).find((e) => e.kind === 'tool-result') as Extract<Entry, { kind: 'tool-result' }>).text;
+    expect(truncSecText).not.toContain('sk-trunc-secret-999');
+    expect(truncSecText).toContain('"spaceId": "main"');
+    expect(truncSecText).toContain('[redacted]');
     const competingBlocks = ['{"secret":"COMP1"}\n{"a":1', ',"token":"COMP2"}'];
     const compOut = codexItemToEntries({
       t: 25,

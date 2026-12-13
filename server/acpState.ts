@@ -147,18 +147,44 @@ function isSecretKeyName(key: string): boolean {
   return norm === 'auth' || NORMALIZED_SECRET_KEY.test(norm);
 }
 
-function looksMalformedJson(tr: string): boolean {
-  if (tr.startsWith('{')) return true;
-  if (tr.startsWith('[')) {
-    return tr.includes('{') || /"\s*:/.test(tr);
-  }
-  return false;
+/**
+ * Targeted inline secret scrubber for truncated/malformed JSON, NDJSON, or mixed prose/code
+ * tool output. Replaces ONLY values of keys matching `isSecretKeyName` (and `{ name, value }`
+ * secret entries) with `[redacted]`, preserving all legitimate non-secret output cleanly.
+ */
+function scrubInlineSecrets(s: string): string {
+  // Match `"key": value` and JSON-escaped `\"key\": \"value\"` (including tabs/newlines/escapes
+  // around the colon and truncated string values at end-of-input).
+  const kvRe =
+    /((?:\\*)"([^"\\\r\n]{1,120})(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*)((?:\\*)"(?:\\.|[^"\\\r\n])*(?:\\*")?|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/g;
+  let out = s.replace(kvRe, (match, prefix: string, key: string, rawVal: string) => {
+    if (!isSecretKeyName(key)) return match;
+    if (rawVal === '[redacted]' || rawVal === '"[redacted]"' || rawVal === '\\"[redacted]\\"') return match;
+    const escMatch = /^(\\*)"/.exec(rawVal);
+    if (escMatch) {
+      const esc = escMatch[1] ?? '';
+      return `${prefix}${esc}"[redacted]${esc}"`;
+    }
+    return `${prefix}"[redacted]"`;
+  });
+
+  // Also scrub inline `{ "name": "<secretKey>", ..., "value": "<secret>" }` pairs.
+  const nameValRe =
+    /((?:\\*)"name(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*(?:\\*)"([^"\\\r\n]{1,120})(?:\\*)"[^}\n]{0,200}(?:\\*)"value(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*)((?:\\*)"(?:\\.|[^"\\\r\n])*(?:\\*")?)/g;
+  out = out.replace(nameValRe, (match, prefix: string, name: string, rawVal: string) => {
+    if (!isSecretKeyName(name)) return match;
+    const escMatch = /^(\\*)"/.exec(rawVal);
+    const esc = escMatch?.[1] ?? '';
+    return `${prefix}${esc}"[redacted]${esc}"`;
+  });
+
+  return out;
 }
 
 /**
- * Redacts structured secrets inside JSON or NDJSON text strings (including nested JSON-encoded
- * strings up to bounded depth), failing closed on truncated or malformed JSON objects/arrays so
- * credentials never leak in logs or transcripts.
+ * Redacts structured secrets inside JSON, NDJSON, or mixed tool-output strings (including nested
+ * JSON-encoded strings up to bounded depth). Never wipes legitimate non-secret output when JSON
+ * is truncated or mixed with prose/code — scrubs only matching secret fields in place.
  */
 const MAX_JSON_STRING_DEPTH = 4;
 
@@ -176,203 +202,102 @@ export function isStandaloneValidJson(s: string): boolean {
 export function redactJsonText(s: string, depth = 0): string {
   const tr = s.trim();
   if (!tr) return s;
+
+  // 1. JSON-encoded string literal (`"{\"token\":\"...\"}"`)
   if (tr.startsWith('"')) {
     try {
       const parsedStr = JSON.parse(tr);
       if (typeof parsedStr === 'string') {
-        const innerTrim = parsedStr.trim();
-        if (innerTrim.startsWith('{') || innerTrim.startsWith('[') || innerTrim.startsWith('"') || innerTrim.includes('\n')) {
-          if (depth >= MAX_JSON_STRING_DEPTH) {
-            return '[redacted: deeply nested structured output]';
-          }
-          const safeInner = redactJsonText(parsedStr, depth + 1);
-          return safeInner !== parsedStr ? JSON.stringify(safeInner) : s;
+        if (depth >= MAX_JSON_STRING_DEPTH) {
+          const scrubbed = scrubInlineSecrets(parsedStr);
+          return scrubbed !== parsedStr ? JSON.stringify(scrubbed) : s;
         }
-        return s;
+        const safeInner = redactJsonText(parsedStr, depth + 1);
+        return safeInner !== parsedStr ? JSON.stringify(safeInner) : s;
       }
     } catch {
-      // Not a valid JSON string literal; fall through to fragment checks.
+      // Not a valid JSON string literal; fall through to inline secret scrubbing.
     }
   }
-  const startsStructured = tr.startsWith('{') || tr.startsWith('[');
-  if (startsStructured) {
+
+  // 2. Valid standalone JSON object or array
+  if (tr.startsWith('{') || tr.startsWith('[')) {
     if (depth >= MAX_JSON_STRING_DEPTH) {
-      return '[redacted: deeply nested structured output]';
+      return scrubInlineSecrets(s);
     }
     try {
       const parsed = JSON.parse(tr);
-      try {
-        const safe = redactStructuredSecrets(parsed, { scrubJsonStrings: true, jsonDepth: depth + 1, inOutput: true });
-        return safe !== parsed ? JSON.stringify(safe, null, 2) : s;
-      } catch {
-        return '[redacted: failed to sanitize structured output]';
-      }
+      const safe = redactStructuredSecrets(parsed, { scrubJsonStrings: true, jsonDepth: depth + 1, inOutput: true });
+      return safe !== parsed ? JSON.stringify(safe, null, 2) : s;
     } catch {
-      // Fall through to NDJSON check or fail-closed malformed check below.
+      // Truncated or multi-object NDJSON; fall through below.
     }
   }
-  // Matches `"key":` both single-line and split across lines (`"token"\n: "CANARY"`).
-  const hasJsonKvFragment = /"[^"\n]+"\s*:/.test(tr);
+
+  // 3. Multi-line NDJSON / mixed prose + JSON lines
   if (tr.includes('\n')) {
-    const rawLines = s.split('\n');
-    let sawStructuredLine = false;
-    let sawMalformedStructured = false;
-    let allNonEmptyValidJson = true;
     let anyChanged = false;
-    const nonStructuredLines: string[] = [];
-    const trHasJsonMarkers = tr.includes('{') || hasJsonKvFragment;
-    const outLines = rawLines.map((rawLine) => {
+    const outLines = s.split('\n').map((rawLine) => {
       const ln = rawLine.trim();
       if (!ln) return rawLine;
-      const lineStartsStructured = ln.startsWith('{') || ln.startsWith('[');
-      // Only flag genuine dangling JSON key-value fragments (never ordinary JS/Swift/C code blocks ending in `}` or `]`).
-      const lineHasFragment =
-        /"[^"\n]+"\s*:/.test(ln) ||
-        /^:\s*/.test(ln) ||
-        (hasJsonKvFragment && (ln === '}' || ln === ']'));
-      if (!lineStartsStructured) {
-        nonStructuredLines.push(ln);
-        let parsedScalar = false;
-        let parsedVal: unknown;
+      if (depth < MAX_JSON_STRING_DEPTH && (ln.startsWith('{') || ln.startsWith('[') || ln.startsWith('"'))) {
         try {
-          parsedVal = JSON.parse(ln);
-          parsedScalar = true;
-        } catch {
-          allNonEmptyValidJson = false;
-        }
-        if (parsedScalar && typeof parsedVal === 'string') {
-          const safeScalar = redactJsonText(ln, depth);
-          if (safeScalar !== ln) {
-            anyChanged = true;
-            return safeScalar;
+          const parsed = JSON.parse(ln);
+          if (typeof parsed === 'string') {
+            const safeInner = redactJsonText(parsed, depth + 1);
+            if (safeInner !== parsed) {
+              anyChanged = true;
+              return JSON.stringify(safeInner);
+            }
+            return rawLine;
           }
-          return rawLine;
+          if (parsed && typeof parsed === 'object') {
+            const safe = redactStructuredSecrets(parsed, { scrubJsonStrings: true, jsonDepth: depth + 1, inOutput: true });
+            if (safe !== parsed) {
+              anyChanged = true;
+              return JSON.stringify(safe);
+            }
+            return rawLine;
+          }
+        } catch {
+          // Fall through to cross-line inline secret scrubbing below.
         }
-        if (!parsedScalar && lineHasFragment) {
-          sawMalformedStructured = true;
-        }
-        return rawLine;
       }
-      sawStructuredLine = true;
-      if (depth >= MAX_JSON_STRING_DEPTH) {
-        return rawLine;
-      }
-      try {
-        const parsed = JSON.parse(ln);
-        const safe = redactStructuredSecrets(parsed, { scrubJsonStrings: true, jsonDepth: depth + 1, inOutput: true });
-        if (safe !== parsed) {
-          anyChanged = true;
-          return JSON.stringify(safe);
-        }
-        return rawLine;
-      } catch {
-        allNonEmptyValidJson = false;
-        nonStructuredLines.push(ln);
-        if (looksMalformedJson(ln) || trHasJsonMarkers) {
-          sawMalformedStructured = true;
-        }
-        return rawLine;
-      }
+      return rawLine;
     });
-    if (sawStructuredLine && depth >= MAX_JSON_STRING_DEPTH) {
-      return '[redacted: deeply nested structured output]';
-    }
-    const danglingKvInNonStructured = nonStructuredLines.length > 0 && /"[^"\n]+"\s*:/.test(nonStructuredLines.join('\n'));
-    // Fail closed if ANY structured line is malformed OR if non-structured lines contain cross-line
-    // JSON key-value syntax (`"token"\n: "CANARY"`) while not every non-empty line is valid JSON.
-    if (sawMalformedStructured || (danglingKvInNonStructured && !allNonEmptyValidJson)) {
-      return '[redacted: malformed structured output]';
-    }
-    if (sawStructuredLine || anyChanged) {
-      return anyChanged ? outLines.join('\n') : s;
-    }
+    const joined = anyChanged ? outLines.join('\n') : s;
+    const scrubbed = scrubInlineSecrets(joined);
+    return scrubbed;
   }
-  if ((startsStructured && looksMalformedJson(tr)) || hasJsonKvFragment) {
-    return '[redacted: malformed structured output]';
-  }
-  return s;
-}
 
-function isStandaloneJsonContainer(s: string): boolean {
-  const tr = s.trim();
-  if (!tr || (!tr.startsWith('{') && !tr.startsWith('['))) return false;
-  try {
-    JSON.parse(tr);
-    return true;
-  } catch {
-    return false;
-  }
+  return scrubInlineSecrets(s);
 }
 
 /**
- * Checks newline-joined reconstruction across all blocks AND contiguous/newline reconstruction
- * across every bounded non-container span (accounting for fragments that may independently parse
- * as JSON scalars like strings/numbers), failing closed on mixed or competing splits while
- * preserving legitimate standalone JSON + plain prose blocks.
+ * Checks joined reconstruction across multi-block tool outputs so secrets split across adjacent
+ * text blocks are always scrubbed in place, while innocent multi-block outputs remain untouched.
  */
 export function redactJoinedBlocks(parts: string[], depth = 0): string | undefined {
   const newlineJoined = parts.join('\n');
   const safeNewline = redactJsonText(newlineJoined, depth);
-  const newlineChanged = safeNewline !== newlineJoined;
-
-  // Sweep maximal runs of elements that are not standalone `{...}` / `[...]` JSON containers:
-  // - For runs of length 2..MAX_SPAN_WIDTH (16), exhaustively check EVERY contiguous sub-span.
-  // - For runs exceeding MAX_SPAN_WIDTH (> 16), fail closed immediately if ANY element contains
-  //   JSON structural/quote/colon syntax (`{ } [ ] " :`) so no multi-fragment split can ever escape.
-  const MAX_SPAN_WIDTH = 16;
-  let spanRedacted = false;
-  let singleSpanResult: string | undefined;
-  let singleSpanCount = 0;
-  let i = 0;
-  while (i < parts.length) {
-    if (isStandaloneJsonContainer(parts[i]!)) {
-      i++;
-      continue;
-    }
-    let j = i;
-    while (j < parts.length && !isStandaloneJsonContainer(parts[j]!)) j++;
-    const runLen = j - i;
-    if (runLen > MAX_SPAN_WIDTH) {
-      if (parts.slice(i, j).some((p) => /[{}[\]":]/.test(p))) {
-        spanRedacted = true;
-        break;
-      }
-      i = j;
-      continue;
-    }
-    if (runLen >= 2) {
-      for (let start = i; start < j && !spanRedacted; start++) {
-        for (let end = start + 2; end <= j; end++) {
-          const slice = parts.slice(start, end);
-          const concat = slice.join('');
-          const safeConcat = redactJsonText(concat, depth);
-          const concatChg = safeConcat !== concat;
-          const nl = slice.join('\n');
-          const safeNl = redactJsonText(nl, depth);
-          const nlChg = safeNl !== nl;
-          if (concatChg || nlChg) {
-            singleSpanCount++;
-            if (start === 0 && end === parts.length && concatChg && nlChg && safeConcat === safeNl) {
-              singleSpanResult = safeConcat;
-            } else {
-              spanRedacted = true;
-              break;
-            }
-          }
-        }
-      }
-    }
-    i = j;
-  }
-
-  if (!newlineChanged && !spanRedacted && singleSpanCount === 0) {
+  const concatJoined = parts.join('');
+  const safeConcat = redactJsonText(concatJoined, depth);
+  const nlChanged = safeNewline !== newlineJoined;
+  const concatChanged = safeConcat !== concatJoined;
+  if (!nlChanged && !concatChanged) {
     return undefined;
   }
-  if (spanRedacted) {
-    return '[redacted: malformed structured output]';
+  // If concatenating without newlines caught a secret split mid-key/mid-string (which newline-join missed),
+  // return the scrubbed contiguous string; otherwise return the scrubbed newline-joined output.
+  if (concatChanged && !nlChanged) {
+    return safeConcat;
   }
-  if (singleSpanResult !== undefined) {
-    return !newlineChanged || safeNewline === singleSpanResult ? singleSpanResult : '[redacted: malformed structured output]';
+  // If both changed, check if concat caught additional secrets beyond newline-join (e.g. split key + separate secret).
+  if (concatChanged && nlChanged) {
+    const nlRescrubbed = redactJsonText(safeNewline.replace(/\n/g, ''), depth);
+    if (nlRescrubbed !== safeNewline.replace(/\n/g, '')) {
+      return safeConcat;
+    }
   }
   return safeNewline;
 }
