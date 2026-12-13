@@ -456,7 +456,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 )
                 return
             }
-            let helperURL = rawHelperURL.resolvingSymlinksInPath()
+            let helperURL = URL(fileURLWithPath: SwiftUISourceExtractor.canonicalSeatbeltPath(rawHelperURL.path))
 
             guard let toolchain = Self.resolveSwiftCToolchain() else {
                 self.failBuild(
@@ -467,9 +467,9 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 return
             }
 
-            // Canonicalize scratchDir so Seatbelt matches real `/private/var/folders/...` paths!
-            let scratchDir = FileManager.default.temporaryDirectory
-                .resolvingSymlinksInPath()
+            // Canonicalize via Darwin.realpath so Seatbelt receives `/private/var/folders/...` (URL.resolvingSymlinksInPath strips `/private`!)
+            let canonicalTempRoot = SwiftUISourceExtractor.canonicalSeatbeltPath(FileManager.default.temporaryDirectory.path)
+            let scratchDir = URL(fileURLWithPath: canonicalTempRoot, isDirectory: true)
                 .appendingPathComponent("ss-swiftui-\(UUID().uuidString)", isDirectory: true)
             let scratchTmp = scratchDir.appendingPathComponent("tmp", isDirectory: true)
             let scratchHome = scratchDir.appendingPathComponent("home", isDirectory: true)
@@ -517,8 +517,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                     self.failBuild(gen: gen, note: "Missing workspace root for SwiftPM build", diagnostics: [])
                     return
                 }
-                let wsReal = URL(fileURLWithPath: wsRoot).resolvingSymlinksInPath().path
-                let pkgReal = URL(fileURLWithPath: pkgRoot).resolvingSymlinksInPath().path
+                let wsReal = SwiftUISourceExtractor.canonicalSeatbeltPath(wsRoot)
+                let pkgReal = SwiftUISourceExtractor.canonicalSeatbeltPath(pkgRoot)
                 let wsPrefix = wsReal.hasSuffix("/") ? wsReal : (wsReal + "/")
                 guard pkgReal == wsReal || pkgReal.hasPrefix(wsPrefix) else {
                     try? FileManager.default.removeItem(at: scratchDir)
@@ -543,10 +543,12 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                     arguments: [
                         "-p", spmProfile,
                         "/usr/bin/swift", "build",
+                        "--disable-sandbox",
                         "--package-path", pkgReal,
                         "--scratch-path", spmScratch.path,
                         "--disable-automatic-resolution",
                         "--skip-update",
+                        "-Xswiftc", "-Xfrontend", "-Xswiftc", "-disable-sandbox",
                         "--target", mod
                     ],
                     cwd: scratchDir.path,
@@ -575,6 +577,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                     arguments: [
                         "-p", spmProfile,
                         "/usr/bin/swift", "build",
+                        "--disable-sandbox",
                         "--package-path", pkgReal,
                         "--scratch-path", spmScratch.path,
                         "--show-bin-path"
@@ -612,12 +615,15 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             }
 
             // Invoke resolved `swiftc -sdk <sdkPath>` directly under Seatbelt (avoids xcrun_db writes outside scratchDir!)
+            // Pass `-Xfrontend -disable-sandbox` so `swift-plugin-server` (for @State/@Observable macros) runs cleanly
+            // inside our outer deny-by-default Seatbelt sandbox without attempting forbidden nested `sandbox_apply`.
             var swiftcArgs: [String] = [
                 "-p", compilerProfile,
                 toolchain.swiftcPath,
                 "-sdk", toolchain.sdkPath,
                 "-emit-library",
                 "-Onone",
+                "-Xfrontend", "-disable-sandbox",
                 "-module-cache-path", moduleCacheDir.path,
                 "-suppress-warnings",
                 "-o", dylibFile.path,
@@ -640,8 +646,9 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
 
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0).rounded())
             if compileRes.exitCode != 0 || !FileManager.default.fileExists(atPath: dylibFile.path) {
-                let parsed = SwiftUICompilerDiagnosticParser.parse(compileRes.stderr, lineOffset: wrapped.userCodeLineOffset)
-                let fallback = compileRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                let combinedOut = compileRes.stderr.isEmpty ? compileRes.stdout : compileRes.stderr
+                let parsed = SwiftUICompilerDiagnosticParser.parse(combinedOut, lineOffset: wrapped.userCodeLineOffset)
+                let fallback = combinedOut.trimmingCharacters(in: .whitespacesAndNewlines)
                 let diags = parsed.isEmpty
                     ? [SwiftUICompileDiagnostic(
                         line: 1, column: 1, severity: "error",
@@ -978,16 +985,35 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             )
             guard self.isCurrentGeneration(gen) else { return }
 
+            // Launch Xcode 27 DeviceHub.app (or Xcode 16/26 Simulator.app) without stealing focus
+            let openArgs = Self.simulatorAppOpenArguments(udid: udid)
             _ = Self.runProcessWithTimeout(
                 executable: "/usr/bin/open",
-                arguments: ["-g", "-a", "Simulator", "--args", "-CurrentDeviceUDID", udid],
+                arguments: openArgs,
                 environment: env,
                 timeoutSeconds: 8.0
             )
             guard self.isCurrentGeneration(gen) else { return }
 
-            self.pollAndAttachSimulatorWindow(gen: gen, runKey: runKey, udid: udid, deviceName: deviceName, osVersion: osVersion, attemptsRemaining: 12)
+            self.pollAndAttachSimulatorWindow(gen: gen, runKey: runKey, udid: udid, deviceName: deviceName, osVersion: osVersion, attemptsRemaining: 16)
         }
+    }
+
+    /// Resolves the installed Simulator host app on this Mac:
+    /// Xcode 27+ uses `DeviceHub.app` (`com.apple.dt.Devices`), while Xcode 16/26 uses `Simulator.app`.
+    private static func simulatorAppOpenArguments(udid: String) -> [String] {
+        let fm = FileManager.default
+        let devDir = resolveSwiftCToolchain()?.developerDir ?? "/Applications/Xcode.app/Contents/Developer"
+        let xcodeContents = URL(fileURLWithPath: devDir).deletingLastPathComponent()
+        let deviceHub = xcodeContents.appendingPathComponent("Applications/DeviceHub.app").path
+        if fm.fileExists(atPath: deviceHub) {
+            return ["-g", deviceHub, "--args", "-CurrentDeviceUDID", udid]
+        }
+        let classicSim = URL(fileURLWithPath: devDir).appendingPathComponent("Applications/Simulator.app").path
+        if fm.fileExists(atPath: classicSim) {
+            return ["-g", classicSim, "--args", "-CurrentDeviceUDID", udid]
+        }
+        return ["-g", "-a", "Simulator", "--args", "-CurrentDeviceUDID", udid]
     }
 
     private func pollAndAttachSimulatorWindow(gen: UInt64, runKey: String, udid: String, deviceName: String, osVersion: String, attemptsRemaining: Int) {
@@ -1006,20 +1032,36 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
 
             let simWindows = (content?.windows ?? []).filter { w in
                 let bundle = w.owningApplication?.bundleIdentifier ?? ""
-                return bundle == "com.apple.iphonesimulator" && w.frame.width >= 120 && w.frame.height >= 160
+                let isSimHost = (bundle == "com.apple.iphonesimulator" || bundle == "com.apple.dt.Devices")
+                return isSimHost && w.frame.width >= 120 && w.frame.height >= 160
             }
 
-            // Always require positive device AND runtime version matching (when osVersion is known)
-            // so a sole window running a different iOS runtime can never be mistakenly attached.
-            var matches = simWindows.filter { Self.simulatorWindowTitle($0.title ?? "", matchesDeviceName: deviceName) }
-            if !osVersion.isEmpty {
+            // 1. Prefer exact device name + runtime version match (disambiguates identical device names across runtimes).
+            let nameMatches = simWindows.filter { Self.simulatorWindowTitle($0.title ?? "", matchesDeviceName: deviceName) }
+            var matches = nameMatches
+            if !osVersion.isEmpty && !matches.isEmpty {
                 let verNum = osVersion
                     .replacingOccurrences(of: "iOS ", with: "")
                     .replacingOccurrences(of: "iPadOS ", with: "")
                     .trimmingCharacters(in: .whitespaces)
-                matches = matches.filter { w in
+                let runtimeMatches = matches.filter { w in
                     let t = w.title ?? ""
                     return t.contains(osVersion) || (!verNum.isEmpty && t.contains(verNum))
+                }
+                if !runtimeMatches.isEmpty {
+                    matches = runtimeMatches
+                } else if matches.count > 1 {
+                    // Multiple same-name devices and none carry the requested runtime -> refuse ambiguous match!
+                    matches = []
+                }
+            }
+
+            // 2. Xcode 27 DeviceHub.app hosts simulators inside a unified "Device Hub" window when no separate
+            // per-device window title is exposed; attach unambiguously when exactly one DeviceHub window is open.
+            if matches.isEmpty {
+                let hubWindows = simWindows.filter { ($0.owningApplication?.bundleIdentifier ?? "") == "com.apple.dt.Devices" }
+                if hubWindows.count == 1 {
+                    matches = hubWindows
                 }
             }
 
@@ -1599,10 +1641,10 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             environment: env,
             timeoutSeconds: 5.0
         )
-        let swiftc = URL(fileURLWithPath: swRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().path
-        let sdk = URL(fileURLWithPath: sdkRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().path
+        let swiftc = SwiftUISourceExtractor.canonicalSeatbeltPath(swRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+        let sdk = SwiftUISourceExtractor.canonicalSeatbeltPath(sdkRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
         let devRaw = devRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dev = devRaw.isEmpty ? "/Applications/Xcode.app/Contents/Developer" : URL(fileURLWithPath: devRaw).resolvingSymlinksInPath().path
+        let dev = devRaw.isEmpty ? "/Applications/Xcode.app/Contents/Developer" : SwiftUISourceExtractor.canonicalSeatbeltPath(devRaw)
         guard swRes.exitCode == 0, sdkRes.exitCode == 0,
               FileManager.default.isExecutableFile(atPath: swiftc),
               FileManager.default.fileExists(atPath: sdk) else {

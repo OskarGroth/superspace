@@ -3125,11 +3125,16 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(hostSb.contains("SecurityServer"))
         XCTAssertTrue(hostSb.contains("dev.superspace.swiftui.123.1"))
         XCTAssertTrue(hostSb.contains("(subpath \"/tmp/ss-test/tmp\")"))
+        XCTAssertTrue(hostSb.contains("(subpath \"/private/tmp/ss-test/tmp\")"))
 
-        let compSb = SwiftUISourceExtractor.buildCompilerSeatbeltProfile(scratchDir: "/tmp/ss-comp")
+        let compSb = SwiftUISourceExtractor.buildCompilerSeatbeltProfile(scratchDir: "/var/folders/test/T/ss-comp")
         XCTAssertTrue(compSb.contains("(deny default)"))
         XCTAssertFalse(compSb.contains("(allow default)"))
         XCTAssertFalse(compSb.contains("network"))
+        XCTAssertTrue(compSb.contains("(subpath \"/private/var/folders/test/T/ss-comp\")"))
+        XCTAssertTrue(compSb.contains("(allow process-info* (target same-sandbox))"))
+        XCTAssertTrue(compSb.contains("(allow signal (target same-sandbox))"))
+        XCTAssertTrue(SwiftUISourceExtractor.canonicalSeatbeltPath(FileManager.default.temporaryDirectory.path).hasPrefix("/private/"))
 
         // 5. Approval gate binds to exact (id, revision, contentDigest), rejects stale approvals, and fires teardown on close
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CryptoKit
 import Metal
 
@@ -624,6 +625,28 @@ public enum SwiftUISourceExtractor {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
+    /// Resolves a filesystem path to the true kernel realpath expected by macOS Seatbelt (`sandbox-exec`).
+    /// Unlike `URL.resolvingSymlinksInPath()`, which strips `/private` from `/var`, `/tmp`, and `/etc`
+    /// on Apple platforms, `Darwin.realpath` preserves `/private/...` so Seatbelt rules match kernel vnode paths.
+    public static func canonicalSeatbeltPath(_ path: String) -> String {
+        if !path.isEmpty, let cPtr = path.withCString({ Darwin.realpath($0, nil) }) {
+            defer { free(cPtr) }
+            return String(cString: cPtr)
+        }
+        if path == "/var" || path.hasPrefix("/var/") ||
+           path == "/tmp" || path.hasPrefix("/tmp/") ||
+           path == "/etc" || path.hasPrefix("/etc/") {
+            return "/private" + path
+        }
+        return path
+    }
+
+    private static func seatbeltPathVariants(_ path: String) -> [String] {
+        guard !path.isEmpty else { return [] }
+        let canon = canonicalSeatbeltPath(path)
+        return (canon == path) ? [path] : [path, canon]
+    }
+
     /// Builds a strict **deny-by-default** macOS Seatbelt sandbox profile for compiling SwiftUI artifacts
     /// and local SwiftPM targets. Zero network access, zero `$HOME` access, zero Keychain access,
     /// and file writes strictly confined to the canonical per-run `scratchDir` and `/dev/null`.
@@ -632,12 +655,19 @@ public enum SwiftUISourceExtractor {
         readOnlyExtraDirs: [String] = [],
         developerDir: String? = nil
     ) -> String {
-        let sDir = escapeSBPLPath(scratchDir)
-        var extraReadList = readOnlyExtraDirs.filter { !$0.isEmpty }
+        let sDirs = seatbeltPathVariants(scratchDir)
+        let sDirSubpaths = sDirs
+            .map { "    (subpath \"\(escapeSBPLPath($0))\")" }
+            .joined(separator: "\n")
+        var extraReadList: [String] = []
+        for dir in readOnlyExtraDirs where !dir.isEmpty {
+            extraReadList.append(contentsOf: seatbeltPathVariants(dir))
+        }
         var extraMapList: [String] = []
         if let dev = developerDir, !dev.isEmpty {
-            extraReadList.append(dev)
-            extraMapList.append(dev)
+            let devVariants = seatbeltPathVariants(dev)
+            extraReadList.append(contentsOf: devVariants)
+            extraMapList.append(contentsOf: devVariants)
         }
         let extraReads = extraReadList
             .map { "    (subpath \"\(escapeSBPLPath($0))\")" }
@@ -650,8 +680,8 @@ public enum SwiftUISourceExtractor {
         (deny default)
         (import "system.sb")
         (allow process-exec* process-fork)
-        (allow process-info* (target self))
-        (allow signal (target self))
+        (allow process-info* (target same-sandbox))
+        (allow signal (target same-sandbox))
         (allow file-read-metadata)
         (allow file-map-executable
             (subpath "/System")
@@ -659,7 +689,7 @@ public enum SwiftUISourceExtractor {
             (subpath "/Library/Developer")
             (subpath "/Applications/Xcode.app")
             (subpath "/Library/Apple")
-            (subpath "\(sDir)")
+        \(sDirSubpaths)
         \(extraMaps)
         )
         (allow file-read*
@@ -678,11 +708,11 @@ public enum SwiftUISourceExtractor {
             (literal "/dev/urandom")
             (literal "/dev/random")
             (literal "/dev/zero")
-            (subpath "\(sDir)")
+        \(sDirSubpaths)
         \(extraReads)
         )
         (allow file-write*
-            (subpath "\(sDir)")
+        \(sDirSubpaths)
             (literal "/dev/null")
         )
         """
@@ -700,14 +730,25 @@ public enum SwiftUISourceExtractor {
         hostBinaryPath: String,
         machServiceName: String
     ) -> String {
-        let sDir = escapeSBPLPath(scratchDir)
-        let bin = escapeSBPLPath(hostBinaryPath)
+        let sDirs = seatbeltPathVariants(scratchDir)
+        let sDirSubpaths = sDirs
+            .map { "    (subpath \"\(escapeSBPLPath($0))\")" }
+            .joined(separator: "\n")
+        let sDirTmpSubpaths = sDirs
+            .map { "    (subpath \"\(escapeSBPLPath($0))/tmp\")" }
+            .joined(separator: "\n")
+        let bins = seatbeltPathVariants(hostBinaryPath)
+        let binLiterals = bins
+            .map { "    (literal \"\(escapeSBPLPath($0))\")" }
+            .joined(separator: "\n")
         let svc = escapeSBPLPath(machServiceName)
         return """
         (version 1)
         (deny default)
         (import "system.sb")
-        (allow process-exec* (literal "\(bin)"))
+        (allow process-exec*
+        \(binLiterals)
+        )
         (allow process-info* (target self))
         (allow signal (target self))
         (allow file-read-metadata)
@@ -716,8 +757,8 @@ public enum SwiftUISourceExtractor {
             (subpath "/usr")
             (subpath "/Library/Frameworks")
             (subpath "/Library/Apple")
-            (subpath "\(sDir)")
-            (literal "\(bin)")
+        \(sDirSubpaths)
+        \(binLiterals)
         )
         (allow file-read*
             (subpath "/System")
@@ -731,11 +772,11 @@ public enum SwiftUISourceExtractor {
             (literal "/dev/null")
             (literal "/dev/urandom")
             (literal "/dev/zero")
-            (subpath "\(sDir)")
-            (literal "\(bin)")
+        \(sDirSubpaths)
+        \(binLiterals)
         )
         (allow file-write*
-            (subpath "\(sDir)/tmp")
+        \(sDirTmpSubpaths)
             (literal "/dev/null")
         )
         (allow mach-lookup

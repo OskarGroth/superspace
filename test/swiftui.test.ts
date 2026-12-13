@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Db } from '../server/db.ts';
 import { Spaces } from '../server/spaces.ts';
-import { parseSwiftUIPreviewsInSource, scanSwiftUIPreviews } from '../server/swiftui.ts';
+import { parseSwiftUIPreviewsInSource, readSwiftUIPreviewSource, scanSwiftUIPreviews } from '../server/swiftui.ts';
 
 describe('SwiftUI artifacts & project #Preview scanner', () => {
   it('stores, patches, snapshots revisions, and preserves provenance for kind="swiftui" artifacts', () => {
@@ -103,6 +103,11 @@ struct Second_Previews: PreviewProvider {
       expect(found[0]?.moduleName).toBe('MyUI');
       expect(found[0]?.platformHint).toBe('ios');
       expect(found[0]?.packageRoot).toBeTruthy();
+
+      const validSrc = await readSwiftUIPreviewSource(dir, 'Sources/MyUI/HeroCard.swift');
+      expect(validSrc?.source).toContain('HeroCard');
+      expect(await readSwiftUIPreviewSource(dir, '../escape.swift')).toBeNull();
+      expect(await readSwiftUIPreviewSource(dir, 'Package.swift')).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

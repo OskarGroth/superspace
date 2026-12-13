@@ -3343,6 +3343,42 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    public func fetchSwiftUIPreviewSource(
+        sessionId: String,
+        relativePath: String,
+        completion: @escaping (String?) -> Void
+    ) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), !relativePath.isEmpty,
+              let encodedId = Self.encodePathSegment(sessionId),
+              var comps = URLComponents(string: "/api/sessions/\(encodedId)/swiftui/preview-source") else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        comps.queryItems = [URLQueryItem(name: "path", value: relativePath)]
+        guard let url = comps.url(relativeTo: baseURL) else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil { await self.verifyPairingSecret() }
+            var req = URLRequest(url: url)
+            self.applyAuthHeaders(to: &req)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let src = obj["source"] as? String else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+                DispatchQueue.main.async { completion(src) }
+            } catch {
+                DispatchQueue.main.async { completion(nil) }
+            }
+        }
+    }
+
     public func fetchSwiftUISimulators() {
         guard let url = URL(string: "/api/swiftui/simulators", relativeTo: baseURL) else { return }
         Task { [weak self] in

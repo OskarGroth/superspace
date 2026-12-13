@@ -181,7 +181,7 @@ public enum SwiftUIPreviewSlotView {
                 if let expKey = expectedKey {
                     drawRightPill(phase == .compiling ? "Building…" : "Rebuild", active: false, action: .swiftuiRetryBuild(runKey: expKey))
                 }
-            } else if !state.swiftuiIsRemoteHost {
+            } else {
                 drawRightPill("Scan", active: false, action: .swiftuiRefreshProjectPreviews)
             }
         case .simulator:
@@ -282,19 +282,6 @@ public enum SwiftUIPreviewSlotView {
             )
 
         case .projectPreview:
-            if state.swiftuiIsRemoteHost {
-                return renderEmptyState(
-                    ctx: ctx, pal: pal, atlas: atlas,
-                    title: "Local Mac Required for #Previews",
-                    body: "This session is connected to a remote Tailscale host. Local project #Previews compile on the host Mac where the repository lives.",
-                    primaryLabel: "Open Artifact",
-                    primaryAction: .swiftuiSetMode(.artifact),
-                    secondaryLabel: "Simulator",
-                    secondaryAction: .swiftuiSetMode(.simulator),
-                    bodyRect: bodyRectPt, clip: bodyClip, alpha: alpha, appendHit: appendBodyHit
-                )
-            }
-
             if let selId = state.selectedSwiftUIProjectPreviewId,
                let selItem = state.swiftuiProjectPreviews.first(where: { $0.id == selId }) {
                 if selItem.platformHint == .ios {

@@ -340,6 +340,38 @@ export async function scanSwiftUIPreviews(rootDir: string): Promise<SwiftUIProje
   return out.slice(0, 120);
 }
 
+/** Reads a single `.swift` source file strictly inside `rootDir` (symlink-safe, <= 512 KiB). */
+export async function readSwiftUIPreviewSource(
+  rootDir: string,
+  relativePath: string,
+): Promise<{ source: string; relativePath: string } | null> {
+  if (!rootDir || !relativePath || !relativePath.endsWith('.swift')) return null;
+  if (relativePath.includes('\0') || relativePath.startsWith('/') || relativePath.startsWith('\\')) return null;
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(rootDir);
+  } catch {
+    return null;
+  }
+  const candidate = join(rootReal, relativePath);
+  let fileReal: string;
+  try {
+    fileReal = realpathSync(candidate);
+  } catch {
+    return null;
+  }
+  if (!isInsideRoot(rootReal, fileReal)) return null;
+  try {
+    const st = await lstat(fileReal);
+    if (!st.isFile() || st.size > 512 * 1024) return null;
+    const source = await readFile(fileReal, 'utf8');
+    if (parseSwiftUIPreviewsInSource(source).length === 0) return null;
+    return { source, relativePath: relative(rootReal, fileReal) };
+  } catch {
+    return null;
+  }
+}
+
 /** Lists available Apple iOS/iPadOS Simulators via `xcrun simctl list devices available -j`. */
 export async function listSimulators(): Promise<SimulatorDeviceItem[]> {
   try {

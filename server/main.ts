@@ -21,7 +21,7 @@ import { Messaging } from './messaging.ts';
 import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
 import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
-import { listSimulators, performSimulatorAction, scanSwiftUIPreviews } from './swiftui.ts';
+import { listSimulators, performSimulatorAction, readSwiftUIPreviewSource, scanSwiftUIPreviews } from './swiftui.ts';
 import { digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
@@ -3042,6 +3042,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const cwd = driver.meta(id)?.cwd ?? '';
     const previews = cwd ? await scanSwiftUIPreviews(cwd) : [];
     return json(res, { previews, cwd });
+  }
+  if (parts[3] === 'swiftui' && parts[4] === 'preview-source' && parts.length === 5 && driver.has(id)) {
+    const cwd = driver.meta(id)?.cwd ?? '';
+    const relPath = (url.searchParams.get('path') ?? '').trim();
+    const result = cwd && relPath ? await readSwiftUIPreviewSource(cwd, relPath) : null;
+    if (!result) return json(res, { error: 'SwiftUI preview file not found or outside workspace.' }, 404);
+    return json(res, result);
   }
   if (parts[3] === 'review-info' && parts.length === 4 && driver.has(id)) {
     const meta = driver.meta(id);

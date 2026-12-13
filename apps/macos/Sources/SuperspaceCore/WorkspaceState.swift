@@ -1578,7 +1578,7 @@ public final class WorkspaceState: @unchecked Sendable {
             guard let selId = selectedSwiftUIProjectPreviewId,
                   let item = swiftuiProjectPreviews.first(where: { $0.id == selId }),
                   swiftuiPendingPackageBuildPreviewId != selId,
-                  isSwiftPMTargetApproved(for: item) else { return nil }
+                  (swiftuiIsRemoteHost || isSwiftPMTargetApproved(for: item)) else { return nil }
             let wsKey = activeSessionId ?? activeSessionCwd ?? ""
             return SwiftUISourceExtractor.projectPreviewRunKey(workspaceKey: wsKey, previewId: selId)
         case .simulator:

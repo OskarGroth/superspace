@@ -855,7 +855,7 @@ public final class WorkspaceController {
                 state.swiftuiPendingPackageBuildPreviewId = nil
                 state.swiftuiScrollY = 0
             }
-            if mode == .projectPreview, let sid = state.activeSessionId, !state.swiftuiIsRemoteHost {
+            if mode == .projectPreview, let sid = state.activeSessionId {
                 client?.fetchSwiftUIPreviews(sessionId: sid)
             } else if mode == .simulator {
                 hostDelegate?.refreshLocalSwiftUISimulators()
@@ -904,7 +904,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .swiftuiRefreshProjectPreviews:
-            if let sid = state.activeSessionId, !state.swiftuiIsRemoteHost {
+            if let sid = state.activeSessionId {
                 client?.fetchSwiftUIPreviews(sessionId: sid)
             }
             state.markDirty()
@@ -917,8 +917,9 @@ public final class WorkspaceController {
             state.selectedSwiftUIProjectPreviewId = previewId
             state.swiftuiPreviewMode = .projectPreview
             state.swiftuiScrollY = 0
-            // Require affirmative human confirmation bound to (packageRoot, moduleName) before invoking `swift build`.
-            if item.platformHint != .ios, !state.isSwiftPMTargetApproved(for: item) {
+            // Local SwiftPM targets require affirmative human confirmation bound to (packageRoot, moduleName)
+            // before invoking `swift build`. Over Tailscale, only standalone single-file Seatbelt compilation runs.
+            if item.platformHint != .ios, !state.swiftuiIsRemoteHost, !state.isSwiftPMTargetApproved(for: item) {
                 state.swiftuiPendingPackageBuildPreviewId = previewId
                 hostDelegate?.stopSwiftUIPreview()
             } else {

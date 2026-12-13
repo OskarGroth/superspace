@@ -995,18 +995,41 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func selectSwiftUIProjectPreview(_ id: String, confirmedPackageBuild: Bool) {
-        guard !client.isTailnetHost else {
-            state.swiftuiIsRemoteHost = true
-            state.composerStatusNote = "#Previews compile locally on the host Mac"
-            state.composerStatusExpiry = state.elapsedTime + 3.0
-            state.markDirty()
-            return
-        }
         guard let item = state.swiftuiProjectPreviews.first(where: { $0.id == id }) else { return }
         if item.platformHint == .ios {
             swiftuiBridge.stopAll(clearTexture: true)
             return
         }
+
+        // Remote Tailscale host: fetch bounded `.swift` source over authenticated HTTPS from the host Mac
+        // and compile/run standalone inside this Mac's deny-by-default Seatbelt sandbox (zero local repo access).
+        if client.isTailnetHost {
+            state.swiftuiIsRemoteHost = true
+            guard let sid = state.activeSessionId else { return }
+            syncSwiftUISizeAndAppearance()
+            let runKey = SwiftUISourceExtractor.projectPreviewRunKey(workspaceKey: sid, previewId: item.id)
+            client.fetchSwiftUIPreviewSource(sessionId: sid, relativePath: item.relativePath) { [weak self] src in
+                guard let self,
+                      self.state.activeSessionId == sid,
+                      self.state.selectedSwiftUIProjectPreviewId == item.id else { return }
+                guard let src, !src.isEmpty else {
+                    self.state.composerStatusNote = "Could not fetch \(item.relativePath) from host"
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.5
+                    self.state.markDirty()
+                    return
+                }
+                self.swiftuiBridge.compileAndRunMacOS(
+                    runKey: runKey,
+                    source: src,
+                    title: item.title,
+                    previewIndex: item.previewIndex,
+                    declarationKind: item.kind,
+                    declarationName: item.declarationName
+                )
+            }
+            return
+        }
+
         if item.packageRoot != nil, let mod = item.moduleName, !mod.isEmpty,
            (!confirmedPackageBuild || !state.isSwiftPMTargetApproved(for: item)) {
             state.swiftuiPendingPackageBuildPreviewId = id
