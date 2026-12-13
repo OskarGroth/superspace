@@ -4658,5 +4658,92 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .exitVoiceMode)
         XCTAssertFalse(state.voiceModeActive)
         XCTAssertEqual(state.voiceModeSpring.target, 0, accuracy: 0.001)
+
+        // 7. Echo-safe VoiceBargeInFilter drops speaker echo, accumulates uncertain partial words, and allows genuine interruptions
+        let ttsWords = Set(VoiceBargeInFilter.words(in: "No, everything is built and verified on the studio host right now.", minLength: 2))
+        XCTAssertEqual(
+            VoiceBargeInFilter.evaluate(candidateText: "built and verified on studio", ttsSpokenWords: ttsWords, usingBuiltInSpeaker: true),
+            .dropEcho
+        )
+        // Assistant saying "No, everything..." must NOT self-interrupt on built-in OR external speakers!
+        XCTAssertEqual(
+            VoiceBargeInFilter.evaluate(candidateText: "No", ttsSpokenWords: ttsWords, usingBuiltInSpeaker: true),
+            .dropEcho
+        )
+        XCTAssertEqual(
+            VoiceBargeInFilter.evaluate(candidateText: "No", ttsSpokenWords: ttsWords, usingBuiltInSpeaker: false),
+            .dropEcho
+        )
+        // Single non-echo word on built-in speaker returns `.uncertain` (accumulate, do not eat word-by-word!)
+        XCTAssertEqual(
+            VoiceBargeInFilter.evaluate(candidateText: "Open", ttsSpokenWords: ttsWords, usingBuiltInSpeaker: true),
+            .uncertain
+        )
+        XCTAssertEqual(
+            VoiceBargeInFilter.evaluate(candidateText: "Open Calendar", ttsSpokenWords: ttsWords, usingBuiltInSpeaker: true),
+            .allowBargeIn
+        )
+        XCTAssertEqual(
+            VoiceBargeInFilter.evaluate(candidateText: "Wait", ttsSpokenWords: ttsWords, usingBuiltInSpeaker: true),
+            .allowBargeIn
+        )
+        XCTAssertEqual(
+            VoiceBargeInFilter.evaluate(candidateText: "hello", ttsSpokenWords: ttsWords, usingBuiltInSpeaker: false),
+            .allowBargeIn
+        )
+
+        // 8. Whole-word showcase detection + Real-time Speech-Synced Orb Cues + Showcase protection
+        XCTAssertTrue(LivingOrbReflex.isShowcaseRequest("Show me all your emotes and modes"))
+        XCTAssertFalse(LivingOrbReflex.isShowcaseRequest("list remote branches"))
+        XCTAssertEqual(LivingOrbReflex.reaction(forUserPrompt: "Show me all your emotes and modes"), .userGreeting)
+
+        // Explicit `[orb:...]` tags strip cleanly and produce exact audio-locked cues
+        let tagged = LivingOrbSpeechCueParser.parse(
+            from: "[orb:eclipse] Here is Lunar Eclipse, my corona phase! [orb:wink] And here is a quick wink!",
+            preferShowcasing: false
+        )
+        XCTAssertTrue(tagged.shouldUseSyncedPlayback)
+        XCTAssertEqual(tagged.segments.count, 2)
+        XCTAssertEqual(tagged.segments[0].cue?.projection, .lunarEclipse)
+        XCTAssertEqual(tagged.segments[0].spokenText, "Here is Lunar Eclipse, my corona phase!")
+        XCTAssertEqual(tagged.segments[1].cue?.projection, .eyes)
+        XCTAssertEqual(tagged.segments[1].cue?.emote, .wink)
+        XCTAssertEqual(VoiceModeView.sanitizeCaptionText("[orb:dizzy] Feeling dizzy!"), "Feeling dizzy!")
+
+        // Natural-language walkthrough (comma list + prose) splits into synced cues; normal coding prose stays normal TTS
+        let natural = LivingOrbSpeechCueParser.parse(
+            from: "First is Calm Horizon, then Ferrofluid Thinking, and Lunar Eclipse. My faces include Curious, Happy, Wink, and Dizzy!",
+            preferShowcasing: true
+        )
+        XCTAssertTrue(natural.shouldUseSyncedPlayback)
+        XCTAssertGreaterThanOrEqual(natural.distinctCueCount, 6)
+        let ordinary = LivingOrbSpeechCueParser.parse(
+            from: "I updated the server route and verified the unit tests cleanly.",
+            preferShowcasing: false
+        )
+        XCTAssertFalse(ordinary.shouldUseSyncedPlayback)
+
+        // LivingOrbAnimator speech-synced cue holds cleanly against narration/turnSuccess/set_presence and yields to `.needsYou`
+        let showcaseBeats = LivingOrbReaction.showcase.beats
+        let shownEmotes = Set(showcaseBeats.filter { $0.projection == .eyes }.map(\.emote))
+        XCTAssertEqual(shownEmotes.count, LivingOrbEmote.allCases.count)
+        let anim = LivingOrbAnimator()
+        let winkCue = tagged.segments[1].cue!
+        anim.setSyncedSpeechCue(winkCue)
+        XCTAssertTrue(anim.hasSyncedSpeechCue)
+        XCTAssertEqual(anim.activeBeatLabel, "Emote · Wink")
+        anim.setTargetProjection(.listening)
+        anim.playReaction(.turnSuccess)
+        XCTAssertTrue(anim.hasSyncedSpeechCue)
+        XCTAssertEqual(anim.activeBeatLabel, "Emote · Wink")
+        anim.setTargetProjection(.needsYou)
+        XCTAssertFalse(anim.hasSyncedSpeechCue)
+
+        // WorkspaceState.applyAgentPresence must NOT overwrite an active showcase or synced speech cue
+        state.skyOrbAnimator.setSyncedSpeechCue(winkCue)
+        state.applyAgentPresence(projection: nil, emote: .sleepy, reaction: nil, progress: nil, durationSeconds: 5.0)
+        XCTAssertEqual(state.skyOrbAnimator.activeBeatLabel, "Emote · Wink")
+        XCTAssertEqual(state.skyOrbAnimator.emoteB, .wink)
+        state.skyOrbAnimator.clearSyncedSpeechCue()
     }
 }

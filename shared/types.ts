@@ -64,7 +64,7 @@ export const PRESENCE_EMOTES = [
 export type PresenceEmote = (typeof PRESENCE_EMOTES)[number];
 
 /** Host-validated multi-beat choreographed reactions on the Living Glass Companion. */
-export const PRESENCE_REACTIONS = ['celebrate', 'wink', 'skeptical', 'love', 'dizzy'] as const;
+export const PRESENCE_REACTIONS = ['celebrate', 'wink', 'skeptical', 'love', 'dizzy', 'showcase'] as const;
 export type PresenceReaction = (typeof PRESENCE_REACTIONS)[number];
 
 /** Ephemeral SSE payload broadcast when an agent updates its Living Glass Companion presence. */

@@ -25,6 +25,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
     private static let minMeterInterval: CFAbsoluteTime = 1.0 / 60.0
     private static let silenceAutoCommitSeconds: CFAbsoluteTime = 1.45
+    private static let continuousSilenceAutoCommitSeconds: CFAbsoluteTime = 1.15
     private static let maxStreamingDurationSeconds: CFAbsoluteTime = 45.0
     private static let maxEmptyWakeWaitSeconds: CFAbsoluteTime = 6.5
     private static let standbyIdleRecycleSeconds: CFAbsoluteTime = 45.0
@@ -60,6 +61,13 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     var onCommitTranscript: ((String, Bool) -> Void)? {
         get { withLock { _onCommitTranscript } }
         set { withLock { _onCommitTranscript = newValue } }
+    }
+
+    /// Invoked on main queue the instant real non-echo user speech starts during continuous Voice Mode,
+    /// enabling immediate TTS fade-out and active turn interruption before the full sentence commits.
+    var onVoiceBargeIn: (() -> Void)? {
+        get { withLock { _onVoiceBargeIn } }
+        set { withLock { _onVoiceBargeIn = newValue } }
     }
 
     /// Invoked on main queue if `SpeechAnalyzer` becomes unavailable asynchronously while starting
@@ -100,8 +108,15 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
     // Active streaming options
     private var _autoCommitOnSilence: Bool = false
+    private var _continuousMode: Bool = false
+    private var _bargeInFiredForUtterance: Bool = false
+    private var _utteranceStartTime: CFAbsoluteTime = 0
+    private var _softCommitQuietUntil: CFAbsoluteTime = 0
+    private var _lastSoftCommittedWords: Set<String> = []
+    private var _continuousVocabulary: [String] = []
     private var _wakeTriggerPhrase: String? = nil
     private var _isCommitting: Bool = false
+    private var _pendingRestartAfterCommit: (vocabulary: [String], autoCommit: Bool, continuous: Bool)? = nil
 
     // Raw & projected transcript tracking
     private var _rawCommitted: String = ""
@@ -129,6 +144,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _onStatusChange: ((String?) -> Void)?
     private var _onWakeTriggered: ((String) -> Void)?
     private var _onCommitTranscript: ((String, Bool) -> Void)?
+    private var _onVoiceBargeIn: (() -> Void)?
     private var _onFallbackRequired: ((String) -> Void)?
 
     // Audio engine owned exclusively by `audioQueue` (and torn down in `deinit`)
@@ -162,6 +178,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _isTTSPlaybackActive: Bool = false
     private var _ttsAcousticTailUntil: CFAbsoluteTime = 0
     private var _ttsRecentWords: Set<String> = []
+    private var _hasUnconfirmedEchoCandidate: Bool = false
 
     init() {
         self.startChimeWAV = Self.synthesizeChimeWAV(kind: .start)
@@ -208,10 +225,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             if active {
                 _ttsAcousticTailUntil = now + 0.45
                 if let spokenText, !spokenText.isEmpty {
-                    let words = spokenText
-                        .lowercased()
-                        .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                        .filter { $0.count >= 3 }
+                    let words = VoiceBargeInFilter.words(in: spokenText, minLength: 2)
                     _ttsRecentWords = Set(words)
                 }
             } else {
@@ -299,8 +313,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
     /// Starts realtime streaming immediately. If already warm in `.standbyWake`, promotes the live
     /// analyzer stream with <20ms latency. Returns `false` if native `SpeechAnalyzer` is unavailable.
+    /// Pass `continuousMode: true` for dedicated full-duplex Voice Mode (no volume ducking, no chimes,
+    /// Bluetooth Hi-Fi preservation, echo-safe barge-in, and zero-teardown utterance commits).
     @discardableResult
-    func startStreaming(vocabulary: [String], autoCommitOnSilence: Bool) -> Bool {
+    func startStreaming(vocabulary: [String], autoCommitOnSilence: Bool, continuousMode: Bool = false) -> Bool {
         guard #available(macOS 26.0, *), isNativeSpeechAvailable else {
             return false
         }
@@ -308,21 +324,37 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         enum Action {
             case promoteWarm(AnyObject?)
             case startFresh(UInt64)
-            case alreadyStreaming
+            case alreadyStreaming(restoreAudio: Bool)
+            case queuedBehindCommit
             case unavailable
         }
 
         let now = CFAbsoluteTimeGetCurrent()
         let action: Action = withLock {
             guard !_isShuttingDown else { return .unavailable }
-            if _mode == .streaming && !_isCommitting {
-                return .alreadyStreaming
+            // Serialize restart behind an in-flight `stopAndCommit()` so rapid mute -> unmute
+            // never drops the utterance currently finalizing!
+            if _isCommitting {
+                _pendingRestartAfterCommit = (vocabulary: vocabulary, autoCommit: autoCommitOnSilence, continuous: continuousMode)
+                return .queuedBehindCommit
+            }
+            if _mode == .streaming {
+                let wasNonContinuous = !_continuousMode
+                _autoCommitOnSilence = autoCommitOnSilence
+                _continuousMode = continuousMode
+                _continuousVocabulary = vocabulary
+                _bargeInFiredForUtterance = false
+                return .alreadyStreaming(restoreAudio: continuousMode && wasNonContinuous)
             }
 
             // Warm promotion from active standby session (<20ms latency!)
             if _mode == .standbyWake, let existing = _analyzerSessionBox, !_isCommitting {
                 _mode = .streaming
                 _autoCommitOnSilence = autoCommitOnSilence
+                _continuousMode = continuousMode
+                _continuousVocabulary = vocabulary
+                _bargeInFiredForUtterance = false
+                _utteranceStartTime = 0
                 _wakeTriggerPhrase = nil
                 _consumedCommittedCount = _rawCommitted.count
                 _baselineVolatilePrefix = _rawVolatile
@@ -338,6 +370,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _generation &+= 1
             _mode = .streaming
             _autoCommitOnSilence = autoCommitOnSilence
+            _continuousMode = continuousMode
+            _continuousVocabulary = vocabulary
+            _bargeInFiredForUtterance = false
+            _utteranceStartTime = 0
             _wakeTriggerPhrase = nil
             _isCommitting = false
             resetTranscriptTrackingLocked()
@@ -349,11 +385,19 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         switch action {
         case .unavailable:
             return false
-        case .alreadyStreaming:
+        case .queuedBehindCommit:
+            return true
+        case .alreadyStreaming(let restoreAudio):
+            if restoreAudio { restoreSystemAudio() }
+            ensureWatchdogRunning()
             return true
         case .promoteWarm(let box):
-            playChime(.start)
-            duckSystemAudio()
+            if !continuousMode {
+                playChime(.start)
+                duckSystemAudio()
+            } else {
+                restoreSystemAudio()
+            }
             emitModeChange(.streaming)
             emitLiveTranscript("", "")
             ensureWatchdogRunning()
@@ -364,18 +408,65 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             }
             return true
         case .startFresh(let gen):
-            playChime(.start)
-            duckSystemAudio()
+            if !continuousMode {
+                playChime(.start)
+                duckSystemAudio()
+            } else {
+                restoreSystemAudio()
+            }
             emitModeChange(.streaming)
             emitLiveTranscript("", "")
             launchSession(
                 generation: gen,
                 targetMode: .streaming,
                 vocabulary: vocabulary,
-                preferBuiltInMicForBluetooth: false
+                preferBuiltInMicForBluetooth: continuousMode
             )
             return true
         }
+    }
+
+    /// Soft-commits the current spoken utterance in continuous Voice Mode without tearing down
+    /// `AVAudioEngine` or `SpeechAnalyzer`, keeping full-duplex listening hot at 0ms latency.
+    func commitContinuousUtteranceNow() {
+        let now = CFAbsoluteTimeGetCurrent()
+        let committedText: String? = withLock {
+            guard _mode == .streaming, !_isCommitting else { return nil }
+            let projected = projectCurrentDisplayTranscriptLocked()
+            let rawCombined = Self.joinTranscript(projected.finalText, projected.volatileText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var combined = rawCombined
+            if _hasUnconfirmedEchoCandidate {
+                let decision = VoiceBargeInFilter.evaluate(
+                    candidateText: rawCombined,
+                    ttsSpokenWords: _ttsRecentWords,
+                    usingBuiltInSpeaker: Self.isDefaultOutputBuiltInSpeaker()
+                )
+                if decision != .allowBargeIn {
+                    combined = ""
+                }
+            }
+            if combined.rangeOfCharacter(from: .alphanumerics) == nil {
+                combined = ""
+            }
+            _consumedCommittedCount = _rawCommitted.count
+            _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+            _lastSoftCommittedWords = Set(VoiceBargeInFilter.words(in: combined, minLength: 2))
+            _softCommitQuietUntil = combined.isEmpty ? 0 : (now + 1.8)
+            _hasUnconfirmedEchoCandidate = false
+            _lastDisplayFinal = ""
+            _lastDisplayVolatile = ""
+            _bargeInFiredForUtterance = false
+            _utteranceStartTime = 0
+            _streamingStartTime = now
+            _lastVoiceActivityTime = now
+            return combined
+        }
+        guard let text = committedText else { return }
+        emitLiveTranscript("", "")
+        guard !text.isEmpty else { return }
+        let isCancel = WakePhraseMatcher.isCancelPhrase(text)
+        emitCommitTranscript(text, autoSendEligible: !isCancel)
     }
 
     /// Finalizes active streaming with a 0.6s safety timeout, plays `.stop` chime, restores output
@@ -392,6 +483,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
 
         let ctx: CommitContext? = withLock {
+            // Rapid mute -> unmute -> mute must cancel any queued post-commit restart!
+            _pendingRestartAfterCommit = nil
             guard _mode == .streaming, !_isCommitting else { return nil }
             _isCommitting = true
             let handle = _analyzerSessionBox as? AnalyzerSessionHandle
@@ -405,8 +498,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
         guard let ctx else { return }
 
+        let wasContinuous = withLock { _continuousMode }
         // Immediate tactile feedback & audio restoration on stop/key-release
-        playChime(.stop)
+        if !wasContinuous {
+            playChime(.stop)
+        }
         restoreSystemAudio()
         emitAudioLevel(0)
 
@@ -434,39 +530,74 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 session.cancelImmediately()
             }
 
-            let commitResult: (text: String, autoSendEligible: Bool, shouldResumeStandby: Bool, phrase: String, vocab: [String])? = self.withLock {
+            struct FinalizedCommit {
+                let text: String
+                let autoSendEligible: Bool
+                let shouldResumeStandby: Bool
+                let phrase: String
+                let vocab: [String]
+                let pendingRestart: (vocabulary: [String], autoCommit: Bool, continuous: Bool)?
+            }
+
+            let commitResult: FinalizedCommit? = self.withLock {
                 guard self._generation == ctx.generation, self._isCommitting else { return nil }
                 let projected = self.projectCurrentDisplayTranscriptLocked()
-                let combined = Self.joinTranscript(projected.finalText, projected.volatileText)
+                var combined = Self.joinTranscript(projected.finalText, projected.volatileText)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                if self._hasUnconfirmedEchoCandidate {
+                    let decision = VoiceBargeInFilter.evaluate(
+                        candidateText: combined,
+                        ttsSpokenWords: self._ttsRecentWords,
+                        usingBuiltInSpeaker: Self.isDefaultOutputBuiltInSpeaker()
+                    )
+                    if decision != .allowBargeIn {
+                        combined = ""
+                    }
+                }
+                if combined.rangeOfCharacter(from: .alphanumerics) == nil {
+                    combined = ""
+                }
                 let isCancel = WakePhraseMatcher.isCancelPhrase(combined)
-                let resume = self._standbyDesired && !self._isShuttingDown
+                let pendingRestart = self._isShuttingDown ? nil : self._pendingRestartAfterCommit
+                self._pendingRestartAfterCommit = nil
+                let resume = (pendingRestart == nil) && self._standbyDesired && !self._isShuttingDown
 
                 self._generation &+= 1
                 self._mode = .idle
+                self._continuousMode = false
+                self._bargeInFiredForUtterance = false
+                self._utteranceStartTime = 0
                 self._isCommitting = false
                 self._analyzerSessionBox = nil
                 self._startupTask?.cancel()
                 self._startupTask = nil
                 self.resetTranscriptTrackingLocked()
 
-                return (
+                return FinalizedCommit(
                     text: combined,
                     autoSendEligible: !isCancel,
                     shouldResumeStandby: resume,
                     phrase: self._standbyPhrase,
-                    vocab: self._standbyVocabulary
+                    vocab: self._standbyVocabulary,
+                    pendingRestart: pendingRestart
                 )
             }
 
-            self.stopWatchdog()
+            // Never stop a newer generation's watchdog if our generation was superseded!
             guard let result = commitResult else { return }
+            self.stopWatchdog()
 
             self.emitLiveTranscript("", "")
             self.emitModeChange(.idle)
             self.emitCommitTranscript(result.text, autoSendEligible: result.autoSendEligible)
 
-            if result.shouldResumeStandby {
+            if let restart = result.pendingRestart {
+                _ = self.startStreaming(
+                    vocabulary: restart.vocabulary,
+                    autoCommitOnSilence: restart.autoCommit,
+                    continuousMode: restart.continuous
+                )
+            } else if result.shouldResumeStandby {
                 self.startStandbyWake(phrase: result.phrase, vocabulary: result.vocab)
             }
         }
@@ -476,11 +607,15 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     /// `.standbyWake` if enabled.
     func cancelStreaming() {
         let resumeInfo: (shouldResume: Bool, phrase: String, vocab: [String]) = withLock {
+            _pendingRestartAfterCommit = nil
             guard _mode == .streaming else {
                 return (false, _standbyPhrase, _standbyVocabulary)
             }
             _generation &+= 1
             _mode = .idle
+            _continuousMode = false
+            _bargeInFiredForUtterance = false
+            _utteranceStartTime = 0
             _isCommitting = false
             resetTranscriptTrackingLocked()
             return (_standbyDesired && !_isShuttingDown, _standbyPhrase, _standbyVocabulary)
@@ -502,8 +637,12 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         withLock {
             _isShuttingDown = true
             _standbyDesired = false
+            _pendingRestartAfterCommit = nil
             _generation &+= 1
             _mode = .idle
+            _continuousMode = false
+            _bargeInFiredForUtterance = false
+            _utteranceStartTime = 0
             _isCommitting = false
             resetTranscriptTrackingLocked()
         }
@@ -971,7 +1110,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         enum Event {
             case none
             case wakeTriggered(trailingPrompt: String)
-            case liveTranscript(finalText: String, volatileText: String)
+            case liveTranscript(finalText: String, volatileText: String, bargeIn: Bool)
         }
 
         let now = CFAbsoluteTimeGetCurrent()
@@ -979,10 +1118,65 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             guard _generation == generation, !_isShuttingDown else { return .none }
 
             if isFinal {
+                let prevCount = _rawCommitted.count
                 _rawCommitted = Self.joinTranscript(_rawCommitted, text)
                 _rawVolatile = ""
+                let newlyCommitted = String(_rawCommitted.dropFirst(min(prevCount, _rawCommitted.count)))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // Permanently advance `_consumedCommittedCount` when finalizing a volatile prefix
+                // that was already soft-committed (or echoed/discarded), eliminating duplicate resends!
+                if !_baselineVolatilePrefix.isEmpty {
+                    let baseLower = _baselineVolatilePrefix.lowercased()
+                    let newLower = newlyCommitted.lowercased()
+                    if newLower == baseLower || newLower.hasPrefix(baseLower) {
+                        let prefixAdvance = min(newlyCommitted.count, _baselineVolatilePrefix.count)
+                        let tail = String(newlyCommitted.dropFirst(prefixAdvance))
+                        if tail.rangeOfCharacter(from: .alphanumerics) == nil {
+                            // Absorb trailing punctuation (e.g. "Open Calendar" -> "Open Calendar.") completely
+                            _consumedCommittedCount = _rawCommitted.count
+                        } else {
+                            let leadingGap = max(0, _rawCommitted.count - prevCount - newlyCommitted.count)
+                            _consumedCommittedCount = min(_rawCommitted.count, prevCount + leadingGap + prefixAdvance)
+                        }
+                        _baselineVolatilePrefix = ""
+                    } else if now <= _softCommitQuietUntil {
+                        let newWords = Set(VoiceBargeInFilter.words(in: newlyCommitted, minLength: 2))
+                        if !newWords.isEmpty && !_lastSoftCommittedWords.isEmpty {
+                            let overlap = newWords.intersection(_lastSoftCommittedWords).count
+                            if Double(overlap) / Double(newWords.count) >= 0.70 {
+                                _consumedCommittedCount = _rawCommitted.count
+                                _baselineVolatilePrefix = ""
+                            }
+                        }
+                    }
+                } else if now <= _softCommitQuietUntil && !_lastSoftCommittedWords.isEmpty {
+                    // Absorb late ASR finalization spelling/punctuation revisions arriving after soft-commit
+                    let newWords = Set(VoiceBargeInFilter.words(in: newlyCommitted, minLength: 2))
+                    if newlyCommitted.rangeOfCharacter(from: .alphanumerics) == nil {
+                        _consumedCommittedCount = _rawCommitted.count
+                    } else if !newWords.isEmpty {
+                        let overlap = newWords.intersection(_lastSoftCommittedWords).count
+                        if Double(overlap) / Double(newWords.count) >= 0.70 {
+                            _consumedCommittedCount = _rawCommitted.count
+                        }
+                    }
+                }
             } else {
                 _rawVolatile = text
+                // If ASR revises volatile text immediately after soft-commit with high overlap, absorb cleanly
+                if !_baselineVolatilePrefix.isEmpty && now <= _softCommitQuietUntil {
+                    let volLower = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let baseLower = _baselineVolatilePrefix.lowercased()
+                    if !volLower.isEmpty && !volLower.hasPrefix(baseLower) {
+                        let volWords = Set(VoiceBargeInFilter.words(in: volLower, minLength: 2))
+                        if !volWords.isEmpty && !_lastSoftCommittedWords.isEmpty {
+                            let overlap = volWords.intersection(_lastSoftCommittedWords).count
+                            if Double(overlap) / Double(volWords.count) >= 0.75 {
+                                _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        }
+                    }
+                }
             }
 
             switch _mode {
@@ -1018,6 +1212,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 // Instant wake promotion -> `.streaming` keeping any trailing prompt in the same breath!
                 _mode = .streaming
                 _autoCommitOnSilence = true
+                _continuousMode = false
                 _wakeTriggerPhrase = _standbyPhrase
                 _streamingStartTime = now
                 _lastVoiceActivityTime = now
@@ -1027,11 +1222,77 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
             case .streaming:
                 let projected = projectCurrentDisplayTranscriptLocked()
-                if projected.finalText != _lastDisplayFinal || projected.volatileText != _lastDisplayVolatile {
+                let combined = Self.joinTranscript(projected.finalText, projected.volatileText)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                var shouldBargeIn = false
+                if _continuousMode {
+                    let ttsGuarded = _isTTSPlaybackActive || now < _ttsAcousticTailUntil
+                    if ttsGuarded {
+                        let decision = VoiceBargeInFilter.evaluate(
+                            candidateText: combined,
+                            ttsSpokenWords: _ttsRecentWords,
+                            usingBuiltInSpeaker: Self.isDefaultOutputBuiltInSpeaker()
+                        )
+                        switch decision {
+                        case .dropEcho:
+                            // Confirmed echo: consume cleanly so speaker leakage never contaminates captions or the next prompt
+                            _consumedCommittedCount = _rawCommitted.count
+                            _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                            _hasUnconfirmedEchoCandidate = false
+                            _lastDisplayFinal = ""
+                            _lastDisplayVolatile = ""
+                            return .none
+                        case .uncertain:
+                            // Single non-echo word on built-in speakers: keep accumulating without consuming so progressive ASR
+                            // can deliver the second word and confirm genuine barge-in, while blocking auto-commit!
+                            _hasUnconfirmedEchoCandidate = true
+                            return .none
+                        case .allowBargeIn:
+                            // Real user barge-in detected over TTS! Drop TTS echo gate immediately so the full sentence flows cleanly.
+                            _isTTSPlaybackActive = false
+                            _ttsAcousticTailUntil = 0
+                            _hasUnconfirmedEchoCandidate = false
+                            if !_bargeInFiredForUtterance {
+                                _bargeInFiredForUtterance = true
+                                shouldBargeIn = true
+                            }
+                        }
+                    } else {
+                        if _hasUnconfirmedEchoCandidate {
+                            // TTS just ended while holding an unconfirmed single-word candidate:
+                            // accept only if multi-word speech now confirms genuine barge-in; otherwise discard the echo residue.
+                            let decision = VoiceBargeInFilter.evaluate(
+                                candidateText: combined,
+                                ttsSpokenWords: _ttsRecentWords,
+                                usingBuiltInSpeaker: Self.isDefaultOutputBuiltInSpeaker()
+                            )
+                            if decision == .allowBargeIn {
+                                _hasUnconfirmedEchoCandidate = false
+                            } else {
+                                _consumedCommittedCount = _rawCommitted.count
+                                _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                                _hasUnconfirmedEchoCandidate = false
+                                _lastDisplayFinal = ""
+                                _lastDisplayVolatile = ""
+                                return .none
+                            }
+                        }
+                        if !_bargeInFiredForUtterance && combined.count >= 2 && combined.rangeOfCharacter(from: .alphanumerics) != nil {
+                            _bargeInFiredForUtterance = true
+                            shouldBargeIn = true
+                        }
+                    }
+                    if !combined.isEmpty && _utteranceStartTime == 0 {
+                        _utteranceStartTime = now
+                    }
+                }
+
+                if shouldBargeIn || projected.finalText != _lastDisplayFinal || projected.volatileText != _lastDisplayVolatile {
                     _lastDisplayFinal = projected.finalText
                     _lastDisplayVolatile = projected.volatileText
                     _lastVoiceActivityTime = now
-                    return .liveTranscript(finalText: projected.finalText, volatileText: projected.volatileText)
+                    return .liveTranscript(finalText: projected.finalText, volatileText: projected.volatileText, bargeIn: shouldBargeIn)
                 }
                 return .none
             }
@@ -1047,7 +1308,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             emitWakeTriggered(trailingPrompt)
             emitLiveTranscript("", trailingPrompt)
             ensureWatchdogRunning()
-        case .liveTranscript(let finalText, let volatileText):
+        case .liveTranscript(let finalText, let volatileText, let bargeIn):
+            if bargeIn {
+                emitVoiceBargeIn()
+            }
             emitLiveTranscript(finalText, volatileText)
         }
     }
@@ -1086,14 +1350,14 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         var committedOut = activeCommitted
         var volatileOut = _rawVolatile
 
+        // Strictly side-effect-free projection (cursor advancement happens on finalization in handleTranscriberResult).
         if !_baselineVolatilePrefix.isEmpty {
             if !committedOut.isEmpty {
-                if committedOut.hasPrefix(_baselineVolatilePrefix) {
+                if committedOut.lowercased().hasPrefix(_baselineVolatilePrefix.lowercased()) {
                     committedOut = String(committedOut.dropFirst(_baselineVolatilePrefix.count))
                         .trimmingCharacters(in: .whitespaces)
-                    _baselineVolatilePrefix = ""
                 }
-            } else if volatileOut.hasPrefix(_baselineVolatilePrefix) {
+            } else if volatileOut.lowercased().hasPrefix(_baselineVolatilePrefix.lowercased()) {
                 volatileOut = String(volatileOut.dropFirst(_baselineVolatilePrefix.count))
                     .trimmingCharacters(in: .whitespaces)
             }
@@ -1117,6 +1381,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         _lastDisplayFinal = ""
         _lastDisplayVolatile = ""
         _wakeTriggerPhrase = nil
+        _softCommitQuietUntil = 0
+        _lastSoftCommittedWords.removeAll(keepingCapacity: true)
+        _hasUnconfirmedEchoCandidate = false
         _speechDetected = false
         _smoothedLevel = 0
         _lastMeterTime = 0
@@ -1150,8 +1417,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         enum WatchdogAction {
             case none
             case commitStreaming
+            case softCommitContinuous
             case cancelEmptyWake
             case recycleStandby(generation: UInt64, phrase: String, vocabulary: [String])
+            case recycleContinuous(generation: UInt64, vocabulary: [String])
             case stopTimer
         }
 
@@ -1167,13 +1436,49 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
             case .streaming:
                 guard _autoCommitOnSilence, !_isCommitting else { return .none }
-                if _streamingStartTime > 0 && (now - _streamingStartTime) >= Self.maxStreamingDurationSeconds {
-                    return .commitStreaming
-                }
                 let projected = projectCurrentDisplayTranscriptLocked()
                 let hasPromptText = !Self.joinTranscript(projected.finalText, projected.volatileText)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .isEmpty
+
+                if _continuousMode {
+                    if _hasUnconfirmedEchoCandidate {
+                        if !_isTTSPlaybackActive && now >= _ttsAcousticTailUntil {
+                            // Unconfirmed single-word echo artifact after TTS ended — discard silently instead of sending!
+                            _consumedCommittedCount = _rawCommitted.count
+                            _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                            _hasUnconfirmedEchoCandidate = false
+                            _lastDisplayFinal = ""
+                            _lastDisplayVolatile = ""
+                            _utteranceStartTime = 0
+                        }
+                        return .none
+                    }
+                    if hasPromptText {
+                        let uttAge = _utteranceStartTime > 0 ? (now - _utteranceStartTime) : 0
+                        if uttAge >= Self.maxStreamingDurationSeconds {
+                            return .softCommitContinuous
+                        }
+                        if !_speechDetected && (now - _lastVoiceActivityTime) >= Self.continuousSilenceAutoCommitSeconds {
+                            return .softCommitContinuous
+                        }
+                    } else if _sessionStartTime > 0,
+                              !_speechDetected,
+                              !_isTTSPlaybackActive,
+                              now >= _ttsAcousticTailUntil,
+                              (now - _sessionStartTime) >= Self.standbyIdleRecycleSeconds {
+                        _generation &+= 1
+                        resetTranscriptTrackingLocked()
+                        _bargeInFiredForUtterance = false
+                        _utteranceStartTime = 0
+                        return .recycleContinuous(generation: _generation, vocabulary: _continuousVocabulary)
+                    }
+                    return .none
+                }
+
+                if _streamingStartTime > 0 && (now - _streamingStartTime) >= Self.maxStreamingDurationSeconds {
+                    return .commitStreaming
+                }
 
                 if hasPromptText {
                     if !_speechDetected && (now - _lastVoiceActivityTime) >= Self.silenceAutoCommitSeconds {
@@ -1210,9 +1515,20 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             stopWatchdog()
         case .commitStreaming:
             stopAndCommit()
+        case .softCommitContinuous:
+            commitContinuousUtteranceNow()
         case .cancelEmptyWake:
             playChime(.stop)
             cancelStreaming()
+        case .recycleContinuous(let gen, let vocab):
+            if #available(macOS 26.0, *) {
+                launchSession(
+                    generation: gen,
+                    targetMode: .streaming,
+                    vocabulary: vocab,
+                    preferBuiltInMicForBluetooth: true
+                )
+            }
         case .recycleStandby(let gen, _, let vocab):
             if #available(macOS 26.0, *) {
                 launchSession(
@@ -1504,8 +1820,12 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     ) {
         let wasCurrent = withLock { () -> Bool in
             guard _generation == generation else { return false }
+            _pendingRestartAfterCommit = nil
             _generation &+= 1
             _mode = .idle
+            _continuousMode = false
+            _bargeInFiredForUtterance = false
+            _utteranceStartTime = 0
             _isCommitting = false
             _analyzerSessionBox = nil
             _startupTask = nil
@@ -1566,6 +1886,14 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             guard let self else { return }
             let cb = self.withLock { self._onLiveTranscript }
             cb?(finalText, volatileText)
+        }
+    }
+
+    private func emitVoiceBargeIn() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onVoiceBargeIn }
+            cb?()
         }
     }
 

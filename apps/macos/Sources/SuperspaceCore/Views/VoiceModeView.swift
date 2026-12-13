@@ -121,11 +121,21 @@ public enum VoiceModeView {
         let usableH = max(240, dockY - usableTop)
         let baseOrbSize: Float = min(244, max(164, min(windowW * 0.30, usableH * 0.44)))
         let entranceScale: Float = 0.86 + 0.14 * smoothstep(0.0, 1.0, voiceT)
-        let effectiveAudio: Float = state.voiceRecording
-            ? state.voiceAudioLevel
-            : (state.isSpeakingReply ? max(0.18, state.speakingAudioLevel) : (state.agentPresenceProgress ?? 0))
-        // Subtle organic breath swell when speaking or listening
-        let audioSwell: Float = (state.voiceRecording || state.isSpeakingReply) ? (1.0 + min(0.055, effectiveAudio * 0.055)) : 1.0
+        let effectiveAudio: Float
+        if let beatProg = state.skyOrbAnimator.activeBeatProgress {
+            effectiveAudio = beatProg
+        } else if state.hasLiveVoiceTranscript {
+            effectiveAudio = state.voiceAudioLevel
+        } else if state.isSpeakingReply {
+            effectiveAudio = max(0.20, state.speakingAudioLevel)
+        } else if state.voiceRecording && !state.voiceModeMuted && state.livePhase != "working" && state.livePhase != "starting" {
+            effectiveAudio = state.voiceAudioLevel
+        } else {
+            effectiveAudio = state.agentPresenceProgress ?? 0
+        }
+        // Subtle organic breath swell when speaking or listening (kept calm during showcase beats)
+        let activelyVoicing = !state.skyOrbAnimator.isShowcaseRunning && (state.hasLiveVoiceTranscript || state.isSpeakingReply || (state.voiceRecording && !state.voiceModeMuted && state.livePhase != "working"))
+        let audioSwell: Float = activelyVoicing ? (1.0 + min(0.055, effectiveAudio * 0.055)) : 1.0
         let orbSize = baseOrbSize * entranceScale * audioSwell
         let orbCenterX = windowW * 0.5
         let orbCenterY = usableTop + usableH * (hasApprovalCard ? 0.30 : (state.voiceModeShowCaptions ? 0.39 : 0.48))
@@ -217,8 +227,10 @@ public enum VoiceModeView {
 
         // Left button: Mic / Mute / Interrupt
         let micRect = CGRect(x: CGFloat(dockLeft), y: CGFloat(dockY), width: CGFloat(btnSize), height: CGFloat(btnSize))
+        let isHotMic = state.voiceRecording && !state.voiceModeMuted
+        let showCoralMic = state.hasLiveVoiceTranscript || (isHotMic && !state.isSpeakingReply && state.livePhase != "working" && state.livePhase != "starting")
         let micBg: SIMD4<Float>
-        if state.voiceRecording {
+        if showCoralMic {
             micBg = mixColor(
                 SIMD4<Float>(0.96, 0.34, 0.28, 0.26),
                 SIMD4<Float>(0.96, 0.28, 0.24, 0.15),
@@ -256,11 +268,11 @@ public enum VoiceModeView {
             opacity: alpha
         )
 
-        let micGlyphCol: SIMD4<Float> = state.voiceRecording
+        let micGlyphCol: SIMD4<Float> = showCoralMic
             ? mixColor(SIMD4<Float>(1.00, 0.58, 0.50, 1.0), SIMD4<Float>(0.84, 0.20, 0.16, 1.0), light)
             : (state.voiceModeMuted ? pal.textMuted : pal.textPrimary)
 
-        if state.voiceRecording || state.isSpeakingReply {
+        if showCoralMic || state.isSpeakingReply {
             drawAcousticBars(
                 ctx: ctx,
                 centerX: Float(micRect.midX),
@@ -527,16 +539,20 @@ public enum VoiceModeView {
                 isAmber: true
             )
         }
-        if state.voiceRecording {
+        if state.hasLiveVoiceTranscript {
             return StatusLine(
                 text: "Listening",
                 dotColor: SIMD4<Float>(0.98, 0.44, 0.36, 1.0),
                 isAmber: false
             )
         }
+        if let beatLabel = state.skyOrbAnimator.activeBeatLabel, !beatLabel.isEmpty {
+            return StatusLine(text: beatLabel, dotColor: nil, isAmber: false)
+        }
+        let interruptHint = state.voiceModeMuted ? "Tap mic to interrupt" : "Talk to interrupt"
         if state.isSpeakingReply {
             return StatusLine(
-                text: "Speaking · Tap orb to interrupt",
+                text: state.voiceModeMuted ? "Speaking · Tap mic to interrupt" : "Speaking · Just talk to interrupt",
                 dotColor: nil,
                 isAmber: false
             )
@@ -544,15 +560,22 @@ public enum VoiceModeView {
         if state.livePhase == "working" || state.livePhase == "starting" {
             if let tool = state.liveActiveTools.last {
                 let label = humanizeToolName(tool.name)
-                return StatusLine(text: label, dotColor: nil, isAmber: false)
+                return StatusLine(text: "\(label) · \(interruptHint)", dotColor: nil, isAmber: false)
             }
             if let firstActive = state.activeToolNames.last {
-                return StatusLine(text: humanizeToolName(firstActive), dotColor: nil, isAmber: false)
+                return StatusLine(text: "\(humanizeToolName(firstActive)) · \(interruptHint)", dotColor: nil, isAmber: false)
             }
-            return StatusLine(text: "Thinking…", dotColor: nil, isAmber: false)
+            return StatusLine(text: "Thinking… · \(interruptHint)", dotColor: nil, isAmber: false)
         }
         if state.voiceModeMuted {
             return StatusLine(text: "Muted · Tap mic to talk", dotColor: nil, isAmber: false)
+        }
+        if state.voiceRecording {
+            return StatusLine(
+                text: "Listening",
+                dotColor: SIMD4<Float>(0.98, 0.44, 0.36, 1.0),
+                isAmber: false
+            )
         }
         return StatusLine(text: "Ready · Tap orb or mic", dotColor: nil, isAmber: false)
     }
@@ -575,9 +598,9 @@ public enum VoiceModeView {
         }
     }
 
-    /// Strips fenced code blocks & markdown punctuation so voice captions read like clean spoken prose.
+    /// Strips fenced code blocks, inline `[orb:...]` cues & markdown punctuation so voice captions read like clean spoken prose.
     public static func sanitizeCaptionText(_ raw: String) -> String {
-        var s = raw
+        var s = LivingOrbSpeechCueParser.stripInlineTags(raw)
         // Remove fenced code blocks completely
         if let re = try? NSRegularExpression(pattern: #"```[\s\S]*?```"#, options: []) {
             s = re.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: " ")

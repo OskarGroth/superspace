@@ -52,19 +52,25 @@ public struct LivingOrbBeat: Equatable, Sendable {
     public var duration: Float
     public var lookX: Float?
     public var lookY: Float?
+    public var label: String?
+    public var progress: Float?
 
     public init(
         projection: LivingOrbProjection,
         emote: LivingOrbEmote = .curious,
         duration: Float,
         lookX: Float? = nil,
-        lookY: Float? = nil
+        lookY: Float? = nil,
+        label: String? = nil,
+        progress: Float? = nil
     ) {
         self.projection = projection
         self.emote = emote
         self.duration = max(0.15, duration)
         self.lookX = lookX
         self.lookY = lookY
+        self.label = label
+        self.progress = progress
     }
 }
 
@@ -80,6 +86,11 @@ public enum LivingOrbReaction: Equatable, Sendable {
     case userGreeting
     case userFocused
     case dizzyShake
+    case showcase
+
+    public var isProtectedShowcase: Bool {
+        self == .showcase
+    }
 
     public var beats: [LivingOrbBeat] {
         switch self {
@@ -123,6 +134,34 @@ public enum LivingOrbReaction: Equatable, Sendable {
                 LivingOrbBeat(projection: .eyes, emote: .dizzy, duration: 1.35, lookX: 0.0, lookY: 0.04),
                 LivingOrbBeat(projection: .eyes, emote: .sleepy, duration: 0.60, lookX: 0.0, lookY: -0.10)
             ]
+        case .showcase:
+            // Proud, fluid tour through every Living Glass cognitive mode followed by all 11 Companion face emotes
+            return [
+                // Act 1: Living Glass Cognitive & Ambient Modes
+                LivingOrbBeat(projection: .calm, emote: .happy, duration: 1.35, lookX: 0.0, lookY: 0.0, label: "Mode · Calm Horizon"),
+                LivingOrbBeat(projection: .listening, emote: .curious, duration: 1.40, lookX: 0.0, lookY: 0.04, label: "Mode · Acoustic Wave"),
+                LivingOrbBeat(projection: .thinking, emote: .focused, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Ferrofluid Thinking"),
+                LivingOrbBeat(projection: .exploring, emote: .curious, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Nebula Exploring"),
+                LivingOrbBeat(projection: .orchestrating, emote: .focused, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Orbital Orchestrating"),
+                LivingOrbBeat(projection: .converging, emote: .focused, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Caustic Converging"),
+                LivingOrbBeat(projection: .progressArc, emote: .focused, duration: 1.45, lookX: 0.0, lookY: 0.0, label: "Mode · Progress Horizon", progress: 0.78),
+                LivingOrbBeat(projection: .lunarEclipse, emote: .curious, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Lunar Eclipse"),
+                LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 1.45, lookX: 0.0, lookY: 0.0, label: "Mode · Raindrop Ripples"),
+                LivingOrbBeat(projection: .helix, emote: .curious, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Resonance Helix"),
+                // Act 2: All 11 Companion Luminous Face Emotes
+                LivingOrbBeat(projection: .eyes, emote: .curious, duration: 1.30, lookX: 0.14, lookY: 0.08, label: "Emote · Curious"),
+                LivingOrbBeat(projection: .eyes, emote: .happy, duration: 1.30, lookX: 0.0, lookY: 0.12, label: "Emote · Happy"),
+                LivingOrbBeat(projection: .eyes, emote: .wink, duration: 1.30, lookX: -0.16, lookY: 0.08, label: "Emote · Wink"),
+                LivingOrbBeat(projection: .eyes, emote: .amazed, duration: 1.35, lookX: 0.0, lookY: 0.18, label: "Emote · Amazed"),
+                LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 1.35, lookX: 0.0, lookY: 0.16, label: "Emote · Joyful"),
+                LivingOrbBeat(projection: .eyes, emote: .love, duration: 1.35, lookX: 0.08, lookY: 0.14, label: "Emote · Love"),
+                LivingOrbBeat(projection: .eyes, emote: .focused, duration: 1.25, lookX: 0.0, lookY: -0.10, label: "Emote · Focused"),
+                LivingOrbBeat(projection: .eyes, emote: .skeptical, duration: 1.30, lookX: 0.24, lookY: 0.08, label: "Emote · Skeptical"),
+                LivingOrbBeat(projection: .eyes, emote: .confused, duration: 1.30, lookX: -0.22, lookY: 0.10, label: "Emote · Confused"),
+                LivingOrbBeat(projection: .eyes, emote: .dizzy, duration: 1.35, lookX: 0.0, lookY: 0.04, label: "Emote · Dizzy"),
+                LivingOrbBeat(projection: .eyes, emote: .sleepy, duration: 1.30, lookX: 0.0, lookY: -0.14, label: "Emote · Sleepy"),
+                LivingOrbBeat(projection: .eyes, emote: .happy, duration: 1.15, lookX: 0.0, lookY: 0.10, label: "Ready")
+            ]
         }
     }
 }
@@ -158,6 +197,12 @@ public enum LivingOrbReflex {
         let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return nil }
 
+        // Enthusiastic quick wink when the user asks to see modes/emotes — the full tour
+        // runs in exact lockstep with the agent's spoken reply via `LivingOrbSpeechCueParser`!
+        if isShowcaseRequest(trimmed) {
+            return .userGreeting
+        }
+
         // Short grateful / celebratory messages
         let thanksCues = ["thanks", "thank you", "thx", "ty!", "appreciate it", "cheers", "nice job", "great job", "love it", "love this"]
         if thanksCues.contains(where: { trimmed.contains($0) }) {
@@ -189,6 +234,481 @@ public enum LivingOrbReflex {
         }
 
         return nil
+    }
+
+    /// Detects natural user requests asking the Companion to show off its modes / expressions / emotes.
+    /// Uses whole-word token matching so unrelated phrases like "list remote branches" never false-match "emote".
+    public static func isShowcaseRequest(_ rawPrompt: String) -> Bool {
+        let lower = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let tokens = Set(
+            lower
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        )
+        let showWords: Set<String> = ["show", "demo", "demonstrate", "walk", "cycle", "tour", "display", "list", "preview", "showcase"]
+        let orbNouns: Set<String> = ["emote", "emotes", "expression", "expressions", "face", "faces", "modes", "projections", "moods", "emotions"]
+        let hasVerb = !showWords.isDisjoint(with: tokens)
+            || lower.contains("see all")
+            || lower.contains("see your")
+            || lower.contains("what can you")
+        let hasNoun = !orbNouns.isDisjoint(with: tokens)
+        return hasVerb && hasNoun
+    }
+}
+
+/// A single Living Glass Orb visual state synchronized to a spoken TTS segment.
+public struct LivingOrbSpeechCue: Equatable, Sendable {
+    public let key: String
+    public let projection: LivingOrbProjection
+    public let emote: LivingOrbEmote
+    public let label: String
+    public let progress: Float?
+    public let lookX: Float?
+    public let lookY: Float?
+
+    public init(
+        key: String,
+        projection: LivingOrbProjection,
+        emote: LivingOrbEmote,
+        label: String,
+        progress: Float? = nil,
+        lookX: Float? = nil,
+        lookY: Float? = nil
+    ) {
+        self.key = key
+        self.projection = projection
+        self.emote = emote
+        self.label = label
+        self.progress = progress
+        self.lookX = lookX
+        self.lookY = lookY
+    }
+}
+
+/// One speakable sentence/clause paired with its optional real-time synchronized orb cue.
+public struct LivingOrbSpeechSegment: Equatable, Sendable {
+    public let spokenText: String
+    public let cue: LivingOrbSpeechCue?
+
+    public init(spokenText: String, cue: LivingOrbSpeechCue?) {
+        self.spokenText = spokenText
+        self.cue = cue
+    }
+}
+
+/// Pure-Swift parser that splits an assistant walkthrough into tightly synchronized
+/// `(spokenText, LivingOrbSpeechCue?)` segments for real-time audio-locked orb transitions.
+/// Supports both explicit `[orb:<name>]` inline tags and natural mentions of all 10 Living Glass
+/// cognitive/ambient modes and all 11 Companion face emotes.
+public enum LivingOrbSpeechCueParser {
+    public struct ParseResult: Equatable, Sendable {
+        public let segments: [LivingOrbSpeechSegment]
+        public let hasExplicitTags: Bool
+        public let distinctCueCount: Int
+
+        public var shouldUseSyncedPlayback: Bool {
+            hasExplicitTags || distinctCueCount >= 2
+        }
+    }
+
+    private struct CueRule {
+        let cue: LivingOrbSpeechCue
+        let tagKeys: [String]
+        let phrases: [String]
+    }
+
+    private static let rules: [CueRule] = [
+        // 10 Living Glass ambient & cognitive modes
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "calm", projection: .calm, emote: .curious, label: "Mode · Calm Horizon"),
+            tagKeys: ["calm", "calm_horizon", "horizon", "idle"],
+            phrases: ["calm horizon", "calm mode", "calm state", "at rest"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "listening", projection: .listening, emote: .curious, label: "Mode · Acoustic Wave"),
+            tagKeys: ["listening", "acoustic", "acoustic_wave"],
+            phrases: ["acoustic wave", "listening mode", "listening state"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "thinking", projection: .thinking, emote: .focused, label: "Mode · Ferrofluid Thinking"),
+            tagKeys: ["thinking", "ferrofluid", "ferrofluid_thinking"],
+            phrases: ["ferrofluid thinking", "ferrofluid", "thinking mode", "thinking state"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "exploring", projection: .exploring, emote: .curious, label: "Mode · Nebula Exploring"),
+            tagKeys: ["exploring", "nebula", "nebula_exploring"],
+            phrases: ["nebula exploring", "nebula mode", "nebula", "exploring mode"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "orchestrating", projection: .orchestrating, emote: .focused, label: "Mode · Orbital Orchestrating"),
+            tagKeys: ["orchestrating", "orbital", "orbital_orchestrating"],
+            phrases: ["orbital orchestrating", "orbital mode", "orchestrating mode", "orchestrating"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "converging", projection: .converging, emote: .focused, label: "Mode · Caustic Converging"),
+            tagKeys: ["converging", "caustic", "caustic_converging"],
+            phrases: ["caustic converging", "caustic mode", "converging mode", "caustic", "converging"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .focused, label: "Mode · Progress Horizon", progress: 0.78),
+            tagKeys: ["progress", "progress_arc", "progress_horizon"],
+            phrases: ["progress horizon", "progress arc", "progress mode", "progress ring"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "eclipse", projection: .lunarEclipse, emote: .curious, label: "Mode · Lunar Eclipse"),
+            tagKeys: ["eclipse", "lunar_eclipse"],
+            phrases: ["lunar eclipse", "eclipse mode", "eclipse"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "raindrop", projection: .raindrop, emote: .curious, label: "Mode · Raindrop Ripples"),
+            tagKeys: ["raindrop", "raindrop_ripples", "ripples"],
+            phrases: ["raindrop ripples", "raindrop mode", "raindrop", "raindrops"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "helix", projection: .helix, emote: .curious, label: "Mode · Resonance Helix"),
+            tagKeys: ["helix", "resonance_helix"],
+            phrases: ["resonance helix", "helix mode", "helix"]
+        ),
+        // 11 Companion luminous face emotes
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "curious", projection: .eyes, emote: .curious, label: "Emote · Curious", lookX: 0.14, lookY: 0.08),
+            tagKeys: ["curious"],
+            phrases: ["curious"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "happy", projection: .eyes, emote: .happy, label: "Emote · Happy", lookX: 0.0, lookY: 0.12),
+            tagKeys: ["happy"],
+            phrases: ["happy"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "wink", projection: .eyes, emote: .wink, label: "Emote · Wink", lookX: -0.16, lookY: 0.08),
+            tagKeys: ["wink"],
+            phrases: ["wink", "winking"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "amazed", projection: .eyes, emote: .amazed, label: "Emote · Amazed", lookX: 0.0, lookY: 0.18),
+            tagKeys: ["amazed"],
+            phrases: ["amazed", "starstruck"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "joyful", projection: .eyes, emote: .joyful, label: "Emote · Joyful", lookX: 0.0, lookY: 0.16),
+            tagKeys: ["joyful"],
+            phrases: ["joyful", "overjoyed"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "love", projection: .eyes, emote: .love, label: "Emote · Love", lookX: 0.08, lookY: 0.14),
+            tagKeys: ["love", "hearts"],
+            phrases: ["love emote", "love face", "love eyes", "heart eyes", "love"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "focused", projection: .eyes, emote: .focused, label: "Emote · Focused", lookX: 0.0, lookY: -0.10),
+            tagKeys: ["focused"],
+            phrases: ["focused", "locked in"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "skeptical", projection: .eyes, emote: .skeptical, label: "Emote · Skeptical", lookX: 0.24, lookY: 0.08),
+            tagKeys: ["skeptical"],
+            phrases: ["skeptical", "sceptical"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "confused", projection: .eyes, emote: .confused, label: "Emote · Confused", lookX: -0.22, lookY: 0.10),
+            tagKeys: ["confused"],
+            phrases: ["confused", "puzzled"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "dizzy", projection: .eyes, emote: .dizzy, label: "Emote · Dizzy", lookX: 0.0, lookY: 0.04),
+            tagKeys: ["dizzy"],
+            phrases: ["dizzy"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "sleepy", projection: .eyes, emote: .sleepy, label: "Emote · Sleepy", lookX: 0.0, lookY: -0.14),
+            tagKeys: ["sleepy"],
+            phrases: ["sleepy", "drowsy"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "eyes", projection: .eyes, emote: .curious, label: "Mode · Companion Face"),
+            tagKeys: ["eyes", "face", "companion"],
+            phrases: ["companion face", "eyes mode"]
+        )
+    ]
+
+    /// Strips any inline `[orb:...]` cue tags so captions and fallback speech never read raw brackets aloud.
+    public static func stripInlineTags(_ text: String) -> String {
+        guard text.contains("[orb:") else { return text }
+        var out = text
+        while let start = out.range(of: "[orb:", options: .caseInsensitive),
+              let end = out.range(of: "]", range: start.upperBound..<out.endIndex) {
+            out.removeSubrange(start.lowerBound..<end.upperBound)
+        }
+        return out
+            .replacingOccurrences(of: "  +", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func cue(forTagKey rawKey: String) -> LivingOrbSpeechCue? {
+        let normalized = rawKey
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        for rule in rules {
+            if rule.tagKeys.contains(normalized) {
+                return rule.cue
+            }
+        }
+        return nil
+    }
+
+    /// Parses an assistant response into audio-syncable segments.
+    /// When `preferShowcasing` is true (e.g. user explicitly asked to see an emote or mode),
+    /// even a single matched mode/emote cue produces a synced cue segment.
+    public static func parse(from rawText: String, preferShowcasing: Bool = false) -> ParseResult {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ParseResult(segments: [], hasExplicitTags: false, distinctCueCount: 0)
+        }
+
+        // 1. Explicit `[orb:<name>]` inline tags take exact precedence when present.
+        if trimmed.range(of: "[orb:", options: .caseInsensitive) != nil {
+            let tagged = parseExplicitTagSegments(trimmed)
+            let distinctKeys = Set(tagged.compactMap { $0.cue?.key })
+            if !tagged.isEmpty && !distinctKeys.isEmpty {
+                return ParseResult(
+                    segments: tagged,
+                    hasExplicitTags: true,
+                    distinctCueCount: distinctKeys.count
+                )
+            }
+        }
+
+        // 2. Natural-language walkthrough parser (sentences, bullets, and comma-separated lists).
+        let rawChunks = splitIntoNaturalChunks(trimmed)
+        var segments: [LivingOrbSpeechSegment] = []
+        var distinctKeys = Set<String>()
+
+        for chunk in rawChunks {
+            let cleaned = cleanSpeakableChunk(chunk)
+            guard !cleaned.isEmpty, cleaned.rangeOfCharacter(from: .alphanumerics) != nil else { continue }
+            let subSegments = splitChunkByNaturalCues(cleaned, allowSingleWordModeNouns: preferShowcasing)
+            for seg in subSegments {
+                if let key = seg.cue?.key {
+                    distinctKeys.insert(key)
+                }
+                segments.append(seg)
+            }
+        }
+
+        if preferShowcasing && distinctKeys.count == 1 && !segments.isEmpty {
+            return ParseResult(segments: segments, hasExplicitTags: true, distinctCueCount: 1)
+        }
+        return ParseResult(
+            segments: segments,
+            hasExplicitTags: false,
+            distinctCueCount: distinctKeys.count
+        )
+    }
+
+    private static func parseExplicitTagSegments(_ text: String) -> [LivingOrbSpeechSegment] {
+        var result: [LivingOrbSpeechSegment] = []
+        var cursor = text.startIndex
+        var pendingCue: LivingOrbSpeechCue? = nil
+
+        while cursor < text.endIndex {
+            if let tagStart = text.range(of: "[orb:", options: .caseInsensitive, range: cursor..<text.endIndex),
+               let tagEnd = text.range(of: "]", range: tagStart.upperBound..<text.endIndex) {
+                let before = cleanSpeakableChunk(String(text[cursor..<tagStart.lowerBound]))
+                if !before.isEmpty && before.rangeOfCharacter(from: .alphanumerics) != nil {
+                    result.append(LivingOrbSpeechSegment(spokenText: before, cue: pendingCue))
+                }
+                let rawKey = String(text[tagStart.upperBound..<tagEnd.lowerBound])
+                pendingCue = cue(forTagKey: rawKey)
+                cursor = tagEnd.upperBound
+            } else {
+                let tail = cleanSpeakableChunk(String(text[cursor..<text.endIndex]))
+                if !tail.isEmpty && tail.rangeOfCharacter(from: .alphanumerics) != nil {
+                    result.append(LivingOrbSpeechSegment(spokenText: tail, cue: pendingCue))
+                }
+                break
+            }
+        }
+        return result
+    }
+
+    private static func splitIntoNaturalChunks(_ text: String) -> [String] {
+        var chunks: [String] = []
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            // Split long paragraphs on sentence boundaries (. ! ?) followed by whitespace
+            var current = ""
+            let chars = Array(line)
+            for i in 0..<chars.count {
+                let c = chars[i]
+                current.append(c)
+                let isEnd = (c == "." || c == "!" || c == "?")
+                let nextIsSpace = (i + 1 < chars.count && chars[i + 1].isWhitespace)
+                // Avoid splitting on numbered list prefixes like "1. "
+                let isNumberPrefix = (c == "." && current.trimmingCharacters(in: .whitespaces).allSatisfy { $0.isNumber || $0 == "." })
+                if isEnd && nextIsSpace && !isNumberPrefix {
+                    let s = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty { chunks.append(s) }
+                    current = ""
+                }
+            }
+            let rem = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rem.isEmpty { chunks.append(rem) }
+        }
+        return chunks
+    }
+
+    private static func cleanSpeakableChunk(_ raw: String) -> String {
+        var s = stripInlineTags(raw)
+        // Strip leading markdown headers, bullets, and list numbering
+        s = s.replacingOccurrences(of: #"^\s*(?:#{1,6}\s+|[-*•]\s+|\d+[\.)]\s+)"#, with: "", options: .regularExpression)
+        // Strip inline markdown styling markers without dropping text
+        s = s.replacingOccurrences(of: "**", with: "")
+        s = s.replacingOccurrences(of: "__", with: "")
+        s = s.replacingOccurrences(of: "`", with: "")
+        s = s.replacingOccurrences(of: "  +", with: " ", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private struct CueHit {
+        let range: Range<String.Index>
+        let cue: LivingOrbSpeechCue
+    }
+
+    private static func splitChunkByNaturalCues(_ chunk: String, allowSingleWordModeNouns: Bool) -> [LivingOrbSpeechSegment] {
+        let hits = findNaturalCueHits(in: chunk, allowSingleWordModeNouns: allowSingleWordModeNouns)
+        guard !hits.isEmpty else {
+            return [LivingOrbSpeechSegment(spokenText: chunk, cue: nil)]
+        }
+        if hits.count == 1 {
+            return [LivingOrbSpeechSegment(spokenText: chunk, cue: hits[0].cue)]
+        }
+
+        // Multiple distinct cues in a single sentence (e.g. "Curious, Happy, Wink, and Dizzy"):
+        // split cleanly at the delimiter right before each subsequent cue so every mode/emote
+        // flips in real-time lockstep as its name is spoken!
+        var result: [LivingOrbSpeechSegment] = []
+        var segmentStart = chunk.startIndex
+        for idx in 0..<hits.count {
+            let hit = hits[idx]
+            let segmentEnd: String.Index
+            if idx + 1 < hits.count {
+                let nextHit = hits[idx + 1]
+                segmentEnd = findSplitBoundary(in: chunk, between: hit.range.upperBound, and: nextHit.range.lowerBound)
+            } else {
+                segmentEnd = chunk.endIndex
+            }
+            let slice = String(chunk[segmentStart..<segmentEnd])
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;—–-")))
+            if !slice.isEmpty && slice.rangeOfCharacter(from: .alphanumerics) != nil {
+                result.append(LivingOrbSpeechSegment(spokenText: slice, cue: hit.cue))
+            }
+            segmentStart = segmentEnd
+        }
+        return result.isEmpty ? [LivingOrbSpeechSegment(spokenText: chunk, cue: hits[0].cue)] : result
+    }
+
+    private static func findNaturalCueHits(in text: String, allowSingleWordModeNouns: Bool) -> [CueHit] {
+        let lower = text.lowercased()
+        var rawHits: [CueHit] = []
+        let singleWordModeExtras: [(String, LivingOrbSpeechCue)] = allowSingleWordModeNouns ? [
+            ("calm", LivingOrbSpeechCue(key: "calm", projection: .calm, emote: .curious, label: "Mode · Calm Horizon")),
+            ("listening", LivingOrbSpeechCue(key: "listening", projection: .listening, emote: .curious, label: "Mode · Acoustic Wave")),
+            ("thinking", LivingOrbSpeechCue(key: "thinking", projection: .thinking, emote: .focused, label: "Mode · Ferrofluid Thinking")),
+            ("exploring", LivingOrbSpeechCue(key: "exploring", projection: .exploring, emote: .curious, label: "Mode · Nebula Exploring")),
+            ("progress", LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .focused, label: "Mode · Progress Horizon", progress: 0.78))
+        ] : []
+
+        func scanPhrase(_ phrase: String, cue: LivingOrbSpeechCue) {
+            var searchStart = lower.startIndex
+            while let r = lower.range(of: phrase, range: searchStart..<lower.endIndex) {
+                if isWholeWordBoundary(in: lower, range: r) {
+                    // Convert lower index bounds cleanly back to original string offsets
+                    let startDist = lower.distance(from: lower.startIndex, to: r.lowerBound)
+                    let endDist = lower.distance(from: lower.startIndex, to: r.upperBound)
+                    if startDist <= text.count && endDist <= text.count {
+                        let sIdx = text.index(text.startIndex, offsetBy: startDist)
+                        let eIdx = text.index(text.startIndex, offsetBy: endDist)
+                        rawHits.append(CueHit(range: sIdx..<eIdx, cue: cue))
+                    }
+                }
+                searchStart = r.upperBound
+            }
+        }
+
+        for rule in rules {
+            for phrase in rule.phrases {
+                scanPhrase(phrase, cue: rule.cue)
+            }
+        }
+        for (phrase, cue) in singleWordModeExtras {
+            scanPhrase(phrase, cue: cue)
+        }
+
+        // Sort by start offset (longer match wins on ties), deduplicate overlaps and consecutive identical cues
+        rawHits.sort { a, b in
+            if a.range.lowerBound != b.range.lowerBound {
+                return a.range.lowerBound < b.range.lowerBound
+            }
+            return text.distance(from: a.range.lowerBound, to: a.range.upperBound)
+                > text.distance(from: b.range.lowerBound, to: b.range.upperBound)
+        }
+
+        var filtered: [CueHit] = []
+        for hit in rawHits {
+            if let last = filtered.last {
+                if hit.range.lowerBound < last.range.upperBound {
+                    continue
+                }
+                if hit.cue.key == last.cue.key {
+                    continue
+                }
+            }
+            filtered.append(hit)
+        }
+        return filtered
+    }
+
+    private static func isWholeWordBoundary(in text: String, range: Range<String.Index>) -> Bool {
+        let beforeOK: Bool = {
+            guard range.lowerBound > text.startIndex else { return true }
+            let prev = text[text.index(before: range.lowerBound)]
+            return !prev.isLetter && !prev.isNumber
+        }()
+        let afterOK: Bool = {
+            guard range.upperBound < text.endIndex else { return true }
+            let next = text[range.upperBound]
+            return !next.isLetter && !next.isNumber
+        }()
+        return beforeOK && afterOK
+    }
+
+    private static func findSplitBoundary(
+        in text: String,
+        between afterPrev: String.Index,
+        and beforeNext: String.Index
+    ) -> String.Index {
+        guard afterPrev < beforeNext else { return beforeNext }
+        let gap = text[afterPrev..<beforeNext]
+        // Prefer splitting right after punctuation (comma, semicolon, em-dash)
+        for delim in [",", ";", "—", "–", ":"] {
+            if let r = gap.range(of: delim, options: .backwards) {
+                return r.upperBound
+            }
+        }
+        // Otherwise split right before "and " / "then " / "or "
+        let lowerGap = gap.lowercased()
+        for conj in [" then ", " and ", " or "] {
+            if let r = lowerGap.range(of: conj, options: .backwards) {
+                let offset = lowerGap.distance(from: lowerGap.startIndex, to: r.lowerBound)
+                return text.index(afterPrev, offsetBy: offset)
+            }
+        }
+        return beforeNext
     }
 }
 
@@ -311,6 +831,9 @@ public final class LivingOrbAnimator {
     private var beatQueue: [LivingOrbBeat] = []
     private var activeBeat: LivingOrbBeat? = nil
     private var activeBeatRemaining: Float = 0
+    private var choreographyProtectedFromListening: Bool = false
+    // Audio-locked speech-synced cue (held exactly as long as the spoken segment plays)
+    private var syncedSpeechCue: LivingOrbSpeechCue? = nil
 
     // Playful cursor-shake reflex state
     private var lastSampleX: Float = 0
@@ -325,31 +848,75 @@ public final class LivingOrbAnimator {
     }
 
     public var hasActiveChoreography: Bool {
-        activeBeat != nil || !beatQueue.isEmpty
+        activeBeat != nil || !beatQueue.isEmpty || syncedSpeechCue != nil
     }
 
-    /// Queues a choreographed reaction arc (replaces any lower-priority reaction in progress).
+    public var hasSyncedSpeechCue: Bool {
+        syncedSpeechCue != nil
+    }
+
+    public var isShowcaseRunning: Bool {
+        (activeBeat != nil || !beatQueue.isEmpty) && choreographyProtectedFromListening
+    }
+
+    public var activeBeatLabel: String? {
+        syncedSpeechCue?.label ?? activeBeat?.label
+    }
+
+    public var activeBeatProgress: Float? {
+        syncedSpeechCue?.progress ?? activeBeat?.progress
+    }
+
+    /// Locks the orb to an exact mode/emote in real-time synchronization with spoken audio.
+    /// Held cleanly until the next spoken cue starts, `clearSyncedSpeechCue()` is called, or `.needsYou` preempts.
+    public func setSyncedSpeechCue(_ cue: LivingOrbSpeechCue) {
+        activeBeat = nil
+        activeBeatRemaining = 0
+        choreographyProtectedFromListening = false
+        beatQueue.removeAll(keepingCapacity: true)
+        syncedSpeechCue = cue
+        applyProjectionTarget(cue.projection)
+        setTargetEmote(cue.emote)
+    }
+
+    /// Releases the active audio-synced speech cue so normal runtime telemetry resumes cleanly.
+    public func clearSyncedSpeechCue() {
+        syncedSpeechCue = nil
+    }
+
+    /// Queues a choreographed reaction arc.
+    /// While a protected `.showcase` or audio-synced speech cue is active, ignore ordinary reactions
+    /// (e.g. automatic `.turnSuccess`) and duplicate `.showcase` triggers so the walkthrough completes cleanly.
+    /// Explicit `clearChoreography()` (user barge-in) and `.needsYou` still preempt immediately.
     public func playReaction(_ reaction: LivingOrbReaction) {
-        playChoreography(reaction.beats)
+        if isShowcaseRunning || hasSyncedSpeechCue {
+            return
+        }
+        playChoreography(reaction.beats, protectFromListening: reaction.isProtectedShowcase)
     }
 
     /// Plays an ordered sequence of timed beats, automatically punctuating transitions with anticipation blinks.
-    public func playChoreography(_ beats: [LivingOrbBeat]) {
+    public func playChoreography(_ beats: [LivingOrbBeat], protectFromListening: Bool = false) {
         guard !beats.isEmpty else { return }
+        syncedSpeechCue = nil
+        choreographyProtectedFromListening = protectFromListening
         beatQueue = Array(beats.dropFirst())
         activateBeat(beats[0])
     }
 
-    /// Cancels any active reaction choreography (e.g. when a high-priority runtime state like `needsYou` or `listening` takes over).
+    /// Cancels any active reaction choreography or synced speech cue (e.g. on `.needsYou` or user barge-in).
     public func clearChoreography() {
         activeBeat = nil
         activeBeatRemaining = 0
+        choreographyProtectedFromListening = false
+        syncedSpeechCue = nil
         beatQueue.removeAll(keepingCapacity: true)
     }
 
     /// Sets the desired cognitive projection from runtime telemetry.
     /// High-priority states (`listening`, `needsYou`) immediately preempt reactions;
-    /// calm/idle projections wait until an active celebration/reaction beat completes naturally.
+    /// protected showcases and audio-synced speech cues continue smoothly during narration
+    /// until finished, preempted only by `.needsYou` or explicit `clearChoreography()` on user barge-in.
     public func setTargetProjection(_ next: LivingOrbProjection, immediate: Bool = false) {
         if immediate {
             clearChoreography()
@@ -358,11 +925,18 @@ public final class LivingOrbAnimator {
             morph = 1.0
             return
         }
-        if hasActiveChoreography {
-            if next == .listening || next == .needsYou {
+        if hasSyncedSpeechCue {
+            if next == .needsYou {
                 clearChoreography()
             } else {
-                // Allow reaction beats (e.g., turnSuccess Amazed -> Happy) to finish smoothly before settling
+                return
+            }
+        }
+        if hasActiveChoreography {
+            if next == .needsYou || (next == .listening && !choreographyProtectedFromListening) {
+                clearChoreography()
+            } else {
+                // Allow reaction/showcase beats to finish smoothly before settling
                 return
             }
         }
@@ -464,6 +1038,7 @@ public final class LivingOrbAnimator {
                 } else {
                     activeBeat = nil
                     activeBeatRemaining = 0
+                    choreographyProtectedFromListening = false
                 }
             }
         }
@@ -545,6 +1120,9 @@ public final class LivingOrbAnimator {
     }
 
     private var effectiveLookTarget: (Float, Float) {
+        if let cue = syncedSpeechCue {
+            return (cue.lookX ?? targetLookX, cue.lookY ?? targetLookY)
+        }
         if let beat = activeBeat {
             return (beat.lookX ?? targetLookX, beat.lookY ?? targetLookY)
         }

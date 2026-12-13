@@ -230,3 +230,92 @@ public enum WakePhraseMatcher {
         return String(raw[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+/// Echo-safe barge-in classification for full-duplex Voice Mode.
+/// Distinguishes confirmed speaker echo (safe to discard), uncertain partial hypotheses
+/// (accumulate without consuming so genuine multi-word interruptions aren't eaten word-by-word),
+/// and confirmed user barge-in.
+public enum VoiceBargeInDecision: Equatable, Sendable {
+    case dropEcho
+    case uncertain
+    case allowBargeIn
+}
+
+public enum VoiceBargeInFilter {
+    private static let explicitInterruptCues: Set<String> = [
+        "stop",
+        "wait",
+        "hold",
+        "pause",
+        "quiet",
+        "cancel",
+        "actually",
+        "never",
+        "nevermind",
+        "hey",
+        "excuse",
+        "no"
+    ]
+
+    /// Extracts lowercase alphanumeric tokens of length >= `minLength`.
+    public static func words(in text: String, minLength: Int = 2) -> [String] {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= minLength }
+    }
+
+    /// Classifies a live speech hypothesis arriving while TTS is speaking (or in the acoustic tail).
+    /// - Confirmed echo (all or majority of words appear in `ttsSpokenWords`) -> `.dropEcho` (safe to discard).
+    /// - Single non-echo word on built-in speakers (not an explicit cue) -> `.uncertain` (keep accumulating!).
+    /// - Confirmed non-echo user speech (or explicit interrupt cue absent from TTS) -> `.allowBargeIn`.
+    public static func evaluate(
+        candidateText: String,
+        ttsSpokenWords: Set<String>,
+        usingBuiltInSpeaker: Bool
+    ) -> VoiceBargeInDecision {
+        let allWords = words(in: candidateText, minLength: 2)
+        guard !allWords.isEmpty else { return .dropEcho }
+
+        let nonEchoAll = allWords.filter { !ttsSpokenWords.contains($0) }
+        let overlapAll = Double(allWords.count - nonEchoAll.count) / Double(allWords.count)
+
+        let words3 = allWords.filter { $0.count >= 3 }
+        let nonEcho3 = words3.filter { !ttsSpokenWords.contains($0) }
+        let overlap3: Double = words3.isEmpty
+            ? overlapAll
+            : Double(words3.count - nonEcho3.count) / Double(words3.count)
+
+        // Explicit short barge-in commands (`stop`, `wait`, `actually`, `cancel`, `no`, etc.):
+        // ALWAYS require the cue to be absent from recent TTS playback (or accompanied by >=2 non-echo words)
+        // so the assistant saying "No, everything works" never self-interrupts on either speakers or external audio!
+        if let first = allWords.first, explicitInterruptCues.contains(first) {
+            if !ttsSpokenWords.contains(first) || nonEcho3.count >= 2 {
+                return .allowBargeIn
+            }
+            return .dropEcho
+        }
+
+        // Confirmed echo: zero non-echo words, or strong overlap with TTS spoken vocabulary
+        if nonEchoAll.isEmpty {
+            return .dropEcho
+        }
+        if !words3.isEmpty && overlap3 > 0.50 {
+            return .dropEcho
+        }
+
+        if !usingBuiltInSpeaker {
+            return (nonEchoAll.count >= 1 && overlap3 <= 0.45) ? .allowBargeIn : .dropEcho
+        }
+
+        // Built-in MacBook speakers: require >= 2 non-echo words with < 35% overlap to barge in;
+        // if we currently have 1 non-echo word with low overlap, return `.uncertain` so progressive ASR
+        // can accumulate the second word instead of discarding word-by-word!
+        if nonEcho3.count >= 2 && overlap3 < 0.35 {
+            return .allowBargeIn
+        }
+        if nonEchoAll.count >= 1 && overlap3 < 0.35 {
+            return .uncertain
+        }
+        return .dropEcho
+    }
+}

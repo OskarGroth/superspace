@@ -1130,7 +1130,13 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     @discardableResult
-    public func sendMessage(text: String, attachments: [PendingAttachment] = [], voicePrompt: Bool = false) -> Bool {
+    public func sendMessage(
+        text: String,
+        attachments: [PendingAttachment] = [],
+        voicePrompt: Bool = false,
+        clearComposer: Bool = true,
+        targetSessionId explicitSessionId: String? = nil
+    ) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
@@ -1138,6 +1144,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         // Client-owned `_activeSessionId` is updated synchronously in `selectSession(_:)`,
         // eliminating same-turn races with `state.activeSessionId`.
         let targetSessionId: String? = {
+            if let explicitSessionId, !explicitSessionId.isEmpty {
+                return explicitSessionId
+            }
             stateLock.lock()
             let lockedActive = _activeSessionId
             let lockedFirst = _firstSessionId
@@ -1210,10 +1219,12 @@ public final class SuperspaceClient: @unchecked Sendable {
                     toolName: nil,
                     isError: false
                 ))
-                s.pendingAttachments.removeAll()
+                if clearComposer {
+                    s.pendingAttachments.removeAll()
+                    s.composerText = ""
+                    s.markedText = ""
+                }
                 s.scrollSpring.animate(to: 0)
-                s.composerText = ""
-                s.markedText = ""
                 s.markDirty()
             }
             if Thread.isMainThread { applyDemo() } else { DispatchQueue.main.async(execute: applyDemo) }
@@ -1303,9 +1314,11 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
                 s.scrollSpring.animate(to: 0)
             }
-            s.pendingAttachments.removeAll()
-            s.composerText = ""
-            s.markedText = ""
+            if clearComposer {
+                s.pendingAttachments.removeAll()
+                s.composerText = ""
+                s.markedText = ""
+            }
             s.markDirty()
         }
         if Thread.isMainThread {
@@ -1818,16 +1831,27 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Interrupts the active turn (`POST /api/sessions/:id/interrupt`).
-    public func interruptSession(sessionId: String) {
+    public func interruptSession(sessionId: String, completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
         if sessionId.hasPrefix("offline-") {
             if self.allowDemoFallback {
                 self.setStatusNote("Interrupted (demo)")
             } else {
                 self.setStatusNote("Host offline — cannot interrupt")
             }
+            let ok = self.allowDemoFallback
+            if let completion {
+                Task { @MainActor in completion(ok) }
+            }
             return
         }
         Task { [weak self] in
+            var succeeded = false
+            defer {
+                if let completion {
+                    let result = succeeded
+                    Task { @MainActor in completion(result) }
+                }
+            }
             guard let self else { return }
             if self.verifiedSecret == nil {
                 await self.verifyPairingSecret()
@@ -1839,6 +1863,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 let (data, resp) = try await self.session.data(for: req)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if (200..<300).contains(status) {
+                    succeeded = true
                     self.setStatusNote("Interrupt sent")
                 } else {
                     let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -4295,6 +4320,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             case "skeptical": reaction = .turnError
             case "love": reaction = .userThanks
             case "dizzy": reaction = .dizzyShake
+            case "showcase": reaction = .showcase
             default:
                 return nil
             }

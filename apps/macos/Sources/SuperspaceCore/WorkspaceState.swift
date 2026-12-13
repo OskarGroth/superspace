@@ -2079,14 +2079,45 @@ public final class WorkspaceState: @unchecked Sendable {
         slotsSettled
     }
 
+    /// True when live dictation has non-empty spoken user words right now.
+    public var hasLiveVoiceTranscript: Bool {
+        !voiceLiveFinalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !voiceLiveVolatileText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// Maps the current live workspace cognitive state, active tools, and optional host-validated agent presence
     /// to a semantic Living Glass Orb projection (semantic `listening` & `needsYou` ALWAYS take top priority).
     public var desiredSkyOrbProjection: LivingOrbProjection {
-        if voiceRecording || isSpeakingReply {
-            return .listening
-        }
         if livePendingCount > 0 || !pendingRequests.isEmpty {
             return .needsYou
+        }
+        if voiceModeActive {
+            if hasLiveVoiceTranscript {
+                return .listening
+            }
+            if skyOrbAnimator.isShowcaseRunning {
+                return skyOrbAnimator.projB
+            }
+            if isSpeakingReply {
+                return .listening
+            }
+            if let agentProj = agentPresenceProjection, elapsedTime < agentPresenceExpiresAt {
+                return agentProj
+            }
+            if livePhase == "working" || livePhase == "starting" {
+                let toolList = liveActiveTools.isEmpty ? activeToolNames : liveActiveTools.map(\.name)
+                return LivingOrbReflex.workingProjection(
+                    toolNames: toolList,
+                    hasConstellation: activeSessionHasConstellation
+                )
+            }
+            if voiceRecording && !voiceModeMuted {
+                return .listening
+            }
+            return .eyes
+        }
+        if voiceRecording || isSpeakingReply {
+            return .listening
         }
         if let agentProj = agentPresenceProjection, elapsedTime < agentPresenceExpiresAt {
             return agentProj
@@ -2098,7 +2129,7 @@ public final class WorkspaceState: @unchecked Sendable {
                 hasConstellation: activeSessionHasConstellation
             )
         }
-        if voiceModeActive || ambientPointerHovering || heroCompanionVisible {
+        if ambientPointerHovering || heroCompanionVisible {
             return .eyes
         }
         return .calm
@@ -2123,8 +2154,12 @@ public final class WorkspaceState: @unchecked Sendable {
             return
         }
         // Security/semantic invariant: agents can never spoof `.needsYou` amber alerts.
+        // Also never let stray `set_presence(emote:)` calls overwrite an active showcase or speech-synced walkthrough.
         let safeProj: LivingOrbProjection? = (projection == .needsYou) ? nil : projection
         if safeProj != nil || emote != nil || progress != nil {
+            if skyOrbAnimator.isShowcaseRunning || skyOrbAnimator.hasSyncedSpeechCue {
+                return
+            }
             agentPresenceProjection = safeProj ?? ((emote != nil) ? .eyes : ((progress != nil) ? .progressArc : nil))
             agentPresenceEmote = emote
             agentPresenceProgress = progress.map { max(0.0, min(1.0, $0)) }
@@ -2711,9 +2746,18 @@ public final class WorkspaceState: @unchecked Sendable {
             agentPresenceExpiresAt = 0
         }
         skyOrbAnimator.setTargetProjection(desiredSkyOrbProjection)
-        let skyOrbLevel: Float = voiceRecording
-            ? voiceAudioLevel
-            : (isSpeakingReply ? max(0.18, speakingAudioLevel) : (agentPresenceProgress ?? 0))
+        let skyOrbLevel: Float
+        if let beatProg = skyOrbAnimator.activeBeatProgress {
+            skyOrbLevel = beatProg
+        } else if hasLiveVoiceTranscript || (voiceRecording && !voiceModeActive) {
+            skyOrbLevel = voiceAudioLevel
+        } else if isSpeakingReply {
+            skyOrbLevel = max(0.20, speakingAudioLevel)
+        } else if voiceModeActive && voiceRecording && !voiceModeMuted && livePhase != "working" && livePhase != "starting" {
+            skyOrbLevel = voiceAudioLevel
+        } else {
+            skyOrbLevel = agentPresenceProgress ?? 0
+        }
         skyOrbAnimator.step(dt: dt, audioLevel: skyOrbLevel)
         for kind in CompanionSlotKind.allCases {
             if var sp = slotPresenceSprings[kind] {
