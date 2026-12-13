@@ -5,6 +5,11 @@ import { tmpdir } from 'node:os';
 import { Db } from '../server/db.ts';
 import { Spaces } from '../server/spaces.ts';
 import { parseSwiftUIPreviewsInSource, readSwiftUIPreviewSource, scanSwiftUIPreviews } from '../server/swiftui.ts';
+import {
+  extractTopLevelImports,
+  generateHostPreviewShimSource,
+  hoistPreviewableDeclarations,
+} from '../server/swiftuiHost.ts';
 
 describe('SwiftUI artifacts & project #Preview scanner', () => {
   it('stores, patches, snapshots revisions, and preserves provenance for kind="swiftui" artifacts', () => {
@@ -111,5 +116,61 @@ struct Second_Previews: PreviewProvider {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('discovers enclosing .xcworkspace, child .xcodeproj, and matching .xcscheme', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ss-swiftui-xcode-'));
+    try {
+      mkdirSync(join(root, 'Demo.xcworkspace'), { recursive: true });
+      mkdirSync(join(root, 'UIDemo', 'UIDemo.xcodeproj', 'xcshareddata', 'xcschemes'), { recursive: true });
+      writeFileSync(join(root, 'UIDemo', 'UIDemo.xcodeproj', 'xcshareddata', 'xcschemes', 'UIDemo.xcscheme'), '<Scheme/>');
+      mkdirSync(join(root, 'UIDemo', 'UIDemo'), { recursive: true });
+      writeFileSync(
+        join(root, 'UIDemo', 'UIDemo', 'AuroraView.swift'),
+        `import SwiftUI\nimport BackdropUI\nstruct AuroraView: View { var body: some View { Text("Hi") } }\n#Preview("Dark") {\n  AuroraView()\n}\n`,
+      );
+
+      const previews = await scanSwiftUIPreviews(root);
+      expect(previews).toHaveLength(1);
+      const item = previews[0]!;
+      expect(item.xcodeWorkspace?.endsWith('Demo.xcworkspace')).toBe(true);
+      expect(item.xcodeProject?.endsWith('UIDemo.xcodeproj')).toBe(true);
+      expect(item.xcodeScheme).toBe('UIDemo');
+      expect(item.xcodeTarget).toBe('UIDemo');
+      expect(item.platformHint).toBe('macos');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves file imports and hoists @Previewable declarations in @testable import shims', () => {
+    const src = [
+      'import SwiftUI',
+      'import BackdropUI',
+      'import Charts',
+      'struct Demo: View { var body: some View { Text("Hi") } }',
+      '#Preview {',
+      '    @Previewable @State var intensity: Double = 0.8',
+      '    Demo()',
+      '}',
+    ].join('\n');
+
+    expect(extractTopLevelImports(src, 'UIDemo')).toEqual(['import BackdropUI', 'import Charts']);
+    const hoisted = hoistPreviewableDeclarations('    @Previewable @State var intensity: Double = 0.8\n    Demo()');
+    expect(hoisted.properties).toEqual(['    @State var intensity: Double = 0.8']);
+    expect(hoisted.body).toBe('Demo()');
+
+    const shim = generateHostPreviewShimSource({
+      source: src,
+      previewIndex: 0,
+      kind: 'macro',
+      moduleImport: 'UIDemo',
+    });
+    expect(shim.code).toContain('import BackdropUI');
+    expect(shim.code).toContain('import Charts');
+    expect(shim.code).toContain('@testable import UIDemo');
+    expect(shim.code).toContain('    @State var intensity: Double = 0.8');
+    expect(shim.code).not.toContain('@Previewable');
+    expect(shim.code).toContain('@_cdecl("superspace_make_view")');
   });
 });

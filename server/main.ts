@@ -22,6 +22,7 @@ import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
 import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
 import { listSimulators, performSimulatorAction, readSwiftUIPreviewSource, scanSwiftUIPreviews } from './swiftui.ts';
+import { SwiftUIHostPreviewManager, type SwiftUIHostInputEvent } from './swiftuiHost.ts';
 import { digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
@@ -94,7 +95,7 @@ function formatVoiceModeTurnText(
   const interruptNote = cleanExcerpt
     ? ` The user interrupted your previous spoken reply right after: "${cleanExcerpt}" — continue naturally from what they actually heard.`
     : '';
-  return `<superspace-voice-context>Live Voice Mode: reply naturally in concise, conversational spoken English (2-4 crisp sentences; avoid reading markdown bullets, tables, code blocks, or raw file paths aloud — put code, tables, or UI into artifacts/previews instead).${interruptNote}</superspace-voice-context>\n${rawText}`;
+  return `<superspace-voice-context>Live Voice Mode: reply naturally in concise, conversational spoken English (2-4 crisp sentences; avoid reading markdown bullets, tables, code blocks, or raw file paths aloud — put code, tables, or UI into artifacts/previews instead). When delegating parallel work or a cross-model council, spawn workers immediately, briefly narrate who is working on what in one sentence, and speak the synthesized verdict once they finish.${interruptNote}</superspace-voice-context>\n${rawText}`;
 }
 
 /** Running as the background service (tools/service.ts sets this). */
@@ -291,6 +292,8 @@ const orchestration = new OrchestrationStore(db, {
 
 // Host-owned Interactive PTY Terminals & Malleable Declarative Sandboxed Widgets.
 const terminals = new TerminalManager();
+const swiftuiHostPreviews = new SwiftUIHostPreviewManager();
+process.on('exit', () => swiftuiHostPreviews.stopAll(true));
 const widgets = new WidgetRegistry(db);
 let widgetBroadcastTimer: NodeJS.Timeout | undefined;
 function scheduleWidgetBroadcast(spaceId?: string): void {
@@ -2549,11 +2552,61 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     // Superspace's own record only; the transcript (and so the conversation) stays.
     const deletedMeta = driver.meta(id);
     const parentOrTarget = deletedMeta?.parent ?? deletedMeta?.reviewOf;
+    swiftuiHostPreviews.stopSession(id);
     orchestration.deleteForSession(id);
     await driver.remove(id, by);
     scheduleList(0);
     if (parentOrTarget) scheduleOrchestrationBroadcast(parentOrTarget);
     return json(res, { ok: true });
+  }
+  if (parts[3] === 'swiftui' && parts[4] === 'host-preview') {
+    if (parts[5] === 'start' && parts.length === 6) {
+      if (body?.confirmed !== true) {
+        throw new DriveError(400, 'Explicit human build confirmation (confirmed: true) is required.');
+      }
+      const cwd = driver.meta(id)?.cwd ?? '';
+      const previewId = typeof body?.previewId === 'string' ? body.previewId.trim() : '';
+      if (!cwd || !previewId) throw new DriveError(400, 'Missing session workspace or previewId.');
+      const expectedBuildKind =
+        body?.expectedBuildKind === 'xcode' || body?.expectedBuildKind === 'swiftpm' || body?.expectedBuildKind === 'standalone'
+          ? body.expectedBuildKind
+          : undefined;
+      const expectedContainer = typeof body?.expectedContainer === 'string' ? body.expectedContainer.trim() : undefined;
+      const expectedScheme = typeof body?.expectedScheme === 'string' ? body.expectedScheme.trim() : undefined;
+      try {
+        const started = await swiftuiHostPreviews.start({
+          sessionId: id,
+          cwd,
+          previewId,
+          expectedBuildKind,
+          expectedContainer,
+          expectedScheme,
+          width: typeof body?.width === 'number' ? body.width : undefined,
+          height: typeof body?.height === 'number' ? body.height : undefined,
+          scale: typeof body?.scale === 'number' ? body.scale : undefined,
+          appearance: body?.appearance === 'light' ? 'light' : 'dark',
+        });
+        oplog('swiftui-host-preview-start', { session: id, runId: started.runId, previewId, by });
+        return json(res, started);
+      } catch (err) {
+        throw new DriveError(400, err instanceof Error ? err.message : 'Failed to start host SwiftUI preview.');
+      }
+    }
+    if (parts.length === 7 && parts[6] === 'input') {
+      const runId = parts[5] ?? '';
+      const event = body as SwiftUIHostInputEvent;
+      if (!runId || !event || typeof event.type !== 'string') {
+        throw new DriveError(400, 'Invalid host preview input event.');
+      }
+      const ok = swiftuiHostPreviews.sendInput(id, runId, event);
+      if (!ok) return json(res, { ok: false, error: 'Host preview run is not active.' }, 404);
+      return json(res, { ok: true });
+    }
+    if (parts.length === 7 && parts[6] === 'stop') {
+      const runId = parts[5] ?? '';
+      const ok = runId ? swiftuiHostPreviews.stopRun(id, runId) : false;
+      return json(res, { ok });
+    }
   }
   if (action === 'stop') {
     briefs.markInterrupted(id);
@@ -3087,6 +3140,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const result = cwd && relPath ? await readSwiftUIPreviewSource(cwd, relPath) : null;
     if (!result) return json(res, { error: 'SwiftUI preview file not found or outside workspace.' }, 404);
     return json(res, result);
+  }
+  if (parts[3] === 'swiftui' && parts[4] === 'host-preview' && parts.length === 7 && parts[6] === 'events' && driver.has(id)) {
+    const runId = parts[5] ?? '';
+    if (!runId || !swiftuiHostPreviews.attachEvents(id, runId, res)) {
+      return json(res, { error: 'Host SwiftUI preview run not found or ended.' }, 404);
+    }
+    return;
   }
   if (parts[3] === 'review-info' && parts.length === 4 && driver.has(id)) {
     const meta = driver.meta(id);

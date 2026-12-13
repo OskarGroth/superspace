@@ -553,7 +553,7 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "swiftui-preview:\(pid)", title: explicit ?? label, approvalSnapshot: nil)
         case .swiftuiConfirmPackageBuild(let pid):
             let item = state.swiftuiProjectPreviews.first(where: { $0.id == pid })
-            let label = item?.moduleName.map { "Confirm SwiftPM Build for \($0)" } ?? "Confirm SwiftPM Target Build"
+            let label = item?.buildTargetLabel.map { "Confirm Build for \($0)" } ?? "Confirm Project Build"
             return ButtonDescriptor(key: "swiftui-pkg-confirm:\(pid)", title: explicit ?? label, approvalSnapshot: nil)
         case .swiftuiClearSelectedProjectPreview:
             return ButtonDescriptor(key: "swiftui-preview-list", title: explicit ?? "Back to Previews List", approvalSnapshot: nil)

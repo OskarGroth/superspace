@@ -3,6 +3,8 @@ import SwiftUI
 import QuartzCore
 import IOSurface
 import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import Darwin
 import CMachIOSurface
 
@@ -17,10 +19,12 @@ final class PreviewHostRunner {
     private let dylibPath: String
     private let serviceName: String
     private let authToken: [UInt8]
+    private let frameStreamMode: Bool
     private var widthPt: CGFloat
     private var heightPt: CGFloat
     private var scale: CGFloat
     private var appearanceMode: String
+    private var lastStreamFrameTime: CFAbsoluteTime = 0
 
     private var dylibHandle: UnsafeMutableRawPointer?
     private var window: NSWindow!
@@ -55,6 +59,7 @@ final class PreviewHostRunner {
         dylibPath: String,
         serviceName: String,
         authToken: [UInt8],
+        frameStreamMode: Bool = false,
         widthPt: CGFloat,
         heightPt: CGFloat,
         scale: CGFloat,
@@ -63,6 +68,7 @@ final class PreviewHostRunner {
         self.dylibPath = dylibPath
         self.serviceName = serviceName
         self.authToken = authToken
+        self.frameStreamMode = frameStreamMode
         self.widthPt = max(120, min(2400, widthPt))
         self.heightPt = max(120, min(2000, heightPt))
         self.scale = max(1.0, min(3.0, scale))
@@ -196,7 +202,8 @@ final class PreviewHostRunner {
         let wPx = max(2, Int((widthPt * scale).rounded()))
         let hPx = max(2, Int((heightPt * scale).rounded()))
         ensureSurfaces(widthPx: wPx, heightPx: hPx)
-        guard !surfaces.isEmpty, let scratch = scratchPixels, scratchBytesPerRow > 0 else { return }
+        guard let scratch = scratchPixels, scratchBytesPerRow > 0 else { return }
+        if !frameStreamMode && surfaces.isEmpty { return }
 
         let cs = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
@@ -238,10 +245,56 @@ final class PreviewHostRunner {
             return
         }
 
-        // Pixels changed: if we were in quiet polling, ramp smoothly back up to 60Hz for live animations
+        // Pixels changed: if we were in quiet polling, ramp smoothly back up to 60Hz (or 20Hz in frameStreamMode)
         if !inBurst {
             activeBurstUntil = now + 0.6
-            scheduleTimer(interval: 1.0 / 60.0)
+            scheduleTimer(interval: frameStreamMode ? (1.0 / 20.0) : (1.0 / 60.0))
+        }
+
+        if frameStreamMode {
+            // Throttle remote frame stream to <= 16fps and respect backpressure unless forced or stale > 0.6s.
+            let elapsedSinceStream = now - lastStreamFrameTime
+            if !forceNextRender && elapsedSinceStream < 0.06 {
+                return
+            }
+            if frameGeneration > 0 && frameGeneration > lastAckedGen && (frameGeneration - lastAckedGen) >= 2 && elapsedSinceStream < 0.6 {
+                return
+            }
+            guard let provider = CGDataProvider(dataInfo: nil, data: scratch, size: scratchByteCount, releaseData: { _, _, _ in }),
+                  let cgImg = CGImage(
+                    width: wPx,
+                    height: hPx,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: scratchBytesPerRow,
+                    space: cs,
+                    bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: false,
+                    intent: .defaultIntent
+                  ) else { return }
+            let mutableData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.png.identifier as CFString, 1, nil) else { return }
+            CGImageDestinationAddImage(dest, cgImg, nil)
+            guard CGImageDestinationFinalize(dest) else { return }
+            let b64 = (mutableData as Data).base64EncodedString()
+            let nextGen = frameGeneration &+ 1
+            lastStreamFrameTime = now
+            forceNextRender = false
+            if let prev = lastSentPixels {
+                memcpy(prev, scratch, scratchByteCount)
+                hasLastSentFrame = true
+            }
+            frameGeneration = nextGen
+            emitJSON([
+                "type": "frame",
+                "width": wPx,
+                "height": hPx,
+                "gen": nextGen,
+                "pngBase64": b64
+            ])
+            return
         }
 
         // Pick a pool surface whose last-sent generation has been retired (< lastAckedGen) or unused (0).
@@ -344,9 +397,9 @@ final class PreviewHostRunner {
             exit(0)
         case "frameAck":
             if let gen = obj["gen"] as? UInt64 {
-                lastAckedGen = max(lastAckedGen, gen)
+                lastAckedGen = min(frameGeneration, max(lastAckedGen, gen))
             } else if let genInt = obj["gen"] as? Int, genInt > 0 {
-                lastAckedGen = max(lastAckedGen, UInt64(genInt))
+                lastAckedGen = min(frameGeneration, max(lastAckedGen, UInt64(genInt)))
             }
         case "resize":
             if let w = obj["width"] as? Double, let h = obj["height"] as? Double {
@@ -457,6 +510,7 @@ func parseHexToken16(_ hex: String) -> [UInt8]? {
 var dylibPath = ""
 var serviceName = ""
 var tokenHex = ""
+var frameStreamMode = false
 var widthPt: CGFloat = 520
 var heightPt: CGFloat = 600
 var scale: CGFloat = 2.0
@@ -469,6 +523,7 @@ while i < args.count {
     if a == "--dylib", i + 1 < args.count { dylibPath = args[i + 1]; i += 2 }
     else if a == "--service", i + 1 < args.count { serviceName = args[i + 1]; i += 2 }
     else if a == "--token", i + 1 < args.count { tokenHex = args[i + 1]; i += 2 }
+    else if a == "--frame-stream" { frameStreamMode = true; i += 1 }
     else if a == "--width", i + 1 < args.count { widthPt = CGFloat(Double(args[i + 1]) ?? 520); i += 2 }
     else if a == "--height", i + 1 < args.count { heightPt = CGFloat(Double(args[i + 1]) ?? 600); i += 2 }
     else if a == "--scale", i + 1 < args.count { scale = CGFloat(Double(args[i + 1]) ?? 2.0); i += 2 }
@@ -476,16 +531,28 @@ while i < args.count {
     else { i += 1 }
 }
 
-guard !dylibPath.isEmpty, !serviceName.isEmpty, let token = parseHexToken16(tokenHex) else {
-    fputs("{\"type\":\"error\",\"message\":\"Missing required --dylib, --service, or 32-hex --token arguments.\"}\n", stdout)
-    fflush(stdout)
-    exit(2)
+let token: [UInt8]
+if frameStreamMode {
+    guard !dylibPath.isEmpty else {
+        fputs("{\"type\":\"error\",\"message\":\"Missing required --dylib argument.\"}\n", stdout)
+        fflush(stdout)
+        exit(2)
+    }
+    token = []
+} else {
+    guard !dylibPath.isEmpty, !serviceName.isEmpty, let parsed = parseHexToken16(tokenHex) else {
+        fputs("{\"type\":\"error\",\"message\":\"Missing required --dylib, --service, or 32-hex --token arguments.\"}\n", stdout)
+        fflush(stdout)
+        exit(2)
+    }
+    token = parsed
 }
 
 let runner = PreviewHostRunner(
     dylibPath: dylibPath,
     serviceName: serviceName,
     authToken: token,
+    frameStreamMode: frameStreamMode,
     widthPt: widthPt,
     heightPt: heightPt,
     scale: scale,

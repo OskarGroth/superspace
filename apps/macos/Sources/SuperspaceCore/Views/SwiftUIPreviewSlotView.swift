@@ -297,11 +297,20 @@ public enum SwiftUIPreviewSlotView {
                     )
                 }
 
-                if state.swiftuiPendingPackageBuildPreviewId == selId, let mod = selItem.moduleName {
+                if state.swiftuiPendingPackageBuildPreviewId == selId,
+                   let targetLabel = selItem.buildTargetLabel {
+                    let isXcode = selItem.isXcodeBuildTarget
+                    let title = isXcode ? "Build Xcode Scheme “\(targetLabel)”?" : "Build SwiftPM Target “\(targetLabel)”?"
+                    let hostDesc = state.swiftuiIsRemoteHost
+                        ? "on your paired host Mac over Tailscale (streaming live Retina frames back)"
+                        : "in an isolated cache directory outside your repo"
+                    let detail = isXcode
+                        ? "Running \(selItem.title) invokes xcodebuild for scheme “\(targetLabel)” \(hostDesc) (which runs project build settings and Run Script build phases with your user permissions) and renders the preview inside a Seatbelt sandbox. Confirm to build."
+                        : "Running \(selItem.title) compiles the SwiftPM target \(hostDesc) and renders the preview inside a Seatbelt sandbox. Confirm to build."
                     return renderEmptyState(
                         ctx: ctx, pal: pal, atlas: atlas,
-                        title: "Build SwiftPM Target “\(mod)”?",
-                        body: "Running \(selItem.title) compiles the local SwiftPM target in an isolated scratch build directory (no network, writes confined to scratch). Confirm to build.",
+                        title: title,
+                        body: detail,
                         primaryLabel: "Build & Run",
                         primaryAction: .swiftuiConfirmPackageBuild(selId),
                         secondaryLabel: "Cancel",
@@ -740,7 +749,7 @@ public enum SwiftUIPreviewSlotView {
                 ctx.drawLine(titleFit, x: bx + 14, y: y + 9, role: .medium, sizePt: 13.0, color: pal.textPrimary, opacity: alpha * 0.96, clipPx: clip)
                 let metaParts = [
                     "\(item.relativePath):\(item.line)",
-                    item.moduleName,
+                    item.xcodeScheme ?? item.moduleName,
                     item.platformHint == .ios ? "iOS (Xcode)" : "macOS"
                 ].compactMap { $0 }.joined(separator: " · ")
                 let metaFit = atlas.truncateSingleLine(text: metaParts, role: .mono, sizePt: 10.5, maxWidthPt: CGFloat(max(60, bw - 96)))

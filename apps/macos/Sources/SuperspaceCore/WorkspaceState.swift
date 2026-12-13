@@ -1586,17 +1586,51 @@ public final class WorkspaceState: @unchecked Sendable {
             approved.contentDigest == SwiftUISourceExtractor.contentDigest(artifact.content)
     }
 
-    /// Canonical run key expected for the currently active SwiftUI sub-mode & selection.
-    public static func swiftpmTargetApprovalKey(packageRoot: String, moduleName: String) -> String {
-        let canonicalRoot = URL(fileURLWithPath: packageRoot).resolvingSymlinksInPath().path
-        return "\(canonicalRoot)|\(moduleName)"
+    /// Canonical approval key scoped to the active host origin so approvals never carry across paired Macs.
+    public static func swiftpmTargetApprovalKey(
+        hostOrigin: String = "",
+        packageRoot: String,
+        moduleName: String,
+        resolveLocalSymlinks: Bool = true
+    ) -> String {
+        let canonicalRoot = resolveLocalSymlinks
+            ? URL(fileURLWithPath: packageRoot).resolvingSymlinksInPath().path
+            : packageRoot
+        return "\(hostOrigin)|spm:\(canonicalRoot)|\(moduleName)"
+    }
+
+    public static func xcodeTargetApprovalKey(
+        hostOrigin: String = "",
+        containerPath: String,
+        scheme: String,
+        resolveLocalSymlinks: Bool = true
+    ) -> String {
+        let canonical = resolveLocalSymlinks
+            ? URL(fileURLWithPath: containerPath).resolvingSymlinksInPath().path
+            : containerPath
+        return "\(hostOrigin)|xcode:\(canonical)|\(scheme)"
+    }
+
+    public func projectBuildApprovalKey(for item: SwiftUIProjectPreviewItem) -> String? {
+        let origin = hostURL.absoluteString
+        let resolveLocal = !swiftuiIsRemoteHost
+        if let ws = item.xcodeWorkspace, !ws.isEmpty {
+            let scheme = item.xcodeScheme ?? item.buildTargetLabel ?? ""
+            return Self.xcodeTargetApprovalKey(hostOrigin: origin, containerPath: ws, scheme: scheme, resolveLocalSymlinks: resolveLocal)
+        }
+        if let proj = item.xcodeProject, !proj.isEmpty {
+            let scheme = item.xcodeScheme ?? item.buildTargetLabel ?? ""
+            return Self.xcodeTargetApprovalKey(hostOrigin: origin, containerPath: proj, scheme: scheme, resolveLocalSymlinks: resolveLocal)
+        }
+        if let pkg = item.packageRoot, !pkg.isEmpty, let mod = item.moduleName, !mod.isEmpty {
+            return Self.swiftpmTargetApprovalKey(hostOrigin: origin, packageRoot: pkg, moduleName: mod, resolveLocalSymlinks: resolveLocal)
+        }
+        return nil
     }
 
     public func isSwiftPMTargetApproved(for item: SwiftUIProjectPreviewItem) -> Bool {
-        guard let pkg = item.packageRoot, !pkg.isEmpty, let mod = item.moduleName, !mod.isEmpty else {
-            return true
-        }
-        return approvedSwiftPMPackageTargets.contains(Self.swiftpmTargetApprovalKey(packageRoot: pkg, moduleName: mod))
+        guard let key = projectBuildApprovalKey(for: item) else { return true }
+        return approvedSwiftPMPackageTargets.contains(key)
     }
 
     public var expectedSwiftUIRunKey: String? {
@@ -1612,7 +1646,7 @@ public final class WorkspaceState: @unchecked Sendable {
             guard let selId = selectedSwiftUIProjectPreviewId,
                   let item = swiftuiProjectPreviews.first(where: { $0.id == selId }),
                   swiftuiPendingPackageBuildPreviewId != selId,
-                  (swiftuiIsRemoteHost || isSwiftPMTargetApproved(for: item)) else { return nil }
+                  isSwiftPMTargetApproved(for: item) else { return nil }
             let wsKey = activeSessionId ?? activeSessionCwd ?? ""
             return SwiftUISourceExtractor.projectPreviewRunKey(workspaceKey: wsKey, previewId: selId)
         case .simulator:

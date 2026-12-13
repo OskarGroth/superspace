@@ -60,7 +60,34 @@ public struct SwiftUIProjectPreviewItem: Identifiable, Equatable, Hashable, Send
     public let packageRoot: String?
     public let moduleName: String?
     public let xcodeProject: String?
+    public let xcodeWorkspace: String?
+    public let xcodeScheme: String?
+    public let xcodeTarget: String?
     public let platformHint: SwiftUIPlatformTarget
+
+    public var isXcodeBuildTarget: Bool {
+        (xcodeWorkspace != nil && !(xcodeWorkspace?.isEmpty ?? true)) ||
+        (xcodeProject != nil && !(xcodeProject?.isEmpty ?? true))
+    }
+
+    public var requiresProjectBuildConfirmation: Bool {
+        if isXcodeBuildTarget { return true }
+        return (packageRoot != nil && !(packageRoot?.isEmpty ?? true)) &&
+            (moduleName != nil && !(moduleName?.isEmpty ?? true))
+    }
+
+    public var buildTargetLabel: String? {
+        if let scheme = xcodeScheme, !scheme.isEmpty { return scheme }
+        if let mod = moduleName, !mod.isEmpty { return mod }
+        if let target = xcodeTarget, !target.isEmpty { return target }
+        if let proj = xcodeProject, !proj.isEmpty {
+            return URL(fileURLWithPath: proj).deletingPathExtension().lastPathComponent
+        }
+        if let ws = xcodeWorkspace, !ws.isEmpty {
+            return URL(fileURLWithPath: ws).deletingPathExtension().lastPathComponent
+        }
+        return nil
+    }
 
     public init(
         id: String,
@@ -74,6 +101,9 @@ public struct SwiftUIProjectPreviewItem: Identifiable, Equatable, Hashable, Send
         packageRoot: String? = nil,
         moduleName: String? = nil,
         xcodeProject: String? = nil,
+        xcodeWorkspace: String? = nil,
+        xcodeScheme: String? = nil,
+        xcodeTarget: String? = nil,
         platformHint: SwiftUIPlatformTarget = .macos
     ) {
         self.id = id
@@ -87,6 +117,9 @@ public struct SwiftUIProjectPreviewItem: Identifiable, Equatable, Hashable, Send
         self.packageRoot = packageRoot
         self.moduleName = moduleName
         self.xcodeProject = xcodeProject
+        self.xcodeWorkspace = xcodeWorkspace
+        self.xcodeScheme = xcodeScheme
+        self.xcodeTarget = xcodeTarget
         self.platformHint = platformHint
     }
 }
@@ -448,6 +481,82 @@ public enum SwiftUISourceExtractor {
         return names.first
     }
 
+    /// Extracts validated unconditional top-level `import <Module>` statements (handling trailing comments and scoped imports).
+    public static func extractTopLevelImports(from source: String, excluding excludeModule: String? = nil) -> [String] {
+        var seen: Set<String> = ["import " + "AppKit", "import " + "SwiftUI"]
+        var excludedWhole: Set<String> = ["AppKit", "SwiftUI"]
+        if let ex = excludeModule, !ex.isEmpty { excludedWhole.insert(ex) }
+        guard let re = try? NSRegularExpression(
+            pattern: #"^import\s+(?:(typealias|struct|class|enum|protocol|let|var|func)\s+)?([A-Za-z_][A-Za-z0-9_.]*)$"#
+        ) else { return [] }
+        var out: [String] = []
+        var condDepth = 0
+        for rawLine in source.split(separator: "\n", omittingEmptySubsequences: false) {
+            let stripped: String
+            if let commentRange = rawLine.range(of: "//") {
+                stripped = String(rawLine[..<commentRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            } else {
+                stripped = rawLine.trimmingCharacters(in: .whitespaces)
+            }
+            guard !stripped.isEmpty else { continue }
+            if stripped.hasPrefix("#if ") || stripped == "#if" { condDepth += 1; continue }
+            if stripped.hasPrefix("#endif") { condDepth = max(0, condDepth - 1); continue }
+            guard condDepth == 0, stripped.hasPrefix("import ") else { continue }
+            let normalized = stripped.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
+            let ns = normalized as NSString
+            guard let m = re.firstMatch(in: normalized, range: NSRange(location: 0, length: ns.length)),
+                  m.numberOfRanges >= 3 else { continue }
+            let isScoped = m.range(at: 1).location != NSNotFound
+            let modPath = ns.substring(with: m.range(at: 2))
+            let rootMod = modPath.split(separator: ".").first.map(String.init) ?? modPath
+            if !isScoped && excludedWhole.contains(rootMod) { continue }
+            guard !seen.contains(normalized) else { continue }
+            seen.insert(normalized)
+            out.append(normalized)
+        }
+        return out
+    }
+
+    /// Hoists `@Previewable` property declarations (including multiline balanced initializers) out of a `#Preview`
+    /// body into struct-level properties so `_SuperspacePreviewRoot: View` compiles cleanly.
+    public static func hoistPreviewableDeclarations(from body: String) -> (properties: [String], body: String) {
+        var props: [String] = []
+        var kept: [String] = []
+        guard let re = try? NSRegularExpression(pattern: #"^\s*@Previewable\s+(.+)$"#) else {
+            return ([], body)
+        }
+        let lines = body.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            let ns = line as NSString
+            if let m = re.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+               m.numberOfRanges >= 2 {
+                let firstDecl = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                var declLines = ["    \(firstDecl)"]
+                var balance = 0
+                func updateBalance(_ s: String) {
+                    for ch in s {
+                        if ch == "(" || ch == "[" || ch == "{" { balance += 1 }
+                        else if ch == ")" || ch == "]" || ch == "}" { balance -= 1 }
+                    }
+                }
+                updateBalance(firstDecl)
+                i += 1
+                while i < lines.count && balance > 0 {
+                    declLines.append(lines[i])
+                    updateBalance(lines[i])
+                    i += 1
+                }
+                props.append(declLines.joined(separator: "\n"))
+            } else {
+                kept.append(line)
+                i += 1
+            }
+        }
+        return (props, kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     /// Generates a compilable macOS `.dylib` source exporting `@_cdecl("superspace_make_view")`.
     /// When `declarationKind` (`"macro"` or `"provider"`) is explicitly specified (project `#Preview` selection),
     /// resolves that exact declaration and fails cleanly if it cannot be matched instead of running the wrong preview.
@@ -466,6 +575,7 @@ public enum SwiftUISourceExtractor {
             guard isValidSwiftIdentifier(mod) else {
                 return .failure(.invalidSwiftIdentifier(mod))
             }
+            headerLines.append(contentsOf: extractTopLevelImports(from: userSource, excluding: mod))
             headerLines.append("@testable import \(mod)")
         }
         let header = headerLines.joined(separator: "\n") + "\n"
@@ -477,12 +587,14 @@ public enum SwiftUISourceExtractor {
                 guard let macro = extractMacroPreviewBody(from: userSource, previewIndex: previewIndex) else {
                     return .failure(.previewDeclarationNotFound("Could not find #Preview #\(previewIndex + 1) in source."))
                 }
+                let hoisted = hoistPreviewableDeclarations(from: macro.body)
+                let propBlock = hoisted.properties.isEmpty ? "" : (hoisted.properties.joined(separator: "\n") + "\n")
                 if moduleImport != nil && !(moduleImport!.isEmpty) {
                     let code = """
                     \(header)
                     private struct _SuperspacePreviewRoot: View {
-                        var body: some View {
-                            \(macro.body)
+                    \(propBlock)    var body: some View {
+                            \(hoisted.body)
                         }
                     }
 
@@ -492,14 +604,14 @@ public enum SwiftUISourceExtractor {
                         return Unmanaged<AnyObject>.passRetained(hosting).toOpaque()
                     }
                     """
-                    return .success(WrappedSource(source: code, userCodeLineOffset: headerLineCount + 2, detectedPlatform: platform))
+                    return .success(WrappedSource(source: code, userCodeLineOffset: headerLineCount + 2 + hoisted.properties.count, detectedPlatform: platform))
                 } else {
                     let code = """
                     \(header)\(macro.strippedSource)
 
                     private struct _SuperspacePreviewRoot: View {
-                        var body: some View {
-                            \(macro.body)
+                    \(propBlock)    var body: some View {
+                            \(hoisted.body)
                         }
                     }
 
@@ -559,12 +671,14 @@ public enum SwiftUISourceExtractor {
         // Strip `@main` if an agent included an App entry point so `-emit-library` compiles cleanly.
         let cleanedSource = userSource.replacingOccurrences(of: #"(?m)^(\s*)@main\b"#, with: "$1", options: .regularExpression)
         if let macro = extractMacroPreviewBody(from: cleanedSource, previewIndex: previewIndex) {
+            let hoisted = hoistPreviewableDeclarations(from: macro.body)
+            let propBlock = hoisted.properties.isEmpty ? "" : (hoisted.properties.joined(separator: "\n") + "\n")
             let code = """
             \(header)\(macro.strippedSource)
 
             private struct _SuperspacePreviewRoot: View {
-                var body: some View {
-                    \(macro.body)
+            \(propBlock)    var body: some View {
+                    \(hoisted.body)
                 }
             }
 
@@ -730,7 +844,8 @@ public enum SwiftUISourceExtractor {
     public static func buildHostSeatbeltProfile(
         scratchDir: String,
         hostBinaryPath: String,
-        machServiceName: String
+        machServiceName: String,
+        readOnlyExtraDirs: [String] = []
     ) -> String {
         let sDirs = seatbeltPathVariants(scratchDir)
         let sDirSubpaths = sDirs
@@ -738,6 +853,13 @@ public enum SwiftUISourceExtractor {
             .joined(separator: "\n")
         let sDirTmpSubpaths = sDirs
             .map { "    (subpath \"\(escapeSBPLPath($0))/tmp\")" }
+            .joined(separator: "\n")
+        var extraList: [String] = []
+        for dir in readOnlyExtraDirs where !dir.isEmpty {
+            extraList.append(contentsOf: seatbeltPathVariants(dir))
+        }
+        let extraSubpaths = extraList
+            .map { "    (subpath \"\(escapeSBPLPath($0))\")" }
             .joined(separator: "\n")
         let bins = seatbeltPathVariants(hostBinaryPath)
         let binLiterals = bins
@@ -767,6 +889,7 @@ public enum SwiftUISourceExtractor {
             (subpath "/Library/Frameworks")
             (subpath "/Library/Apple")
         \(sDirSubpaths)
+        \(extraSubpaths)
         \(binLiterals)
         )
         (allow file-read*
@@ -782,6 +905,7 @@ public enum SwiftUISourceExtractor {
             (literal "/dev/urandom")
             (literal "/dev/zero")
         \(sDirSubpaths)
+        \(extraSubpaths)
         \(binLiterals)
         \(binParentLiterals)
         )

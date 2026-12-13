@@ -689,6 +689,9 @@ export interface SwiftUIProjectPreviewItem {
   packageRoot?: string;
   moduleName?: string;
   xcodeProject?: string;
+  xcodeWorkspace?: string;
+  xcodeScheme?: string;
+  xcodeTarget?: string;
   platformHint: SwiftUIPlatform;
 }
 

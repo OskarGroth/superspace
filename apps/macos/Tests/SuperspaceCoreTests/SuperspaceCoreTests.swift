@@ -3133,7 +3133,8 @@ final class SuperspaceCoreTests: XCTestCase {
         let hostSb = SwiftUISourceExtractor.buildHostSeatbeltProfile(
             scratchDir: "/tmp/ss-test",
             hostBinaryPath: "/Applications/Superspace.app/Contents/Helpers/superspace-swiftui-host",
-            machServiceName: "dev.superspace.swiftui.123.1"
+            machServiceName: "dev.superspace.swiftui.123.1",
+            readOnlyExtraDirs: ["/tmp/ss-products"]
         )
         XCTAssertTrue(hostSb.contains("(deny default)"))
         XCTAssertFalse(hostSb.contains("(allow default)"))
@@ -3141,8 +3142,55 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(hostSb.contains("dev.superspace.swiftui.123.1"))
         XCTAssertTrue(hostSb.contains("(subpath \"/tmp/ss-test/tmp\")"))
         XCTAssertTrue(hostSb.contains("(subpath \"/private/tmp/ss-test/tmp\")"))
+        XCTAssertTrue(hostSb.contains("(subpath \"/private/tmp/ss-products\")"))
         XCTAssertTrue(hostSb.contains("(literal \"/Applications/Superspace.app/Contents/Helpers\")"))
         XCTAssertFalse(hostSb.contains("(subpath \"/Applications/Superspace.app/Contents/Helpers\")"))
+
+        // 4b. Multi-module Xcode `#Preview` shim preserves imports, hoists `@Previewable`, and gates approval
+        let multiModSource = """
+        import SwiftUI
+        import BackdropUI
+        import Charts
+        struct AuroraCard: View { var body: some View { Text("Aurora") } }
+        #Preview("Interactive") {
+            @Previewable @State var enabled = true
+            AuroraCard()
+        }
+        """
+        let multiModWrapped = try SwiftUISourceExtractor.generateMacOSDylibSource(
+            userSource: multiModSource,
+            previewIndex: 0,
+            declarationKind: "macro",
+            moduleImport: "UIDemo"
+        ).get()
+        XCTAssertTrue(multiModWrapped.source.contains("import BackdropUI"))
+        XCTAssertTrue(multiModWrapped.source.contains("import Charts"))
+        XCTAssertTrue(multiModWrapped.source.contains("@testable import UIDemo"))
+        XCTAssertTrue(multiModWrapped.source.contains("    @State var enabled = true"))
+        XCTAssertFalse(multiModWrapped.source.contains("@Previewable"))
+
+        let xcodeItem = SwiftUIProjectPreviewItem(
+            id: "UIDemo/UIDemo/MaskedRadialWindowView.swift#macro:0",
+            title: "MaskedRadialWindowView",
+            filePath: "/Users/oskar/Backdrop/UIDemo/UIDemo/MaskedRadialWindowView.swift",
+            relativePath: "UIDemo/UIDemo/MaskedRadialWindowView.swift",
+            line: 164,
+            previewIndex: 0,
+            kind: "macro",
+            xcodeProject: "/Users/oskar/Backdrop/UIDemo/UIDemo.xcodeproj",
+            xcodeWorkspace: "/Users/oskar/Backdrop/Backdrop.xcworkspace",
+            xcodeScheme: "UIDemo",
+            xcodeTarget: "UIDemo"
+        )
+        XCTAssertTrue(xcodeItem.isXcodeBuildTarget)
+        XCTAssertTrue(xcodeItem.requiresProjectBuildConfirmation)
+        XCTAssertEqual(xcodeItem.buildTargetLabel, "UIDemo")
+        let approvalState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        XCTAssertFalse(approvalState.isSwiftPMTargetApproved(for: xcodeItem))
+        if let key = approvalState.projectBuildApprovalKey(for: xcodeItem) {
+            approvalState.approvedSwiftPMPackageTargets.insert(key)
+        }
+        XCTAssertTrue(approvalState.isSwiftPMTargetApproved(for: xcodeItem))
 
         let compSb = SwiftUISourceExtractor.buildCompilerSeatbeltProfile(scratchDir: "/var/folders/test/T/ss-comp")
         XCTAssertTrue(compSb.contains("(deny default)"))

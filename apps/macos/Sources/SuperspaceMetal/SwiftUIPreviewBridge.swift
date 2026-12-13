@@ -1,5 +1,7 @@
 import Foundation
 import AppKit
+import CryptoKit
+import ImageIO
 import Metal
 import IOSurface
 import ScreenCaptureKit
@@ -19,7 +21,7 @@ import SuperspaceCore
 /// - **Mode 2B:** Passive Embedded Live iOS Simulator capture via `ScreenCaptureKit` with
 ///   unambiguous device/runtime window matching, live-geometry PID-targeted input, Dark/Light sync,
 ///   and 1-click PNG screenshot attachment.
-final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStreamOutput, SCStreamDelegate {
+final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
 
     // MARK: - Synchronized Helper & Mach Receiver Lifetime Owner
 
@@ -194,9 +196,37 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     private let compileQueue = DispatchQueue(label: "dev.superspace.swiftui.compile", qos: .userInitiated)
     private let simVideoQueue = DispatchQueue(label: "dev.superspace.swiftui.sim-video", qos: .userInteractive)
 
-    /// Single unified cancellation generation across BOTH helper runs AND Simulator captures.
+    private final class RemoteHostRun: @unchecked Sendable {
+        let generation: UInt64
+        let runKey: String
+        let sessionId: String
+        let remoteRunId: String
+        weak var client: SuperspaceClient?
+        var streamTask: Task<Void, Never>?
+
+        init(generation: UInt64, runKey: String, sessionId: String, remoteRunId: String, client: SuperspaceClient) {
+            self.generation = generation
+            self.runKey = runKey
+            self.sessionId = sessionId
+            self.remoteRunId = remoteRunId
+            self.client = client
+        }
+
+        func sendInput(_ payload: [String: Any]) {
+            client?.sendRemoteSwiftUIHostInput(sessionId: sessionId, runId: remoteRunId, payload: payload)
+        }
+
+        func stop() {
+            streamTask?.cancel()
+            streamTask = nil
+            client?.stopRemoteSwiftUIHostPreview(sessionId: sessionId, runId: remoteRunId)
+        }
+    }
+
+    /// Single unified cancellation generation across helper runs, remote host previews, AND Simulator captures.
     private var activeGen: UInt64 = 0
     private var activeRun: HelperRun?
+    private var activeRemoteRun: RemoteHostRun?
     private var activeCompileProc: Process?
 
     private var _latestTexture: MTLTexture?
@@ -285,10 +315,12 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     // MARK: - Lifecycle & Viewport Sync
 
     func setAwaitingApproval(title: String, revision: Int) {
-        let oldRun: HelperRun? = lock.withLock {
+        let (oldRun, oldRemote): (HelperRun?, RemoteHostRun?) = lock.withLock {
             activeGen &+= 1
             let prev = activeRun
+            let prevRemote = activeRemoteRun
             activeRun = nil
+            activeRemoteRun = nil
             _activeRunKey = nil
             _textureRunKey = nil
             _latestTexture = nil
@@ -299,9 +331,10 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             _statusNote = "\(title) · rev \(revision) awaiting approval"
             _diagnostics = []
             _isSimulatorStreaming = false
-            return prev
+            return (prev, prevRemote)
         }
         oldRun?.terminateProcessAndCleanup()
+        oldRemote?.stop()
         cancelActiveCompileProcess()
         stopSimulatorStream()
         notifyStateChanged()
@@ -311,7 +344,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         let clampedW = max(120, min(2400, sizePt.width))
         let clampedH = max(120, min(2000, sizePt.height))
         let clampedScale = max(1.0, min(3.0, scale))
-        let (changed, run, isSim) = lock.withLock { () -> (Bool, HelperRun?, Bool) in
+        let (changed, run, remote, isSim) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?, Bool) in
             let diff = abs(lastViewportSizePt.width - clampedW) > 1.5 ||
                 abs(lastViewportSizePt.height - clampedH) > 1.5 ||
                 abs(lastScale - clampedScale) > 0.05
@@ -320,29 +353,33 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 lastScale = clampedScale
             }
             let matchingRun = (activeRun?.runKey == _activeRunKey) ? activeRun : nil
-            return (diff, matchingRun, _isSimulatorStreaming)
+            let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey) ? activeRemoteRun : nil
+            return (diff, matchingRun, matchingRemote, _isSimulatorStreaming)
         }
-        if changed, !isSim, let run {
-            run.enqueueCommand([
+        if changed, !isSim {
+            let payload: [String: Any] = [
                 "type": "resize",
                 "width": Double(clampedW),
                 "height": Double(clampedH),
                 "scale": Double(clampedScale)
-            ])
+            ]
+            run?.enqueueCommand(payload)
+            remote?.sendInput(payload)
         }
     }
 
     func updateAppearance(lightMode: Bool) {
-        let (changed, run, simUdid, gen) = lock.withLock { () -> (Bool, HelperRun?, String?, UInt64) in
+        let (changed, run, remote, simUdid, gen) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?, String?, UInt64) in
             let diff = (lastLightMode != lightMode)
             lastLightMode = lightMode
             let matchingRun = (activeRun?.runKey == _activeRunKey) ? activeRun : nil
-            return (diff, matchingRun, _isSimulatorStreaming ? activeSimUDID : nil, activeGen)
+            let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey) ? activeRemoteRun : nil
+            return (diff, matchingRun, matchingRemote, _isSimulatorStreaming ? activeSimUDID : nil, activeGen)
         }
         guard changed else { return }
-        if let run {
-            run.enqueueCommand(["type": "appearance", "mode": lightMode ? "light" : "dark"])
-        }
+        let payload: [String: Any] = ["type": "appearance", "mode": lightMode ? "light" : "dark"]
+        run?.enqueueCommand(payload)
+        remote?.sendInput(payload)
         if let udid = simUdid, Self.isValidUUID(udid) {
             let appearanceArg = lightMode ? "light" : "dark"
             compileQueue.async { [weak self] in
@@ -358,10 +395,12 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     }
 
     func stopAll(clearTexture: Bool = true) {
-        let oldRun: HelperRun? = lock.withLock {
+        let (oldRun, oldRemote): (HelperRun?, RemoteHostRun?) = lock.withLock {
             activeGen &+= 1
             let prev = activeRun
+            let prevRemote = activeRemoteRun
             activeRun = nil
+            activeRemoteRun = nil
             _activeRunKey = nil
             _isSimulatorStreaming = false
             activeSimUDID = nil
@@ -377,9 +416,10 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             }
             _buildPhase = .idle
             _statusNote = ""
-            return prev
+            return (prev, prevRemote)
         }
         oldRun?.terminateProcessAndCleanup()
+        oldRemote?.stop()
         cancelActiveCompileProcess()
         stopSimulatorStream()
         notifyStateChanged()
@@ -413,14 +453,26 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         declarationName: String? = nil,
         workspaceRoot: String? = nil,
         packageRoot: String? = nil,
-        moduleName: String? = nil
+        moduleName: String? = nil,
+        xcodeWorkspace: String? = nil,
+        xcodeProject: String? = nil,
+        xcodeScheme: String? = nil,
+        xcodeTarget: String? = nil
     ) {
+        let hasXcode = (xcodeWorkspace != nil && !(xcodeWorkspace?.isEmpty ?? true)) ||
+            (xcodeProject != nil && !(xcodeProject?.isEmpty ?? true))
+        let effectiveModule: String? = hasXcode
+            ? (xcodeTarget ?? moduleName ?? xcodeScheme?.replacingOccurrences(of: " ", with: "_"))
+            : moduleName
+
         // Retire the previous helper & clear texture immediately whenever run identity changes!
         // Only preserve the previous texture across an identical-runKey rebuild (zero-flash).
-        let (gen, retiredRun) = lock.withLock { () -> (UInt64, HelperRun?) in
+        let (gen, retiredRun, retiredRemote) = lock.withLock { () -> (UInt64, HelperRun?, RemoteHostRun?) in
             activeGen &+= 1
             let sameIdentity = (_activeRunKey == runKey && _textureRunKey == runKey)
             var toRetire: HelperRun? = nil
+            let toRetireRemote = activeRemoteRun
+            activeRemoteRun = nil
             if !sameIdentity {
                 toRetire = activeRun
                 activeRun = nil
@@ -434,12 +486,17 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             _buildPhase = .compiling
             _diagnostics = []
             _isSimulatorStreaming = false
-            _statusNote = (moduleName != nil)
-                ? "Building SwiftPM target \(moduleName!) in Seatbelt sandbox…"
-                : "Compiling \(title) in Seatbelt sandbox…"
-            return (activeGen, toRetire)
+            if hasXcode {
+                _statusNote = "Building Xcode scheme “\(xcodeScheme ?? effectiveModule ?? title)”…"
+            } else if let mod = effectiveModule, !mod.isEmpty {
+                _statusNote = "Building SwiftPM target \(mod) in Seatbelt sandbox…"
+            } else {
+                _statusNote = "Compiling \(title) in Seatbelt sandbox…"
+            }
+            return (activeGen, toRetire, toRetireRemote)
         }
         retiredRun?.terminateProcessAndCleanup()
+        retiredRemote?.stop()
         cancelActiveCompileProcess()
         stopSimulatorStream()
         notifyStateChanged()
@@ -488,7 +545,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 previewIndex: previewIndex,
                 declarationKind: declarationKind,
                 declarationName: declarationName,
-                moduleImport: moduleName
+                moduleImport: effectiveModule
             )
             let wrapped: SwiftUISourceExtractor.WrappedSource
             switch wrappedResult {
@@ -507,11 +564,113 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             let srcFile = scratchDir.appendingPathComponent("PreviewWrapper.swift")
             let dylibFile = scratchDir.appendingPathComponent("libSuperspacePreview.dylib")
 
-            // Optional SwiftPM target build: re-verify packageRoot containment inside workspaceRoot right
-            // before constructing the immutable `-p` Seatbelt profile!
             var extraSwiftFlags: [String] = []
             var readOnlyDirs: [String] = []
-            if let pkgRoot = packageRoot, let mod = moduleName, !mod.isEmpty {
+            var hostReadOnlyDirs: [String] = []
+            var targetMinOS: String? = nil
+
+            if hasXcode {
+                guard let wsRoot = workspaceRoot, !wsRoot.isEmpty else {
+                    try? FileManager.default.removeItem(at: scratchDir)
+                    self.failBuild(gen: gen, note: "Missing workspace root for Xcode build", diagnostics: [])
+                    return
+                }
+                let wsRootReal = SwiftUISourceExtractor.canonicalSeatbeltPath(wsRoot)
+                let wsRootPrefix = wsRootReal.hasSuffix("/") ? wsRootReal : (wsRootReal + "/")
+
+                var wsReal: String? = nil
+                if let ws = xcodeWorkspace, !ws.isEmpty {
+                    let canon = SwiftUISourceExtractor.canonicalSeatbeltPath(ws)
+                    guard canon == wsRootReal || canon.hasPrefix(wsRootPrefix) else {
+                        try? FileManager.default.removeItem(at: scratchDir)
+                        self.failBuild(gen: gen, note: "Blocked: .xcworkspace escapes workspace boundary", diagnostics: [])
+                        return
+                    }
+                    wsReal = canon
+                }
+                var projReal: String? = nil
+                if let proj = xcodeProject, !proj.isEmpty {
+                    let canon = SwiftUISourceExtractor.canonicalSeatbeltPath(proj)
+                    guard canon == wsRootReal || canon.hasPrefix(wsRootPrefix) else {
+                        try? FileManager.default.removeItem(at: scratchDir)
+                        self.failBuild(gen: gen, note: "Blocked: .xcodeproj escapes workspace boundary", diagnostics: [])
+                        return
+                    }
+                    projReal = canon
+                }
+                guard let containerPath = wsReal ?? projReal else {
+                    try? FileManager.default.removeItem(at: scratchDir)
+                    self.failBuild(gen: gen, note: "Missing Xcode workspace or project path", diagnostics: [])
+                    return
+                }
+                let scheme = xcodeScheme ?? effectiveModule ?? URL(fileURLWithPath: containerPath).deletingPathExtension().lastPathComponent
+                let targetMod = effectiveModule ?? scheme.replacingOccurrences(of: " ", with: "_")
+                let containerDigest = SHA256.hash(data: Data(containerPath.utf8))
+                    .map { String(format: "%02x", $0) }.joined().prefix(16)
+                let derivedDataDir = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Caches/Superspace/xcode-previews/\(containerDigest)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: derivedDataDir, withIntermediateDirectories: true)
+
+                var xcodeArgs: [String] = []
+                if let wsReal {
+                    xcodeArgs += ["-workspace", wsReal]
+                } else if let projReal {
+                    xcodeArgs += ["-project", projReal]
+                }
+                xcodeArgs += [
+                    "-scheme", scheme,
+                    "-configuration", "Debug",
+                    "-destination", "platform=macOS",
+                    "-derivedDataPath", derivedDataDir.path,
+                    "CODE_SIGNING_ALLOWED=NO",
+                    "ONLY_ACTIVE_ARCH=YES",
+                    "ENABLE_DEBUG_DYLIB=YES",
+                    "build"
+                ]
+                var xcodeEnv = Self.makeMinimalHostEnvironment()
+                xcodeEnv["DEVELOPER_DIR"] = toolchain.developerDir
+                xcodeEnv["TMPDIR"] = scratchTmp.path
+
+                let buildRes = self.runTrackedProcess(
+                    gen: gen,
+                    executable: "/usr/bin/xcodebuild",
+                    arguments: xcodeArgs,
+                    cwd: URL(fileURLWithPath: containerPath).deletingLastPathComponent().path,
+                    environment: xcodeEnv,
+                    timeoutSeconds: 180.0
+                )
+                guard self.isCurrentGeneration(gen) else {
+                    try? FileManager.default.removeItem(at: scratchDir)
+                    return
+                }
+                if buildRes.exitCode != 0 {
+                    let combined = buildRes.stderr + "\n" + buildRes.stdout
+                    let parsed = SwiftUICompilerDiagnosticParser.parse(combined, lineOffset: 0)
+                    let tail = combined.split(separator: "\n").suffix(12).joined(separator: "\n")
+                    let diags = parsed.isEmpty
+                        ? [SwiftUICompileDiagnostic(line: 1, column: 1, severity: "error", message: String(tail.prefix(600)))]
+                        : parsed
+                    try? FileManager.default.removeItem(at: scratchDir)
+                    self.failBuild(gen: gen, note: "Xcode build failed for scheme “\(scheme)”", diagnostics: diags)
+                    return
+                }
+
+                guard let located = Self.locateXcodeProducts(derivedDataDir: derivedDataDir, targetName: targetMod, schemeName: scheme) else {
+                    try? FileManager.default.removeItem(at: scratchDir)
+                    self.failBuild(
+                        gen: gen,
+                        note: "No macOS Debug products found for scheme “\(scheme)”",
+                        diagnostics: [SwiftUICompileDiagnostic(line: 1, column: 1, severity: "error", message: "Expected Debug products under \(derivedDataDir.path)/Build/Products/Debug")]
+                    )
+                    return
+                }
+                extraSwiftFlags += located.extraSwiftFlags
+                readOnlyDirs.append(located.productsDir)
+                hostReadOnlyDirs.append(located.productsDir)
+                if let bin = located.minosBinary {
+                    targetMinOS = Self.detectBinaryMinOS(binaryPath: bin)
+                }
+            } else if let pkgRoot = packageRoot, let mod = moduleName, !mod.isEmpty {
                 guard let wsRoot = workspaceRoot, !wsRoot.isEmpty else {
                     try? FileManager.default.removeItem(at: scratchDir)
                     self.failBuild(gen: gen, note: "Missing workspace root for SwiftPM build", diagnostics: [])
@@ -621,6 +780,15 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 "-p", compilerProfile,
                 toolchain.swiftcPath,
                 "-sdk", toolchain.sdkPath,
+            ]
+            if let minOS = targetMinOS {
+                #if arch(arm64)
+                swiftcArgs += ["-target", "arm64-apple-macos\(minOS)"]
+                #else
+                swiftcArgs += ["-target", "x86_64-apple-macos\(minOS)"]
+                #endif
+            }
+            swiftcArgs += [
                 "-emit-library",
                 "-Onone",
                 "-Xfrontend", "-disable-sandbox",
@@ -667,9 +835,303 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 dylibURL: dylibFile,
                 scratchDir: scratchDir,
                 title: title,
-                compileMs: elapsedMs
+                compileMs: elapsedMs,
+                hostReadOnlyDirs: hostReadOnlyDirs
             )
         }
+    }
+
+    /// Starts an explicit human-confirmed SwiftUI `#Preview` build & live interactive Retina PNG frame stream
+    /// on the paired remote host Mac over Tailscale, rendering received frames natively into Metal.
+    func startRemoteHostPreview(
+        runKey: String,
+        client: SuperspaceClient,
+        sessionId: String,
+        previewId: String,
+        title: String,
+        expectedBuildKind: String,
+        expectedContainer: String?,
+        expectedScheme: String?,
+        targetLabel: String? = nil
+    ) {
+        let (gen, retiredRun, retiredRemote, vpSize, vpScale, light) = lock.withLock { () -> (UInt64, HelperRun?, RemoteHostRun?, CGSize, CGFloat, Bool) in
+            activeGen &+= 1
+            let prev = activeRun
+            let prevRemote = activeRemoteRun
+            activeRun = nil
+            activeRemoteRun = nil
+            let sameIdentity = (_activeRunKey == runKey && _textureRunKey == runKey)
+            if !sameIdentity {
+                _latestTexture = nil
+                _textureRunKey = nil
+                _retainedIOSurface = nil
+                _retainedCVMetalTexture = nil
+                _latestHelperFrameGen = 0
+            }
+            _activeRunKey = runKey
+            _buildPhase = .compiling
+            _diagnostics = []
+            _isSimulatorStreaming = false
+            _statusNote = targetLabel.map { "Building “\($0)” on paired host Mac…" } ?? "Building \(title) on paired host Mac…"
+            return (activeGen, prev, prevRemote, lastViewportSizePt, lastScale, lastLightMode)
+        }
+        retiredRun?.terminateProcessAndCleanup()
+        retiredRemote?.stop()
+        cancelActiveCompileProcess()
+        stopSimulatorStream()
+        notifyStateChanged()
+
+        client.startRemoteSwiftUIHostPreview(
+            sessionId: sessionId,
+            previewId: previewId,
+            expectedBuildKind: expectedBuildKind,
+            expectedContainer: expectedContainer,
+            expectedScheme: expectedScheme,
+            width: Double(vpSize.width),
+            height: Double(vpSize.height),
+            scale: Double(vpScale),
+            appearance: light ? "light" : "dark"
+        ) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let err):
+                guard self.isCurrentGeneration(gen) else { return }
+                self.failBuild(
+                    gen: gen,
+                    note: err.localizedDescription,
+                    diagnostics: [SwiftUICompileDiagnostic(line: 1, column: 1, severity: "error", message: err.localizedDescription)]
+                )
+            case .success(let started):
+                // If user cancelled or switched previews while the HTTP start call was in-flight, immediately stop the orphaned host run!
+                guard self.isCurrentGeneration(gen) else {
+                    client.stopRemoteSwiftUIHostPreview(sessionId: sessionId, runId: started.runId)
+                    return
+                }
+                let remoteRun = RemoteHostRun(
+                    generation: gen,
+                    runKey: runKey,
+                    sessionId: sessionId,
+                    remoteRunId: started.runId,
+                    client: client
+                )
+                let installed: Bool = self.lock.withLock {
+                    guard self.activeGen == gen else { return false }
+                    self.activeRemoteRun = remoteRun
+                    self._statusNote = started.statusNote
+                    return true
+                }
+                guard installed else {
+                    remoteRun.stop()
+                    return
+                }
+                self.notifyStateChanged()
+
+                remoteRun.streamTask = client.streamRemoteSwiftUIHostEvents(
+                    sessionId: sessionId,
+                    runId: started.runId,
+                    onEvent: { [weak self, weak remoteRun] eventName, payload in
+                        guard let self, self.isCurrentGeneration(gen) else { return }
+                        if eventName == "status" {
+                            let phaseRaw = (payload["phase"] as? String) ?? "compiling"
+                            let note = (payload["statusNote"] as? String) ?? ""
+                            let dur = (payload["compileDurationMs"] as? Int) ?? 0
+                            let rawDiags = (payload["diagnostics"] as? [[String: Any]]) ?? []
+                            let diags: [SwiftUICompileDiagnostic] = rawDiags.compactMap { d in
+                                guard let msg = d["message"] as? String else { return nil }
+                                return SwiftUICompileDiagnostic(
+                                    line: (d["line"] as? Int) ?? 1,
+                                    column: (d["column"] as? Int) ?? 1,
+                                    severity: (d["severity"] as? String) ?? "error",
+                                    message: msg
+                                )
+                            }
+                            if phaseRaw == "error" {
+                                self.failBuild(gen: gen, note: note.isEmpty ? "Remote host preview failed" : note, diagnostics: diags)
+                            } else {
+                                self.lock.withLock {
+                                    guard self.activeGen == gen else { return }
+                                    if !note.isEmpty { self._statusNote = note }
+                                    if dur > 0 { self._compileDurationMs = dur }
+                                    self._diagnostics = diags
+                                    if phaseRaw == "running" && self._latestTexture != nil {
+                                        self._buildPhase = .running
+                                    }
+                                }
+                                self.notifyStateChanged()
+                            }
+                        } else if eventName == "frame",
+                                  let b64 = payload["pngBase64"] as? String,
+                                  let pngData = Data(base64Encoded: b64),
+                                  let tex = self.decodePNGToTexture(pngData) {
+                            let frameGen = UInt64((payload["gen"] as? Int) ?? 0)
+                            let (published, transitioned): (Bool, Bool) = self.lock.withLock {
+                                guard self.activeGen == gen else { return (false, false) }
+                                let wasRunning = (self._buildPhase == .running)
+                                self._retainedIOSurface = nil
+                                self._retainedCVMetalTexture = nil
+                                self._latestTexture = tex
+                                self._latestHelperFrameGen = frameGen
+                                self._textureRunKey = runKey
+                                self._frameCount &+= 1
+                                self._buildPhase = .running
+                                return (true, !wasRunning)
+                            }
+                            if published {
+                                if frameGen > 0 {
+                                    remoteRun?.sendInput(["type": "frameAck", "gen": Int(frameGen)])
+                                }
+                                if transitioned { self.notifyStateChanged() }
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.onFrameAvailable?()
+                                }
+                            }
+                        }
+                    },
+                    onClosed: { [weak self] errMsg in
+                        guard let self, self.isCurrentGeneration(gen) else { return }
+                        if let errMsg, !errMsg.isEmpty {
+                            let isRunning = self.lock.withLock { self._buildPhase == .running }
+                            if !isRunning {
+                                self.failBuild(
+                                    gen: gen,
+                                    note: errMsg,
+                                    diagnostics: [SwiftUICompileDiagnostic(line: 1, column: 1, severity: "error", message: errMsg)]
+                                )
+                            }
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private func decodePNGToTexture(_ pngData: Data) -> MTLTexture? {
+        guard let src = CGImageSourceCreateWithData(pngData as CFData, nil),
+              let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        let w = cgImg.width
+        let h = cgImg.height
+        guard w > 0, h > 0 else { return nil }
+        let bpr = ((w * 4) + 63) & ~63
+        var buf = Data(count: bpr * h)
+        let ok: Bool = buf.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            guard let ctx = CGContext(
+                data: base,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: bpr,
+                space: cs,
+                bitmapInfo: bitmapInfo
+            ) else { return false }
+            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        buf.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: base, bytesPerRow: bpr)
+        }
+        return tex
+    }
+
+    private static func locateXcodeProducts(
+        derivedDataDir: URL,
+        targetName: String,
+        schemeName: String? = nil
+    ) -> (productsDir: String, extraSwiftFlags: [String], minosBinary: String?)? {
+        let derivedReal = SwiftUISourceExtractor.canonicalSeatbeltPath(derivedDataDir.path)
+        let derivedPrefix = derivedReal.hasSuffix("/") ? derivedReal : (derivedReal + "/")
+        let rawProd = URL(fileURLWithPath: derivedReal, isDirectory: true).appendingPathComponent("Build/Products/Debug", isDirectory: true)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rawProd.path) else { return nil }
+        let prodReal = SwiftUISourceExtractor.canonicalSeatbeltPath(rawProd.path)
+        // Security invariant: ensure resolved `Build/Products/Debug` cannot escape `derivedDataDir` via symlink.
+        guard prodReal == derivedReal || prodReal.hasPrefix(derivedPrefix) else { return nil }
+        let prodURL = URL(fileURLWithPath: prodReal, isDirectory: true)
+        let entries = (try? fm.contentsOfDirectory(atPath: prodReal)) ?? []
+
+        var flags: [String] = ["-I", prodReal, "-F", prodReal]
+        let pkgFrameworks = prodURL.appendingPathComponent("PackageFrameworks").path
+        if fm.fileExists(atPath: pkgFrameworks) {
+            flags += ["-F", pkgFrameworks, "-Xlinker", "-rpath", "-Xlinker", pkgFrameworks]
+        }
+        flags += ["-Xlinker", "-rpath", "-Xlinker", prodReal]
+
+        // 1. Exact `<App>.app/Contents/MacOS/<Target>.debug.dylib` match first (never grab an unrelated cached app!)
+        let appDirs = entries.filter { $0.hasSuffix(".app") }.sorted { a, b in
+            let aMatch = a.lowercased() == "\(targetName.lowercased()).app"
+            let bMatch = b.lowercased() == "\(targetName.lowercased()).app"
+            return aMatch && !bMatch
+        }
+        for appName in appDirs {
+            let macOSDir = prodURL.appendingPathComponent("\(appName)/Contents/MacOS").path
+            guard fm.fileExists(atPath: macOSDir) else { continue }
+            let exact = URL(fileURLWithPath: macOSDir).appendingPathComponent("\(targetName).debug.dylib").path
+            if fm.fileExists(atPath: exact) {
+                flags += [exact, "-Xlinker", "-rpath", "-Xlinker", macOSDir]
+                return (prodReal, flags, exact)
+            }
+        }
+
+        // 2. Exact framework target
+        let fwBin = prodURL.appendingPathComponent("\(targetName).framework/\(targetName)").path
+        if fm.fileExists(atPath: fwBin) {
+            flags += ["-framework", targetName]
+            return (prodReal, flags, fwBin)
+        }
+
+        // 3. Exact object target (`<Target>.o` + sibling dependency `.o` files)
+        let targetObj = prodURL.appendingPathComponent("\(targetName).o").path
+        if fm.fileExists(atPath: targetObj) {
+            let objs = entries
+                .filter { $0.hasSuffix(".o") && !$0.lowercased().hasSuffix("tests.o") }
+                .map { prodURL.appendingPathComponent($0).path }
+            flags += objs
+            if let fwItems = try? fm.contentsOfDirectory(atPath: pkgFrameworks) {
+                for fw in fwItems where fw.hasSuffix(".framework") {
+                    flags += ["-framework", String(fw.dropLast(".framework".count))]
+                }
+            }
+            return (prodReal, flags, targetObj)
+        }
+
+        // 4. Fallback: `.debug.dylib` inside an `.app` whose bundle name matches the requested scheme
+        if let schemeName,
+           let schemeApp = appDirs.first(where: { $0.lowercased() == "\(schemeName.lowercased()).app" }) {
+            let macOSDir = prodURL.appendingPathComponent("\(schemeApp)/Contents/MacOS").path
+            if let macItems = try? fm.contentsOfDirectory(atPath: macOSDir),
+               let anyDebug = macItems.first(where: { $0.hasSuffix(".debug.dylib") }) {
+                let dylibPath = URL(fileURLWithPath: macOSDir).appendingPathComponent(anyDebug).path
+                flags += [dylibPath, "-Xlinker", "-rpath", "-Xlinker", macOSDir]
+                return (prodReal, flags, dylibPath)
+            }
+        }
+
+        return (prodReal, flags, nil)
+    }
+
+    private static func detectBinaryMinOS(binaryPath: String) -> String? {
+        let res = runProcessWithTimeout(
+            executable: "/usr/bin/otool",
+            arguments: ["-l", binaryPath],
+            environment: makeMinimalHostEnvironment(),
+            timeoutSeconds: 5.0
+        )
+        guard res.exitCode == 0 else { return nil }
+        guard let re = try? NSRegularExpression(pattern: #"\bminos\s+(\d+\.\d+)"#) else { return nil }
+        let ns = res.stdout as NSString
+        guard let m = re.firstMatch(in: res.stdout, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 2 else { return nil }
+        return ns.substring(with: m.range(at: 1))
     }
 
     private func launchSandboxedHelper(
@@ -679,7 +1141,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         dylibURL: URL,
         scratchDir: URL,
         title: String,
-        compileMs: Int
+        compileMs: Int,
+        hostReadOnlyDirs: [String] = []
     ) {
         guard isCurrentGeneration(gen) else {
             try? FileManager.default.removeItem(at: scratchDir)
@@ -711,7 +1174,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         let hostProfile = SwiftUISourceExtractor.buildHostSeatbeltProfile(
             scratchDir: scratchDir.path,
             hostBinaryPath: helperURL.path,
-            machServiceName: serviceName
+            machServiceName: serviceName,
+            readOnlyExtraDirs: hostReadOnlyDirs
         )
 
         let (vpSize, vpScale, light) = lock.withLock { (lastViewportSizePt, lastScale, lastLightMode) }
@@ -939,10 +1403,12 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             return
         }
 
-        let (gen, oldRun) = lock.withLock { () -> (UInt64, HelperRun?) in
+        let (gen, oldRun, oldRemote) = lock.withLock { () -> (UInt64, HelperRun?, RemoteHostRun?) in
             activeGen &+= 1
             let prev = activeRun
+            let prevRemote = activeRemoteRun
             activeRun = nil
+            activeRemoteRun = nil
             _activeRunKey = runKey
             _textureRunKey = nil
             _latestTexture = nil
@@ -957,9 +1423,10 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             activeSimName = deviceName
             activeSimWindowID = 0
             activeSimOwnerPID = 0
-            return (activeGen, prev)
+            return (activeGen, prev, prevRemote)
         }
         oldRun?.terminateProcessAndCleanup()
+        oldRemote?.stop()
         cancelActiveCompileProcess()
         stopSimulatorStream()
         notifyStateChanged()
@@ -1256,30 +1723,39 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     // MARK: - Live Interactive Input Forwarding
 
     func sendMouse(type: String, normalizedX: CGFloat, normalizedY: CGFloat, clickCount: Int = 1, button: Int = 0) {
-        let (isSim, run, sz) = lock.withLock { () -> (Bool, HelperRun?, CGSize) in
+        let (isSim, run, remote, sz) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?, CGSize) in
             let matchingRun = (activeRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRun : nil
-            return (_isSimulatorStreaming, matchingRun, lastViewportSizePt)
+            let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRemoteRun : nil
+            return (_isSimulatorStreaming, matchingRun, matchingRemote, lastViewportSizePt)
         }
         if isSim {
             forwardSimulatorMouse(type: type, normalizedX: normalizedX, normalizedY: normalizedY, clickCount: clickCount)
             return
         }
-        guard let run else { return }
         let x = max(0, min(sz.width, normalizedX * sz.width))
         let y = max(0, min(sz.height, normalizedY * sz.height))
-        run.enqueueCommand([
+        let payload: [String: Any] = [
             "type": type,
             "x": Double(x),
             "y": Double(y),
             "clickCount": clickCount,
             "button": button
-        ])
+        ]
+        if let run {
+            run.enqueueCommand(payload)
+        } else if let remote {
+            // Skip high-frequency hover mouseMove over Tailscale; forward clicks, drags, and releases!
+            if type != "mouseMove" {
+                remote.sendInput(payload)
+            }
+        }
     }
 
     func sendScroll(normalizedX: CGFloat, normalizedY: CGFloat, dx: CGFloat, dy: CGFloat) {
-        let (isSim, run, sz) = lock.withLock { () -> (Bool, HelperRun?, CGSize) in
+        let (isSim, run, remote, sz) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?, CGSize) in
             let matchingRun = (activeRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRun : nil
-            return (_isSimulatorStreaming, matchingRun, lastViewportSizePt)
+            let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRemoteRun : nil
+            return (_isSimulatorStreaming, matchingRun, matchingRemote, lastViewportSizePt)
         }
         if isSim {
             guard let target = resolveLiveSimulatorTarget(activateIfNeeded: false, requireTopmostForPID: true) else { return }
@@ -1293,20 +1769,25 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             }
             return
         }
-        guard let run else { return }
-        run.enqueueCommand([
+        let payload: [String: Any] = [
             "type": "scroll",
             "x": Double(max(0, min(sz.width, normalizedX * sz.width))),
             "y": Double(max(0, min(sz.height, normalizedY * sz.height))),
             "dx": Double(dx),
             "dy": Double(dy)
-        ])
+        ]
+        if let run {
+            run.enqueueCommand(payload)
+        } else if let remote {
+            remote.sendInput(payload)
+        }
     }
 
     func sendKeyDown(chars: String, keyCode: UInt16, modifiers: UInt) {
-        let (isSim, run) = lock.withLock { () -> (Bool, HelperRun?) in
+        let (isSim, run, remote) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?) in
             let matchingRun = (activeRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRun : nil
-            return (_isSimulatorStreaming, matchingRun)
+            let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRemoteRun : nil
+            return (_isSimulatorStreaming, matchingRun, matchingRemote)
         }
         if isSim {
             // Only forward keyboard input when our exact captured Simulator window is the topmost Simulator window
@@ -1318,13 +1799,17 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             }
             return
         }
-        guard let run else { return }
-        run.enqueueCommand([
+        let payload: [String: Any] = [
             "type": "keyDown",
             "chars": chars,
             "keyCode": Int(keyCode),
             "modifiers": Int(modifiers)
-        ])
+        ]
+        if let run {
+            run.enqueueCommand(payload)
+        } else if let remote {
+            remote.sendInput(payload)
+        }
     }
 
     /// Re-queries live `CGWindowListCopyWindowInfo` for our exact captured Simulator window ID + owning PID,
@@ -1390,17 +1875,20 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     }
 
     private func failBuild(gen: UInt64, note: String, diagnostics: [SwiftUICompileDiagnostic]) {
-        let (updated, staleRun): (Bool, HelperRun?) = lock.withLock {
-            guard activeGen == gen else { return (false, nil) }
+        let (updated, staleRun, staleRemote): (Bool, HelperRun?, RemoteHostRun?) = lock.withLock {
+            guard activeGen == gen else { return (false, nil, nil) }
             let stale = activeRun
+            let staleRem = activeRemoteRun
             activeRun = nil
+            activeRemoteRun = nil
             _buildPhase = .error
             _statusNote = note
             _diagnostics = diagnostics
             _isSimulatorStreaming = false
-            return (true, stale)
+            return (true, stale, staleRem)
         }
         staleRun?.terminateProcessAndCleanup()
+        staleRemote?.stop()
         if updated { notifyStateChanged() }
     }
 

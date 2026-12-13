@@ -93,6 +93,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var briefPlaybackStatus: [String: BriefPlaybackStatus] = [:]
     private var hydratedBriefSessionId: String? = nil
     private var activeVoiceTurnSessionId: String? = nil
+    /// Tracks an explicit user-submitted Voice Mode prompt until `livePhase` enters `working`, so ordinary
+    /// user turns (such as Living Orb showcase prompts) are never misclassified as async child wakeups!
+    private var voiceModeUserPromptAwaitingStartSessionId: String? = nil
     private var voiceModeSpokenEntryIds: Set<String> = []
     private var voiceModeAutoResumeWorkItem: DispatchWorkItem? = nil
     private var voiceModeFallbackSpeakWorkItem: DispatchWorkItem? = nil
@@ -1431,6 +1434,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.evaluateAffect(text: trimmed, trigger: .userPrompt)
         }
         activeVoiceTurnSessionId = targetSessionId
+        voiceModeUserPromptAwaitingStartSessionId = targetSessionId
         state.markDirty()
         requestRender()
     }
@@ -1670,13 +1674,41 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // Remote Tailscale host: fetch bounded `.swift` source over authenticated HTTPS from the host Mac
-        // and compile/run standalone inside this Mac's deny-by-default Seatbelt sandbox (zero local repo access).
+        // Gate Xcode schemes and SwiftPM targets behind explicit human confirmation on BOTH local and remote hosts.
+        if item.requiresProjectBuildConfirmation &&
+            (!confirmedPackageBuild || !state.isSwiftPMTargetApproved(for: item)) {
+            state.swiftuiPendingPackageBuildPreviewId = id
+            swiftuiBridge.stopAll(clearTexture: true)
+            state.markDirty()
+            return
+        }
+
+        // Remote Tailscale host:
+        // - For multi-module Xcode workspaces/projects or SwiftPM targets: compile & stream live interactive
+        //   Retina frames from the paired host Mac where the repository and build caches live!
+        // - For standalone `.swift` files with no project/package: fetch source and compile locally in Seatbelt.
         if client.isTailnetHost {
             state.swiftuiIsRemoteHost = true
             guard let sid = state.activeSessionId else { return }
             syncSwiftUISizeAndAppearance()
             let runKey = SwiftUISourceExtractor.projectPreviewRunKey(workspaceKey: sid, previewId: item.id)
+            if item.requiresProjectBuildConfirmation {
+                let buildKind = item.isXcodeBuildTarget ? "xcode" : "swiftpm"
+                let container = item.xcodeWorkspace ?? item.xcodeProject ?? item.packageRoot
+                let scheme = item.xcodeScheme ?? item.moduleName
+                swiftuiBridge.startRemoteHostPreview(
+                    runKey: runKey,
+                    client: client,
+                    sessionId: sid,
+                    previewId: item.id,
+                    title: item.title,
+                    expectedBuildKind: buildKind,
+                    expectedContainer: container,
+                    expectedScheme: scheme,
+                    targetLabel: item.buildTargetLabel
+                )
+                return
+            }
             client.fetchSwiftUIPreviewSource(sessionId: sid, relativePath: item.relativePath) { [weak self] src in
                 guard let self,
                       self.state.activeSessionId == sid,
@@ -1699,13 +1731,6 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        if item.packageRoot != nil, let mod = item.moduleName, !mod.isEmpty,
-           (!confirmedPackageBuild || !state.isSwiftPMTargetApproved(for: item)) {
-            state.swiftuiPendingPackageBuildPreviewId = id
-            swiftuiBridge.stopAll(clearTexture: true)
-            return
-        }
-
         // Revalidate workspace boundary locally using O_NOFOLLOW_ANY + F_GETPATH before reading any file.
         guard let workspaceRoot = state.activeSessionCwd, !workspaceRoot.isEmpty,
               let (src, validatedRoot, validatedPkgRoot) = Self.readBoundedLocalSwiftFile(
@@ -1719,9 +1744,42 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // Verify affirmative SwiftPM approval against the FINAL canonical resolved packageRoot (post-symlink resolution!)
-        if let canonicalPkg = validatedPkgRoot, let mod = item.moduleName, !mod.isEmpty {
-            let canonicalApprovalKey = WorkspaceState.swiftpmTargetApprovalKey(packageRoot: canonicalPkg, moduleName: mod)
+        // Verify affirmative approval against the FINAL canonical resolved target paths (post-symlink resolution!)
+        let rootPrefix = validatedRoot.hasSuffix("/") ? validatedRoot : (validatedRoot + "/")
+        var validatedXcodeWs: String? = nil
+        if let ws = item.xcodeWorkspace, !ws.isEmpty {
+            let wsReal = URL(fileURLWithPath: ws).resolvingSymlinksInPath().path
+            guard wsReal == validatedRoot || wsReal.hasPrefix(rootPrefix) else {
+                state.composerStatusNote = "Blocked: .xcworkspace escapes active workspace"
+                state.composerStatusExpiry = state.elapsedTime + 3.5
+                state.markDirty()
+                return
+            }
+            validatedXcodeWs = wsReal
+        }
+        var validatedXcodeProj: String? = nil
+        if let proj = item.xcodeProject, !proj.isEmpty {
+            let projReal = URL(fileURLWithPath: proj).resolvingSymlinksInPath().path
+            guard projReal == validatedRoot || projReal.hasPrefix(rootPrefix) else {
+                state.composerStatusNote = "Blocked: .xcodeproj escapes active workspace"
+                state.composerStatusExpiry = state.elapsedTime + 3.5
+                state.markDirty()
+                return
+            }
+            validatedXcodeProj = projReal
+        }
+        let hostOrigin = state.hostURL.absoluteString
+        if let container = validatedXcodeWs ?? validatedXcodeProj {
+            let scheme = item.xcodeScheme ?? item.buildTargetLabel ?? ""
+            let canonicalKey = WorkspaceState.xcodeTargetApprovalKey(hostOrigin: hostOrigin, containerPath: container, scheme: scheme)
+            guard confirmedPackageBuild && state.approvedSwiftPMPackageTargets.contains(canonicalKey) else {
+                state.swiftuiPendingPackageBuildPreviewId = id
+                swiftuiBridge.stopAll(clearTexture: true)
+                state.markDirty()
+                return
+            }
+        } else if let canonicalPkg = validatedPkgRoot, let mod = item.moduleName, !mod.isEmpty {
+            let canonicalApprovalKey = WorkspaceState.swiftpmTargetApprovalKey(hostOrigin: hostOrigin, packageRoot: canonicalPkg, moduleName: mod)
             guard confirmedPackageBuild && state.approvedSwiftPMPackageTargets.contains(canonicalApprovalKey) else {
                 state.swiftuiPendingPackageBuildPreviewId = id
                 swiftuiBridge.stopAll(clearTexture: true)
@@ -1742,7 +1800,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             declarationName: item.declarationName,
             workspaceRoot: validatedRoot,
             packageRoot: validatedPkgRoot,
-            moduleName: item.moduleName
+            moduleName: item.moduleName,
+            xcodeWorkspace: validatedXcodeWs,
+            xcodeProject: validatedXcodeProj,
+            xcodeScheme: item.xcodeScheme,
+            xcodeTarget: item.xcodeTarget
         )
     }
 
@@ -4196,6 +4258,25 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             activeVoiceTurnSessionId = nil
         }
 
+        // Dedicated Voice Mode turn-completion & async child-wakeup handling:
+        let prevPhase = prevLivePhaseForVoiceMode
+        prevLivePhaseForVoiceMode = state.livePhase
+        if state.voiceModeActive,
+           prevPhase == "idle",
+           (state.livePhase == "working" || state.livePhase == "starting") {
+            if voiceModeUserPromptAwaitingStartSessionId == sessionId {
+                // Ordinary user voice prompt transitioning into `working` — preserve `voiceModeLastPromptWasShowcase`!
+                voiceModeUserPromptAwaitingStartSessionId = nil
+            } else if voiceModePendingSend == nil,
+                      voiceModeInterruptPendingSettlementSessionId == nil {
+                // Async child worker / council completed and woke up the parent session: reset streaming TTS
+                // dedupe state cleanly (even if prior narration is finishing) so the synthesized verdict plays!
+                voiceModeTurnInterrupted = false
+                voiceModeLastPromptWasShowcase = false
+                resetVoiceModeStreamingTTS()
+            }
+        }
+
         // Dedicated Voice Mode real-time sentence-by-sentence streaming TTS (sub-second Time-To-First-Audio!)
         if state.voiceModeActive,
            (state.livePhase == "working" || state.livePhase == "starting"),
@@ -4215,9 +4296,6 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
         }
 
-        // Dedicated Voice Mode turn-completion & confirmed interrupt settlement handling:
-        let prevPhase = prevLivePhaseForVoiceMode
-        prevLivePhaseForVoiceMode = state.livePhase
         if state.livePhase == "idle", voiceModeInterruptPendingSettlementSessionId == sessionId {
             voiceModeInterruptPendingSettlementSessionId = nil
         }

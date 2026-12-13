@@ -22,6 +22,7 @@ const SKIP_DIRS = new Set([
   '.build',
   '.swiftpm',
   'DerivedData',
+  'SourcePackages',
   'node_modules',
   'Pods',
   'Carthage',
@@ -31,7 +32,7 @@ const SKIP_DIRS = new Set([
   '.turbo',
 ]);
 
-const MAX_SCAN_FILES = 600;
+const MAX_SCAN_FILES = 4000;
 const MAX_SCAN_DEPTH = 9;
 const MAX_FILE_BYTES = 256 * 1024;
 const SIM_UDID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
@@ -40,35 +41,85 @@ function isInsideRoot(rootReal: string, candidateReal: string): boolean {
   return candidateReal === rootReal || candidateReal.startsWith(rootReal + sep);
 }
 
-/** Finds nearest enclosing `Package.swift` (with SwiftPM module name if under `Sources/<Module>`) or `.xcodeproj`/`.xcworkspace`. */
+interface DirXcodeInfo {
+  workspace?: string;
+  project?: string;
+  projectSchemes: string[];
+  workspaceSchemes: string[];
+}
+
+function sanitizeSwiftModuleName(raw: string): string | undefined {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9_]/g, '_');
+  if (!cleaned || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(cleaned)) return undefined;
+  return cleaned;
+}
+
+async function readSharedSchemes(containerPath: string): Promise<string[]> {
+  try {
+    const entries = await readdir(join(containerPath, 'xcshareddata', 'xcschemes'));
+    return entries
+      .filter((e) => e.endsWith('.xcscheme'))
+      .map((e) => e.slice(0, -'.xcscheme'.length))
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
+
+/** Finds nearest enclosing `Package.swift`, `.xcodeproj`, AND enclosing `.xcworkspace` + fast scheme/target inference. */
 async function detectSwiftContext(
   rootReal: string,
   fileReal: string,
-  xcodeCache: Map<string, string | null>,
-): Promise<{ packageRoot?: string; moduleName?: string; xcodeProject?: string }> {
+  xcodeCache: Map<string, DirXcodeInfo>,
+): Promise<{
+  packageRoot?: string;
+  moduleName?: string;
+  xcodeProject?: string;
+  xcodeWorkspace?: string;
+  xcodeScheme?: string;
+  xcodeTarget?: string;
+}> {
   let dir = dirname(fileReal);
   let packageRoot: string | undefined;
   let xcodeProject: string | undefined;
+  let xcodeWorkspace: string | undefined;
+  let projectSchemes: string[] = [];
+  let workspaceSchemes: string[] = [];
 
+  // Always walk all the way up to `rootReal` so an inner `.xcodeproj` (e.g. `UIDemo/UIDemo.xcodeproj`)
+  // still discovers its enclosing `.xcworkspace` (e.g. `Backdrop.xcworkspace`).
   while (isInsideRoot(rootReal, dir)) {
     if (!packageRoot && existsSync(join(dir, 'Package.swift'))) {
       packageRoot = dir;
     }
-    if (!xcodeProject) {
-      let cached = xcodeCache.get(dir);
-      if (cached === undefined) {
-        try {
-          const entries = await readdir(dir);
-          const found = entries.find((e) => e.endsWith('.xcworkspace')) ?? entries.find((e) => e.endsWith('.xcodeproj'));
-          cached = found ? join(dir, found) : null;
-        } catch {
-          cached = null;
-        }
-        xcodeCache.set(dir, cached);
+    let cached = xcodeCache.get(dir);
+    if (cached === undefined) {
+      let workspace: string | undefined;
+      let project: string | undefined;
+      let pSchemes: string[] = [];
+      let wSchemes: string[] = [];
+      try {
+        const entries = await readdir(dir);
+        const wsName = entries.find((e) => e.endsWith('.xcworkspace') && !e.startsWith('.'));
+        const projName = entries.find((e) => e.endsWith('.xcodeproj') && !e.startsWith('.'));
+        if (wsName) workspace = join(dir, wsName);
+        if (projName) project = join(dir, projName);
+        if (project) pSchemes = await readSharedSchemes(project);
+        if (workspace) wSchemes = await readSharedSchemes(workspace);
+      } catch {
+        // ignore unreadable dir
       }
-      if (cached) xcodeProject = cached;
+      cached = { workspace, project, projectSchemes: pSchemes, workspaceSchemes: wSchemes };
+      xcodeCache.set(dir, cached);
     }
-    if (packageRoot && xcodeProject) break;
+    if (!xcodeProject && cached.project) {
+      xcodeProject = cached.project;
+      projectSchemes = cached.projectSchemes;
+    }
+    if (!xcodeWorkspace && cached.workspace) {
+      xcodeWorkspace = cached.workspace;
+      workspaceSchemes = cached.workspaceSchemes;
+    }
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -82,7 +133,42 @@ async function detectSwiftContext(
     }
   }
 
-  return { packageRoot, moduleName, xcodeProject };
+  let xcodeScheme: string | undefined;
+  let xcodeTarget: string | undefined;
+
+  if (xcodeProject) {
+    const projDir = dirname(xcodeProject);
+    const projStem = basename(xcodeProject, '.xcodeproj');
+    const relToProj = relative(projDir, fileReal).split(sep);
+    const firstSubdir = relToProj.length >= 2 ? relToProj[0] : undefined;
+    const schemes = projectSchemes.length ? projectSchemes : workspaceSchemes;
+    const nonTestSchemes = schemes.filter((s) => !/tests?$/i.test(s));
+
+    const matchByName = (candidate?: string): string | undefined => {
+      if (!candidate) return undefined;
+      const lower = candidate.toLowerCase();
+      return nonTestSchemes.find((s) => s.toLowerCase() === lower);
+    };
+
+    xcodeScheme =
+      matchByName(firstSubdir) ??
+      matchByName(projStem) ??
+      nonTestSchemes[0] ??
+      projStem;
+
+    // Infer Swift module name for `@testable import <Target>`
+    xcodeTarget =
+      moduleName ??
+      (firstSubdir && matchByName(firstSubdir) ? sanitizeSwiftModuleName(firstSubdir) : undefined) ??
+      sanitizeSwiftModuleName(xcodeScheme) ??
+      sanitizeSwiftModuleName(projStem);
+  } else if (xcodeWorkspace && moduleName) {
+    // SPM library target inside an enclosing `.xcworkspace` (e.g. `BackdropKit/Sources/BackdropUI` inside `Backdrop.xcworkspace`)
+    xcodeScheme = moduleName;
+    xcodeTarget = moduleName;
+  }
+
+  return { packageRoot, moduleName, xcodeProject, xcodeWorkspace, xcodeScheme, xcodeTarget };
 }
 
 function inferPlatformHint(source: string): SwiftUIPlatform {
@@ -271,7 +357,7 @@ export async function scanSwiftUIPreviews(rootDir: string): Promise<SwiftUIProje
   }
 
   const out: SwiftUIProjectPreviewItem[] = [];
-  const xcodeCache = new Map<string, string | null>();
+  const xcodeCache = new Map<string, DirXcodeInfo>();
   let scannedFiles = 0;
 
   const walk = async (dir: string, depth: number): Promise<void> => {
@@ -326,6 +412,9 @@ export async function scanSwiftUIPreviews(rootDir: string): Promise<SwiftUIProje
               ...(ctx.packageRoot ? { packageRoot: ctx.packageRoot } : {}),
               ...(ctx.moduleName ? { moduleName: ctx.moduleName } : {}),
               ...(ctx.xcodeProject ? { xcodeProject: ctx.xcodeProject } : {}),
+              ...(ctx.xcodeWorkspace ? { xcodeWorkspace: ctx.xcodeWorkspace } : {}),
+              ...(ctx.xcodeScheme ? { xcodeScheme: ctx.xcodeScheme } : {}),
+              ...(ctx.xcodeTarget ? { xcodeTarget: ctx.xcodeTarget } : {}),
               platformHint,
             });
           }

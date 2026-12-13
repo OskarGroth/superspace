@@ -986,9 +986,9 @@ public final class WorkspaceController {
             state.selectedSwiftUIProjectPreviewId = previewId
             state.swiftuiPreviewMode = .projectPreview
             state.swiftuiScrollY = 0
-            // Local SwiftPM targets require affirmative human confirmation bound to (packageRoot, moduleName)
-            // before invoking `swift build`. Over Tailscale, only standalone single-file Seatbelt compilation runs.
-            if item.platformHint != .ios, !state.swiftuiIsRemoteHost, !state.isSwiftPMTargetApproved(for: item) {
+            // Xcode schemes and SwiftPM targets require explicit human confirmation before building
+            // (both locally on this Mac and remotely on the paired host Mac over Tailscale).
+            if item.platformHint != .ios, item.requiresProjectBuildConfirmation, !state.isSwiftPMTargetApproved(for: item) {
                 state.swiftuiPendingPackageBuildPreviewId = previewId
                 hostDelegate?.stopSwiftUIPreview()
             } else {
@@ -1004,8 +1004,8 @@ public final class WorkspaceController {
                 state.markDirty()
                 return
             }
-            if let pkg = item.packageRoot, !pkg.isEmpty, let mod = item.moduleName, !mod.isEmpty {
-                state.approvedSwiftPMPackageTargets.insert(WorkspaceState.swiftpmTargetApprovalKey(packageRoot: pkg, moduleName: mod))
+            if let key = state.projectBuildApprovalKey(for: item) {
+                state.approvedSwiftPMPackageTargets.insert(key)
             }
             state.swiftuiPendingPackageBuildPreviewId = nil
             hostDelegate?.selectSwiftUIProjectPreview(previewId, confirmedPackageBuild: true)

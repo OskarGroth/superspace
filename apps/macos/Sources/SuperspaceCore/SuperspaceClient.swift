@@ -708,6 +708,10 @@ public final class SuperspaceClient: @unchecked Sendable {
         let updateMain = { [weak self] in
             guard let self, let s = self.state else { return }
             s.hostURL = newURL
+            s.approvedSwiftPMPackageTargets = []
+            s.swiftuiProjectPreviews = []
+            s.selectedSwiftUIProjectPreviewId = nil
+            s.swiftuiPendingPackageBuildPreviewId = nil
             s.connected = false
             s.paired = false
             s.needsPairing = false
@@ -3373,6 +3377,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                     let pkgRoot = d["packageRoot"] as? String
                     let modName = d["moduleName"] as? String
                     let xcode = d["xcodeProject"] as? String
+                    let xcodeWs = d["xcodeWorkspace"] as? String
+                    let xcodeScheme = d["xcodeScheme"] as? String
+                    let xcodeTarget = d["xcodeTarget"] as? String
                     let platRaw = (d["platformHint"] as? String) ?? "macos"
                     return SwiftUIProjectPreviewItem(
                         id: id,
@@ -3386,6 +3393,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                         packageRoot: pkgRoot,
                         moduleName: modName,
                         xcodeProject: xcode,
+                        xcodeWorkspace: xcodeWs,
+                        xcodeScheme: xcodeScheme,
+                        xcodeTarget: xcodeTarget,
                         platformHint: platRaw == "ios" ? .ios : .macos
                     )
                 }
@@ -3433,6 +3443,135 @@ public final class SuperspaceClient: @unchecked Sendable {
             } catch {
                 DispatchQueue.main.async { completion(nil) }
             }
+        }
+    }
+
+    public func startRemoteSwiftUIHostPreview(
+        sessionId: String,
+        previewId: String,
+        expectedBuildKind: String,
+        expectedContainer: String?,
+        expectedScheme: String?,
+        width: Double,
+        height: Double,
+        scale: Double,
+        appearance: String,
+        completion: @escaping (Result<(runId: String, statusNote: String), Error>) -> Void
+    ) {
+        guard !sessionId.isEmpty, !previewId.isEmpty,
+              let encodedId = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encodedId)/swiftui/host-preview/start", relativeTo: baseURL) else {
+            DispatchQueue.main.async {
+                completion(.failure(NSError(domain: "SuperspaceSwiftUI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid host preview URL"])))
+            }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil { await self.verifyPairingSecret() }
+            var body: [String: Any] = [
+                "confirmed": true,
+                "previewId": previewId,
+                "expectedBuildKind": expectedBuildKind,
+                "width": width,
+                "height": height,
+                "scale": scale,
+                "appearance": appearance
+            ]
+            if let expectedContainer, !expectedContainer.isEmpty {
+                body["expectedContainer"] = expectedContainer
+            }
+            if let expectedScheme, !expectedScheme.isEmpty {
+                body["expectedScheme"] = expectedScheme
+            }
+            // Use `makeAuthenticatedPost` so BOTH `Origin` and `X-Superspace-Secret` are sent!
+            let req = self.makeAuthenticatedPost(url: url, body: body)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                guard code == 200, let runId = obj["runId"] as? String, !runId.isEmpty else {
+                    let msg = (obj["error"] as? String) ?? "Host preview failed (HTTP \(code))"
+                    DispatchQueue.main.async {
+                        completion(.failure(NSError(domain: "SuperspaceSwiftUI", code: code, userInfo: [NSLocalizedDescriptionKey: msg])))
+                    }
+                    return
+                }
+                let note = (obj["statusNote"] as? String) ?? "Building on remote host…"
+                DispatchQueue.main.async { completion(.success((runId, note))) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+
+    public func streamRemoteSwiftUIHostEvents(
+        sessionId: String,
+        runId: String,
+        onEvent: @escaping @Sendable (_ event: String, _ data: [String: Any]) -> Void,
+        onClosed: @escaping @Sendable (_ errorMessage: String?) -> Void
+    ) -> Task<Void, Never> {
+        Task { [weak self] in
+            guard let self,
+                  let encodedId = Self.encodePathSegment(sessionId),
+                  let encodedRun = Self.encodePathSegment(runId),
+                  let url = URL(string: "/api/sessions/\(encodedId)/swiftui/host-preview/\(encodedRun)/events", relativeTo: self.baseURL) else {
+                onClosed("Invalid remote preview stream URL")
+                return
+            }
+            if self.verifiedSecret == nil { await self.verifyPairingSecret() }
+            var req = URLRequest(url: url)
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.timeoutInterval = 3600
+            self.applyAuthHeaders(to: &req)
+            do {
+                let (bytes, resp) = try await self.session.bytes(for: req)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    onClosed("Remote preview stream refused (HTTP \(code))")
+                    return
+                }
+                // Use byte-level `consumeSSE` because Foundation's `AsyncBytes.lines` drops blank lines!
+                try await self.consumeSSE(bytes: bytes) { eventName, joined in
+                    if let d = joined.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                        onEvent(eventName, obj)
+                    }
+                }
+                if !Task.isCancelled {
+                    onClosed(nil)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    onClosed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    public func sendRemoteSwiftUIHostInput(sessionId: String, runId: String, payload: [String: Any]) {
+        guard let encodedId = Self.encodePathSegment(sessionId),
+              let encodedRun = Self.encodePathSegment(runId),
+              let url = URL(string: "/api/sessions/\(encodedId)/swiftui/host-preview/\(encodedRun)/input", relativeTo: baseURL) else {
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: payload)
+            _ = try? await self.session.data(for: req)
+        }
+    }
+
+    public func stopRemoteSwiftUIHostPreview(sessionId: String, runId: String) {
+        guard let encodedId = Self.encodePathSegment(sessionId),
+              let encodedRun = Self.encodePathSegment(runId),
+              let url = URL(string: "/api/sessions/\(encodedId)/swiftui/host-preview/\(encodedRun)/stop", relativeTo: baseURL) else {
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: [:])
+            _ = try? await self.session.data(for: req)
         }
     }
 
@@ -3507,6 +3646,14 @@ public final class SuperspaceClient: @unchecked Sendable {
     ) {
         let prevSnap = s.orchestrationSnapshot
         let rootChanged = prevSnap?.rootSessionId != snap.rootSessionId
+        let prevNodeIds = Set((prevSnap?.nodes ?? []).map(\.id))
+        // Only treat a child as newly spawned after baseline hydration (prevSnap != nil && !rootChanged)
+        // AND while it is actively working/starting — never trigger auto-peek on historical completed workers!
+        let hasNewActiveChildWorker = (prevSnap != nil) && !rootChanged && snap.nodes.count > 1 && snap.nodes.contains(where: { node in
+            node.id != snap.rootSessionId &&
+                !prevNodeIds.contains(node.id) &&
+                (node.status == "working" || node.status == "starting" || node.status == "needs_you")
+        })
         let prevReplayEventId: String? = {
             guard !rootChanged, let step = s.orchestrationReplayStep,
                   let oldEvents = prevSnap?.events,
@@ -3536,6 +3683,17 @@ public final class SuperspaceClient: @unchecked Sendable {
             } else if let step = s.orchestrationReplayStep, step >= snap.events.count {
                 s.orchestrationReplayStep = snap.events.isEmpty ? nil : (snap.events.count - 1)
             }
+        }
+        // Voice-Driven Multi-Agent Orchestration: when active child workers or a council spawn during
+        // Voice Mode, promote `.orchestration` to slot 0 (within the 2-slot renderer cap) and smoothly peek it!
+        if s.voiceModeActive && hasNewActiveChildWorker {
+            s.companionSlots.removeAll(where: { $0 == .orchestration })
+            s.companionSlots.insert(.orchestration, at: 0)
+            if s.companionSlots.count > 2 {
+                s.companionSlots = Array(s.companionSlots.prefix(2))
+            }
+            s.voiceModePeekVisible = true
+            s.syncVoiceModePeekSpring()
         }
         s.markDirty()
     }
