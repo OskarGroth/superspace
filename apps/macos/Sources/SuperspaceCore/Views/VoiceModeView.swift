@@ -261,10 +261,16 @@ public enum VoiceModeView {
             )
         }
 
-        // 4. Subtle Editorial Live Captions (centered, generous breathing room, max 4 trailing lines)
-        if state.voiceModeShowCaptions && !hasApprovalCard {
-            let captionTopY = statusY + 30
-            let captionMaxH = max(0, dockY - captionTopY - 22)
+        // 4. Live Dictation & Subtle Editorial Captions
+        // Always show live user dictation while speaking (even if general Captions are toggled off) so the user
+        // always gets immediate visual confirmation of what Superspace is hearing!
+        let hasLiveDictation = state.voiceRecording && (
+            !state.voiceLiveFinalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !state.voiceLiveVolatileText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+        if (state.voiceModeShowCaptions || hasLiveDictation) && !hasApprovalCard {
+            let captionTopY = statusY + 28
+            let captionMaxH = max(0, dockY - captionTopY - 20)
             if captionMaxH >= 48 {
                 renderEditorialCaptions(
                     ctx: ctx,
@@ -412,7 +418,7 @@ public enum VoiceModeView {
         let liveFinal = state.voiceLiveFinalText.trimmingCharacters(in: .whitespacesAndNewlines)
         let liveVolatile = state.voiceLiveVolatileText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Priority 1: Live spoken user dictation while listening
+        // Priority 1: Live spoken user dictation while listening (distinct bright finalized text + softer volatile tail)
         if state.voiceRecording && (!liveFinal.isEmpty || !liveVolatile.isEmpty) {
             let combined: String
             if !liveFinal.isEmpty && !liveVolatile.isEmpty {
@@ -420,21 +426,92 @@ public enum VoiceModeView {
             } else {
                 combined = liveFinal.isEmpty ? liveVolatile : liveFinal
             }
-            let lines = wrapCaptionLines(combined, maxWidth: maxWidth, role: .regular, sizePt: sizePt, atlas: atlas)
+            let dictSizePt: CGFloat = 16.0
+            let dictLineH: Float = 24.0
+            let lines = wrapCaptionLines(combined, maxWidth: maxWidth, role: .medium, sizePt: dictSizePt, atlas: atlas)
             let visible = Array(lines.suffix(maxLines))
-            let col = liveFinal.isEmpty ? pal.textSecondary : pal.textPrimary
+            let finalCharCount = liveFinal.count
+            // Compute character offset where the visible slice starts so finalized vs volatile spans style accurately
+            var charsBeforeVisible = 0
+            let skippedLines = max(0, lines.count - visible.count)
+            for sIdx in 0..<skippedLines {
+                charsBeforeVisible += lines[sIdx].count + 1
+            }
+            var runningChars = charsBeforeVisible
             for (idx, line) in visible.enumerated() {
-                let lw = Float(atlas.measureWidth(text: line, role: .regular, sizePt: sizePt))
-                let fade: Float = (lines.count > maxLines && idx == 0) ? 0.55 : 0.92
-                ctx.drawLine(
-                    line,
-                    x: centerX - lw * 0.5,
-                    y: topY + Float(idx) * lineH,
-                    role: .regular,
-                    sizePt: sizePt,
-                    color: col,
-                    opacity: fade * alpha
-                )
+                let lw = Float(atlas.measureWidth(text: line, role: .medium, sizePt: dictSizePt))
+                let fade: Float = (lines.count > maxLines && idx == 0) ? 0.55 : 1.0
+                let lineStartX = centerX - lw * 0.5
+                let lineY = topY + Float(idx) * dictLineH
+
+                if finalCharCount <= runningChars {
+                    // Pure volatile (in-progress) words
+                    ctx.drawLine(
+                        line,
+                        x: lineStartX,
+                        y: lineY,
+                        role: .regular,
+                        sizePt: dictSizePt,
+                        color: pal.textSecondary,
+                        opacity: 0.84 * fade * alpha
+                    )
+                } else if finalCharCount >= runningChars + line.count {
+                    // Pure confirmed words
+                    ctx.drawLine(
+                        line,
+                        x: lineStartX,
+                        y: lineY,
+                        role: .medium,
+                        sizePt: dictSizePt,
+                        color: pal.textPrimary,
+                        opacity: 0.96 * fade * alpha
+                    )
+                } else {
+                    // Split line: bright confirmed prefix + softer live volatile suffix
+                    let splitOffset = max(0, min(line.count, finalCharCount - runningChars))
+                    let splitIdx = line.index(line.startIndex, offsetBy: splitOffset)
+                    let confirmedPart = String(line[..<splitIdx])
+                    let volatilePart = String(line[splitIdx...])
+                    let confirmedW = Float(atlas.measureWidth(text: confirmedPart, role: .medium, sizePt: dictSizePt))
+                    if !confirmedPart.isEmpty {
+                        ctx.drawLine(
+                            confirmedPart,
+                            x: lineStartX,
+                            y: lineY,
+                            role: .medium,
+                            sizePt: dictSizePt,
+                            color: pal.textPrimary,
+                            opacity: 0.96 * fade * alpha
+                        )
+                    }
+                    if !volatilePart.isEmpty {
+                        ctx.drawLine(
+                            volatilePart,
+                            x: lineStartX + confirmedW,
+                            y: lineY,
+                            role: .regular,
+                            sizePt: dictSizePt,
+                            color: pal.textSecondary,
+                            opacity: 0.80 * fade * alpha
+                        )
+                    }
+                }
+                // Subtle pulsing coral dictation caret on the final visible line
+                if idx == visible.count - 1 {
+                    let pulse = 0.45 + 0.55 * (0.5 + 0.5 * sin(Float(state.elapsedTime) * 6.5))
+                    ctx.addSolidRect(
+                        x: lineStartX + lw + 5,
+                        y: lineY + 4,
+                        w: 2.0,
+                        h: 15.0,
+                        radius: 1.0,
+                        fill: SIMD4<Float>(0.98, 0.44, 0.36, 1.0),
+                        border: .zero,
+                        borderWidth: 0,
+                        opacity: pulse * alpha
+                    )
+                }
+                runningChars += line.count + 1
             }
             return
         }
@@ -635,7 +712,7 @@ public enum VoiceModeView {
         }
         if state.hasLiveVoiceTranscript {
             return StatusLine(
-                text: "Listening",
+                text: "Listening · Tap orb to send",
                 dotColor: SIMD4<Float>(0.98, 0.44, 0.36, 1.0),
                 isAmber: false
             )

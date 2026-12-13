@@ -130,8 +130,12 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _sessionStartTime: CFAbsoluteTime = 0
     private var _streamingStartTime: CFAbsoluteTime = 0
     private var _lastVoiceActivityTime: CFAbsoluteTime = 0
+    private var _lastTranscriptChangeTime: CFAbsoluteTime = 0
     private var _lastStandbySpeechTime: CFAbsoluteTime = 0
     private var _speechDetected: Bool = false
+    private var _receivedAnyTranscriptInSession: Bool = false
+    private var _aecLoudWithoutTranscriptSeconds: Double = 0
+    private var _aecDisabledFallbackForSession: Bool = false
 
     // Perceptual RMS meter
     private var _smoothedLevel: Float = 0
@@ -404,6 +408,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 _lastDisplayVolatile = ""
                 _streamingStartTime = now
                 _lastVoiceActivityTime = now
+                _lastTranscriptChangeTime = 0
                 _smoothedLevel = 0
                 _lastMeterTime = 0
                 return .promoteWarm(existing)
@@ -418,6 +423,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _utteranceStartTime = 0
             _wakeTriggerPhrase = nil
             _isCommitting = false
+            _aecDisabledFallbackForSession = false
             resetTranscriptTrackingLocked()
             _streamingStartTime = now
             _lastVoiceActivityTime = now
@@ -503,6 +509,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _utteranceStartTime = 0
             _streamingStartTime = now
             _lastVoiceActivityTime = now
+            _lastTranscriptChangeTime = 0
             return combined
         }
         guard let text = committedText else { return }
@@ -1408,6 +1415,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     _lastDisplayFinal = projected.finalText
                     _lastDisplayVolatile = projected.volatileText
                     _lastVoiceActivityTime = now
+                    _lastTranscriptChangeTime = now
+                    _receivedAnyTranscriptInSession = true
+                    _aecLoudWithoutTranscriptSeconds = 0
                     return .liveTranscript(finalText: projected.finalText, volatileText: projected.volatileText, bargeIn: shouldBargeIn)
                 }
                 return .none
@@ -1501,6 +1511,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         _lastSoftCommittedWords.removeAll(keepingCapacity: true)
         _hasUnconfirmedEchoCandidate = false
         _speechDetected = false
+        _lastTranscriptChangeTime = 0
+        _receivedAnyTranscriptInSession = false
+        _aecLoudWithoutTranscriptSeconds = 0
         _smoothedLevel = 0
         _lastMeterTime = 0
     }
@@ -1577,8 +1590,33 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         }
                         let combinedPrompt = Self.joinTranscript(projected.finalText, projected.volatileText)
                         let adaptiveSilence = VoiceTurnEndpointer.recommendedSilenceTimeout(for: combinedPrompt)
-                        if !_speechDetected && (now - _lastVoiceActivityTime) >= adaptiveSilence {
+                        let quietSinceActivity = now - _lastVoiceActivityTime
+                        let quietSinceText = (_lastTranscriptChangeTime > 0) ? (now - _lastTranscriptChangeTime) : quietSinceActivity
+                        // Fast commit once SpeechDetector reports silence, OR hard fallback if SpeechDetector stays noisy
+                        // in background fan/room noise while no new words arrive and mic RMS is quiet!
+                        if (!_speechDetected && quietSinceActivity >= adaptiveSilence)
+                            || (quietSinceText >= (adaptiveSilence + 0.90) && _smoothedLevel < 0.10) {
                             return .softCommitContinuous
+                        }
+                    } else if _isHardwareAECActive,
+                              !_receivedAnyTranscriptInSession,
+                              !_aecDisabledFallbackForSession,
+                              !_isTTSPlaybackActive,
+                              now >= _ttsAcousticTailUntil {
+                        // Self-healing guard: if Hardware AEC receives > 3.5s of strong human voice energy with
+                        // ZERO SpeechTranscriber output, transparently retry without VoiceProcessingIO!
+                        if _smoothedLevel >= 0.14 {
+                            _aecLoudWithoutTranscriptSeconds += 0.15
+                            if _aecLoudWithoutTranscriptSeconds >= 3.5 {
+                                _aecDisabledFallbackForSession = true
+                                _generation &+= 1
+                                resetTranscriptTrackingLocked()
+                                _bargeInFiredForUtterance = false
+                                _utteranceStartTime = 0
+                                return .recycleContinuous(generation: _generation, vocabulary: _continuousVocabulary)
+                            }
+                        } else {
+                            _aecLoudWithoutTranscriptSeconds = max(0, _aecLoudWithoutTranscriptSeconds - 0.05)
                         }
                     } else if _sessionStartTime > 0,
                               !_speechDetected,
@@ -1640,12 +1678,13 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             cancelStreaming()
         case .recycleContinuous(let gen, let vocab):
             if #available(macOS 26.0, *) {
+                let allowAEC = withLock { !_aecDisabledFallbackForSession }
                 launchSession(
                     generation: gen,
                     targetMode: .streaming,
                     vocabulary: vocab,
                     preferBuiltInMicForBluetooth: true,
-                    enableHardwareAEC: true
+                    enableHardwareAEC: allowAEC
                 )
             }
         case .recycleStandby(let gen, _, let vocab):
@@ -1803,17 +1842,23 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 var converter: AVAudioConverter? = nil
                 var fallbackMonoFormat: AVAudioFormat? = nil
 
+                // CRITICAL: On macOS, `VoiceProcessingIO` exposes a 9-channel discrete aggregate format
+                // (`kAudioChannelLayoutTag_DiscreteInOrder | 9`) and MacBook/Studio mics expose 2-3 channels.
+                // `AVAudioConverter` from discrete multi-channel -> 1ch Int16 silently outputs ALL ZEROS (`maxAbsInt16=0`)!
+                // ALWAYS extract channel 0 into a clean 1-channel Float32 mono buffer whenever `channelCount > 1`!
                 if needsConversion {
-                    if let direct = AVAudioConverter(from: hardwareFormat, to: targetFormat) {
-                        converter = direct
-                    } else if let monoFormat = AVAudioFormat(
-                        commonFormat: .pcmFormatFloat32,
-                        sampleRate: hardwareFormat.sampleRate,
-                        channels: 1,
-                        interleaved: false
-                    ), let monoConv = AVAudioConverter(from: monoFormat, to: targetFormat) {
+                    if hardwareFormat.channelCount > 1,
+                       let monoFormat = AVAudioFormat(
+                           commonFormat: .pcmFormatFloat32,
+                           sampleRate: hardwareFormat.sampleRate,
+                           channels: 1,
+                           interleaved: false
+                       ),
+                       let monoConv = AVAudioConverter(from: monoFormat, to: targetFormat) {
                         converter = monoConv
                         fallbackMonoFormat = monoFormat
+                    } else if let direct = AVAudioConverter(from: hardwareFormat, to: targetFormat) {
+                        converter = direct
                     } else {
                         engine.reset()
                         cont.resume(throwing: VoiceRecorderError.audioEngineUnavailable("Could not initialize speech audio converter"))
@@ -1992,8 +2037,18 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                       let dstChannels = monoBuffer.floatChannelData else {
                     return
                 }
+                let frameCount = Int(buffer.frameLength)
                 monoBuffer.frameLength = buffer.frameLength
-                dstChannels[0].update(from: srcChannels[0], count: Int(buffer.frameLength))
+                if buffer.format.isInterleaved {
+                    let stride = max(1, Int(buffer.format.channelCount))
+                    let src = srcChannels[0]
+                    let dst = dstChannels[0]
+                    for idx in 0..<frameCount {
+                        dst[idx] = src[idx * stride]
+                    }
+                } else {
+                    dstChannels[0].update(from: srcChannels[0], count: frameCount)
+                }
                 sourceBuffer = monoBuffer
             } else {
                 sourceBuffer = buffer
