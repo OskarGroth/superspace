@@ -284,15 +284,34 @@ export function Conversation(props: {
   });
 
   const presenceMap = fromStore(presenceStore);
-  const POKE_BEATS: ReadonlyArray<{ projection: 'eyes' | 'raindrop'; emote: 'wink' | 'joyful' | 'amazed' | 'love' | 'curious' }> = [
+  type WebPokeBeat = {
+    projection: 'eyes' | 'raindrop';
+    emote: 'wink' | 'joyful' | 'amazed' | 'happy' | 'love' | 'curious' | 'dizzy';
+  };
+  // Ordinary poke pool excludes reserved 4-tap escalation emotes (`dizzy`, `love`) so cooldowns stay strict.
+  const POKE_BEATS: ReadonlyArray<WebPokeBeat> = [
     { projection: 'eyes', emote: 'wink' },
     { projection: 'eyes', emote: 'joyful' },
     { projection: 'raindrop', emote: 'curious' },
     { projection: 'eyes', emote: 'amazed' },
-    { projection: 'eyes', emote: 'love' },
+    { projection: 'eyes', emote: 'happy' },
   ];
-  const [pokeState, setPokeState] = createSignal<{ sessionId: string; idx: number; seq: number } | null>(null);
+  const [pokeState, setPokeState] = createSignal<{ sessionId: string; beat: WebPokeBeat; seq: number } | null>(null);
   let lastPokeIdx = -1;
+  let pokeComboCount = 0;
+  let lastPokeAt = 0;
+  let pokeEscalationCooldownUntil = 0;
+  let pokeEscalationToggle = false;
+  let lastPokeSessionId = '';
+
+  const resetPokeCombo = (includeAlternation = false) => {
+    pokeComboCount = 0;
+    lastPokeAt = 0;
+    if (includeAlternation) {
+      pokeEscalationCooldownUntil = 0;
+      pokeEscalationToggle = false;
+    }
+  };
 
   const isSessionWaiting = () =>
     (props.session.pendingCount ?? 0) > 0 ||
@@ -310,7 +329,7 @@ export function Conversation(props: {
     return isSessionWaiting() || isSessionWorking() || hasActivePresence;
   };
 
-  // Invalidate any active poke immediately when higher-priority state arrives (summary OR live stream)
+  // Invalidate any active poke & combo immediately when higher-priority state arrives (summary OR live stream)
   // or the session changes so a blocked poke can never resurface after transient presence expires.
   createEffect(
     () => ({
@@ -319,6 +338,13 @@ export function Conversation(props: {
       presenceSeq: presenceMap().bySession[props.session.id]?.seq ?? 0,
     }),
     ({ sid, blocked }) => {
+      if (sid !== lastPokeSessionId) {
+        lastPokeSessionId = sid;
+        resetPokeCombo(true);
+      }
+      if (blocked) {
+        resetPokeCombo(false);
+      }
       const cur = pokeState();
       if (!cur) return;
       if (blocked || cur.sessionId !== sid) {
@@ -340,11 +366,30 @@ export function Conversation(props: {
 
   const onPokeEmptyHero = () => {
     if (isPokeBlocked()) return;
-    let next = Math.floor(Math.random() * POKE_BEATS.length);
-    if (next === lastPokeIdx) next = (next + 1) % POKE_BEATS.length;
-    lastPokeIdx = next;
+    const now = Date.now();
+    if (now - lastPokeAt <= 1800) {
+      pokeComboCount += 1;
+    } else {
+      pokeComboCount = 1;
+    }
+    lastPokeAt = now;
+
+    let beat: WebPokeBeat;
+    if (pokeComboCount >= 4 && now >= pokeEscalationCooldownUntil) {
+      pokeComboCount = 0;
+      pokeEscalationCooldownUntil = now + 3500;
+      beat = { projection: 'eyes', emote: pokeEscalationToggle ? 'love' : 'dizzy' };
+      pokeEscalationToggle = !pokeEscalationToggle;
+    } else if (pokeComboCount === 3) {
+      beat = { projection: 'eyes', emote: 'joyful' };
+    } else {
+      let next = Math.floor(Math.random() * POKE_BEATS.length);
+      if (next === lastPokeIdx) next = (next + 1) % POKE_BEATS.length;
+      lastPokeIdx = next;
+      beat = POKE_BEATS[next] ?? POKE_BEATS[0]!;
+    }
     const sid = props.session.id;
-    setPokeState((cur) => ({ sessionId: sid, idx: next, seq: (cur?.seq ?? 0) + 1 }));
+    setPokeState((cur) => ({ sessionId: sid, beat, seq: (cur?.seq ?? 0) + 1 }));
   };
 
   const emptyHeroOrb = createMemo(() => {
@@ -358,8 +403,7 @@ export function Conversation(props: {
     const poke = pokeState();
     // Never override host waiting, active working, or explicit SSE presence; auto-scoped to active session
     if (poke && poke.sessionId === props.session.id && !isPokeBlocked() && base.projection === 'eyes') {
-      const beat = POKE_BEATS[poke.idx];
-      if (beat) return { projection: beat.projection, emote: beat.emote };
+      return { projection: poke.beat.projection, emote: poke.beat.emote };
     }
     return base;
   });

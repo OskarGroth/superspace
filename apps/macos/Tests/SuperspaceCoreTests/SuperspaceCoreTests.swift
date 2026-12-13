@@ -4261,6 +4261,177 @@ final class SuperspaceCoreTests: XCTestCase {
         popAnim.playChoreography([LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 0.5)])
         popAnim.step(dt: 1.0 / 60.0)
         XCTAssertGreaterThan(popAnim.eyeSquash, 1.01, "Autonomous joyful beat should inject playful upward pop stretch (> 1.0)")
+
+        // 9. Wave 6 feel: rapid multi-poke combo escalation, cooldown, session-switch reset (including alternation),
+        // protected-state combo & shake isolation, edge-triggered hover perk, composer caret & `?` detection, and organic double-blink
+        let comboWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        comboWs.activeSessionId = "s-combo-1"
+        _ = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.3, y: 0.0), at: 100.0)
+        _ = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: -0.3, y: 0.0), at: 100.3)
+        let thirdEmote = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 100.6)
+        XCTAssertEqual(thirdEmote, .joyful, "Third rapid poke within 1.8s should trigger giggling .joyful escalation")
+        let fourthEmote = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: -0.2, y: 0.0), at: 100.9)
+        XCTAssertEqual(fourthEmote, .dizzy, "Fourth rapid poke should escalate to playful tickled .dizzy swirl")
+
+        // Cooldown prevents re-escalation within 3.5s
+        _ = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 101.2)
+        _ = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 101.5)
+        _ = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 101.8)
+        let blockedEsc = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 102.1)
+        XCTAssertNotEqual(blockedEsc, .love, "Escalation must respect 3.5s cooldown")
+        XCTAssertNotEqual(blockedEsc, .dizzy, "Escalation must respect 3.5s cooldown")
+
+        // After cooldown expires (> 104.4), next 4-poke combo alternates to .love
+        _ = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 106.0)
+        _ = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 106.3)
+        _ = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 106.6)
+        let secondEsc = comboWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 106.9)
+        XCTAssertEqual(secondEsc, .love, "Second completed combo after cooldown should alternate to .love")
+
+        // Session switch after an ODD number of escalations (1 -> .dizzy, toggle flipped toward .love)
+        // must reset alternation toggle so session B starts fresh at .dizzy instead of .love
+        let altWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        altWs.activeSessionId = "s-alt-1"
+        _ = altWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 100.0)
+        _ = altWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 100.2)
+        _ = altWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 100.4)
+        XCTAssertEqual(altWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 100.6), .dizzy)
+        altWs.activeSessionId = "s-alt-2"
+        _ = altWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 100.8)
+        _ = altWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 101.0)
+        _ = altWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 101.2)
+        let sessionBEsc = altWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 101.4)
+        XCTAssertEqual(sessionBEsc, .dizzy, "Session switch after odd escalation must reset alternation toggle so new session starts at .dizzy")
+
+        // Protected state clears an in-progress 3-poke combo even without a blocked poke, AND blocks pointer shake override
+        let protWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        protWs.activeSessionId = "s-prot"
+        protWs.lastSkyOrbCenterPt = CGPoint(x: 300, y: 300)
+        let ctrlShakeWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        ctrlShakeWs.activeSessionId = "s-ctrl"
+        ctrlShakeWs.lastSkyOrbCenterPt = CGPoint(x: 300, y: 300)
+        _ = protWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 200.0)
+        _ = protWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 200.2)
+        _ = protWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 200.4)
+        protWs.applyAgentPresence(projection: .lunarEclipse, emote: nil, reaction: nil, progress: nil, durationSeconds: 0.5)
+        // Advance simulated time between samples so the exact same shake sequence triggers the unprotected control
+        for i in 0..<8 {
+            let x: CGFloat = (i % 2 == 0) ? 210 : 390
+            protWs.elapsedTime += 0.05
+            ctrlShakeWs.elapsedTime += 0.05
+            protWs.updateSkyOrbPointer(at: CGPoint(x: x, y: 300))
+            ctrlShakeWs.updateSkyOrbPointer(at: CGPoint(x: x, y: 300))
+        }
+        XCTAssertTrue(ctrlShakeWs.skyOrbAnimator.hasActiveChoreography, "Unprotected control must trigger dizzyShake on the exact same timed shake sequence")
+        XCTAssertFalse(protWs.skyOrbAnimator.hasActiveChoreography, "Pointer shake must not override explicit agent presence")
+        for _ in 0..<35 { protWs.stepSprings(dt: 1.0 / 60.0) } // Let 0.5s presence expire
+        let postProtEmote = protWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.2, y: 0.0), at: 201.0)
+        XCTAssertNotEqual(postProtEmote, .dizzy, "Protected presence must have reset the prior 3-poke combo")
+
+        // Hover anticipation perk triggers ONLY once on entry, and composer blur does NOT clear wasNearOrbPointer or retrigger perk
+        let hoverWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        hoverWs.lastSkyOrbCenterPt = CGPoint(x: 300, y: 300)
+        hoverWs.skyOrbAnimator.setTargetProjection(.eyes, immediate: true)
+        hoverWs.updateSkyOrbPointer(at: CGPoint(x: 340, y: 300))
+        hoverWs.skyOrbAnimator.step(dt: 1.0 / 60.0)
+        XCTAssertGreaterThan(hoverWs.skyOrbAnimator.eyeSquash, 1.005, "Gliding pointer onto idle eyes orb should trigger subtle Pixar hover perk")
+        for _ in 0..<180 { hoverWs.skyOrbAnimator.step(dt: 1.0 / 60.0) }
+        XCTAssertEqual(hoverWs.skyOrbAnimator.eyeSquash, 1.0, accuracy: 0.005)
+        hoverWs.noteComposerFocusChanged(focused: false)
+        hoverWs.updateSkyOrbPointer(at: CGPoint(x: 342, y: 300))
+        hoverWs.skyOrbAnimator.step(dt: 1.0 / 60.0)
+        XCTAssertEqual(hoverWs.skyOrbAnimator.eyeSquash, 1.0, accuracy: 0.005, "Repeated in-zone pointer move after composer blur must not retrigger hover perk")
+
+        // Composer typing attentiveness sweeps gaze across caret, detects mid-draft `?` insertion, and ignores unrelated edits on `?`-ending drafts
+        let typeWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        typeWs.focusTarget = .composer
+        typeWs.heroCompanionVisible = true
+        typeWs.skyOrbAnimator.setTargetProjection(.eyes, immediate: true)
+        typeWs.noteComposerTyping(text: "Why? later", caretUTF16: 4, previousText: "Why later", at: 200.0)
+        typeWs.skyOrbAnimator.step(dt: 1.0 / 60.0)
+        XCTAssertGreaterThan(typeWs.skyOrbAnimator.headRoll, 0.005, "Mid-draft '?' insertion at caret should trigger curious head-cock")
+        for _ in 0..<240 { typeWs.skyOrbAnimator.step(dt: 1.0 / 60.0) }
+        XCTAssertTrue(typeWs.skyOrbAnimator.isSettled, "Typing head-cock & gaze springs must settle cleanly back to 0Hz")
+        let yawNearStart = typeWs.skyOrbAnimator.headYaw
+        let rollBeforeEdit = typeWs.skyOrbAnimator.headRoll
+        // Editing earlier text in a draft that already ends with `?` (even with caret right after trailing `?`)
+        // must NOT retrigger head-cock, and moving caret right sweeps gaze right
+        let editedDraft = "Why is this really happening right now in this long sentence?"
+        typeWs.noteComposerTyping(
+            text: editedDraft,
+            caretUTF16: editedDraft.utf16.count,
+            previousText: "Why is this happening right now in this long sentence?",
+            at: 205.0
+        )
+        typeWs.skyOrbAnimator.step(dt: 1.0 / 60.0)
+        XCTAssertEqual(typeWs.skyOrbAnimator.headRoll, rollBeforeEdit, accuracy: 0.002, "Editing earlier text in a '?' ending draft must not inject head-cock impulse")
+        XCTAssertEqual(typeWs.skyOrbAnimator.eyeSquash, 1.0, accuracy: 0.003, "Editing earlier text in a '?' ending draft must not inject squash perk")
+        for _ in 0..<90 { typeWs.skyOrbAnimator.step(dt: 1.0 / 60.0) }
+        XCTAssertGreaterThan(typeWs.skyOrbAnimator.headYaw, yawNearStart + 0.08, "Advancing caret rightward should sweep 3D gaze right")
+
+        // Equal-length replacement (`!` -> `?`) and shorter selection replacement (`hello` -> `?`) MUST trigger head-cock
+        for _ in 0..<180 { typeWs.skyOrbAnimator.step(dt: 1.0 / 60.0) }
+        let rollBeforeEq = typeWs.skyOrbAnimator.headRoll
+        typeWs.noteComposerTyping(text: "Wait?", caretUTF16: 5, previousText: "Wait!", at: 210.0)
+        typeWs.skyOrbAnimator.step(dt: 1.0 / 60.0)
+        XCTAssertGreaterThan(typeWs.skyOrbAnimator.headRoll, rollBeforeEq + 0.005, "Equal-length '!' -> '?' replacement must trigger curious head-cock")
+
+        for _ in 0..<180 { typeWs.skyOrbAnimator.step(dt: 1.0 / 60.0) }
+        let rollBeforeShort = typeWs.skyOrbAnimator.headRoll
+        typeWs.noteComposerTyping(text: "Wait ?", caretUTF16: 6, previousText: "Wait hello world", at: 215.0)
+        typeWs.skyOrbAnimator.step(dt: 1.0 / 60.0)
+        XCTAssertGreaterThan(typeWs.skyOrbAnimator.headRoll, rollBeforeShort + 0.005, "Shorter selection replacement with '?' must trigger curious head-cock")
+
+        // Organic 4th blink cycle triggers a genuine double-blink (two closures within 0.6s), and anticipation blink cancels pending follow-up (no triple-blink)
+        let dbAnim = LivingOrbAnimator(initialProjection: .eyes)
+        var closures = 0
+        var wasBlinking = false
+        var closureTimes: [Double] = []
+        var simT = 0.0
+        for _ in 0..<1400 { // ~23.3s at 60Hz -> covers at least 4 organic blink cycles
+            dbAnim.step(dt: 1.0 / 60.0)
+            simT += 1.0 / 60.0
+            let isBlinking = dbAnim.blink > 0.5
+            if isBlinking && !wasBlinking {
+                closures += 1
+                closureTimes.append(simT)
+            }
+            wasBlinking = isBlinking
+            if closures >= 5 { break }
+        }
+        XCTAssertGreaterThanOrEqual(closureTimes.count, 5, "Should observe 4th blink plus its organic double-blink follow-up")
+        if closureTimes.count >= 5 {
+            XCTAssertLessThan(closureTimes[4] - closureTimes[3], 0.55, "4th organic blink cycle must produce a rapid double-blink follow-up")
+        }
+
+        // Verify triggerAnticipationBlink during the 110ms inter-blink gap does NOT produce a triple-blink
+        let antiTripleAnim = LivingOrbAnimator(initialProjection: .eyes)
+        var gapFound = false
+        var cCount = 0
+        var prevB = false
+        for _ in 0..<1400 {
+            antiTripleAnim.step(dt: 1.0 / 60.0)
+            let isB = antiTripleAnim.blink > 0.5
+            if isB && !prevB { cCount += 1 }
+            // Wait until the 4th blink has fully finished (`blink == 0` inside the 110ms inter-blink gap), then inject anticipation blink
+            if cCount == 4 && antiTripleAnim.blink <= 0.0001 && !gapFound {
+                gapFound = true
+                antiTripleAnim.triggerAnticipationBlink()
+                // Count closures over the next 0.8s — must be strictly 1 (total 2 with the 4th blink, NEVER 3!)
+                var followUps = 0
+                var subPrev = antiTripleAnim.blink > 0.5
+                for _ in 0..<48 {
+                    antiTripleAnim.step(dt: 1.0 / 60.0)
+                    let subB = antiTripleAnim.blink > 0.5
+                    if subB && !subPrev { followUps += 1 }
+                    subPrev = subB
+                }
+                XCTAssertEqual(followUps, 1, "Anticipation blink during double-blink gap must cancel scheduled follow-up (no triple-blink)")
+                break
+            }
+            prevB = isB
+        }
+        XCTAssertTrue(gapFound, "Test should reach the 4th organic blink inter-blink gap")
     }
 
     func testLivingOrbAgentPresenceParsingPriorityAndZeroHzExpiry() {
@@ -4701,6 +4872,196 @@ final class SuperspaceCoreTests: XCTestCase {
                 XCTAssertTrue(CGImageDestinationFinalize(dest), "Failed to write Metal showcase PNG to \(outPath)")
             } else {
                 XCTFail("Failed to construct CGImage from Metal framebuffer")
+            }
+        }
+
+        // Optional real GPU 60fps motion reel capture (Dark Obsidian + Light Opal side-by-side driven by LivingOrbAnimator)
+        if let motionDir = ProcessInfo.processInfo.environment["SUPERSPACE_RENDER_ORB_MOTION_DIR"], !motionDir.isEmpty {
+            try FileManager.default.createDirectory(atPath: motionDir, withIntermediateDirectories: true)
+            let mW = 760, mH = 400
+            let mScale: Float = 2.0
+            let mDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: mW, height: mH, mipmapped: false
+            )
+            mDesc.usage = [.renderTarget, .shaderRead]
+            mDesc.storageMode = .shared
+            guard let mScene = device.makeTexture(descriptor: mDesc),
+                  let mBlur = device.makeTexture(descriptor: mDesc),
+                  let mOut = device.makeTexture(descriptor: mDesc) else {
+                XCTFail("Failed to allocate motion reel textures")
+                return
+            }
+
+            func encodeMotion(
+                instances: [UIInstanceGPU],
+                textVerts: [TextVertexGPU],
+                into target: MTLTexture,
+                readScene: MTLTexture,
+                readBlur: MTLTexture,
+                clear: Bool,
+                cmdBuf: MTLCommandBuffer
+            ) {
+                let rp = MTLRenderPassDescriptor()
+                rp.colorAttachments[0].texture = target
+                rp.colorAttachments[0].loadAction = clear ? .clear : .load
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.025, 0.027, 0.036, 1.0)
+                rp.colorAttachments[0].storeAction = .store
+                guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else {
+                    XCTFail("Failed to allocate Metal render encoder for motion reel frame")
+                    return
+                }
+                var resPx = SIMD2<Float>(Float(mW), Float(mH))
+                if !instances.isEmpty {
+                    guard let ibuf = device.makeBuffer(
+                        bytes: instances,
+                        length: MemoryLayout<UIInstanceGPU>.stride * instances.count,
+                        options: .storageModeShared
+                    ) else {
+                        XCTFail("Failed to allocate Metal UI instance buffer for motion reel")
+                        enc.endEncoding()
+                        return
+                    }
+                    enc.setRenderPipelineState(uiPipe)
+                    enc.setVertexBuffer(ibuf, offset: 0, index: 0)
+                    enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                    enc.setFragmentTexture(readBlur, index: 0)
+                    enc.setFragmentTexture(readScene, index: 1)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
+                }
+                if !textVerts.isEmpty {
+                    guard let tbuf = device.makeBuffer(
+                        bytes: textVerts,
+                        length: MemoryLayout<TextVertexGPU>.stride * textVerts.count,
+                        options: .storageModeShared
+                    ) else {
+                        XCTFail("Failed to allocate Metal text vertex buffer for motion reel")
+                        enc.endEncoding()
+                        return
+                    }
+                    enc.setRenderPipelineState(textPipe)
+                    enc.setVertexBuffer(tbuf, offset: 0, index: 0)
+                    enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                    enc.setFragmentTexture(atlas.texture, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
+                }
+                enc.endEncoding()
+            }
+
+            let anim = LivingOrbAnimator(initialProjection: .eyes)
+            var tapSpring = Spring1D.apple(response: 0.26, dampingFraction: 0.58, initial: 0.0)
+            let dt: Double = 1.0 / 60.0
+            let totalFrames = 270 // 4.5s at 60fps
+            let mBpr = mW * 4
+            var mPixels = [UInt8](repeating: 0, count: mBpr * mH)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let bi = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue))
+
+            for f in 0..<totalFrames {
+                // Choreographed live Pixar feel sequence driven by real springs
+                switch f {
+                case 12:
+                    anim.applyHoverPerk(normX: 0.35)
+                    anim.setLookTarget(x: 0.28, y: 0.10)
+                case 36:
+                    anim.applyCuriousHeadCock(direction: 1.0)
+                    anim.setLookTarget(x: -0.22, y: 0.08)
+                case 56:
+                    anim.triggerAnticipationBlink()
+                case 75:
+                    anim.triggerAnticipationBlink() // double-blink feel
+                case 96:
+                    tapSpring.velocity = -4.2
+                    tapSpring.animate(to: 0.0)
+                    anim.applyPokeImpulse(normX: 0.75, normY: 0.25, intensity: 1.0)
+                    anim.playChoreography([LivingOrbBeat(projection: .eyes, emote: .wink, duration: 0.72, lookX: -0.14, lookY: 0.10)], suppressExpressionImpulse: true)
+                case 138:
+                    tapSpring.velocity = -4.8
+                    tapSpring.animate(to: 0.0)
+                    anim.applyPokeImpulse(normX: -0.65, normY: -0.35, intensity: 1.22)
+                    anim.playChoreography([LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 0.65, lookX: 0.0, lookY: 0.16)], suppressExpressionImpulse: true)
+                case 176:
+                    anim.playChoreography([LivingOrbBeat(projection: .eyes, emote: .amazed, duration: 0.58, lookX: 0.0, lookY: 0.16)])
+                case 210:
+                    anim.playChoreography([LivingOrbBeat(projection: .eyes, emote: .love, duration: 0.65, lookX: 0.0, lookY: 0.12)])
+                case 246:
+                    anim.setLookTarget(x: 0.0, y: 0.0)
+                    anim.playChoreography([LivingOrbBeat(projection: .eyes, emote: .happy, duration: 0.50, lookX: 0.0, lookY: 0.08)])
+                default:
+                    break
+                }
+
+                anim.step(dt: dt, audioLevel: 0.0)
+                tapSpring.step(dt: dt)
+                let scaleFactor = Float(max(0.86, min(1.12, 1.0 + tapSpring.position * 0.14)))
+                let orbSz: Float = 132.0 * scaleFactor
+                let orbY: Float = (Float(mH) / mScale - orbSz) * 0.5
+                let leftOrbX: Float = (Float(mW) / mScale * 0.25) - orbSz * 0.5
+                let rightOrbX: Float = (Float(mW) / mScale * 0.75) - orbSz * 0.5
+
+                let mBg = RenderContext(atlas: atlas, selection: selection)
+                mBg.beginFrame(scale: mScale, light: 0.0)
+                mBg.activeLayer = .base
+                mBg.addSolidRect(x: 0, y: 0, w: Float(mW) / mScale * 0.5, h: Float(mH) / mScale, radius: 0, fill: SIMD4<Float>(0.025, 0.027, 0.036, 1.0))
+                mBg.addSolidRect(x: Float(mW) / mScale * 0.5, y: 0, w: Float(mW) / mScale * 0.5, h: Float(mH) / mScale, radius: 0, fill: SIMD4<Float>(0.96, 0.964, 0.974, 1.0))
+                mBg.drawLine("Dark Obsidian", x: 18, y: 16, role: .medium, sizePt: 10.5, color: SIMD4<Float>(0.72, 0.76, 0.84, 0.75), opacity: 1.0)
+                mBg.drawLine("Light Opal", x: Float(mW) / mScale * 0.5 + 18, y: 16, role: .medium, sizePt: 10.5, color: SIMD4<Float>(0.18, 0.22, 0.30, 0.72), opacity: 1.0)
+
+                let mOrb = RenderContext(atlas: atlas, selection: selection)
+                let params = anim.params(audioLevel: 0.0)
+                let frameTime = Float(Double(f) * dt)
+                mOrb.beginFrame(scale: mScale, light: 0.0)
+                mOrb.activeLayer = .base
+                mOrb.addLivingOrb(x: leftOrbX, y: orbY, size: orbSz, time: frameTime, params: params)
+                mOrb.light = 1.0
+                mOrb.addLivingOrb(x: rightOrbX, y: orbY, size: orbSz, time: frameTime, params: params)
+
+                guard let mCmd = queue.makeCommandBuffer() else {
+                    XCTFail("Failed to allocate Metal command buffer for motion reel frame \(f)")
+                    return
+                }
+                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], into: mScene, readScene: mOut, readBlur: mOut, clear: true, cmdBuf: mCmd)
+                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], into: mBlur, readScene: mOut, readBlur: mOut, clear: true, cmdBuf: mCmd)
+                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], into: mOut, readScene: mScene, readBlur: mBlur, clear: true, cmdBuf: mCmd)
+                encodeMotion(instances: mOrb.layerUI[RenderLayer.base.rawValue], textVerts: [], into: mOut, readScene: mScene, readBlur: mBlur, clear: false, cmdBuf: mCmd)
+                mCmd.commit()
+                mCmd.waitUntilCompleted()
+                XCTAssertNil(mCmd.error, "Motion reel Metal command buffer failed on frame \(f): \(String(describing: mCmd.error))")
+
+                mOut.getBytes(&mPixels, bytesPerRow: mBpr, from: MTLRegionMake2D(0, 0, mW, mH), mipmapLevel: 0)
+                // Assert rendered orb contrast in both Dark Obsidian (left) and Light Opal (right) regions per frame
+                func sampleRegionLuma(cxPx: Int, cyPx: Int, halfPx: Int) -> Float {
+                    var sum: Float = 0
+                    var cnt: Float = 0
+                    for py in stride(from: max(0, cyPx - halfPx), through: min(mH - 1, cyPx + halfPx), by: 6) {
+                        for px in stride(from: max(0, cxPx - halfPx), through: min(mW - 1, cxPx + halfPx), by: 6) {
+                            let off = py * mBpr + px * 4
+                            let b = Float(mPixels[off]) / 255.0
+                            let g = Float(mPixels[off + 1]) / 255.0
+                            let r = Float(mPixels[off + 2]) / 255.0
+                            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                            cnt += 1
+                        }
+                    }
+                    return sum / max(cnt, 1)
+                }
+                let darkOrbLuma = sampleRegionLuma(cxPx: mW / 4, cyPx: mH / 2, halfPx: 90)
+                let lightOrbLuma = sampleRegionLuma(cxPx: (mW * 3) / 4, cyPx: mH / 2, halfPx: 90)
+                XCTAssertGreaterThan(darkOrbLuma, 0.032, "Dark Obsidian orb missing on motion reel frame \(f)")
+                XCTAssertLessThan(lightOrbLuma, 0.955, "Light Opal orb missing on motion reel frame \(f)")
+                let frameURL = URL(fileURLWithPath: motionDir).appendingPathComponent(String(format: "frame_%03d.png", f))
+                guard let prov = CGDataProvider(data: Data(mPixels) as CFData),
+                      let img = CGImage(
+                        width: mW, height: mH,
+                        bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: mBpr,
+                        space: cs, bitmapInfo: bi,
+                        provider: prov, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+                      ),
+                      let dst = CGImageDestinationCreateWithURL(frameURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+                    XCTFail("Failed to construct CGImage/destination for motion reel frame \(f)")
+                    return
+                }
+                CGImageDestinationAddImage(dst, img, nil)
+                XCTAssertTrue(CGImageDestinationFinalize(dst), "Failed to finalize motion reel PNG frame \(f)")
             }
         }
     }

@@ -901,8 +901,11 @@ public final class LivingOrbAnimator {
     private var targetLookY: Float = 0
     public private(set) var blink: Float = 0
     private var blinkTimer: Float = 0
+    private var blinkDuration: Float = 0.19
     private var nextBlinkIn: Float = 3.2
     private var blinkOpeningBounceFired: Bool = false
+    private var blinkCycleCount: Int = 0
+    private var pendingDoubleBlinkDelay: Float = 0
 
     // Area-preserving playful eye squash-and-stretch spring (1.0 = neutral, <1 = squish, >1 = pop stretch)
     public private(set) var eyeSquash: Float = 1.0
@@ -1107,8 +1110,13 @@ public final class LivingOrbAnimator {
     }
 
     public func triggerAnticipationBlink() {
+        // Consumes any pending inter-blink follow-up and defers the next organic cycle so
+        // an anticipation blink immediately before or during a double-blink never produces a triple-blink.
+        pendingDoubleBlinkDelay = 0
+        nextBlinkIn = max(nextBlinkIn, 2.2)
         if blinkTimer <= 0.001 {
-            blinkTimer = 0.19
+            blinkDuration = 0.19
+            blinkTimer = blinkDuration
             blinkOpeningBounceFired = false
         }
     }
@@ -1116,14 +1124,29 @@ public final class LivingOrbAnimator {
     /// Applies a directional 3D physical poke impulse to the sphere's head/roll springs
     /// (`normX`/`normY` in `[-1, 1]` relative to orb center, `+Y` up) plus playful squash-and-stretch
     /// so tapping any edge nudges the liquid crystal cleanly away before rebounding to 0Hz settle.
-    public func applyPokeImpulse(normX: Float, normY: Float) {
+    public func applyPokeImpulse(normX: Float, normY: Float, intensity: Float = 1.0) {
         let nx = max(-1.0, min(1.0, normX))
         let ny = max(-1.0, min(1.0, normY))
-        yawVel = max(-4.5, min(4.5, yawVel - nx * 2.4))
-        pitchVel = max(-3.5, min(3.5, pitchVel - ny * 2.1))
-        rollVel = max(-3.5, min(3.5, rollVel + nx * 1.6))
-        squashVel = max(-5.0, min(5.0, squashVel - 2.8))
+        let mult = max(0.5, min(1.5, intensity))
+        yawVel = max(-4.5, min(4.5, yawVel - nx * 2.4 * mult))
+        pitchVel = max(-3.5, min(3.5, pitchVel - ny * 2.1 * mult))
+        rollVel = max(-3.5, min(3.5, rollVel + nx * 1.6 * mult))
+        squashVel = max(-5.0, min(5.0, squashVel - 2.8 * mult))
         triggerAnticipationBlink()
+    }
+
+    /// Subtle Pixar hover anticipation perk when the cursor glides onto the idle Eyes orb.
+    public func applyHoverPerk(normX: Float) {
+        let nx = max(-1.0, min(1.0, normX))
+        squashVel = max(-5.0, min(5.0, squashVel + 0.85))
+        rollVel = max(-3.5, min(3.5, rollVel - nx * 0.55))
+    }
+
+    /// Whisper-subtle curious head-cock & tiny perk (e.g. when the user types `?` while composing).
+    public func applyCuriousHeadCock(direction: Float = 1.0) {
+        let dir: Float = direction >= 0 ? 1.0 : -1.0
+        rollVel = max(-3.5, min(3.5, rollVel + dir * 0.72))
+        squashVel = max(-5.0, min(5.0, squashVel + 0.55))
     }
 
     /// True when all choreography beats, SDF morphs, emote blends, head springs, squash spring, and blink impulses
@@ -1132,7 +1155,7 @@ public final class LivingOrbAnimator {
         if hasActiveChoreography { return false }
         if projA != projB && morph < 0.999 { return false }
         if emoteA != emoteB && emoteMorph < 0.999 { return false }
-        if blinkTimer > 0.001 || blink > 0.004 { return false }
+        if blinkTimer > 0.001 || blink > 0.004 || pendingDoubleBlinkDelay > 0.001 { return false }
         if abs(eyeSquash - 1.0) > 0.005 || abs(squashVel) > 0.01 { return false }
         let velMag = abs(yawVel) + abs(pitchVel) + abs(rollVel) + abs(gazeVelX) + abs(gazeVelY)
         if velMag > 0.01 { return false }
@@ -1203,11 +1226,11 @@ public final class LivingOrbAnimator {
         stepSpring(pos: &eyeSquash, vel: &squashVel, target: 1.0, k: 215.0, d: 14.5, dt: dt)
         eyeSquash = max(0.70, min(1.30, eyeSquash))
 
-        // 4. Organic biological dual-lid blink cycle (active while Eyes projection is visible)
+        // 4. Organic biological dual-lid blink cycle with occasional Pixar double-blink (active while Eyes visible)
         if projB == .eyes || projA == .eyes {
             if blinkTimer > 0 {
                 blinkTimer = max(0, blinkTimer - dt)
-                let u = 1.0 - (blinkTimer / 0.19)
+                let u = 1.0 - (blinkTimer / max(0.05, blinkDuration))
                 if u < 0.38 {
                     let s = u / 0.38
                     blink = s * s * (3.0 - 2.0 * s)
@@ -1219,18 +1242,37 @@ public final class LivingOrbAnimator {
                     let s = (u - 0.38) / 0.62
                     blink = 1.0 - s * s * (3.0 - 2.0 * s)
                 }
+                if blinkTimer <= 0 {
+                    blink = 0
+                    blinkOpeningBounceFired = false
+                }
+            } else if pendingDoubleBlinkDelay > 0 {
+                blink = 0
+                pendingDoubleBlinkDelay = max(0, pendingDoubleBlinkDelay - dt)
+                if pendingDoubleBlinkDelay <= 0 {
+                    blinkDuration = 0.15
+                    blinkTimer = blinkDuration
+                    blinkOpeningBounceFired = false
+                }
             } else {
                 blink = 0
                 blinkOpeningBounceFired = false
                 nextBlinkIn -= dt
                 if nextBlinkIn <= 0 {
-                    blinkTimer = 0.19
+                    blinkCycleCount &+= 1
+                    blinkDuration = 0.19
+                    blinkTimer = blinkDuration
+                    blinkOpeningBounceFired = false
+                    if blinkCycleCount % 4 == 0 {
+                        pendingDoubleBlinkDelay = 0.11
+                    }
                     nextBlinkIn = 3.4 + 1.8 * sin(Float(audioLevel * 5.0 + headYaw * 7.0)).magnitude
                 }
             }
         } else {
             blink = 0
             blinkTimer = 0
+            pendingDoubleBlinkDelay = 0
             blinkOpeningBounceFired = false
         }
     }

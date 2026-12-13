@@ -186,17 +186,24 @@
   padding: 4px;
   border-radius: 999px;
   cursor: pointer;
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 280ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@media (hover: hover) {
+  .empty-companion-btn:hover {
+    transform: scale(1.045);
+  }
 }
 
 .empty-companion-btn:active {
-  transform: scale(0.92);
+  transform: scale(0.89);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .empty-companion-btn {
     transition: none;
   }
+  .empty-companion-btn:hover,
   .empty-companion-btn:active {
     transform: none;
   }

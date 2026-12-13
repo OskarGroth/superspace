@@ -2465,11 +2465,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if state.composerFocused != lastAXComposerFocused {
             lastAXComposerFocused = state.composerFocused
             NSAccessibility.post(element: self, notification: .focusedUIElementChanged)
+            state.noteComposerFocusChanged(focused: state.composerFocused)
         }
         let curComposerText = state.composerEditor.text
         if curComposerText != lastAXComposerText {
+            let prevComposerText = lastAXComposerText
             lastAXComposerText = curComposerText
             accessibilityBridge.postComposerValueChanged()
+            state.noteComposerTyping(
+                text: curComposerText,
+                caretUTF16: state.composerEditor.selectedNSRange.location,
+                previousText: prevComposerText
+            )
         }
         let curComposerSel = state.composerEditor.selectedNSRange
         if curComposerSel != lastAXComposerSelection {

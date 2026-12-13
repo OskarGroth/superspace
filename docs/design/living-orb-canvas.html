@@ -1697,9 +1697,16 @@ void main() {
   let blinkTimer = 2.5;
   let blinkElapsed = -1.0;
   let blinkDuration = 0.19;
+  let blinkCycleCount = 0;
+  let pendingDoubleBlinkDelay = 0;
   function triggerBlink(quick = false) {
-    blinkElapsed = 0.0;
-    blinkDuration = quick ? 0.14 : 0.19;
+    // Cancel any queued double-blink follow-up and defer the next organic cycle to prevent triple-blinks.
+    pendingDoubleBlinkDelay = 0;
+    blinkTimer = Math.max(blinkTimer, 2.2);
+    if (blinkElapsed < 0) {
+      blinkElapsed = 0.0;
+      blinkDuration = quick ? 0.14 : 0.19;
+    }
   }
 
   // Autonomous idle curiosity gaze targets (so he glances around naturally when cursor isn't hovering!)
@@ -1797,23 +1804,62 @@ void main() {
     pointerHovering = false;
     tilt.tx = 0; tilt.ty = 0;
   });
+  let pokeComboCount = 0;
+  let lastPokeWallMs = -10000;
+  let pokeEscalationCooldownUntilMs = -10000;
+  let pokeEscalationToggle = false;
+
+  heroEl.addEventListener("pointerenter", e => {
+    if (targetProj === 7) {
+      const r = heroEl.getBoundingClientRect();
+      const nx = Math.max(-1, Math.min(1, ((e.clientX - r.left)/r.width)*2 - 1));
+      squashVel += 0.95;
+      headPose.vr -= nx * 0.55;
+    }
+  });
   heroEl.addEventListener("pointerdown", e => {
     const r = heroEl.getBoundingClientRect();
     const nx = Math.max(-1, Math.min(1, ((e.clientX - r.left)/r.width)*2 - 1));
     const ny = Math.max(-1, Math.min(1, -(((e.clientY - r.top)/r.height)*2 - 1)));
+    let mult = 1.0;
+    if (targetProj === 7) {
+      // Rapid multi-poke combo escalation measured in real wall-clock ms (immune to background dt clamps)
+      const nowMs = performance.now();
+      if (nowMs - lastPokeWallMs <= 1800) {
+        pokeComboCount += 1;
+      } else {
+        pokeComboCount = 1;
+      }
+      lastPokeWallMs = nowMs;
+      mult = pokeComboCount >= 3 ? 1.24 : 1.0;
+    } else {
+      pokeComboCount = 0;
+    }
     // Directional 3D liquid-glass poke recoil applied directly to head springs (works for both mouse and touch taps)
-    headPose.vy -= nx * 3.0;
-    headPose.vp -= ny * 2.4;
-    headPose.vr += nx * 1.8;
-    heroScaleVel -= 0.42;
+    headPose.vy -= nx * 3.0 * mult;
+    headPose.vp -= ny * 2.4 * mult;
+    headPose.vr += nx * 1.8 * mult;
+    heroScaleVel -= 0.42 * mult;
     if (targetProj === 7) {
       triggerBlink(false);
-      squashVel -= 3.2;
+      squashVel -= 3.2 * mult;
+      const nowMs = performance.now();
+      if (pokeComboCount >= 4 && nowMs >= pokeEscalationCooldownUntilMs) {
+        pokeComboCount = 0;
+        pokeEscalationCooldownUntilMs = nowMs + 3500;
+        switchEmote(pokeEscalationToggle ? 7 : 8);
+        pokeEscalationToggle = !pokeEscalationToggle;
+      } else if (pokeComboCount === 3) {
+        switchEmote(10);
+      }
     }
     for (let b = 0; b < 4; b++) audioVel[b] += 2.2;
   });
 
   function switchProjection(nextIdx) {
+    if (nextIdx !== 7) {
+      pokeComboCount = 0;
+    }
     if (nextIdx === targetProj) {
       if (targetProj === 7) triggerBlink();
       heroScaleVel += 0.45;
@@ -2160,7 +2206,7 @@ void main() {
       }
     }
 
-    // Staggered organic left/right blinking + tiny squash recoil on reopen!
+    // Staggered organic left/right blinking + occasional natural 1-in-4 double-blink + squash recoil on reopen!
     if (blinkElapsed >= 0) {
       blinkElapsed += dt;
       const pL = Math.max(0, Math.min(1, blinkElapsed / blinkDuration));
@@ -2172,11 +2218,21 @@ void main() {
         blinkL = 0.0; blinkR = 0.0;
         squashVel += 1.45; // Subtle joyful eye-open bounce
       }
+    } else if (pendingDoubleBlinkDelay > 0) {
+      blinkL = 0.0; blinkR = 0.0;
+      pendingDoubleBlinkDelay = Math.max(0, pendingDoubleBlinkDelay - dt);
+      if (pendingDoubleBlinkDelay <= 0) {
+        triggerBlink(true);
+      }
     } else {
       blinkL = 0.0; blinkR = 0.0;
       blinkTimer -= dt;
       if (blinkTimer <= 0) {
+        blinkCycleCount += 1;
         triggerBlink(false);
+        if (blinkCycleCount % 4 === 0) {
+          pendingDoubleBlinkDelay = 0.11;
+        }
         blinkTimer = 2.6 + Math.random() * 2.8;
       }
     }
