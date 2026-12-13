@@ -112,6 +112,8 @@ describe('Living Glass Companion set_presence MCP tool', () => {
     expect(SUPERSPACE_TOOLS).toContain('set_presence');
     expect(PRESENCE_PROJECTIONS as readonly string[]).not.toContain('needs_you');
     expect(PRESENCE_PROJECTIONS).toContain('eureka');
+    expect(PRESENCE_EMOTES).toContain('thinking');
+    expect(PRESENCE_EMOTES as readonly string[]).not.toContain('focused');
     expect(PRESENCE_EMOTES).toContain('amazed');
     expect(PRESENCE_EMOTES).toContain('love');
     expect(PRESENCE_EMOTES).toContain('proud');
@@ -281,11 +283,21 @@ describe('Living Glass Companion set_presence MCP tool', () => {
       emote: 'curious',
     });
 
+    // Normalizes legacy SSE `emote: "focused"` payloads cleanly to `thinking` on web/mobile
+    expect(applyPresenceEvent({ sessionId: 's-legacy-focused', projection: 'eyes', emote: 'focused', durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession['s-legacy-focused'], now })).toEqual({
+      projection: 'eyes',
+      emote: 'thinking',
+    });
+
     // Host waiting strictly preempts agent presence
     expect(resolveWebCompanionState({ isWaiting: true, isWorking: true, presence: active, now: now + 100 }).projection).toBe('needs_you');
     expect(resolveWebCompanionState({ isWaiting: false, isWorking: true, presence: active, now: now + 100 }).projection).toBe('progress');
-    // Expired presence falls back cleanly to working / empty-stage eyes / calm
-    expect(resolveWebCompanionState({ isWaiting: false, isWorking: true, presence: active, now: now + 20_000 }).projection).toBe('thinking');
+    // Expired presence falls back cleanly to working Companion Eyes (`thinking` face) / empty-stage eyes / calm
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: true, presence: active, now: now + 20_000 })).toEqual({
+      projection: 'eyes',
+      emote: 'thinking',
+    });
     expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, isEmptyThread: true, presence: active, now: now + 20_000 }).projection).toBe('eyes');
     expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, isEmptyThread: false, presence: active, now: now + 20_000 }).projection).toBe('calm');
 

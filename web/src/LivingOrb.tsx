@@ -186,10 +186,12 @@ function drawLivingOrbFrame(
       let ey = cy - r * 0.02;
       if (emote === 'skeptical' && side === 1) ey += r * 0.04;
       if (emote === 'confused' && side === -1) ey -= r * 0.03;
+      if (emote === 'thinking') ey += side === -1 ? -r * 0.02 : r * 0.014;
       ctx.save();
       ctx.translate(ex, ey);
       if (emote === 'skeptical') ctx.rotate(side === 1 ? -0.14 : 0.08);
       if (emote === 'confused') ctx.rotate(side === -1 ? -0.10 : 0.12);
+      if (emote === 'thinking') ctx.rotate(side === -1 ? -0.05 : 0.06);
       if (emote === 'proud') ctx.rotate(-side * 0.06);
       const isLove = emote === 'love';
       const isAmazed = emote === 'amazed';
@@ -353,8 +355,10 @@ function drawLivingOrbFrame(
         let wScale = 1.06;
         let hScale = 1.0;
         if (emote === 'sleepy') hScale = 0.38;
-        else if (emote === 'focused') hScale = 0.68;
-        else if (emote === 'skeptical') hScale = side === 1 ? 0.56 : 1.04;
+        else if (emote === 'thinking') {
+          wScale = side === -1 ? 1.12 : 0.98;
+          hScale = side === -1 ? 1.04 : 0.78;
+        } else if (emote === 'skeptical') hScale = side === 1 ? 0.56 : 1.04;
         else if (emote === 'confused') {
           wScale = side === -1 ? 1.18 : 0.76;
           hScale = side === -1 ? 1.10 : 0.74;
@@ -380,19 +384,21 @@ function drawLivingOrbFrame(
         ctx.beginPath();
         ctx.roundRect(-ww * 0.5, -hh * 0.5, ww, hh, rad);
         ctx.fill();
-        // Twin studio catchlights for genuine Pixar cabochon lens life (enlarged on Surprised)
+        // Twin studio catchlights for genuine Pixar cabochon lens life (enlarged on Surprised; upward-right ponder shift on Thinking)
         if (hh >= 6) {
           ctx.shadowBlur = 0;
           const c1Mult = isSurprised ? 1.28 : 1.0;
           const c2Mult = isSurprised ? 1.32 : 1.0;
+          const thinkShiftX = emote === 'thinking' ? ww * 0.14 : 0;
+          const thinkShiftY = emote === 'thinking' ? -hh * 0.10 : 0;
           ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.94)' : 'rgba(255, 255, 255, 0.96)';
           ctx.beginPath();
-          ctx.arc(-ww * 0.20, -hh * 0.22, Math.max(1.1, ww * 0.17 * c1Mult), 0, Math.PI * 2);
+          ctx.arc(-ww * 0.20 + thinkShiftX, -hh * 0.22 + thinkShiftY, Math.max(1.1, ww * 0.17 * c1Mult), 0, Math.PI * 2);
           ctx.fill();
           if (isHero && hh >= 7) {
             ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.76)';
             ctx.beginPath();
-            ctx.arc(ww * 0.18, hh * 0.20, Math.max(0.85, ww * 0.095 * c2Mult), 0, Math.PI * 2);
+            ctx.arc(ww * 0.18 + thinkShiftX * 0.6, hh * 0.20 + thinkShiftY * 0.6, Math.max(0.85, ww * 0.095 * c2Mult), 0, Math.PI * 2);
             ctx.fill();
           }
         }
@@ -477,56 +483,43 @@ function drawLivingOrbFrame(
     ctx.arc(cx + ox, cy + oy, coreR, 0, Math.PI * 2);
     ctx.fill();
   } else if (proj === 'eureka') {
-    // Glowing 3D Liquid-Glass Lightbulb (`Eureka`)
-    const pulse = 0.5 + 0.5 * Math.sin(t * 3.8);
-    const by = cy - r * 0.14;
-    const br = r * 0.31;
+    // Clean Sculpted 3D Liquid-Glass Lightbulb (`Eureka` — iconic bulb + glowing filament + soft warm aura, zero busy rays)
+    const pulse = 0.5 + 0.5 * Math.sin(t * 3.4);
+    const by = cy - r * 0.16;
+    const br = r * 0.36;
 
-    // Warm sunlit-gold interior bulb bloom
-    const glow = ctx.createRadialGradient(cx, by, br * 0.08, cx, by, r * 0.72);
+    // Smooth sunlit-gold radiant aura glowing gently from inside the bulb
+    const glow = ctx.createRadialGradient(cx, by, br * 0.08, cx, by, r * 0.80);
     if (light) {
-      glow.addColorStop(0, `rgba(255, 214, 72, ${(0.76 + 0.12 * pulse).toFixed(3)})`);
-      glow.addColorStop(0.5, 'rgba(245, 168, 36, 0.28)');
+      glow.addColorStop(0, `rgba(255, 214, 72, ${(0.72 + 0.10 * pulse).toFixed(3)})`);
+      glow.addColorStop(0.55, 'rgba(245, 168, 36, 0.22)');
       glow.addColorStop(1, 'rgba(245, 168, 36, 0)');
     } else {
-      glow.addColorStop(0, `rgba(255, 240, 178, ${(0.90 + 0.08 * pulse).toFixed(3)})`);
-      glow.addColorStop(0.45, 'rgba(255, 192, 56, 0.48)');
+      glow.addColorStop(0, `rgba(255, 240, 178, ${(0.88 + 0.08 * pulse).toFixed(3)})`);
+      glow.addColorStop(0.48, 'rgba(255, 192, 56, 0.42)');
       glow.addColorStop(1, 'rgba(255, 168, 24, 0)');
     }
     ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.arc(cx, by, r * 0.72, 0, Math.PI * 2);
+    ctx.arc(cx, by, r * 0.80, 0, Math.PI * 2);
     ctx.fill();
 
-    // 7 radiant rays fanning cleanly around the upper bulb
+    // Clean teardrop glass bulb outline
     ctx.save();
-    ctx.strokeStyle = light ? '#e08e12' : '#ffd86b';
-    ctx.lineWidth = Math.max(1.1, r * 0.055);
     ctx.lineCap = 'round';
-    const rayAngles = [-Math.PI * 0.5, -Math.PI * 0.26, -Math.PI * 0.74, -Math.PI * 0.04, -Math.PI * 0.96, Math.PI * 0.18, Math.PI * 0.82];
-    for (let i = 0; i < rayAngles.length; i++) {
-      const ang = rayAngles[i]!;
-      const len = r * (0.14 + 0.025 * (i % 2 === 0 ? pulse : 1 - pulse));
-      const r0 = br + r * 0.11;
-      ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(ang) * r0, by + Math.sin(ang) * r0);
-      ctx.lineTo(cx + Math.cos(ang) * (r0 + len), by + Math.sin(ang) * (r0 + len));
-      ctx.stroke();
-    }
-
-    // Teardrop glass bulb outline
+    ctx.lineJoin = 'round';
     ctx.strokeStyle = light ? '#cf7e0c' : '#fff6d6';
-    ctx.lineWidth = Math.max(1.3, r * 0.068);
+    ctx.lineWidth = Math.max(1.4, r * 0.072);
     ctx.beginPath();
     ctx.arc(cx, by, br, Math.PI * 0.76, Math.PI * 0.24, false);
-    ctx.quadraticCurveTo(cx + br * 0.56, by + br * 1.15, cx + br * 0.44, by + br * 1.52);
-    ctx.lineTo(cx - br * 0.44, by + br * 1.52);
-    ctx.quadraticCurveTo(cx - br * 0.56, by + br * 1.15, cx - Math.cos(Math.PI * 0.24) * br, by + Math.sin(Math.PI * 0.24) * br);
+    ctx.quadraticCurveTo(cx + br * 0.56, by + br * 1.16, cx + br * 0.44, by + br * 1.54);
+    ctx.lineTo(cx - br * 0.44, by + br * 1.54);
+    ctx.quadraticCurveTo(cx - br * 0.56, by + br * 1.16, cx - Math.cos(Math.PI * 0.24) * br, by + Math.sin(Math.PI * 0.24) * br);
     ctx.stroke();
 
     // Glowing V-stem & M-coil filament inside the bulb
     ctx.strokeStyle = light ? '#ffffff' : '#fffdf0';
-    ctx.lineWidth = Math.max(1.0, r * 0.048);
+    ctx.lineWidth = Math.max(1.0, r * 0.050);
     ctx.beginPath();
     ctx.moveTo(cx - br * 0.16, by + br * 1.18);
     ctx.lineTo(cx - br * 0.34, by + br * 0.14);
@@ -537,14 +530,14 @@ function drawLivingOrbFrame(
     ctx.lineTo(cx + br * 0.16, by + br * 1.18);
     ctx.stroke();
 
-    // Sleek screw-base lines beneath the neck
+    // Sleek screw-base lines beneath a clean negative-space gap
     ctx.strokeStyle = light ? '#b86c0a' : '#ffcf66';
-    ctx.lineWidth = Math.max(1.1, r * 0.056);
+    ctx.lineWidth = Math.max(1.2, r * 0.058);
     ctx.beginPath();
-    ctx.moveTo(cx - br * 0.36, by + br * 1.82);
-    ctx.lineTo(cx + br * 0.36, by + br * 1.82);
-    ctx.moveTo(cx - br * 0.24, by + br * 2.08);
-    ctx.lineTo(cx + br * 0.24, by + br * 2.08);
+    ctx.moveTo(cx - br * 0.36, by + br * 1.84);
+    ctx.lineTo(cx + br * 0.36, by + br * 1.84);
+    ctx.moveTo(cx - br * 0.24, by + br * 2.10);
+    ctx.lineTo(cx + br * 0.24, by + br * 2.10);
     ctx.stroke();
     ctx.restore();
   } else if (proj === 'raindrop') {

@@ -4323,7 +4323,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             case "happy": emote = .happy
             case "wink": emote = .wink
             case "skeptical": emote = .skeptical
-            case "focused": emote = .focused
+            case "thinking", "focused": emote = .thinking
             case "amazed": emote = .amazed
             case "sleepy": emote = .sleepy
             case "love": emote = .love

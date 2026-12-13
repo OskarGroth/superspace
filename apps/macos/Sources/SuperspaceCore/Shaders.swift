@@ -1146,13 +1146,23 @@ inline LivingEyeRig livingGetEyeRig(float side, int emote) {
             E.loCurve = 0.08;
         }
     } else if (emote == 4) {
-        // Focused: sharp, heroic determined lenses with confident inward-sloping brows
-        E.rad = float2(0.142, 0.190);
-        E.upLid = 0.068;
-        E.upSlope = side * 0.25;
-        E.upCurve = 0.05;
-        E.loLid = -0.146;
-        E.loCurve = 0.10;
+        // Thinking: contemplative asymmetric Pixar lenses (inspired by Confused, calm & pondering upward into thought)
+        if (side < 0.0) {
+            E.rad = float2(0.146, 0.212);
+            E.offset = float2(0.0, 0.022);
+            E.upLid = 0.22;
+            E.upCurve = 0.14;
+            E.loLid = -0.20;
+            E.loCurve = 0.12;
+        } else {
+            E.rad = float2(0.132, 0.172);
+            E.offset = float2(0.0, -0.014);
+            E.upLid = 0.092;
+            E.upSlope = -0.04;
+            E.upCurve = 0.10;
+            E.loLid = -0.128;
+            E.loCurve = 0.14;
+        }
     } else if (emote == 5) {
         // Amazed: twin gleaming 4-point liquid-light stars with twinkling micro-sparkles!
         E.rad = float2(0.150, 0.232);
@@ -1771,57 +1781,45 @@ inline LivingField livingEvalField(
         return F;
     }
 
-    // 12: EUREKA LIGHTBULB (Sculpted Glowing 3D Liquid-Glass Edison Bulb + Incandescent Filament + Radiant Rays)
+    // 12: EUREKA LIGHTBULB (Clean Sculpted 3D Liquid-Glass Edison Bulb + Incandescent Filament + Soft Radiant Aura)
     if (proj == 12) {
         float2 q = sp;
         float2 fq = float2(abs(q.x), q.y);
-        float pulse = 0.5 + 0.5 * sin(uTime * 3.8);
-        float pulse2 = 0.5 + 0.5 * sin(uTime * 3.8 + 1.57);
+        float pulse = 0.5 + 0.5 * sin(uTime * 3.4);
 
-        // Classic voluptuous teardrop glass bulb envelope (smooth union of upper dome + tapered neck)
-        float dTop = length(q - float2(0.0, 0.13)) - 0.265;
-        float dNeck = orbSdCapsuleBox(q - float2(0.0, -0.08), float2(0.132, 0.185), 0.085);
-        float dBulb = orbSmin(dTop, dNeck, 0.13);
+        // Generous, crystal-clear classic teardrop glass bulb silhouette (zero cluttering sun-rays!)
+        float dTop = length(q - float2(0.0, 0.15)) - 0.310;
+        float dNeck = orbSdCapsuleBox(q - float2(0.0, -0.10), float2(0.148, 0.215), 0.096);
+        float dBulb = orbSmin(dTop, dNeck, 0.145);
 
-        // Symmetric glowing tungsten filament inside the bulb (V-lead stems + glowing M-coil crown)
-        float dStem = orbSdSegment(fq, float2(0.032, -0.175), float2(0.082, 0.082));
-        float dCoil1 = orbSdSegment(fq, float2(0.082, 0.082), float2(0.038, 0.148));
-        float dCoil2 = orbSdSegment(fq, float2(0.038, 0.148), float2(0.0, 0.098));
+        // Crisp symmetric glowing tungsten filament inside the bulb (V-lead stems + M-coil crown)
+        float dStem  = orbSdSegment(fq, float2(0.036, -0.205), float2(0.094, 0.095));
+        float dCoil1 = orbSdSegment(fq, float2(0.094, 0.095), float2(0.044, 0.172));
+        float dCoil2 = orbSdSegment(fq, float2(0.044, 0.172), float2(0.0, 0.112));
         float dFilament = min(dStem, min(dCoil1, dCoil2));
 
-        // Sleek horizontal glass-base threads + rounded bottom contact tip
-        float dBase1 = orbSdSegment(fq, float2(0.0, -0.340), float2(0.108, -0.340));
-        float dBase2 = orbSdSegment(fq, float2(0.0, -0.408), float2(0.082, -0.408));
-        float dTip   = length(q - float2(0.0, -0.464)) - 0.018;
+        // Sleek horizontal glass-base threads + rounded bottom contact tip with clean negative-space gap
+        float dBase1 = orbSdSegment(fq, float2(0.0, -0.398), float2(0.122, -0.398));
+        float dBase2 = orbSdSegment(fq, float2(0.0, -0.470), float2(0.090, -0.470));
+        float dTip   = length(q - float2(0.0, -0.526)) - 0.020;
         float dBase  = min(dBase1, min(dBase2, dTip));
 
-        // 7 symmetric sunlit-gold light rays fanning cleanly around the upper 240 deg (zero atan seam!)
-        float2 rp = float2(abs(q.x), q.y - 0.13);
-        float rayA = orbSdSegment(rp, float2(0.0, 0.365), float2(0.0, 0.482 + 0.024 * pulse));
-        float2 dir1 = float2(0.66913, 0.74314);  // 42 deg
-        float rayB = orbSdSegment(rp, dir1 * 0.365, dir1 * (0.474 + 0.022 * pulse2));
-        float2 dir2 = float2(0.99452, 0.10453);  // 84 deg
-        float rayC = orbSdSegment(rp, dir2 * 0.365, dir2 * (0.465 + 0.020 * pulse));
-        float2 dir3 = float2(0.84805, -0.52992); // 122 deg
-        float rayD = orbSdSegment(rp, dir3 * 0.365, dir3 * (0.445 + 0.016 * pulse2));
-        float dRays = min(min(rayA, rayB), min(rayC, rayD));
-
-        // Warm incandescent gold-ivory palette (distinct bright sunlit gold, never Needs-you deep orange!)
+        // Warm incandescent sunlit-gold & ivory palette
         F.warm  = float3(1.00, 0.74, 0.18);
-        F.gold  = float3(1.00, 0.91, 0.48);
-        F.spine = float3(1.00, 0.99, 0.93);
+        F.gold  = float3(1.00, 0.92, 0.50);
+        F.spine = float3(1.00, 0.992, 0.94);
         F.cyan  = float3(0.98, 0.84, 0.38);
         F.deep  = float3(0.42, 0.28, 0.06);
 
         F.d1 = dBulb;
-        F.d2 = min(dFilament, min(dRays, dBase));
+        F.d2 = min(dFilament, dBase);
         F.mask1 = facing;
         F.mask2 = facing;
-        F.darkSide = 0.52 * (1.0 - smoothstep(0.28, 0.96, r));
+        F.darkSide = 0.58 * (1.0 - smoothstep(0.28, 0.96, r));
         F.wSpine = 0.022 + 0.014 * small;
-        F.wDisp  = 0.032;
-        F.bright1 = (0.94 + 0.12 * pulse) * facing;
-        F.bright2 = (1.08 + 0.22 * pulse) * facing;
+        F.wDisp  = 0.030;
+        F.bright1 = (0.96 + 0.10 * pulse) * facing;
+        F.bright2 = (1.12 + 0.18 * pulse) * facing;
         F.pearlBowl = 0.86;
         return F;
     }
@@ -1838,10 +1836,10 @@ inline LivingField livingEvalField(
         LivingEyeRig rigL = livingEvalEyeRig(-1.0, emoteA, emoteB, emoteMorph);
         LivingEyeRig rigR = livingEvalEyeRig( 1.0, emoteA, emoteB, emoteMorph);
 
-        float isHappy  = livingEmoteWeight(1, emoteA, emoteB, emoteMorph);
-        float isWink   = livingEmoteWeight(2, emoteA, emoteB, emoteMorph);
-        float isFocus  = livingEmoteWeight(4, emoteA, emoteB, emoteMorph);
-        float isAmazed = livingEmoteWeight(5, emoteA, emoteB, emoteMorph);
+        float isHappy     = livingEmoteWeight(1, emoteA, emoteB, emoteMorph);
+        float isWink      = livingEmoteWeight(2, emoteA, emoteB, emoteMorph);
+        float isThinking  = livingEmoteWeight(4, emoteA, emoteB, emoteMorph);
+        float isAmazed    = livingEmoteWeight(5, emoteA, emoteB, emoteMorph);
         float isSleepy = livingEmoteWeight(6, emoteA, emoteB, emoteMorph);
         float isLove      = livingEmoteWeight(7, emoteA, emoteB, emoteMorph);
         float isDizzy     = livingEmoteWeight(8, emoteA, emoteB, emoteMorph);
@@ -1860,7 +1858,7 @@ inline LivingField livingEvalField(
         F.gold  = mix(F.gold, float3(1.00, 0.72, 0.84), isLove);
         F.spine = float3(0.99, 0.996, 1.00);
         F.cyan  = mix(ep.cyan, mix(ep.cyan, float3(0.74, 0.82, 0.92), 0.45), isSleepy);
-        F.cyan  = mix(F.cyan, mix(float3(0.24, 0.90, 1.00), ep.cyan, customEye), isFocus);
+        F.cyan  = mix(F.cyan, mix(float3(0.54, 0.78, 1.00), ep.cyan, customEye), isThinking * 0.55);
         F.cyan  = mix(F.cyan, mix(float3(0.66, 0.90, 1.00), mix(ep.cyan, float3(0.94, 0.97, 1.00), 0.24), customEye), isSurprised);
         F.cyan  = mix(F.cyan, float3(0.84, 0.88, 0.98), isProud * 0.45 * (1.0 - customEye * 0.65));
         F.cyan  = mix(F.cyan, float3(1.00, 0.54, 0.74), isLove);
@@ -2289,6 +2287,7 @@ fragment float4 uiSurfaceFragment(
 
             float isHappy     = livingEmoteWeight(1, emoteA, emoteB, emoteMorph);
             float isWink      = livingEmoteWeight(2, emoteA, emoteB, emoteMorph);
+            float isThinking  = livingEmoteWeight(4, emoteA, emoteB, emoteMorph);
             float isAmazed    = livingEmoteWeight(5, emoteA, emoteB, emoteMorph);
             float isLove      = livingEmoteWeight(7, emoteA, emoteB, emoteMorph);
             float isDizzy     = livingEmoteWeight(8, emoteA, emoteB, emoteMorph);
@@ -2305,8 +2304,8 @@ fragment float4 uiSurfaceFragment(
             float upperDome = smoothstep(-0.04, 0.18, localEye.y);
             float subBounce = (1.0 - smoothstep(-0.15, -0.01, localEye.y)) * smoothstep(-0.075, -0.010, dEye) * isSolidLens;
 
-            // Twin studio catchlights tracking subtle optical eye gaze parallax (enlarged on Surprised)
-            float2 gazeShift = uEyeGaze * 0.055;
+            // Twin studio catchlights tracking subtle optical eye gaze parallax (upward-right ponder drift on Thinking; enlarged on Surprised)
+            float2 gazeShift = uEyeGaze * 0.055 + float2(0.018, 0.024) * isThinking;
             float2 c1Pos = gazeShift + mix(float2(-0.042, 0.068), float2(-0.056, 0.054), isLove);
             float c1Rad = (0.043 + 0.010 * small) * (1.0 - 0.16 * isLove + 0.26 * isSurprised);
             float catch1 = (1.0 - smoothstep(c1Rad * 0.56, c1Rad, length(localEye - c1Pos))) * isSolidLens;
@@ -2396,17 +2395,18 @@ fragment float4 uiSurfaceFragment(
             prism += F.gold  * orbBell(rq / (0.145 + 0.045 * e)) * 0.45 * sparkW;
         }
 
-        // Warm incandescent tungsten interior glow for Eureka Lightbulb (12)
+        // Warm incandescent tungsten interior glow & soft radiant aura for Eureka Lightbulb (12)
         float eurekaW = ((projA == 12) ? (1.0 - m) : 0.0) + ((projB == 12) ? m : 0.0);
         float eurekaInnerHalo = 0.0;
         if (eurekaW > 0.001) {
-            float2 bulbC = sphUV * 0.78 - float2(0.0, 0.12);
+            float2 bulbC = sphUV * 0.78 - float2(0.0, 0.14);
             float er = length(bulbC);
-            float ePulse = 0.93 + 0.07 * sin(uTime * 3.8);
+            float ePulse = 0.94 + 0.06 * sin(uTime * 3.4);
             float insideBulb = (1.0 - smoothstep(-0.035, 0.055, F.d1)) * facing;
-            prism += float3(1.00, 0.78, 0.22) * (orbBell(er / (0.29 * ePulse)) * 0.85 + insideBulb * 0.42) * eurekaW;
-            prism += float3(1.00, 0.96, 0.80) * orbBell(er / (0.115 * ePulse)) * 0.85 * eurekaW;
-            eurekaInnerHalo = (orbBell(er / (0.25 * ePulse)) * 0.56 + insideBulb * 0.30) * eurekaW;
+            // Soft smooth radiant warm aura around the bulb (no spiky strokes) + incandescent filament core
+            prism += float3(1.00, 0.78, 0.22) * (orbBell(er / (0.46 * ePulse)) * 0.44 + insideBulb * 0.48) * eurekaW;
+            prism += float3(1.00, 0.96, 0.80) * orbBell(er / (0.14 * ePulse)) * 0.88 * eurekaW;
+            eurekaInnerHalo = (orbBell(er / (0.34 * ePulse)) * 0.46 + insideBulb * 0.34) * eurekaW;
         }
 
         // Dark Obsidian additive composition

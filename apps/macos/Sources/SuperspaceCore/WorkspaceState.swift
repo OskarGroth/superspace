@@ -2271,7 +2271,7 @@ public final class WorkspaceState: @unchecked Sendable {
 
     private func resolveWorkingOrbState(promptOverride: String?) -> (projection: LivingOrbProjection, audioLevel: Float) {
         let toolList = liveActiveTools.isEmpty ? activeToolNames : liveActiveTools.map(\.name)
-        let toolSummaries = liveActiveTools.compactMap(\.summary)
+        let toolSummaries = liveActiveTools.isEmpty ? [] : liveActiveTools.map { $0.summary ?? "" }
         let latestPrompt = promptOverride ?? entries.last(where: { $0.kind == "user" })?.text
         let mapped = LivingOrbReflex.workingProjection(
             toolNames: toolList,
@@ -2282,7 +2282,7 @@ public final class WorkspaceState: @unchecked Sendable {
         // Explicitly select `.progressArc` with real fresh checklist progress when working through
         // an in-progress plan and no more specialized visual projection (e.g. orchestrating/exploring/converging) took precedence.
         if let freshProgress = activeFreshChecklistProgress,
-           (mapped == .thinking || mapped == .progressArc) {
+           (mapped == .eyes || mapped == .thinking || mapped == .progressArc) {
             return (.progressArc, freshProgress)
         }
         if mapped == .progressArc {
@@ -2454,7 +2454,7 @@ public final class WorkspaceState: @unchecked Sendable {
         case .love, .amazed, .joyful:          delta = 0.55
         case .happy, .wink, .proud:            delta = 0.35
         case .skeptical, .confused:            delta = -0.40
-        case .focused:                         delta = -0.10
+        case .thinking:                        delta = -0.05
         case .curious, .sleepy, .dizzy, .surprised: delta = 0.0
         }
         if abs(delta) > 0.001 {
@@ -2481,21 +2481,24 @@ public final class WorkspaceState: @unchecked Sendable {
         case .turnError, .userSkeptical:
             recordMoodSignal(forEmote: .skeptical)
         case .userFocused:
-            recordMoodSignal(forEmote: .focused)
+            recordMoodSignal(forEmote: .thinking)
         default:
             break
         }
     }
 
-    /// Single source of truth for idle `.eyes` expression (shared by `stepSprings`, `canSuspendTo0Hz`, and `refreshMenuBarClock`).
-    /// Yields to explicit `agentPresenceEmote`, winds down gently to `.sleepy` after 60s of genuine user inactivity
-    /// on Empty-Stage Hero, holds a warm `.happy` glow briefly after positive breakthroughs, and otherwise settles on `.curious`.
+    /// Single source of truth for non-choreographed `.eyes` expression (shared by `stepSprings`, `canSuspendTo0Hz`, and `refreshMenuBarClock`).
+    /// Yields to explicit `agentPresenceEmote`, shows the contemplative `.thinking` face while working/starting,
+    /// winds down gently to `.sleepy` after 60s of genuine user inactivity on Empty-Stage Hero, holds a warm `.happy`
+    /// glow briefly after positive breakthroughs, and otherwise settles on `.curious`.
     public func desiredIdleEyeEmote(nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> LivingOrbEmote {
         if agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt {
             return agentPresenceEmote ?? .curious
         }
-        let isQuietIdle = (livePhase != "working" && livePhase != "starting"
-            && livePendingCount == 0 && pendingRequests.isEmpty
+        if livePhase == "working" || livePhase == "starting" {
+            return .thinking
+        }
+        let isQuietIdle = (livePendingCount == 0 && pendingRequests.isEmpty
             && !voiceRecording && !isSpeakingReply && !voiceModeActive)
         if isQuietIdle && heroCompanionVisible && (nowUptime - lastUserInputUptime) >= 60.0 {
             return .sleepy

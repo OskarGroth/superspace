@@ -213,7 +213,9 @@ function ImmersiveSessionHud(props: {
   const entries = createMemo(() => convState().entries);
   const pendingCount = createMemo(() => live()?.pending.length ?? 0);
   const hasPending = createMemo(() => pendingCount() > 0 && !props.session.reviewOf);
-  const isWorking = createMemo(() => live()?.phase === 'working' || props.session.status === 'working');
+  const isWorking = createMemo(
+    () => live()?.phase === 'working' || live()?.phase === 'starting' || props.session.status === 'working',
+  );
   const isWaiting = createMemo(() => hasPending() || props.session.status === 'waiting');
 
   const rawTurnSummary = createMemo(() =>

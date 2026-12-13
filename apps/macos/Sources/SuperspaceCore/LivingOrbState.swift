@@ -37,7 +37,7 @@ public enum LivingOrbEmote: Int, CaseIterable, Sendable {
     case happy = 1
     case wink = 2
     case skeptical = 3
-    case focused = 4
+    case thinking = 4
     case amazed = 5
     case sleepy = 6
     case love = 7
@@ -210,7 +210,7 @@ public enum LivingOrbReaction: Equatable, Sendable {
             ]
         case .userFocused:
             return [
-                LivingOrbBeat(projection: .eyes, emote: .focused, duration: 0.70, lookX: 0.0, lookY: -0.12)
+                LivingOrbBeat(projection: .eyes, emote: .thinking, duration: 0.75, lookX: 0.16, lookY: 0.14)
             ]
         case .dizzyShake:
             return [
@@ -224,11 +224,11 @@ public enum LivingOrbReaction: Equatable, Sendable {
                 // Act 1: All 11 Living Glass Cognitive & Ambient Art Modes (each >= 0.76s so 0.72s SDF morph completes 100%)
                 LivingOrbBeat(projection: .calm, emote: .happy, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Calm Horizon"),
                 LivingOrbBeat(projection: .listening, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.04, label: "Mode · Acoustic Wave"),
-                LivingOrbBeat(projection: .thinking, emote: .focused, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Ferrofluid Thinking"),
+                LivingOrbBeat(projection: .thinking, emote: .thinking, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Ferrofluid"),
                 LivingOrbBeat(projection: .exploring, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Nebula Exploring"),
-                LivingOrbBeat(projection: .orchestrating, emote: .focused, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Orbital Orchestrating"),
-                LivingOrbBeat(projection: .converging, emote: .focused, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Caustic Converging"),
-                LivingOrbBeat(projection: .progressArc, emote: .focused, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Progress Horizon", progress: 0.78),
+                LivingOrbBeat(projection: .orchestrating, emote: .thinking, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Orbital Orchestrating"),
+                LivingOrbBeat(projection: .converging, emote: .thinking, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Caustic Converging"),
+                LivingOrbBeat(projection: .progressArc, emote: .thinking, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Progress Horizon", progress: 0.78),
                 LivingOrbBeat(projection: .lunarEclipse, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Lunar Eclipse"),
                 LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Raindrop Ripples"),
                 LivingOrbBeat(projection: .helix, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Resonance Helix"),
@@ -242,7 +242,7 @@ public enum LivingOrbReaction: Equatable, Sendable {
                 LivingOrbBeat(projection: .eyes, emote: .amazed, duration: 0.40, lookX: 0.0, lookY: 0.18, label: "Emote · Amazed"),
                 LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 0.40, lookX: 0.0, lookY: 0.16, label: "Emote · Joyful"),
                 LivingOrbBeat(projection: .eyes, emote: .love, duration: 0.40, lookX: 0.08, lookY: 0.14, label: "Emote · Love"),
-                LivingOrbBeat(projection: .eyes, emote: .focused, duration: 0.40, lookX: 0.0, lookY: -0.10, label: "Emote · Focused"),
+                LivingOrbBeat(projection: .eyes, emote: .thinking, duration: 0.40, lookX: 0.18, lookY: 0.15, label: "Emote · Thinking"),
                 LivingOrbBeat(projection: .eyes, emote: .skeptical, duration: 0.40, lookX: 0.24, lookY: 0.08, label: "Emote · Skeptical"),
                 LivingOrbBeat(projection: .eyes, emote: .confused, duration: 0.40, lookX: -0.22, lookY: 0.10, label: "Emote · Confused"),
                 LivingOrbBeat(projection: .eyes, emote: .dizzy, duration: 0.40, lookX: 0.0, lookY: 0.04, label: "Emote · Dizzy"),
@@ -255,72 +255,103 @@ public enum LivingOrbReaction: Equatable, Sendable {
 /// Zero-latency offline Tier-3 reflex classifiers for immediate user-prompt and tool-telemetry mapping.
 public enum LivingOrbReflex {
     /// Classifies active tool telemetry (names + summaries) and current-turn user prompt intent
-    /// into the most expressive semantic Living Glass projection:
+    /// into the most expressive semantic Living Glass projection — resting naturally on Companion `.eyes`
+    /// (with the contemplative `.thinking` face) during reasoning, coding, and ordinary tool calls,
+    /// and morphing briefly into specialized cognitive modes only for unmistakable multi-agent,
+    /// verification/build, or active search telemetry:
     /// - `.orchestrating` (Orbital Planes): multi-agent / subagent / council / messaging
-    /// - `.converging` (Caustic Converging): tests, builds, lint, typecheck, diffs, reviews, commits
-    /// - `.helix` (Resonance Helix): writing/editing code, creating/patching artifacts, SwiftUI previews, design
-    /// - `.exploring` (Nebula Satin Silk): reading, searching, grep, web research, listing, inspecting
-    /// - `.raindrop` (Raindrop Ripples): shell commands, external MCP tools, client apps, sync/deploy
-    /// - `.thinking` (Ferrofluid Pearl): pure open-ended reasoning
+    /// - `.converging` (Caustic Converging): active tests, builds, lint, typecheck, audits
+    /// - `.exploring` (Nebula Satin Silk): active search, grep, web browsing/fetching
+    /// - `.eyes` (Companion Thinking Face): resting default while thinking, editing, reading, or running shell steps
     public static func workingProjection(
         toolNames: [String],
         toolSummaries: [String] = [],
         userPrompt: String? = nil,
         hasConstellation: Bool
     ) -> LivingOrbProjection {
-        let toolJoined = (toolNames + toolSummaries)
-            .joined(separator: " ")
-            .lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let maxCount = max(toolNames.count, toolSummaries.count)
+        let orchestratingToolNames = ["agent", "task", "spawn_agent", "send_message", "list_sessions", "read_session", "subagent", "swarm", "council"]
+        let shellToolNames = ["bash", "shell", "run_command", "terminal", "command"]
+        let convergingToolNames = ["test", "vitest", "lint", "typecheck", "tsc", "build", "xcodebuild", "verify", "audit", "codesign"]
+        let exploringToolNames = ["search", "grep", "grep_search", "rg", "find", "find_by_name", "glob", "websearch", "webfetch", "web_search", "web_fetch", "fetch", "browse"]
+        let exploringCmdHeads = Set(["rg", "grep", "find", "ag", "fd", "curl"])
+        let convergingCmdHeads = Set(["vitest", "jest", "pytest", "oxlint", "eslint", "tsc", "xcodebuild", "codesign"])
 
-        if !toolJoined.isEmpty {
-            let orchestratingTokens = ["spawn_agent", "send_message", "list_sessions", "read_session", "subagent", "swarm", "council", "agent"]
-            if hasConstellation || matchesAnyToken(toolJoined, tokens: orchestratingTokens) {
+        var hasConverging = false
+        var hasExploring = false
+
+        for i in 0..<maxCount {
+            let name = (i < toolNames.count ? toolNames[i] : "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let summary = (i < toolSummaries.count ? toolSummaries[i] : "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if name.isEmpty && summary.isEmpty { continue }
+
+            // 1. Multi-agent orchestration (strictly on tool identity so `Agent("Audit ...")` always stays `.orchestrating`)
+            if !name.isEmpty && matchesAnyToken(name, tokens: orchestratingToolNames) {
                 return .orchestrating
             }
-            let convergingTokens = ["test", "vitest", "lint", "typecheck", "tsc", "build", "xcodebuild", "verify", "diff", "check", "commit", "review", "audit", "codesign"]
-            if matchesAnyToken(toolJoined, tokens: convergingTokens) {
-                return .converging
+            if !name.isEmpty && matchesAnyToken(name, tokens: convergingToolNames) {
+                hasConverging = true
+                continue
             }
-            let helixTokens = ["edit", "write", "multiedit", "notebookedit", "present_artifact", "patch_artifact", "propose_widget", "mutate_workspace", "swiftui"]
-            if matchesAnyToken(toolJoined, tokens: helixTokens) {
-                return .helix
+            if !name.isEmpty && matchesAnyToken(name, tokens: exploringToolNames) {
+                hasExploring = true
+                continue
             }
-            let exploringTokens = ["search", "grep", "rg", "find", "glob", "read", "list", "web", "fetch", "browse", "inspect", "get_workspace", "status", "log"]
-            if matchesAnyToken(toolJoined, tokens: exploringTokens) {
-                return .exploring
-            }
-            let raindropTokens = ["bash", "shell", "run_command", "mcp__", "external:", "present_client_app", "curl", "rsync", "ssh", "deploy"]
-            if matchesAnyToken(toolJoined, tokens: raindropTokens) {
-                return .raindrop
+
+            // 2. Shell commands (`Bash`, Codex `Command`, etc.): classify strictly from THIS tool's own command heads
+            // so `Edit("test/presence.test.ts") + Bash("git status")` never leaks file paths, and `rg foo test/bar.ts` stays `.exploring`
+            let isShell = name.isEmpty || matchesAnyToken(name, tokens: shellToolNames)
+            if isShell && !summary.isEmpty {
+                let segments = summary
+                    .replacingOccurrences(of: "&&", with: ";")
+                    .replacingOccurrences(of: "||", with: ";")
+                    .replacingOccurrences(of: "|", with: ";")
+                    .split(separator: ";")
+                for seg in segments {
+                    let words = seg.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                    guard !words.isEmpty else { continue }
+                    // Skip leading env assignments (`FOO=1`) and runners (`npx`, `pnpm`, `yarn`, `env`)
+                    var idx = 0
+                    while idx < words.count && (words[idx].contains("=") || words[idx] == "env" || words[idx] == "npx" || words[idx] == "pnpm" || words[idx] == "yarn") {
+                        idx += 1
+                    }
+                    guard idx < words.count else { continue }
+                    let cmd = (words[idx] as NSString).lastPathComponent
+                    let sub1 = (idx + 1 < words.count) ? words[idx + 1] : ""
+                    let sub2 = (idx + 2 < words.count) ? words[idx + 2] : ""
+
+                    if exploringCmdHeads.contains(cmd) {
+                        hasExploring = true
+                    } else if convergingCmdHeads.contains(cmd)
+                        || (cmd == "swift" && (sub1 == "test" || sub1 == "build"))
+                        || (cmd == "cargo" && (sub1 == "test" || sub1 == "build" || sub1 == "check" || sub1 == "clippy"))
+                        || (cmd == "npm" && (sub1 == "test" || (sub1 == "run" && (sub2 == "test" || sub2 == "lint" || sub2 == "typecheck" || sub2 == "build" || sub2 == "check"))))
+                        || (cmd == "go" && (sub1 == "test" || sub1 == "build" || sub1 == "vet")) {
+                        hasConverging = true
+                    }
+                }
             }
         }
 
         if hasConstellation {
             return .orchestrating
         }
+        if hasConverging {
+            return .converging
+        }
+        if hasExploring {
+            return .exploring
+        }
 
-        // Before the first tool call fires (or during pure reasoning), infer immediate intent from the user's task prompt
+        // Before tools fire, rest warmly on Companion Eyes (`.thinking` face), shifting only for explicit multi-agent orchestration
         if let prompt = userPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !prompt.isEmpty {
-            let promptOrchestrate = ["spawn", "subagent", "council", "astra", "orchestrate", "delegate", "team"]
+            let promptOrchestrate = ["spawn", "subagent", "council", "orchestrate", "delegate", "swarm"]
             if matchesAnyToken(prompt, tokens: promptOrchestrate) {
                 return .orchestrating
             }
-            let promptConverge = ["test", "verify", "audit", "review", "lint", "typecheck", "diff", "commit", "merge", "deploy", "ship"]
-            if matchesAnyToken(prompt, tokens: promptConverge) {
-                return .converging
-            }
-            let promptHelix = ["build", "create", "design", "write", "edit", "implement", "refactor", "fix", "make", "swiftui", "artifact", "ui", "shader", "animate"]
-            if matchesAnyToken(prompt, tokens: promptHelix) {
-                return .helix
-            }
-            let promptExplore = ["search", "find", "look up", "research", "explore", "read", "check", "list", "inspect", "browse", "what is", "where is", "how does", "why"]
-            if matchesAnyToken(prompt, tokens: promptExplore) {
-                return .exploring
-            }
         }
 
-        return .thinking
+        return .eyes
     }
 
     private static func matchesAnyToken(_ haystack: String, tokens: [String]) -> Bool {
@@ -479,9 +510,9 @@ public enum LivingOrbSpeechCueParser {
             phrases: ["acoustic wave", "listening mode", "listening state"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "thinking", projection: .thinking, emote: .focused, label: "Mode · Ferrofluid Thinking"),
-            tagKeys: ["thinking", "ferrofluid", "ferrofluid_thinking"],
-            phrases: ["ferrofluid thinking", "ferrofluid", "thinking mode", "thinking state"]
+            cue: LivingOrbSpeechCue(key: "ferrofluid", projection: .thinking, emote: .thinking, label: "Mode · Ferrofluid"),
+            tagKeys: ["ferrofluid", "ferrofluid_thinking"],
+            phrases: ["ferrofluid thinking", "ferrofluid"]
         ),
         CueRule(
             cue: LivingOrbSpeechCue(key: "exploring", projection: .exploring, emote: .curious, label: "Mode · Nebula Exploring"),
@@ -489,17 +520,17 @@ public enum LivingOrbSpeechCueParser {
             phrases: ["nebula exploring", "nebula mode", "nebula", "exploring mode"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "orchestrating", projection: .orchestrating, emote: .focused, label: "Mode · Orbital Orchestrating"),
+            cue: LivingOrbSpeechCue(key: "orchestrating", projection: .orchestrating, emote: .thinking, label: "Mode · Orbital Orchestrating"),
             tagKeys: ["orchestrating", "orbital", "orbital_orchestrating"],
             phrases: ["orbital orchestrating", "orbital mode", "orchestrating mode", "orchestrating"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "converging", projection: .converging, emote: .focused, label: "Mode · Caustic Converging"),
+            cue: LivingOrbSpeechCue(key: "converging", projection: .converging, emote: .thinking, label: "Mode · Caustic Converging"),
             tagKeys: ["converging", "caustic", "caustic_converging"],
             phrases: ["caustic converging", "caustic mode", "converging mode", "caustic", "converging"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .focused, label: "Mode · Progress Horizon", progress: 0.78),
+            cue: LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .thinking, label: "Mode · Progress Horizon", progress: 0.78),
             tagKeys: ["progress", "progress_arc", "progress_horizon"],
             phrases: ["progress horizon", "progress arc", "progress mode", "progress ring"]
         ),
@@ -565,9 +596,9 @@ public enum LivingOrbSpeechCueParser {
             phrases: ["love emote", "love face", "love eyes", "heart eyes", "love"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "focused", projection: .eyes, emote: .focused, label: "Emote · Focused", lookX: 0.0, lookY: -0.10),
-            tagKeys: ["focused"],
-            phrases: ["focused", "locked in"]
+            cue: LivingOrbSpeechCue(key: "thinking_face", projection: .eyes, emote: .thinking, label: "Emote · Thinking", lookX: 0.18, lookY: 0.15),
+            tagKeys: ["thinking", "pondering", "thoughtful", "focused"],
+            phrases: ["thinking face", "thinking emote", "thinking eyes", "pondering", "thoughtful"]
         ),
         CueRule(
             cue: LivingOrbSpeechCue(key: "skeptical", projection: .eyes, emote: .skeptical, label: "Emote · Skeptical", lookX: 0.24, lookY: 0.08),
@@ -781,9 +812,9 @@ public enum LivingOrbSpeechCueParser {
         let singleWordModeExtras: [(String, LivingOrbSpeechCue)] = allowSingleWordModeNouns ? [
             ("calm", LivingOrbSpeechCue(key: "calm", projection: .calm, emote: .curious, label: "Mode · Calm Horizon")),
             ("listening", LivingOrbSpeechCue(key: "listening", projection: .listening, emote: .curious, label: "Mode · Acoustic Wave")),
-            ("thinking", LivingOrbSpeechCue(key: "thinking", projection: .thinking, emote: .focused, label: "Mode · Ferrofluid Thinking")),
+            ("thinking", LivingOrbSpeechCue(key: "thinking_face", projection: .eyes, emote: .thinking, label: "Emote · Thinking", lookX: 0.18, lookY: 0.15)),
             ("exploring", LivingOrbSpeechCue(key: "exploring", projection: .exploring, emote: .curious, label: "Mode · Nebula Exploring")),
-            ("progress", LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .focused, label: "Mode · Progress Horizon", progress: 0.78))
+            ("progress", LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .thinking, label: "Mode · Progress Horizon", progress: 0.78))
         ] : []
 
         func scanPhrase(_ phrase: String, cue: LivingOrbSpeechCue) {
@@ -1450,7 +1481,11 @@ public final class LivingOrbAnimator {
             case .skeptical, .confused:
                 rollVel = max(-3.5, min(3.5, rollVel + 1.05))
                 squashVel = max(-5.0, min(5.0, squashVel + 0.65))
-            case .focused, .sleepy:
+            case .thinking:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 0.65))
+                rollVel = max(-3.5, min(3.5, rollVel + 0.75))
+                squashVel = max(-5.0, min(5.0, squashVel + 0.55))
+            case .sleepy:
                 pitchVel = max(-3.5, min(3.5, pitchVel - 0.85))
                 squashVel = max(-5.0, min(5.0, squashVel - 1.05))
             default:
@@ -1475,6 +1510,7 @@ public final class LivingOrbAnimator {
         guard projB == .eyes else { return 0.0 }
         switch emote {
         case .skeptical: return 0.11
+        case .thinking: return 0.10
         case .confused: return 0.19
         case .wink: return -0.08
         case .proud: return -0.10

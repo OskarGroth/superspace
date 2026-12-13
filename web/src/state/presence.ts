@@ -82,7 +82,9 @@ export function applyPresenceEvent(raw: unknown, now = Date.now()): boolean {
   let emote: PresenceEmote | undefined;
   if (obj.emote !== undefined) {
     if (typeof obj.emote !== 'string') return false;
-    const e = obj.emote.trim().toLowerCase();
+    const rawEmote = obj.emote.trim().toLowerCase();
+    // Preserve backward compatibility with legacy `"focused"` SSE payloads while keeping MCP allowlist strict.
+    const e = rawEmote === 'focused' ? 'thinking' : rawEmote;
     if (!VALID_EMOTES.has(e)) return false;
     emote = e as PresenceEmote;
   }
@@ -198,7 +200,7 @@ export function resolveWebCompanionState(opts: {
     };
   }
   if (opts.isWorking) {
-    return { projection: 'thinking', emote: 'focused' };
+    return { projection: 'eyes', emote: 'thinking' };
   }
   if (opts.isEmptyThread) {
     return { projection: 'eyes', emote: 'curious' };

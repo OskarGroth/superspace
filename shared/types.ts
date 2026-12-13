@@ -54,7 +54,7 @@ export const PRESENCE_EMOTES = [
   'happy',
   'wink',
   'skeptical',
-  'focused',
+  'thinking',
   'amazed',
   'sleepy',
   'love',

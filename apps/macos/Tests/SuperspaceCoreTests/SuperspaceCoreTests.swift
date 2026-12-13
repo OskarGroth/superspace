@@ -4083,7 +4083,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: ["grep_search", "read_file"], hasConstellation: false), .exploring)
         XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: ["swift test"], hasConstellation: false), .converging)
         XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: [], hasConstellation: true), .orchestrating)
-        XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: [], hasConstellation: false), .thinking)
+        XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: [], hasConstellation: false), .eyes)
 
         XCTAssertEqual(LivingOrbReflex.reaction(forUserPrompt: "Thanks so much!"), .userThanks)
         XCTAssertEqual(LivingOrbReflex.reaction(forUserPrompt: "Whoa that looks awesome"), .userAmazed)
@@ -4535,7 +4535,8 @@ final class SuperspaceCoreTests: XCTestCase {
         ws.activeSessionId = "s-stale"
         ws.livePhase = "working"
         XCTAssertNil(ws.activeFreshChecklistProgress)
-        XCTAssertEqual(ws.resolveSkyOrbState().projection, .thinking)
+        XCTAssertEqual(ws.resolveSkyOrbState().projection, .eyes)
+        XCTAssertEqual(ws.desiredIdleEyeEmote(), .thinking)
         XCTAssertEqual(ws.resolveSkyOrbState().audioLevel, 0, accuracy: 0.001)
 
         ws.activeSessionId = "s-fresh"
@@ -4684,7 +4685,7 @@ final class SuperspaceCoreTests: XCTestCase {
         let colStep: Float = 180
         let orbSize: Float = 132
         let projLabels = [
-            "Calm", "Listening", "Thinking", "Exploring", "Orchestrating", "Converging",
+            "Calm", "Listening", "Ferrofluid", "Exploring", "Orchestrating", "Converging",
             "Needs you", "Eyes", "Progress Arc", "Lunar Eclipse", "Raindrop", "Resonance Helix"
         ]
         for (i, label) in projLabels.enumerated() {
@@ -4695,7 +4696,7 @@ final class SuperspaceCoreTests: XCTestCase {
             bgCtx.drawLine(label, x: x + 16, y: y, role: .medium, sizePt: 11.5, color: capCol, opacity: 1.0)
         }
         let emoteLabels = [
-            "Curious", "Happy", "Wink", "Skeptical", "Focused", "Amazed",
+            "Curious", "Happy", "Wink", "Skeptical", "Thinking", "Amazed",
             "Sleepy", "Love", "Dizzy", "Confused", "Joyful", "Proud",
             "Surprised", "Eureka (Bulb)", "50% SDF Morph"
         ]
@@ -4739,7 +4740,7 @@ final class SuperspaceCoreTests: XCTestCase {
             (.happy,     0.00,  0.10, -0.05),
             (.wink,     -0.14,  0.05,  0.14),
             (.skeptical, 0.22,  0.10, -0.12),
-            (.focused,   0.00, -0.08,  0.00),
+            (.thinking,  0.18,  0.15,  0.10),
             (.amazed,    0.00,  0.06,  0.00),
             (.sleepy,   -0.06, -0.14,  0.06),
             (.love,      0.00,  0.08, -0.05),
@@ -5114,8 +5115,10 @@ final class SuperspaceCoreTests: XCTestCase {
         state.voiceRecording = true
         XCTAssertEqual(state.desiredSkyOrbProjection, .listening)
         state.voiceRecording = false
+        // Active working turn rests naturally on Companion Eyes with the contemplative `.thinking` face
         state.livePhase = "working"
-        XCTAssertEqual(state.desiredSkyOrbProjection, .thinking)
+        XCTAssertEqual(state.desiredSkyOrbProjection, .eyes)
+        XCTAssertEqual(state.desiredIdleEyeEmote(), .thinking)
         state.livePhase = "idle"
         state.isSpeakingReply = true
         XCTAssertEqual(state.desiredSkyOrbProjection, .listening)
@@ -5460,34 +5463,67 @@ final class SuperspaceCoreTests: XCTestCase {
         ]
         XCTAssertEqual(VoiceModeView.latestTurnCaption(in: repliedEntries), .assistant("Here are all my modes and emotes!"))
 
-        // 10. Task-aware workingProjection uses tool summaries & user prompt intent across all cognitive modes
+        // 10. Task-aware workingProjection rests on Companion Eyes (`.thinking` face) during ordinary coding/reasoning,
+        // and morphs into specialized cognitive modes for multi-agent orchestration, verification/builds, or active search
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Agent"], toolSummaries: [], hasConstellation: false),
+            .orchestrating
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Agent"], toolSummaries: ["Audit live feedback"], hasConstellation: false),
+            .orchestrating
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Edit"], toolSummaries: ["web/src/LivingOrb.tsx"], hasConstellation: false),
+            .eyes
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Edit"], toolSummaries: ["test/presence.test.ts"], hasConstellation: false),
+            .eyes
+        )
         XCTAssertEqual(
             LivingOrbReflex.workingProjection(toolNames: ["Bash"], toolSummaries: ["swift test && npm run lint"], hasConstellation: false),
             .converging
         )
         XCTAssertEqual(
-            LivingOrbReflex.workingProjection(toolNames: ["Edit"], toolSummaries: ["VoiceModeView.swift"], hasConstellation: false),
-            .helix
+            LivingOrbReflex.workingProjection(toolNames: ["Command"], toolSummaries: ["swift test"], hasConstellation: false),
+            .converging
         )
         XCTAssertEqual(
-            LivingOrbReflex.workingProjection(toolNames: ["Bash"], toolSummaries: ["git status"], hasConstellation: false),
+            LivingOrbReflex.workingProjection(toolNames: ["Command"], toolSummaries: ["rg LivingOrb"], hasConstellation: false),
+            .exploring
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Bash"], toolSummaries: ["rg LivingOrb test/presence.test.ts"], hasConstellation: false),
+            .exploring
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Edit", "Bash"], toolSummaries: ["test/presence.test.ts", "git status"], hasConstellation: false),
+            .eyes
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Edit"], toolSummaries: ["VoiceModeView.swift"], hasConstellation: false),
+            .eyes
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Bash"], toolSummaries: ["rg LivingOrb"], hasConstellation: false),
             .exploring
         )
         XCTAssertEqual(
             LivingOrbReflex.workingProjection(toolNames: ["Bash"], toolSummaries: ["rsync dist/"], hasConstellation: false),
-            .raindrop
+            .eyes
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: [], userPrompt: "Orchestrate a subagent council", hasConstellation: false),
+            .orchestrating
         )
         XCTAssertEqual(
             LivingOrbReflex.workingProjection(toolNames: [], userPrompt: "Build a SwiftUI audio visualizer", hasConstellation: false),
-            .helix
-        )
-        XCTAssertEqual(
-            LivingOrbReflex.workingProjection(toolNames: [], userPrompt: "Search the repo for voice barge-in", hasConstellation: false),
-            .exploring
+            .eyes
         )
         XCTAssertEqual(
             LivingOrbReflex.workingProjection(toolNames: [], userPrompt: "Explain quantum entanglement", hasConstellation: false),
-            .thinking
+            .eyes
         )
     }
 }
