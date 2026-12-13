@@ -27,8 +27,13 @@ function prefersReducedMotion(): boolean {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-function isAnimatedProjection(proj: WebOrbProjection, progress: number | undefined): boolean {
-  if (proj === 'calm' || proj === 'eyes') return false;
+function isAnimatedProjection(
+  proj: WebOrbProjection,
+  emote: PresenceEmote,
+  progress: number | undefined,
+): boolean {
+  if (proj === 'calm') return false;
+  if (proj === 'eyes') return emote === 'dizzy';
   if (proj === 'progress' && progress !== undefined) return false;
   return true;
 }
@@ -117,67 +122,159 @@ function drawLivingOrbFrame(
       const isLove = emote === 'love';
       const isAmazed = emote === 'amazed';
       const isDizzy = emote === 'dizzy';
+      const isWarmBlush =
+        emote === 'happy' || emote === 'joyful' || emote === 'wink' || emote === 'love';
+      const isHero = size >= 44;
+
+      // Whisper-quiet warm subsurface cheek blush on joyful/happy/wink/love hero orbs
+      if (isWarmBlush && isHero) {
+        const bx = side * eyeW * 0.32;
+        const by = eyeH * 0.66;
+        const br = eyeW * 0.85;
+        const bg = ctx.createRadialGradient(bx, by, 0, bx, by, br);
+        bg.addColorStop(0, light ? 'rgba(252, 134, 168, 0.34)' : 'rgba(255, 118, 152, 0.30)');
+        bg.addColorStop(1, 'rgba(255, 118, 152, 0)');
+        ctx.save();
+        ctx.fillStyle = bg;
+        ctx.beginPath();
+        ctx.ellipse(bx, by, br, br * 0.62, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
       const col = light
         ? isLove
-          ? '#eb4785'
+          ? '#eb3d7a'
           : isAmazed
-            ? '#2970eb'
+            ? '#246bf5'
             : isDizzy
               ? '#6b4ce0'
-              : '#263047'
+              : '#1a2238'
         : isLove
           ? '#ff70a6'
           : isDizzy
             ? '#9b8aff'
-            : '#edf6ff';
+            : '#c6e8ff';
       if (!light) {
         ctx.shadowColor = isLove ? 'rgba(255, 90, 155, 0.65)' : 'rgba(92, 196, 255, 0.65)';
         ctx.shadowBlur = Math.max(2, r * 0.18);
       }
       ctx.fillStyle = col;
       ctx.strokeStyle = col;
-      ctx.lineWidth = Math.max(1.5, r * 0.075);
+      ctx.lineWidth = Math.max(1.7, r * 0.085);
       ctx.lineCap = 'round';
-      if (emote === 'happy' || emote === 'joyful' || (emote === 'wink' && side === 1)) {
+      ctx.lineJoin = 'round';
+      if (emote === 'happy' || (emote === 'wink' && side === 1)) {
         ctx.beginPath();
-        ctx.arc(0, eyeH * 0.2, eyeW * 0.95, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.arc(0, eyeH * 0.2, eyeW * 0.98, Math.PI * 1.14, Math.PI * 1.86);
+        ctx.stroke();
+      } else if (emote === 'joyful') {
+        const cw = eyeW * 0.84;
+        const ch = eyeH * 0.34;
+        ctx.beginPath();
+        ctx.moveTo(-cw, ch);
+        ctx.lineTo(0, -ch);
+        ctx.lineTo(cw, ch);
         ctx.stroke();
       } else if (emote === 'amazed') {
-        const s = eyeH * 0.85;
-        ctx.beginPath();
-        for (let i = 0; i < 8; i++) {
-          const ang = (i * Math.PI) / 4;
-          const rad = i % 2 === 0 ? s : s * 0.34;
-          const px = Math.cos(ang) * rad;
-          const py = Math.sin(ang) * rad;
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+        const drawStar4 = (sx: number, sy: number, sr: number) => {
+          ctx.beginPath();
+          for (let i = 0; i < 8; i++) {
+            const ang = (i * Math.PI) / 4;
+            const rad = i % 2 === 0 ? sr : sr * 0.34;
+            const px = sx + Math.cos(ang) * rad;
+            const py = sy + Math.sin(ang) * rad;
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.fill();
+        };
+        const s = eyeH * 0.88;
+        drawStar4(0, 0, s);
+        if (isHero) {
+          // Twinkling corner micro-sparkle satellite matching native Metal Amazed
+          drawStar4(side * s * 0.72, -s * 0.68, s * 0.24);
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+          ctx.beginPath();
+          ctx.arc(-s * 0.14, -s * 0.16, Math.max(1.1, s * 0.14), 0, Math.PI * 2);
+          ctx.fill();
         }
-        ctx.closePath();
-        ctx.fill();
       } else if (emote === 'love') {
-        const s = eyeW * 0.9;
+        const s = eyeW * 0.94;
         ctx.beginPath();
         ctx.moveTo(0, s * 0.85);
-        ctx.bezierCurveTo(-s * 1.2, s * 0.1, -s * 1.1, -s * 0.9, 0, -s * 0.25);
-        ctx.bezierCurveTo(s * 1.1, -s * 0.9, s * 1.2, s * 0.1, 0, s * 0.85);
+        ctx.bezierCurveTo(-s * 1.24, s * 0.1, -s * 1.12, -s * 0.92, 0, -s * 0.24);
+        ctx.bezierCurveTo(s * 1.12, -s * 0.92, s * 1.24, s * 0.1, 0, s * 0.85);
         ctx.fill();
+        if (isHero) {
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
+          ctx.beginPath();
+          ctx.arc(-s * 0.34, -s * 0.22, Math.max(1.2, s * 0.17), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (emote === 'dizzy') {
+        // Distinct luminous violet counter-rotating crystal spiral eyes matching Metal Dizzy
+        const maxR = Math.min(eyeW * 0.92, eyeH * 0.62);
+        ctx.strokeStyle = light ? '#6b4ce0' : '#a78bfa';
+        ctx.lineWidth = Math.max(1.2, r * 0.048);
+        ctx.beginPath();
+        const turns = 2.15;
+        const steps = 28;
+        for (let i = 0; i <= steps; i++) {
+          const frac = i / steps;
+          const ang = frac * turns * Math.PI * 2 * side + t * 2.4 * side;
+          const sr = maxR * frac;
+          const sx = Math.cos(ang) * sr;
+          const sy = Math.sin(ang) * sr;
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
       } else {
-        let wScale = 1.0;
+        let wScale = 1.06;
         let hScale = 1.0;
-        if (emote === 'sleepy') hScale = 0.36;
+        if (emote === 'sleepy') hScale = 0.38;
         else if (emote === 'focused') hScale = 0.68;
-        else if (emote === 'skeptical') hScale = side === 1 ? 0.56 : 1.02;
+        else if (emote === 'skeptical') hScale = side === 1 ? 0.56 : 1.04;
         else if (emote === 'confused') {
-          wScale = side === -1 ? 1.16 : 0.78;
-          hScale = side === -1 ? 1.08 : 0.76;
+          wScale = side === -1 ? 1.18 : 0.76;
+          hScale = side === -1 ? 1.10 : 0.74;
         }
         const ww = eyeW * wScale;
         const hh = eyeH * hScale;
         const rad = Math.min(ww * 0.5, hh * 0.5);
+        // Glossy cabochon depth gradient inside each solid lens
+        const eyeGrad = ctx.createLinearGradient(0, -hh * 0.5, 0, hh * 0.5);
+        if (light) {
+          eyeGrad.addColorStop(0, '#141a2e');
+          eyeGrad.addColorStop(0.68, '#1f325e');
+          eyeGrad.addColorStop(1, '#3d88eb');
+        } else {
+          eyeGrad.addColorStop(0, '#8ed4ff');
+          eyeGrad.addColorStop(0.55, '#dff4ff');
+          eyeGrad.addColorStop(1, '#ffffff');
+        }
+        ctx.fillStyle = eyeGrad;
         ctx.beginPath();
         ctx.roundRect(-ww * 0.5, -hh * 0.5, ww, hh, rad);
         ctx.fill();
+        // Twin studio catchlights for genuine Pixar cabochon lens life (scales cleanly at 88px hero where hh ~ 9.5-10.5px)
+        if (hh >= 6) {
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.94)' : 'rgba(255, 255, 255, 0.96)';
+          ctx.beginPath();
+          ctx.arc(-ww * 0.20, -hh * 0.22, Math.max(1.1, ww * 0.17), 0, Math.PI * 2);
+          ctx.fill();
+          if (isHero && hh >= 7) {
+            ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.76)';
+            ctx.beginPath();
+            ctx.arc(ww * 0.18, hh * 0.20, Math.max(0.85, ww * 0.095), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
       }
       ctx.restore();
     };
@@ -401,7 +498,8 @@ export function LivingOrb(props: LivingOrbProps) {
 
       const syncMotion = () => {
         stopLoop();
-        const wantsAnim = !prefersReducedMotion() && isAnimatedProjection(cfg.projection, cfg.progress);
+        const wantsAnim =
+          !prefersReducedMotion() && isAnimatedProjection(cfg.projection, cfg.emote, cfg.progress);
         if (!wantsAnim) {
           renderAt(0.6);
           return;

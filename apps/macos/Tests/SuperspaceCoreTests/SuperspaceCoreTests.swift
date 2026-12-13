@@ -4220,6 +4220,47 @@ final class SuperspaceCoreTests: XCTestCase {
         showcaseWs.activeSessionId = "s-show-2"
         XCTAssertFalse(showcaseWs.skyOrbAnimator.isShowcaseRunning, "Session switch must still clear active explicit showcase after a no-op clearSyncedSpeechCue")
         XCTAssertFalse(showcaseWs.hasActiveExplicitAgentPresence)
+
+        // 8. Pixar squash-and-stretch spring + IEEE-754 bit-packing (`packedEmote`)
+        let maxPacked = LivingOrbParams(
+            projA: .eyes, projB: .eyes, morph: 1.0,
+            emoteA: .joyful, emoteB: .curious, emoteMorph: 1.0,
+            eyeSquash: 1.32
+        ).packedEmote
+        let packedInt = Int(floor(maxPacked))
+        XCTAssertLessThan(packedInt, 16384, "packedEmote must stay strictly below 16384 so IEEE-754 rounding never corrupts bits")
+        XCTAssertEqual(packedInt & 15, LivingOrbEmote.joyful.rawValue)
+        XCTAssertEqual((packedInt >> 4) & 15, LivingOrbEmote.curious.rawValue)
+        XCTAssertEqual((packedInt >> 8) & 63, 63)
+
+        // Verify decoded emoteMorph bounded precision at midpoint morph + max squash
+        let midPacked = LivingOrbParams(
+            projA: .eyes, projB: .eyes, morph: 1.0,
+            emoteA: .joyful, emoteB: .curious, emoteMorph: 0.5,
+            eyeSquash: 1.32
+        ).packedEmote
+        let midInt = Int(floor(midPacked))
+        let decodedMorph = min(1.0, max(0.0, (midPacked - Float(midInt)) / 0.995))
+        XCTAssertEqual(midInt & 15, LivingOrbEmote.joyful.rawValue)
+        XCTAssertEqual((midInt >> 4) & 15, LivingOrbEmote.curious.rawValue)
+        XCTAssertEqual(decodedMorph, 0.5, accuracy: 0.002, "Decoded emoteMorph must stay within bounded Float32 tolerance")
+
+        let neutralPacked = LivingOrbParams.steady(.eyes, emote: .amazed, eyeSquash: 1.0).packedEmote
+        XCTAssertEqual((Int(floor(neutralPacked)) >> 8) & 63, 0, "Neutral 1.0 squash packs cleanly as 0 for legacy compatibility")
+
+        let sqAnim = LivingOrbAnimator(initialProjection: .eyes)
+        sqAnim.applyPokeImpulse(normX: 0.4, normY: 0.0)
+        sqAnim.step(dt: 1.0 / 60.0)
+        XCTAssertLessThan(sqAnim.eyeSquash, 0.98, "Poke impulse should inject playful squish (< 1.0)")
+        XCTAssertFalse(sqAnim.isSettled)
+        for _ in 0..<240 { sqAnim.step(dt: 1.0 / 60.0) }
+        XCTAssertEqual(sqAnim.eyeSquash, 1.0, accuracy: 0.005, "Eye squash spring must return cleanly to 1.0")
+        XCTAssertTrue(sqAnim.isSettled, "Eye squash spring must settle cleanly back to 0Hz")
+
+        let popAnim = LivingOrbAnimator(initialProjection: .eyes)
+        popAnim.playChoreography([LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 0.5)])
+        popAnim.step(dt: 1.0 / 60.0)
+        XCTAssertGreaterThan(popAnim.eyeSquash, 1.01, "Autonomous joyful beat should inject playful upward pop stretch (> 1.0)")
     }
 
     func testLivingOrbAgentPresenceParsingPriorityAndZeroHzExpiry() {

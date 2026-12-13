@@ -790,6 +790,7 @@ public struct LivingOrbParams: Equatable, Sendable {
     public var eyeGazeX: Float         // -1..1 internal optical caustic gaze lead X
     public var eyeGazeY: Float         // -1..1 internal optical caustic gaze lead Y
     public var audioLevel: Float       // 0..1 live voice/audio amplitude
+    public var eyeSquash: Float        // 0.68..1.32 area-preserving Pixar squash-and-stretch (1.0 = neutral)
 
     public init(
         projA: LivingOrbProjection = .calm,
@@ -804,7 +805,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         blink: Float = -1.0,
         eyeGazeX: Float = 0,
         eyeGazeY: Float = 0,
-        audioLevel: Float = 0
+        audioLevel: Float = 0,
+        eyeSquash: Float = 1.0
     ) {
         self.projA = projA
         self.projB = projB
@@ -819,6 +821,7 @@ public struct LivingOrbParams: Equatable, Sendable {
         self.eyeGazeX = eyeGazeX
         self.eyeGazeY = eyeGazeY
         self.audioLevel = audioLevel
+        self.eyeSquash = eyeSquash
     }
 
     /// Convenience static configuration for a settled projection (no active morph).
@@ -830,7 +833,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         headRoll: Float = 0,
         blink: Float = 0,
         eyeGaze: SIMD2<Float> = .zero,
-        audioLevel: Float = 0
+        audioLevel: Float = 0,
+        eyeSquash: Float = 1.0
     ) -> LivingOrbParams {
         LivingOrbParams(
             projA: projection,
@@ -845,17 +849,27 @@ public struct LivingOrbParams: Equatable, Sendable {
             blink: blink,
             eyeGazeX: eyeGaze.x,
             eyeGazeY: eyeGaze.y,
-            audioLevel: audioLevel
+            audioLevel: audioLevel,
+            eyeSquash: eyeSquash
         )
     }
 
-    /// Packs `emoteA`, `emoteB`, and `emoteMorph` losslessly into a single IEEE-754 float:
-    /// `float(emoteA + emoteB * 16) + clamp(emoteMorph, 0, 0.999)`.
+    /// Packs exact integer `emoteA` (bits 0..3), `emoteB` (bits 4..7), 6-bit quantized `eyeSquash`
+    /// (`0` = neutral 1.0, `1..63` = [0.68, 1.32] in bits 8..13), and bounded-precision `emoteMorph`
+    /// (`<= 0.002` fractional quantization error at max squash; 5-ULP safety margin below the next integer).
     public var packedEmote: Float {
         let a = max(0, min(15, emoteA.rawValue))
         let b = max(0, min(15, emoteB.rawValue))
-        let frac = max(0.0, min(0.999, emoteMorph))
-        return Float(a + b * 16) + frac
+        let squashBits: Int
+        if abs(eyeSquash - 1.0) < 0.003 {
+            squashBits = 0
+        } else {
+            let clamped = max(0.68, min(1.32, eyeSquash))
+            let q = Int(round((clamped - 0.68) / 0.64 * 62.0)) + 1
+            squashBits = max(1, min(63, q))
+        }
+        let frac = max(0.0, min(0.995, emoteMorph * 0.995))
+        return Float(a + b * 16 + squashBits * 256) + frac
     }
 }
 
@@ -888,6 +902,11 @@ public final class LivingOrbAnimator {
     public private(set) var blink: Float = 0
     private var blinkTimer: Float = 0
     private var nextBlinkIn: Float = 3.2
+    private var blinkOpeningBounceFired: Bool = false
+
+    // Area-preserving playful eye squash-and-stretch spring (1.0 = neutral, <1 = squish, >1 = pop stretch)
+    public private(set) var eyeSquash: Float = 1.0
+    private var squashVel: Float = 0
 
     // Choreography beat queue
     private var beatQueue: [LivingOrbBeat] = []
@@ -1090,28 +1109,31 @@ public final class LivingOrbAnimator {
     public func triggerAnticipationBlink() {
         if blinkTimer <= 0.001 {
             blinkTimer = 0.19
+            blinkOpeningBounceFired = false
         }
     }
 
     /// Applies a directional 3D physical poke impulse to the sphere's head/roll springs
-    /// (`normX`/`normY` in `[-1, 1]` relative to orb center, `+Y` up) so tapping any edge
-    /// nudges the liquid crystal cleanly away from the finger before rebounding to 0Hz settle.
+    /// (`normX`/`normY` in `[-1, 1]` relative to orb center, `+Y` up) plus playful squash-and-stretch
+    /// so tapping any edge nudges the liquid crystal cleanly away before rebounding to 0Hz settle.
     public func applyPokeImpulse(normX: Float, normY: Float) {
         let nx = max(-1.0, min(1.0, normX))
         let ny = max(-1.0, min(1.0, normY))
         yawVel = max(-4.5, min(4.5, yawVel - nx * 2.4))
         pitchVel = max(-3.5, min(3.5, pitchVel - ny * 2.1))
         rollVel = max(-3.5, min(3.5, rollVel + nx * 1.6))
+        squashVel = max(-5.0, min(5.0, squashVel - 2.8))
         triggerAnticipationBlink()
     }
 
-    /// True when all choreography beats, SDF morphs, emote blends, head springs, and blink impulses
+    /// True when all choreography beats, SDF morphs, emote blends, head springs, squash spring, and blink impulses
     /// have settled so the native compositor can suspend cleanly to 0Hz idle.
     public var isSettled: Bool {
         if hasActiveChoreography { return false }
         if projA != projB && morph < 0.999 { return false }
         if emoteA != emoteB && emoteMorph < 0.999 { return false }
         if blinkTimer > 0.001 || blink > 0.004 { return false }
+        if abs(eyeSquash - 1.0) > 0.005 || abs(squashVel) > 0.01 { return false }
         let velMag = abs(yawVel) + abs(pitchVel) + abs(rollVel) + abs(gazeVelX) + abs(gazeVelY)
         if velMag > 0.01 { return false }
         let (effLookX, effLookY) = effectiveLookTarget
@@ -1178,6 +1200,8 @@ public final class LivingOrbAnimator {
 
         stepSpring(pos: &eyeGazeX, vel: &gazeVelX, target: effLookX, k: 185.0, d: 21.0, dt: dt)
         stepSpring(pos: &eyeGazeY, vel: &gazeVelY, target: effLookY, k: 185.0, d: 21.0, dt: dt)
+        stepSpring(pos: &eyeSquash, vel: &squashVel, target: 1.0, k: 215.0, d: 14.5, dt: dt)
+        eyeSquash = max(0.70, min(1.30, eyeSquash))
 
         // 4. Organic biological dual-lid blink cycle (active while Eyes projection is visible)
         if projB == .eyes || projA == .eyes {
@@ -1188,11 +1212,16 @@ public final class LivingOrbAnimator {
                     let s = u / 0.38
                     blink = s * s * (3.0 - 2.0 * s)
                 } else {
+                    if !blinkOpeningBounceFired {
+                        blinkOpeningBounceFired = true
+                        squashVel = max(-5.0, min(5.0, squashVel + 1.35))
+                    }
                     let s = (u - 0.38) / 0.62
                     blink = 1.0 - s * s * (3.0 - 2.0 * s)
                 }
             } else {
                 blink = 0
+                blinkOpeningBounceFired = false
                 nextBlinkIn -= dt
                 if nextBlinkIn <= 0 {
                     blinkTimer = 0.19
@@ -1202,6 +1231,7 @@ public final class LivingOrbAnimator {
         } else {
             blink = 0
             blinkTimer = 0
+            blinkOpeningBounceFired = false
         }
     }
 
@@ -1221,7 +1251,8 @@ public final class LivingOrbAnimator {
             blink: blink,
             eyeGazeX: eyeGazeX,
             eyeGazeY: eyeGazeY,
-            audioLevel: audioLevel
+            audioLevel: audioLevel,
+            eyeSquash: eyeSquash
         )
     }
 
@@ -1240,18 +1271,22 @@ public final class LivingOrbAnimator {
         activeBeatRemaining = beat.duration
         applyProjectionTarget(beat.projection)
         setTargetEmote(beat.emote)
-        // Subtle physically weighted spring nod/tilt impulse on expression beats (always settles back to 0Hz)
+        // Subtle physically weighted spring nod/tilt & squash-pop impulse on expression beats (always settles back to 0Hz)
         if applyExpressionImpulse && beat.projection == .eyes {
             switch beat.emote {
             case .joyful, .amazed, .love:
                 pitchVel = max(-3.5, min(3.5, pitchVel + 1.25))
+                squashVel = max(-5.0, min(5.0, squashVel + 1.85))
             case .happy, .wink:
                 pitchVel = max(-3.5, min(3.5, pitchVel + 0.75))
                 rollVel = max(-3.5, min(3.5, rollVel + (beat.emote == .wink ? 0.95 : -0.55)))
+                squashVel = max(-5.0, min(5.0, squashVel + 1.15))
             case .skeptical, .confused:
                 rollVel = max(-3.5, min(3.5, rollVel + 1.05))
-            case .focused:
+                squashVel = max(-5.0, min(5.0, squashVel + 0.65))
+            case .focused, .sleepy:
                 pitchVel = max(-3.5, min(3.5, pitchVel - 0.85))
+                squashVel = max(-5.0, min(5.0, squashVel - 1.05))
             default:
                 break
             }

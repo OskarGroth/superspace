@@ -576,14 +576,14 @@ struct EyeRig {
 
 EyeRig getEyeRig(float side, int emote) {
   EyeRig E;
-  // Sleek Superspace Companion vertical luminous pill silhouette
-  E.rad = vec2(0.126, 0.208);
+  // Warmer, plumper organic sculpted lens proportions (friendly even at calm Curious idle)
+  E.rad = vec2(0.136, 0.206);
   E.offset = vec2(0.0, 0.0);
   E.upLid = 0.24;
   E.upSlope = 0.0;
-  E.upCurve = 0.12;
-  E.loLid = -0.24;
-  E.loCurve = 0.06;
+  E.upCurve = 0.14;
+  E.loLid = -0.235;
+  E.loCurve = 0.09;
   E.happyArc = 0.0;
   E.starShape = 0.0;
   E.heartShape = 0.0;
@@ -591,68 +591,68 @@ EyeRig getEyeRig(float side, int emote) {
   E.chevronShape = 0.0;
 
   if (emote == 1) {
-    // Happy: Pure joyful arched smiling crescents
-    E.rad = vec2(0.140, 0.160);
+    // Happy: Plump joyful beaming arched smiling crescents
+    E.rad = vec2(0.148, 0.165);
     E.upLid = 0.05;
     E.loLid = -0.05;
     E.happyArc = 1.0;
   } else if (emote == 2) {
-    // Wink: Asymmetrical — Right eye closes into a cheeky smiling crescent; Left eye gleams with soft cheek lift
+    // Wink: Playful asymmetrical — Right eye beaming crescent; Left eye warm cheek-lifted lens
     if (side > 0.0) {
-      E.rad = vec2(0.140, 0.160);
-      E.offset = vec2(0.0, -0.008);
+      E.rad = vec2(0.148, 0.165);
+      E.offset = vec2(0.0, -0.006);
       E.upLid = 0.05;
       E.loLid = -0.05;
       E.happyArc = 1.0;
     } else {
-      E.rad = vec2(0.130, 0.214);
-      E.offset = vec2(0.0, 0.014);
+      E.rad = vec2(0.140, 0.214);
+      E.offset = vec2(0.0, 0.016);
       E.upLid = 0.24;
-      E.loLid = -0.140;
-      E.loCurve = 0.16;
+      E.loLid = -0.126;
+      E.loCurve = 0.20;
     }
   } else if (emote == 3) {
-    // Skeptical: expressive companion asymmetry — tall open left eye, smooth flat-lidded right eye
+    // Skeptical: expressive raised tall left eye + sleek cheeky flat-lidded right side-eye
     if (side < 0.0) {
-      E.rad = vec2(0.128, 0.220);
-      E.offset = vec2(0.0, 0.028);
+      E.rad = vec2(0.134, 0.224);
+      E.offset = vec2(0.0, 0.030);
       E.upLid = 0.25;
       E.loLid = -0.23;
     } else {
-      E.rad = vec2(0.136, 0.192);
+      E.rad = vec2(0.142, 0.192);
       E.offset = vec2(0.0, -0.014);
-      E.upLid = 0.042;
-      E.upSlope = -0.10;
-      E.upCurve = 0.03;
-      E.loLid = -0.165;
-      E.loCurve = 0.06;
+      E.upLid = 0.044;
+      E.upSlope = -0.12;
+      E.upCurve = 0.04;
+      E.loLid = -0.160;
+      E.loCurve = 0.08;
     }
   } else if (emote == 4) {
-    // Focused: Confident, sleek narrowed lenses with smooth inward-sloping brows (no sharp corner horns)
-    E.rad = vec2(0.138, 0.188);
-    E.upLid = 0.062;
-    E.upSlope = side * 0.22;
-    E.upCurve = 0.04;
-    E.loLid = -0.150;
-    E.loCurve = 0.08;
+    // Focused: Sharp, heroic determined lenses with confident inward-sloping brows
+    E.rad = vec2(0.142, 0.190);
+    E.upLid = 0.068;
+    E.upSlope = side * 0.25;
+    E.upCurve = 0.05;
+    E.loLid = -0.146;
+    E.loCurve = 0.10;
   } else if (emote == 5) {
-    // Amazed: Eyes physically morph into twin gleaming 4-point liquid-light stars!
-    E.rad = vec2(0.146, 0.230);
+    // Amazed: Twin gleaming 4-point liquid-light stars with twinkling micro-sparkles!
+    E.rad = vec2(0.150, 0.232);
     E.upLid = 0.26;
     E.loLid = -0.26;
     E.starShape = 1.0;
   } else if (emote == 6) {
-    // Sleepy: Heavy relaxed horizontal drooping upper lids (cozy & calm, never sad)
-    E.rad = vec2(0.138, 0.172);
-    E.offset = vec2(0.0, -0.022);
-    E.upLid = -0.020;
-    E.upSlope = -side * 0.04;
-    E.upCurve = 0.06;
-    E.loLid = -0.165;
-    E.loCurve = 0.06;
+    // Sleepy: Cozy, soft-arched peacefully drooping upper lids
+    E.rad = vec2(0.142, 0.172);
+    E.offset = vec2(0.0, -0.020);
+    E.upLid = -0.014;
+    E.upSlope = -side * 0.03;
+    E.upCurve = 0.11;
+    E.loLid = -0.160;
+    E.loCurve = 0.09;
   } else if (emote == 7) {
-    // Love: Twin sculpted liquid-glass rose-coral hearts!
-    E.rad = vec2(0.155, 0.175);
+    // Love: Plumper, glossy ruby-rose sculpted glass hearts!
+    E.rad = vec2(0.162, 0.180);
     E.upLid = 0.25;
     E.loLid = -0.25;
     E.heartShape = 1.0;
@@ -663,21 +663,21 @@ EyeRig getEyeRig(float side, int emote) {
     E.loLid = -0.25;
     E.spiralShape = 1.0;
   } else if (emote == 9) {
-    // Confused: expressive big-eye / tiny-squint asymmetry
+    // Confused: playfully exaggerated big-eye / tiny-eye expressive asymmetry
     if (side < 0.0) {
-      E.rad = vec2(0.152, 0.218);
-      E.offset = vec2(0.0, 0.032);
+      E.rad = vec2(0.156, 0.222);
+      E.offset = vec2(0.0, 0.034);
       E.upLid = 0.25;
       E.loLid = -0.24;
     } else {
-      E.rad = vec2(0.096, 0.098);
+      E.rad = vec2(0.094, 0.100);
       E.offset = vec2(0.0, -0.024);
       E.upLid = 0.11;
       E.loLid = -0.11;
     }
   } else if (emote == 10) {
-    // Joyful: Crisp jubilant laughing `^ ^` chevrons!
-    E.rad = vec2(0.145, 0.150);
+    // Joyful: Plump, bouncy jubilant laughing `^ ^` chevrons!
+    E.rad = vec2(0.150, 0.156);
     E.upLid = 0.20;
     E.loLid = -0.20;
     E.chevronShape = 1.0;
@@ -711,39 +711,54 @@ EyeRig evalEyeRig(float side) {
 
 // Signed distance for one pure luminous Superspace Companion / Liquid Glass sculpted eye
 float sdArticulatedEye(vec2 q, float side, EyeRig E, float blink) {
-  vec2 p = vec2((q.x - E.offset.x) / max(0.5, uEyeSquash.x), (q.y - E.offset.y) / max(0.5, uEyeSquash.y));
+  float sqX = max(0.5, uEyeSquash.x);
+  float sqY = max(0.5, uEyeSquash.y);
+  vec2 p = vec2((q.x - E.offset.x) / sqX, (q.y - E.offset.y) / sqY);
+  float sqScale = min(sqX, sqY);
 
-  // Clean arched smiling crescent (`Happy` & `Wink` right eye)
-  vec2 arcP = vec2(p.x, p.y + 0.056);
-  float dSmile = sdArc(arcP, 0.134, 1.02, 0.030);
+  // Plump tapered smiling crescent (`Happy` & `Wink` right eye)
+  vec2 arcP = vec2(p.x, p.y + 0.052);
+  float arcThickness = 0.036 - 0.008 * smoothstep(0.055, 0.145, abs(p.x));
+  float dSmile = sdArc(arcP, 0.144, 1.04, arcThickness) * sqScale;
   if (E.happyArc > 0.98) return dSmile;
 
-  // Sculpted 4-point star eye SDF (`Amazed`): gently breathing & twinkling, flattens cleanly on blink!
-  float starPulse = 0.96 + 0.04 * sin(uTime * 3.8);
-  vec2 starP = rot2(0.07 * sin(uTime * 1.5)) * p;
+  // Sculpted 4-point star eye SDF (`Amazed`): gently breathing & twinkling + tiny orbiting micro-sparkle!
+  float starPulse = 0.96 + 0.045 * sin(uTime * 3.8);
+  vec2 starP = rot2(0.075 * sin(uTime * 1.5)) * p;
   starP.y = starP.y * 0.84 / max(0.14, 1.0 - 0.86 * blink);
-  float dStar = sdStar4(starP, 0.188 * starPulse, 0.36, 0.022) * 0.92;
+  float dStar = sdStar4(starP, 0.194 * starPulse, 0.36, 0.022) * 0.92;
+  float heroEyeLOD = smoothstep(76.0, 180.0, uSizePx);
+  if (heroEyeLOD > 0.05) {
+    float miniPulse = (0.72 + 0.28 * sin(uTime * 4.6 + side * 1.7)) * heroEyeLOD * (1.0 - 0.85 * blink);
+    vec2 miniPos = vec2(side * 0.156, 0.146 + 0.012 * sin(uTime * 2.8 + side));
+    float dMini = sdStar4(p - miniPos, max(0.001, 0.046 * miniPulse), 0.34, 0.006);
+    dStar = min(dStar, dMini);
+  }
+  dStar *= sqScale;
   if (E.starShape > 0.98) return dStar;
 
-  // Sculpted pulsing heart SDF (`Love`)
-  float beat = 1.0 + 0.05 * pwr(0.5 + 0.5 * sin(uTime * 4.8), 3.0);
+  // Sculpted pulsing ruby-glass heart SDF (`Love`)
+  float beat = 1.0 + 0.055 * pwr(0.5 + 0.5 * sin(uTime * 4.8), 3.0);
   vec2 heartP = vec2(p.x, p.y / max(0.16, 1.0 - 0.84 * blink));
-  float dHeart = sdHeart(heartP, 0.285 * beat);
+  float dHeart = sdHeart(heartP, 0.300 * beat) * sqScale;
   if (E.heartShape > 0.98) return dHeart;
 
   // Counter-rotating crystal spiral SDF (`Dizzy`)
-  float dSpiral = sdSpiral(p, side);
+  float dSpiral = sdSpiral(p, side) * sqScale;
   if (E.spiralShape > 0.98) return dSpiral;
 
-  // Crisp jubilant laughing `^ ^` chevron SDF (`Joyful`)
-  float bounce = 0.014 * abs(sin(uTime * 5.2));
+  // Plump jubilant laughing `^ ^` chevron SDF (`Joyful`)
+  float bounce = 0.016 * abs(sin(uTime * 5.2));
   vec2 cp = vec2(abs(p.x), p.y - bounce);
-  float dChevron = sdSegment(cp, vec2(0.0, 0.072), vec2(0.142, -0.056)) - 0.028;
+  float dChevron = (sdSegment(cp, vec2(0.0, 0.076), vec2(0.148, -0.058)) - 0.033) * sqScale;
   if (E.chevronShape > 0.98) return dChevron;
 
-  // Sleek vertical rounded pill capsule (Superspace Companion silhouette)
-  float cornerR = min(E.rad.x, E.rad.y) * 0.92;
-  float dBase = sdCapsuleBox(p, E.rad, cornerR);
+  // Subtle jellybean-oval rounding so open eyes feel softly sculpted with zero flat bottom flare
+  float yNorm = clamp(p.y / max(E.rad.y, 0.08), -1.0, 1.0);
+  float jellyRound = 1.0 + 0.042 * (yNorm * yNorm);
+  vec2 organicP = vec2(p.x * jellyRound, p.y);
+  float cornerR = min(E.rad.x, E.rad.y) * 0.96;
+  float dBase = sdCapsuleBox(organicP, E.rad, cornerR);
 
   // Biological dual-lid blink: upper lid sweeps 80% down while lower lid rises 20% to meet it
   float meetY = -0.022;
@@ -754,8 +769,8 @@ float sdArticulatedEye(vec2 q, float side, EyeRig E, float blink) {
   float upperCut =  p.y - (upY + E.upSlope * p.x - E.upCurve * x2);
   float lowerCut = -p.y + (loY - E.loCurve * x2 * (1.0 - 0.65*blink));
 
-  float dOpen = smax(dBase, upperCut, 0.052);
-  dOpen = smax(dOpen, lowerCut, 0.052);
+  float dOpen = smax(dBase, upperCut, 0.054);
+  dOpen = smax(dOpen, lowerCut, 0.054) * sqScale;
   dOpen = mix(dOpen, dStar,    smoothstep(0.05, 0.95, E.starShape));
   dOpen = mix(dOpen, dHeart,   smoothstep(0.05, 0.95, E.heartShape));
   dOpen = mix(dOpen, dSpiral,  smoothstep(0.05, 0.95, E.spiralShape));
@@ -1202,15 +1217,17 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
 
     F.d1 = sdArticulatedEye(leftP,  -1.0, rigL, uBlinkLR.x);
     F.d2 = sdArticulatedEye(rightP,  1.0, rigR, uBlinkLR.y);
-    F.eyeL = leftP  - rigL.offset;
-    F.eyeR = rightP - rigR.offset;
+    float sqX = max(0.5, uEyeSquash.x);
+    float sqY = max(0.5, uEyeSquash.y);
+    F.eyeL = vec2((leftP.x  - rigL.offset.x) / sqX, (leftP.y  - rigL.offset.y) / sqY);
+    F.eyeR = vec2((rightP.x - rigR.offset.x) / sqX, (rightP.y - rigR.offset.y) / sqY);
 
     float vis = (1.0 - 0.18*isSleepy + 0.14*max(isAmazed, isLove)) * facing;
     F.mask1 = facing;
     F.mask2 = facing;
     F.fillGlow = 1.0;
     // Quiet smoked-obsidian interior contrast behind the luminous lenses (crisp in Dark & Light)
-    F.darkSide = 0.64 * smoothstep(0.96, 0.24, r);
+    F.darkSide = 0.64 * (1.0 - smoothstep(0.24, 0.96, r));
     F.wSpine = (0.018 + 0.014*small);
     F.wDisp  = 0.030 + 0.012*max(max(isHappy, isWink), isLove);
     F.bright1 = 0.96 * vis;
@@ -1342,6 +1359,8 @@ void main() {
   vec3 eyeLit = vec3(0.0);
   float opalEyeHaloW = 0.0;
   vec3 opalEyeHaloCol = vec3(0.0);
+  float opalBlushW = 0.0;
+  vec3 opalBlushCol = vec3(0.99, 0.57, 0.69);
   if (F.fillGlow > 0.001) {
     float feather = mix(0.010, 0.0045, uDay) + 0.010*small;
     float e1 = (1.0 - smoothstep(-feather, feather, F.d1)) * F.mask1;
@@ -1354,42 +1373,56 @@ void main() {
     vec2 localEye = isLeft ? F.eyeL : F.eyeR;
     EyeRig rig = evalEyeRig(side);
 
-    float isWarm = max(
-      max(emoteWeight(1), emoteWeight(2) * 0.72),
-      max(emoteWeight(7), emoteWeight(10) * 0.82)
-    );
+    float isHappy  = emoteWeight(1);
+    float isWink   = emoteWeight(2);
     float isAmazed = emoteWeight(5);
     float isLove   = emoteWeight(7);
     float isDizzy  = emoteWeight(8);
+    float isJoyful = emoteWeight(10);
+    float isWarm   = sat(isHappy + isWink * 0.78 + isLove + isJoyful * 0.88);
+    float isSolidLens = (1.0 - rig.happyArc) * (1.0 - rig.chevronShape) * (1.0 - rig.spiralShape);
+    float heroEyeLOD = smoothstep(76.0, 180.0, uSizePx);
 
-    float rimT = smoothstep(-0.085, 0.004, dEye);
-    float lowerGrad = smoothstep(0.09, -0.18, localEye.y);
-    vec3 coreCol = mix(F.spine, mix(F.cyan, F.gold, 0.42 * isWarm), 0.14 + 0.28 * rimT + 0.14 * lowerGrad);
-
-    float lidEdge = smoothstep(rig.upLid + 0.02, rig.upLid - 0.065, localEye.y);
-    coreCol *= mix(0.86, 1.0, lidEdge);
+    float rimT = smoothstep(-0.095, 0.006, dEye);
+    float lowerGrad = 1.0 - smoothstep(-0.18, 0.08, localEye.y);
+    float upperDome = smoothstep(-0.04, 0.18, localEye.y);
+    float subBounce = (1.0 - smoothstep(-0.15, -0.01, localEye.y)) * smoothstep(-0.075, -0.010, dEye) * isSolidLens;
 
     vec2 dizzyOff = uDizzy * 0.048 * vec2(cos(uTime*11.0 + side*1.6), sin(uTime*11.0 + side*1.6));
-    vec2 focusPos = uEyeGaze * 0.068 + dizzyOff + vec2(-0.024, 0.048);
-    float innerCaustic = bell(length(localEye - focusPos) / 0.135) * (1.0 - rig.happyArc * 0.5);
-    float microGlint = bell(length(localEye - (focusPos + vec2(-0.015, 0.025))) / (0.040 + 0.012*small)) * (1.0 - rig.happyArc);
+    vec2 gazeShift = uEyeGaze * 0.055 + dizzyOff;
+    vec2 c1Pos = gazeShift + mix(vec2(-0.042, 0.068), vec2(-0.056, 0.054), isLove);
+    float c1Rad = (0.043 + 0.010 * small) * (1.0 - 0.16 * isLove);
+    float catch1 = (1.0 - smoothstep(c1Rad * 0.56, c1Rad, length(localEye - c1Pos))) * isSolidLens;
 
-    vec3 eyeSurfaceDark = coreCol * (0.90 + 0.14 * innerCaustic)
-                        + F.spine * (microGlint * 0.24 + isAmazed * 0.14 * bell(length(localEye) / 0.12));
-    vec3 eyeLitDark = clamp(eyeSurfaceDark * (0.94 + 0.10*F.bright1), 0.0, 1.0);
+    vec2 c2Pos = gazeShift + mix(vec2(0.040, -0.052), vec2(0.046, -0.036), isLove);
+    float c2Rad = 0.021;
+    float catch2 = (1.0 - smoothstep(c2Rad * 0.48, c2Rad, length(localEye - c2Pos))) * isSolidLens * heroEyeLOD;
 
-    vec3 opalBase = vec3(0.15, 0.19, 0.28);
-    vec3 opalRim  = vec3(0.28, 0.44, 0.68);
-    opalBase = mix(opalBase, vec3(0.16, 0.44, 0.92), isAmazed);
-    opalRim  = mix(opalRim,  vec3(0.36, 0.72, 1.00), isAmazed);
-    opalBase = mix(opalBase, vec3(0.94, 0.30, 0.54), isLove);
-    opalRim  = mix(opalRim,  vec3(1.00, 0.56, 0.74), isLove);
-    opalBase = mix(opalBase, vec3(0.42, 0.30, 0.88), isDizzy);
-    opalRim  = mix(opalRim,  vec3(0.64, 0.52, 0.98), isDizzy);
+    vec2 focusPos = gazeShift + vec2(-0.022, 0.046);
+    float innerCaustic = bell(length(localEye - focusPos) / 0.140) * isSolidLens;
 
-    vec3 eyeSurfaceLight = mix(opalBase, opalRim, 0.22 * rimT + 0.18 * lowerGrad)
-                         + opalRim * (0.14 * innerCaustic)
-                         + vec3(1.0) * (microGlint * 0.32);
+    vec3 darkTint = mix(F.cyan, F.gold, 0.42 * isWarm);
+    vec3 darkCore = mix(F.spine, darkTint, 0.30 + 0.36 * rimT + 0.28 * upperDome * isSolidLens);
+    float lidEdge = 1.0 - smoothstep(rig.upLid - 0.065, rig.upLid + 0.02, localEye.y);
+    darkCore *= mix(0.84, 1.0, lidEdge);
+
+    vec3 eyeSurfaceDark = darkCore * (0.84 + 0.15 * innerCaustic)
+                        + mix(F.cyan, F.gold, 0.45 * isWarm) * (0.26 * subBounce)
+                        + F.spine * (catch1 * 0.68 + catch2 * 0.42 + isAmazed * 0.20 * bell(length(localEye) / 0.12));
+    vec3 eyeLitDark = clamp(eyeSurfaceDark * (0.94 + 0.08 * F.bright1), 0.0, 1.0);
+
+    vec3 opalBase = vec3(0.10, 0.13, 0.22);
+    vec3 opalRim  = vec3(0.24, 0.54, 0.92);
+    opalBase = mix(opalBase, vec3(0.14, 0.42, 0.96), isAmazed);
+    opalRim  = mix(opalRim,  vec3(0.46, 0.84, 1.00), isAmazed);
+    opalBase = mix(opalBase, vec3(0.92, 0.24, 0.48), isLove);
+    opalRim  = mix(opalRim,  vec3(1.00, 0.58, 0.76), isLove);
+    opalBase = mix(opalBase, vec3(0.42, 0.28, 0.88), isDizzy);
+    opalRim  = mix(opalRim,  vec3(0.66, 0.54, 0.99), isDizzy);
+
+    vec3 eyeSurfaceLight = mix(opalBase, opalRim, 0.20 * rimT + 0.22 * lowerGrad)
+                         + opalRim * (0.34 * subBounce + 0.12 * innerCaustic)
+                         + vec3(1.0) * (catch1 * 0.92 + catch2 * 0.62 + isAmazed * 0.22 * bell(length(localEye) / 0.11));
     vec3 eyeLitLight = clamp(eyeSurfaceLight, 0.0, 1.0);
     eyeLit = mix(eyeLitDark, eyeLitLight, uDay);
 
@@ -1402,6 +1435,15 @@ void main() {
     vec3 haloCool = mix(F.cyan, F.gold, 0.30 * isWarm) * (0.28 * F.bright1) + F.deep * 0.34;
     prism += (haloWarm + haloCool) * haloNear * F.fillGlow
            + mix(F.deep, F.warm, 0.28 * isWarm) * haloFar * (0.34 * F.fillGlow);
+
+    // Whisper-quiet 3D subsurface cheek blush on warm joyful expressions (`Happy`, `Wink`, `Love`, `Joyful`)
+    float blushWeight = sat(isHappy * 0.85 + isWink * 0.72 + isLove + isJoyful * 0.92) * heroEyeLOD * F.fillGlow * facing;
+    vec2 blL = (sphUV - vec2(-0.375, -0.150)) * vec2(0.86, 1.38);
+    vec2 blR = (sphUV - vec2( 0.375, -0.150)) * vec2(0.86, 1.38);
+    float blushShape = max(bell(length(blL) / 0.118), bell(length(blR) / 0.118));
+    float blush = blushWeight * blushShape * outside;
+    prism += vec3(1.00, 0.44, 0.56) * (blush * 0.46);
+    opalBlushW = blush * 0.28;
 
     float contactBevel = exp(-max(0.0, dEye)*max(0.0, dEye) / 0.00055) * outside;
     opalEyeHaloW = contactBevel * 0.07 * F.fillGlow;
@@ -1472,6 +1514,7 @@ void main() {
   colLight = mix(colLight, beadBase, sat(focalSpark * 0.92));
   colLight = mix(colLight, vec3(1.0, 0.99, 0.94), sat(focalGlint * 0.88));
   colLight = mix(colLight, opalEyeHaloCol, sat(opalEyeHaloW));
+  colLight = mix(colLight, opalBlushCol, sat(opalBlushW));
   colLight += vec3(1.0, 0.995, 0.995) * sat(crossing * 0.44) * waveWeight;
 
   col = mix(colDark, colLight, uDay);
@@ -2168,8 +2211,9 @@ void main() {
     gl.uniform1f(U.uEmoteMorph, Math.max(0, Math.min(1, emoteMorph)));
     gl.uniform2f(U.uBlinkLR, blinkL, blinkR);
     gl.uniform3f(U.uHeadRot, headPose.yaw, headPose.pitch, headPose.roll);
-    const sqY = Math.max(0.75, Math.min(1.28, squashVal));
-    gl.uniform2f(U.uEyeSquash, 1.0 / Math.sqrt(sqY), sqY);
+    // True area-preserving squash-and-stretch (`(1/sqrt(s), sqrt(s))` -> determinant == 1.0, matching Metal)
+    const sqRoot = Math.sqrt(Math.max(0.68, Math.min(1.32, squashVal)));
+    gl.uniform2f(U.uEyeSquash, 1.0 / sqRoot, sqRoot);
 
     // 1. Hero Living Vessel (smooth morph + optional Snell refraction + cursor tilt)
     drawOrb(heroEl, projA, projB, Math.max(0, Math.min(1, morphPos)), renderedRefract, true, audioPos, wPx, hPx, sx, sy, bounds);
