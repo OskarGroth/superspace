@@ -1018,6 +1018,11 @@ inline float orbSmax(float a, float b, float k) {
     return max(a, b) + h * h * k * 0.25;
 }
 
+inline float orbSmin(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
 inline float orbSdCapsuleBox(float2 p, float2 b, float r) {
     float2 d = abs(p) - (b - float2(r));
     return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
@@ -1194,6 +1199,23 @@ inline LivingEyeRig livingGetEyeRig(float side, int emote) {
         E.upLid = 0.20;
         E.loLid = -0.20;
         E.chevronShape = 1.0;
+    } else if (emote == 11) {
+        // Proud: relaxed cool half-lidded upper brow + smooth warm cheek-lifted smiling lower arc ("nailed it")
+        E.rad = float2(0.148, 0.208);
+        E.offset = float2(0.0, 0.012);
+        E.upLid = 0.088;
+        E.upSlope = -side * 0.06;
+        E.upCurve = 0.06;
+        E.loLid = -0.095;
+        E.loCurve = 0.16;
+    } else if (emote == 12) {
+        // Surprised: extra-round, extra-tall wide-open Pixar ovals with oversized gleaming twin catchlights!
+        E.rad = float2(0.162, 0.232);
+        E.offset = float2(0.0, 0.014);
+        E.upLid = 0.27;
+        E.upCurve = 0.16;
+        E.loLid = -0.27;
+        E.loCurve = 0.12;
     }
     return E;
 }
@@ -1332,6 +1354,61 @@ struct LivingField {
     float3 deep;
 };
 
+struct LivingEyeColorPalette {
+    float3 cyan;
+    float3 deep;
+    float3 opalBase;
+    float3 opalRim;
+};
+
+inline LivingEyeColorPalette livingGetEyeColorPalette(int idx) {
+    LivingEyeColorPalette P;
+    if (idx == 1) {
+        // Emerald
+        P.cyan     = float3(0.26, 0.94, 0.72);
+        P.deep     = float3(0.06, 0.48, 0.38);
+        P.opalBase = float3(0.07, 0.22, 0.18);
+        P.opalRim  = float3(0.14, 0.70, 0.52);
+    } else if (idx == 2) {
+        // Violet
+        P.cyan     = float3(0.74, 0.56, 1.00);
+        P.deep     = float3(0.36, 0.18, 0.86);
+        P.opalBase = float3(0.17, 0.11, 0.28);
+        P.opalRim  = float3(0.54, 0.38, 0.92);
+    } else if (idx == 3) {
+        // Rose
+        P.cyan     = float3(1.00, 0.58, 0.74);
+        P.deep     = float3(0.72, 0.18, 0.42);
+        P.opalBase = float3(0.28, 0.10, 0.18);
+        P.opalRim  = float3(0.90, 0.36, 0.58);
+    } else if (idx == 4) {
+        // Amber
+        P.cyan     = float3(1.00, 0.78, 0.36);
+        P.deep     = float3(0.74, 0.38, 0.08);
+        P.opalBase = float3(0.26, 0.16, 0.07);
+        P.opalRim  = float3(0.92, 0.60, 0.16);
+    } else if (idx == 5) {
+        // Cobalt
+        P.cyan     = float3(0.36, 0.64, 1.00);
+        P.deep     = float3(0.12, 0.22, 0.88);
+        P.opalBase = float3(0.08, 0.14, 0.34);
+        P.opalRim  = float3(0.22, 0.48, 0.98);
+    } else if (idx == 6) {
+        // Frost
+        P.cyan     = float3(0.86, 0.91, 0.97);
+        P.deep     = float3(0.44, 0.50, 0.62);
+        P.opalBase = float3(0.18, 0.20, 0.25);
+        P.opalRim  = float3(0.58, 0.64, 0.74);
+    } else {
+        // 0: Glacier (default signature cyan/sapphire)
+        P.cyan     = float3(0.46, 0.86, 1.00);
+        P.deep     = float3(0.14, 0.36, 0.88);
+        P.opalBase = float3(0.10, 0.13, 0.22);
+        P.opalRim  = float3(0.24, 0.54, 0.92);
+    }
+    return P;
+}
+
 inline LivingField livingEvalField(
     int proj,
     float2 p,
@@ -1348,7 +1425,8 @@ inline LivingField livingEvalField(
     float emoteMorph,
     float2 blinkLR,
     float2 uEyeSquash,
-    float heroEyeLOD
+    float heroEyeLOD,
+    int eyeColorIdx
 ) {
     LivingField F;
     float2 sp = sphUV * 0.78;
@@ -1399,7 +1477,7 @@ inline LivingField livingEvalField(
         F.d2 = -(q.y - y1);
         F.mask1 = (0.62 + 0.52 * orbBell(q.x * 1.15) + 0.42 * smoothstep(0.76, 0.99, r)) * (0.35 + 0.65 * facing);
         F.mask2 = isCalm ? 0.0 : (0.48 * F.mask1);
-        F.darkSide = smoothstep(0.14, -0.11, F.d1);
+        F.darkSide = 1.0 - smoothstep(-0.11, 0.14, F.d1);
         F.wSpine = (isCalm ? 0.022 : (0.028 + 0.020 * e)) + 0.018 * small;
         F.wDisp  = 0.044 + 0.024 * e;
         F.bright1 = isCalm ? 0.62 : (0.95 + 0.32 * e);
@@ -1453,7 +1531,7 @@ inline LivingField livingEvalField(
 
         F.d1 = length(flow) - (0.34 + 0.08 * e);
         F.d2 = flow.y + 0.34 * sin(flow.x * 2.4 + t * 0.58);
-        float rm = smoothstep(0.95, 0.28, r) * (0.35 + 0.65 * facing);
+        float rm = (1.0 - smoothstep(0.28, 0.95, r)) * (0.35 + 0.65 * facing);
         F.mask1 = rm * 0.90;
         F.mask2 = rm * (0.58 + 0.34 * e);
         F.wSpine = 0.084 + 0.028 * e + 0.020 * small;
@@ -1483,14 +1561,14 @@ inline LivingField livingEvalField(
         float rad2 = 0.50 + 0.09 * e + 0.034 * e * sin(2.0 * ea2 - t * 1.65 + 1.8);
         float d2 = (er2 - rad2) * sq2 * 1.35;
 
-        float front1 = smoothstep(0.24, -0.24, rp1.y);
-        float front2 = smoothstep(0.24, -0.24, rp2.y);
+        float front1 = 1.0 - smoothstep(-0.24, 0.24, rp1.y);
+        float front2 = 1.0 - smoothstep(-0.24, 0.24, rp2.y);
         float comet1 = 0.52 + 0.60 * orbPwr(0.5 + 0.5 * cos(ea1 - t * 0.75), 2.0);
         float comet2 = 0.52 + 0.60 * orbPwr(0.5 + 0.5 * cos(ea2 - t * 1.05 + 2.2), 2.0);
 
         F.d1 = d1; F.d2 = d2;
-        F.mask1 = smoothstep(0.98, 0.72, r) * (0.35 + 0.65 * facing);
-        F.mask2 = smoothstep(0.98, 0.72, r) * (0.35 + 0.65 * facing);
+        F.mask1 = (1.0 - smoothstep(0.72, 0.98, r)) * (0.35 + 0.65 * facing);
+        F.mask2 = (1.0 - smoothstep(0.72, 0.98, r)) * (0.35 + 0.65 * facing);
         F.front1 = front1; F.front2 = front2;
         F.wSpine = 0.028 + 0.018 * small;
         F.wDisp  = 0.040 + 0.018 * e;
@@ -1509,7 +1587,7 @@ inline LivingField livingEvalField(
         float f1 = p1.y - (0.34 * sin(p1.x * 2.4 - t * 0.85) + 0.14 * p1.x * p1.x - 0.08) * (0.55 + 0.65 * e);
         float f2 = -(p2.y + (0.32 * sin(p2.x * 2.2 + t * 0.92 + 0.8) - 0.12 * p2.x * p2.x + 0.06) * (0.55 + 0.65 * e));
 
-        float rm = smoothstep(0.98, 0.62, r) * (0.35 + 0.65 * facing);
+        float rm = (1.0 - smoothstep(0.62, 0.98, r)) * (0.35 + 0.65 * facing);
         F.d1 = f1; F.d2 = f2;
         F.mask1 = orbBell(p1.x / 0.74) * rm;
         F.mask2 = orbBell(p2.x / 0.74) * rm;
@@ -1648,8 +1726,8 @@ inline LivingField livingEvalField(
 
         F.d1 = length(q - c1) - rad1;
         F.d2 = length(q - c2) - rad2;
-        F.mask1 = life1 * smoothstep(0.98, 0.72, r) * (0.35 + 0.65 * facing);
-        F.mask2 = life2 * smoothstep(0.98, 0.72, r) * (0.35 + 0.65 * facing);
+        F.mask1 = life1 * (1.0 - smoothstep(0.72, 0.98, r)) * (0.35 + 0.65 * facing);
+        F.mask2 = life2 * (1.0 - smoothstep(0.72, 0.98, r)) * (0.35 + 0.65 * facing);
         F.wSpine = (0.024 + 0.028 * ph1) + 0.016 * small;
         F.wDisp  = 0.038;
         F.bright1 = 0.92;
@@ -1671,7 +1749,7 @@ inline LivingField livingEvalField(
 
         float front1 = smoothstep(-0.65, 0.65, z1);
         float front2 = smoothstep(-0.65, 0.65, z2);
-        float env = smoothstep(0.96, 0.58, r) * (0.35 + 0.65 * facing);
+        float env = (1.0 - smoothstep(0.58, 0.96, r)) * (0.35 + 0.65 * facing);
 
         F.warm  = float3(1.00, 0.46, 0.26);
         F.gold  = float3(1.00, 0.82, 0.46);
@@ -1693,6 +1771,61 @@ inline LivingField livingEvalField(
         return F;
     }
 
+    // 12: EUREKA LIGHTBULB (Sculpted Glowing 3D Liquid-Glass Edison Bulb + Incandescent Filament + Radiant Rays)
+    if (proj == 12) {
+        float2 q = sp;
+        float2 fq = float2(abs(q.x), q.y);
+        float pulse = 0.5 + 0.5 * sin(uTime * 3.8);
+        float pulse2 = 0.5 + 0.5 * sin(uTime * 3.8 + 1.57);
+
+        // Classic voluptuous teardrop glass bulb envelope (smooth union of upper dome + tapered neck)
+        float dTop = length(q - float2(0.0, 0.13)) - 0.265;
+        float dNeck = orbSdCapsuleBox(q - float2(0.0, -0.08), float2(0.132, 0.185), 0.085);
+        float dBulb = orbSmin(dTop, dNeck, 0.13);
+
+        // Symmetric glowing tungsten filament inside the bulb (V-lead stems + glowing M-coil crown)
+        float dStem = orbSdSegment(fq, float2(0.032, -0.175), float2(0.082, 0.082));
+        float dCoil1 = orbSdSegment(fq, float2(0.082, 0.082), float2(0.038, 0.148));
+        float dCoil2 = orbSdSegment(fq, float2(0.038, 0.148), float2(0.0, 0.098));
+        float dFilament = min(dStem, min(dCoil1, dCoil2));
+
+        // Sleek horizontal glass-base threads + rounded bottom contact tip
+        float dBase1 = orbSdSegment(fq, float2(0.0, -0.340), float2(0.108, -0.340));
+        float dBase2 = orbSdSegment(fq, float2(0.0, -0.408), float2(0.082, -0.408));
+        float dTip   = length(q - float2(0.0, -0.464)) - 0.018;
+        float dBase  = min(dBase1, min(dBase2, dTip));
+
+        // 7 symmetric sunlit-gold light rays fanning cleanly around the upper 240 deg (zero atan seam!)
+        float2 rp = float2(abs(q.x), q.y - 0.13);
+        float rayA = orbSdSegment(rp, float2(0.0, 0.365), float2(0.0, 0.482 + 0.024 * pulse));
+        float2 dir1 = float2(0.66913, 0.74314);  // 42 deg
+        float rayB = orbSdSegment(rp, dir1 * 0.365, dir1 * (0.474 + 0.022 * pulse2));
+        float2 dir2 = float2(0.99452, 0.10453);  // 84 deg
+        float rayC = orbSdSegment(rp, dir2 * 0.365, dir2 * (0.465 + 0.020 * pulse));
+        float2 dir3 = float2(0.84805, -0.52992); // 122 deg
+        float rayD = orbSdSegment(rp, dir3 * 0.365, dir3 * (0.445 + 0.016 * pulse2));
+        float dRays = min(min(rayA, rayB), min(rayC, rayD));
+
+        // Warm incandescent gold-ivory palette (distinct bright sunlit gold, never Needs-you deep orange!)
+        F.warm  = float3(1.00, 0.74, 0.18);
+        F.gold  = float3(1.00, 0.91, 0.48);
+        F.spine = float3(1.00, 0.99, 0.93);
+        F.cyan  = float3(0.98, 0.84, 0.38);
+        F.deep  = float3(0.42, 0.28, 0.06);
+
+        F.d1 = dBulb;
+        F.d2 = min(dFilament, min(dRays, dBase));
+        F.mask1 = facing;
+        F.mask2 = facing;
+        F.darkSide = 0.52 * (1.0 - smoothstep(0.28, 0.96, r));
+        F.wSpine = 0.022 + 0.014 * small;
+        F.wDisp  = 0.032;
+        F.bright1 = (0.94 + 0.12 * pulse) * facing;
+        F.bright2 = (1.08 + 0.22 * pulse) * facing;
+        F.pearlBowl = 0.86;
+        return F;
+    }
+
     // 7: EYES (Superspace Companion Pure Luminous Sculpted 3D Eyes)
     {
         // Subtle size-adaptive LOD at tiny capsule sizes (`small`) + gentle vocal breath lift (`e`)
@@ -1710,20 +1843,29 @@ inline LivingField livingEvalField(
         float isFocus  = livingEmoteWeight(4, emoteA, emoteB, emoteMorph);
         float isAmazed = livingEmoteWeight(5, emoteA, emoteB, emoteMorph);
         float isSleepy = livingEmoteWeight(6, emoteA, emoteB, emoteMorph);
-        float isLove   = livingEmoteWeight(7, emoteA, emoteB, emoteMorph);
-        float isDizzy  = livingEmoteWeight(8, emoteA, emoteB, emoteMorph);
-        float isJoyful = livingEmoteWeight(10, emoteA, emoteB, emoteMorph);
+        float isLove      = livingEmoteWeight(7, emoteA, emoteB, emoteMorph);
+        float isDizzy     = livingEmoteWeight(8, emoteA, emoteB, emoteMorph);
+        float isJoyful    = livingEmoteWeight(10, emoteA, emoteB, emoteMorph);
+        float isProud     = livingEmoteWeight(11, emoteA, emoteB, emoteMorph);
+        float isSurprised = livingEmoteWeight(12, emoteA, emoteB, emoteMorph);
 
-        F.warm  = mix(float3(1.00, 0.62, 0.30), float3(1.00, 0.72, 0.44), max(max(isHappy, isWink), isJoyful));
+        LivingEyeColorPalette ep = livingGetEyeColorPalette(eyeColorIdx);
+        float customEye = (eyeColorIdx != 0) ? 1.0 : 0.0;
+
+        F.warm  = mix(float3(1.00, 0.62, 0.30), float3(1.00, 0.72, 0.44), saturate(isHappy + isWink + isJoyful + isProud * 0.85));
+        F.warm  = mix(F.warm, mix(ep.cyan, float3(1.00, 0.88, 0.74), 0.32), customEye * 0.68);
         F.warm  = mix(F.warm, float3(1.00, 0.34, 0.56), isLove);
         F.gold  = mix(float3(1.00, 0.90, 0.66), float3(0.94, 0.93, 0.90), isSleepy);
+        F.gold  = mix(F.gold, mix(ep.cyan, float3(1.00, 0.96, 0.90), 0.52), customEye * 0.62);
         F.gold  = mix(F.gold, float3(1.00, 0.72, 0.84), isLove);
         F.spine = float3(0.99, 0.996, 1.00);
-        F.cyan  = mix(float3(0.46, 0.86, 1.00), float3(0.68, 0.82, 0.96), isSleepy);
-        F.cyan  = mix(F.cyan, float3(0.24, 0.90, 1.00), isFocus);
+        F.cyan  = mix(ep.cyan, mix(ep.cyan, float3(0.74, 0.82, 0.92), 0.45), isSleepy);
+        F.cyan  = mix(F.cyan, mix(float3(0.24, 0.90, 1.00), ep.cyan, customEye), isFocus);
+        F.cyan  = mix(F.cyan, mix(float3(0.66, 0.90, 1.00), mix(ep.cyan, float3(0.94, 0.97, 1.00), 0.24), customEye), isSurprised);
+        F.cyan  = mix(F.cyan, float3(0.84, 0.88, 0.98), isProud * 0.45 * (1.0 - customEye * 0.65));
         F.cyan  = mix(F.cyan, float3(1.00, 0.54, 0.74), isLove);
         F.cyan  = mix(F.cyan, float3(0.58, 0.56, 1.00), isDizzy);
-        F.deep  = mix(float3(0.14, 0.36, 0.88), float3(0.24, 0.32, 0.56), isSleepy);
+        F.deep  = mix(ep.deep, mix(ep.deep, float3(0.24, 0.32, 0.56), 0.50), isSleepy);
         F.deep  = mix(F.deep, float3(0.76, 0.14, 0.46), isLove);
         F.deep  = mix(F.deep, float3(0.36, 0.18, 0.88), isDizzy);
 
@@ -1732,7 +1874,7 @@ inline LivingField livingEvalField(
         F.eyeL = float2((leftP.x  - rigL.offset.x) / uEyeSquash.x, (leftP.y  - rigL.offset.y) / uEyeSquash.y);
         F.eyeR = float2((rightP.x - rigR.offset.x) / uEyeSquash.x, (rightP.y - rigR.offset.y) / uEyeSquash.y);
 
-        float vis = (1.0 - 0.18 * isSleepy + 0.14 * max(isAmazed, isLove) + 0.10 * e) * facing;
+        float vis = (1.0 - 0.18 * isSleepy + 0.14 * saturate(isAmazed + isLove + isSurprised) + 0.10 * e) * facing;
         F.mask1 = facing;
         F.mask2 = facing;
         F.fillGlow = 1.0;
@@ -1962,17 +2104,20 @@ fragment float4 uiSurfaceFragment(
         float uDay = clamp(in.params1.x, 0.0, 1.0);
         float e = clamp(in.params1.y, 0.0, 1.0);
         float uTime = in.params1.z;
-        int projB = clamp(int(round(in.params1.w)), 0, 11);
+        int projB = clamp(int(round(in.params1.w)), 0, 12);
 
-        // Unpack Living Orb state from existing 96-byte UIInstance fields (100% legacy-safe)
-        bool hasMorphPayload = (in.params0.y > 0.0001) || (in.fillColor.x > 0.0001) || (in.fillColor.y > 0.0001);
-        int projA = hasMorphPayload ? clamp(int(round(in.fillColor.x)), 0, 11) : projB;
+        // Unpack Living Orb state from existing 96-byte UIInstance fields (100% legacy-safe, zero-morph unambiguous via bit 8)
+        int projPacked = int(round(max(0.0, in.fillColor.x)));
+        bool hasExplicitPayload = (projPacked & 256) != 0;
+        bool hasMorphPayload = hasExplicitPayload || (in.params0.y > 0.0001) || (in.fillColor.x > 0.0001) || (in.fillColor.y > 0.0001);
+        int projA = hasMorphPayload ? clamp(projPacked & 15, 0, 12) : projB;
+        int eyeColorIdx = hasMorphPayload ? clamp((projPacked >> 4) & 15, 0, 6) : 0;
         float uMorph = hasMorphPayload ? saturate(in.params0.y) : 1.0;
 
         float packedEmote = max(0.0, in.fillColor.y);
         int emoteInt = int(floor(packedEmote));
-        int emoteA = clamp(emoteInt & 15, 0, 10);
-        int emoteB = (hasMorphPayload || emoteInt >= 16) ? clamp((emoteInt >> 4) & 15, 0, 10) : emoteA;
+        int emoteA = clamp(emoteInt & 15, 0, 12);
+        int emoteB = (hasMorphPayload || emoteInt >= 16) ? clamp((emoteInt >> 4) & 15, 0, 12) : emoteA;
         int squashQ = (emoteInt >> 8) & 63;
         float eyeSquash = (squashQ == 0) ? 1.0 : mix(0.68, 1.32, float(squashQ - 1) / 62.0);
         float sqY = sqrt(clamp(eyeSquash, 0.68, 1.32));
@@ -2020,12 +2165,12 @@ fragment float4 uiSurfaceFragment(
         float eB = (projB == 7 && projA == 8) ? 0.0 : e;
         LivingField F;
         if (projA == projB || m >= 0.999) {
-            F = livingEvalField(projB, p, r, z, small, sphUV, facing, uTime, eB, uTilt, emoteA, emoteB, emoteMorph, blinkLR, uEyeSquash, heroEyeLOD);
+            F = livingEvalField(projB, p, r, z, small, sphUV, facing, uTime, eB, uTilt, emoteA, emoteB, emoteMorph, blinkLR, uEyeSquash, heroEyeLOD, eyeColorIdx);
         } else if (m <= 0.001) {
-            F = livingEvalField(projA, p, r, z, small, sphUV, facing, uTime, eA, uTilt, emoteA, emoteB, emoteMorph, blinkLR, uEyeSquash, heroEyeLOD);
+            F = livingEvalField(projA, p, r, z, small, sphUV, facing, uTime, eA, uTilt, emoteA, emoteB, emoteMorph, blinkLR, uEyeSquash, heroEyeLOD, eyeColorIdx);
         } else {
-            LivingField FA = livingEvalField(projA, pAdv, r, z, small, sphAdv, facingAdv, uTime, eA, uTilt, emoteA, emoteB, emoteMorph, blinkLR, uEyeSquash, heroEyeLOD);
-            LivingField FB = livingEvalField(projB, pAdv, r, z, small, sphAdv, facingAdv, uTime, eB, uTilt, emoteA, emoteB, emoteMorph, blinkLR, uEyeSquash, heroEyeLOD);
+            LivingField FA = livingEvalField(projA, pAdv, r, z, small, sphAdv, facingAdv, uTime, eA, uTilt, emoteA, emoteB, emoteMorph, blinkLR, uEyeSquash, heroEyeLOD, eyeColorIdx);
+            LivingField FB = livingEvalField(projB, pAdv, r, z, small, sphAdv, facingAdv, uTime, eB, uTilt, emoteA, emoteB, emoteMorph, blinkLR, uEyeSquash, heroEyeLOD, eyeColorIdx);
             F = livingMorphFields(FA, FB, m, midLiquid);
         }
 
@@ -2142,13 +2287,15 @@ fragment float4 uiSurfaceFragment(
             float2 localEye = isLeft ? F.eyeL : F.eyeR;
             LivingEyeRig rig = livingEvalEyeRig(side, emoteA, emoteB, emoteMorph);
 
-            float isHappy  = livingEmoteWeight(1, emoteA, emoteB, emoteMorph);
-            float isWink   = livingEmoteWeight(2, emoteA, emoteB, emoteMorph);
-            float isAmazed = livingEmoteWeight(5, emoteA, emoteB, emoteMorph);
-            float isLove   = livingEmoteWeight(7, emoteA, emoteB, emoteMorph);
-            float isDizzy  = livingEmoteWeight(8, emoteA, emoteB, emoteMorph);
-            float isJoyful = livingEmoteWeight(10, emoteA, emoteB, emoteMorph);
-            float isWarm   = saturate(isHappy + isWink * 0.78 + isLove + isJoyful * 0.88);
+            float isHappy     = livingEmoteWeight(1, emoteA, emoteB, emoteMorph);
+            float isWink      = livingEmoteWeight(2, emoteA, emoteB, emoteMorph);
+            float isAmazed    = livingEmoteWeight(5, emoteA, emoteB, emoteMorph);
+            float isLove      = livingEmoteWeight(7, emoteA, emoteB, emoteMorph);
+            float isDizzy     = livingEmoteWeight(8, emoteA, emoteB, emoteMorph);
+            float isJoyful    = livingEmoteWeight(10, emoteA, emoteB, emoteMorph);
+            float isProud     = livingEmoteWeight(11, emoteA, emoteB, emoteMorph);
+            float isSurprised = livingEmoteWeight(12, emoteA, emoteB, emoteMorph);
+            float isWarm      = saturate(isHappy + isWink * 0.78 + isLove + isJoyful * 0.88 + isProud * 0.62);
             float isSolidLens = (1.0 - rig.happyArc) * (1.0 - rig.chevronShape) * (1.0 - rig.spiralShape);
 
             // Sculpted convex Pixar cabochon lens depth + twin studio specular catchlights
@@ -2158,41 +2305,49 @@ fragment float4 uiSurfaceFragment(
             float upperDome = smoothstep(-0.04, 0.18, localEye.y);
             float subBounce = (1.0 - smoothstep(-0.15, -0.01, localEye.y)) * smoothstep(-0.075, -0.010, dEye) * isSolidLens;
 
-            // Twin studio catchlights tracking subtle optical eye gaze parallax
+            // Twin studio catchlights tracking subtle optical eye gaze parallax (enlarged on Surprised)
             float2 gazeShift = uEyeGaze * 0.055;
             float2 c1Pos = gazeShift + mix(float2(-0.042, 0.068), float2(-0.056, 0.054), isLove);
-            float c1Rad = (0.043 + 0.010 * small) * (1.0 - 0.16 * isLove);
+            float c1Rad = (0.043 + 0.010 * small) * (1.0 - 0.16 * isLove + 0.26 * isSurprised);
             float catch1 = (1.0 - smoothstep(c1Rad * 0.56, c1Rad, length(localEye - c1Pos))) * isSolidLens;
 
             float2 c2Pos = gazeShift + mix(float2(0.040, -0.052), float2(0.046, -0.036), isLove);
-            float c2Rad = 0.021;
+            float c2Rad = 0.021 * (1.0 + 0.32 * isSurprised);
             float catch2 = (1.0 - smoothstep(c2Rad * 0.48, c2Rad, length(localEye - c2Pos))) * isSolidLens * heroEyeLOD;
 
             float2 focusPos = gazeShift + float2(-0.022, 0.046);
             float innerCaustic = orbBell(length(localEye - focusPos) / 0.140) * isSolidLens;
 
+            LivingEyeColorPalette ep = livingGetEyeColorPalette(eyeColorIdx);
+            float customEye = (eyeColorIdx != 0) ? 1.0 : 0.0;
+
             // Dark Obsidian: luminous sculpted liquid-crystal lens with deep sky-azure upper dome
             // so the bright pure-white twin Pixar catchlights gleam unmistakably instead of white-clipping!
-            float3 darkTint = mix(F.cyan, F.gold, 0.42 * isWarm);
+            float3 darkTint = mix(F.cyan, F.gold, 0.42 * isWarm * (1.0 - customEye * 0.55));
+            darkTint = mix(darkTint, float3(1.00, 0.86, 0.56), isProud * 0.42 * (1.0 - customEye * 0.55));
             float3 darkCore = mix(F.spine, darkTint, 0.30 + 0.36 * rimT + 0.28 * upperDome * isSolidLens);
             float lidEdge = 1.0 - smoothstep(rig.upLid - 0.065, rig.upLid + 0.02, localEye.y);
             darkCore *= mix(0.84, 1.0, lidEdge);
 
             float3 eyeSurfaceDark = darkCore * (0.84 + 0.15 * innerCaustic)
-                                  + mix(F.cyan, F.gold, 0.45 * isWarm) * (0.26 * subBounce)
+                                  + mix(F.cyan, F.gold, 0.45 * isWarm * (1.0 - customEye * 0.55)) * (0.26 * subBounce)
                                   + F.spine * (catch1 * 0.68 + catch2 * 0.42 + isAmazed * 0.20 * orbBell(length(localEye) / 0.12));
             float3 eyeLitDark = clamp(eyeSurfaceDark * (0.94 + 0.08 * F.bright1), 0.0, 1.0);
 
-            // Light Opal: glossy obsidian-sapphire cabochon lenses with luminous azure lower subsurface crescent
-            // & razor-crisp twin pure-white studio catchlights (tangible EVE / Baymax ceramic-jewel warmth!)
-            float3 opalBase = float3(0.10, 0.13, 0.22);
-            float3 opalRim  = float3(0.24, 0.54, 0.92);
-            opalBase = mix(opalBase, float3(0.14, 0.42, 0.96), isAmazed);
-            opalRim  = mix(opalRim,  float3(0.46, 0.84, 1.00), isAmazed);
+            // Light Opal: glossy sculpted jewel cabochon lenses with luminous lower subsurface crescent
+            // & razor-crisp twin pure-white studio catchlights (adapts cleanly to chosen `eyeColorIdx`)
+            float3 opalBase = ep.opalBase;
+            float3 opalRim  = ep.opalRim;
+            float3 amazedBase = mix(float3(0.14, 0.42, 0.96), mix(ep.opalBase, ep.opalRim, 0.58), customEye);
+            float3 amazedRim  = mix(float3(0.46, 0.84, 1.00), mix(ep.opalRim, float3(1.0), 0.32), customEye);
+            opalBase = mix(opalBase, amazedBase, isAmazed);
+            opalRim  = mix(opalRim,  amazedRim,  isAmazed);
             opalBase = mix(opalBase, float3(0.92, 0.24, 0.48), isLove);
             opalRim  = mix(opalRim,  float3(1.00, 0.58, 0.76), isLove);
             opalBase = mix(opalBase, float3(0.42, 0.28, 0.88), isDizzy);
             opalRim  = mix(opalRim,  float3(0.66, 0.54, 0.99), isDizzy);
+            opalRim  = mix(opalRim,  float3(0.88, 0.68, 0.34), isProud * 0.55 * (1.0 - customEye * 0.55));
+            opalRim  = mix(opalRim,  mix(float3(0.32, 0.68, 1.00), mix(ep.opalRim, float3(1.0), 0.22), customEye), isSurprised * 0.65);
 
             float3 eyeSurfaceLight = mix(opalBase, opalRim, 0.20 * rimT + 0.22 * lowerGrad)
                                    + opalRim * (0.34 * subBounce + 0.12 * innerCaustic)
@@ -2210,9 +2365,9 @@ fragment float4 uiSurfaceFragment(
             prism += (haloWarm + haloCool) * haloNear * F.fillGlow
                    + mix(F.deep, F.warm, 0.28 * isWarm) * haloFar * (0.34 * F.fillGlow);
 
-            // Whisper-quiet 3D subsurface cheek blush ONLY on warm joyful expressions (`Happy`, `Wink`, `Love`, `Joyful`)
+            // Whisper-quiet 3D subsurface cheek blush ONLY on warm joyful/proud expressions
             // Interpolated linearly across complementary emote weights (no midpoint dip, no threshold cutoffs!)
-            float blushWeight = saturate(isHappy * 0.85 + isWink * 0.72 + isLove + isJoyful * 0.92) * heroEyeLOD * F.fillGlow * facing;
+            float blushWeight = saturate(isHappy * 0.85 + isWink * 0.72 + isLove + isJoyful * 0.92 + isProud * 0.45) * heroEyeLOD * F.fillGlow * facing;
             float sepB = mix(0.320, 0.332, small);
             float2 blL = (sphUV - float2(-sepB - 0.055, -0.150)) * float2(0.86, 1.38);
             float2 blR = (sphUV - float2( sepB + 0.055, -0.150)) * float2(0.86, 1.38);
@@ -2239,6 +2394,19 @@ fragment float4 uiSurfaceFragment(
             focalGlint = orbBell(length(fp - float2(-0.014, 0.018)) / 0.026) * sparkW;
             prism += F.spine * orbBell(rq / (0.055 + 0.025 * e)) * 0.95 * sparkW;
             prism += F.gold  * orbBell(rq / (0.145 + 0.045 * e)) * 0.45 * sparkW;
+        }
+
+        // Warm incandescent tungsten interior glow for Eureka Lightbulb (12)
+        float eurekaW = ((projA == 12) ? (1.0 - m) : 0.0) + ((projB == 12) ? m : 0.0);
+        float eurekaInnerHalo = 0.0;
+        if (eurekaW > 0.001) {
+            float2 bulbC = sphUV * 0.78 - float2(0.0, 0.12);
+            float er = length(bulbC);
+            float ePulse = 0.93 + 0.07 * sin(uTime * 3.8);
+            float insideBulb = (1.0 - smoothstep(-0.035, 0.055, F.d1)) * facing;
+            prism += float3(1.00, 0.78, 0.22) * (orbBell(er / (0.29 * ePulse)) * 0.85 + insideBulb * 0.42) * eurekaW;
+            prism += float3(1.00, 0.96, 0.80) * orbBell(er / (0.115 * ePulse)) * 0.85 * eurekaW;
+            eurekaInnerHalo = (orbBell(er / (0.25 * ePulse)) * 0.56 + insideBulb * 0.30) * eurekaW;
         }
 
         // Dark Obsidian additive composition
@@ -2300,6 +2468,7 @@ fragment float4 uiSurfaceFragment(
         float3 beadBase = mix(opalSapph * 0.86, float3(0.96, 0.42, 0.06), isAmberField);
         colLight = mix(colLight, beadBase, saturate(focalSpark * 0.92));
         colLight = mix(colLight, float3(1.0, 0.99, 0.94), saturate(focalGlint * 0.88));
+        colLight = mix(colLight, float3(1.00, 0.86, 0.36), saturate(eurekaInnerHalo * 0.65));
         colLight = mix(colLight, opalEyeHaloCol, saturate(opalEyeHaloW));
         colLight = mix(colLight, opalBlushCol, saturate(opalBlushW));
         colLight += float3(1.0, 0.995, 0.995) * saturate(crossing * 0.44) * waveWeight;

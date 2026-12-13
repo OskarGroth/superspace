@@ -193,9 +193,9 @@ main {
   justify-content: center;
 }
 .mind-rail button {
-  padding: 6px 13px;
+  padding: 6px 10px;
   border-radius: 999px;
-  font-size: 12.2px;
+  font-size: 11.8px;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -232,6 +232,38 @@ main {
   font-size: 11.6px;
   font-weight: 500;
   white-space: nowrap;
+}
+.color-rail {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--pill);
+  opacity: 0;
+  transform: translateY(-4px) scale(.97);
+  pointer-events: none;
+  transition: opacity .24s ease, transform .28s cubic-bezier(.22, 1.1, .36, 1);
+}
+.color-rail.visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+.color-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  padding: 0;
+  background: radial-gradient(circle at 32% 28%, rgba(255,255,255,.88) 0%, var(--swatch) 48%, rgba(0,0,0,.35) 100%);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.18);
+  transition: transform .18s ease, box-shadow .18s ease;
+}
+.color-swatch:hover { transform: scale(1.12); }
+.color-swatch[aria-pressed="true"] {
+  transform: scale(1.14);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px var(--swatch);
 }
 .emote-rail button[aria-pressed="true"] {
   background: var(--thumb);
@@ -349,6 +381,7 @@ if (new URLSearchParams(location.search).get("day") === "1") {
 
     <div class="mind-rail" id="mindRail" role="group" aria-label="Cognitive projection state"></div>
     <div class="emote-rail" id="emoteRail" role="group" aria-label="Eye emote"></div>
+    <div class="color-rail" id="colorRail" role="group" aria-label="Eye color"></div>
   </main>
 
   <footer>
@@ -386,6 +419,7 @@ uniform float uMorph;
 uniform int uEmoteA;
 uniform int uEmoteB;
 uniform float uEmoteMorph;
+uniform int uEyeColor;     // 0=Glacier, 1=Emerald, 2=Violet, 3=Rose, 4=Amber, 5=Cobalt, 6=Frost
 uniform vec2 uBlinkLR;   // Independent staggered left/right blink [0..1]
 uniform vec3 uHeadRot;   // Real 3D head pose: (yaw, pitch, roll) in radians
 uniform vec2 uEyeGaze;   // Independent iris gaze offset (eyes lead, 3D head follows!)
@@ -505,6 +539,11 @@ float sdArc(vec2 p, float rad, float aperture, float thickness) {
 float smax(float a, float b, float k) {
   float h = max(k - abs(a - b), 0.0) / k;
   return max(a, b) + h*h*k*0.25;
+}
+
+float smin(float a, float b, float k) {
+  float h = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - h*h*k*0.25;
 }
 
 float sdCapsuleBox(vec2 p, vec2 b, float r) {
@@ -681,6 +720,23 @@ EyeRig getEyeRig(float side, int emote) {
     E.upLid = 0.20;
     E.loLid = -0.20;
     E.chevronShape = 1.0;
+  } else if (emote == 11) {
+    // Proud: relaxed cool half-lidded upper brow + smooth warm cheek-lifted smiling lower arc ("nailed it")
+    E.rad = vec2(0.148, 0.208);
+    E.offset = vec2(0.0, 0.012);
+    E.upLid = 0.088;
+    E.upSlope = -side * 0.06;
+    E.upCurve = 0.06;
+    E.loLid = -0.095;
+    E.loCurve = 0.16;
+  } else if (emote == 12) {
+    // Surprised: extra-round, extra-tall wide-open Pixar ovals with oversized gleaming twin catchlights!
+    E.rad = vec2(0.162, 0.232);
+    E.offset = vec2(0.0, 0.014);
+    E.upLid = 0.27;
+    E.upCurve = 0.16;
+    E.loLid = -0.27;
+    E.loCurve = 0.12;
   }
   return E;
 }
@@ -830,6 +886,54 @@ struct Field {
   vec3  deep;
 };
 
+struct EyeColorPalette {
+  vec3 cyan;
+  vec3 deep;
+  vec3 opalBase;
+  vec3 opalRim;
+};
+
+EyeColorPalette getEyeColorPalette(int idx) {
+  EyeColorPalette P;
+  if (idx == 1) {
+    P.cyan     = vec3(0.26, 0.94, 0.72);
+    P.deep     = vec3(0.06, 0.48, 0.38);
+    P.opalBase = vec3(0.07, 0.22, 0.18);
+    P.opalRim  = vec3(0.14, 0.70, 0.52);
+  } else if (idx == 2) {
+    P.cyan     = vec3(0.74, 0.56, 1.00);
+    P.deep     = vec3(0.36, 0.18, 0.86);
+    P.opalBase = vec3(0.17, 0.11, 0.28);
+    P.opalRim  = vec3(0.54, 0.38, 0.92);
+  } else if (idx == 3) {
+    P.cyan     = vec3(1.00, 0.58, 0.74);
+    P.deep     = vec3(0.72, 0.18, 0.42);
+    P.opalBase = vec3(0.28, 0.10, 0.18);
+    P.opalRim  = vec3(0.90, 0.36, 0.58);
+  } else if (idx == 4) {
+    P.cyan     = vec3(1.00, 0.78, 0.36);
+    P.deep     = vec3(0.74, 0.38, 0.08);
+    P.opalBase = vec3(0.26, 0.16, 0.07);
+    P.opalRim  = vec3(0.92, 0.60, 0.16);
+  } else if (idx == 5) {
+    P.cyan     = vec3(0.36, 0.64, 1.00);
+    P.deep     = vec3(0.12, 0.22, 0.88);
+    P.opalBase = vec3(0.08, 0.14, 0.34);
+    P.opalRim  = vec3(0.22, 0.48, 0.98);
+  } else if (idx == 6) {
+    P.cyan     = vec3(0.86, 0.91, 0.97);
+    P.deep     = vec3(0.44, 0.50, 0.62);
+    P.opalBase = vec3(0.18, 0.20, 0.25);
+    P.opalRim  = vec3(0.58, 0.64, 0.74);
+  } else {
+    P.cyan     = vec3(0.46, 0.86, 1.00);
+    P.deep     = vec3(0.14, 0.36, 0.88);
+    P.opalBase = vec3(0.10, 0.13, 0.22);
+    P.opalRim  = vec3(0.24, 0.54, 0.92);
+  }
+  return P;
+}
+
 Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sphUV, float facing) {
   Field F;
   float e = uAudio.x*0.48 + uAudio.y*0.32 + uAudio.z*0.20;
@@ -887,7 +991,7 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
     F.d2 = -(q.y - y1);
     F.mask1 = (0.62 + 0.52*bell(q.x*1.15) + 0.42*smoothstep(0.76, 0.99, r)) * (0.35 + 0.65*facing);
     F.mask2 = isCalm ? 0.0 : (0.48 * F.mask1);
-    F.darkSide = smoothstep(0.14, -0.11, F.d1);
+    F.darkSide = 1.0 - smoothstep(-0.11, 0.14, F.d1);
     F.wSpine = (isCalm ? 0.022 : (0.028 + 0.020*e)) + 0.018*small;
     F.wDisp  = 0.044 + 0.024*e;
     F.bright1 = isCalm ? 0.62 : (0.95 + 0.32*e);
@@ -940,7 +1044,7 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
 
     F.d1 = length(flow) - (0.34 + 0.08*e);
     F.d2 = flow.y + 0.34*sin(flow.x*2.4 + t*0.58);
-    float rm = smoothstep(0.95, 0.28, r) * (0.35 + 0.65*facing);
+    float rm = (1.0 - smoothstep(0.28, 0.95, r)) * (0.35 + 0.65*facing);
     F.mask1 = rm * 0.90;
     F.mask2 = rm * (0.58 + 0.34*e);
     F.darkSide = 0.0;
@@ -971,15 +1075,15 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
     float rad2 = 0.46 + 0.04 + 0.09*uAudio.y + 0.034*uAudio.y*sin(2.0*ea2 - t*1.65 + 1.8);
     float d2 = (er2 - rad2) * sq2 * 1.35;
 
-    float front1 = smoothstep(0.24, -0.24, rp1.y);
-    float front2 = smoothstep(0.24, -0.24, rp2.y);
+    float front1 = 1.0 - smoothstep(-0.24, 0.24, rp1.y);
+    float front2 = 1.0 - smoothstep(-0.24, 0.24, rp2.y);
     float comet1 = 0.52 + 0.60*pwr(0.5 + 0.5*cos(ea1 - t*0.75), 2.0);
     float comet2 = 0.52 + 0.60*pwr(0.5 + 0.5*cos(ea2 - t*1.05 + 2.2), 2.0);
 
     F.d1 = d1;
     F.d2 = d2;
-    F.mask1 = smoothstep(0.98, 0.72, r) * (0.35 + 0.65*facing);
-    F.mask2 = smoothstep(0.98, 0.72, r) * (0.35 + 0.65*facing);
+    F.mask1 = (1.0 - smoothstep(0.72, 0.98, r)) * (0.35 + 0.65*facing);
+    F.mask2 = (1.0 - smoothstep(0.72, 0.98, r)) * (0.35 + 0.65*facing);
     F.front1 = front1;
     F.front2 = front2;
     F.wSpine = 0.028 + 0.018*small;
@@ -1000,7 +1104,7 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
     float f1 = p1.y - (0.34*sin(p1.x*2.4 - t*0.85) + 0.14*p1.x*p1.x - 0.08) * (0.55 + 0.65*e);
     float f2 = -(p2.y + (0.32*sin(p2.x*2.2 + t*0.92 + 0.8) - 0.12*p2.x*p2.x + 0.06) * (0.55 + 0.65*e));
 
-    float rm = smoothstep(0.98, 0.62, r) * (0.35 + 0.65*facing);
+    float rm = (1.0 - smoothstep(0.62, 0.98, r)) * (0.35 + 0.65*facing);
     F.d1 = f1;
     F.d2 = f2;
     F.mask1 = bell(p1.x / 0.74) * rm;
@@ -1135,8 +1239,8 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
 
     F.d1 = length(q - c1) - rad1;
     F.d2 = length(q - c2) - rad2;
-    F.mask1 = life1 * smoothstep(0.98, 0.72, r) * (0.35 + 0.65 * facing);
-    F.mask2 = life2 * smoothstep(0.98, 0.72, r) * (0.35 + 0.65 * facing);
+    F.mask1 = life1 * (1.0 - smoothstep(0.72, 0.98, r)) * (0.35 + 0.65 * facing);
+    F.mask2 = life2 * (1.0 - smoothstep(0.72, 0.98, r)) * (0.35 + 0.65 * facing);
     F.wSpine = (0.024 + 0.028 * ph1) + 0.016 * small;
     F.wDisp  = 0.038;
     F.bright1 = 0.92;
@@ -1158,7 +1262,7 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
 
     float front1 = smoothstep(-0.65, 0.65, z1);
     float front2 = smoothstep(-0.65, 0.65, z2);
-    float env = smoothstep(0.96, 0.58, r) * (0.35 + 0.65 * facing);
+    float env = (1.0 - smoothstep(0.58, 0.96, r)) * (0.35 + 0.65 * facing);
 
     F.warm  = vec3(1.00, 0.46, 0.26);
     F.gold  = vec3(1.00, 0.82, 0.46);
@@ -1180,6 +1284,56 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
     return F;
   }
 
+  // --- 12: EUREKA LIGHTBULB (Sculpted Glowing 3D Liquid-Glass Edison Bulb + Incandescent Filament + Radiant Rays) ---
+  if (proj == 12) {
+    vec2 q = sp;
+    vec2 fq = vec2(abs(q.x), q.y);
+    float pulse = 0.5 + 0.5 * sin(uTime * 3.8);
+    float pulse2 = 0.5 + 0.5 * sin(uTime * 3.8 + 1.57);
+
+    float dTop = length(q - vec2(0.0, 0.13)) - 0.265;
+    float dNeck = sdCapsuleBox(q - vec2(0.0, -0.08), vec2(0.132, 0.185), 0.085);
+    float dBulb = smin(dTop, dNeck, 0.13);
+
+    float dStem = sdSegment(fq, vec2(0.032, -0.175), vec2(0.082, 0.082));
+    float dCoil1 = sdSegment(fq, vec2(0.082, 0.082), vec2(0.038, 0.148));
+    float dCoil2 = sdSegment(fq, vec2(0.038, 0.148), vec2(0.0, 0.098));
+    float dFilament = min(dStem, min(dCoil1, dCoil2));
+
+    float dBase1 = sdSegment(fq, vec2(0.0, -0.340), vec2(0.108, -0.340));
+    float dBase2 = sdSegment(fq, vec2(0.0, -0.408), vec2(0.082, -0.408));
+    float dTip   = length(q - vec2(0.0, -0.464)) - 0.018;
+    float dBase  = min(dBase1, min(dBase2, dTip));
+
+    vec2 rp = vec2(abs(q.x), q.y - 0.13);
+    float rayA = sdSegment(rp, vec2(0.0, 0.365), vec2(0.0, 0.482 + 0.024 * pulse));
+    vec2 dir1 = vec2(0.66913, 0.74314);
+    float rayB = sdSegment(rp, dir1 * 0.365, dir1 * (0.474 + 0.022 * pulse2));
+    vec2 dir2 = vec2(0.99452, 0.10453);
+    float rayC = sdSegment(rp, dir2 * 0.365, dir2 * (0.465 + 0.020 * pulse));
+    vec2 dir3 = vec2(0.84805, -0.52992);
+    float rayD = sdSegment(rp, dir3 * 0.365, dir3 * (0.445 + 0.016 * pulse2));
+    float dRays = min(min(rayA, rayB), min(rayC, rayD));
+
+    F.warm  = vec3(1.00, 0.74, 0.18);
+    F.gold  = vec3(1.00, 0.91, 0.48);
+    F.spine = vec3(1.00, 0.99, 0.93);
+    F.cyan  = vec3(0.98, 0.84, 0.38);
+    F.deep  = vec3(0.42, 0.28, 0.06);
+
+    F.d1 = dBulb;
+    F.d2 = min(dFilament, min(dRays, dBase));
+    F.mask1 = facing;
+    F.mask2 = facing;
+    F.darkSide = 0.52 * (1.0 - smoothstep(0.28, 0.96, r));
+    F.wSpine = 0.022 + 0.014 * small;
+    F.wDisp  = 0.032;
+    F.bright1 = (0.94 + 0.12 * pulse) * facing;
+    F.bright2 = (1.08 + 0.22 * pulse) * facing;
+    F.pearlBowl = 0.86;
+    return F;
+  }
+
   // --- 7: EYES (Superspace Companion × Apple Liquid Glass Pure Luminous Sculpted 3D Eyes) ---
   {
     vec2 fUV = sphUV;
@@ -1192,26 +1346,35 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
     EyeRig rigL = evalEyeRig(-1.0);
     EyeRig rigR = evalEyeRig( 1.0);
 
-    float isHappy  = emoteWeight(1);
-    float isWink   = emoteWeight(2);
-    float isFocus  = emoteWeight(4);
-    float isAmazed = emoteWeight(5);
-    float isSleepy = emoteWeight(6);
-    float isLove   = emoteWeight(7);
-    float isDizzy  = emoteWeight(8);
-    float isJoyful = emoteWeight(10);
+    float isHappy     = emoteWeight(1);
+    float isWink      = emoteWeight(2);
+    float isFocus     = emoteWeight(4);
+    float isAmazed    = emoteWeight(5);
+    float isSleepy    = emoteWeight(6);
+    float isLove      = emoteWeight(7);
+    float isDizzy     = emoteWeight(8);
+    float isJoyful    = emoteWeight(10);
+    float isProud     = emoteWeight(11);
+    float isSurprised = emoteWeight(12);
+
+    EyeColorPalette ep = getEyeColorPalette(uEyeColor);
+    float customEye = (uEyeColor != 0) ? 1.0 : 0.0;
 
     // Apple-quiet Siri-chromatic liquid-light palette
-    F.warm  = mix(vec3(1.00, 0.62, 0.30), vec3(1.00, 0.72, 0.44), max(max(isHappy, isWink), isJoyful));
+    F.warm  = mix(vec3(1.00, 0.62, 0.30), vec3(1.00, 0.72, 0.44), sat(isHappy + isWink + isJoyful + isProud * 0.85));
+    F.warm  = mix(F.warm, mix(ep.cyan, vec3(1.00, 0.88, 0.74), 0.32), customEye * 0.68);
     F.warm  = mix(F.warm, vec3(1.00, 0.34, 0.56), isLove);
     F.gold  = mix(vec3(1.00, 0.90, 0.66), vec3(0.94, 0.93, 0.90), isSleepy);
+    F.gold  = mix(F.gold, mix(ep.cyan, vec3(1.00, 0.96, 0.90), 0.52), customEye * 0.62);
     F.gold  = mix(F.gold, vec3(1.00, 0.72, 0.84), isLove);
     F.spine = vec3(0.99, 0.996, 1.00);
-    F.cyan  = mix(vec3(0.46, 0.86, 1.00), vec3(0.68, 0.82, 0.96), isSleepy);
-    F.cyan  = mix(F.cyan, vec3(0.24, 0.90, 1.00), isFocus);
+    F.cyan  = mix(ep.cyan, mix(ep.cyan, vec3(0.74, 0.82, 0.92), 0.45), isSleepy);
+    F.cyan  = mix(F.cyan, mix(vec3(0.24, 0.90, 1.00), ep.cyan, customEye), isFocus);
+    F.cyan  = mix(F.cyan, mix(vec3(0.66, 0.90, 1.00), mix(ep.cyan, vec3(0.94, 0.97, 1.00), 0.24), customEye), isSurprised);
+    F.cyan  = mix(F.cyan, vec3(0.84, 0.88, 0.98), isProud * 0.45 * (1.0 - customEye * 0.65));
     F.cyan  = mix(F.cyan, vec3(1.00, 0.54, 0.74), isLove);
     F.cyan  = mix(F.cyan, vec3(0.58, 0.56, 1.00), isDizzy);
-    F.deep  = mix(vec3(0.14, 0.36, 0.88), vec3(0.24, 0.32, 0.56), isSleepy);
+    F.deep  = mix(ep.deep, mix(ep.deep, vec3(0.24, 0.32, 0.56), 0.50), isSleepy);
     F.deep  = mix(F.deep, vec3(0.76, 0.14, 0.46), isLove);
     F.deep  = mix(F.deep, vec3(0.36, 0.18, 0.88), isDizzy);
 
@@ -1222,7 +1385,7 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
     F.eyeL = vec2((leftP.x  - rigL.offset.x) / sqX, (leftP.y  - rigL.offset.y) / sqY);
     F.eyeR = vec2((rightP.x - rigR.offset.x) / sqX, (rightP.y - rigR.offset.y) / sqY);
 
-    float vis = (1.0 - 0.18*isSleepy + 0.14*max(isAmazed, isLove)) * facing;
+    float vis = (1.0 - 0.18*isSleepy + 0.14*sat(isAmazed + isLove + isSurprised)) * facing;
     F.mask1 = facing;
     F.mask2 = facing;
     F.fillGlow = 1.0;
@@ -1373,13 +1536,15 @@ void main() {
     vec2 localEye = isLeft ? F.eyeL : F.eyeR;
     EyeRig rig = evalEyeRig(side);
 
-    float isHappy  = emoteWeight(1);
-    float isWink   = emoteWeight(2);
-    float isAmazed = emoteWeight(5);
-    float isLove   = emoteWeight(7);
-    float isDizzy  = emoteWeight(8);
-    float isJoyful = emoteWeight(10);
-    float isWarm   = sat(isHappy + isWink * 0.78 + isLove + isJoyful * 0.88);
+    float isHappy     = emoteWeight(1);
+    float isWink      = emoteWeight(2);
+    float isAmazed    = emoteWeight(5);
+    float isLove      = emoteWeight(7);
+    float isDizzy     = emoteWeight(8);
+    float isJoyful    = emoteWeight(10);
+    float isProud     = emoteWeight(11);
+    float isSurprised = emoteWeight(12);
+    float isWarm      = sat(isHappy + isWink * 0.78 + isLove + isJoyful * 0.88 + isProud * 0.62);
     float isSolidLens = (1.0 - rig.happyArc) * (1.0 - rig.chevronShape) * (1.0 - rig.spiralShape);
     float heroEyeLOD = smoothstep(76.0, 180.0, uSizePx);
 
@@ -1391,34 +1556,42 @@ void main() {
     vec2 dizzyOff = uDizzy * 0.048 * vec2(cos(uTime*11.0 + side*1.6), sin(uTime*11.0 + side*1.6));
     vec2 gazeShift = uEyeGaze * 0.055 + dizzyOff;
     vec2 c1Pos = gazeShift + mix(vec2(-0.042, 0.068), vec2(-0.056, 0.054), isLove);
-    float c1Rad = (0.043 + 0.010 * small) * (1.0 - 0.16 * isLove);
+    float c1Rad = (0.043 + 0.010 * small) * (1.0 - 0.16 * isLove + 0.26 * isSurprised);
     float catch1 = (1.0 - smoothstep(c1Rad * 0.56, c1Rad, length(localEye - c1Pos))) * isSolidLens;
 
     vec2 c2Pos = gazeShift + mix(vec2(0.040, -0.052), vec2(0.046, -0.036), isLove);
-    float c2Rad = 0.021;
+    float c2Rad = 0.021 * (1.0 + 0.32 * isSurprised);
     float catch2 = (1.0 - smoothstep(c2Rad * 0.48, c2Rad, length(localEye - c2Pos))) * isSolidLens * heroEyeLOD;
 
     vec2 focusPos = gazeShift + vec2(-0.022, 0.046);
     float innerCaustic = bell(length(localEye - focusPos) / 0.140) * isSolidLens;
 
-    vec3 darkTint = mix(F.cyan, F.gold, 0.42 * isWarm);
+    EyeColorPalette ep = getEyeColorPalette(uEyeColor);
+    float customEye = (uEyeColor != 0) ? 1.0 : 0.0;
+
+    vec3 darkTint = mix(F.cyan, F.gold, 0.42 * isWarm * (1.0 - customEye * 0.55));
+    darkTint = mix(darkTint, vec3(1.00, 0.86, 0.56), isProud * 0.42 * (1.0 - customEye * 0.55));
     vec3 darkCore = mix(F.spine, darkTint, 0.30 + 0.36 * rimT + 0.28 * upperDome * isSolidLens);
     float lidEdge = 1.0 - smoothstep(rig.upLid - 0.065, rig.upLid + 0.02, localEye.y);
     darkCore *= mix(0.84, 1.0, lidEdge);
 
     vec3 eyeSurfaceDark = darkCore * (0.84 + 0.15 * innerCaustic)
-                        + mix(F.cyan, F.gold, 0.45 * isWarm) * (0.26 * subBounce)
+                        + mix(F.cyan, F.gold, 0.45 * isWarm * (1.0 - customEye * 0.55)) * (0.26 * subBounce)
                         + F.spine * (catch1 * 0.68 + catch2 * 0.42 + isAmazed * 0.20 * bell(length(localEye) / 0.12));
     vec3 eyeLitDark = clamp(eyeSurfaceDark * (0.94 + 0.08 * F.bright1), 0.0, 1.0);
 
-    vec3 opalBase = vec3(0.10, 0.13, 0.22);
-    vec3 opalRim  = vec3(0.24, 0.54, 0.92);
-    opalBase = mix(opalBase, vec3(0.14, 0.42, 0.96), isAmazed);
-    opalRim  = mix(opalRim,  vec3(0.46, 0.84, 1.00), isAmazed);
+    vec3 opalBase = ep.opalBase;
+    vec3 opalRim  = ep.opalRim;
+    vec3 amazedBase = mix(vec3(0.14, 0.42, 0.96), mix(ep.opalBase, ep.opalRim, 0.58), customEye);
+    vec3 amazedRim  = mix(vec3(0.46, 0.84, 1.00), mix(ep.opalRim, vec3(1.0), 0.32), customEye);
+    opalBase = mix(opalBase, amazedBase, isAmazed);
+    opalRim  = mix(opalRim,  amazedRim,  isAmazed);
     opalBase = mix(opalBase, vec3(0.92, 0.24, 0.48), isLove);
     opalRim  = mix(opalRim,  vec3(1.00, 0.58, 0.76), isLove);
     opalBase = mix(opalBase, vec3(0.42, 0.28, 0.88), isDizzy);
     opalRim  = mix(opalRim,  vec3(0.66, 0.54, 0.99), isDizzy);
+    opalRim  = mix(opalRim,  vec3(0.88, 0.68, 0.34), isProud * 0.55 * (1.0 - customEye * 0.55));
+    opalRim  = mix(opalRim,  mix(vec3(0.32, 0.68, 1.00), mix(ep.opalRim, vec3(1.0), 0.22), customEye), isSurprised * 0.65);
 
     vec3 eyeSurfaceLight = mix(opalBase, opalRim, 0.20 * rimT + 0.22 * lowerGrad)
                          + opalRim * (0.34 * subBounce + 0.12 * innerCaustic)
@@ -1436,8 +1609,8 @@ void main() {
     prism += (haloWarm + haloCool) * haloNear * F.fillGlow
            + mix(F.deep, F.warm, 0.28 * isWarm) * haloFar * (0.34 * F.fillGlow);
 
-    // Whisper-quiet 3D subsurface cheek blush on warm joyful expressions (`Happy`, `Wink`, `Love`, `Joyful`)
-    float blushWeight = sat(isHappy * 0.85 + isWink * 0.72 + isLove + isJoyful * 0.92) * heroEyeLOD * F.fillGlow * facing;
+    // Whisper-quiet 3D subsurface cheek blush on warm joyful/proud expressions
+    float blushWeight = sat(isHappy * 0.85 + isWink * 0.72 + isLove + isJoyful * 0.92 + isProud * 0.45) * heroEyeLOD * F.fillGlow * facing;
     vec2 blL = (sphUV - vec2(-0.375, -0.150)) * vec2(0.86, 1.38);
     vec2 blR = (sphUV - vec2( 0.375, -0.150)) * vec2(0.86, 1.38);
     float blushShape = max(bell(length(blL) / 0.118), bell(length(blR) / 0.118));
@@ -1461,6 +1634,19 @@ void main() {
     focalGlint = bell(length(fp - vec2(-0.014, 0.018)) / 0.026) * sparkW;
     prism += F.spine * bell(rq / (0.055 + 0.025*e)) * 0.95 * sparkW;
     prism += F.gold  * bell(rq / (0.145 + 0.045*e)) * 0.45 * sparkW;
+  }
+
+  float eurekaW = ((uProjA == 12) ? (1.0 - m) : 0.0)
+                + ((uProjB == 12) ? m : 0.0);
+  float eurekaInnerHalo = 0.0;
+  if (eurekaW > 0.001) {
+    vec2 bulbC = sphUV * 0.78 - vec2(0.0, 0.12);
+    float er = length(bulbC);
+    float ePulse = 0.93 + 0.07 * sin(uTime * 3.8);
+    float insideBulb = (1.0 - smoothstep(-0.035, 0.055, F.d1)) * facing;
+    prism += vec3(1.00, 0.78, 0.22) * (bell(er / (0.29 * ePulse)) * 0.85 + insideBulb * 0.42) * eurekaW;
+    prism += vec3(1.00, 0.96, 0.80) * bell(er / (0.115 * ePulse)) * 0.85 * eurekaW;
+    eurekaInnerHalo = (bell(er / (0.25 * ePulse)) * 0.56 + insideBulb * 0.30) * eurekaW;
   }
 
   vec3 light = 1.0 - exp(-prism * 1.14);
@@ -1513,6 +1699,7 @@ void main() {
   vec3 beadBase = mix(opalSapph * 0.86, vec3(0.96, 0.42, 0.06), isAmberField);
   colLight = mix(colLight, beadBase, sat(focalSpark * 0.92));
   colLight = mix(colLight, vec3(1.0, 0.99, 0.94), sat(focalGlint * 0.88));
+  colLight = mix(colLight, vec3(1.00, 0.86, 0.36), sat(eurekaInnerHalo * 0.65));
   colLight = mix(colLight, opalEyeHaloCol, sat(opalEyeHaloW));
   colLight = mix(colLight, opalBlushCol, sat(opalBlushW));
   colLight += vec3(1.0, 0.995, 0.995) * sat(crossing * 0.44) * waveWeight;
@@ -1648,6 +1835,11 @@ void main() {
       name: "Helix",
       sub: "Twin braided 3D depth-of-field strands — cross-model synthesis & council resonance.",
       cap: "Synthesizing 3 models…"
+    },
+    {
+      name: "Eureka",
+      sub: "Sculpted glowing glass lightbulb — the instant everything clicks into place.",
+      cap: "Aha! Just spotted why."
     }
   ];
 
@@ -1662,19 +1854,36 @@ void main() {
     { name: "Love",      cap: "Appreciate you!",            yaw:  0.00, pitch:  0.08, roll: -0.05 },
     { name: "Dizzy",     cap: "Whoa, spinning!",            yaw:  0.00, pitch:  0.02, roll:  0.00 },
     { name: "Confused",  cap: "Wait… huh?",                 yaw:  0.22, pitch:  0.10, roll:  0.20 },
-    { name: "Joyful",    cap: "All tests green!",           yaw:  0.00, pitch:  0.12, roll:  0.00 }
+    { name: "Joyful",    cap: "All tests green!",           yaw:  0.00, pitch:  0.12, roll:  0.00 },
+    { name: "Proud",     cap: "Cleanly shipped. Nailed it.", yaw: -0.06, pitch:  0.14, roll: -0.10 },
+    { name: "Surprised", cap: "Whoa — plot twist!",         yaw:  0.00, pitch:  0.16, roll:  0.00 }
   ];
 
-  let targetProj = /^(1[01]|[0-9])$/.test(params.get("proj") ?? "") ? Number(params.get("proj")) : 7;
+  let targetProj = /^(1[0-2]|[0-9])$/.test(params.get("proj") ?? "") ? Number(params.get("proj")) : 7;
   const fromParam = params.get("from");
   const morphParam = params.get("morph");
-  const lockedMorph = morphParam !== null && !Number.isNaN(Number(morphParam)) ? Math.max(0, Math.min(1, Number(morphParam))) : null;
-  let projA = /^(1[01]|[0-9])$/.test(fromParam ?? "") ? Number(fromParam) : targetProj;
+  let lockedMorph = morphParam !== null && !Number.isNaN(Number(morphParam)) ? Math.max(0, Math.min(1, Number(morphParam))) : null;
+  let projA = /^(1[0-2]|[0-9])$/.test(fromParam ?? "") ? Number(fromParam) : targetProj;
   let projB = targetProj;
   let morphPos = lockedMorph !== null ? lockedMorph : 1.0;
   let morphVel = 0.0;
 
-  let targetEmote = /^(10|[0-9])$/.test(params.get("emote") ?? "") ? Number(params.get("emote")) : 0;
+  const EYE_COLORS = [
+    { id: "glacier", name: "Glacier", swatch: "#52c7fa" },
+    { id: "emerald", name: "Emerald", swatch: "#33d69e" },
+    { id: "violet",  name: "Violet",  swatch: "#9e75fa" },
+    { id: "rose",    name: "Rose",    swatch: "#f57aa8" },
+    { id: "amber",   name: "Amber",   swatch: "#f5b33d" },
+    { id: "cobalt",  name: "Cobalt",  swatch: "#478afa" },
+    { id: "frost",   name: "Frost",   swatch: "#ccd9eb" }
+  ];
+  const eyeColorParam = (params.get("eyeColor") ?? "").toLowerCase();
+  let activeEyeColor = EYE_COLORS.findIndex(c => c.id === eyeColorParam);
+  if (activeEyeColor < 0) {
+    activeEyeColor = /^[0-6]$/.test(eyeColorParam) ? Number(eyeColorParam) : 0;
+  }
+
+  let targetEmote = /^(1[0-2]|[0-9])$/.test(params.get("emote") ?? "") ? Number(params.get("emote")) : 0;
   let emoteA = targetEmote, emoteB = targetEmote;
   let emoteMorph = 1.0, emoteMorphVel = 0.0;
 
@@ -1749,7 +1958,7 @@ void main() {
     stripSlots.push({ el: orb, fixedProj: idx });
   });
 
-  // Build Emote rail (shown seamlessly when Eyes projection is active)
+  // Build Emote rail & Eye color swatch rail (shown seamlessly when Eyes projection is active)
   const emoteRail = $("emoteRail");
   const emoteBtns = [];
   EMOTES.forEach((em, idx) => {
@@ -1759,6 +1968,25 @@ void main() {
     eb.addEventListener("click", () => switchEmote(idx));
     emoteRail.appendChild(eb);
     emoteBtns.push(eb);
+  });
+
+  const colorRail = $("colorRail");
+  const colorBtns = [];
+  EYE_COLORS.forEach((col, idx) => {
+    const cb = document.createElement("button");
+    cb.type = "button";
+    cb.className = "color-swatch";
+    cb.style.setProperty("--swatch", col.swatch);
+    cb.title = `${col.name} eyes`;
+    cb.setAttribute("aria-label", `${col.name} eyes`);
+    cb.addEventListener("click", () => {
+      activeEyeColor = idx;
+      triggerBlink(true);
+      squashVel += 1.2;
+      syncUI();
+    });
+    colorRail.appendChild(cb);
+    colorBtns.push(cb);
   });
 
   function switchEmote(nextEmote) {
@@ -1775,7 +2003,7 @@ void main() {
     emoteMorphVel = 1.05;
     // Superspace Companion anticipation blink + elastic squash-and-stretch pop on emote shift
     triggerBlink(true);
-    squashVel += (nextEmote === 5 ? 3.2 : -2.6);
+    squashVel += (nextEmote === 5 || nextEmote === 12 ? 3.2 : -2.6);
     heroScaleVel += 0.44;
     idleTargetYaw = EMOTES[nextEmote].yaw;
     idleTargetPitch = EMOTES[nextEmote].pitch;
@@ -1857,6 +2085,7 @@ void main() {
   });
 
   function switchProjection(nextIdx) {
+    lockedMorph = null;
     if (nextIdx !== 7) {
       pokeComboCount = 0;
     }
@@ -1884,11 +2113,17 @@ void main() {
     railBtns.forEach((b, i) => b.setAttribute("aria-pressed", String(i === targetProj)));
     stripNodes.forEach((b, i) => b.setAttribute("aria-pressed", String(i === targetProj)));
     emoteRail.classList.toggle("visible", isEyes);
+    emoteRail.inert = !isEyes;
+    emoteRail.setAttribute("aria-hidden", String(!isEyes));
     emoteBtns.forEach((b, i) => b.setAttribute("aria-pressed", String(i === targetEmote)));
+    colorRail.classList.toggle("visible", isEyes);
+    colorRail.inert = !isEyes;
+    colorRail.setAttribute("aria-hidden", String(!isEyes));
+    colorBtns.forEach((b, i) => b.setAttribute("aria-pressed", String(i === activeEyeColor)));
   }
 
   // Auto Journey: walks autonomously through the full repertoire of cognitive states, art pieces & emotes!
-  const JOURNEY_SEQ = [7, 1, 2, 3, 4, 11, 8, 5, 6, 7, 9, 10, 0];
+  const JOURNEY_SEQ = [7, 1, 2, 3, 4, 11, 12, 8, 5, 6, 7, 9, 10, 0];
   let journeyStep = 0;
   let journeyTimer = 0;
   const journeyBtn = $("journeyBtn");
@@ -2054,7 +2289,7 @@ void main() {
   gl.clearColor(0, 0, 0, 0);
 
   const U = {};
-  for (const n of ["uBackdrop","uProjA","uProjB","uMorph","uEmoteA","uEmoteB","uEmoteMorph","uBlinkLR","uHeadRot","uEyeGaze","uEyeSquash","uDizzy","uTime","uDay","uRefract","uSizePx","uTilt","uAudio"]) {
+  for (const n of ["uBackdrop","uProjA","uProjB","uMorph","uEmoteA","uEmoteB","uEmoteMorph","uEyeColor","uBlinkLR","uHeadRot","uEyeGaze","uEyeSquash","uDizzy","uTime","uDay","uRefract","uSizePx","uTilt","uAudio"]) {
     U[n] = gl.getUniformLocation(prog, n);
   }
 
@@ -2265,6 +2500,7 @@ void main() {
     gl.uniform1i(U.uEmoteA, emoteA);
     gl.uniform1i(U.uEmoteB, emoteB);
     gl.uniform1f(U.uEmoteMorph, Math.max(0, Math.min(1, emoteMorph)));
+    gl.uniform1i(U.uEyeColor, activeEyeColor);
     gl.uniform2f(U.uBlinkLR, blinkL, blinkR);
     gl.uniform3f(U.uHeadRot, headPose.yaw, headPose.pitch, headPose.roll);
     // True area-preserving squash-and-stretch (`(1/sqrt(s), sqrt(s))` -> determinant == 1.0, matching Metal)

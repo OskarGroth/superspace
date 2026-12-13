@@ -1041,6 +1041,10 @@ public final class WorkspaceController {
                 hostDelegate?.syncWebContent()
             }
 
+        case .setCompanionEyeColor(let color):
+            state.setCompanionEyeColor(color, triggerFeedback: true)
+            state.currentPreferences.save(to: preferencesURL)
+
         case .setPresentationMode(let mode):
             handle(action: .setPresentationMode(mode))
 

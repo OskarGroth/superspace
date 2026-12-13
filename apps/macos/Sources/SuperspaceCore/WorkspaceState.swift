@@ -57,6 +57,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var lightMode: Bool
     public var backdropStyle: BackdropStyle
     public var backdropEnvironment: BackdropEnvironment?
+    public var companionEyeColor: LivingOrbEyeColor
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -70,7 +71,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         voiceReplyPersona: VoiceReplyPersona = .jarvis,
         lightMode: Bool = false,
         backdropStyle: BackdropStyle = .contours,
-        backdropEnvironment: BackdropEnvironment? = nil
+        backdropEnvironment: BackdropEnvironment? = nil,
+        companionEyeColor: LivingOrbEyeColor = .glacier
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -84,6 +86,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.lightMode = lightMode
         self.backdropStyle = backdropStyle
         self.backdropEnvironment = backdropEnvironment
+        self.companionEyeColor = companionEyeColor
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -99,6 +102,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case lightMode
         case backdropStyle
         case backdropEnvironment
+        case companionEyeColor
     }
 
     public init(from decoder: Decoder) throws {
@@ -117,6 +121,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.lightMode = try container.decodeIfPresent(Bool.self, forKey: .lightMode) ?? false
         self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .contours
         self.backdropEnvironment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .backdropEnvironment)
+        self.companionEyeColor = try container.decodeIfPresent(LivingOrbEyeColor.self, forKey: .companionEyeColor) ?? .glacier
     }
 
     public static var defaultFileURL: URL {
@@ -1801,6 +1806,17 @@ public final class WorkspaceState: @unchecked Sendable {
     }
     /// Unified Living Glass Canvas animator driving smooth SDF morphs, 3D gaze, & reaction beats for the Sky Orb.
     public let skyOrbAnimator = LivingOrbAnimator()
+    /// User-chosen Companion eye color palette (persisted in `AppPreferences`, mirrored to `skyOrbAnimator.eyeColor`).
+    public private(set) var companionEyeColor: LivingOrbEyeColor = .glacier
+
+    public func setCompanionEyeColor(_ color: LivingOrbEyeColor, triggerFeedback: Bool = false) {
+        companionEyeColor = color
+        skyOrbAnimator.eyeColor = color
+        if triggerFeedback && skyOrbAnimator.projB == .eyes && !isCompanionOrbProtected {
+            skyOrbAnimator.triggerAnticipationBlink()
+        }
+        markDirty()
+    }
     /// On-device non-deterministic affect director (`FoundationModels` on macOS 26+ with `< 1 ms` `NLEmbedding` fallback).
     public let affectDirector = LivingOrbAffectDirector()
     /// Monotonic main-thread generation invalidated on session switch, higher-priority transitions, or new turns.
@@ -2435,11 +2451,11 @@ public final class WorkspaceState: @unchecked Sendable {
         let base = decayedMoodValence(at: uptime)
         let delta: Float
         switch emote {
-        case .love, .amazed, .joyful: delta = 0.55
-        case .happy, .wink:           delta = 0.30
-        case .skeptical, .confused:   delta = -0.40
-        case .focused:                delta = -0.10
-        case .curious, .sleepy, .dizzy: delta = 0.0
+        case .love, .amazed, .joyful:          delta = 0.55
+        case .happy, .wink, .proud:            delta = 0.35
+        case .skeptical, .confused:            delta = -0.40
+        case .focused:                         delta = -0.10
+        case .curious, .sleepy, .dizzy, .surprised: delta = 0.0
         }
         if abs(delta) > 0.001 {
             companionMoodValence = max(-1.0, min(1.0, base + delta))
@@ -2774,7 +2790,8 @@ public final class WorkspaceState: @unchecked Sendable {
             voiceReplyPersona: voiceReplyPersona,
             lightMode: lightModeTarget,
             backdropStyle: backdropConfig.style,
-            backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil
+            backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil,
+            companionEyeColor: companionEyeColor
         )
     }
 

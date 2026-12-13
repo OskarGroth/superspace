@@ -4,7 +4,77 @@
 
 import { createEffect } from 'solid-js';
 import type { PresenceEmote } from '../../shared/types.ts';
+import { fromStore } from './adapter.ts';
 import type { WebOrbProjection } from './state/presence.ts';
+import { eyeColorStore, type CompanionEyeColor } from './theme.ts';
+
+interface EyePalette {
+  darkMain: string;
+  darkShadow: string;
+  darkGrad: [string, string, string];
+  lightMain: string;
+  lightAmazed: string;
+  lightGrad: [string, string, string];
+}
+
+const EYE_PALETTES: Record<CompanionEyeColor, EyePalette> = {
+  glacier: {
+    darkMain: '#c6e8ff',
+    darkShadow: 'rgba(92, 196, 255, 0.65)',
+    darkGrad: ['#8ed4ff', '#dff4ff', '#ffffff'],
+    lightMain: '#1a2238',
+    lightAmazed: '#246bf5',
+    lightGrad: ['#141a2e', '#1f325e', '#3d88eb'],
+  },
+  emerald: {
+    darkMain: '#7ef5cb',
+    darkShadow: 'rgba(51, 214, 158, 0.65)',
+    darkGrad: ['#42e0ab', '#b8fce2', '#ffffff'],
+    lightMain: '#12382e',
+    lightAmazed: '#149e6f',
+    lightGrad: ['#0f2b23', '#165944', '#24b384'],
+  },
+  violet: {
+    darkMain: '#ccb0ff',
+    darkShadow: 'rgba(158, 117, 250, 0.65)',
+    darkGrad: ['#a77dff', '#e1d1ff', '#ffffff'],
+    lightMain: '#2b1c47',
+    lightAmazed: '#7850eb',
+    lightGrad: ['#22163b', '#412a78', '#8a61eb'],
+  },
+  rose: {
+    darkMain: '#ffb3cf',
+    darkShadow: 'rgba(245, 122, 168, 0.65)',
+    darkGrad: ['#ff85b2', '#ffd6e6', '#ffffff'],
+    lightMain: '#471a2e',
+    lightAmazed: '#de3b79',
+    lightGrad: ['#3b1426', '#7a264b', '#e65c94'],
+  },
+  amber: {
+    darkMain: '#ffe09e',
+    darkShadow: 'rgba(245, 179, 61, 0.65)',
+    darkGrad: ['#ffbd4a', '#ffebc2', '#ffffff'],
+    lightMain: '#422912',
+    lightAmazed: '#d98a1a',
+    lightGrad: ['#38220d', '#734717', '#eb9929'],
+  },
+  cobalt: {
+    darkMain: '#a6caff',
+    darkShadow: 'rgba(71, 138, 250, 0.68)',
+    darkGrad: ['#5c9bff', '#cce0ff', '#ffffff'],
+    lightMain: '#142457',
+    lightAmazed: '#2968f5',
+    lightGrad: ['#101e47', '#1e3c8f', '#387afa'],
+  },
+  frost: {
+    darkMain: '#e6edf7',
+    darkShadow: 'rgba(204, 217, 235, 0.60)',
+    darkGrad: ['#b8c7db', '#eef3fa', '#ffffff'],
+    lightMain: '#2e3340',
+    lightAmazed: '#6b788f',
+    lightGrad: ['#242933', '#495263', '#94a3bd'],
+  },
+};
 
 export interface LivingOrbProps {
   projection: WebOrbProjection;
@@ -46,6 +116,7 @@ function drawLivingOrbFrame(
   emote: PresenceEmote,
   progress: number | undefined,
   light: boolean,
+  eyeColor: CompanionEyeColor,
 ): void {
   const cx = size * 0.5;
   const cy = size * 0.5;
@@ -119,20 +190,34 @@ function drawLivingOrbFrame(
       ctx.translate(ex, ey);
       if (emote === 'skeptical') ctx.rotate(side === 1 ? -0.14 : 0.08);
       if (emote === 'confused') ctx.rotate(side === -1 ? -0.10 : 0.12);
+      if (emote === 'proud') ctx.rotate(-side * 0.06);
       const isLove = emote === 'love';
       const isAmazed = emote === 'amazed';
       const isDizzy = emote === 'dizzy';
+      const isProud = emote === 'proud';
+      const isSurprised = emote === 'surprised';
       const isWarmBlush =
-        emote === 'happy' || emote === 'joyful' || emote === 'wink' || emote === 'love';
+        emote === 'happy' ||
+        emote === 'joyful' ||
+        emote === 'wink' ||
+        emote === 'love' ||
+        emote === 'proud';
       const isHero = size >= 44;
 
-      // Whisper-quiet warm subsurface cheek blush on joyful/happy/wink/love hero orbs
+        // Whisper-quiet warm subsurface cheek blush on joyful/happy/wink/love/proud hero orbs
       if (isWarmBlush && isHero) {
         const bx = side * eyeW * 0.32;
         const by = eyeH * 0.66;
         const br = eyeW * 0.85;
         const bg = ctx.createRadialGradient(bx, by, 0, bx, by, br);
-        bg.addColorStop(0, light ? 'rgba(252, 134, 168, 0.34)' : 'rgba(255, 118, 152, 0.30)');
+        const blushAlphaLight = isProud ? 0.22 : 0.34;
+        const blushAlphaDark = isProud ? 0.20 : 0.30;
+        bg.addColorStop(
+          0,
+          light
+            ? `rgba(252, 134, 168, ${blushAlphaLight})`
+            : `rgba(255, 118, 152, ${blushAlphaDark})`,
+        );
         bg.addColorStop(1, 'rgba(255, 118, 152, 0)');
         ctx.save();
         ctx.fillStyle = bg;
@@ -142,21 +227,22 @@ function drawLivingOrbFrame(
         ctx.restore();
       }
 
+      const eyePal = EYE_PALETTES[eyeColor] ?? EYE_PALETTES.glacier;
       const col = light
         ? isLove
           ? '#eb3d7a'
           : isAmazed
-            ? '#246bf5'
+            ? eyePal.lightAmazed
             : isDizzy
               ? '#6b4ce0'
-              : '#1a2238'
+              : eyePal.lightMain
         : isLove
           ? '#ff70a6'
           : isDizzy
             ? '#9b8aff'
-            : '#c6e8ff';
+            : eyePal.darkMain;
       if (!light) {
-        ctx.shadowColor = isLove ? 'rgba(255, 90, 155, 0.65)' : 'rgba(92, 196, 255, 0.65)';
+        ctx.shadowColor = isLove ? 'rgba(255, 90, 155, 0.65)' : eyePal.darkShadow;
         ctx.shadowBlur = Math.max(2, r * 0.18);
       }
       ctx.fillStyle = col;
@@ -233,6 +319,36 @@ function drawLivingOrbFrame(
           else ctx.lineTo(sx, sy);
         }
         ctx.stroke();
+      } else if (emote === 'proud') {
+        // Proud: cool relaxed half-lidded upper brow + Duchenne cheek-lifted smiling lower arc ("nailed it")
+        const ww = eyeW * 1.14;
+        const hh = eyeH * 0.72;
+        const proudGrad = ctx.createLinearGradient(0, -hh * 0.45, 0, hh * 0.45);
+        if (light) {
+          proudGrad.addColorStop(0, eyePal.lightGrad[0]);
+          proudGrad.addColorStop(0.65, eyePal.lightGrad[1]);
+          proudGrad.addColorStop(1, eyeColor === 'glacier' ? '#d9a441' : eyePal.lightGrad[2]);
+        } else {
+          proudGrad.addColorStop(0, eyePal.darkGrad[0]);
+          proudGrad.addColorStop(0.55, eyeColor === 'glacier' ? '#f2e8cc' : eyePal.darkGrad[1]);
+          proudGrad.addColorStop(1, eyePal.darkGrad[2]);
+        }
+        ctx.fillStyle = proudGrad;
+        ctx.beginPath();
+        ctx.moveTo(-ww * 0.5, -hh * 0.18);
+        ctx.quadraticCurveTo(0, -hh * 0.34, ww * 0.5, -hh * 0.18);
+        ctx.quadraticCurveTo(ww * 0.54, hh * 0.34, ww * 0.36, hh * 0.34);
+        ctx.quadraticCurveTo(0, hh * 0.04, -ww * 0.36, hh * 0.34);
+        ctx.quadraticCurveTo(-ww * 0.54, hh * 0.34, -ww * 0.5, -hh * 0.18);
+        ctx.closePath();
+        ctx.fill();
+        if (hh >= 5.5) {
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+          ctx.beginPath();
+          ctx.arc(-ww * 0.20, -hh * 0.06, Math.max(1.0, ww * 0.14), 0, Math.PI * 2);
+          ctx.fill();
+        }
       } else {
         let wScale = 1.06;
         let hScale = 1.0;
@@ -242,6 +358,9 @@ function drawLivingOrbFrame(
         else if (emote === 'confused') {
           wScale = side === -1 ? 1.18 : 0.76;
           hScale = side === -1 ? 1.10 : 0.74;
+        } else if (isSurprised) {
+          wScale = 1.20;
+          hScale = 1.16;
         }
         const ww = eyeW * wScale;
         const hh = eyeH * hScale;
@@ -249,29 +368,31 @@ function drawLivingOrbFrame(
         // Glossy cabochon depth gradient inside each solid lens
         const eyeGrad = ctx.createLinearGradient(0, -hh * 0.5, 0, hh * 0.5);
         if (light) {
-          eyeGrad.addColorStop(0, '#141a2e');
-          eyeGrad.addColorStop(0.68, '#1f325e');
-          eyeGrad.addColorStop(1, '#3d88eb');
+          eyeGrad.addColorStop(0, eyePal.lightGrad[0]);
+          eyeGrad.addColorStop(0.68, eyePal.lightGrad[1]);
+          eyeGrad.addColorStop(1, isSurprised && eyeColor === 'glacier' ? '#52adff' : eyePal.lightGrad[2]);
         } else {
-          eyeGrad.addColorStop(0, '#8ed4ff');
-          eyeGrad.addColorStop(0.55, '#dff4ff');
-          eyeGrad.addColorStop(1, '#ffffff');
+          eyeGrad.addColorStop(0, eyePal.darkGrad[0]);
+          eyeGrad.addColorStop(0.55, eyePal.darkGrad[1]);
+          eyeGrad.addColorStop(1, eyePal.darkGrad[2]);
         }
         ctx.fillStyle = eyeGrad;
         ctx.beginPath();
         ctx.roundRect(-ww * 0.5, -hh * 0.5, ww, hh, rad);
         ctx.fill();
-        // Twin studio catchlights for genuine Pixar cabochon lens life (scales cleanly at 88px hero where hh ~ 9.5-10.5px)
+        // Twin studio catchlights for genuine Pixar cabochon lens life (enlarged on Surprised)
         if (hh >= 6) {
           ctx.shadowBlur = 0;
+          const c1Mult = isSurprised ? 1.28 : 1.0;
+          const c2Mult = isSurprised ? 1.32 : 1.0;
           ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.94)' : 'rgba(255, 255, 255, 0.96)';
           ctx.beginPath();
-          ctx.arc(-ww * 0.20, -hh * 0.22, Math.max(1.1, ww * 0.17), 0, Math.PI * 2);
+          ctx.arc(-ww * 0.20, -hh * 0.22, Math.max(1.1, ww * 0.17 * c1Mult), 0, Math.PI * 2);
           ctx.fill();
           if (isHero && hh >= 7) {
             ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.76)';
             ctx.beginPath();
-            ctx.arc(ww * 0.18, hh * 0.20, Math.max(0.85, ww * 0.095), 0, Math.PI * 2);
+            ctx.arc(ww * 0.18, hh * 0.20, Math.max(0.85, ww * 0.095 * c2Mult), 0, Math.PI * 2);
             ctx.fill();
           }
         }
@@ -355,6 +476,77 @@ function drawLivingOrbFrame(
     ctx.beginPath();
     ctx.arc(cx + ox, cy + oy, coreR, 0, Math.PI * 2);
     ctx.fill();
+  } else if (proj === 'eureka') {
+    // Glowing 3D Liquid-Glass Lightbulb (`Eureka`)
+    const pulse = 0.5 + 0.5 * Math.sin(t * 3.8);
+    const by = cy - r * 0.14;
+    const br = r * 0.31;
+
+    // Warm sunlit-gold interior bulb bloom
+    const glow = ctx.createRadialGradient(cx, by, br * 0.08, cx, by, r * 0.72);
+    if (light) {
+      glow.addColorStop(0, `rgba(255, 214, 72, ${(0.76 + 0.12 * pulse).toFixed(3)})`);
+      glow.addColorStop(0.5, 'rgba(245, 168, 36, 0.28)');
+      glow.addColorStop(1, 'rgba(245, 168, 36, 0)');
+    } else {
+      glow.addColorStop(0, `rgba(255, 240, 178, ${(0.90 + 0.08 * pulse).toFixed(3)})`);
+      glow.addColorStop(0.45, 'rgba(255, 192, 56, 0.48)');
+      glow.addColorStop(1, 'rgba(255, 168, 24, 0)');
+    }
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(cx, by, r * 0.72, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 7 radiant rays fanning cleanly around the upper bulb
+    ctx.save();
+    ctx.strokeStyle = light ? '#e08e12' : '#ffd86b';
+    ctx.lineWidth = Math.max(1.1, r * 0.055);
+    ctx.lineCap = 'round';
+    const rayAngles = [-Math.PI * 0.5, -Math.PI * 0.26, -Math.PI * 0.74, -Math.PI * 0.04, -Math.PI * 0.96, Math.PI * 0.18, Math.PI * 0.82];
+    for (let i = 0; i < rayAngles.length; i++) {
+      const ang = rayAngles[i]!;
+      const len = r * (0.14 + 0.025 * (i % 2 === 0 ? pulse : 1 - pulse));
+      const r0 = br + r * 0.11;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(ang) * r0, by + Math.sin(ang) * r0);
+      ctx.lineTo(cx + Math.cos(ang) * (r0 + len), by + Math.sin(ang) * (r0 + len));
+      ctx.stroke();
+    }
+
+    // Teardrop glass bulb outline
+    ctx.strokeStyle = light ? '#cf7e0c' : '#fff6d6';
+    ctx.lineWidth = Math.max(1.3, r * 0.068);
+    ctx.beginPath();
+    ctx.arc(cx, by, br, Math.PI * 0.76, Math.PI * 0.24, false);
+    ctx.quadraticCurveTo(cx + br * 0.56, by + br * 1.15, cx + br * 0.44, by + br * 1.52);
+    ctx.lineTo(cx - br * 0.44, by + br * 1.52);
+    ctx.quadraticCurveTo(cx - br * 0.56, by + br * 1.15, cx - Math.cos(Math.PI * 0.24) * br, by + Math.sin(Math.PI * 0.24) * br);
+    ctx.stroke();
+
+    // Glowing V-stem & M-coil filament inside the bulb
+    ctx.strokeStyle = light ? '#ffffff' : '#fffdf0';
+    ctx.lineWidth = Math.max(1.0, r * 0.048);
+    ctx.beginPath();
+    ctx.moveTo(cx - br * 0.16, by + br * 1.18);
+    ctx.lineTo(cx - br * 0.34, by + br * 0.14);
+    ctx.lineTo(cx - br * 0.15, by - br * 0.14);
+    ctx.lineTo(cx, by + br * 0.08);
+    ctx.lineTo(cx + br * 0.15, by - br * 0.14);
+    ctx.lineTo(cx + br * 0.34, by + br * 0.14);
+    ctx.lineTo(cx + br * 0.16, by + br * 1.18);
+    ctx.stroke();
+
+    // Sleek screw-base lines beneath the neck
+    ctx.strokeStyle = light ? '#b86c0a' : '#ffcf66';
+    ctx.lineWidth = Math.max(1.1, r * 0.056);
+    ctx.beginPath();
+    ctx.moveTo(cx - br * 0.36, by + br * 1.82);
+    ctx.lineTo(cx + br * 0.36, by + br * 1.82);
+    ctx.moveTo(cx - br * 0.24, by + br * 2.08);
+    ctx.lineTo(cx + br * 0.24, by + br * 2.08);
+    ctx.stroke();
+    ctx.restore();
   } else if (proj === 'raindrop') {
     const drawRipple = (phase: number, ox: number, oy: number) => {
       const ph = (((t * 0.42 + phase) % 1) + 1) % 1;
@@ -454,6 +646,7 @@ function drawLivingOrbFrame(
 
 export function LivingOrb(props: LivingOrbProps) {
   let canvas: HTMLCanvasElement | undefined;
+  const activeEyeColor = fromStore(eyeColorStore);
 
   createEffect(
     () => ({
@@ -461,6 +654,9 @@ export function LivingOrb(props: LivingOrbProps) {
       emote: props.emote ?? 'curious',
       progress: props.progress,
       size: props.size ?? 22,
+      // Subscribe to `activeEyeColor()` ONLY while rendering `eyes` so eye-color changes
+      // never dispose or restart protected `needs_you` / `eureka` / wave animations.
+      eyeColor: props.projection === 'eyes' ? activeEyeColor() : 'glacier',
     }),
     (cfg) => {
       const el = canvas;
@@ -492,7 +688,16 @@ export function LivingOrb(props: LivingOrbProps) {
         syncBackingSize();
         ctx.save();
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        drawLivingOrbFrame(ctx, cfg.size, sec, cfg.projection, cfg.emote, cfg.progress, isLightTheme());
+        drawLivingOrbFrame(
+          ctx,
+          cfg.size,
+          sec,
+          cfg.projection,
+          cfg.emote,
+          cfg.progress,
+          isLightTheme(),
+          cfg.eyeColor,
+        );
         ctx.restore();
       };
 

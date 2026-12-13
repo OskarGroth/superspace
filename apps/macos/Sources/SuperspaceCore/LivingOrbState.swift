@@ -17,6 +17,7 @@ public enum LivingOrbProjection: Int, CaseIterable, Sendable {
     case lunarEclipse = 9  // Sculptural obsidian moon & diamond-ring corona
     case raindrop = 10     // Acoustic crystal surface interference ripples
     case helix = 11        // Twin braided 3D depth-of-field resonance helix
+    case eureka = 12       // Sculpted glowing 3D glass lightbulb ("aha!" breakthrough)
 
     /// Maps legacy 4-state `orbState` scalars (`0=calm, 1=working, 2=waiting, 3=voice`)
     /// onto semantic Living Glass Canvas projections.
@@ -43,6 +44,88 @@ public enum LivingOrbEmote: Int, CaseIterable, Sendable {
     case dizzy = 8
     case confused = 9
     case joyful = 10
+    case proud = 11
+    case surprised = 12
+}
+
+/// User-customizable Superspace Companion eye color palette (packed in 4 bits of `fillColor.x`; `0` = legacy default).
+/// Applies strictly to Companion `Eyes` optics — never alters host-owned `Needs you` semantic amber.
+public enum LivingOrbEyeColor: Int, CaseIterable, Codable, Equatable, Sendable {
+    case glacier = 0
+    case emerald = 1
+    case violet = 2
+    case rose = 3
+    case amber = 4
+    case cobalt = 5
+    case frost = 6
+
+    public var id: String {
+        switch self {
+        case .glacier: return "glacier"
+        case .emerald: return "emerald"
+        case .violet: return "violet"
+        case .rose: return "rose"
+        case .amber: return "amber"
+        case .cobalt: return "cobalt"
+        case .frost: return "frost"
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .glacier: return "Glacier"
+        case .emerald: return "Emerald"
+        case .violet: return "Violet"
+        case .rose: return "Rose"
+        case .amber: return "Amber"
+        case .cobalt: return "Cobalt"
+        case .frost: return "Frost"
+        }
+    }
+
+    /// Quiet studio swatch color used by Settings UI dots.
+    public var swatchColor: SIMD4<Float> {
+        switch self {
+        case .glacier: return SIMD4<Float>(0.32, 0.78, 0.98, 1.0)
+        case .emerald: return SIMD4<Float>(0.20, 0.84, 0.62, 1.0)
+        case .violet:  return SIMD4<Float>(0.62, 0.46, 0.98, 1.0)
+        case .rose:    return SIMD4<Float>(0.96, 0.48, 0.66, 1.0)
+        case .amber:   return SIMD4<Float>(0.96, 0.70, 0.24, 1.0)
+        case .cobalt:  return SIMD4<Float>(0.28, 0.54, 0.98, 1.0)
+        case .frost:   return SIMD4<Float>(0.80, 0.85, 0.92, 1.0)
+        }
+    }
+
+    public init?(name: String) {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "glacier", "default", "cyan": self = .glacier
+        case "emerald", "mint", "green": self = .emerald
+        case "violet", "purple", "amethyst": self = .violet
+        case "rose", "pink", "sakura": self = .rose
+        case "amber", "gold", "honey": self = .amber
+        case "cobalt", "blue", "sapphire": self = .cobalt
+        case "frost", "silver", "white": self = .frost
+        default: return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let str = try? single.decode(String.self), let parsed = LivingOrbEyeColor(name: str) {
+            self = parsed
+            return
+        }
+        if let raw = try? single.decode(Int.self), let parsed = LivingOrbEyeColor(rawValue: raw) {
+            self = parsed
+            return
+        }
+        self = .glacier
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var single = encoder.singleValueContainer()
+        try single.encode(id)
+    }
 }
 
 /// A single timed beat inside a multi-beat Superspace Companion reaction choreography.
@@ -135,32 +218,35 @@ public enum LivingOrbReaction: Equatable, Sendable {
                 LivingOrbBeat(projection: .eyes, emote: .sleepy, duration: 0.60, lookX: 0.0, lookY: -0.10)
             ]
         case .showcase:
-            // Proud, fluid tour through every Living Glass cognitive mode followed by all 11 Companion face emotes
+            // Bounded 13.92s tour: 12 projection-morphing beats × 0.76s (> 0.72s projection morph) +
+            // 12 in-place face emote beats × 0.40s (> 0.34s emote morph) — every morph reaches 100% cleanly within 15s.
             return [
-                // Act 1: Living Glass Cognitive & Ambient Modes
-                LivingOrbBeat(projection: .calm, emote: .happy, duration: 1.35, lookX: 0.0, lookY: 0.0, label: "Mode · Calm Horizon"),
-                LivingOrbBeat(projection: .listening, emote: .curious, duration: 1.40, lookX: 0.0, lookY: 0.04, label: "Mode · Acoustic Wave"),
-                LivingOrbBeat(projection: .thinking, emote: .focused, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Ferrofluid Thinking"),
-                LivingOrbBeat(projection: .exploring, emote: .curious, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Nebula Exploring"),
-                LivingOrbBeat(projection: .orchestrating, emote: .focused, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Orbital Orchestrating"),
-                LivingOrbBeat(projection: .converging, emote: .focused, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Caustic Converging"),
-                LivingOrbBeat(projection: .progressArc, emote: .focused, duration: 1.45, lookX: 0.0, lookY: 0.0, label: "Mode · Progress Horizon", progress: 0.78),
-                LivingOrbBeat(projection: .lunarEclipse, emote: .curious, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Lunar Eclipse"),
-                LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 1.45, lookX: 0.0, lookY: 0.0, label: "Mode · Raindrop Ripples"),
-                LivingOrbBeat(projection: .helix, emote: .curious, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Resonance Helix"),
-                // Act 2: All 11 Companion Luminous Face Emotes
-                LivingOrbBeat(projection: .eyes, emote: .curious, duration: 1.30, lookX: 0.14, lookY: 0.08, label: "Emote · Curious"),
-                LivingOrbBeat(projection: .eyes, emote: .happy, duration: 1.30, lookX: 0.0, lookY: 0.12, label: "Emote · Happy"),
-                LivingOrbBeat(projection: .eyes, emote: .wink, duration: 1.30, lookX: -0.16, lookY: 0.08, label: "Emote · Wink"),
-                LivingOrbBeat(projection: .eyes, emote: .amazed, duration: 1.35, lookX: 0.0, lookY: 0.18, label: "Emote · Amazed"),
-                LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 1.35, lookX: 0.0, lookY: 0.16, label: "Emote · Joyful"),
-                LivingOrbBeat(projection: .eyes, emote: .love, duration: 1.35, lookX: 0.08, lookY: 0.14, label: "Emote · Love"),
-                LivingOrbBeat(projection: .eyes, emote: .focused, duration: 1.25, lookX: 0.0, lookY: -0.10, label: "Emote · Focused"),
-                LivingOrbBeat(projection: .eyes, emote: .skeptical, duration: 1.30, lookX: 0.24, lookY: 0.08, label: "Emote · Skeptical"),
-                LivingOrbBeat(projection: .eyes, emote: .confused, duration: 1.30, lookX: -0.22, lookY: 0.10, label: "Emote · Confused"),
-                LivingOrbBeat(projection: .eyes, emote: .dizzy, duration: 1.35, lookX: 0.0, lookY: 0.04, label: "Emote · Dizzy"),
-                LivingOrbBeat(projection: .eyes, emote: .sleepy, duration: 1.30, lookX: 0.0, lookY: -0.14, label: "Emote · Sleepy"),
-                LivingOrbBeat(projection: .eyes, emote: .happy, duration: 1.15, lookX: 0.0, lookY: 0.10, label: "Ready")
+                // Act 1: All 11 Living Glass Cognitive & Ambient Art Modes (each >= 0.76s so 0.72s SDF morph completes 100%)
+                LivingOrbBeat(projection: .calm, emote: .happy, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Calm Horizon"),
+                LivingOrbBeat(projection: .listening, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.04, label: "Mode · Acoustic Wave"),
+                LivingOrbBeat(projection: .thinking, emote: .focused, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Ferrofluid Thinking"),
+                LivingOrbBeat(projection: .exploring, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Nebula Exploring"),
+                LivingOrbBeat(projection: .orchestrating, emote: .focused, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Orbital Orchestrating"),
+                LivingOrbBeat(projection: .converging, emote: .focused, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Caustic Converging"),
+                LivingOrbBeat(projection: .progressArc, emote: .focused, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Progress Horizon", progress: 0.78),
+                LivingOrbBeat(projection: .lunarEclipse, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Lunar Eclipse"),
+                LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Raindrop Ripples"),
+                LivingOrbBeat(projection: .helix, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Resonance Helix"),
+                LivingOrbBeat(projection: .eureka, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.06, label: "Mode · Eureka Lightbulb"),
+                // Act 2: All 13 Companion Luminous Face Emotes (first `.eyes` entry gets 0.76s for 0.72s projection morph; remaining 12 get 0.40s for 0.34s emote morph)
+                LivingOrbBeat(projection: .eyes, emote: .curious, duration: 0.76, lookX: 0.14, lookY: 0.08, label: "Emote · Curious"),
+                LivingOrbBeat(projection: .eyes, emote: .happy, duration: 0.40, lookX: 0.0, lookY: 0.12, label: "Emote · Happy"),
+                LivingOrbBeat(projection: .eyes, emote: .wink, duration: 0.40, lookX: -0.16, lookY: 0.08, label: "Emote · Wink"),
+                LivingOrbBeat(projection: .eyes, emote: .proud, duration: 0.40, lookX: 0.08, lookY: 0.14, label: "Emote · Proud"),
+                LivingOrbBeat(projection: .eyes, emote: .surprised, duration: 0.40, lookX: 0.0, lookY: 0.14, label: "Emote · Surprised"),
+                LivingOrbBeat(projection: .eyes, emote: .amazed, duration: 0.40, lookX: 0.0, lookY: 0.18, label: "Emote · Amazed"),
+                LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 0.40, lookX: 0.0, lookY: 0.16, label: "Emote · Joyful"),
+                LivingOrbBeat(projection: .eyes, emote: .love, duration: 0.40, lookX: 0.08, lookY: 0.14, label: "Emote · Love"),
+                LivingOrbBeat(projection: .eyes, emote: .focused, duration: 0.40, lookX: 0.0, lookY: -0.10, label: "Emote · Focused"),
+                LivingOrbBeat(projection: .eyes, emote: .skeptical, duration: 0.40, lookX: 0.24, lookY: 0.08, label: "Emote · Skeptical"),
+                LivingOrbBeat(projection: .eyes, emote: .confused, duration: 0.40, lookX: -0.22, lookY: 0.10, label: "Emote · Confused"),
+                LivingOrbBeat(projection: .eyes, emote: .dizzy, duration: 0.40, lookX: 0.0, lookY: 0.04, label: "Emote · Dizzy"),
+                LivingOrbBeat(projection: .eyes, emote: .sleepy, duration: 0.40, lookX: 0.0, lookY: -0.14, label: "Emote · Sleepy")
             ]
         }
     }
@@ -432,7 +518,12 @@ public enum LivingOrbSpeechCueParser {
             tagKeys: ["helix", "resonance_helix"],
             phrases: ["resonance helix", "helix mode", "helix"]
         ),
-        // 11 Companion luminous face emotes
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "eureka", projection: .eureka, emote: .curious, label: "Mode · Eureka Lightbulb", lookX: 0.0, lookY: 0.06),
+            tagKeys: ["eureka", "lightbulb", "bulb", "idea", "aha"],
+            phrases: ["eureka lightbulb", "eureka mode", "lightbulb mode", "light bulb", "lightbulb", "eureka"]
+        ),
+        // 13 Companion luminous face emotes
         CueRule(
             cue: LivingOrbSpeechCue(key: "curious", projection: .eyes, emote: .curious, label: "Emote · Curious", lookX: 0.14, lookY: 0.08),
             tagKeys: ["curious"],
@@ -457,6 +548,16 @@ public enum LivingOrbSpeechCueParser {
             cue: LivingOrbSpeechCue(key: "joyful", projection: .eyes, emote: .joyful, label: "Emote · Joyful", lookX: 0.0, lookY: 0.16),
             tagKeys: ["joyful"],
             phrases: ["joyful", "overjoyed"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "proud", projection: .eyes, emote: .proud, label: "Emote · Proud", lookX: 0.08, lookY: 0.14),
+            tagKeys: ["proud", "smug"],
+            phrases: ["proud emote", "proud face", "proud eyes", "proud", "smug"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "surprised", projection: .eyes, emote: .surprised, label: "Emote · Surprised", lookX: 0.0, lookY: 0.14),
+            tagKeys: ["surprised", "whoa"],
+            phrases: ["surprised emote", "surprised face", "surprised eyes", "surprised"]
         ),
         CueRule(
             cue: LivingOrbSpeechCue(key: "love", projection: .eyes, emote: .love, label: "Emote · Love", lookX: 0.08, lookY: 0.14),
@@ -791,6 +892,7 @@ public struct LivingOrbParams: Equatable, Sendable {
     public var eyeGazeY: Float         // -1..1 internal optical caustic gaze lead Y
     public var audioLevel: Float       // 0..1 live voice/audio amplitude
     public var eyeSquash: Float        // 0.68..1.32 area-preserving Pixar squash-and-stretch (1.0 = neutral)
+    public var eyeColor: LivingOrbEyeColor // 0..6 user-customizable Companion eye color palette (0 = Glacier)
 
     public init(
         projA: LivingOrbProjection = .calm,
@@ -806,7 +908,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         eyeGazeX: Float = 0,
         eyeGazeY: Float = 0,
         audioLevel: Float = 0,
-        eyeSquash: Float = 1.0
+        eyeSquash: Float = 1.0,
+        eyeColor: LivingOrbEyeColor = .glacier
     ) {
         self.projA = projA
         self.projB = projB
@@ -822,6 +925,7 @@ public struct LivingOrbParams: Equatable, Sendable {
         self.eyeGazeY = eyeGazeY
         self.audioLevel = audioLevel
         self.eyeSquash = eyeSquash
+        self.eyeColor = eyeColor
     }
 
     /// Convenience static configuration for a settled projection (no active morph).
@@ -834,7 +938,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         blink: Float = 0,
         eyeGaze: SIMD2<Float> = .zero,
         audioLevel: Float = 0,
-        eyeSquash: Float = 1.0
+        eyeSquash: Float = 1.0,
+        eyeColor: LivingOrbEyeColor = .glacier
     ) -> LivingOrbParams {
         LivingOrbParams(
             projA: projection,
@@ -850,8 +955,18 @@ public struct LivingOrbParams: Equatable, Sendable {
             eyeGazeX: eyeGaze.x,
             eyeGazeY: eyeGaze.y,
             audioLevel: audioLevel,
-            eyeSquash: eyeSquash
+            eyeSquash: eyeSquash,
+            eyeColor: eyeColor
         )
+    }
+
+    /// Packs `projA` (bits 0..3), `eyeColor` (bits 4..7), and an explicit payload-presence marker (bit 8 = 256)
+    /// into a single exact integer float (`256..511`). Eliminates zero-valued payload ambiguity (`projA == .calm`,
+    /// `morph == 0`, `eyeColor == .glacier`) while legacy callers emitting `fillColor.x == 0` still fall back cleanly.
+    public var packedProjAAndEyeColor: Float {
+        let p = max(0, min(15, projA.rawValue))
+        let c = max(0, min(15, eyeColor.rawValue))
+        return Float(256 | p | (c << 4))
     }
 
     /// Packs exact integer `emoteA` (bits 0..3), `emoteB` (bits 4..7), 6-bit quantized `eyeSquash`
@@ -883,6 +998,7 @@ public final class LivingOrbAnimator {
 
     public private(set) var emoteA: LivingOrbEmote = .curious
     public private(set) var emoteB: LivingOrbEmote = .curious
+    public var eyeColor: LivingOrbEyeColor = .glacier
     public private(set) var emoteMorph: Float = 1.0
 
     public private(set) var headYaw: Float = 0
@@ -1294,7 +1410,8 @@ public final class LivingOrbAnimator {
             eyeGazeX: eyeGazeX,
             eyeGazeY: eyeGazeY,
             audioLevel: audioLevel,
-            eyeSquash: eyeSquash
+            eyeSquash: eyeSquash,
+            eyeColor: eyeColor
         )
     }
 
@@ -1319,6 +1436,13 @@ public final class LivingOrbAnimator {
             case .joyful, .amazed, .love:
                 pitchVel = max(-3.5, min(3.5, pitchVel + 1.25))
                 squashVel = max(-5.0, min(5.0, squashVel + 1.85))
+            case .surprised:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 1.05))
+                squashVel = max(-5.0, min(5.0, squashVel + 2.25))
+            case .proud:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 0.90))
+                rollVel = max(-3.5, min(3.5, rollVel - 0.70))
+                squashVel = max(-5.0, min(5.0, squashVel + 0.85))
             case .happy, .wink:
                 pitchVel = max(-3.5, min(3.5, pitchVel + 0.75))
                 rollVel = max(-3.5, min(3.5, rollVel + (beat.emote == .wink ? 0.95 : -0.55)))
@@ -1342,6 +1466,8 @@ public final class LivingOrbAnimator {
         morph = 0.0
         if next == .eyes {
             triggerAnticipationBlink()
+        } else if next == .eureka {
+            pitchVel = max(-3.5, min(3.5, pitchVel + 1.10))
         }
     }
 
@@ -1351,6 +1477,7 @@ public final class LivingOrbAnimator {
         case .skeptical: return 0.11
         case .confused: return 0.19
         case .wink: return -0.08
+        case .proud: return -0.10
         case .curious: return 0.03
         case .love: return -0.05
         default: return 0.0

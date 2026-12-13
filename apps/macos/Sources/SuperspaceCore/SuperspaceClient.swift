@@ -4307,6 +4307,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             case "eclipse", "lunar_eclipse": projection = .lunarEclipse
             case "raindrop": projection = .raindrop
             case "helix": projection = .helix
+            case "eureka", "lightbulb": projection = .eureka
             case "needs_you", "needsyou":
                 // Security invariant: never allow presence events to spoof host amber alerts.
                 return nil
@@ -4329,6 +4330,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             case "dizzy": emote = .dizzy
             case "confused": emote = .confused
             case "joyful": emote = .joyful
+            case "proud": emote = .proud
+            case "surprised": emote = .surprised
             default:
                 return nil
             }

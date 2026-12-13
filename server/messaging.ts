@@ -1199,7 +1199,7 @@ export class Messaging extends EventEmitter {
       if (!projection) projection = 'progress';
     }
 
-    let durationMs = 3500;
+    let durationMs = reaction === 'showcase' ? 15_000 : 3500;
     if (args.durationMs !== undefined) {
       if (typeof args.durationMs !== 'number' || !Number.isFinite(args.durationMs)) {
         return { text: 'durationMs must be a finite number (500–15000).', error: true };

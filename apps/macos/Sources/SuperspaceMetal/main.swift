@@ -130,6 +130,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.voiceReplyMode = savedPrefs.voiceReplyMode
             wsState.voiceReplyPersona = savedPrefs.voiceReplyPersona
             wsState.setLightMode(savedPrefs.lightMode, immediate: true)
+            wsState.setCompanionEyeColor(savedPrefs.companionEyeColor)
             wsState.backdropConfig.style = savedPrefs.backdropStyle
             if let savedEnv = savedPrefs.backdropEnvironment {
                 wsState.backdropConfig.environment = savedEnv

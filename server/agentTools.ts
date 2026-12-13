@@ -59,7 +59,7 @@ Living Generative Surface Guide:
 - Use get_workspace / mutate_workspace for multi-slot stage choreography or propose_widget for reusable scoped widgets.
 - Connected Client Mac apps: the user may connect from another Mac (e.g. a MacBook Pro while you run on a Mac Studio). When asked to open, show, or work with a desktop app (Signal, Messages, Safari, Linear, Notes, Slack, etc.), call list_client_apps first to see what is open or installed on their connected Mac, and call present_client_app to stream that live app window into their Space. Never assume an app is missing just because it is not installed on this host machine. present_client_app is strictly visual presentation (it never clicks, types, or sends messages on the user's behalf).
 - Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
-- Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 10 Living Glass modes and all 11 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:thinking], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:love], [orb:focused], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").`;
+- Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:thinking], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:focused], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -624,17 +624,17 @@ export const TOOL_SPECS: ToolSpec[] = [
         projection: {
           type: 'string',
           enum: [...PRESENCE_PROJECTIONS],
-          description: 'Optional Living Glass projection (calm, listening, thinking, exploring, orchestrating, converging, eyes, progress, eclipse, raindrop, helix)',
+          description: 'Optional Living Glass projection (calm, listening, thinking, exploring, orchestrating, converging, eyes, progress, eclipse, raindrop, helix, eureka)',
         },
         emote: {
           type: 'string',
           enum: [...PRESENCE_EMOTES],
-          description: 'Optional Superspace Companion eye expression (curious, happy, wink, skeptical, focused, amazed, sleepy, love, dizzy, confused, joyful)',
+          description: 'Optional Superspace Companion eye expression (curious, happy, wink, skeptical, focused, amazed, sleepy, love, dizzy, confused, joyful, proud, surprised)',
         },
         reaction: {
           type: 'string',
           enum: [...PRESENCE_REACTIONS],
-          description: 'Optional choreographed multi-beat reaction (celebrate, wink, skeptical, love, dizzy, or showcase to proudly walk through all modes and all 11 face emotes)',
+          description: 'Optional choreographed multi-beat reaction (celebrate, wink, skeptical, love, dizzy, or showcase for a bounded 15s multi-beat walkthrough of all modes and all 13 face emotes on macOS / highlight preview on web)',
         },
         progress: {
           type: 'number',
@@ -646,7 +646,7 @@ export const TOOL_SPECS: ToolSpec[] = [
           type: 'integer',
           minimum: 500,
           maximum: 15000,
-          description: 'Optional duration in milliseconds before settling back to normal state (500–15000, default 3500)',
+          description: 'Optional duration in milliseconds before settling back to normal state (500–15000, default 3500; 15000 for showcase)',
         },
       },
       additionalProperties: false,
@@ -1053,15 +1053,15 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
           projection: z
             .enum(PRESENCE_PROJECTIONS)
             .optional()
-            .describe('Optional Living Glass projection (calm, listening, thinking, exploring, orchestrating, converging, eyes, progress, eclipse, raindrop, helix)'),
+            .describe('Optional Living Glass projection (calm, listening, thinking, exploring, orchestrating, converging, eyes, progress, eclipse, raindrop, helix, eureka)'),
           emote: z
             .enum(PRESENCE_EMOTES)
             .optional()
-            .describe('Optional Superspace Companion eye expression (curious, happy, wink, skeptical, focused, amazed, sleepy, love, dizzy, confused, joyful)'),
+            .describe('Optional Superspace Companion eye expression (curious, happy, wink, skeptical, focused, amazed, sleepy, love, dizzy, confused, joyful, proud, surprised)'),
           reaction: z
             .enum(PRESENCE_REACTIONS)
             .optional()
-            .describe('Optional choreographed multi-beat reaction (celebrate, wink, skeptical, love, dizzy, or showcase to proudly walk through all modes and all 11 face emotes)'),
+            .describe('Optional choreographed multi-beat reaction (celebrate, wink, skeptical, love, dizzy, or showcase for a bounded 15s multi-beat walkthrough of all modes and all 13 face emotes on macOS / highlight preview on web)'),
           progress: z
             .number()
             .min(0)
@@ -1074,7 +1074,7 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .min(500)
             .max(15000)
             .optional()
-            .describe('Optional duration in milliseconds before settling back to normal state (500–15000, default 3500)'),
+            .describe('Optional duration in milliseconds before settling back to normal state (500–15000, default 3500; 15000 for showcase)'),
         },
         async (args, extra) => run('set_presence', args, extra),
       ),

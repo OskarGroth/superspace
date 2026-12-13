@@ -111,8 +111,12 @@ describe('Living Glass Companion set_presence MCP tool', () => {
   it('registers set_presence in SUPERSPACE_TOOLS, TOOL_SPECS, and Claude MCP adapter without needs_you', async () => {
     expect(SUPERSPACE_TOOLS).toContain('set_presence');
     expect(PRESENCE_PROJECTIONS as readonly string[]).not.toContain('needs_you');
+    expect(PRESENCE_PROJECTIONS).toContain('eureka');
     expect(PRESENCE_EMOTES).toContain('amazed');
     expect(PRESENCE_EMOTES).toContain('love');
+    expect(PRESENCE_EMOTES).toContain('proud');
+    expect(PRESENCE_EMOTES).toContain('surprised');
+    expect(PRESENCE_EMOTES).toHaveLength(13);
     expect(PRESENCE_REACTIONS).toContain('celebrate');
 
     const spec = TOOL_SPECS.find((t) => t.name === 'set_presence');
@@ -188,6 +192,20 @@ describe('Living Glass Companion set_presence MCP tool', () => {
         durationMs: 3500,
       });
 
+      // 3b. New Wave 7 emotes (`proud`, `surprised`) + `eureka` lightbulb projection accepted cleanly
+      for (const emote of ['proud', 'surprised'] as const) {
+        const res = await invokeTool(driver, sid, 'set_presence', { projection: 'eyes', emote });
+        expect(res.error).toBeUndefined();
+      }
+      const resEureka = await invokeTool(driver, sid, 'set_presence', { projection: 'eureka' });
+      expect(resEureka.error).toBeUndefined();
+      const resShowcase = await invokeTool(driver, sid, 'set_presence', { reaction: 'showcase' });
+      expect(resShowcase.error).toBeUndefined();
+      expect(emitted).toHaveLength(7);
+      expect(emitted.slice(3, 5).map((e) => e.emote)).toEqual(['proud', 'surprised']);
+      expect(emitted[5]?.projection).toBe('eureka');
+      expect(emitted[6]).toMatchObject({ reaction: 'showcase', durationMs: 15_000 });
+
       // 4. Strictly rejects needs_you spoofing, unknown values, empty payload, and extra keys
       const spoof = await invokeTool(driver, sid, 'set_presence', { projection: 'needs_you' });
       expect(spoof.error).toBe(true);
@@ -209,7 +227,7 @@ describe('Living Glass Companion set_presence MCP tool', () => {
       expect(extraKey.error).toBe(true);
 
       // No invalid call should have emitted an SSE event
-      expect(emitted).toHaveLength(3);
+      expect(emitted).toHaveLength(7);
     } finally {
       messaging.close();
       db.close();
@@ -246,6 +264,21 @@ describe('Living Glass Companion set_presence MCP tool', () => {
     expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession.s5, now })).toEqual({
       projection: 'eyes',
       emote: 'amazed',
+    });
+
+    // Accepts Wave 7 emotes & `eureka` lightbulb projection in web/mobile SSE presence store
+    for (const emote of ['proud', 'surprised'] as const) {
+      const sid = `s-${emote}`;
+      expect(applyPresenceEvent({ sessionId: sid, projection: 'eyes', emote, durationMs: 2000 }, now)).toBe(true);
+      expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession[sid], now })).toEqual({
+        projection: 'eyes',
+        emote,
+      });
+    }
+    expect(applyPresenceEvent({ sessionId: 's-eureka', projection: 'eureka', durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession['s-eureka'], now })).toEqual({
+      projection: 'eureka',
+      emote: 'curious',
     });
 
     // Host waiting strictly preempts agent presence

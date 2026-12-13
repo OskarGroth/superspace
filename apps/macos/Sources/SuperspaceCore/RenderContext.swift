@@ -379,7 +379,7 @@ public final class RenderContext {
             rect: SIMD4<Float>(x * scale, y * scale, size * scale, size * scale),
             clipRect: clipPx,
             fillColor: SIMD4<Float>(
-                Float(params.projA.rawValue),
+                params.packedProjAAndEyeColor,
                 params.packedEmote,
                 params.headYaw,
                 params.headPitch

@@ -44,6 +44,7 @@ export const PRESENCE_PROJECTIONS = [
   'eclipse',
   'raindrop',
   'helix',
+  'eureka',
 ] as const;
 export type PresenceProjection = (typeof PRESENCE_PROJECTIONS)[number];
 
@@ -60,6 +61,8 @@ export const PRESENCE_EMOTES = [
   'dizzy',
   'confused',
   'joyful',
+  'proud',
+  'surprised',
 ] as const;
 export type PresenceEmote = (typeof PRESENCE_EMOTES)[number];
 

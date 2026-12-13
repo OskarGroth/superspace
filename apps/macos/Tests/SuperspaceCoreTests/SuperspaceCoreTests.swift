@@ -4620,7 +4620,7 @@ final class SuperspaceCoreTests: XCTestCase {
 
         let scale: Float = 2.0
         let widthPt: Float = 1140
-        let heightPt: Float = 1020
+        let heightPt: Float = 1384
         let widthPx = Int(widthPt * scale)
         let heightPx = Int(heightPt * scale)
 
@@ -4666,19 +4666,20 @@ final class SuperspaceCoreTests: XCTestCase {
             : SIMD4<Float>(0.78, 0.80, 0.86, 0.86)
         bgCtx.addSolidRect(x: 0, y: 0, w: widthPt, h: heightPt, radius: 0, fill: bgFill)
         // Bottom refraction split panels: Left Dark Obsidian, Right Nordic Daylight
-        bgCtx.addSolidRect(x: 0, y: 780, w: 570, h: 240, radius: 0, fill: SIMD4<Float>(0.024, 0.025, 0.032, 1.0))
-        bgCtx.addSolidRect(x: 570, y: 780, w: 570, h: 240, radius: 0, fill: SIMD4<Float>(0.955, 0.960, 0.972, 1.0))
-        bgCtx.drawLine("Superspace", x: 118, y: 862, role: .semibold, sizePt: 58, color: SIMD4<Float>(0.92, 0.94, 0.98, 0.88), opacity: 1.0)
-        bgCtx.drawLine("Superspace", x: 688, y: 862, role: .semibold, sizePt: 58, color: SIMD4<Float>(0.08, 0.09, 0.12, 0.85), opacity: 1.0)
+        bgCtx.addSolidRect(x: 0, y: 1144, w: 570, h: 240, radius: 0, fill: SIMD4<Float>(0.024, 0.025, 0.032, 1.0))
+        bgCtx.addSolidRect(x: 570, y: 1144, w: 570, h: 240, radius: 0, fill: SIMD4<Float>(0.955, 0.960, 0.972, 1.0))
+        bgCtx.drawLine("Superspace", x: 118, y: 1226, role: .semibold, sizePt: 58, color: SIMD4<Float>(0.92, 0.94, 0.98, 0.88), opacity: 1.0)
+        bgCtx.drawLine("Superspace", x: 688, y: 1226, role: .semibold, sizePt: 58, color: SIMD4<Float>(0.08, 0.09, 0.12, 0.85), opacity: 1.0)
 
         let modeTitle = isLightShowcase
-            ? "Superspace · Native Metal Light Opal Crystal (12 Projections · 11 Emotes)"
-            : "Superspace · Native Metal Living Glass Canvas (12 Projections · 11 Emotes)"
+            ? "Superspace · Native Metal Light Opal Crystal (13 Projections · 13 Emotes · 7 Eye Colors)"
+            : "Superspace · Native Metal Living Glass Canvas (13 Projections · 13 Emotes · 7 Eye Colors)"
         bgCtx.drawLine(modeTitle, x: 36, y: 20, role: .semibold, sizePt: 15, color: titleCol, opacity: 1.0)
         bgCtx.drawLine("Cognitive & Ambient Art Projections (Unified 3D Sphere + Physical SDF Morphing)", x: 36, y: 48, role: .medium, sizePt: 12, color: subCol, opacity: 1.0)
-        bgCtx.drawLine("Superspace Companion Emotes (11 Articulated Expressions + 50% Physical SDF Morph)", x: 36, y: 416, role: .medium, sizePt: 12, color: subCol, opacity: 1.0)
-        bgCtx.drawLine("Live Metal sceneTex Snell RGB Refraction · Dark Obsidian", x: 36, y: 794, role: .medium, sizePt: 12, color: SIMD4<Float>(0.68, 0.70, 0.75, 0.78), opacity: 1.0)
-        bgCtx.drawLine("Live Metal sceneTex Snell RGB Refraction · Light Opal Crystal", x: 606, y: 794, role: .medium, sizePt: 12, color: SIMD4<Float>(0.34, 0.36, 0.42, 0.82), opacity: 1.0)
+        bgCtx.drawLine("Superspace Companion Emotes (13 Articulated Expressions + Eureka Lightbulb + 50% SDF Morph)", x: 36, y: 416, role: .medium, sizePt: 12, color: subCol, opacity: 1.0)
+        bgCtx.drawLine("Customizable Companion Eye Colors (7 Curated Jewel Palettes · Dark Obsidian & Light Opal)", x: 36, y: 952, role: .medium, sizePt: 12, color: subCol, opacity: 1.0)
+        bgCtx.drawLine("Live Metal sceneTex Snell RGB Refraction · Dark Obsidian", x: 36, y: 1158, role: .medium, sizePt: 12, color: SIMD4<Float>(0.68, 0.70, 0.75, 0.78), opacity: 1.0)
+        bgCtx.drawLine("Live Metal sceneTex Snell RGB Refraction · Light Opal Crystal", x: 606, y: 1158, role: .medium, sizePt: 12, color: SIMD4<Float>(0.34, 0.36, 0.42, 0.82), opacity: 1.0)
 
         let colStep: Float = 180
         let orbSize: Float = 132
@@ -4695,14 +4696,21 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         let emoteLabels = [
             "Curious", "Happy", "Wink", "Skeptical", "Focused", "Amazed",
-            "Sleepy", "Love", "Dizzy", "Confused", "Joyful", "50% SDF Morph"
+            "Sleepy", "Love", "Dizzy", "Confused", "Joyful", "Proud",
+            "Surprised", "Eureka (Bulb)", "50% SDF Morph"
         ]
         for (i, label) in emoteLabels.enumerated() {
             let row = i / 6
             let col = i % 6
             let x = 36 + Float(col) * colStep
-            let y: Float = (row == 0) ? 578 : 750
+            let y: Float = 578 + Float(row) * 172
             bgCtx.drawLine(label, x: x + 16, y: y, role: .medium, sizePt: 11.5, color: capCol, opacity: 1.0)
+        }
+        let colorColStep: Float = 154
+        let colorOrbSize: Float = 122
+        for (i, eyeColor) in LivingOrbEyeColor.allCases.enumerated() {
+            let x = 36 + Float(i) * colorColStep
+            bgCtx.drawLine(eyeColor.label, x: x + 16, y: 1104, role: .medium, sizePt: 11.5, color: capCol, opacity: 1.0)
         }
 
         // 3. Emit all 12 projections + all 11 emotes + 50% morph + 2 refraction heroes
@@ -4711,7 +4719,7 @@ final class SuperspaceCoreTests: XCTestCase {
         orbCtx.activeLayer = .base
         let t: Float = 2.6
 
-        for (i, proj) in LivingOrbProjection.allCases.enumerated() {
+        for (i, proj) in LivingOrbProjection.allCases.prefix(12).enumerated() {
             let row = i / 6
             let col = i % 6
             let x = 36 + Float(col) * colStep
@@ -4737,19 +4745,26 @@ final class SuperspaceCoreTests: XCTestCase {
             (.love,      0.00,  0.08, -0.05),
             (.dizzy,     0.00,  0.02,  0.00),
             (.confused,  0.22,  0.10,  0.20),
-            (.joyful,    0.00,  0.10,  0.00)
+            (.joyful,    0.00,  0.10,  0.00),
+            (.proud,    -0.06,  0.14, -0.10),
+            (.surprised, 0.00,  0.16,  0.00)
         ]
         for (i, (emote, yaw, pitch, roll)) in emotePoses.enumerated() {
             let row = i / 6
             let col = i % 6
             let x = 36 + Float(col) * colStep
-            let y: Float = (row == 0) ? 440 : 612
+            let y: Float = 440 + Float(row) * 172
             let p = LivingOrbParams.steady(.eyes, emote: emote, headYaw: yaw, headPitch: pitch, headRoll: roll, blink: 0)
             orbCtx.addLivingOrb(x: x, y: y, size: orbSize, time: t, params: p)
         }
+        // Row 5 col 1: Eureka Lightbulb Projection (12)
+        orbCtx.addLivingOrb(
+            x: 36 + 1 * colStep, y: 784, size: orbSize, time: t,
+            params: .steady(.eureka, headYaw: 0.0, headPitch: 0.06, audioLevel: 0.2)
+        )
         let morphParams = LivingOrbParams(
-            projA: .thinking,
-            projB: .eyes,
+            projA: .eyes,
+            projB: .eureka,
             morph: 0.50,
             emoteA: .curious,
             emoteB: .curious,
@@ -4757,19 +4772,26 @@ final class SuperspaceCoreTests: XCTestCase {
             blink: 0,
             audioLevel: 0.2
         )
-        orbCtx.addLivingOrb(x: 36 + 5 * colStep, y: 612, size: orbSize, time: t, params: morphParams)
+        orbCtx.addLivingOrb(x: 36 + 2 * colStep, y: 784, size: orbSize, time: t, params: morphParams)
 
-        // Row 5 Left: Dark Obsidian Hero refracting live "Superspace" `sceneTex`
+        // Row 6: All 7 Customizable Companion Eye Colors (`Glacier`..`Frost`)
+        for (i, eyeColor) in LivingOrbEyeColor.allCases.enumerated() {
+            let x = 36 + Float(i) * colorColStep
+            let p = LivingOrbParams.steady(.eyes, emote: .curious, headYaw: 0.14, headPitch: 0.06, headRoll: 0.03, blink: 0, eyeColor: eyeColor)
+            orbCtx.addLivingOrb(x: x, y: 976, size: colorOrbSize, time: t, params: p)
+        }
+
+        // Bottom Row Left: Dark Obsidian Hero refracting live "Superspace" `sceneTex`
         orbCtx.light = 0.0
         orbCtx.addLivingOrb(
-            x: 192, y: 816, size: 178, time: t,
-            params: .steady(.helix, audioLevel: 0.35)
+            x: 192, y: 1180, size: 178, time: t,
+            params: .steady(.eureka, headPitch: 0.06, audioLevel: 0.35)
         )
-        // Row 5 Right: Light Opal Crystal Hero refracting live "Superspace" `sceneTex`
+        // Bottom Row Right: Light Opal Crystal Hero refracting live "Superspace" `sceneTex`
         orbCtx.light = 1.0
         orbCtx.addLivingOrb(
-            x: 762, y: 816, size: 178, time: t,
-            params: .steady(.eyes, emote: .love, headYaw: 0.16, headPitch: 0.06, headRoll: -0.05, blink: 0)
+            x: 762, y: 1180, size: 178, time: t,
+            params: .steady(.eureka, headPitch: 0.06, audioLevel: 0.35)
         )
 
         var resPx = SIMD2<Float>(Float(widthPx), Float(heightPx))
@@ -4849,11 +4871,15 @@ final class SuperspaceCoreTests: XCTestCase {
             let luma = avgCenterLuma(xPt: 36 + Float(col) * colStep, yPt: (row == 0) ? 72 : 244, sizePt: orbSize)
             XCTAssertGreaterThan(luma, 0.035, "Projection \(i) rendered empty/black in Metal")
         }
-        for i in 0..<12 {
+        for i in 0..<15 {
             let row = i / 6
             let col = i % 6
-            let luma = avgCenterLuma(xPt: 36 + Float(col) * colStep, yPt: (row == 0) ? 440 : 612, sizePt: orbSize)
+            let luma = avgCenterLuma(xPt: 36 + Float(col) * colStep, yPt: 440 + Float(row) * 172, sizePt: orbSize)
             XCTAssertGreaterThan(luma, 0.035, "Emote/morph \(i) rendered empty/black in Metal")
+        }
+        for i in 0..<LivingOrbEyeColor.allCases.count {
+            let luma = avgCenterLuma(xPt: 36 + Float(i) * colorColStep, yPt: 976, sizePt: colorOrbSize)
+            XCTAssertGreaterThan(luma, 0.035, "Eye color preset \(i) rendered empty/black in Metal")
         }
 
         // Optional visual showcase capture for inspection
@@ -5339,6 +5365,9 @@ final class SuperspaceCoreTests: XCTestCase {
         let showcaseBeats = LivingOrbReaction.showcase.beats
         let shownEmotes = Set(showcaseBeats.filter { $0.projection == .eyes }.map(\.emote))
         XCTAssertEqual(shownEmotes.count, LivingOrbEmote.allCases.count)
+        XCTAssertTrue(showcaseBeats.contains { $0.projection == .eureka })
+        let showcaseDuration = showcaseBeats.reduce(Float(0)) { $0 + $1.duration }
+        XCTAssertLessThanOrEqual(showcaseDuration, 15.0, "Showcase must complete within the 15s MCP TTL")
         let anim = LivingOrbAnimator()
         let winkCue = tagged.segments[1].cue!
         anim.setSyncedSpeechCue(winkCue)
@@ -5358,7 +5387,67 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.skyOrbAnimator.emoteB, .wink)
         state.skyOrbAnimator.clearSyncedSpeechCue()
 
-        // 9. VoiceModeView.latestTurnCaption must NEVER fall back past a newer user turn to an older assistant reply
+        // 9. Wave 7 emotes (`proud`, `surprised`) + `eureka` lightbulb projection end-to-end across packing, parser, affect director, and cues
+        XCTAssertEqual(LivingOrbProjection.allCases.count, 13)
+        XCTAssertEqual(LivingOrbEmote.allCases.count, 13)
+        for emote in [LivingOrbEmote.proud, .surprised] {
+            let packedHigh = LivingOrbParams(
+                projA: .eyes, projB: .eyes, morph: 1.0,
+                emoteA: emote, emoteB: .surprised, emoteMorph: 0.5,
+                eyeSquash: 1.32
+            ).packedEmote
+            let highInt = Int(floor(packedHigh))
+            XCTAssertLessThan(highInt, 16384)
+            XCTAssertEqual(highInt & 15, emote.rawValue)
+            XCTAssertEqual((highInt >> 4) & 15, LivingOrbEmote.surprised.rawValue)
+            XCTAssertEqual((highInt >> 8) & 63, 63)
+            let name = LivingOrbAffectDirector.emoteName(emote)
+            XCTAssertEqual(LivingOrbAffectDirector.parseSafeEmote(name), emote)
+            let parsed = SuperspaceClient.parsePresenceEvent(#"{"projection":"eyes","emote":"\#(name)"}"#.data(using: .utf8)!)
+            XCTAssertEqual(parsed?.emote, emote)
+        }
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeEmote("smug"), .proud)
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeEmote("whoa"), .surprised)
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeProjection("eureka"), .eureka)
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeProjection("lightbulb"), .eureka)
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeProjection("aha"), .eureka)
+        let parsedEureka = SuperspaceClient.parsePresenceEvent(#"{"projection":"eureka"}"#.data(using: .utf8)!)
+        XCTAssertEqual(parsedEureka?.projection, .eureka)
+        let wave7Tagged = LivingOrbSpeechCueParser.parse(
+            from: "[orb:proud] Cleanly shipped! [orb:surprised] Whoa, plot twist! [orb:eureka] Aha, found the root cause!",
+            preferShowcasing: false
+        )
+        XCTAssertTrue(wave7Tagged.shouldUseSyncedPlayback)
+        XCTAssertEqual(wave7Tagged.segments.compactMap { $0.cue?.projection }, [.eyes, .eyes, .eureka])
+        XCTAssertEqual(wave7Tagged.segments.compactMap { $0.cue?.emote }, [.proud, .surprised, .curious])
+
+        // 9b. Customizable Companion Eye Colors: 7 presets, zero-cost GPU bit-packing (with bit 8 explicit payload marker), AppPreferences Codable round-trip
+        XCTAssertEqual(LivingOrbEyeColor.allCases.count, 7)
+        for color in LivingOrbEyeColor.allCases {
+            let p = LivingOrbParams.steady(.eyes, emote: .curious, eyeColor: color)
+            let packed = Int(round(p.packedProjAAndEyeColor))
+            XCTAssertEqual(packed & 256, 256)
+            XCTAssertEqual(packed & 15, LivingOrbProjection.eyes.rawValue)
+            XCTAssertEqual((packed >> 4) & 15, color.rawValue)
+            XCTAssertEqual(LivingOrbEyeColor(name: color.id), color)
+        }
+        // Zero-valued morph payload (`projA=.calm`, `morph=0`, `eyeColor=.glacier`) stays unambiguous via bit 8
+        let zeroMorphPacked = Int(round(LivingOrbParams(projA: .calm, projB: .eureka, morph: 0.0, eyeColor: .glacier).packedProjAAndEyeColor))
+        XCTAssertEqual(zeroMorphPacked, 256)
+        XCTAssertEqual(zeroMorphPacked & 15, LivingOrbProjection.calm.rawValue)
+        XCTAssertEqual((zeroMorphPacked >> 4) & 15, LivingOrbEyeColor.glacier.rawValue)
+        state.setCompanionEyeColor(.emerald)
+        XCTAssertEqual(state.companionEyeColor, .emerald)
+        XCTAssertEqual(state.skyOrbAnimator.eyeColor, .emerald)
+        XCTAssertEqual(state.skyOrbAnimator.params(audioLevel: 0).eyeColor, .emerald)
+        let prefsData = try! JSONEncoder().encode(state.currentPreferences)
+        let decodedPrefs = try! JSONDecoder().decode(AppPreferences.self, from: prefsData)
+        XCTAssertEqual(decodedPrefs.companionEyeColor, .emerald)
+        let legacyPrefs = try! JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacyPrefs.companionEyeColor, .glacier)
+        state.setCompanionEyeColor(.glacier)
+
+        // 10. VoiceModeView.latestTurnCaption must NEVER fall back past a newer user turn to an older assistant reply
         let thinkingEntries = [
             ChatEntry(id: "u1", kind: "user", text: "Old question", toolName: nil, isError: false),
             ChatEntry(id: "a1", kind: "assistant", text: "Old assistant answer that must not reappear", toolName: nil, isError: false),
