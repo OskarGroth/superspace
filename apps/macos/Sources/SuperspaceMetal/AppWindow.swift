@@ -35,7 +35,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     let metalLayer = CAMetalLayer()
     let osrBridge: ChromiumOSRBridge
     let appWindowBridge: ScreenCaptureWindowBridge
+    let swiftuiBridge: SwiftUIPreviewBridge
     let terminalPTY = LocalTerminalPTY()
+    private var swiftuiMouseDownActive: Bool = false
     let renderer: MetalRenderer
     let state: WorkspaceState
     let client: SuperspaceClient
@@ -149,12 +151,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         self.osrBridge = osr
         let appBridge = ScreenCaptureWindowBridge(device: device)
         self.appWindowBridge = appBridge
+        let swBridge = SwiftUIPreviewBridge(device: device)
+        self.swiftuiBridge = swBridge
         let metalRenderer = try MetalRenderer(
             device: device,
             commandQueue: queue,
             webProvider: osr,
             terminalProvider: self.terminalPTY,
-            appWindowProvider: appBridge
+            appWindowProvider: appBridge,
+            swiftuiProvider: swBridge
         )
         self.renderer = metalRenderer
         self.state = state
@@ -316,6 +321,38 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
             self.pushClientDeviceHeartbeat(refreshInstalledApps: false)
+        }
+        swiftuiBridge.onFrameAvailable = { [weak self] in
+            guard let self else { return }
+            if self.state.companionSlots.contains(.swiftui) {
+                self.requestRender()
+            }
+        }
+        swiftuiBridge.onStateChanged = { [weak self] in
+            guard let self else { return }
+            self.state.swiftuiBuildPhase = self.swiftuiBridge.buildPhase
+            self.state.markDirty()
+            self.requestRender()
+        }
+        state.swiftuiIsRemoteHost = client.isTailnetHost
+        state.onSwiftUISlotClosed = { [weak self] in
+            self?.swiftuiBridge.stopAll(clearTexture: false)
+        }
+        state.onSwiftUISessionChanged = { [weak self] in
+            guard let self else { return }
+            if self.state.swiftuiPreviewMode == .projectPreview {
+                self.swiftuiBridge.stopAll(clearTexture: true)
+            }
+        }
+        client.onSpaceArtifactsUpdated = { [weak self] autoPresentId in
+            guard let self else { return }
+            self.state.swiftuiIsRemoteHost = self.client.isTailnetHost
+            // Never auto-compile or auto-execute agent-authored SwiftUI on snapshot refreshes.
+            if let art = self.state.activeSwiftUIArtifact,
+               autoPresentId == art.id,
+               !self.state.isSwiftUIArtifactApproved(art) {
+                self.swiftuiBridge.setAwaitingApproval(title: art.title, revision: art.revision)
+            }
         }
         state.onRefreshAppWindows = { [weak self] in
             guard let self else { return }
@@ -937,6 +974,221 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         osrBridge.stop()
     }
 
+    func runActiveSwiftUIPreview() {
+        syncSwiftUISizeAndAppearance()
+        switch state.swiftuiPreviewMode {
+        case .artifact:
+            guard let art = state.activeSwiftUIArtifact, state.isSwiftUIArtifactApproved(art) else { return }
+            let digest = SwiftUISourceExtractor.contentDigest(art.content)
+            let runKey = SwiftUISourceExtractor.artifactRunKey(artifactId: art.id, revision: art.revision, contentDigest: digest)
+            swiftuiBridge.compileAndRunMacOS(runKey: runKey, source: art.content, title: art.title)
+        case .projectPreview:
+            if let pid = state.selectedSwiftUIProjectPreviewId,
+               state.swiftuiPendingPackageBuildPreviewId != pid {
+                selectSwiftUIProjectPreview(pid, confirmedPackageBuild: true)
+            }
+        case .simulator:
+            if let udid = state.selectedSimulatorUDID {
+                selectSwiftUISimulator(udid)
+            }
+        }
+    }
+
+    func selectSwiftUIProjectPreview(_ id: String, confirmedPackageBuild: Bool) {
+        guard !client.isTailnetHost else {
+            state.swiftuiIsRemoteHost = true
+            state.composerStatusNote = "#Previews compile locally on the host Mac"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+            state.markDirty()
+            return
+        }
+        guard let item = state.swiftuiProjectPreviews.first(where: { $0.id == id }) else { return }
+        if item.platformHint == .ios {
+            swiftuiBridge.stopAll(clearTexture: true)
+            return
+        }
+        if item.packageRoot != nil, let mod = item.moduleName, !mod.isEmpty,
+           (!confirmedPackageBuild || !state.isSwiftPMTargetApproved(for: item)) {
+            state.swiftuiPendingPackageBuildPreviewId = id
+            swiftuiBridge.stopAll(clearTexture: true)
+            return
+        }
+
+        // Revalidate workspace boundary locally using O_NOFOLLOW_ANY + F_GETPATH before reading any file.
+        guard let workspaceRoot = state.activeSessionCwd, !workspaceRoot.isEmpty,
+              let (src, validatedRoot, validatedPkgRoot) = Self.readBoundedLocalSwiftFile(
+                  filePath: item.filePath,
+                  packageRoot: item.packageRoot,
+                  withinWorkspace: workspaceRoot
+              ) else {
+            state.composerStatusNote = "Blocked: \(item.relativePath) is outside the active workspace or unreadable"
+            state.composerStatusExpiry = state.elapsedTime + 3.5
+            state.markDirty()
+            return
+        }
+
+        // Verify affirmative SwiftPM approval against the FINAL canonical resolved packageRoot (post-symlink resolution!)
+        if let canonicalPkg = validatedPkgRoot, let mod = item.moduleName, !mod.isEmpty {
+            let canonicalApprovalKey = WorkspaceState.swiftpmTargetApprovalKey(packageRoot: canonicalPkg, moduleName: mod)
+            guard confirmedPackageBuild && state.approvedSwiftPMPackageTargets.contains(canonicalApprovalKey) else {
+                state.swiftuiPendingPackageBuildPreviewId = id
+                swiftuiBridge.stopAll(clearTexture: true)
+                state.markDirty()
+                return
+            }
+        }
+
+        syncSwiftUISizeAndAppearance()
+        let wsKey = state.activeSessionId ?? validatedRoot
+        let runKey = SwiftUISourceExtractor.projectPreviewRunKey(workspaceKey: wsKey, previewId: item.id)
+        swiftuiBridge.compileAndRunMacOS(
+            runKey: runKey,
+            source: src,
+            title: item.title,
+            previewIndex: item.previewIndex,
+            declarationKind: item.kind,
+            declarationName: item.declarationName,
+            workspaceRoot: validatedRoot,
+            packageRoot: validatedPkgRoot,
+            moduleName: item.moduleName
+        )
+    }
+
+    /// Revalidates regular-file status, size cap (<= 1 MiB), symlink safety (`O_NOFOLLOW_ANY`),
+    /// and opened-descriptor canonical path containment (`F_GETPATH`) within `workspaceRoot`.
+    private static func readBoundedLocalSwiftFile(
+        filePath: String,
+        packageRoot: String?,
+        withinWorkspace workspaceRoot: String
+    ) -> (source: String, validatedWorkspaceRoot: String, validatedPackageRoot: String?)? {
+        let rootReal = URL(fileURLWithPath: workspaceRoot).resolvingSymlinksInPath().path
+        let fileReal = URL(fileURLWithPath: filePath).resolvingSymlinksInPath().path
+        let rootPrefix = rootReal.hasSuffix("/") ? rootReal : (rootReal + "/")
+        guard fileReal == rootReal || fileReal.hasPrefix(rootPrefix) else { return nil }
+
+        // O_NOFOLLOW_ANY (0x20000000 on Darwin) rejects symlinks in ANY path component, preventing TOCTOU symlink swaps.
+        let noFollowAny: Int32 = 0x20000000
+        let fd = Darwin.open(fileReal, O_RDONLY | noFollowAny)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= 1024 * 1024 else {
+            return nil
+        }
+
+        // Verify the opened descriptor's kernel-resolved path still resides strictly inside `rootReal`.
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(fd, F_GETPATH, &pathBuf) != -1 else { return nil }
+        let openedPath = String(cString: pathBuf)
+        guard openedPath == rootReal || openedPath.hasPrefix(rootPrefix) else { return nil }
+
+        var validatedPkg: String? = nil
+        if let pkg = packageRoot, !pkg.isEmpty {
+            let pkgReal = URL(fileURLWithPath: pkg).resolvingSymlinksInPath().path
+            guard pkgReal == rootReal || pkgReal.hasPrefix(rootPrefix) else { return nil }
+            validatedPkg = pkgReal
+        }
+
+        var data = Data(count: Int(st.st_size))
+        let ok: Bool = data.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return false }
+            var total = 0
+            while total < rawBuf.count {
+                let n = Darwin.read(fd, base.advanced(by: total), rawBuf.count - total)
+                if n > 0 { total += n }
+                else if n == 0 { break }
+                else if errno == EINTR { continue }
+                else { return false }
+            }
+            return total == rawBuf.count
+        }
+        guard ok, let src = String(data: data, encoding: .utf8) else { return nil }
+        return (src, rootReal, validatedPkg)
+    }
+
+    func selectSwiftUISimulator(_ udid: String) {
+        guard !client.isTailnetHost else {
+            state.swiftuiIsRemoteHost = true
+            state.composerStatusNote = "Simulator embedding requires running Superspace locally on the host Mac"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+            state.markDirty()
+            return
+        }
+        syncSwiftUISizeAndAppearance()
+        let dev = state.swiftuiSimulators.first(where: { $0.udid == udid })
+        let name = dev?.name ?? "iOS Simulator"
+        let osVer = dev?.osVersion ?? ""
+        let runKey = SwiftUISourceExtractor.simulatorRunKey(udid: udid)
+        swiftuiBridge.attachSimulatorCapture(runKey: runKey, udid: udid, deviceName: name, osVersion: osVer)
+    }
+
+    func stopSwiftUIPreview() {
+        swiftuiBridge.stopAll(clearTexture: true)
+    }
+
+    func captureSwiftUISimulatorScreenshot(_ udid: String) {
+        let initSessionId = state.activeSessionId
+        swiftuiBridge.captureSimulatorScreenshot(udid: udid) { [weak self] data in
+            guard let self else { return }
+            // Bind delayed screenshot completion to the initiating session & simulator selection!
+            guard self.state.activeSessionId == initSessionId,
+                  self.state.selectedSimulatorUDID == udid else { return }
+            guard let png = data, !png.isEmpty else {
+                self.state.composerStatusNote = "Could not capture Simulator screenshot"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                self.state.markDirty()
+                return
+            }
+            let devName = self.state.swiftuiSimulators.first(where: { $0.udid == udid })?.name ?? "Simulator"
+            let safeName = devName.replacingOccurrences(of: " ", with: "-").lowercased() + ".png"
+            switch AttachmentValidator.validateAndCreate(
+                name: safeName,
+                mimeType: "image/png",
+                data: png,
+                existing: self.state.pendingAttachments
+            ) {
+            case .success(let att):
+                self.state.pendingAttachments.append(att)
+                self.state.composerStatusNote = "Attached \(devName) frame to composer"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                self.controller.setFocus(.composer)
+            case .failure(let err):
+                self.state.composerStatusNote = err.localizedDescription
+                self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+            }
+            self.state.markDirty()
+        }
+    }
+
+    func sendSwiftUIDiagnosticsToAgent() {
+        let diags = swiftuiBridge.diagnostics
+        let targetTitle: String
+        switch state.swiftuiPreviewMode {
+        case .artifact:
+            targetTitle = state.activeSwiftUIArtifact?.title ?? "SwiftUI Artifact"
+        case .projectPreview:
+            targetTitle = state.swiftuiProjectPreviews.first(where: { $0.id == state.selectedSwiftUIProjectPreviewId })?.title ?? "SwiftUI Preview"
+        case .simulator:
+            targetTitle = state.swiftuiSimulators.first(where: { $0.udid == state.selectedSimulatorUDID })?.name ?? "iOS Simulator"
+        }
+        let lines = diags.prefix(6).map { "Line \($0.line):\($0.column) [\($0.severity)]: \($0.message)" }
+        let body = lines.isEmpty ? swiftuiBridge.statusNote : lines.joined(separator: "\n")
+        let prompt = "Fix this SwiftUI build error in \(targetTitle):\n```\n\(body)\n```"
+        prefillComposer(prompt)
+    }
+
+    private func syncSwiftUISizeAndAppearance() {
+        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+        if let vp = renderer.lastScene?.swiftuiTextureViewportRectPt ?? renderer.lastScene?.swiftuiSlotRectPt {
+            swiftuiBridge.updateViewport(sizePt: vp.size, scale: scale)
+        }
+        swiftuiBridge.updateAppearance(lightMode: state.lightModeTarget)
+    }
+
     func selectPreviewURL(_ url: URL) {
         userRequestedPreviewPort = true
         syncOSRLifecycle()
@@ -1102,6 +1354,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             voiceRecorder.cancel()
             osrBridge.stop()
             appWindowBridge.stopCapture()
+            swiftuiBridge.stopAll(clearTexture: false)
             terminalPTY.stop()
             remoteTerminal?.stop()
             remoteTerminal = nil
@@ -1391,6 +1644,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     private func syncAppWindowTargetSize() {
+        if state.companionSlots.contains(.swiftui) {
+            syncSwiftUISizeAndAppearance()
+        }
         guard appWindowBridge.isCapturing, state.hasAppWindowSlotOpen, let targetSize = targetAppWindowSlotSizePt() else { return }
         let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
         appWindowBridge.updateTargetSize(widthPt: targetSize.width, heightPt: targetSize.height, scale: scale)
@@ -1714,6 +1970,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             appWindowProvider: appWindowBridge,
             selectionDragUpdatePt: didAutoScrollSelection ? lastTextSelectionDragPt : nil
         )
+        if state.companionSlots.contains(.swiftui) {
+            syncSwiftUISizeAndAppearance()
+        }
         if didAutoScrollSelection {
             renderer.selection.updateSelection(at: lastTextSelectionDragPt, atlas: renderer.atlas)
         }
@@ -2049,6 +2308,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     override func mouseDragged(with event: NSEvent) {
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        if swiftuiMouseDownActive,
+           let swRect = renderer.lastScene?.swiftuiTextureViewportRectPt,
+           swRect.width > 1, swRect.height > 1 {
+            let nx = max(0.0, min(1.0, (pt.x - swRect.origin.x) / swRect.width))
+            let ny = max(0.0, min(1.0, (pt.y - swRect.origin.y) / swRect.height))
+            swiftuiBridge.sendMouse(type: "mouseDragged", normalizedX: nx, normalizedY: ny, clickCount: 1, button: 0)
+            return
+        }
         if let divider = activeResizeDivider {
             NSCursor.resizeLeftRight.set()
             let W = Float(max(400, bounds.width))
@@ -2252,6 +2519,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 )
                 return
             }
+            if kind == .swiftui,
+               let swRect = renderer.lastScene?.swiftuiTextureViewportRectPt,
+               swRect.contains(pt),
+               swRect.width > 1, swRect.height > 1 {
+                controller.setFocus(.swiftuiPreview)
+                swiftuiMouseDownActive = true
+                let nx = max(0.0, min(1.0, (pt.x - swRect.origin.x) / swRect.width))
+                let ny = max(0.0, min(1.0, (pt.y - swRect.origin.y) / swRect.height))
+                swiftuiBridge.sendMouse(type: "mouseDown", normalizedX: nx, normalizedY: ny, clickCount: max(1, event.clickCount), button: 0)
+                return
+            }
             if kind == .appWindow, appWindowBridge.isCapturing,
                let appRect = renderer.lastScene?.appWindowSlotRectPt,
                appRect.width > 1, appRect.height > 1 {
@@ -2309,6 +2587,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     button: "left",
                     modifiers: osrModifiers(from: event.modifierFlags, pressedButton: "left")
                 )
+                return
+            }
+            if hitSlot.kind == .swiftui,
+               let swRect = renderer.lastScene?.swiftuiTextureViewportRectPt,
+               swRect.contains(pt),
+               swRect.width > 1, swRect.height > 1 {
+                controller.setFocus(.swiftuiPreview)
+                swiftuiMouseDownActive = true
+                let nx = max(0.0, min(1.0, (pt.x - swRect.origin.x) / swRect.width))
+                let ny = max(0.0, min(1.0, (pt.y - swRect.origin.y) / swRect.height))
+                swiftuiBridge.sendMouse(type: "mouseDown", normalizedX: nx, normalizedY: ny, clickCount: max(1, event.clickCount), button: 0)
                 return
             }
             if hitSlot.kind == .appWindow, appWindowBridge.isCapturing,
@@ -2373,6 +2662,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             pendingInlineClickAction = nil
             updatePreviewIntent(forAction: deferredClick)
             controller.handle(action: deferredClick)
+        }
+        if swiftuiMouseDownActive {
+            swiftuiMouseDownActive = false
+            if let swRect = renderer.lastScene?.swiftuiTextureViewportRectPt, swRect.width > 1, swRect.height > 1 {
+                let nx = max(0.0, min(1.0, (pt.x - swRect.origin.x) / swRect.width))
+                let ny = max(0.0, min(1.0, (pt.y - swRect.origin.y) / swRect.height))
+                swiftuiBridge.sendMouse(type: "mouseUp", normalizedX: nx, normalizedY: ny, clickCount: max(1, event.clickCount), button: 0)
+            }
         }
         if osrMouseDownActive {
             osrMouseDownActive = false
@@ -2643,6 +2940,25 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.orchestrationScrollSpring, currentValue: &state.orchestrationScrollY, maxScroll: state.orchestrationMaxScrollY)
                 return
 
+            case .swiftui:
+                if let swRect = renderer.lastScene?.swiftuiTextureViewportRectPt,
+                   swRect.contains(pt),
+                   swRect.width > 1, swRect.height > 1 {
+                    let nx = max(0.0, min(1.0, (pt.x - swRect.origin.x) / swRect.width))
+                    let ny = max(0.0, min(1.0, (pt.y - swRect.origin.y) / swRect.height))
+                    swiftuiBridge.sendScroll(
+                        normalizedX: nx,
+                        normalizedY: ny,
+                        dx: CGFloat(Double(event.scrollingDeltaX) * scrollScale),
+                        dy: CGFloat(Double(event.scrollingDeltaY) * scrollScale)
+                    )
+                } else {
+                    let delta = -Double(event.scrollingDeltaY) * scrollScale
+                    state.swiftuiScrollY = max(0, min(state.swiftuiMaxScrollY, state.swiftuiScrollY + delta))
+                    state.markDirty()
+                }
+                return
+
             case .appWindow:
                 if appWindowBridge.isCapturing {
                     let appRect = renderer.lastScene?.appWindowSlotRectPt ?? hit.rect
@@ -2738,6 +3054,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return true
         case "h" where flags.contains(.shift), "i":
             controller.executePaletteCommand(.toggleHud)
+            return true
+        case "p" where flags.contains(.shift):
+            controller.handle(action: .toggleSlot(.swiftui))
             return true
         case "p":
             controller.openPairHostSheet()
@@ -3709,6 +4028,23 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
             forwardKeyEventToOSR(event)
+            return
+        }
+
+        // 3B. Live SwiftUI Preview / Simulator viewport focused keyboard forwarding
+        if state.swiftuiSlotFocused && state.companionSlots.contains(.swiftui) && swiftuiBridge.buildPhase == .running,
+           let expectedKey = state.expectedSwiftUIRunKey,
+           swiftuiBridge.activeRunKey == expectedKey {
+            if event.keyCode == 53 {
+                controller.setFocus(.none)
+                handleEscapeAction()
+                return
+            }
+            swiftuiBridge.sendKeyDown(
+                chars: event.characters ?? "",
+                keyCode: event.keyCode,
+                modifiers: UInt(event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue)
+            )
             return
         }
 

@@ -18,6 +18,7 @@ public final class MetalRenderer {
     public let webProvider: WebTextureProvider
     public let terminalProvider: TerminalSurfaceProvider
     public var appWindowProvider: AppWindowTextureProvider?
+    public var swiftuiProvider: SwiftUIPreviewTextureProvider?
     public let imageCache: ChatImageTextureCache
     public let ctx: RenderContext
 
@@ -93,7 +94,8 @@ public final class MetalRenderer {
         commandQueue: MTLCommandQueue? = nil,
         webProvider: WebTextureProvider,
         terminalProvider: TerminalSurfaceProvider,
-        appWindowProvider: AppWindowTextureProvider? = nil
+        appWindowProvider: AppWindowTextureProvider? = nil,
+        swiftuiProvider: SwiftUIPreviewTextureProvider? = nil
     ) throws {
         self.device = device
         guard let queue = commandQueue ?? device.makeCommandQueue() else {
@@ -104,6 +106,7 @@ public final class MetalRenderer {
         self.webProvider = webProvider
         self.terminalProvider = terminalProvider
         self.appWindowProvider = appWindowProvider
+        self.swiftuiProvider = swiftuiProvider
         self.imageCache = ChatImageTextureCache(device: device)
         self.selection.chatVirtualizer = self.chatVirtualizer
         self.ctx = RenderContext(atlas: self.atlas, selection: self.selection)
@@ -275,6 +278,7 @@ public final class MetalRenderer {
             useNativeOverlayComposer: useNativeOverlayComposer,
             onRequestSessionImage: onRequestSessionImage,
             appWindowProvider: effectiveAppWindowProvider,
+            swiftuiProvider: self.swiftuiProvider,
             selectionDragUpdatePt: selectionDragUpdatePt
         )
 
@@ -659,6 +663,15 @@ public final class MetalRenderer {
             if let aw = scene.appWindowSlotGeo, aw.opacity > 0.01,
                let awTex = appWindowProvider?.latestTexture {
                 drawArtifactQuad(aw, sceneMode: 4, texture: awTex)
+            }
+
+            if let sw = scene.swiftuiSlotGeo, sw.opacity > 0.01,
+               let expectedKey = scene.swiftuiExpectedRunKey,
+               let swFrame = self.swiftuiProvider?.acquireFrameForGPU(expectedRunKey: expectedKey) {
+                drawArtifactQuad(sw, sceneMode: 4, texture: swFrame.texture)
+                cmdBuf.addCompletedHandler { _ in
+                    swFrame.onGPUComplete()
+                }
             }
 
             if let ss = scene.shaderSlotGeo, ss.opacity > 0.01 {

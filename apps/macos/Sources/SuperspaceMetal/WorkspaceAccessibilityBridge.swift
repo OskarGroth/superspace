@@ -521,6 +521,38 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "constellation-goal:\(gid):\(act)", title: explicit ?? "Goal \(act.capitalized)", approvalSnapshot: nil)
         case .closeOrchestrationSlot:
             return ButtonDescriptor(key: "constellation-close", title: explicit ?? "Close Constellation", approvalSnapshot: nil)
+        case .swiftuiSetMode(let mode):
+            return ButtonDescriptor(key: "swiftui-mode:\(mode.rawValue)", title: explicit ?? "SwiftUI \(mode.rawValue.capitalized)", approvalSnapshot: nil)
+        case .swiftuiApproveAndRun(let aid, let rev, _):
+            return ButtonDescriptor(key: "swiftui-run:\(aid):\(rev)", title: explicit ?? "Run SwiftUI Preview", approvalSnapshot: nil)
+        case .swiftuiRetryBuild(let key):
+            return ButtonDescriptor(key: "swiftui-retry:\(key)", title: explicit ?? "Rebuild SwiftUI Preview", approvalSnapshot: nil)
+        case .swiftuiToggleShowSource:
+            return ButtonDescriptor(key: "swiftui-code", title: explicit ?? "Toggle SwiftUI Source", approvalSnapshot: nil)
+        case .swiftuiRefreshProjectPreviews:
+            return ButtonDescriptor(key: "swiftui-scan", title: explicit ?? "Scan SwiftUI Previews", approvalSnapshot: nil)
+        case .swiftuiSelectProjectPreview(let pid):
+            let item = state.swiftuiProjectPreviews.first(where: { $0.id == pid })
+            let label = item.map { "Run Preview \($0.title) (\($0.relativePath):\($0.line))" } ?? "Run Project Preview"
+            return ButtonDescriptor(key: "swiftui-preview:\(pid)", title: explicit ?? label, approvalSnapshot: nil)
+        case .swiftuiConfirmPackageBuild(let pid):
+            let item = state.swiftuiProjectPreviews.first(where: { $0.id == pid })
+            let label = item?.moduleName.map { "Confirm SwiftPM Build for \($0)" } ?? "Confirm SwiftPM Target Build"
+            return ButtonDescriptor(key: "swiftui-pkg-confirm:\(pid)", title: explicit ?? label, approvalSnapshot: nil)
+        case .swiftuiClearSelectedProjectPreview:
+            return ButtonDescriptor(key: "swiftui-preview-list", title: explicit ?? "Back to Previews List", approvalSnapshot: nil)
+        case .swiftuiRefreshSimulators:
+            return ButtonDescriptor(key: "swiftui-sim-refresh", title: explicit ?? "Refresh iOS Simulators", approvalSnapshot: nil)
+        case .swiftuiSelectSimulator(let udid):
+            let dev = state.swiftuiSimulators.first(where: { $0.udid == udid })
+            let label = dev.map { "\($0.isBooted ? "Attach" : "Boot") \($0.name) (\($0.osVersion))" } ?? "Attach iOS Simulator"
+            return ButtonDescriptor(key: "swiftui-sim:\(udid)", title: explicit ?? label, approvalSnapshot: nil)
+        case .swiftuiClearSelectedSimulator:
+            return ButtonDescriptor(key: "swiftui-sim-list", title: explicit ?? "Choose Simulator Device", approvalSnapshot: nil)
+        case .swiftuiCaptureSimulatorScreenshot(let udid):
+            return ButtonDescriptor(key: "swiftui-sim-shot:\(udid)", title: explicit ?? "Attach Simulator Screenshot", approvalSnapshot: nil)
+        case .swiftuiSendDiagnosticsToAgent:
+            return ButtonDescriptor(key: "swiftui-send-error", title: explicit ?? "Send Build Error to Agent", approvalSnapshot: nil)
         }
     }
 
@@ -693,6 +725,20 @@ final class WorkspaceAccessibilityBridge {
         case (.clearSelectedAppWindow, .clearSelectedAppWindow): return true
         case (.undoArtifactRevision(let a1, let r1, let e1), .undoArtifactRevision(let a2, let r2, let e2)):
             return a1 == a2 && r1 == r2 && e1 == e2
+        case (.swiftuiSetMode(let a), .swiftuiSetMode(let b)): return a == b
+        case (.swiftuiApproveAndRun(let a1, let r1, let d1), .swiftuiApproveAndRun(let a2, let r2, let d2)):
+            return a1 == a2 && r1 == r2 && d1 == d2
+        case (.swiftuiRetryBuild(let a), .swiftuiRetryBuild(let b)): return a == b
+        case (.swiftuiToggleShowSource, .swiftuiToggleShowSource): return true
+        case (.swiftuiRefreshProjectPreviews, .swiftuiRefreshProjectPreviews): return true
+        case (.swiftuiSelectProjectPreview(let a), .swiftuiSelectProjectPreview(let b)): return a == b
+        case (.swiftuiConfirmPackageBuild(let a), .swiftuiConfirmPackageBuild(let b)): return a == b
+        case (.swiftuiClearSelectedProjectPreview, .swiftuiClearSelectedProjectPreview): return true
+        case (.swiftuiRefreshSimulators, .swiftuiRefreshSimulators): return true
+        case (.swiftuiSelectSimulator(let a), .swiftuiSelectSimulator(let b)): return a == b
+        case (.swiftuiClearSelectedSimulator, .swiftuiClearSelectedSimulator): return true
+        case (.swiftuiCaptureSimulatorScreenshot(let a), .swiftuiCaptureSimulatorScreenshot(let b)): return a == b
+        case (.swiftuiSendDiagnosticsToAgent, .swiftuiSendDiagnosticsToAgent): return true
         default:
             return false
         }

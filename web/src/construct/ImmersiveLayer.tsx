@@ -1042,7 +1042,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     if (!s) return undefined;
     const art = resolvedArtifact();
     if (art) {
-      const canPatch = art.kind === 'visual' || art.kind === 'document' || art.kind === 'surface';
+      const canPatch = art.kind === 'visual' || art.kind === 'swiftui' || art.kind === 'document' || art.kind === 'surface';
       const hint = canPatch
         ? 'call read_artifact to inspect or patch_artifact to edit in place'
         : 'call read_artifact to inspect metadata';
@@ -1056,7 +1056,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     return (
       Boolean(art) &&
       art!.revision > 1 &&
-      (art!.kind === 'visual' || art!.kind === 'document' || art!.kind === 'surface')
+      (art!.kind === 'visual' || art!.kind === 'swiftui' || art!.kind === 'document' || art!.kind === 'surface')
     );
   });
 
@@ -1071,13 +1071,14 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
       );
       if (!resp.ok) return;
       const res = (await resp.json()) as { revisions?: Array<{ revision: number }> };
-      const prevRev = res.revisions?.[0]?.revision;
+      const prevRev = res.revisions?.find((r) => r.revision < art.revision)?.revision;
       if (!prevRev) return;
       await post(`/api/spaces/${encodeURIComponent(spaceId)}/artifacts/${encodeURIComponent(art.id)}/restore`, {
         revision: prevRev,
+        expectedRevision: art.revision,
       });
     } catch {
-      // Ignore transient restore error.
+      // Ignore transient or HTTP 409 conflict restore error (newer revision arrived concurrently).
     } finally {
       setRestoring(false);
     }

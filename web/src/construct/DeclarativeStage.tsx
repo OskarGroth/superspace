@@ -462,7 +462,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
     return () => window.removeEventListener('wheel', onWheel);
   });
 
-  const undoArtifactRevision = async (artifactId: string) => {
+  const undoArtifactRevision = async (artifactId: string, expectedRevision: number) => {
     if (restoringId()) return;
     const spaceId = props.spec.spaceId || 'main';
     setRestoringId(artifactId);
@@ -472,13 +472,14 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
       );
       if (!resp.ok) return;
       const res = (await resp.json()) as { revisions?: Array<{ revision: number }> };
-      const prevRev = res.revisions?.[0]?.revision;
+      const prevRev = res.revisions?.find((r) => r.revision < expectedRevision)?.revision;
       if (!prevRev) return;
       await post(`/api/spaces/${encodeURIComponent(spaceId)}/artifacts/${encodeURIComponent(artifactId)}/restore`, {
         revision: prevRev,
+        expectedRevision,
       });
     } catch {
-      // Ignore transient restore error.
+      // Ignore transient or HTTP 409 conflict restore error (newer revision arrived concurrently).
     } finally {
       setRestoringId(undefined);
     }
@@ -854,7 +855,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
               return (
                 Boolean(art) &&
                 art!.revision > 1 &&
-                (art!.kind === 'visual' || art!.kind === 'document' || art!.kind === 'surface')
+                (art!.kind === 'visual' || art!.kind === 'swiftui' || art!.kind === 'document' || art!.kind === 'surface')
               );
             });
             const isPinchingThis = createMemo(() => pinchSlotId() === slot().id && pinchProgress() > 0);
@@ -983,7 +984,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                             disabled={restoringId() === art().id}
                             title={`Undo last edit (v${art().revision} → previous)`}
                             aria-label={`Undo last edit on ${heading()}`}
-                            onClick={() => void undoArtifactRevision(art().id)}
+                            onClick={() => void undoArtifactRevision(art().id, art().revision)}
                           >
                             <UndoIcon size={11} />
                             <span>v{art().revision}</span>

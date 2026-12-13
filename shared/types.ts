@@ -620,8 +620,37 @@ export type ConversationEvent =
 
 // ---- Spatial Construct (host-owned Artifact Graph + Space projections) ----------------
 
-export const ARTIFACT_KINDS = ['thread', 'decision', 'diff', 'document', 'visual', 'surface', 'preview', 'file', 'terminal', 'widget', 'mission'] as const;
+export const ARTIFACT_KINDS = ['thread', 'decision', 'diff', 'document', 'visual', 'swiftui', 'surface', 'preview', 'file', 'terminal', 'widget', 'mission'] as const;
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+
+export type SwiftUIPlatform = 'macos' | 'ios';
+
+/** One discovered `#Preview` or `PreviewProvider` inside a session's Swift/Xcode repository. */
+export interface SwiftUIProjectPreviewItem {
+  id: string;
+  title: string;
+  filePath: string;
+  relativePath: string;
+  line: number;
+  previewIndex: number;
+  kind: 'macro' | 'provider';
+  declarationName?: string;
+  packageRoot?: string;
+  moduleName?: string;
+  xcodeProject?: string;
+  platformHint: SwiftUIPlatform;
+}
+
+/** One available Apple iOS/iPadOS Simulator reported by `xcrun simctl`. */
+export interface SimulatorDeviceItem {
+  udid: string;
+  name: string;
+  state: string;
+  runtime: string;
+  osVersion: string;
+  deviceFamily: 'iphone' | 'ipad' | 'other';
+  isAvailable: boolean;
+}
 
 export const SURFACE_TONES = ['neutral', 'accent', 'good', 'warn', 'bad'] as const;
 export type SurfaceTone = (typeof SURFACE_TONES)[number];

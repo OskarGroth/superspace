@@ -33,10 +33,12 @@ DIST_DIR="$SCRIPT_DIR/dist"
 APP_DIR="$DIST_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+HELPERS_DIR="$CONTENTS_DIR/Helpers"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 OSR_DIR="$RESOURCES_DIR/osr-helper"
 
 BINARY_SRC="$SCRIPT_DIR/.build/release/superspace-metal"
+SWIFTUI_HOST_SRC="$SCRIPT_DIR/.build/release/superspace-swiftui-host"
 METALLIB_SRC="$SCRIPT_DIR/.build/release/Shaders.metallib"
 OSR_MAIN_SRC="$SCRIPT_DIR/osr-helper/main.mjs"
 OSR_SANDBOX_SRC="$SCRIPT_DIR/osr-helper/visual-sandbox.mjs"
@@ -81,11 +83,17 @@ done
 
 echo "[2/5] Creating bundle skeleton at $APP_DIR..."
 rm -rf "$APP_DIR"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$OSR_DIR"
+mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$RESOURCES_DIR" "$OSR_DIR"
 
-echo "[3/5] Copying binary, Metal shaders, OSR helper, and app icon..."
+echo "[3/5] Copying binary, SwiftUI host helper, Metal shaders, OSR helper, and app icon..."
 cp "$BINARY_SRC" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
+if [ -f "$SWIFTUI_HOST_SRC" ]; then
+    cp "$SWIFTUI_HOST_SRC" "$HELPERS_DIR/superspace-swiftui-host"
+    chmod +x "$HELPERS_DIR/superspace-swiftui-host"
+else
+    echo "Warning: $SWIFTUI_HOST_SRC not found; bundling without isolated SwiftUI preview helper." >&2
+fi
 cp "$METALLIB_SRC" "$RESOURCES_DIR/Shaders.metallib"
 cp "$OSR_MAIN_SRC" "$OSR_DIR/main.mjs"
 cp "$OSR_SANDBOX_SRC" "$OSR_DIR/visual-sandbox.mjs"

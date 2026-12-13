@@ -308,6 +308,7 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Optional hook called on the main queue whenever sessions or pending approvals update.
     public var onAttentionChanged: (() -> Void)?
+    public var onSpaceArtifactsUpdated: ((String?) -> Void)?
 
     /// Optional hook called on the main queue when `/api/sessions` SSE connects or reconnects.
     public var onSessionsConnected: (() -> Void)?
@@ -3225,7 +3226,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                   let rawArts = obj["artifacts"] as? [[String: Any]] else { return }
 
             let parsed: [SpaceArtifact] = rawArts.compactMap(parseSpaceArtifact)
-                .filter { ["surface", "document", "visual", "preview", "decision", "diff"].contains($0.kind) }
+                .filter { ["surface", "document", "visual", "swiftui", "preview", "decision", "diff"].contains($0.kind) }
                 .sorted { $0.updatedAt > $1.updatedAt }
 
             DispatchQueue.main.async { [weak self] in
@@ -3235,6 +3236,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                     autoPresentArtifactId: autoPresentArtifactId,
                     sourceSessionId: sourceSessionId
                 )
+                self?.onSpaceArtifactsUpdated?(autoPresentArtifactId)
             }
         } catch {
             // Host offline or unpaired; fallback handled cleanly
@@ -3282,6 +3284,92 @@ public final class SuperspaceClient: @unchecked Sendable {
                     s.pendingUndoArtifactId = nil
                     s.markDirty()
                 }
+            }
+        }
+    }
+
+    // MARK: - SwiftUI Project #Previews & Apple Simulators
+
+    public func fetchSwiftUIPreviews(sessionId: String) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        guard let encodedId = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encodedId)/swiftui/previews", relativeTo: baseURL) else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil { await self.verifyPairingSecret() }
+            var req = URLRequest(url: url)
+            self.applyAuthHeaders(to: &req)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let rawList = obj["previews"] as? [[String: Any]] else { return }
+                let items: [SwiftUIProjectPreviewItem] = rawList.compactMap { d in
+                    guard let id = d["id"] as? String,
+                          let title = d["title"] as? String,
+                          let filePath = d["filePath"] as? String,
+                          let relativePath = d["relativePath"] as? String else { return nil }
+                    let line = (d["line"] as? Int) ?? Int((d["line"] as? Double) ?? 1)
+                    let idx = (d["previewIndex"] as? Int) ?? Int((d["previewIndex"] as? Double) ?? 0)
+                    let kind = (d["kind"] as? String) ?? "macro"
+                    let declName = d["declarationName"] as? String
+                    let pkgRoot = d["packageRoot"] as? String
+                    let modName = d["moduleName"] as? String
+                    let xcode = d["xcodeProject"] as? String
+                    let platRaw = (d["platformHint"] as? String) ?? "macos"
+                    return SwiftUIProjectPreviewItem(
+                        id: id,
+                        title: title,
+                        filePath: filePath,
+                        relativePath: relativePath,
+                        line: line,
+                        previewIndex: idx,
+                        kind: kind,
+                        declarationName: declName,
+                        packageRoot: pkgRoot,
+                        moduleName: modName,
+                        xcodeProject: xcode,
+                        platformHint: platRaw == "ios" ? .ios : .macos
+                    )
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                    s.swiftuiProjectPreviews = items
+                    s.markDirty()
+                }
+            } catch {
+                // ignore transient network errors
+            }
+        }
+    }
+
+    public func fetchSwiftUISimulators() {
+        guard let url = URL(string: "/api/swiftui/simulators", relativeTo: baseURL) else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil { await self.verifyPairingSecret() }
+            var req = URLRequest(url: url)
+            self.applyAuthHeaders(to: &req)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let rawList = obj["simulators"] as? [[String: Any]] else { return }
+                let sims: [SimulatorDeviceInfo] = rawList.compactMap { d in
+                    guard let udid = d["udid"] as? String,
+                          let name = d["name"] as? String else { return nil }
+                    let stateStr = (d["state"] as? String) ?? "Shutdown"
+                    let osVer = (d["osVersion"] as? String) ?? "iOS"
+                    let fam = (d["deviceFamily"] as? String) ?? "iphone"
+                    return SimulatorDeviceInfo(udid: udid, name: name, state: stateStr, osVersion: osVer, deviceFamily: fam)
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.swiftuiSimulators = sims
+                    s.markDirty()
+                }
+            } catch {
+                // ignore transient errors
             }
         }
     }

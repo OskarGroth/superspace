@@ -3030,6 +3030,160 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(settledExpanded)
     }
 
+    func testSwiftUISourceExtractorDiagnosticsSeatbeltAndApprovalGate() throws {
+        // 1. Brace-balanced #Preview extraction ignores comments/strings and generates macOS dylib wrapper
+        let sample = """
+        import SwiftUI
+        // #Preview("Ignored") { Text("nope") }
+        struct GlassPill: View {
+            let label = "#Preview { fake }"
+            var body: some View {
+                Text(label)
+            }
+        }
+        #Preview("Primary") {
+            GlassPill()
+                .padding()
+        }
+        """
+        let extracted = SwiftUISourceExtractor.extractMacroPreviewBody(from: sample, previewIndex: 0)
+        XCTAssertNotNil(extracted)
+        XCTAssertTrue(extracted?.body.contains("GlassPill()") == true)
+        XCTAssertFalse(extracted?.strippedSource.contains("#Preview(\"Primary\")") == true)
+
+        let macWrapped = try SwiftUISourceExtractor.generateMacOSDylibSource(userSource: sample, previewIndex: 0).get()
+        XCTAssertTrue(macWrapped.source.contains("@_cdecl(\"superspace_make_view\")"))
+        XCTAssertTrue(macWrapped.source.contains("NSHostingView"))
+        XCTAssertEqual(macWrapped.detectedPlatform, .macos)
+
+        // 1b. `#Preview /* note */ { ... }` inline comment parity with server scanner
+        let commentedMacro = "import SwiftUI\n#Preview /* inline note */ {\n  Text(\"Parity\")\n}\n"
+        let extractedCommented = SwiftUISourceExtractor.extractMacroPreviewBody(from: commentedMacro, previewIndex: 0)
+        XCTAssertTrue(extractedCommented?.body.contains("Text(\"Parity\")") == true)
+
+        // 2. Explicit PreviewProvider selection resolves exact struct & rejects missing declarations
+        let multiProvider = """
+        import SwiftUI
+        /* #Preview("Commented") { Text("Ignore") } */
+        struct First_Previews: PreviewProvider { static var previews: some View { Text("First") } }
+        struct Second_Previews: PreviewProvider { static var previews: some View { Text("Second") } }
+        """
+        let secondWrapped = try SwiftUISourceExtractor.generateMacOSDylibSource(
+            userSource: multiProvider,
+            previewIndex: 1,
+            declarationKind: "provider",
+            declarationName: "Second_Previews"
+        ).get()
+        XCTAssertTrue(secondWrapped.source.contains("Second_Previews.previews"))
+        let missingRes = SwiftUISourceExtractor.generateMacOSDylibSource(
+            userSource: multiProvider,
+            previewIndex: 0,
+            declarationKind: "provider",
+            declarationName: "NonExistent_Previews"
+        )
+        if case .success = missingRes { XCTFail("Expected missing PreviewProvider to fail") }
+
+        // 2b. iOS platform detection identifies UIKit previews cleanly
+        let iosSample = """
+        import SwiftUI
+        import UIKit
+        struct SheetDemo: View {
+            var body: some View { Text("iOS").navigationBarTitleDisplayMode(.inline) }
+        }
+        """
+        XCTAssertEqual(SwiftUISourceExtractor.inferPlatform(from: iosSample), .ios)
+
+        // 3. Compiler diagnostic parser remaps line offset accurately
+        let stderr = "/tmp/PreviewArtifact.swift:12:9: error: cannot find 'UnknownType' in scope\n/tmp/PreviewArtifact.swift:15:5: warning: immutable value 'x' was never used\n"
+        let diags = SwiftUICompilerDiagnosticParser.parse(stderr, lineOffset: 2)
+        XCTAssertEqual(diags.count, 2)
+        XCTAssertEqual(diags[0].line, 10)
+        XCTAssertEqual(diags[0].severity, "error")
+        XCTAssertEqual(diags[1].line, 13)
+
+        // 4. Deny-by-default Seatbelt profiles confine host & compiler with zero network/Keychain/home access
+        let hostSb = SwiftUISourceExtractor.buildHostSeatbeltProfile(
+            scratchDir: "/tmp/ss-test",
+            hostBinaryPath: "/Applications/Superspace.app/Contents/Helpers/superspace-swiftui-host",
+            machServiceName: "dev.superspace.swiftui.123.1"
+        )
+        XCTAssertTrue(hostSb.contains("(deny default)"))
+        XCTAssertFalse(hostSb.contains("(allow default)"))
+        XCTAssertFalse(hostSb.contains("SecurityServer"))
+        XCTAssertTrue(hostSb.contains("dev.superspace.swiftui.123.1"))
+        XCTAssertTrue(hostSb.contains("(subpath \"/tmp/ss-test/tmp\")"))
+
+        let compSb = SwiftUISourceExtractor.buildCompilerSeatbeltProfile(scratchDir: "/tmp/ss-comp")
+        XCTAssertTrue(compSb.contains("(deny default)"))
+        XCTAssertFalse(compSb.contains("(allow default)"))
+        XCTAssertFalse(compSb.contains("network"))
+
+        // 5. Approval gate binds to exact (id, revision, contentDigest), rejects stale approvals, and fires teardown on close
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        let controller = WorkspaceController(state: state)
+        var closedCount = 0
+        state.onSwiftUISlotClosed = { closedCount += 1 }
+
+        let rev1 = SpaceArtifact(id: "art-sw-1", kind: "swiftui", title: "GlassPill", content: sample, sessionId: "s1", updatedAt: 100, surfacePayload: nil, revision: 1)
+        state.applySpaceSnapshot([rev1], autoPresentArtifactId: "art-sw-1", sourceSessionId: nil)
+        XCTAssertTrue(state.companionSlots.contains(.swiftui))
+        XCTAssertFalse(state.isSwiftUIArtifactApproved(rev1))
+
+        // Stale digest click must be rejected
+        controller.handle(action: .swiftuiApproveAndRun(artifactId: "art-sw-1", revision: 1, contentDigest: "stale-digest"))
+        XCTAssertFalse(state.isSwiftUIArtifactApproved(rev1))
+
+        // Exact reviewed digest approves rev 1
+        let d1 = SwiftUISourceExtractor.contentDigest(sample)
+        controller.handle(action: .swiftuiApproveAndRun(artifactId: "art-sw-1", revision: 1, contentDigest: d1))
+        XCTAssertTrue(state.isSwiftUIArtifactApproved(rev1))
+
+        // New revision invalidates approval & preserves 1-click Undo
+        let rev2 = SpaceArtifact(id: "art-sw-1", kind: "swiftui", title: "GlassPill", content: sample + "\n", sessionId: "s1", updatedAt: 200, surfacePayload: nil, revision: 2, previousRevision: 1)
+        state.applySpaceSnapshot([rev2], autoPresentArtifactId: "art-sw-1", sourceSessionId: nil)
+        XCTAssertFalse(state.isSwiftUIArtifactApproved(rev2))
+        XCTAssertEqual(state.undoableArtifactEdit?.previousRevision, 1)
+
+        // FocusTarget exclusivity & teardown callback when `.swiftui` is replaced
+        controller.setFocus(.swiftuiPreview)
+        XCTAssertTrue(state.swiftuiSlotFocused)
+        controller.setFocus(.composer)
+        XCTAssertFalse(state.swiftuiSlotFocused)
+
+        // SwiftPM package target requires affirmative approval and cannot be bypassed via re-clicking `#Previews`
+        let pkgItem = SwiftUIProjectPreviewItem(
+            id: "Sources/MyUI/Card.swift#macro:0",
+            title: "Card",
+            filePath: "/repo/Sources/MyUI/Card.swift",
+            relativePath: "Sources/MyUI/Card.swift",
+            line: 10,
+            previewIndex: 0,
+            kind: "macro",
+            packageRoot: "/repo",
+            moduleName: "MyUI",
+            platformHint: .macos
+        )
+        state.swiftuiProjectPreviews = [pkgItem]
+        controller.handle(action: .swiftuiSelectProjectPreview(pkgItem.id))
+        XCTAssertEqual(state.swiftuiPendingPackageBuildPreviewId, pkgItem.id)
+        XCTAssertNil(state.expectedSwiftUIRunKey)
+        controller.handle(action: .swiftuiSetMode(.projectPreview))
+        XCTAssertEqual(state.swiftuiPendingPackageBuildPreviewId, pkgItem.id)
+        XCTAssertFalse(state.isSwiftPMTargetApproved(for: pkgItem))
+        controller.handle(action: .swiftuiConfirmPackageBuild(pkgItem.id))
+        XCTAssertTrue(state.isSwiftPMTargetApproved(for: pkgItem))
+        let wsKey = state.activeSessionId ?? state.activeSessionCwd ?? ""
+        XCTAssertEqual(state.expectedSwiftUIRunKey, SwiftUISourceExtractor.projectPreviewRunKey(workspaceKey: wsKey, previewId: pkgItem.id))
+
+        // Session change centrally invalidates workspace previews even when set directly outside WorkspaceController
+        state.activeSessionId = "s-other-worktree"
+        XCTAssertTrue(state.swiftuiProjectPreviews.isEmpty)
+        XCTAssertNil(state.selectedSwiftUIProjectPreviewId)
+
+        state.setPrimarySlot(.diffs)
+        XCTAssertEqual(closedCount, 1)
+    }
+
     func testWave4LineageSidebarChildWorkerRowsAndCrossModelPalette() throws {
         // 1. Lineage sidebar ordering: pins Needs-You sessions first, nests direct children & blind reviews, counts running children
         let rootIdle = SessionItem(

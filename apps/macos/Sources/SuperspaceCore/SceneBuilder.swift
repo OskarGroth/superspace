@@ -21,6 +21,7 @@ public enum SceneBuilder {
         useNativeOverlayComposer: Bool,
         onRequestSessionImage: ((String, String) -> Void)?,
         appWindowProvider: AppWindowTextureProvider? = nil,
+        swiftuiProvider: SwiftUIPreviewTextureProvider? = nil,
         selectionDragUpdatePt: CGPoint? = nil
     ) -> RenderScene {
         let W = max(1, windowW)
@@ -172,6 +173,7 @@ public enum SceneBuilder {
         var webSlotGeo: Pass0SlotGeometry? = nil
         var shaderSlotGeo: Pass0SlotGeometry? = nil
         var appWindowSlotGeo: Pass0SlotGeometry? = nil
+        var swiftuiSlotGeo: Pass0SlotGeometry? = nil
         var webSlotRectPt: CGRect? = nil
         var terminalSlotRectPt: CGRect? = nil
         var diffsSlotRectPt: CGRect? = nil
@@ -179,6 +181,9 @@ public enum SceneBuilder {
         var appWindowSlotRectPt: CGRect? = nil
         var appWindowSlotOpacity: Float = 0
         var orchestrationSlotRectPt: CGRect? = nil
+        var swiftuiSlotRectPt: CGRect? = nil
+        var swiftuiTextureViewportRectPt: CGRect? = nil
+        var swiftuiExpectedRunKey: String? = nil
         var diffSlotClipPx: SIMD4<Float> = .zero
 
         var diffMaxScrollY: Double? = nil
@@ -186,6 +191,7 @@ public enum SceneBuilder {
         var settingsMaxScrollY: Double? = nil
         var appWindowMaxScrollY: Double? = nil
         var orchestrationMaxScrollY: Double? = nil
+        var swiftuiMaxScrollY: Double? = nil
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
         var clampedTerminalScrollLines: Int? = nil
 
@@ -332,6 +338,50 @@ public enum SceneBuilder {
                     safeTopInset: safeTopPt,
                     alpha: slotAlpha
                 )
+            case .swiftui:
+                let isActiveSwiftUISlot = state.companionSlots.contains(.swiftui)
+                if isActiveSwiftUISlot {
+                    swiftuiSlotRectPt = rectPt
+                }
+                let prevLayer = ctx.activeLayer
+                ctx.activeLayer = .base
+                let swResult = SwiftUIPreviewSlotView.render(
+                    ctx: ctx,
+                    state: state,
+                    provider: swiftuiProvider,
+                    rectPt: rectPt,
+                    isFullscreenSlot: isFS,
+                    expClamped: expClamped,
+                    safeTopInset: safeTopPt,
+                    alpha: slotAlpha,
+                    interactive: isActiveSwiftUISlot
+                )
+                ctx.activeLayer = prevLayer
+                if isActiveSwiftUISlot {
+                    swiftuiMaxScrollY = swResult.maxScrollY
+                    swiftuiExpectedRunKey = swResult.expectedRunKey
+                }
+                if let texRect = swResult.textureViewportRectPt,
+                   let expKey = swResult.expectedRunKey,
+                   swiftuiProvider?.textureRunKey == expKey,
+                   swiftuiProvider?.latestTexture != nil {
+                    if isActiveSwiftUISlot {
+                        swiftuiTextureViewportRectPt = texRect
+                    }
+                    let texPx = SIMD4<Float>(
+                        Float(texRect.minX) * scale,
+                        Float(texRect.minY) * scale,
+                        Float(texRect.width) * scale,
+                        Float(texRect.height) * scale
+                    )
+                    let texRadius: Float = (swiftuiProvider?.isSimulatorStreaming == true) ? 20.0 : 12.0
+                    swiftuiSlotGeo = Pass0SlotGeometry(
+                        rectPt: texRect,
+                        rectPx: texPx,
+                        radiusPx: texRadius * scale,
+                        opacity: slotAlpha
+                    )
+                }
             }
         }
 
@@ -663,6 +713,9 @@ public enum SceneBuilder {
             appWindowSlotRectPt: appWindowSlotRectPt,
             appWindowSlotOpacity: appWindowSlotOpacity,
             orchestrationSlotRectPt: orchestrationSlotRectPt,
+            swiftuiSlotRectPt: swiftuiSlotRectPt,
+            swiftuiTextureViewportRectPt: swiftuiTextureViewportRectPt,
+            swiftuiExpectedRunKey: swiftuiExpectedRunKey,
             slotRectsPt: slotRectsPt,
             activeArtifactRectPt: activeArtifactRectPt,
             chatColumnRectPt: chatRect,
@@ -672,6 +725,7 @@ public enum SceneBuilder {
             webSlotGeo: webSlotGeo,
             shaderSlotGeo: shaderSlotGeo,
             appWindowSlotGeo: appWindowSlotGeo,
+            swiftuiSlotGeo: swiftuiSlotGeo,
             glassBandsPx: glassBandsPx,
             fullyCoveredByOpaqueSlot: fullyCoveredByOpaqueSlot,
             webSlotSizePt: desiredWebSlotSizePt,
@@ -684,6 +738,7 @@ public enum SceneBuilder {
             sidebarMaxScrollY: sidebarMaxScrollY,
             appWindowMaxScrollY: appWindowMaxScrollY,
             orchestrationMaxScrollY: orchestrationMaxScrollY,
+            swiftuiMaxScrollY: swiftuiMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
             backdropConfig: state.backdropConfig,
             backdropAlpha: backdropAlpha,

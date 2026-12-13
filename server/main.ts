@@ -21,6 +21,7 @@ import { Messaging } from './messaging.ts';
 import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
 import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
+import { listSimulators, performSimulatorAction, scanSwiftUIPreviews } from './swiftui.ts';
 import { digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
@@ -1731,6 +1732,24 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (act === 'stop') return json(res, { goal: await goals.stopGoal(goalId, by, expectedRevision) });
     return notFound(res);
   }
+  if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'action' && parts.length === 4) {
+    if (contexts.get(req)?.via !== 'local') {
+      throw new DriveError(403, 'Simulator controls are local-only on the host Mac.');
+    }
+    const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
+    const action =
+      body?.action === 'boot' || body?.action === 'open' || body?.action === 'appearance' || body?.action === 'screenshot'
+        ? body.action
+        : undefined;
+    if (!udid || !action) throw new DriveError(400, 'Provide valid udid and action ("boot" | "open" | "appearance" | "screenshot").');
+    const appearance = body?.appearance === 'light' ? 'light' : body?.appearance === 'dark' ? 'dark' : undefined;
+    try {
+      const result = await performSimulatorAction({ udid, action, appearance });
+      return json(res, result);
+    } catch (err) {
+      throw new DriveError(400, err instanceof Error ? err.message : 'Simulator action failed.');
+    }
+  }
   if (parts[1] === 'settings' && parts.length === 3 && parts[2] === 'default-mode') {
     const mode = body?.permissionMode;
     if (typeof mode !== 'string' || !PRIMARY_PERMISSION_MODES.includes(mode as PrimaryPermissionMode)) {
@@ -2980,6 +2999,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     return;
   }
+  if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts.length === 3) {
+    if (contexts.get(req)?.via !== 'local') {
+      return json(res, { error: 'Simulator discovery is local-only on the host Mac.' }, 403);
+    }
+    const simulators = await listSimulators();
+    return json(res, { simulators });
+  }
   const id = parts[2];
   if (parts[1] !== 'sessions' || !id || !SESSION_ID.test(id)) return notFound(res);
 
@@ -3011,6 +3037,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       },
     });
     return json(res, snap);
+  }
+  if (parts[3] === 'swiftui' && parts[4] === 'previews' && parts.length === 5 && driver.has(id)) {
+    const cwd = driver.meta(id)?.cwd ?? '';
+    const previews = cwd ? await scanSwiftUIPreviews(cwd) : [];
+    return json(res, { previews, cwd });
   }
   if (parts[3] === 'review-info' && parts.length === 4 && driver.has(id)) {
     const meta = driver.meta(id);

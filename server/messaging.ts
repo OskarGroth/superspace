@@ -113,7 +113,7 @@ export interface MessagingOptions {
     callKey: string,
     args: {
       id?: string;
-      kind: 'surface' | 'visual' | 'document' | 'decision' | 'preview' | 'file';
+      kind: 'surface' | 'visual' | 'swiftui' | 'document' | 'decision' | 'preview' | 'file';
       title: string;
       content?: string;
       interactive?: boolean;
@@ -893,13 +893,14 @@ export class Messaging extends EventEmitter {
         const kind =
           args.kind === 'surface' ||
           args.kind === 'visual' ||
+          args.kind === 'swiftui' ||
           args.kind === 'document' ||
           args.kind === 'decision' ||
           args.kind === 'preview' ||
           args.kind === 'file'
             ? args.kind
             : undefined;
-        if (!kind) return { text: 'kind must be "surface", "visual", "document", "decision", "preview", or "file".', error: true };
+        if (!kind) return { text: 'kind must be "surface", "visual", "swiftui", "document", "decision", "preview", or "file".', error: true };
         let id: string | undefined;
         if (args.id !== undefined) {
           if (typeof args.id !== 'string') return { text: 'Artifact id must be a string.', error: true };
@@ -908,8 +909,8 @@ export class Messaging extends EventEmitter {
         const title = typeof args.title === 'string' ? args.title.trim().slice(0, 120) : '';
         const content = typeof args.content === 'string' ? args.content : undefined;
         if (!title) return { text: 'Provide a short title for the artifact.', error: true };
-        if ((kind === 'visual' || kind === 'document') && typeof content !== 'string') {
-          return { text: 'Provide content for visual or document artifacts.', error: true };
+        if ((kind === 'visual' || kind === 'swiftui' || kind === 'document') && typeof content !== 'string') {
+          return { text: 'Provide content for visual, swiftui, or document artifacts.', error: true };
         }
         if (typeof content === 'string' && Buffer.byteLength(content, 'utf8') > 256 * 1024) {
           return { text: 'Artifact content exceeds the 256 KiB limit.', error: true };

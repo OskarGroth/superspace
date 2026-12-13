@@ -450,6 +450,7 @@ const DEFAULT_SIZE: Record<ArtifactKind, { w: number; h: number }> = {
   diff: { w: 540, h: 440 },
   document: { w: 460, h: 380 },
   visual: { w: 520, h: 400 },
+  swiftui: { w: 540, h: 600 },
   surface: { w: 540, h: 460 },
   preview: { w: 680, h: 520 },
   file: { w: 560, h: 440 },
@@ -905,7 +906,7 @@ export class Spaces {
     callKey: string,
     opts: {
       id?: string;
-      kind: 'surface' | 'visual' | 'document' | 'decision' | 'preview' | 'file';
+      kind: 'surface' | 'visual' | 'swiftui' | 'document' | 'decision' | 'preview' | 'file';
       title: string;
       content?: string;
       interactive?: boolean;
@@ -922,12 +923,13 @@ export class Spaces {
     if (
       opts.kind !== 'surface' &&
       opts.kind !== 'visual' &&
+      opts.kind !== 'swiftui' &&
       opts.kind !== 'document' &&
       opts.kind !== 'decision' &&
       opts.kind !== 'preview' &&
       opts.kind !== 'file'
     ) {
-      throw new DriveError(400, 'kind must be "surface", "visual", "document", "decision", "preview", or "file".');
+      throw new DriveError(400, 'kind must be "surface", "visual", "swiftui", "document", "decision", "preview", or "file".');
     }
     const title = (opts.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     if (!title) throw new DriveError(400, 'Provide a short title for the artifact.');
@@ -965,6 +967,9 @@ export class Spaces {
     } else if (opts.kind === 'file') {
       const payload = validateFilePreviewTarget(opts.file);
       serializedContent = JSON.stringify(payload);
+      boundSessionId = caller;
+    } else if (opts.kind === 'swiftui') {
+      serializedContent = typeof opts.content === 'string' ? opts.content : '';
       boundSessionId = caller;
     } else if (opts.kind === 'document') {
       serializedContent = typeof opts.content === 'string' ? opts.content : '';
@@ -1021,9 +1026,9 @@ export class Spaces {
         }
         if (
           existing.kind !== opts.kind ||
-          (existing.kind !== 'visual' && existing.kind !== 'document' && existing.kind !== 'surface')
+          (existing.kind !== 'visual' && existing.kind !== 'swiftui' && existing.kind !== 'document' && existing.kind !== 'surface')
         ) {
-          throw new DriveError(400, 'Can only live-patch an existing visual, document, or surface artifact of the same kind.');
+          throw new DriveError(400, 'Can only live-patch an existing visual, swiftui, document, or surface artifact of the same kind.');
         }
 
         // Enforce immutable creator provenance: a session may only live-patch artifacts it created
@@ -1309,7 +1314,7 @@ export class Spaces {
   }
 
   private snapshotRevision(existing: Artifact, editedBy: string | undefined, at: number): void {
-    if (existing.kind !== 'visual' && existing.kind !== 'document' && existing.kind !== 'surface') return;
+    if (existing.kind !== 'visual' && existing.kind !== 'swiftui' && existing.kind !== 'document' && existing.kind !== 'surface') return;
     this.db.sql
       .prepare(
         'INSERT OR IGNORE INTO artifact_revisions (artifact_id, revision, title, content, interactive, appearance, edited_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1456,8 +1461,16 @@ export class Spaces {
 
       const existing = this.readArtifacts([cleanId])[0];
       if (!existing) throw new DriveError(404, `Artifact "${cleanId}" not found.`);
-      if (existing.kind !== 'visual' && existing.kind !== 'document' && existing.kind !== 'surface') {
-        throw new DriveError(400, `Cannot patch ${existing.kind} artifacts; only visual, document, and surface artifacts support patching.`);
+      if (existing.kind !== 'visual' && existing.kind !== 'swiftui' && existing.kind !== 'document' && existing.kind !== 'surface') {
+        throw new DriveError(400, `Cannot patch ${existing.kind} artifacts; only visual, swiftui, document, and surface artifacts support patching.`);
+      }
+      if (existing.kind === 'swiftui') {
+        const provenance = this.db.sql
+          .prepare('SELECT caller FROM artifact_calls WHERE artifact_id = ? ORDER BY rowid ASC LIMIT 1')
+          .get(existing.id) as { caller: string } | undefined;
+        if (!provenance || provenance.caller !== caller) {
+          throw new DriveError(403, 'You can only patch SwiftUI artifacts created by your own session.');
+        }
       }
 
       let nextContent = existing.content ?? '';

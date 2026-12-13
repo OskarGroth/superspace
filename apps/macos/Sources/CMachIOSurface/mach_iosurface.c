@@ -154,3 +154,82 @@ void superspace_mach_receiver_destroy(SuperspaceMachReceiver *receiver) {
     superspace_mach_receiver_close(receiver);
     free(receiver);
 }
+
+#pragma pack(push, 4)
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t surface_port;
+    uint8_t token[16];
+    uint32_t width;
+    uint32_t height;
+    uint64_t generation;
+} SuperspaceIOSurfaceSendMsg;
+#pragma pack(pop)
+
+int superspace_mach_sender_send(
+    const char *service_name,
+    const uint8_t *auth_token_16,
+    IOSurfaceRef surface,
+    uint32_t width,
+    uint32_t height,
+    uint64_t generation
+) {
+    if (!service_name || !auth_token_16 || !surface) return -1;
+
+    mach_port_t remote_port = MACH_PORT_NULL;
+    kern_return_t kr = bootstrap_look_up(bootstrap_port, (char *)service_name, &remote_port);
+    if (kr != KERN_SUCCESS || remote_port == MACH_PORT_NULL) {
+        return -2;
+    }
+
+    mach_port_t surf_port = IOSurfaceCreateMachPort(surface);
+    if (surf_port == MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), remote_port);
+        return -3;
+    }
+
+    SuperspaceIOSurfaceSendMsg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.header.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+    msg.header.msgh_size = (mach_msg_size_t)sizeof(msg);
+    msg.header.msgh_remote_port = remote_port;
+    msg.header.msgh_local_port = MACH_PORT_NULL;
+    msg.header.msgh_id = SUPERSPACE_IOSURFACE_MSG_ID;
+
+    msg.body.msgh_descriptor_count = 1;
+    msg.surface_port.name = surf_port;
+    msg.surface_port.disposition = MACH_MSG_TYPE_MOVE_SEND;
+    msg.surface_port.type = MACH_MSG_PORT_DESCRIPTOR;
+
+    memcpy(msg.token, auth_token_16, 16);
+    msg.width = width;
+    msg.height = height;
+    msg.generation = generation;
+
+    kr = mach_msg(
+        &msg.header,
+        MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+        (mach_msg_size_t)sizeof(msg),
+        0,
+        MACH_PORT_NULL,
+        250,
+        MACH_PORT_NULL
+    );
+
+    if (kr != KERN_SUCCESS) {
+        // On recoverable send failures, XNU runs pseudo-copyout converting header/descriptor rights
+        // into MACH_MSG_TYPE_PORT_SEND. Destroy the returned message to release those rights,
+        // otherwise deallocate surf_port directly (pre-copyin failure).
+        if (kr == MACH_SEND_TIMED_OUT ||
+            kr == MACH_SEND_INTERRUPTED ||
+            kr == MACH_SEND_INVALID_DEST ||
+            kr == MACH_SEND_NO_BUFFER) {
+            mach_msg_destroy(&msg.header);
+        } else {
+            mach_port_deallocate(mach_task_self(), surf_port);
+        }
+    }
+    mach_port_deallocate(mach_task_self(), remote_port);
+    return (kr == KERN_SUCCESS) ? 0 : -4;
+}

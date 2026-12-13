@@ -30,6 +30,12 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func chatViewportHeightPt() -> Float
     func insertChatImageData(_ data: Data, sessionId: String, imageKey: String)
     func syncPresentationMode(summoning: Bool)
+    func runActiveSwiftUIPreview()
+    func selectSwiftUIProjectPreview(_ id: String, confirmedPackageBuild: Bool)
+    func selectSwiftUISimulator(_ udid: String)
+    func stopSwiftUIPreview()
+    func captureSwiftUISimulatorScreenshot(_ udid: String)
+    func sendSwiftUIDiagnosticsToAgent()
 }
 
 public extension WorkspaceHostDelegate {
@@ -44,6 +50,12 @@ public extension WorkspaceHostDelegate {
     func chatViewportHeightPt() -> Float { 0 }
     func insertChatImageData(_ data: Data, sessionId: String, imageKey: String) {}
     func syncPresentationMode(summoning: Bool) {}
+    func runActiveSwiftUIPreview() {}
+    func selectSwiftUIProjectPreview(_ id: String, confirmedPackageBuild: Bool) {}
+    func selectSwiftUISimulator(_ udid: String) {}
+    func stopSwiftUIPreview() {}
+    func captureSwiftUISimulatorScreenshot(_ udid: String) {}
+    func sendSwiftUIDiagnosticsToAgent() {}
 }
 
 /// Single canonical action & focus coordinator for the Superspace native workspace.
@@ -134,7 +146,7 @@ public final class WorkspaceController {
             }
             hostDelegate?.syncTerminalLifecycle()
             hostDelegate?.makeWorkspaceFirstResponder()
-        case .webPreview:
+        case .webPreview, .swiftuiPreview:
             selection.clearSelection()
             hostDelegate?.makeWorkspaceFirstResponder()
         case .commandPalette, .findBar, .newSessionSheet, .pairHostSheet, .settings:
@@ -389,6 +401,12 @@ public final class WorkspaceController {
                 }
             }
             hostDelegate?.resetTerminalSession()
+            state.swiftuiProjectPreviews = []
+            state.selectedSwiftUIProjectPreviewId = nil
+            state.swiftuiPendingPackageBuildPreviewId = nil
+            if state.swiftuiPreviewMode == .projectPreview {
+                hostDelegate?.stopSwiftUIPreview()
+            }
             state.markDirty()
 
         case .selectArtifact(let aid):
@@ -449,6 +467,15 @@ public final class WorkspaceController {
                 client?.fetchChanges(sessionId: sid)
             } else if kind == .orchestration, state.companionSlots.contains(.orchestration), let sid = activeSessionId {
                 client?.fetchOrchestration(sessionId: sid)
+            } else if kind == .swiftui {
+                if state.companionSlots.contains(.swiftui) {
+                    if let sid = activeSessionId {
+                        client?.fetchSwiftUIPreviews(sessionId: sid)
+                    }
+                    client?.fetchSwiftUISimulators()
+                } else {
+                    hostDelegate?.stopSwiftUIPreview()
+                }
             }
             if kind == .appWindow {
                 if state.hasAppWindowSlotOpen {
@@ -812,6 +839,137 @@ public final class WorkspaceController {
                 state.setFullscreen(false)
             }
             state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+            state.markDirty()
+
+        case .swiftuiSetMode(let mode):
+            let changed = (state.swiftuiPreviewMode != mode)
+            if changed {
+                if state.focusTarget == .swiftuiPreview {
+                    state.focusTarget = .none
+                }
+                hostDelegate?.stopSwiftUIPreview()
+                state.swiftuiPreviewMode = mode
+                state.swiftuiPendingPackageBuildPreviewId = nil
+                state.swiftuiScrollY = 0
+            }
+            if mode == .projectPreview, let sid = state.activeSessionId, !state.swiftuiIsRemoteHost {
+                client?.fetchSwiftUIPreviews(sessionId: sid)
+            } else if mode == .simulator, !state.swiftuiIsRemoteHost {
+                client?.fetchSwiftUISimulators()
+            }
+            state.markDirty()
+
+        case .swiftuiApproveAndRun(let artifactId, let revision, let contentDigest):
+            // Strictly bind approval to the exact artifact id, revision, and SHA-256 content digest that was reviewed.
+            guard state.swiftuiPreviewMode == .artifact,
+                  let art = state.activeSwiftUIArtifact,
+                  art.id == artifactId,
+                  art.revision == revision,
+                  SwiftUISourceExtractor.contentDigest(art.content) == contentDigest else {
+                state.markDirty()
+                return
+            }
+            state.approvedSwiftUIRevisions[art.id] = WorkspaceState.ApprovedSwiftUIRevision(
+                revision: revision,
+                contentDigest: contentDigest
+            )
+            state.swiftuiShowSource = false
+            hostDelegate?.runActiveSwiftUIPreview()
+            state.markDirty()
+
+        case .swiftuiRetryBuild(let runKey):
+            guard state.expectedSwiftUIRunKey == runKey else {
+                state.markDirty()
+                return
+            }
+            if state.swiftuiPreviewMode == .projectPreview,
+               let selId = state.selectedSwiftUIProjectPreviewId,
+               let item = state.swiftuiProjectPreviews.first(where: { $0.id == selId }),
+               state.isSwiftPMTargetApproved(for: item) {
+                hostDelegate?.selectSwiftUIProjectPreview(selId, confirmedPackageBuild: true)
+            } else if state.swiftuiPreviewMode != .projectPreview {
+                hostDelegate?.runActiveSwiftUIPreview()
+            }
+            state.markDirty()
+
+        case .swiftuiToggleShowSource:
+            state.swiftuiShowSource.toggle()
+            if state.swiftuiShowSource && state.focusTarget == .swiftuiPreview {
+                state.focusTarget = .none
+            }
+            state.swiftuiScrollY = 0
+            state.markDirty()
+
+        case .swiftuiRefreshProjectPreviews:
+            if let sid = state.activeSessionId, !state.swiftuiIsRemoteHost {
+                client?.fetchSwiftUIPreviews(sessionId: sid)
+            }
+            state.markDirty()
+
+        case .swiftuiSelectProjectPreview(let previewId):
+            guard let item = state.swiftuiProjectPreviews.first(where: { $0.id == previewId }) else {
+                state.markDirty()
+                return
+            }
+            state.selectedSwiftUIProjectPreviewId = previewId
+            state.swiftuiPreviewMode = .projectPreview
+            state.swiftuiScrollY = 0
+            // Require affirmative human confirmation bound to (packageRoot, moduleName) before invoking `swift build`.
+            if item.platformHint != .ios, !state.isSwiftPMTargetApproved(for: item) {
+                state.swiftuiPendingPackageBuildPreviewId = previewId
+                hostDelegate?.stopSwiftUIPreview()
+            } else {
+                state.swiftuiPendingPackageBuildPreviewId = nil
+                hostDelegate?.selectSwiftUIProjectPreview(previewId, confirmedPackageBuild: true)
+            }
+            state.markDirty()
+
+        case .swiftuiConfirmPackageBuild(let previewId):
+            guard state.selectedSwiftUIProjectPreviewId == previewId,
+                  state.swiftuiPendingPackageBuildPreviewId == previewId,
+                  let item = state.swiftuiProjectPreviews.first(where: { $0.id == previewId }) else {
+                state.markDirty()
+                return
+            }
+            if let pkg = item.packageRoot, !pkg.isEmpty, let mod = item.moduleName, !mod.isEmpty {
+                state.approvedSwiftPMPackageTargets.insert(WorkspaceState.swiftpmTargetApprovalKey(packageRoot: pkg, moduleName: mod))
+            }
+            state.swiftuiPendingPackageBuildPreviewId = nil
+            hostDelegate?.selectSwiftUIProjectPreview(previewId, confirmedPackageBuild: true)
+            state.markDirty()
+
+        case .swiftuiClearSelectedProjectPreview:
+            state.selectedSwiftUIProjectPreviewId = nil
+            state.swiftuiPendingPackageBuildPreviewId = nil
+            if state.focusTarget == .swiftuiPreview {
+                state.focusTarget = .none
+            }
+            hostDelegate?.stopSwiftUIPreview()
+            state.markDirty()
+
+        case .swiftuiRefreshSimulators:
+            if !state.swiftuiIsRemoteHost {
+                client?.fetchSwiftUISimulators()
+            }
+            state.markDirty()
+
+        case .swiftuiSelectSimulator(let udid):
+            state.selectedSimulatorUDID = udid
+            state.swiftuiPreviewMode = .simulator
+            hostDelegate?.selectSwiftUISimulator(udid)
+            state.markDirty()
+
+        case .swiftuiClearSelectedSimulator:
+            state.selectedSimulatorUDID = nil
+            hostDelegate?.stopSwiftUIPreview()
+            state.markDirty()
+
+        case .swiftuiCaptureSimulatorScreenshot(let udid):
+            hostDelegate?.captureSwiftUISimulatorScreenshot(udid)
+            state.markDirty()
+
+        case .swiftuiSendDiagnosticsToAgent:
+            hostDelegate?.sendSwiftUIDiagnosticsToAgent()
             state.markDirty()
 
         case .artifactArea:

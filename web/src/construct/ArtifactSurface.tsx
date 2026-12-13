@@ -54,6 +54,9 @@ export function ArtifactGlyph(props: { artifact: Artifact; session?: SessionSumm
           <Match when={props.artifact.kind === 'file'}>
             <FilePreviewIcon size={props.size ?? 14} class="acard-icon" />
           </Match>
+          <Match when={props.artifact.kind === 'swiftui'}>
+            <SparklesIcon size={props.size ?? 14} class="acard-icon" />
+          </Match>
         </Switch>
       }
     >
@@ -313,6 +316,9 @@ export function ArtifactSurface(props: ArtifactSurfaceProps) {
           <Show when={props.artifact.kind === 'mission'}>
             <div class="surface-tile-placeholder muted">Host-owned mission board</div>
           </Show>
+          <Show when={props.artifact.kind === 'swiftui'}>
+            <div class="surface-tile-placeholder muted">SwiftUI preview (run on Mac app)</div>
+          </Show>
         </div>
       }
     >
@@ -396,6 +402,16 @@ export function ArtifactSurface(props: ArtifactSurfaceProps) {
             <Show when={props.artifact.id} keyed>
               {(_surfId) => <SurfacePane artifact={props.artifact} mode="pane" />}
             </Show>
+          </Match>
+          <Match when={props.artifact.kind === 'swiftui'}>
+            <div class="surface-document-wrap" style={{ padding: '16px', overflow: 'auto', height: '100%' }}>
+              <div class="muted" style={{ 'font-size': '12px', 'margin-bottom': '10px' }}>
+                SwiftUI artifact · open in the Superspace Mac app to compile & run interactively
+              </div>
+              <pre style={{ margin: 0, 'font-size': '12.5px', 'line-height': '1.5', 'white-space': 'pre-wrap', 'word-break': 'break-word' }}>
+                <code>{props.artifact.content || '// Empty SwiftUI artifact'}</code>
+              </pre>
+            </div>
           </Match>
           <Match when={props.artifact.kind === 'preview'}>
             <Show when={props.artifact.id} keyed>

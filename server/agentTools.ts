@@ -49,6 +49,7 @@ Living Generative Surface Guide:
 - Call present_artifact with stage="side" (or "focus" / "takeover") to materialize onto the user's open canvas in 1 call (Stage Undo restores slot layout).
 - Tier-1 (kind="surface", stage="side"): instant native calm surfaces from structured blocks (compare, steps, callout, kv, metrics, bars) — use only the 1-2 blocks that genuinely clarify the moment.
 - Tier-2 (kind="visual", interactive=true, stage="side"): bespoke HTML/SVG/JS artifacts in a zero-network opaque-origin sandbox. Set appearance="system" (default for HTML fragments) to inherit Superspace's layered Quiet Obsidian / Nordic Daylight Design Kit (ss-stack, ss-grid, ss-panel, ss-label, ss-value, ss-pill, ss-btn, ss-table, ss-kv, ss-mono, and --ss-bg, --ss-text, --ss-muted, --ss-hairline, --ss-amber CSS vars — wrapped in @layer superspace-kit so any custom <style> wins cleanly). Set appearance="custom" (default for full <!doctype html> documents) for standalone landing pages, brand prototypes, games, or custom themes with zero injected resets or wrappers.
+- Native SwiftUI (kind="swiftui", stage="side"): self-contained SwiftUI source (import SwiftUI + struct ...: View or #Preview { ... }) compiled & rendered live in an isolated Seatbelt-sandboxed native SwiftUI host (macOS or iOS Simulator) after explicit user approval — never auto-executed. Prefer surgical patch_artifact edits when iterating.
 - Two-way artifact intents & safe DOM: inside real click handlers, call window.superspaceEmit(action, detail?) to show the user a 1-click host confirmation pill to send their choice to the active thread (requires user activation; never auto-sends). Build dynamic DOM with document.createElement / textContent rather than innerHTML under Trusted Types.
 - Inspect existing Space artifacts with list_artifacts / read_artifact before editing them, and prefer surgical patch_artifact ({ old, new } edits) over rewriting an entire artifact. Every patch snapshots the prior revision so the user can step back at any time.
 - Live-patch your own existing surface, visual, or document in place by passing id to present_artifact (or use patch_artifact for targeted edits to any Space visual, document, or surface).
@@ -135,12 +136,12 @@ export const TOOL_SPECS: ToolSpec[] = [
         },
         kind: {
           type: 'string',
-          enum: ['surface', 'visual', 'document', 'decision', 'preview', 'file'],
+          enum: ['surface', 'visual', 'swiftui', 'document', 'decision', 'preview', 'file'],
           description:
-            'Artifact type: "surface" (Tier-1 instant native blocks), "visual" (HTML/CSS/SVG or interactive JS/Canvas), "document" (Markdown note/plan/walkthrough), "decision" (1-question, 2–3 option card), "preview" (live local dev server on loopback port), or "file" (workspace file preview inside your session folder)',
+            'Artifact type: "surface" (Tier-1 instant native blocks), "visual" (HTML/CSS/SVG or interactive JS/Canvas), "swiftui" (self-contained native SwiftUI View or #Preview source, user-approved before compile/run), "document" (Markdown note/plan/walkthrough), "decision" (1-question, 2–3 option card), "preview" (live local dev server on loopback port), or "file" (workspace file preview inside your session folder)',
         },
         title: { type: 'string', description: 'Short descriptive title for the artifact' },
-        content: { type: 'string', description: 'HTML/CSS/JS/SVG (for visual) or Markdown (for document); omitted for surface/decision/preview/file; max 256 KiB' },
+        content: { type: 'string', description: 'HTML/CSS/JS/SVG (for visual), SwiftUI source (for swiftui), or Markdown (for document); omitted for surface/decision/preview/file; max 256 KiB' },
         interactive: {
           type: 'boolean',
           description: 'For visual artifacts: enable inline JavaScript/Canvas interactivity inside an opaque-origin zero-network sandbox (default false)',
@@ -681,12 +682,12 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .optional()
             .describe('Optional existing artifact id to live-patch in place (for surface, visual, or document of the same kind)'),
           kind: z
-            .enum(['surface', 'visual', 'document', 'decision', 'preview', 'file'])
+            .enum(['surface', 'visual', 'swiftui', 'document', 'decision', 'preview', 'file'])
             .describe(
-              'Artifact type: "surface" (Tier-1 native blocks), "visual", "document", "decision", "preview" (live local dev server), or "file" (workspace file preview)',
+              'Artifact type: "surface" (Tier-1 native blocks), "visual", "swiftui" (native SwiftUI source), "document", "decision", "preview" (live local dev server), or "file" (workspace file preview)',
             ),
           title: z.string().describe('Short descriptive title for the artifact'),
-          content: z.string().optional().describe('HTML/CSS/JS/SVG (for visual) or Markdown (for document); omitted for surface/decision/preview/file; max 256 KiB'),
+          content: z.string().optional().describe('HTML/CSS/JS/SVG (for visual), SwiftUI source (for swiftui), or Markdown (for document); omitted for surface/decision/preview/file; max 256 KiB'),
           interactive: z
             .boolean()
             .optional()

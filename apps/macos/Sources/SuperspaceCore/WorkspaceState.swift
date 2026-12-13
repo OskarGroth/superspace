@@ -207,6 +207,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     case settings
     case appWindow
     case orchestration
+    case swiftui
 
     public var label: String {
         switch self {
@@ -218,6 +219,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .settings: return "Settings"
         case .appWindow: return "App"
         case .orchestration: return "Constellation"
+        case .swiftui: return "SwiftUI"
         }
     }
 
@@ -231,12 +233,13 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .settings: return "Settings"
         case .appWindow: return "App"
         case .orchestration: return "Constellation"
+        case .swiftui: return "SwiftUI"
         }
     }
 
     public var isBoundedViewport: Bool {
         switch self {
-        case .terminal, .web, .shader, .appWindow: return true
+        case .terminal, .web, .shader, .appWindow, .swiftui: return true
         case .diffs, .surface, .settings, .orchestration: return false
         }
     }
@@ -920,6 +923,21 @@ public enum HitAction {
     case toggleOrchestrationReplayPlay
     case orchestrationGoalAction(goalId: String, action: String, expectedRevision: Int)
     case closeOrchestrationSlot
+
+    // Native SwiftUI Preview & Embedded iOS Simulator actions
+    case swiftuiSetMode(SwiftUIPreviewMode)
+    case swiftuiApproveAndRun(artifactId: String, revision: Int, contentDigest: String)
+    case swiftuiRetryBuild(runKey: String)
+    case swiftuiToggleShowSource
+    case swiftuiRefreshProjectPreviews
+    case swiftuiSelectProjectPreview(String)
+    case swiftuiConfirmPackageBuild(String)
+    case swiftuiClearSelectedProjectPreview
+    case swiftuiRefreshSimulators
+    case swiftuiSelectSimulator(String)
+    case swiftuiClearSelectedSimulator
+    case swiftuiCaptureSimulatorScreenshot(String)
+    case swiftuiSendDiagnosticsToAgent
 }
 
 // MARK: - Multi-Agent Constellation Models
@@ -1119,6 +1137,7 @@ public enum FocusTarget: Equatable, Sendable {
     case composer
     case terminal
     case webPreview
+    case swiftuiPreview
     case commandPalette
     case findBar
     case newSessionSheet
@@ -1162,6 +1181,9 @@ public struct RenderScene {
     public let appWindowSlotRectPt: CGRect?
     public let appWindowSlotOpacity: Float
     public let orchestrationSlotRectPt: CGRect?
+    public let swiftuiSlotRectPt: CGRect?
+    public let swiftuiTextureViewportRectPt: CGRect?
+    public let swiftuiExpectedRunKey: String?
     public let slotRectsPt: [CGRect]
     public let activeArtifactRectPt: CGRect
     public let chatColumnRectPt: CGRect
@@ -1171,6 +1193,7 @@ public struct RenderScene {
     public let webSlotGeo: Pass0SlotGeometry?
     public let shaderSlotGeo: Pass0SlotGeometry?
     public let appWindowSlotGeo: Pass0SlotGeometry?
+    public let swiftuiSlotGeo: Pass0SlotGeometry?
     public let glassBandsPx: [CGRect]
     public let fullyCoveredByOpaqueSlot: Bool
     public let webSlotSizePt: CGSize?
@@ -1183,6 +1206,7 @@ public struct RenderScene {
     public let sidebarMaxScrollY: Double?
     public let appWindowMaxScrollY: Double?
     public let orchestrationMaxScrollY: Double?
+    public let swiftuiMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
     public let backdropAlpha: Float
@@ -1216,6 +1240,9 @@ public struct RenderScene {
         appWindowSlotRectPt: CGRect? = nil,
         appWindowSlotOpacity: Float = 0,
         orchestrationSlotRectPt: CGRect? = nil,
+        swiftuiSlotRectPt: CGRect? = nil,
+        swiftuiTextureViewportRectPt: CGRect? = nil,
+        swiftuiExpectedRunKey: String? = nil,
         slotRectsPt: [CGRect],
         activeArtifactRectPt: CGRect,
         chatColumnRectPt: CGRect,
@@ -1225,6 +1252,7 @@ public struct RenderScene {
         webSlotGeo: Pass0SlotGeometry?,
         shaderSlotGeo: Pass0SlotGeometry?,
         appWindowSlotGeo: Pass0SlotGeometry? = nil,
+        swiftuiSlotGeo: Pass0SlotGeometry? = nil,
         glassBandsPx: [CGRect],
         fullyCoveredByOpaqueSlot: Bool,
         webSlotSizePt: CGSize?,
@@ -1237,6 +1265,7 @@ public struct RenderScene {
         sidebarMaxScrollY: Double? = nil,
         appWindowMaxScrollY: Double? = nil,
         orchestrationMaxScrollY: Double? = nil,
+        swiftuiMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
         backdropAlpha: Float = 1.0,
@@ -1269,6 +1298,9 @@ public struct RenderScene {
         self.appWindowSlotRectPt = appWindowSlotRectPt
         self.appWindowSlotOpacity = appWindowSlotOpacity
         self.orchestrationSlotRectPt = orchestrationSlotRectPt
+        self.swiftuiSlotRectPt = swiftuiSlotRectPt
+        self.swiftuiTextureViewportRectPt = swiftuiTextureViewportRectPt
+        self.swiftuiExpectedRunKey = swiftuiExpectedRunKey
         self.slotRectsPt = slotRectsPt
         self.activeArtifactRectPt = activeArtifactRectPt
         self.chatColumnRectPt = chatColumnRectPt
@@ -1278,6 +1310,7 @@ public struct RenderScene {
         self.webSlotGeo = webSlotGeo
         self.shaderSlotGeo = shaderSlotGeo
         self.appWindowSlotGeo = appWindowSlotGeo
+        self.swiftuiSlotGeo = swiftuiSlotGeo
         self.glassBandsPx = glassBandsPx
         self.fullyCoveredByOpaqueSlot = fullyCoveredByOpaqueSlot
         self.webSlotSizePt = webSlotSizePt
@@ -1290,6 +1323,7 @@ public struct RenderScene {
         self.sidebarMaxScrollY = sidebarMaxScrollY
         self.appWindowMaxScrollY = appWindowMaxScrollY
         self.orchestrationMaxScrollY = orchestrationMaxScrollY
+        self.swiftuiMaxScrollY = swiftuiMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
         self.backdropAlpha = backdropAlpha
@@ -1348,7 +1382,16 @@ public final class WorkspaceState: @unchecked Sendable {
     public var focusTarget: FocusTarget = .none
 
     public var sessions: [SessionItem] = []
-    public var activeSessionId: String? = nil
+    public var activeSessionId: String? = nil {
+        didSet {
+            if oldValue != activeSessionId {
+                swiftuiProjectPreviews = []
+                selectedSwiftUIProjectPreviewId = nil
+                swiftuiPendingPackageBuildPreviewId = nil
+                onSwiftUISessionChanged?()
+            }
+        }
+    }
     public var activeSessionCwd: String? = nil
     public var activeSessionDeviceId: String? = nil
     public var currentStreamId: String? = nil
@@ -1435,6 +1478,99 @@ public final class WorkspaceState: @unchecked Sendable {
     public var orchestrationScrollY: Double = 0
     public var orchestrationMaxScrollY: Double = 0
     public var orchestrationScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+
+    // Native SwiftUI Preview & Embedded iOS Simulator state
+    public struct ApprovedSwiftUIRevision: Equatable, Sendable {
+        public let revision: Int
+        public let contentDigest: String
+
+        public init(revision: Int, contentDigest: String) {
+            self.revision = revision
+            self.contentDigest = contentDigest
+        }
+    }
+
+    public var swiftuiPreviewMode: SwiftUIPreviewMode = .artifact
+    public var selectedSwiftUIArtifactId: String? = nil
+    public var swiftuiShowSource: Bool = false
+    /// Strictly human-approved artifact revisions (`artifactId -> (revision, sha256)`). Never set by agent output.
+    public var approvedSwiftUIRevisions: [String: ApprovedSwiftUIRevision] = [:]
+    public var swiftuiProjectPreviews: [SwiftUIProjectPreviewItem] = []
+    public var selectedSwiftUIProjectPreviewId: String? = nil
+    /// Explicit human confirmation gate before running `swift build --target` on a local SwiftPM package.
+    public var swiftuiPendingPackageBuildPreviewId: String? = nil
+    /// Affirmative human-approved SwiftPM package targets (`"<packageRoot>|<moduleName>"`).
+    public var approvedSwiftPMPackageTargets: Set<String> = []
+    public var swiftuiIsRemoteHost: Bool = false
+    public var swiftuiSimulators: [SimulatorDeviceInfo] = []
+    public var selectedSimulatorUDID: String? = nil
+    public var swiftuiBuildPhase: SwiftUIBuildPhase = .idle
+    public var swiftuiScrollY: Double = 0
+    public var swiftuiMaxScrollY: Double = 0
+    /// Fired whenever `.swiftui` leaves `companionSlots` so the host stops helper/capture processes immediately.
+    public var onSwiftUISlotClosed: (() -> Void)?
+    /// Fired whenever `activeSessionId` changes so any live workspace `#Preview` is stopped centrally.
+    public var onSwiftUISessionChanged: (() -> Void)?
+
+    public var swiftuiSlotFocused: Bool {
+        get { focusTarget == .swiftuiPreview }
+        set {
+            if newValue {
+                focusTarget = .swiftuiPreview
+            } else if focusTarget == .swiftuiPreview {
+                focusTarget = .none
+            }
+        }
+    }
+
+    public var activeSwiftUIArtifact: SpaceArtifact? {
+        if let selId = selectedSwiftUIArtifactId,
+           let match = spaceArtifacts.first(where: { $0.id == selId && $0.kind == "swiftui" }) {
+            return match
+        }
+        return spaceArtifacts.first(where: { $0.kind == "swiftui" })
+    }
+
+    public func isSwiftUIArtifactApproved(_ artifact: SpaceArtifact) -> Bool {
+        guard let approved = approvedSwiftUIRevisions[artifact.id] else { return false }
+        return approved.revision == artifact.revision &&
+            approved.contentDigest == SwiftUISourceExtractor.contentDigest(artifact.content)
+    }
+
+    /// Canonical run key expected for the currently active SwiftUI sub-mode & selection.
+    public static func swiftpmTargetApprovalKey(packageRoot: String, moduleName: String) -> String {
+        let canonicalRoot = URL(fileURLWithPath: packageRoot).resolvingSymlinksInPath().path
+        return "\(canonicalRoot)|\(moduleName)"
+    }
+
+    public func isSwiftPMTargetApproved(for item: SwiftUIProjectPreviewItem) -> Bool {
+        guard let pkg = item.packageRoot, !pkg.isEmpty, let mod = item.moduleName, !mod.isEmpty else {
+            return true
+        }
+        return approvedSwiftPMPackageTargets.contains(Self.swiftpmTargetApprovalKey(packageRoot: pkg, moduleName: mod))
+    }
+
+    public var expectedSwiftUIRunKey: String? {
+        switch swiftuiPreviewMode {
+        case .artifact:
+            guard let art = activeSwiftUIArtifact, isSwiftUIArtifactApproved(art) else { return nil }
+            return SwiftUISourceExtractor.artifactRunKey(
+                artifactId: art.id,
+                revision: art.revision,
+                contentDigest: SwiftUISourceExtractor.contentDigest(art.content)
+            )
+        case .projectPreview:
+            guard let selId = selectedSwiftUIProjectPreviewId,
+                  let item = swiftuiProjectPreviews.first(where: { $0.id == selId }),
+                  swiftuiPendingPackageBuildPreviewId != selId,
+                  isSwiftPMTargetApproved(for: item) else { return nil }
+            let wsKey = activeSessionId ?? activeSessionCwd ?? ""
+            return SwiftUISourceExtractor.projectPreviewRunKey(workspaceKey: wsKey, previewId: selId)
+        case .simulator:
+            guard let udid = selectedSimulatorUDID else { return nil }
+            return SwiftUISourceExtractor.simulatorRunKey(udid: udid)
+        }
+    }
     public var terminalScrollLines: Int = 0
     public var terminalFocused: Bool {
         get { focusTarget == .terminal }
@@ -1464,6 +1600,12 @@ public final class WorkspaceState: @unchecked Sendable {
         didSet {
             if oldValue != companionSlots {
                 syncSpaceSlotTransitions(previous: oldValue)
+                if oldValue.contains(.swiftui) && !companionSlots.contains(.swiftui) {
+                    if focusTarget == .swiftuiPreview {
+                        focusTarget = .none
+                    }
+                    onSwiftUISlotClosed?()
+                }
             }
         }
     }
@@ -1720,6 +1862,10 @@ public final class WorkspaceState: @unchecked Sendable {
             orchestrationMaxScrollY = maxOrch
             orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollY))
         }
+        if let maxSwiftUI = scene.swiftuiMaxScrollY {
+            swiftuiMaxScrollY = maxSwiftUI
+            swiftuiScrollY = max(0, min(swiftuiMaxScrollY, swiftuiScrollY))
+        }
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll
         }
@@ -1833,7 +1979,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if !sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .vivid
             }
-        case .diffs, .terminal, .settings, .appWindow, .orchestration:
+        case .diffs, .terminal, .settings, .appWindow, .orchestration, .swiftui:
             if sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .nativeSurface
             }
@@ -1909,6 +2055,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var canSuspendTo0Hz: Bool {
         if !allSpringsSettled { return false }
         if livePhase == "working" || livePhase == "starting" { return false }
+        if companionSlots.contains(.swiftui) && swiftuiBuildPhase == .compiling { return false }
         // Keep 120Hz active for the live coral audio-reactive ring during active recording;
         // `.standbyWake` runs off-GPU on the audio thread and intentionally allows 0Hz idle suspension.
         if voiceRecording { return false }
@@ -2003,7 +2150,7 @@ public final class WorkspaceState: @unchecked Sendable {
         if let tid = editedTargetId,
            let nextArt = parsed.first(where: { $0.id == tid }),
            let prevRev = prevRevisionsById[tid],
-           (nextArt.kind == "visual" || nextArt.kind == "document" || nextArt.kind == "surface"),
+           (nextArt.kind == "visual" || nextArt.kind == "swiftui" || nextArt.kind == "document" || nextArt.kind == "surface"),
            nextArt.revision > prevRev,
            let snapshotRev = nextArt.previousRevision, snapshotRev >= 1 {
             if pendingUndoArtifactId == tid {
@@ -2039,7 +2186,25 @@ public final class WorkspaceState: @unchecked Sendable {
             artifactScrollSpring.snap(to: 0)
             artifactScrollY = 0
 
-            if art.kind == "visual" || art.kind == "preview" {
+            if art.kind == "swiftui" {
+                selectedSwiftUIArtifactId = art.id
+                swiftuiPreviewMode = .artifact
+                swiftuiScrollY = 0
+                if !companionSlots.contains(.swiftui) {
+                    if companionSlots.isEmpty {
+                        companionSlots = [.swiftui]
+                        activeFullscreenSlotIndex = 0
+                    } else if companionSlots.count < 2 {
+                        companionSlots.append(.swiftui)
+                        activeFullscreenSlotIndex = companionSlots.count - 1
+                    } else {
+                        companionSlots[0] = .swiftui
+                        activeFullscreenSlotIndex = 0
+                    }
+                } else if let idx = companionSlots.firstIndex(of: .swiftui) {
+                    activeFullscreenSlotIndex = idx
+                }
+            } else if art.kind == "visual" || art.kind == "preview" {
                 let isShowingScratchpad = (
                     prevSelected == nil ||
                     prevSelected?.id == Self.defaultNativeSurface.id ||
@@ -2321,7 +2486,25 @@ public final class WorkspaceState: @unchecked Sendable {
         artifactScrollSpring.snap(to: 0)
         artifactScrollY = 0
         if let art = spaceArtifacts.first(where: { $0.id == id }) {
-            if art.kind == "visual" || art.kind == "preview" {
+            if art.kind == "swiftui" {
+                selectedSwiftUIArtifactId = art.id
+                swiftuiPreviewMode = .artifact
+                swiftuiScrollY = 0
+                if !companionSlots.contains(.swiftui) {
+                    if companionSlots.isEmpty {
+                        companionSlots = [.swiftui]
+                        activeFullscreenSlotIndex = 0
+                    } else if companionSlots.count < 2 {
+                        companionSlots.append(.swiftui)
+                        activeFullscreenSlotIndex = companionSlots.count - 1
+                    } else {
+                        companionSlots[0] = .swiftui
+                        activeFullscreenSlotIndex = 0
+                    }
+                } else if let idx = companionSlots.firstIndex(of: .swiftui) {
+                    activeFullscreenSlotIndex = idx
+                }
+            } else if art.kind == "visual" || art.kind == "preview" {
                 sceneMode = .webOSR
                 if !companionSlots.contains(.web) {
                     if companionSlots.isEmpty {

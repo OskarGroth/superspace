@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "SuperspaceCore", targets: ["SuperspaceCore"]),
-        .executable(name: "superspace-metal", targets: ["SuperspaceMetal"])
+        .executable(name: "superspace-metal", targets: ["SuperspaceMetal"]),
+        .executable(name: "superspace-swiftui-host", targets: ["SuperspaceSwiftUIHost"])
     ],
     targets: [
         .target(
@@ -50,6 +51,18 @@ let package = Package(
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers")
+            ]
+        ),
+        .executableTarget(
+            name: "SuperspaceSwiftUIHost",
+            dependencies: ["CMachIOSurface"],
+            path: "Sources/SuperspaceSwiftUIHost",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("IOSurface"),
+                .linkedFramework("CoreGraphics")
             ]
         ),
         .testTarget(
