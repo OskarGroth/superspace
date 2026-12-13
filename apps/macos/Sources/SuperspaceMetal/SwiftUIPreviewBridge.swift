@@ -448,7 +448,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             guard let self, self.isCurrentGeneration(gen) else { return }
             let startTime = CFAbsoluteTimeGetCurrent()
 
-            guard let helperURL = Self.resolveHelperBinaryURL() else {
+            guard let rawHelperURL = Self.resolveHelperBinaryURL() else {
                 self.failBuild(
                     gen: gen,
                     note: "superspace-swiftui-host helper not found. Rebuild Superspace.app.",
@@ -456,8 +456,20 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 )
                 return
             }
+            let helperURL = rawHelperURL.resolvingSymlinksInPath()
 
+            guard let toolchain = Self.resolveSwiftCToolchain() else {
+                self.failBuild(
+                    gen: gen,
+                    note: "Xcode / Swift toolchain not found. Install Xcode Command Line Tools.",
+                    diagnostics: [SwiftUICompileDiagnostic(line: 1, column: 1, severity: "error", message: "Could not resolve macOS swiftc and SDK path via xcrun.")]
+                )
+                return
+            }
+
+            // Canonicalize scratchDir so Seatbelt matches real `/private/var/folders/...` paths!
             let scratchDir = FileManager.default.temporaryDirectory
+                .resolvingSymlinksInPath()
                 .appendingPathComponent("ss-swiftui-\(UUID().uuidString)", isDirectory: true)
             let scratchTmp = scratchDir.appendingPathComponent("tmp", isDirectory: true)
             let scratchHome = scratchDir.appendingPathComponent("home", isDirectory: true)
@@ -521,7 +533,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 // Immutable Seatbelt profile passed directly via `-p` (never writable on disk by child!)
                 let spmProfile = SwiftUISourceExtractor.buildCompilerSeatbeltProfile(
                     scratchDir: scratchDir.path,
-                    readOnlyExtraDirs: readOnlyDirs
+                    readOnlyExtraDirs: readOnlyDirs,
+                    developerDir: toolchain.developerDir
                 )
                 let spmEnv = Self.makeSandboxedEnvironment(scratchDir: scratchDir, includeDeveloperDir: true)
                 let buildRes = self.runTrackedProcess(
@@ -587,7 +600,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
 
             let compilerProfile = SwiftUISourceExtractor.buildCompilerSeatbeltProfile(
                 scratchDir: scratchDir.path,
-                readOnlyExtraDirs: readOnlyDirs
+                readOnlyExtraDirs: readOnlyDirs,
+                developerDir: toolchain.developerDir
             )
             do {
                 try wrapped.source.write(to: srcFile, atomically: true, encoding: .utf8)
@@ -597,9 +611,11 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                 return
             }
 
+            // Invoke resolved `swiftc -sdk <sdkPath>` directly under Seatbelt (avoids xcrun_db writes outside scratchDir!)
             var swiftcArgs: [String] = [
                 "-p", compilerProfile,
-                "/usr/bin/xcrun", "--sdk", "macosx", "swiftc",
+                toolchain.swiftcPath,
+                "-sdk", toolchain.sdkPath,
                 "-emit-library",
                 "-Onone",
                 "-module-cache-path", moduleCacheDir.path,
@@ -850,6 +866,60 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     }
 
     // MARK: - Mode 2B: Passive Embedded Live iOS Simulator (`ScreenCaptureKit`)
+
+    /// Enumerates available Apple iOS/iPadOS Simulators directly on this local Mac via `xcrun simctl`.
+    /// Works identically whether Superspace is connected to localhost or paired remotely over Tailscale.
+    func listLocalSimulators(completion: @escaping ([SimulatorDeviceInfo]) -> Void) {
+        compileQueue.async {
+            let res = Self.runProcessWithTimeout(
+                executable: "/usr/bin/xcrun",
+                arguments: ["simctl", "list", "devices", "available", "-j"],
+                environment: Self.makeMinimalHostEnvironment(),
+                timeoutSeconds: 10.0
+            )
+            guard res.exitCode == 0,
+                  let data = res.stdout.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let devicesByRuntime = obj["devices"] as? [String: [[String: Any]]] else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            var out: [SimulatorDeviceInfo] = []
+            for (runtime, list) in devicesByRuntime {
+                guard runtime.contains("iOS") || runtime.contains("iPadOS") else { continue }
+                let osVersion = runtime
+                    .replacingOccurrences(of: "com.apple.CoreSimulator.SimRuntime.", with: "")
+                    .replacingOccurrences(of: "-", with: " ")
+                    .replacingOccurrences(of: "iOS ", with: "iOS ")
+                // Normalize "iOS 27 0" -> "iOS 27.0"
+                let parts = osVersion.split(separator: " ")
+                let cleanOS = parts.count >= 3
+                    ? "\(parts[0]) \(parts.dropFirst().joined(separator: "."))"
+                    : osVersion
+                for d in list {
+                    guard (d["isAvailable"] as? Bool) != false,
+                          let udid = d["udid"] as? String,
+                          let name = d["name"] as? String else { continue }
+                    let state = (d["state"] as? String) ?? "Shutdown"
+                    let lower = name.lowercased()
+                    let family = lower.contains("ipad") ? "ipad" : (lower.contains("iphone") ? "iphone" : "other")
+                    out.append(SimulatorDeviceInfo(
+                        udid: udid,
+                        name: name,
+                        state: state,
+                        osVersion: cleanOS,
+                        deviceFamily: family
+                    ))
+                }
+            }
+            out.sort { a, b in
+                if a.isBooted != b.isBooted { return a.isBooted && !b.isBooted }
+                if a.osVersion != b.osVersion { return a.osVersion > b.osVersion }
+                return a.name < b.name
+            }
+            DispatchQueue.main.async { completion(out) }
+        }
+    }
 
     func attachSimulatorCapture(runKey: String, udid: String, deviceName: String, osVersion: String = "") {
         guard Self.isValidUUID(udid) else {
@@ -1495,6 +1565,52 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
 
     private static func isValidUUID(_ raw: String) -> Bool {
         UUID(uuidString: raw) != nil && raw.count == 36
+    }
+
+    private struct ResolvedToolchain {
+        let swiftcPath: String
+        let sdkPath: String
+        let developerDir: String
+    }
+
+    private static let toolchainLock = NSLock()
+    private static var cachedToolchain: ResolvedToolchain? = nil
+
+    private static func resolveSwiftCToolchain() -> ResolvedToolchain? {
+        if let cached = toolchainLock.withLock({ cachedToolchain }) {
+            return cached
+        }
+        let env = makeMinimalHostEnvironment()
+        let swRes = runProcessWithTimeout(
+            executable: "/usr/bin/xcrun",
+            arguments: ["--sdk", "macosx", "-f", "swiftc"],
+            environment: env,
+            timeoutSeconds: 8.0
+        )
+        let sdkRes = runProcessWithTimeout(
+            executable: "/usr/bin/xcrun",
+            arguments: ["--sdk", "macosx", "--show-sdk-path"],
+            environment: env,
+            timeoutSeconds: 8.0
+        )
+        let devRes = runProcessWithTimeout(
+            executable: "/usr/bin/xcode-select",
+            arguments: ["-p"],
+            environment: env,
+            timeoutSeconds: 5.0
+        )
+        let swiftc = URL(fileURLWithPath: swRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().path
+        let sdk = URL(fileURLWithPath: sdkRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().path
+        let devRaw = devRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dev = devRaw.isEmpty ? "/Applications/Xcode.app/Contents/Developer" : URL(fileURLWithPath: devRaw).resolvingSymlinksInPath().path
+        guard swRes.exitCode == 0, sdkRes.exitCode == 0,
+              FileManager.default.isExecutableFile(atPath: swiftc),
+              FileManager.default.fileExists(atPath: sdk) else {
+            return nil
+        }
+        let tc = ResolvedToolchain(swiftcPath: swiftc, sdkPath: sdk, developerDir: dev)
+        toolchainLock.withLock { cachedToolchain = tc }
+        return tc
     }
 
     private static func resolveHelperBinaryURL() -> URL? {

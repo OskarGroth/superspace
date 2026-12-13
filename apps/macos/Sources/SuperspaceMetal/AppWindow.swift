@@ -1110,14 +1110,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         return (src, rootReal, validatedPkg)
     }
 
-    func selectSwiftUISimulator(_ udid: String) {
-        guard !client.isTailnetHost else {
-            state.swiftuiIsRemoteHost = true
-            state.composerStatusNote = "Simulator embedding requires running Superspace locally on the host Mac"
-            state.composerStatusExpiry = state.elapsedTime + 3.0
-            state.markDirty()
-            return
+    func refreshLocalSwiftUISimulators() {
+        swiftuiBridge.listLocalSimulators { [weak self] sims in
+            guard let self else { return }
+            self.state.swiftuiSimulators = sims
+            self.state.markDirty()
         }
+    }
+
+    func selectSwiftUISimulator(_ udid: String) {
         syncSwiftUISizeAndAppearance()
         let dev = state.swiftuiSimulators.first(where: { $0.udid == udid })
         let name = dev?.name ?? "iOS Simulator"

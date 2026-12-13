@@ -626,21 +626,32 @@ public enum SwiftUISourceExtractor {
 
     /// Builds a strict **deny-by-default** macOS Seatbelt sandbox profile for compiling SwiftUI artifacts
     /// and local SwiftPM targets. Zero network access, zero `$HOME` access, zero Keychain access,
-    /// and file writes strictly confined to the per-run `scratchDir` and `/dev/null`.
+    /// and file writes strictly confined to the canonical per-run `scratchDir` and `/dev/null`.
     public static func buildCompilerSeatbeltProfile(
         scratchDir: String,
-        readOnlyExtraDirs: [String] = []
+        readOnlyExtraDirs: [String] = [],
+        developerDir: String? = nil
     ) -> String {
         let sDir = escapeSBPLPath(scratchDir)
-        let extraReads = readOnlyExtraDirs
-            .filter { !$0.isEmpty }
+        var extraReadList = readOnlyExtraDirs.filter { !$0.isEmpty }
+        var extraMapList: [String] = []
+        if let dev = developerDir, !dev.isEmpty {
+            extraReadList.append(dev)
+            extraMapList.append(dev)
+        }
+        let extraReads = extraReadList
+            .map { "    (subpath \"\(escapeSBPLPath($0))\")" }
+            .joined(separator: "\n")
+        let extraMaps = extraMapList
             .map { "    (subpath \"\(escapeSBPLPath($0))\")" }
             .joined(separator: "\n")
         return """
         (version 1)
         (deny default)
-        (allow process-exec* process-fork sysctl-read)
+        (import "system.sb")
+        (allow process-exec* process-fork)
         (allow process-info* (target self))
+        (allow signal (target self))
         (allow file-read-metadata)
         (allow file-map-executable
             (subpath "/System")
@@ -649,6 +660,7 @@ public enum SwiftUISourceExtractor {
             (subpath "/Applications/Xcode.app")
             (subpath "/Library/Apple")
             (subpath "\(sDir)")
+        \(extraMaps)
         )
         (allow file-read*
             (subpath "/System")
@@ -658,7 +670,10 @@ public enum SwiftUISourceExtractor {
             (subpath "/Library/Developer")
             (subpath "/Applications/Xcode.app")
             (subpath "/Library/Apple")
+            (subpath "/Library/Preferences")
             (subpath "/private/var/db")
+            (subpath "/private/var/select")
+            (subpath "/private/etc")
             (literal "/dev/null")
             (literal "/dev/urandom")
             (literal "/dev/random")
@@ -669,13 +684,6 @@ public enum SwiftUISourceExtractor {
         (allow file-write*
             (subpath "\(sDir)")
             (literal "/dev/null")
-        )
-        (allow mach-lookup
-            (global-name "com.apple.system.logger")
-            (global-name "com.apple.system.notification_center")
-            (global-name "com.apple.system.opendirectoryd.libinfo")
-            (global-name "com.apple.CoreServices.coreservicesd")
-            (global-name "com.apple.cfprefsd.daemon")
         )
         """
     }
@@ -698,9 +706,10 @@ public enum SwiftUISourceExtractor {
         return """
         (version 1)
         (deny default)
+        (import "system.sb")
         (allow process-exec* (literal "\(bin)"))
         (allow process-info* (target self))
-        (allow sysctl-read)
+        (allow signal (target self))
         (allow file-read-metadata)
         (allow file-map-executable
             (subpath "/System")

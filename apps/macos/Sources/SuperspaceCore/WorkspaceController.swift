@@ -33,6 +33,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func runActiveSwiftUIPreview()
     func selectSwiftUIProjectPreview(_ id: String, confirmedPackageBuild: Bool)
     func selectSwiftUISimulator(_ udid: String)
+    func refreshLocalSwiftUISimulators()
     func stopSwiftUIPreview()
     func captureSwiftUISimulatorScreenshot(_ udid: String)
     func sendSwiftUIDiagnosticsToAgent()
@@ -53,6 +54,7 @@ public extension WorkspaceHostDelegate {
     func runActiveSwiftUIPreview() {}
     func selectSwiftUIProjectPreview(_ id: String, confirmedPackageBuild: Bool) {}
     func selectSwiftUISimulator(_ udid: String) {}
+    func refreshLocalSwiftUISimulators() {}
     func stopSwiftUIPreview() {}
     func captureSwiftUISimulatorScreenshot(_ udid: String) {}
     func sendSwiftUIDiagnosticsToAgent() {}
@@ -855,8 +857,8 @@ public final class WorkspaceController {
             }
             if mode == .projectPreview, let sid = state.activeSessionId, !state.swiftuiIsRemoteHost {
                 client?.fetchSwiftUIPreviews(sessionId: sid)
-            } else if mode == .simulator, !state.swiftuiIsRemoteHost {
-                client?.fetchSwiftUISimulators()
+            } else if mode == .simulator {
+                hostDelegate?.refreshLocalSwiftUISimulators()
             }
             state.markDirty()
 
@@ -949,9 +951,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .swiftuiRefreshSimulators:
-            if !state.swiftuiIsRemoteHost {
-                client?.fetchSwiftUISimulators()
-            }
+            hostDelegate?.refreshLocalSwiftUISimulators()
             state.markDirty()
 
         case .swiftuiSelectSimulator(let udid):

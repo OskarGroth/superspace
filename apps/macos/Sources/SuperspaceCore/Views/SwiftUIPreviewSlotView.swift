@@ -117,8 +117,10 @@ public enum SwiftUIPreviewSlotView {
         // Right-side contextual pills (laid out right-to-left)
         var rx = sx + sw - padX
         func drawRightPill(_ label: String, primary: Bool = false, active: Bool = false, action: HitAction) {
-            let tw = Float(atlas.measureWidth(text: label, role: .medium, sizePt: 11.0))
-            let pw = tw + 16
+            let role: FontRole = primary ? .semibold : .medium
+            let fontSize: CGFloat = primary ? 11.5 : 11.0
+            let tw = Float(atlas.measureWidth(text: label, role: role, sizePt: fontSize))
+            let pw = tw + (primary ? 28 : 16)
             let ph: Float = 24
             let px = rx - pw
             let py = barY + 4
@@ -183,15 +185,13 @@ public enum SwiftUIPreviewSlotView {
                 drawRightPill("Scan", active: false, action: .swiftuiRefreshProjectPreviews)
             }
         case .simulator:
-            if !state.swiftuiIsRemoteHost {
-                if let simId = state.selectedSimulatorUDID, !simId.isEmpty {
-                    drawRightPill("Devices", active: false, action: .swiftuiClearSelectedSimulator)
-                    if hasLiveTex && provider?.isSimulatorStreaming == true {
-                        drawRightPill("Attach PNG", active: false, action: .swiftuiCaptureSimulatorScreenshot(simId))
-                    }
-                } else {
-                    drawRightPill("Refresh", active: false, action: .swiftuiRefreshSimulators)
+            if let simId = state.selectedSimulatorUDID, !simId.isEmpty {
+                drawRightPill("Devices", active: false, action: .swiftuiClearSelectedSimulator)
+                if hasLiveTex && provider?.isSimulatorStreaming == true {
+                    drawRightPill("Attach PNG", active: false, action: .swiftuiCaptureSimulatorScreenshot(simId))
                 }
+            } else {
+                drawRightPill("Refresh", active: false, action: .swiftuiRefreshSimulators)
             }
         }
 
@@ -387,18 +387,6 @@ public enum SwiftUIPreviewSlotView {
             )
 
         case .simulator:
-            if state.swiftuiIsRemoteHost {
-                return renderEmptyState(
-                    ctx: ctx, pal: pal, atlas: atlas,
-                    title: "Local Mac Required for Simulator",
-                    body: "This session is connected to a remote Tailscale host. Live iOS Simulator embedding requires running Superspace locally on the Mac hosting Simulator.app.",
-                    primaryLabel: "Open Artifact",
-                    primaryAction: .swiftuiSetMode(.artifact),
-                    secondaryLabel: nil,
-                    secondaryAction: nil,
-                    bodyRect: bodyRectPt, clip: bodyClip, alpha: alpha, appendHit: appendBodyHit
-                )
-            }
             if let simId = state.selectedSimulatorUDID, !simId.isEmpty {
                 if providerMatchesRun && provider?.isSimulatorStreaming == true && hasLiveTex, let expKey = expectedKey {
                     let statusH: Float = 22
