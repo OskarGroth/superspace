@@ -1578,9 +1578,9 @@ final class SuperspaceCoreTests: XCTestCase {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("prefs-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let fileURL = tmpDir.appendingPathComponent("preferences.json")
-        let prefs = MetalAppPreferences(presentationMode: .osPlane, ambientAutoTuck: false)
+        let prefs = AppPreferences(presentationMode: .osPlane, ambientAutoTuck: false)
         prefs.save(to: fileURL)
-        let loaded = MetalAppPreferences.load(from: fileURL)
+        let loaded = AppPreferences.load(from: fileURL)
         XCTAssertEqual(loaded, prefs)
     }
 
@@ -2144,22 +2144,25 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(Set(vocab.map { $0.lowercased() }).count, vocab.count, "Vocabulary entries must be deduplicated")
     }
 
-    func testMetalAppPreferencesBackwardsCompatibleDecodingWithVoiceFields() throws {
-        // 1. Legacy preferences.json with only presentationMode & ambientAutoTuck decodes cleanly with voice defaults
+    func testAppPreferencesBackwardsCompatibleDecodingWithVoiceAndThemeFields() throws {
+        // 1. Legacy preferences.json with only presentationMode & ambientAutoTuck decodes cleanly with voice & theme defaults
         let legacyJSON = #"{"presentationMode":"osPlane","ambientAutoTuck":false}"#
-        let decodedLegacy = try JSONDecoder().decode(MetalAppPreferences.self, from: Data(legacyJSON.utf8))
+        let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(decodedLegacy.presentationMode, .osPlane)
         XCTAssertFalse(decodedLegacy.ambientAutoTuck)
         XCTAssertFalse(decodedLegacy.wakeWordEnabled)
         XCTAssertEqual(decodedLegacy.wakePhrase, "Hey Space")
         XCTAssertTrue(decodedLegacy.voiceAutoSend)
         XCTAssertTrue(decodedLegacy.voiceHoldToTalkEnabled)
+        XCTAssertFalse(decodedLegacy.lightMode)
+        XCTAssertEqual(decodedLegacy.backdropStyle, .contours)
+        XCTAssertNil(decodedLegacy.backdropEnvironment)
 
         // 2. Empty JSON object decodes cleanly with all defaults
-        let decodedEmpty = try JSONDecoder().decode(MetalAppPreferences.self, from: Data("{}".utf8))
-        XCTAssertEqual(decodedEmpty, MetalAppPreferences())
+        let decodedEmpty = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
+        XCTAssertEqual(decodedEmpty, AppPreferences())
 
-        // 3. Full voice preferences round-trip through disk & WorkspaceController Settings actions preserve all fields
+        // 3. Full voice & theme preferences round-trip through disk & WorkspaceController Settings actions preserve all fields
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("voice-prefs-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let prefsURL = tmpDir.appendingPathComponent("preferences.json")
@@ -2176,6 +2179,9 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .settingsSurfaceAction(.setVoiceHoldToTalk(false)))
         controller.handle(action: .settingsSurfaceAction(.setVoiceWakePhrase("Superspace")))
         controller.handle(action: .settingsSurfaceAction(.setVoiceAutoSend(false)))
+        controller.handle(action: .settingsSurfaceAction(.setLightMode(true)))
+        controller.handle(action: .settingsSurfaceAction(.setBackdropStyle(.void)))
+        controller.handle(action: .settingsSurfaceAction(.setBackdropEnvironment(.obsidian)))
 
         XCTAssertEqual(voiceChangeCallbacks, 3)
         XCTAssertFalse(state.voiceHoldToTalkEnabled)
@@ -2183,27 +2189,34 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.wakePhrase, "Superspace")
         XCTAssertFalse(state.voiceAutoSend)
 
-        let saved = MetalAppPreferences.load(from: prefsURL)
+        let saved = AppPreferences.load(from: prefsURL)
         XCTAssertEqual(saved.presentationMode, .osPlane)
         XCTAssertFalse(saved.ambientAutoTuck)
         XCTAssertTrue(saved.wakeWordEnabled)
         XCTAssertEqual(saved.wakePhrase, "Superspace")
         XCTAssertFalse(saved.voiceAutoSend)
         XCTAssertFalse(saved.voiceHoldToTalkEnabled)
+        XCTAssertTrue(saved.lightMode)
+        XCTAssertEqual(saved.backdropStyle, .void)
+        XCTAssertEqual(saved.backdropEnvironment, .obsidian)
 
-        // Turning wake phrase off preserves other voice + presentation preferences
+        // Turning wake phrase off preserves other voice, theme & presentation preferences
         controller.handle(action: .settingsSurfaceAction(.setVoiceWakePhrase(nil)))
         XCTAssertEqual(voiceChangeCallbacks, 4)
         XCTAssertFalse(state.wakeWordEnabled)
-        let afterWakeOff = MetalAppPreferences.load(from: prefsURL)
+        let afterWakeOff = AppPreferences.load(from: prefsURL)
         XCTAssertFalse(afterWakeOff.wakeWordEnabled)
         XCTAssertEqual(afterWakeOff.presentationMode, .osPlane)
         XCTAssertFalse(afterWakeOff.ambientAutoTuck)
         XCTAssertFalse(afterWakeOff.voiceAutoSend)
         XCTAssertFalse(afterWakeOff.voiceHoldToTalkEnabled)
+        XCTAssertTrue(afterWakeOff.lightMode)
+        XCTAssertEqual(afterWakeOff.backdropStyle, .void)
+        XCTAssertEqual(afterWakeOff.backdropEnvironment, .obsidian)
 
         // 4. 0Hz idle suspension stays active in .standbyWake and pauses during active voiceRecording
         state.setPresentationMode(.window, summoned: true, immediate: true)
+        state.setLightMode(true, immediate: true)
         state.snapSpaceSlotTransitions()
         state.backdropConfig = BackdropConfig(style: .void, environment: .obsidian, speed: 0)
         state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
@@ -2638,17 +2651,17 @@ final class SuperspaceCoreTests: XCTestCase {
     func testVoiceReplyPreferencesDefaultAndPersistCleanly() throws {
         // Legacy JSON without voiceReplyMode/voiceReplyPersona decodes cleanly to (.voiceTurns, .jarvis)
         let legacyJSON = Data(#"{"presentationMode":"osPlane","ambientAutoTuck":true}"#.utf8)
-        let decodedLegacy = try JSONDecoder().decode(MetalAppPreferences.self, from: legacyJSON)
+        let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
         XCTAssertEqual(decodedLegacy.voiceReplyMode, .voiceTurns)
         XCTAssertEqual(decodedLegacy.voiceReplyPersona, .jarvis)
 
         // Round-trip persistence of custom voice reply settings
-        let custom = MetalAppPreferences(
+        let custom = AppPreferences(
             voiceReplyMode: .always,
             voiceReplyPersona: .alba
         )
         let encoded = try JSONEncoder().encode(custom)
-        let roundTripped = try JSONDecoder().decode(MetalAppPreferences.self, from: encoded)
+        let roundTripped = try JSONDecoder().decode(AppPreferences.self, from: encoded)
         XCTAssertEqual(roundTripped.voiceReplyMode, .always)
         XCTAssertEqual(roundTripped.voiceReplyPersona, .alba)
     }

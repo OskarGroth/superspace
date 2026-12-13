@@ -82,7 +82,7 @@ struct LaunchConfig {
 
 // MARK: - Application Delegate
 
-final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
+final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
     let config: LaunchConfig
     let launchStartTime: CFAbsoluteTime
 
@@ -120,7 +120,7 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
         }
         let isAutomatedHarness = config.benchmarkMode || config.captureDir != nil || config.recordDemoDir != nil
         if !isAutomatedHarness {
-            let savedPrefs = MetalAppPreferences.load()
+            let savedPrefs = AppPreferences.load()
             wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
             wsState.fiveFingerSpaceGesture = savedPrefs.fiveFingerSpaceGesture
             wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
@@ -129,6 +129,12 @@ final class SuperspaceMetalAppDelegate: NSObject, NSApplicationDelegate {
             wsState.voiceHoldToTalkEnabled = savedPrefs.voiceHoldToTalkEnabled
             wsState.voiceReplyMode = savedPrefs.voiceReplyMode
             wsState.voiceReplyPersona = savedPrefs.voiceReplyPersona
+            wsState.setLightMode(savedPrefs.lightMode, immediate: true)
+            wsState.backdropConfig.style = savedPrefs.backdropStyle
+            if let savedEnv = savedPrefs.backdropEnvironment {
+                wsState.backdropConfig.environment = savedEnv
+                wsState.hasLocalEnvironmentPreference = true
+            }
             if config.startInOSSpace || savedPrefs.presentationMode == .osPlane {
                 wsState.setPresentationMode(.osPlane, summoned: true, immediate: true)
             }
@@ -1138,6 +1144,6 @@ let launchStart = CFAbsoluteTimeGetCurrent()
 let config = LaunchConfig.parse(CommandLine.arguments)
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-let delegate = SuperspaceMetalAppDelegate(config: config, launchStartTime: launchStart)
+let delegate = SuperspaceAppDelegate(config: config, launchStartTime: launchStart)
 app.delegate = delegate
 app.run()

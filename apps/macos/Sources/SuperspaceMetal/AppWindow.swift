@@ -934,7 +934,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func syncPresentationMode(summoning: Bool) {
-        let wantOpaque = (state.presentationMode == .window)
+        let wantOpaque = (state.presentationMode == .window) || (state.spaceSummonSpring.position >= 0.995)
         if metalLayer.isOpaque != wantOpaque {
             metalLayer.isOpaque = wantOpaque
         }
@@ -1993,7 +1993,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             lastAXComposerSelection = curComposerSel
             accessibilityBridge.postComposerSelectionChanged()
         }
-        let wantOpaque = (state.presentationMode == .window)
+        let wantOpaque = (state.presentationMode == .window) || (state.spaceSummonSpring.position >= 0.995)
         if metalLayer.isOpaque != wantOpaque {
             metalLayer.isOpaque = wantOpaque
         }

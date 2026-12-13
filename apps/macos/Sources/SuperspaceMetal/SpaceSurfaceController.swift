@@ -302,9 +302,9 @@ final class SpaceSurfaceController {
         let summonTarget = state.spaceSummonSpring.target
         let inAmbientCollapsed = (summonTarget < 0.5 && summonPos < 0.08)
 
-        // Drive live OS-level WindowServer background blur smoothly from 0pt (razor-sharp desktop behind Ambient Orb)
-        // up to 56pt frosted visionOS spatial glass as the OS Space scrubs or springs onto screen!
-        let desiredBlur: Int32 = (summonPos <= 0.015)
+        // Drive live OS-level WindowServer background blur strictly during the summon/dismiss transition
+        // (0pt when tucked in Ambient Sky, up to 56pt mid-transition, and 0pt again once 100% opaque at rest).
+        let desiredBlur: Int32 = (summonPos <= 0.015 || summonPos >= 0.99)
             ? 0
             : Int32((smoothstep(0.015, 0.85, Float(summonPos)) * 56.0).rounded())
         skyLight.setWindowBlurRadius(desiredBlur, windowNumber: win.windowNumber)

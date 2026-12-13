@@ -44,7 +44,7 @@ public enum VoiceReplyPersona: String, Codable, Equatable, Sendable {
     }
 }
 
-public struct MetalAppPreferences: Codable, Equatable, Sendable {
+public struct AppPreferences: Codable, Equatable, Sendable {
     public var presentationMode: WindowPresentationMode
     public var ambientAutoTuck: Bool
     public var wakeWordEnabled: Bool
@@ -54,6 +54,9 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
     public var fiveFingerSpaceGesture: Bool
     public var voiceReplyMode: VoiceReplyMode
     public var voiceReplyPersona: VoiceReplyPersona
+    public var lightMode: Bool
+    public var backdropStyle: BackdropStyle
+    public var backdropEnvironment: BackdropEnvironment?
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -64,7 +67,10 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         voiceHoldToTalkEnabled: Bool = true,
         fiveFingerSpaceGesture: Bool = true,
         voiceReplyMode: VoiceReplyMode = .voiceTurns,
-        voiceReplyPersona: VoiceReplyPersona = .jarvis
+        voiceReplyPersona: VoiceReplyPersona = .jarvis,
+        lightMode: Bool = false,
+        backdropStyle: BackdropStyle = .contours,
+        backdropEnvironment: BackdropEnvironment? = nil
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -75,6 +81,9 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         self.fiveFingerSpaceGesture = fiveFingerSpaceGesture
         self.voiceReplyMode = voiceReplyMode
         self.voiceReplyPersona = voiceReplyPersona
+        self.lightMode = lightMode
+        self.backdropStyle = backdropStyle
+        self.backdropEnvironment = backdropEnvironment
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -87,6 +96,9 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         case fiveFingerSpaceGesture
         case voiceReplyMode
         case voiceReplyPersona
+        case lightMode
+        case backdropStyle
+        case backdropEnvironment
     }
 
     public init(from decoder: Decoder) throws {
@@ -102,6 +114,9 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
         self.fiveFingerSpaceGesture = try container.decodeIfPresent(Bool.self, forKey: .fiveFingerSpaceGesture) ?? true
         self.voiceReplyMode = try container.decodeIfPresent(VoiceReplyMode.self, forKey: .voiceReplyMode) ?? .voiceTurns
         self.voiceReplyPersona = try container.decodeIfPresent(VoiceReplyPersona.self, forKey: .voiceReplyPersona) ?? .jarvis
+        self.lightMode = try container.decodeIfPresent(Bool.self, forKey: .lightMode) ?? false
+        self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .contours
+        self.backdropEnvironment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .backdropEnvironment)
     }
 
     public static var defaultFileURL: URL {
@@ -120,23 +135,23 @@ public struct MetalAppPreferences: Codable, Equatable, Sendable {
             .appendingPathComponent("preferences.json")
     }
 
-    public static func load(from url: URL? = nil) -> MetalAppPreferences {
+    public static func load(from url: URL? = nil) -> AppPreferences {
         if let explicit = url {
             if let data = try? Data(contentsOf: explicit),
-               let decoded = try? JSONDecoder().decode(MetalAppPreferences.self, from: data) {
+               let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data) {
                 return decoded
             }
-            return MetalAppPreferences()
+            return AppPreferences()
         }
         if let data = try? Data(contentsOf: defaultFileURL),
-           let decoded = try? JSONDecoder().decode(MetalAppPreferences.self, from: data) {
+           let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data) {
             return decoded
         }
         if let legacyData = try? Data(contentsOf: legacyFileURL),
-           let decoded = try? JSONDecoder().decode(MetalAppPreferences.self, from: legacyData) {
+           let decoded = try? JSONDecoder().decode(AppPreferences.self, from: legacyData) {
             return decoded
         }
-        return MetalAppPreferences()
+        return AppPreferences()
     }
 
     public func save(to url: URL? = nil) {
@@ -1682,6 +1697,8 @@ public final class WorkspaceState: @unchecked Sendable {
     // Visual & interaction state
     public var sceneMode: ArtifactSceneMode = .nativeSurface
     public var backdropConfig = BackdropConfig()
+    /// True once the user explicitly chooses a local backdrop environment (prevents server workspace fetch from clobbering it).
+    public var hasLocalEnvironmentPreference: Bool = false
     public var presentationMode: WindowPresentationMode = .window
     /// Updated by the macOS host shell when `SpaceSurfaceController` attaches via SkyLight `SLSSpace`.
     public var isSkyLightSpaceActive: Bool = false
@@ -2037,8 +2054,8 @@ public final class WorkspaceState: @unchecked Sendable {
         slotsSettled
     }
 
-    public var currentPreferences: MetalAppPreferences {
-        MetalAppPreferences(
+    public var currentPreferences: AppPreferences {
+        AppPreferences(
             presentationMode: presentationMode,
             ambientAutoTuck: ambientAutoTuck,
             wakeWordEnabled: wakeWordEnabled,
@@ -2047,7 +2064,10 @@ public final class WorkspaceState: @unchecked Sendable {
             voiceHoldToTalkEnabled: voiceHoldToTalkEnabled,
             fiveFingerSpaceGesture: fiveFingerSpaceGesture,
             voiceReplyMode: voiceReplyMode,
-            voiceReplyPersona: voiceReplyPersona
+            voiceReplyPersona: voiceReplyPersona,
+            lightMode: lightModeTarget,
+            backdropStyle: backdropConfig.style,
+            backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil
         )
     }
 

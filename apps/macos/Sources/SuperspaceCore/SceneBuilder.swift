@@ -31,9 +31,8 @@ public enum SceneBuilder {
         let light = Float(clamp01(state.themeSpring.position))
         let expClamped = Float(clamp01(state.expansionSpring.position))
         let summonRaw = (state.presentationMode == .osPlane) ? Float(clamp01(state.spaceSummonSpring.position)) : 1.0
-        // Let real OS-level WindowServer background blur melt in ahead of the frosted obsidian/daylight veil
-        // (settling at 0.84 translucent spatial glass in OS Plane, and 1.0 opaque in normal Window mode).
-        let backdropAlpha = (state.presentationMode == .osPlane) ? (smoothstep(0.06, 0.96, summonRaw) * 0.84) : 1.0
+        // Animate in smoothly over real OS-level WindowServer background blur, then settle at 1.0 (100% opaque).
+        let backdropAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.06, 0.94, summonRaw) : 1.0
         let workspaceAlpha = (state.presentationMode == .osPlane) ? smoothstep(0.12, 0.94, summonRaw) : 1.0
         let ambientBlend = (state.presentationMode == .osPlane) ? (1.0 - smoothstep(0.05, 0.85, summonRaw)) : 0.0
         let safeTopPt: Float = max(0, state.safeArea.top)

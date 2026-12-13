@@ -71,7 +71,7 @@ public final class WorkspaceController {
     public let commandPalette: CommandPaletteController
     public let chatVirtualizer: ChatVirtualizer?
     public weak var hostDelegate: WorkspaceHostDelegate?
-    /// Optional override for local UI preferences persistence (defaults to `MetalAppPreferences.defaultFileURL`).
+    /// Optional override for local UI preferences persistence (defaults to `AppPreferences.defaultFileURL`).
     public var preferencesURL: URL? = nil
 
     private var lastNotifiedTerminalGrid: (cols: Int, rows: Int) = (0, 0)
@@ -441,6 +441,7 @@ public final class WorkspaceController {
 
         case .toggleTheme:
             state.toggleTheme()
+            state.currentPreferences.save(to: preferencesURL)
             if state.hasWebSlotOpen {
                 hostDelegate?.syncWebContent()
             }
@@ -981,6 +982,7 @@ public final class WorkspaceController {
         switch action {
         case .setLightMode(let light):
             state.setLightMode(light)
+            state.currentPreferences.save(to: preferencesURL)
             if state.hasWebSlotOpen {
                 hostDelegate?.syncWebContent()
             }
@@ -1002,6 +1004,7 @@ public final class WorkspaceController {
 
         case .setBackdropStyle(let style):
             state.backdropConfig.style = style
+            state.currentPreferences.save(to: preferencesURL)
             state.markDirty()
             if state.backdropConfig.sourceArtifactId != nil {
                 client?.saveBackdropArtifact(config: state.backdropConfig)
@@ -1010,6 +1013,8 @@ public final class WorkspaceController {
         case .setBackdropEnvironment(let env):
             state.backdropConfig.environment = env
             state.backdropConfig.customColors = nil
+            state.hasLocalEnvironmentPreference = true
+            state.currentPreferences.save(to: preferencesURL)
             client?.setWorkspaceEnvironment(env.rawValue)
             state.markDirty()
             if state.backdropConfig.sourceArtifactId != nil {
@@ -1023,6 +1028,8 @@ public final class WorkspaceController {
         case .resetBackdropDefaults:
             let existingArtifactId = state.backdropConfig.sourceArtifactId
             state.backdropConfig = .default
+            state.hasLocalEnvironmentPreference = false
+            state.currentPreferences.save(to: preferencesURL)
             client?.setWorkspaceEnvironment("twilight")
             if let existingArtifactId {
                 var resetArtConfig = BackdropConfig.default

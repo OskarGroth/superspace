@@ -3569,8 +3569,8 @@ public final class SuperspaceClient: @unchecked Sendable {
                   let parsedEnv = BackdropEnvironment(rawValue: envStr) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
-                // Explicit `"Backdrop"` Space artifact takes precedence over workspace environment preset
-                guard s.backdropConfig.sourceArtifactId == nil else { return }
+                // Explicit `"Backdrop"` Space artifact or user's saved local environment preference takes precedence
+                guard s.backdropConfig.sourceArtifactId == nil, !s.hasLocalEnvironmentPreference else { return }
                 if s.backdropConfig.environment != parsedEnv {
                     s.backdropConfig.environment = parsedEnv
                     s.markDirty()
