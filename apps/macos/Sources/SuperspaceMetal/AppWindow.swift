@@ -151,6 +151,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var holdToTalkUsingFallbackRecorder: Bool = false
     private var voiceExpandedAmbientPill: Bool = false
 
+    // Draggable Ambient Floating Orb / Mini Chat Bar / Collapsed Voice Bar state
+    private var ambientDragArmed: Bool = false
+    private var ambientDragMoved: Bool = false
+    private var ambientDragDownPt: CGPoint = .zero
+    private var ambientDragCenterOffset: CGPoint = .zero
+    private var ambientDragDeferredAction: HitAction? = nil
+    private var ambientDragFocusComposerOnTap: Bool = false
+
+    private var isCollapsedAmbientSky: Bool {
+        state.presentationMode == .osPlane && state.spaceSummonSpring.position < 0.15
+    }
+
     // Harness & lifecycle flags
     var inHarnessMode: Bool = false {
         didSet {
@@ -1865,6 +1877,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func refreshLocalSwiftUISimulators() {
+        if client.isTailnetHost {
+            client.fetchSwiftUISimulators()
+            return
+        }
         swiftuiBridge.listLocalSimulators { [weak self] sims in
             guard let self else { return }
             self.state.swiftuiSimulators = sims
@@ -1878,7 +1894,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let name = dev?.name ?? "iOS Simulator"
         let osVer = dev?.osVersion ?? ""
         let runKey = SwiftUISourceExtractor.simulatorRunKey(udid: udid)
+        if client.isTailnetHost {
+            swiftuiBridge.startRemoteSimulatorStream(
+                runKey: runKey,
+                client: client,
+                udid: udid,
+                deviceName: name
+            )
+            return
+        }
         swiftuiBridge.attachSimulatorCapture(runKey: runKey, udid: udid, deviceName: name, osVersion: osVer)
+    }
+
+    func sendSwiftUISimulatorButton(_ name: String) {
+        swiftuiBridge.sendSimulatorButton(name)
     }
 
     func stopSwiftUIPreview() {
@@ -1887,7 +1916,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     func captureSwiftUISimulatorScreenshot(_ udid: String) {
         let initSessionId = state.activeSessionId
-        swiftuiBridge.captureSimulatorScreenshot(udid: udid) { [weak self] data in
+        let handleShot: (Data?) -> Void = { [weak self] data in
             guard let self else { return }
             // Bind delayed screenshot completion to the initiating session & simulator selection!
             guard self.state.activeSessionId == initSessionId,
@@ -1916,6 +1945,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
             }
             self.state.markDirty()
+        }
+        if client.isTailnetHost {
+            client.captureRemoteSimulatorScreenshot(udid: udid, completion: handleShot)
+        } else {
+            swiftuiBridge.captureSimulatorScreenshot(udid: udid, completion: handleShot)
         }
     }
 
@@ -3024,9 +3058,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         updateVisionMenuBarHover(at: pt)
         updateFloatingResizeHandles(at: pt, dragging: activeResizeDivider)
 
-        if activeResizeDivider == nil {
+        if activeResizeDivider == nil && !ambientDragArmed {
             if let hit = topHitRegion(at: pt), case .startResizeDivider = hit.action {
                 NSCursor.resizeLeftRight.set()
+            } else if isCollapsedAmbientSky,
+                      let capRect = renderer.lastScene?.capsuleRectPt,
+                      capRect.insetBy(dx: -4, dy: -4).contains(pt) {
+                let hit = topHitRegion(at: pt)
+                let isExplicitActionButton: Bool = {
+                    guard let hit else { return false }
+                    switch hit.action {
+                    case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute, .removePendingAttachment:
+                        return true
+                    case .toggleSpaceSummon:
+                        return state.ambientPillSpring.position >= 0.45 && hit.rectPt.midX > capRect.minX + 64
+                    default:
+                        return false
+                    }
+                }()
+                if isExplicitActionButton {
+                    NSCursor.arrow.set()
+                } else if let hit, case .focusComposer = hit.action, !state.voiceModeActive, !state.composerEditor.isEmpty {
+                    NSCursor.iBeam.set()
+                } else {
+                    NSCursor.openHand.set()
+                }
             } else {
                 NSCursor.arrow.set()
             }
@@ -3066,6 +3122,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     override func mouseDragged(with event: NSEvent) {
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        if ambientDragArmed {
+            if !ambientDragMoved && hypot(pt.x - ambientDragDownPt.x, pt.y - ambientDragDownPt.y) >= 4.5 {
+                ambientDragMoved = true
+                ambientDragDeferredAction = nil
+                ambientDragFocusComposerOnTap = false
+                NSCursor.closedHand.set()
+            }
+            if ambientDragMoved {
+                let W = max(1.0, bounds.width)
+                let H = max(1.0, bounds.height)
+                let capSize = renderer.lastScene?.capsuleRectPt.size ?? CGSize(width: 44, height: 44)
+                let edgePad: CGFloat = 16
+                let minCenterX = edgePad + capSize.width * 0.5
+                let maxCenterX = max(minCenterX, W - edgePad - capSize.width * 0.5)
+                let minCenterY = max(edgePad, CGFloat(state.safeArea.top) + 12) + capSize.height * 0.5
+                let maxCenterY = max(minCenterY, H - max(edgePad, CGFloat(state.safeArea.bottom) + 12) - capSize.height * 0.5)
+                let desiredCenterX = max(minCenterX, min(maxCenterX, pt.x - ambientDragCenterOffset.x))
+                let desiredCenterY = max(minCenterY, min(maxCenterY, pt.y - ambientDragCenterOffset.y))
+                state.ambientAnchorNormX = Double(desiredCenterX / W)
+                state.ambientAnchorNormY = Double(desiredCenterY / H)
+                state.markDirty()
+                requestRender()
+            }
+            return
+        }
         if swiftuiMouseDownActive,
            let swRect = renderer.lastScene?.swiftuiTextureViewportRectPt,
            swRect.width > 1, swRect.height > 1 {
@@ -3149,6 +3230,56 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         let paletteRect = renderer.lastScene?.commandPaletteRectPt ?? .zero
         let settingsRect = renderer.lastScene?.settingsSheetRectPt ?? .zero
+
+        // Collapsed Ambient Floating Sky: allow dragging the floating orb, mini chat bar, or collapsed Voice Mode bar
+        // anywhere across the desktop while preserving crisp single-tap clicks (summon / orb tap / focus composer).
+        if isCollapsedAmbientSky,
+           !renderer.commandPalette.isOpen,
+           !state.settingsOpen,
+           let capRect = renderer.lastScene?.capsuleRectPt,
+           capRect.insetBy(dx: -8, dy: -8).contains(pt) {
+            let region = topHitRegion(at: pt)
+            let isExplicitButton: Bool = {
+                guard let region else { return false }
+                switch region.action {
+                case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
+                     .removePendingAttachment:
+                    return true
+                case .toggleSpaceSummon:
+                    return state.ambientPillSpring.position >= 0.45 && region.rectPt.midX > capRect.minX + 64
+                default:
+                    return false
+                }
+            }()
+            let isEditingExistingDraft: Bool = {
+                guard let region, case .focusComposer = region.action else { return false }
+                return !state.voiceModeActive && !state.composerEditor.isEmpty
+            }()
+            if !isExplicitButton && !isEditingExistingDraft {
+                ambientDragArmed = true
+                ambientDragMoved = false
+                ambientDragDownPt = pt
+                ambientDragCenterOffset = CGPoint(x: pt.x - capRect.midX, y: pt.y - capRect.midY)
+                ambientDragDeferredAction = nil
+                ambientDragFocusComposerOnTap = false
+                if let region {
+                    switch region.action {
+                    case .toggleSpaceSummon, .voiceModeOrbTap:
+                        ambientDragDeferredAction = region.action
+                    case .focusComposer:
+                        if state.voiceModeActive {
+                            ambientDragDeferredAction = .voiceModeOrbTap
+                        } else {
+                            ambientDragFocusComposerOnTap = true
+                        }
+                    default:
+                        break
+                    }
+                }
+                state.isDraggingAmbientCapsule = true
+                return
+            }
+        }
 
         if let region = topHitRegion(at: pt) {
             // While `⌘K` Command Palette is open, only allow executing a palette item or clicking inside the card
@@ -3392,6 +3523,38 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     override func mouseUp(with event: NSEvent) {
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        if ambientDragArmed {
+            let didMove = ambientDragMoved
+            let deferredAction = ambientDragDeferredAction
+            let focusComposer = ambientDragFocusComposerOnTap
+            ambientDragArmed = false
+            ambientDragMoved = false
+            ambientDragDeferredAction = nil
+            ambientDragFocusComposerOnTap = false
+            state.isDraggingAmbientCapsule = false
+            NSCursor.arrow.set()
+            if didMove {
+                state.currentPreferences.save()
+            } else if let action = deferredAction {
+                updatePreviewIntent(forAction: action)
+                controller.handle(action: action)
+            } else if focusComposer {
+                controller.setFocus(.composer)
+                if let scene = renderer.lastScene, let layout = scene.composerLayout {
+                    state.composerEditor.handlePointerDown(
+                        at: pt,
+                        in: scene.composerRectPt,
+                        clickCount: max(1, event.clickCount),
+                        shiftHeld: event.modifierFlags.contains(.shift),
+                        layout: layout,
+                        atlas: renderer.atlas
+                    )
+                    resetCaretBlinkTimer()
+                    state.markDirty()
+                }
+            }
+            return
+        }
         if activeResizeDivider != nil {
             activeResizeDivider = nil
             state.activeResizeDivider = nil

@@ -39,6 +39,7 @@ OSR_DIR="$RESOURCES_DIR/osr-helper"
 
 BINARY_SRC="$SCRIPT_DIR/.build/release/superspace-metal"
 SWIFTUI_HOST_SRC="$SCRIPT_DIR/.build/release/superspace-swiftui-host"
+SIM_HOST_SRC="$SCRIPT_DIR/.build/release/superspace-sim-host"
 METALLIB_SRC="$SCRIPT_DIR/.build/release/Shaders.metallib"
 OSR_MAIN_SRC="$SCRIPT_DIR/osr-helper/main.mjs"
 OSR_SANDBOX_SRC="$SCRIPT_DIR/osr-helper/visual-sandbox.mjs"
@@ -93,6 +94,12 @@ if [ -f "$SWIFTUI_HOST_SRC" ]; then
     chmod +x "$HELPERS_DIR/superspace-swiftui-host"
 else
     echo "Warning: $SWIFTUI_HOST_SRC not found; bundling without isolated SwiftUI preview helper." >&2
+fi
+if [ -f "$SIM_HOST_SRC" ]; then
+    cp "$SIM_HOST_SRC" "$HELPERS_DIR/superspace-sim-host"
+    chmod +x "$HELPERS_DIR/superspace-sim-host"
+else
+    echo "Warning: $SIM_HOST_SRC not found; bundling without headless Simulator helper." >&2
 fi
 cp "$METALLIB_SRC" "$RESOURCES_DIR/Shaders.metallib"
 cp "$OSR_MAIN_SRC" "$OSR_DIR/main.mjs"

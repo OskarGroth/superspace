@@ -3606,6 +3606,146 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    public func startRemoteSimulatorStream(
+        udid: String,
+        appearance: String,
+        completion: @escaping (Result<(runId: String, statusNote: String), Error>) -> Void
+    ) {
+        guard !udid.isEmpty,
+              let url = URL(string: "/api/swiftui/simulators/stream/start", relativeTo: baseURL) else {
+            DispatchQueue.main.async {
+                completion(.failure(NSError(domain: "SuperspaceSwiftUI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid Simulator stream URL"])))
+            }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil { await self.verifyPairingSecret() }
+            let body: [String: Any] = [
+                "udid": udid,
+                "appearance": appearance
+            ]
+            let req = self.makeAuthenticatedPost(url: url, body: body)
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                guard code == 200, let runId = obj["runId"] as? String, !runId.isEmpty else {
+                    let msg = (obj["error"] as? String) ?? "Remote Simulator stream failed (HTTP \(code))"
+                    DispatchQueue.main.async {
+                        completion(.failure(NSError(domain: "SuperspaceSwiftUI", code: code, userInfo: [NSLocalizedDescriptionKey: msg])))
+                    }
+                    return
+                }
+                let note = (obj["statusNote"] as? String) ?? "Attaching remote Simulator…"
+                DispatchQueue.main.async { completion(.success((runId, note))) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+
+    public func streamRemoteSimulatorEvents(
+        runId: String,
+        onEvent: @escaping @Sendable (_ event: String, _ data: [String: Any]) -> Void,
+        onClosed: @escaping @Sendable (_ errorMessage: String?) -> Void
+    ) -> Task<Void, Never> {
+        Task { [weak self] in
+            guard let self,
+                  let encodedRun = Self.encodePathSegment(runId),
+                  let url = URL(string: "/api/swiftui/simulators/stream/\(encodedRun)/events", relativeTo: self.baseURL) else {
+                onClosed("Invalid remote Simulator event stream URL")
+                return
+            }
+            if self.verifiedSecret == nil { await self.verifyPairingSecret() }
+            var req = URLRequest(url: url)
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.timeoutInterval = 3600
+            self.applyAuthHeaders(to: &req)
+            do {
+                let (bytes, resp) = try await self.session.bytes(for: req)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    onClosed("Remote Simulator stream refused (HTTP \(code))")
+                    return
+                }
+                try await self.consumeSSE(bytes: bytes) { eventName, joined in
+                    if let d = joined.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                        onEvent(eventName, obj)
+                    }
+                }
+                if !Task.isCancelled {
+                    onClosed(nil)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    onClosed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private var remoteSimInputTask: Task<Void, Never>?
+
+    public func sendRemoteSimulatorInput(runId: String, payload: [String: Any]) {
+        guard let encodedRun = Self.encodePathSegment(runId),
+              let url = URL(string: "/api/swiftui/simulators/stream/\(encodedRun)/input", relativeTo: baseURL) else {
+            return
+        }
+        let req = makeAuthenticatedPost(url: url, body: payload)
+        stateLock.lock()
+        let prev = remoteSimInputTask
+        let next = Task { [weak self] in
+            await prev?.value
+            guard let self else { return }
+            _ = try? await self.session.data(for: req)
+        }
+        remoteSimInputTask = next
+        stateLock.unlock()
+    }
+
+    public func stopRemoteSimulatorStream(runId: String) {
+        guard let encodedRun = Self.encodePathSegment(runId),
+              let url = URL(string: "/api/swiftui/simulators/stream/\(encodedRun)/stop", relativeTo: baseURL) else {
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: [:])
+            _ = try? await self.session.data(for: req)
+        }
+    }
+
+    public func captureRemoteSimulatorScreenshot(udid: String, completion: @escaping (Data?) -> Void) {
+        guard !udid.isEmpty,
+              let url = URL(string: "/api/swiftui/simulators/action", relativeTo: baseURL) else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil { await self.verifyPairingSecret() }
+            let req = self.makeAuthenticatedPost(url: url, body: [
+                "udid": udid,
+                "action": "screenshot"
+            ])
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let b64 = obj["screenshotBase64"] as? String,
+                      let png = Data(base64Encoded: b64) else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+                DispatchQueue.main.async { completion(png) }
+            } catch {
+                DispatchQueue.main.async { completion(nil) }
+            }
+        }
+    }
+
     // MARK: - Live Multi-Agent Constellation Sync
 
     public func fetchOrchestration(sessionId: String) {

@@ -466,6 +466,14 @@ final class SpaceSurfaceController {
 
     private func updateClickThroughForCurrentPointer() {
         guard isAmbientClickThroughActive, let win = window, let view = contentView else { return }
+        if let st = latestState, st.isDraggingAmbientCapsule {
+            ambientTuckTimer?.invalidate()
+            ambientTuckTimer = nil
+            if win.ignoresMouseEvents {
+                win.ignoresMouseEvents = false
+            }
+            return
+        }
         let screenPt = NSEvent.mouseLocation
         let winPt = win.convertPoint(fromScreen: screenPt)
         let viewPt = view.convert(winPt, from: nil)

@@ -9,7 +9,8 @@ let package = Package(
     products: [
         .library(name: "SuperspaceCore", targets: ["SuperspaceCore"]),
         .executable(name: "superspace-metal", targets: ["SuperspaceMetal"]),
-        .executable(name: "superspace-swiftui-host", targets: ["SuperspaceSwiftUIHost"])
+        .executable(name: "superspace-swiftui-host", targets: ["SuperspaceSwiftUIHost"]),
+        .executable(name: "superspace-sim-host", targets: ["SuperspaceSimHost"])
     ],
     targets: [
         .target(
@@ -63,6 +64,28 @@ let package = Package(
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("IOSurface"),
                 .linkedFramework("CoreGraphics")
+            ]
+        ),
+        .target(
+            name: "CSimulatorHost",
+            path: "Sources/CSimulatorHost",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("Foundation"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("IOSurface")
+            ]
+        ),
+        .executableTarget(
+            name: "SuperspaceSimHost",
+            dependencies: ["CMachIOSurface", "CSimulatorHost"],
+            path: "Sources/SuperspaceSimHost",
+            linkerSettings: [
+                .linkedFramework("Foundation"),
+                .linkedFramework("IOSurface"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("UniformTypeIdentifiers")
             ]
         ),
         .testTarget(

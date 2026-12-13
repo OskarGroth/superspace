@@ -38,7 +38,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         let stdinHandle: FileHandle
         let stdoutHandle: FileHandle
         let stderrHandle: FileHandle
-        let scratchDir: URL
+        let scratchDir: URL?
+        let isHeadlessSim: Bool
 
         private let stateLock = NSLock()
         private var _cancelled = false
@@ -62,7 +63,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             stdoutHandle: FileHandle,
             stderrHandle: FileHandle,
             receiver: OpaquePointer,
-            scratchDir: URL
+            scratchDir: URL?,
+            isHeadlessSim: Bool = false
         ) {
             self.generation = generation
             self.runKey = runKey
@@ -72,6 +74,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             self.stderrHandle = stderrHandle
             self.receiverPtr = receiver
             self.scratchDir = scratchDir
+            self.isHeadlessSim = isHeadlessSim
 
             let fd = stdinHandle.fileDescriptor
             let flags = fcntl(fd, F_GETFL)
@@ -179,9 +182,10 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
                     }
                 }
             }
-            let dir = scratchDir
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
-                try? FileManager.default.removeItem(at: dir)
+            if let dir = scratchDir {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                    try? FileManager.default.removeItem(at: dir)
+                }
             }
         }
     }
@@ -201,25 +205,42 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         let runKey: String
         let sessionId: String
         let remoteRunId: String
+        let isRemoteSim: Bool
         weak var client: SuperspaceClient?
         var streamTask: Task<Void, Never>?
 
-        init(generation: UInt64, runKey: String, sessionId: String, remoteRunId: String, client: SuperspaceClient) {
+        init(
+            generation: UInt64,
+            runKey: String,
+            sessionId: String,
+            remoteRunId: String,
+            client: SuperspaceClient,
+            isRemoteSim: Bool = false
+        ) {
             self.generation = generation
             self.runKey = runKey
             self.sessionId = sessionId
             self.remoteRunId = remoteRunId
             self.client = client
+            self.isRemoteSim = isRemoteSim
         }
 
         func sendInput(_ payload: [String: Any]) {
-            client?.sendRemoteSwiftUIHostInput(sessionId: sessionId, runId: remoteRunId, payload: payload)
+            if isRemoteSim {
+                client?.sendRemoteSimulatorInput(runId: remoteRunId, payload: payload)
+            } else {
+                client?.sendRemoteSwiftUIHostInput(sessionId: sessionId, runId: remoteRunId, payload: payload)
+            }
         }
 
         func stop() {
             streamTask?.cancel()
             streamTask = nil
-            client?.stopRemoteSwiftUIHostPreview(sessionId: sessionId, runId: remoteRunId)
+            if isRemoteSim {
+                client?.stopRemoteSimulatorStream(runId: remoteRunId)
+            } else {
+                client?.stopRemoteSwiftUIHostPreview(sessionId: sessionId, runId: remoteRunId)
+            }
         }
     }
 
@@ -380,7 +401,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         let payload: [String: Any] = ["type": "appearance", "mode": lightMode ? "light" : "dark"]
         run?.enqueueCommand(payload)
         remote?.sendInput(payload)
-        if let udid = simUdid, Self.isValidUUID(udid) {
+        let handledBySimHelper = (run?.isHeadlessSim == true) || (remote?.isRemoteSim == true)
+        if !handledBySimHelper, let udid = simUdid, Self.isValidUUID(udid) {
             let appearanceArg = lightMode ? "light" : "dark"
             compileQueue.async { [weak self] in
                 guard let self, self.isCurrentGeneration(gen) else { return }
@@ -1432,38 +1454,427 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         notifyStateChanged()
 
         compileQueue.async { [weak self] in
-            // Validate generation BEFORE any queued simctl side effect!
+            // Validate generation BEFORE launching any Simulator helper or fallback!
             guard let self, self.isCurrentGeneration(gen) else { return }
-            let env = Self.makeMinimalHostEnvironment()
-            _ = Self.runProcessWithTimeout(
-                executable: "/usr/bin/xcrun",
-                arguments: ["simctl", "boot", udid],
-                environment: env,
-                timeoutSeconds: 18.0
-            )
-            guard self.isCurrentGeneration(gen) else { return }
-
-            let light = self.lock.withLock { self.lastLightMode }
-            _ = Self.runProcessWithTimeout(
-                executable: "/usr/bin/xcrun",
-                arguments: ["simctl", "ui", udid, "appearance", light ? "light" : "dark"],
-                environment: env,
-                timeoutSeconds: 6.0
-            )
-            guard self.isCurrentGeneration(gen) else { return }
-
-            // Launch Xcode 27 DeviceHub.app (or Xcode 16/26 Simulator.app) without stealing focus
-            let openArgs = Self.simulatorAppOpenArguments(udid: udid)
-            _ = Self.runProcessWithTimeout(
-                executable: "/usr/bin/open",
-                arguments: openArgs,
-                environment: env,
-                timeoutSeconds: 8.0
-            )
-            guard self.isCurrentGeneration(gen) else { return }
-
-            self.pollAndAttachSimulatorWindow(gen: gen, runKey: runKey, udid: udid, deviceName: deviceName, osVersion: osVersion, attemptsRemaining: 16)
+            if let simHelperURL = Self.resolveSimHostBinaryURL() {
+                self.launchHeadlessSimulatorHelper(
+                    gen: gen,
+                    runKey: runKey,
+                    helperURL: simHelperURL,
+                    udid: udid,
+                    deviceName: deviceName,
+                    osVersion: osVersion
+                )
+            } else {
+                self.attachScreenCaptureSimulatorFallback(
+                    gen: gen,
+                    runKey: runKey,
+                    udid: udid,
+                    deviceName: deviceName,
+                    osVersion: osVersion
+                )
+            }
         }
+    }
+
+    /// Launches the isolated `superspace-sim-host` process to stream a booted iOS/iPadOS Simulator's
+    /// `CoreSimulator` framebuffer zero-copy over Mach `IOSurface` (zero Screen Recording permission,
+    /// zero `Simulator.app` window) with direct `IndigoHID` touch/scroll/keyboard/button forwarding.
+    private func launchHeadlessSimulatorHelper(
+        gen: UInt64,
+        runKey: String,
+        helperURL: URL,
+        udid: String,
+        deviceName: String,
+        osVersion: String
+    ) {
+        guard isCurrentGeneration(gen) else { return }
+
+        var tokenBytes = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, tokenBytes.count, &tokenBytes) == errSecSuccess else {
+            attachScreenCaptureSimulatorFallback(gen: gen, runKey: runKey, udid: udid, deviceName: deviceName, osVersion: osVersion)
+            return
+        }
+        let tokenHex = tokenBytes.map { String(format: "%02x", $0) }.joined()
+        let serviceName = "dev.superspace.sim.\(ProcessInfo.processInfo.processIdentifier).\(gen)"
+
+        let receiverPtr: OpaquePointer? = serviceName.withCString { cName in
+            tokenBytes.withUnsafeBufferPointer { tokBuf in
+                guard let base = tokBuf.baseAddress else { return nil }
+                return superspace_mach_receiver_create(cName, base)
+            }
+        }
+        guard let receiver = receiverPtr else {
+            attachScreenCaptureSimulatorFallback(gen: gen, runKey: runKey, udid: udid, deviceName: deviceName, osVersion: osVersion)
+            return
+        }
+
+        let light = lock.withLock { lastLightMode }
+        let devDir = Self.resolveSwiftCToolchain()?.developerDir ?? "/Applications/Xcode.app/Contents/Developer"
+
+        let proc = Process()
+        proc.executableURL = helperURL
+        proc.arguments = [
+            "--udid", udid,
+            "--service", serviceName,
+            "--token", tokenHex,
+            "--appearance", light ? "light" : "dark",
+            "--developer-dir", devDir
+        ]
+        proc.environment = Self.makeMinimalHostEnvironment()
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let newRun = HelperRun(
+            generation: gen,
+            runKey: runKey,
+            process: proc,
+            stdinHandle: inPipe.fileHandleForWriting,
+            stdoutHandle: outPipe.fileHandleForReading,
+            stderrHandle: errPipe.fileHandleForReading,
+            receiver: receiver,
+            scratchDir: nil,
+            isHeadlessSim: true
+        )
+
+        let outBufLock = NSLock()
+        var outPartial = Data()
+        var didTriggerFallback = false
+
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            newRun.appendStderr(chunk)
+        }
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let lines: [Data] = outBufLock.withLock {
+                outPartial.append(chunk)
+                if outPartial.count > 256 * 1024 {
+                    outPartial.removeAll(keepingCapacity: false)
+                    return []
+                }
+                var extracted: [Data] = []
+                while let nl = outPartial.firstIndex(of: 0x0A) {
+                    let line = outPartial[outPartial.startIndex..<nl]
+                    outPartial.removeSubrange(outPartial.startIndex...nl)
+                    if !line.isEmpty { extracted.append(Data(line)) }
+                }
+                return extracted
+            }
+            for lineData in lines {
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                      let t = obj["type"] as? String else { continue }
+                if t == "error" {
+                    let msg = (obj["message"] as? String) ?? "Headless Simulator failed"
+                    let fallbackKind = obj["fallback"] as? String
+                    let shouldFallbackNow: Bool = outBufLock.withLock {
+                        if fallbackKind == "screencapture", !didTriggerFallback {
+                            didTriggerFallback = true
+                            return true
+                        }
+                        return false
+                    }
+                    newRun.terminateProcessAndCleanup()
+                    guard let self, self.isCurrentGeneration(gen) else { return }
+                    if shouldFallbackNow {
+                        self.lock.withLock {
+                            if self.activeRun === newRun { self.activeRun = nil }
+                            self._statusNote = "Falling back to Simulator window capture…"
+                        }
+                        self.notifyStateChanged()
+                        self.compileQueue.async { [weak self] in
+                            self?.attachScreenCaptureSimulatorFallback(
+                                gen: gen,
+                                runKey: runKey,
+                                udid: udid,
+                                deviceName: deviceName,
+                                osVersion: osVersion
+                            )
+                        }
+                    } else {
+                        self.failBuild(gen: gen, note: msg, diagnostics: [])
+                    }
+                }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            let wasCancelled = newRun.isCancelled
+            let usedFallback = outBufLock.withLock { didTriggerFallback }
+            newRun.cancelAndClose()
+            guard let self, !wasCancelled, !usedFallback, self.isCurrentGeneration(gen) else { return }
+            if p.terminationStatus != 0 {
+                let errStr = newRun.snapshotStderrString()
+                let msg = errStr.isEmpty ? "Headless Simulator exited (status \(p.terminationStatus))" : String(errStr.prefix(260))
+                self.failBuild(gen: gen, note: msg, diagnostics: [])
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            newRun.destroyReceiverAfterExit()
+            attachScreenCaptureSimulatorFallback(gen: gen, runKey: runKey, udid: udid, deviceName: deviceName, osVersion: osVersion)
+            return
+        }
+
+        let installed: Bool = lock.withLock {
+            guard activeGen == gen else { return false }
+            activeRun = newRun
+            _statusNote = "Attaching \(deviceName) (CoreSimulator)…"
+            return true
+        }
+        guard installed else {
+            newRun.terminateProcessAndCleanup()
+            newRun.destroyReceiverAfterExit()
+            return
+        }
+        notifyStateChanged()
+
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            defer { newRun.destroyReceiverAfterExit() }
+            while !newRun.isCancelled {
+                var received = SuperspaceReceivedSurface(surface: nil, width: 0, height: 0, generation: 0)
+                let st = newRun.recvNextSurface(timeoutMs: 150, out: &received)
+                if st < 0 { break }
+                if st == 0 { continue }
+                guard let rawSurf = received.surface else { continue }
+                let ioSurf = rawSurf.takeRetainedValue()
+                let w = IOSurfaceGetWidth(ioSurf)
+                let h = IOSurfaceGetHeight(ioSurf)
+                guard w > 0, h > 0, let self, self.isCurrentGeneration(gen) else { break }
+
+                let pixFmt = IOSurfaceGetPixelFormat(ioSurf)
+                let mtlFmt: MTLPixelFormat = (pixFmt == 0x52474241 || pixFmt == 0x41424752) ? .rgba8Unorm : .bgra8Unorm
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: mtlFmt,
+                    width: w,
+                    height: h,
+                    mipmapped: false
+                )
+                desc.usage = [.shaderRead]
+                desc.storageMode = .shared
+                if let tex = self.device.makeTexture(descriptor: desc, iosurface: ioSurf, plane: 0) {
+                    let (published, transitioned): (Bool, Bool) = self.lock.withLock {
+                        guard self.activeGen == gen else { return (false, false) }
+                        let wasRunning = (self._buildPhase == .running)
+                        self._retainedIOSurface = ioSurf
+                        self._retainedCVMetalTexture = nil
+                        self._latestTexture = tex
+                        self._latestHelperFrameGen = received.generation
+                        self._textureRunKey = runKey
+                        self._frameCount &+= 1
+                        self._buildPhase = .running
+                        self._isSimulatorStreaming = true
+                        self._statusNote = "Live Simulator · \(deviceName) (CoreSimulator)"
+                        return (true, !wasRunning)
+                    }
+                    guard published else { break }
+                    if transitioned { self.notifyStateChanged() }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onFrameAvailable?()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Streams a live headless iOS Simulator from the paired remote host Mac over Tailscale SSE
+    /// (`superspace-sim-host --frame-stream`) with direct `IndigoHID` touch/scroll/key/button forwarding.
+    func startRemoteSimulatorStream(
+        runKey: String,
+        client: SuperspaceClient,
+        udid: String,
+        deviceName: String
+    ) {
+        guard Self.isValidUUID(udid) else {
+            let gen = lock.withLock { () -> UInt64 in
+                activeGen &+= 1
+                _activeRunKey = runKey
+                return activeGen
+            }
+            failBuild(gen: gen, note: "Invalid simulator UDID", diagnostics: [])
+            return
+        }
+
+        let (gen, oldRun, oldRemote, light) = lock.withLock { () -> (UInt64, HelperRun?, RemoteHostRun?, Bool) in
+            activeGen &+= 1
+            let prev = activeRun
+            let prevRemote = activeRemoteRun
+            activeRun = nil
+            activeRemoteRun = nil
+            _activeRunKey = runKey
+            _textureRunKey = nil
+            _latestTexture = nil
+            _retainedIOSurface = nil
+            _retainedCVMetalTexture = nil
+            _latestHelperFrameGen = 0
+            _buildPhase = .compiling
+            _statusNote = "Connecting remote \(deviceName)…"
+            _diagnostics = []
+            _isSimulatorStreaming = false
+            activeSimUDID = udid
+            activeSimName = deviceName
+            activeSimWindowID = 0
+            activeSimOwnerPID = 0
+            return (activeGen, prev, prevRemote, lastLightMode)
+        }
+        oldRun?.terminateProcessAndCleanup()
+        oldRemote?.stop()
+        cancelActiveCompileProcess()
+        stopSimulatorStream()
+        notifyStateChanged()
+
+        client.startRemoteSimulatorStream(
+            udid: udid,
+            appearance: light ? "light" : "dark"
+        ) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let err):
+                guard self.isCurrentGeneration(gen) else { return }
+                self.failBuild(gen: gen, note: err.localizedDescription, diagnostics: [])
+            case .success(let started):
+                // Immediately stop any orphaned remote Simulator stream if user switched away while HTTP was in-flight!
+                guard self.isCurrentGeneration(gen) else {
+                    client.stopRemoteSimulatorStream(runId: started.runId)
+                    return
+                }
+                let remoteRun = RemoteHostRun(
+                    generation: gen,
+                    runKey: runKey,
+                    sessionId: "",
+                    remoteRunId: started.runId,
+                    client: client,
+                    isRemoteSim: true
+                )
+                let installed: Bool = self.lock.withLock {
+                    guard self.activeGen == gen else { return false }
+                    self.activeRemoteRun = remoteRun
+                    self._statusNote = started.statusNote
+                    return true
+                }
+                guard installed else {
+                    remoteRun.stop()
+                    return
+                }
+                self.notifyStateChanged()
+
+                remoteRun.streamTask = client.streamRemoteSimulatorEvents(
+                    runId: started.runId,
+                    onEvent: { [weak self, weak remoteRun] eventName, payload in
+                        guard let self, self.isCurrentGeneration(gen) else { return }
+                        if eventName == "status" {
+                            let phaseRaw = (payload["phase"] as? String) ?? "connecting"
+                            let note = (payload["statusNote"] as? String) ?? ""
+                            if phaseRaw == "error" {
+                                self.failBuild(gen: gen, note: note.isEmpty ? "Remote Simulator failed" : note, diagnostics: [])
+                            } else {
+                                self.lock.withLock {
+                                    guard self.activeGen == gen else { return }
+                                    if !note.isEmpty { self._statusNote = note }
+                                    if phaseRaw == "running" && self._latestTexture != nil {
+                                        self._buildPhase = .running
+                                        self._isSimulatorStreaming = true
+                                    }
+                                }
+                                self.notifyStateChanged()
+                            }
+                        } else if eventName == "frame",
+                                  let b64 = payload["imageBase64"] as? String,
+                                  let imgData = Data(base64Encoded: b64),
+                                  let tex = self.decodePNGToTexture(imgData) {
+                            let frameGen = UInt64((payload["gen"] as? Int) ?? 0)
+                            let (published, transitioned): (Bool, Bool) = self.lock.withLock {
+                                guard self.activeGen == gen else { return (false, false) }
+                                let wasRunning = (self._buildPhase == .running)
+                                self._retainedIOSurface = nil
+                                self._retainedCVMetalTexture = nil
+                                self._latestTexture = tex
+                                self._latestHelperFrameGen = frameGen
+                                self._textureRunKey = runKey
+                                self._frameCount &+= 1
+                                self._buildPhase = .running
+                                self._isSimulatorStreaming = true
+                                self._statusNote = "Live Remote Simulator · \(deviceName)"
+                                return (true, !wasRunning)
+                            }
+                            if published {
+                                if frameGen > 0 {
+                                    remoteRun?.sendInput(["type": "frameAck", "gen": Int(frameGen)])
+                                }
+                                if transitioned { self.notifyStateChanged() }
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.onFrameAvailable?()
+                                }
+                            }
+                        }
+                    },
+                    onClosed: { [weak self] errMsg in
+                        guard let self, self.isCurrentGeneration(gen) else { return }
+                        let msg = (errMsg?.isEmpty == false) ? errMsg! : "Remote Simulator stream disconnected"
+                        self.failBuild(gen: gen, note: msg, diagnostics: [])
+                    }
+                )
+            }
+        }
+    }
+
+    private func attachScreenCaptureSimulatorFallback(
+        gen: UInt64,
+        runKey: String,
+        udid: String,
+        deviceName: String,
+        osVersion: String
+    ) {
+        guard isCurrentGeneration(gen) else { return }
+        let env = Self.makeMinimalHostEnvironment()
+        _ = Self.runProcessWithTimeout(
+            executable: "/usr/bin/xcrun",
+            arguments: ["simctl", "boot", udid],
+            environment: env,
+            timeoutSeconds: 18.0
+        )
+        guard isCurrentGeneration(gen) else { return }
+
+        let light = lock.withLock { lastLightMode }
+        _ = Self.runProcessWithTimeout(
+            executable: "/usr/bin/xcrun",
+            arguments: ["simctl", "ui", udid, "appearance", light ? "light" : "dark"],
+            environment: env,
+            timeoutSeconds: 6.0
+        )
+        guard isCurrentGeneration(gen) else { return }
+
+        // Launch Xcode 27 DeviceHub.app (or Xcode 16/26 Simulator.app) without stealing focus
+        let openArgs = Self.simulatorAppOpenArguments(udid: udid)
+        _ = Self.runProcessWithTimeout(
+            executable: "/usr/bin/open",
+            arguments: openArgs,
+            environment: env,
+            timeoutSeconds: 8.0
+        )
+        guard isCurrentGeneration(gen) else { return }
+
+        pollAndAttachSimulatorWindow(gen: gen, runKey: runKey, udid: udid, deviceName: deviceName, osVersion: osVersion, attemptsRemaining: 16)
     }
 
     /// Resolves the installed Simulator host app on this Mac:
@@ -1722,6 +2133,20 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
 
     // MARK: - Live Interactive Input Forwarding
 
+    func sendSimulatorButton(_ name: String) {
+        let (run, remote) = lock.withLock { () -> (HelperRun?, RemoteHostRun?) in
+            let matchingRun = (activeRun?.runKey == _activeRunKey && activeRun?.isHeadlessSim == true) ? activeRun : nil
+            let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey && activeRemoteRun?.isRemoteSim == true) ? activeRemoteRun : nil
+            return (matchingRun, matchingRemote)
+        }
+        let payload: [String: Any] = ["type": "button", "name": name]
+        if let run {
+            run.enqueueCommand(payload)
+        } else if let remote {
+            remote.sendInput(payload)
+        }
+    }
+
     func sendMouse(type: String, normalizedX: CGFloat, normalizedY: CGFloat, clickCount: Int = 1, button: Int = 0) {
         let (isSim, run, remote, sz) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?, CGSize) in
             let matchingRun = (activeRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRun : nil
@@ -1729,6 +2154,26 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             return (_isSimulatorStreaming, matchingRun, matchingRemote, lastViewportSizePt)
         }
         if isSim {
+            if let run, run.isHeadlessSim {
+                if type != "mouseMove" {
+                    run.enqueueCommand([
+                        "type": type,
+                        "nx": Double(max(0, min(1, normalizedX))),
+                        "ny": Double(max(0, min(1, normalizedY)))
+                    ])
+                }
+                return
+            }
+            if let remote, remote.isRemoteSim {
+                if type != "mouseMove" {
+                    remote.sendInput([
+                        "type": type,
+                        "nx": Double(max(0, min(1, normalizedX))),
+                        "ny": Double(max(0, min(1, normalizedY)))
+                    ])
+                }
+                return
+            }
             forwardSimulatorMouse(type: type, normalizedX: normalizedX, normalizedY: normalizedY, clickCount: clickCount)
             return
         }
@@ -1758,6 +2203,14 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             return (_isSimulatorStreaming, matchingRun, matchingRemote, lastViewportSizePt)
         }
         if isSim {
+            if let run, run.isHeadlessSim {
+                run.enqueueCommand(["type": "scroll", "dx": Double(dx), "dy": Double(dy)])
+                return
+            }
+            if let remote, remote.isRemoteSim {
+                remote.sendInput(["type": "scroll", "dx": Double(dx), "dy": Double(dy)])
+                return
+            }
             guard let target = resolveLiveSimulatorTarget(activateIfNeeded: false, requireTopmostForPID: true) else { return }
             let screenPt = CGPoint(
                 x: target.bounds.minX + max(0, min(1, normalizedX)) * target.bounds.width,
@@ -1789,7 +2242,21 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRemoteRun : nil
             return (_isSimulatorStreaming, matchingRun, matchingRemote)
         }
+        let payload: [String: Any] = [
+            "type": "keyDown",
+            "chars": chars,
+            "keyCode": Int(keyCode),
+            "modifiers": Int(modifiers)
+        ]
         if isSim {
+            if let run, run.isHeadlessSim {
+                run.enqueueCommand(payload)
+                return
+            }
+            if let remote, remote.isRemoteSim {
+                remote.sendInput(payload)
+                return
+            }
             // Only forward keyboard input when our exact captured Simulator window is the topmost Simulator window
             guard let target = resolveLiveSimulatorTarget(activateIfNeeded: false, requireTopmostForPID: true) else { return }
             if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
@@ -1799,12 +2266,6 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             }
             return
         }
-        let payload: [String: Any] = [
-            "type": "keyDown",
-            "chars": chars,
-            "keyCode": Int(keyCode),
-            "modifiers": Int(modifiers)
-        ]
         if let run {
             run.enqueueCommand(payload)
         } else if let remote {
@@ -2151,13 +2612,21 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     }
 
     private static func resolveHelperBinaryURL() -> URL? {
+        resolveBundledHelper(named: "superspace-swiftui-host")
+    }
+
+    private static func resolveSimHostBinaryURL() -> URL? {
+        resolveBundledHelper(named: "superspace-sim-host")
+    }
+
+    private static func resolveBundledHelper(named name: String) -> URL? {
         let fm = FileManager.default
         if let appBundle = Bundle.main.bundleURL as URL? {
-            let bundled = appBundle.appendingPathComponent("Contents/Helpers/superspace-swiftui-host")
+            let bundled = appBundle.appendingPathComponent("Contents/Helpers/\(name)")
             if fm.isExecutableFile(atPath: bundled.path) { return bundled }
         }
         if let exeURL = Bundle.main.executableURL {
-            let sibling = exeURL.deletingLastPathComponent().appendingPathComponent("superspace-swiftui-host")
+            let sibling = exeURL.deletingLastPathComponent().appendingPathComponent(name)
             if fm.isExecutableFile(atPath: sibling.path) { return sibling }
         }
         return nil

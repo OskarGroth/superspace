@@ -36,6 +36,8 @@ final class PreviewHostRunner {
     private var consecutiveSendFailures: Int = 0
     private var scratchPixels: UnsafeMutableRawPointer? = nil
     private var lastSentPixels: UnsafeMutableRawPointer? = nil
+    private var scratchContext: CGContext? = nil
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private var hasLastSentFrame: Bool = false
     private var scratchBytesPerRow: Int = 0
     private var scratchByteCount: Int = 0
@@ -44,6 +46,7 @@ final class PreviewHostRunner {
     private var frameGeneration: UInt64 = 0
 
     private var activeBurstUntil: CFAbsoluteTime = 0
+    private var consecutiveUnchangedFrames: Int = 0
     private var forceNextRender: Bool = true
     private var renderTimer: Timer?
     private var timerInterval: TimeInterval = 0
@@ -51,6 +54,7 @@ final class PreviewHostRunner {
 
     deinit {
         renderTimer?.invalidate()
+        scratchContext = nil
         if let p = scratchPixels { free(p) }
         if let p = lastSentPixels { free(p) }
     }
@@ -139,9 +143,11 @@ final class PreviewHostRunner {
         if abs(timerInterval - interval) < 0.001 && renderTimer != nil { return }
         renderTimer?.invalidate()
         timerInterval = interval
-        renderTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.tick()
         }
+        timer.tolerance = (interval <= 0.025) ? 0.001 : (interval * 0.1)
+        renderTimer = timer
     }
 
     private func triggerBurst(seconds: Double, force: Bool = false) {
@@ -167,6 +173,7 @@ final class PreviewHostRunner {
                 surfaceLastGen.append(0)
             }
         }
+        scratchContext = nil
         if let old = scratchPixels {
             free(old)
             scratchPixels = nil
@@ -178,11 +185,21 @@ final class PreviewHostRunner {
         hasLastSentFrame = false
         let bpr = ((widthPx * 4) + 63) & ~63
         let total = bpr * heightPx
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         if total > 0, let buf = malloc(total), let prevBuf = malloc(total) {
             scratchPixels = buf
             lastSentPixels = prevBuf
             scratchBytesPerRow = bpr
             scratchByteCount = total
+            scratchContext = CGContext(
+                data: buf,
+                width: widthPx,
+                height: heightPx,
+                bitsPerComponent: 8,
+                bytesPerRow: bpr,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
         } else {
             if let old = scratchPixels { free(old); scratchPixels = nil }
             scratchBytesPerRow = 0
@@ -205,19 +222,11 @@ final class PreviewHostRunner {
         guard let scratch = scratchPixels, scratchBytesPerRow > 0 else { return }
         if !frameStreamMode && surfaces.isEmpty { return }
 
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let cs = colorSpace
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-        // Render offscreen into our private scratch buffer first (zero IOSurface contention when static!).
-        if let ctx = CGContext(
-            data: scratch,
-            width: wPx,
-            height: hPx,
-            bitsPerComponent: 8,
-            bytesPerRow: scratchBytesPerRow,
-            space: cs,
-            bitmapInfo: bitmapInfo
-        ) {
+        // Render offscreen into our cached scratch CGContext first (zero IOSurface contention when static!).
+        if let ctx = scratchContext {
             if appearanceMode == "light" {
                 ctx.setFillColor(red: 0.96, green: 0.965, blue: 0.975, alpha: 1.0)
             } else {
@@ -238,18 +247,19 @@ final class PreviewHostRunner {
         // Exact NEON-accelerated full-frame comparison so even a 1-pixel change is never missed.
         let unchanged = hasLastSentFrame && (lastSentPixels != nil) && (memcmp(scratch, lastSentPixels!, scratchByteCount) == 0)
         if !forceNextRender && unchanged {
-            // Step down to quiet 2Hz polling once the active animation burst finishes
-            if !inBurst {
-                scheduleTimer(interval: 0.5)
+            consecutiveUnchangedFrames += 1
+            // Only step down once BOTH the active burst window AND multiple consecutive idle ticks have elapsed,
+            // preventing continuous 60fps animations from hiccuping down to 2Hz on a single jitter tick.
+            if !inBurst && consecutiveUnchangedFrames >= 6 {
+                scheduleTimer(interval: consecutiveUnchangedFrames >= 18 ? 0.5 : (1.0 / 12.0))
             }
             return
         }
 
-        // Pixels changed: if we were in quiet polling, ramp smoothly back up to 60Hz (or 20Hz in frameStreamMode)
-        if !inBurst {
-            activeBurstUntil = now + 0.6
-            scheduleTimer(interval: frameStreamMode ? (1.0 / 20.0) : (1.0 / 60.0))
-        }
+        // Pixels changed: ALWAYS extend the active burst window so continuous animations stay locked at 60Hz.
+        consecutiveUnchangedFrames = 0
+        activeBurstUntil = max(activeBurstUntil, now + 0.85)
+        scheduleTimer(interval: frameStreamMode ? (1.0 / 24.0) : (1.0 / 60.0))
 
         if frameStreamMode {
             // Throttle remote frame stream to <= 16fps and respect backpressure unless forced or stale > 0.6s.

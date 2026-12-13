@@ -567,6 +567,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "swiftui-sim-list", title: explicit ?? "Choose Simulator Device", approvalSnapshot: nil)
         case .swiftuiCaptureSimulatorScreenshot(let udid):
             return ButtonDescriptor(key: "swiftui-sim-shot:\(udid)", title: explicit ?? "Attach Simulator Screenshot", approvalSnapshot: nil)
+        case .swiftuiSimulatorButton(let name):
+            return ButtonDescriptor(key: "swiftui-sim-btn:\(name)", title: explicit ?? "Simulator \(name.capitalized) Button", approvalSnapshot: nil)
         case .swiftuiSendDiagnosticsToAgent:
             return ButtonDescriptor(key: "swiftui-send-error", title: explicit ?? "Send Build Error to Agent", approvalSnapshot: nil)
         }
@@ -763,6 +765,7 @@ final class WorkspaceAccessibilityBridge {
         case (.swiftuiSelectSimulator(let a), .swiftuiSelectSimulator(let b)): return a == b
         case (.swiftuiClearSelectedSimulator, .swiftuiClearSelectedSimulator): return true
         case (.swiftuiCaptureSimulatorScreenshot(let a), .swiftuiCaptureSimulatorScreenshot(let b)): return a == b
+        case (.swiftuiSimulatorButton(let a), .swiftuiSimulatorButton(let b)): return a == b
         case (.swiftuiSendDiagnosticsToAgent, .swiftuiSendDiagnosticsToAgent): return true
         default:
             return false

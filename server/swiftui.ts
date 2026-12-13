@@ -556,7 +556,6 @@ export async function performSimulatorAction(opts: {
           throw new Error(msg.trim() || 'Could not boot Simulator.');
         }
       }
-      await execFileAsync('open', simulatorOpenArgs(opts.udid), { timeout: 10_000 });
       return { ok: true, udid: opts.udid, action: 'boot' };
     }
     case 'open': {

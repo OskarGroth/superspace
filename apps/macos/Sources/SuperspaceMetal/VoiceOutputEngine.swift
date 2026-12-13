@@ -23,6 +23,8 @@ final class VoiceOutputEngine: @unchecked Sendable {
     // `handleSharedEngineWillTeardown()` so capture teardown can never race with playback scheduling.
     private let playerGraphLock = NSLock()
     private let audioQueue = DispatchQueue(label: "dev.superspace.voice-output", qos: .userInitiated)
+    private let volumeRampQueue = DispatchQueue(label: "dev.superspace.voice-volume-ramp", qos: .userInteractive)
+    private var volumeRampGen: UInt64 = 0
 
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
@@ -62,8 +64,11 @@ final class VoiceOutputEngine: @unchecked Sendable {
     private var prefetchFailed: Bool = false
     private var prefetchSpokenText: String? = nil
 
-    // ~80ms low-latency jitter buffer at 24kHz s16le (24000 * 2 * 0.08 = 3840 bytes) cuts TTFA in half over LAN/Tailscale
-    private let minPrebufferBytes = 3_840
+    // ~160ms jitter buffer at 24kHz s16le (24000 * 2 * 0.16 = 7680 bytes) prevents Tailscale Wi-Fi underruns/crackles
+    private let minPrebufferBytes = 7_680
+    // Coalesce subsequent streaming TCP packets into >=60ms buffers (2880 bytes @ 24kHz s16le) so AVAudioPlayerNode
+    // never starves or glitches its resampler on tiny 1-3ms network fragments.
+    private let minStreamingChunkBytes = 2_880
     // Per-persona playback rate: Jarvis keeps a subtle 1.08x lift; Ari plays at natural 1.0x with time-pitch bypassed
     private var activePlaybackRate: Float = 1.0
     private var isAcousticSoftDucked: Bool = false
@@ -288,29 +293,42 @@ final class VoiceOutputEngine: @unchecked Sendable {
 
     /// Smoothly ducks Ari's speaker volume to ~18% on immediate clean-AEC acoustic speech onset (<80ms)
     /// and swells back to 100% if it turns out to be a cough, desk bump, or backchannel ("mhm").
+    /// Runs on a dedicated queue without holding `playerGraphLock` across sleeps so PCM scheduling never stalls.
     func setAcousticSoftDuck(_ ducked: Bool) {
-        let shouldUpdate: Bool = lock.withLock {
-            guard isSpeakingFlag, isAcousticSoftDucked != ducked else { return false }
+        let rampParams: (gen: UInt64, rampGen: UInt64, node: AVAudioPlayerNode)? = lock.withLock {
+            guard isSpeakingFlag, isAcousticSoftDucked != ducked else { return nil }
             isAcousticSoftDucked = ducked
-            return true
+            volumeRampGen &+= 1
+            guard let node = usingSharedAECEngine ? activeSharedNodes?.playerNode : playerNode else { return nil }
+            return (generation, volumeRampGen, node)
         }
-        guard shouldUpdate else { return }
+        guard let rampParams else { return }
         let targetVol: Float = ducked ? 0.18 : 1.0
-        audioQueue.async { [weak self] in
+        volumeRampQueue.async { [weak self] in
             guard let self else { return }
-            self.playerGraphLock.lock()
-            defer { self.playerGraphLock.unlock() }
-            let node: AVAudioPlayerNode? = self.lock.withLock {
-                guard self.isSpeakingFlag else { return nil }
-                return self.usingSharedAECEngine ? self.activeSharedNodes?.playerNode : self.playerNode
+            let startVol: Float? = self.playerGraphLock.withLock {
+                let valid = self.lock.withLock {
+                    self.isSpeakingFlag && self.generation == rampParams.gen && self.volumeRampGen == rampParams.rampGen
+                }
+                guard valid, rampParams.node.isPlaying else { return nil }
+                return rampParams.node.volume
             }
-            guard let node, node.isPlaying else { return }
-            let startVol = node.volume
-            let steps = 4
+            guard let startVol else { return }
+            let steps = 12
             for step in 1...steps {
-                let t = Float(step) / Float(steps)
-                node.volume = startVol + (targetVol - startVol) * t
-                usleep(7_000)
+                let u = Float(step) / Float(steps)
+                let smooth = u * u * (3.0 - 2.0 * u)
+                let nextVol = startVol + (targetVol - startVol) * smooth
+                let applied: Bool = self.playerGraphLock.withLock {
+                    let stillValid = self.lock.withLock {
+                        self.isSpeakingFlag && self.generation == rampParams.gen && self.volumeRampGen == rampParams.rampGen
+                    }
+                    guard stillValid, rampParams.node.isPlaying else { return false }
+                    rampParams.node.volume = nextVol
+                    return true
+                }
+                guard applied else { return }
+                usleep(3_000)
             }
         }
     }
@@ -446,7 +464,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
                     return true
                 }
                 guard stillOK else { return }
-                self.schedulePCMDataOnAudioQueue(pcm, sampleRate: sr, startPlayback: true, generation: gen)
+                self.schedulePCMDataOnAudioQueue(pcm, sampleRate: sr, startPlayback: true, isFinalChunk: true, generation: gen)
             }
 
         case .promoteInFlightPrefetch(let pcmSoFar, let sr, let spoken):
@@ -701,11 +719,18 @@ final class VoiceOutputEngine: @unchecked Sendable {
                     return (true, nil, false)
                 }
 
-                return (true, aligned, false)
+                // Coalesce tiny streaming TCP packets into smooth >=60ms buffers to avoid resampler/underrun crackles
+                self.pendingPCMBytes.append(aligned)
+                if self.pendingPCMBytes.count >= self.minStreamingChunkBytes {
+                    let flush = self.pendingPCMBytes
+                    self.pendingPCMBytes.removeAll(keepingCapacity: true)
+                    return (true, flush, false)
+                }
+                return (true, nil, false)
             }
 
             guard shouldProceed, let pcmData = chunkToSchedule, !pcmData.isEmpty else { return }
-            self.schedulePCMDataOnAudioQueue(pcmData, sampleRate: sampleRate, startPlayback: shouldStartPlayback, generation: gen)
+            self.schedulePCMDataOnAudioQueue(pcmData, sampleRate: sampleRate, startPlayback: shouldStartPlayback, isFinalChunk: false, generation: gen)
         }
     }
 
@@ -736,18 +761,19 @@ final class VoiceOutputEngine: @unchecked Sendable {
                 return
             }
 
-            let (isCurrent, remainingBytes, sampleRate, activeBufs, nextPrefetchIdx): (Bool, Data?, Double, Int, Int?) = self.lock.withLock {
-                guard self.generation == gen else { return (false, nil, 24_000, 0, nil) }
+            let (isCurrent, remainingBytes, wasAlreadyPlaying, sampleRate, activeBufs, nextPrefetchIdx): (Bool, Data?, Bool, Double, Int, Int?) = self.lock.withLock {
+                guard self.generation == gen else { return (false, nil, false, 24_000, 0, nil) }
                 self.streamCompleted = true
                 let rem = self.pendingPCMBytes.isEmpty ? nil : self.pendingPCMBytes
                 self.pendingPCMBytes.removeAll(keepingCapacity: false)
+                let already = self.hasStartedPlaying
                 if rem != nil && !self.hasStartedPlaying {
                     self.hasStartedPlaying = true
                 }
                 let nextIdx: Int? = (!self.sequenceItems.isEmpty && self.sequenceIndex + 1 < self.sequenceItems.count)
                     ? (self.sequenceIndex + 1)
                     : nil
-                return (true, rem, self.currentSampleRate, self.scheduledBuffers, nextIdx)
+                return (true, rem, already, self.currentSampleRate, self.scheduledBuffers, nextIdx)
             }
             guard isCurrent else { return }
 
@@ -757,7 +783,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             }
 
             if let rem = remainingBytes, !rem.isEmpty {
-                self.schedulePCMDataOnAudioQueue(rem, sampleRate: sampleRate, startPlayback: true, generation: gen)
+                self.schedulePCMDataOnAudioQueue(rem, sampleRate: sampleRate, startPlayback: !wasAlreadyPlaying, isFinalChunk: true, generation: gen)
             } else if activeBufs == 0 {
                 self.advanceSequenceOrFinishOnAudioQueue(generation: gen)
             }
@@ -768,6 +794,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
         _ pcmData: Data,
         sampleRate: Double,
         startPlayback: Bool,
+        isFinalChunk: Bool = false,
         generation gen: UInt64
     ) {
         let frameCount = pcmData.count / MemoryLayout<Int16>.size
@@ -778,12 +805,35 @@ final class VoiceOutputEngine: @unchecked Sendable {
         }
         buffer.frameLength = AVAudioFrameCount(frameCount)
 
+        // Apply a silky 3ms cosine micro-ramp on fresh playback starts / underrun recovery and final chunks,
+        // plus soft-knee headroom clamping so hot TTS plosives never hard-clip VoiceProcessingIO's 0dBFS ceiling.
+        let needFadeIn: Bool = lock.withLock {
+            startPlayback || scheduledBuffers == 0
+        }
+        let rampSamples = min(frameCount / 2, max(16, Int((sampleRate * 0.003).rounded())))
+
         var sumSq: Float = 0
         if let dst = buffer.floatChannelData?[0] {
             pcmData.withUnsafeBytes { raw in
                 let src = raw.bindMemory(to: Int16.self)
                 for i in 0..<frameCount {
-                    let sample = Float(Int16(littleEndian: src[i])) / 32768.0
+                    var sample = Float(Int16(littleEndian: src[i])) / 32768.0
+                    // Soft-knee limiter above 0.92 prevents harsh digital clipping inside CoreAudio VoiceProcessingIO
+                    let mag = abs(sample)
+                    if mag > 0.92 {
+                        let excess = (mag - 0.92) / 0.08
+                        let limited = 0.92 + 0.06 * tanhf(excess)
+                        sample = sample >= 0 ? limited : -limited
+                    }
+                    if needFadeIn && i < rampSamples {
+                        let u = Float(i) / Float(rampSamples)
+                        sample *= 0.5 - 0.5 * cosf(Float.pi * u)
+                    }
+                    if isFinalChunk && i >= frameCount - rampSamples {
+                        let rem = frameCount - 1 - i
+                        let u = Float(rem) / Float(rampSamples)
+                        sample *= 0.5 - 0.5 * cosf(Float.pi * u)
+                    }
                     dst[i] = sample
                     sumSq += sample * sample
                 }
@@ -829,9 +879,11 @@ final class VoiceOutputEngine: @unchecked Sendable {
             }
         }
 
-        if startPlayback || !node.isPlaying {
+        if !node.isPlaying {
             let ducked = lock.withLock { isAcousticSoftDucked }
             node.volume = ducked ? 0.18 : 1.0
+            node.play()
+        } else if startPlayback {
             node.play()
         }
         playerGraphLock.unlock()
@@ -860,12 +912,17 @@ final class VoiceOutputEngine: @unchecked Sendable {
         }
 
         // If we already committed to the shared AEC engine for this generation and it's still running, keep using it!
+        let desiredBypass = abs(targetRate - 1.0) < 0.001
         if alreadyLocked && currentlyUsingShared,
            let shared = existingShared,
            abs(shared.sampleRate - sampleRate) <= 1.0,
            shared.engine.isRunning {
-            shared.timePitchNode.rate = targetRate
-            shared.timePitchNode.bypass = abs(targetRate - 1.0) < 0.001
+            if abs(shared.timePitchNode.rate - targetRate) > 0.001 {
+                shared.timePitchNode.rate = targetRate
+            }
+            if shared.timePitchNode.bypass != desiredBypass {
+                shared.timePitchNode.bypass = desiredBypass
+            }
             return shared.playerNode
         }
 
@@ -879,8 +936,12 @@ final class VoiceOutputEngine: @unchecked Sendable {
                 oldStandalone.stop()
                 oldStandalone.reset()
             }
-            shared.timePitchNode.rate = targetRate
-            shared.timePitchNode.bypass = abs(targetRate - 1.0) < 0.001
+            if abs(shared.timePitchNode.rate - targetRate) > 0.001 {
+                shared.timePitchNode.rate = targetRate
+            }
+            if shared.timePitchNode.bypass != desiredBypass {
+                shared.timePitchNode.bypass = desiredBypass
+            }
             lock.withLock {
                 activeSharedNodes = shared
                 usingSharedAECEngine = true
@@ -930,8 +991,12 @@ final class VoiceOutputEngine: @unchecked Sendable {
             return newPlayer
         }
         if let tp = lock.withLock({ timePitchNode }) {
-            tp.rate = targetRate
-            tp.bypass = abs(targetRate - 1.0) < 0.001
+            if abs(tp.rate - targetRate) > 0.001 {
+                tp.rate = targetRate
+            }
+            if tp.bypass != desiredBypass {
+                tp.bypass = desiredBypass
+            }
         }
         if let eng = lock.withLock({ engine }), !eng.isRunning {
             do {

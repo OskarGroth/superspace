@@ -126,7 +126,10 @@ public enum SceneBuilder {
             ? lerpRect(soloChatRect, splitChatRect, t: CGFloat(companionPresence))
             : splitChatRect
 
-        let voiceT = Float(clamp01(state.voiceModeSpring.position))
+        let rawVoiceT = Float(clamp01(state.voiceModeSpring.position))
+        // When collapsed in Ambient Floating Sky (`osPlane` hidden), smoothly fold full-canvas Voice Mode
+        // down into the draggable floating Ambient Orb / Voice Capsule instead of floating a full-screen overlay over macOS.
+        let voiceT = (state.presentationMode == .osPlane) ? (rawVoiceT * smoothstep(0.06, 0.94, summonRaw)) : rawVoiceT
         let voiceWorkspaceReveal = 1.0 - smoothstep(0.0, 0.72, voiceT)
         let voicePeekSlotIdx: Int? = (displayFSIdx < displayCount && displaySlots[displayFSIdx] != .settings)
             ? displayFSIdx
@@ -508,11 +511,15 @@ public enum SceneBuilder {
         let tuckedOrbSize: CGFloat = 44
         let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
         let ambientCapsuleH: CGFloat = tuckedOrbSize + (CGFloat(composerH) - tuckedOrbSize) * CGFloat(ambientPillExpand)
-        let ambientCompRect = CGRect(
-            x: (CGFloat(W) - ambientCapsuleW) * 0.5,
-            y: CGFloat(H) - ambientCapsuleH - CGFloat(28 + safeBottomPt),
-            width: ambientCapsuleW,
-            height: ambientCapsuleH
+        let ambientCompRect = Self.computeAmbientCapsuleRect(
+            windowW: CGFloat(W),
+            windowH: CGFloat(H),
+            capsuleW: ambientCapsuleW,
+            capsuleH: ambientCapsuleH,
+            safeTopPt: CGFloat(safeTopPt),
+            safeBottomPt: CGFloat(safeBottomPt),
+            anchorNormX: state.ambientAnchorNormX,
+            anchorNormY: state.ambientAnchorNormY
         )
         let capsuleRect = (state.presentationMode == .osPlane)
             ? lerpRect(ambientCompRect, workspaceCompRect, t: CGFloat(summonRaw))
@@ -558,7 +565,9 @@ public enum SceneBuilder {
             )
             approvalTopY = approvalOut.topY
             approvalCardRectPt = approvalOut.cardRectPt
-            if approvalTopY < prevTop {
+            if let cardRect = approvalCardRectPt {
+                ambientInteractiveRectsPt.append(cardRect.insetBy(dx: -10, dy: -10))
+            } else if approvalTopY < prevTop {
                 ambientInteractiveRectsPt.append(CGRect(
                     x: capsuleRect.minX - 12,
                     y: CGFloat(approvalTopY) - 10,
@@ -834,5 +843,42 @@ public enum SceneBuilder {
             isWorking: state.livePhase == "working",
             shaderSceneIndex: shaderIdx
         )
+    }
+
+    /// Computes the on-screen rect for the collapsed Ambient Floating Orb / Sky Capsule.
+    /// Defaults to bottom-center when `anchorNormX`/`anchorNormY` are `nil`, and smoothly clamps
+    /// custom dragged positions inside safe screen margins as the capsule tucks or blooms.
+    public static func computeAmbientCapsuleRect(
+        windowW: CGFloat,
+        windowH: CGFloat,
+        capsuleW: CGFloat,
+        capsuleH: CGFloat,
+        safeTopPt: CGFloat,
+        safeBottomPt: CGFloat,
+        anchorNormX: Double?,
+        anchorNormY: Double?
+    ) -> CGRect {
+        let edgePad: CGFloat = 16
+        let minX = edgePad
+        let maxX = max(minX, windowW - capsuleW - edgePad)
+        let minY = max(edgePad, safeTopPt + 12)
+        let maxY = max(minY, windowH - capsuleH - max(edgePad, safeBottomPt + 12))
+
+        if let nx = anchorNormX, let ny = anchorNormY, nx.isFinite, ny.isFinite {
+            let clampedNX = max(0.0, min(1.0, nx))
+            let clampedNY = max(0.0, min(1.0, ny))
+            let desiredX = CGFloat(clampedNX) * windowW - capsuleW * 0.5
+            let desiredY = CGFloat(clampedNY) * windowH - capsuleH * 0.5
+            return CGRect(
+                x: max(minX, min(maxX, desiredX)),
+                y: max(minY, min(maxY, desiredY)),
+                width: capsuleW,
+                height: capsuleH
+            )
+        }
+
+        let defaultX = max(minX, min(maxX, (windowW - capsuleW) * 0.5))
+        let defaultY = max(minY, min(maxY, windowH - capsuleH - (28 + safeBottomPt)))
+        return CGRect(x: defaultX, y: defaultY, width: capsuleW, height: capsuleH)
     }
 }

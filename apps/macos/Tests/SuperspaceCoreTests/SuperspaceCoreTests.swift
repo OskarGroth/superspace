@@ -745,6 +745,7 @@ final class SuperspaceCoreTests: XCTestCase {
         func resetTerminalSession() { resetTerminalCount += 1 }
         func openPairingSheet() {}
         func openNewSessionSheet() {}
+        func sendSwiftUISimulatorButton(_ name: String) {}
     }
 
     func testWorkspaceControllerPermissionModeCycleFocusExclusivityAndTerminalReset() {
@@ -4997,5 +4998,80 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .exitVoiceMode)
         XCTAssertFalse(state.voiceModePeekVisible)
         XCTAssertEqual(state.voiceModePeekSpring.target, 0.0, accuracy: 0.001)
+    }
+
+    func testDraggableAmbientCapsuleAnchorClampingAndPersistence() throws {
+        // 1. Default nil anchor places capsule centered horizontally near bottom edge
+        let defOrb = SceneBuilder.computeAmbientCapsuleRect(
+            windowW: 1440,
+            windowH: 900,
+            capsuleW: 44,
+            capsuleH: 44,
+            safeTopPt: 37,
+            safeBottomPt: 0,
+            anchorNormX: nil,
+            anchorNormY: nil
+        )
+        XCTAssertEqual(defOrb.midX, 720, accuracy: 0.5)
+        XCTAssertEqual(defOrb.maxY, 900 - 28, accuracy: 0.5)
+
+        // 2. Dragging near top-right corner stays clamped inside safe margins both tucked (44pt) and bloomed (500pt)
+        let tuckedCorner = SceneBuilder.computeAmbientCapsuleRect(
+            windowW: 1440,
+            windowH: 900,
+            capsuleW: 44,
+            capsuleH: 44,
+            safeTopPt: 37,
+            safeBottomPt: 0,
+            anchorNormX: 0.99,
+            anchorNormY: 0.01
+        )
+        XCTAssertEqual(tuckedCorner.maxX, 1440 - 16, accuracy: 0.5)
+        XCTAssertEqual(tuckedCorner.minY, 37 + 12, accuracy: 0.5)
+
+        let bloomedCorner = SceneBuilder.computeAmbientCapsuleRect(
+            windowW: 1440,
+            windowH: 900,
+            capsuleW: 500,
+            capsuleH: 44,
+            safeTopPt: 37,
+            safeBottomPt: 0,
+            anchorNormX: 0.99,
+            anchorNormY: 0.01
+        )
+        XCTAssertEqual(bloomedCorner.maxX, 1440 - 16, accuracy: 0.5)
+        XCTAssertEqual(bloomedCorner.minX, 1440 - 16 - 500, accuracy: 0.5)
+        XCTAssertEqual(bloomedCorner.minY, 37 + 12, accuracy: 0.5)
+
+        // 3. Preferences round-trip persists normalized ambient anchor cleanly
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-ambient-prefs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let prefURL = tmpDir.appendingPathComponent("preferences.json")
+
+        let prefs = AppPreferences(
+            presentationMode: .osPlane,
+            ambientAutoTuck: true,
+            ambientAnchorNormX: 0.82,
+            ambientAnchorNormY: 0.24
+        )
+        prefs.save(to: prefURL)
+        let loaded = AppPreferences.load(from: prefURL)
+        XCTAssertEqual(loaded.ambientAnchorNormX ?? -1, 0.82, accuracy: 0.0001)
+        XCTAssertEqual(loaded.ambientAnchorNormY ?? -1, 0.24, accuracy: 0.0001)
+
+        // 4. Voice Mode collapsed in Ambient Sky tucks into the little orb until speech/hover arrives
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: true)
+        state.setPresentationMode(.osPlane, summoned: false, immediate: true)
+        state.ambientAutoTuck = true
+        state.ambientPointerHovering = false
+        state.voiceModeActive = true
+        state.voiceRecording = true
+        state.voiceLiveFinalText = ""
+        state.voiceLiveVolatileText = ""
+        state.isSpeakingReply = false
+        XCTAssertFalse(state.wantsAmbientPillExpanded)
+        state.voiceLiveVolatileText = "Hello Ari"
+        XCTAssertTrue(state.wantsAmbientPillExpanded)
     }
 }

@@ -816,9 +816,10 @@ public enum SkyOverlayView {
             let baseCapsuleOrbX = cx + mixFloat(12, max(5, (cw - baseCapsuleOrbSize) * 0.5), orbTuckT)
             let baseCapsuleOrbY = cy + mixFloat(ch - 32, (ch - baseCapsuleOrbSize) * 0.5, orbTuckT)
 
-            let voiceT = Float(clamp01(state.voiceModeSpring.position))
+            let voiceT = Float(clamp01(state.voiceModeSpring.position)) * (1.0 - ambientBlend)
             // Strictly mutually exclusive Voice Mode handoff at `voiceT == 0.25`:
-            // SkyOverlay renders ONLY while `voiceT < 0.25`; VoiceModeView renders its orb ONLY when `voiceT >= 0.25`.
+            // SkyOverlay renders while `voiceT < 0.25` (including when Voice Mode is active while collapsed in Ambient Sky!);
+            // VoiceModeView renders its full-canvas orb ONLY when `voiceT >= 0.25`.
             let voiceHandoffAlpha = (voiceT < 0.25) ? (1.0 - smoothstep(0.0, 0.25, voiceT)) : 0.0
             let hasApprovalCard = !state.pendingRequests.isEmpty || state.livePendingCount > 0
             let heroEnvelope: Float = (state.heroOrbAnchorRectPt.width > 1 && !hasApprovalCard)
@@ -837,8 +838,8 @@ public enum SkyOverlayView {
             let orbY = rawCenterY - orbSize * 0.5
             let orbRect = CGRect(x: CGFloat(orbX), y: CGFloat(orbY), width: CGFloat(orbSize), height: CGFloat(orbSize))
 
-            // Single owner of gaze center & hit-testing: yield immediately once Voice Mode begins entering
-            let ownsOrb = !state.voiceModeActive && voiceT < 0.25
+            // Single owner of gaze center & hit-testing: yield to full-canvas VoiceModeView only when summoned
+            let ownsOrb = (!state.voiceModeActive || ambientBlend > 0.25) && voiceT < 0.25
             if ownsOrb {
                 state.lastSkyOrbCenterPt = CGPoint(x: orbRect.midX, y: orbRect.midY)
             }
@@ -865,7 +866,10 @@ public enum SkyOverlayView {
                     let summonHitRect = (ambientPillExpand < 0.4)
                         ? capsuleRect.insetBy(dx: -4, dy: -4)
                         : orbRect.insetBy(dx: -6, dy: -6)
-                    ctx.hitRegions.append(HitRegion(rectPt: summonHitRect, action: .toggleSpaceSummon))
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: summonHitRect,
+                        action: state.voiceModeActive ? .voiceModeOrbTap : .toggleSpaceSummon
+                    ))
                 } else if expClamped > 0.5 {
                     ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
                 } else if !hasApprovalCard {
@@ -880,6 +884,60 @@ public enum SkyOverlayView {
             let microBg = mixColor(SIMD4<Float>(1, 1, 1, 0.10), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), light)
 
             if pillContentReveal > 0.04 {
+                if state.voiceModeActive && ambientBlend > 0.5 {
+                    // Collapsed Ambient Voice Mode controls: Close (`×`), `Space` (expand full Voice Mode), Mute/Mic toggle
+                    let closeW: Float = 22
+                    let closeRect = CGRect(x: CGFloat(rightEdge - closeW), y: CGFloat(cy + ch - 33), width: CGFloat(closeW), height: 22)
+                    ctx.addSolidRect(
+                        x: Float(closeRect.minX), y: Float(closeRect.minY), w: closeW, h: 22,
+                        radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
+                    )
+                    ctx.drawLine("×", x: Float(closeRect.minX) + 6.5, y: Float(closeRect.minY) + 3.5, role: .medium, sizePt: 12.5, color: pal.skyTextMuted, opacity: 0.92 * pillContentReveal)
+                    if pillContentReveal > 0.5 {
+                        ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .exitVoiceMode))
+                    }
+                    rightEdge -= (closeW + 6)
+
+                    let spaceLbl = "Space"
+                    let sW = Float(atlas.measureWidth(text: spaceLbl, role: .medium, sizePt: 10.5)) + 16
+                    let sRect = CGRect(x: CGFloat(rightEdge - sW), y: CGFloat(cy + ch - 33), width: CGFloat(sW), height: 22)
+                    ctx.addSolidRect(
+                        x: Float(sRect.minX), y: Float(sRect.minY), w: sW, h: 22,
+                        radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
+                    )
+                    ctx.drawLine(spaceLbl, x: Float(sRect.minX) + 8, y: Float(sRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92 * pillContentReveal)
+                    if pillContentReveal > 0.5 {
+                        ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon))
+                    }
+                    rightEdge -= (sW + 6)
+
+                    let muteW: Float = 24
+                    let muteRect = CGRect(x: CGFloat(rightEdge - muteW), y: CGFloat(cy + ch - 33), width: CGFloat(muteW), height: 22)
+                    let isHot = state.voiceRecording && !state.voiceModeMuted
+                    if isHot {
+                        let recBg = mixColor(
+                            SIMD4<Float>(0.98, 0.36, 0.30, 0.26),
+                            SIMD4<Float>(0.88, 0.24, 0.20, 0.16),
+                            light
+                        )
+                        ctx.addSolidRect(
+                            x: Float(muteRect.minX), y: Float(muteRect.minY), w: muteW, h: 22,
+                            radius: 11, fill: recBg, border: .zero, borderWidth: 0, opacity: 0.96 * pillContentReveal
+                        )
+                    }
+                    let muteCol: SIMD4<Float> = isHot
+                        ? mixColor(SIMD4<Float>(1.00, 0.56, 0.48, 1.0), SIMD4<Float>(0.84, 0.22, 0.18, 1.0), light)
+                        : pal.skyTextMuted
+                    ctx.drawLine(
+                        state.voiceModeMuted ? "◌" : "●",
+                        x: Float(muteRect.minX) + 6.5, y: Float(muteRect.minY) + 4.0,
+                        role: .medium, sizePt: 11, color: muteCol, opacity: (isHot ? 0.98 : 0.72) * pillContentReveal
+                    )
+                    if pillContentReveal > 0.5 {
+                        ctx.hitRegions.append(HitRegion(rectPt: muteRect, action: .voiceModeToggleMute))
+                    }
+                    rightEdge -= (muteW + 6)
+                } else {
                 if hasDraft {
                     let sendRect = CGRect(x: CGFloat(rightEdge - 26), y: CGFloat(cy + ch - 35), width: 26, height: 26)
                     let sendFill = mixColor(SIMD4<Float>(0.96, 0.96, 0.97, 0.97), SIMD4<Float>(0.08, 0.08, 0.09, 0.95), light)
@@ -1004,6 +1062,7 @@ public enum SkyOverlayView {
                     ctx.hitRegions.append(HitRegion(rectPt: vmRect, action: .enterVoiceMode))
                 }
                 rightEdge -= (vmW + 6)
+                } // end !ambientVoiceMode
 
                 let inputLeft = cx + 42
                 let inputMaxW = max(60, rightEdge - inputLeft - 4)
@@ -1110,7 +1169,17 @@ public enum SkyOverlayView {
                     computedDesiredHeightPt = 44
                 } else {
                     let placeholder: String
-                    if state.voiceRecording {
+                    if state.voiceModeActive && ambientBlend > 0.5 {
+                        if state.isSpeakingReply {
+                            placeholder = "\(state.voiceReplyPersona.displayName) is speaking… tap orb to interrupt"
+                        } else if state.livePhase == "working" || state.livePhase == "starting" {
+                            placeholder = "Thinking… tap orb to interrupt"
+                        } else if state.voiceModeMuted {
+                            placeholder = "Muted · tap orb to listen"
+                        } else {
+                            placeholder = "Listening… drag bar to move"
+                        }
+                    } else if state.voiceRecording {
                         placeholder = "Listening… speak your prompt"
                     } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
                         placeholder = note

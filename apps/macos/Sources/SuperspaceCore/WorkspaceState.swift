@@ -57,6 +57,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var lightMode: Bool
     public var backdropStyle: BackdropStyle
     public var backdropEnvironment: BackdropEnvironment?
+    public var ambientAnchorNormX: Double?
+    public var ambientAnchorNormY: Double?
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -70,7 +72,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         voiceReplyPersona: VoiceReplyPersona = .jarvis,
         lightMode: Bool = false,
         backdropStyle: BackdropStyle = .contours,
-        backdropEnvironment: BackdropEnvironment? = nil
+        backdropEnvironment: BackdropEnvironment? = nil,
+        ambientAnchorNormX: Double? = nil,
+        ambientAnchorNormY: Double? = nil
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -84,6 +88,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.lightMode = lightMode
         self.backdropStyle = backdropStyle
         self.backdropEnvironment = backdropEnvironment
+        self.ambientAnchorNormX = ambientAnchorNormX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
+        self.ambientAnchorNormY = ambientAnchorNormY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -99,6 +105,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case lightMode
         case backdropStyle
         case backdropEnvironment
+        case ambientAnchorNormX
+        case ambientAnchorNormY
     }
 
     public init(from decoder: Decoder) throws {
@@ -117,6 +125,10 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.lightMode = try container.decodeIfPresent(Bool.self, forKey: .lightMode) ?? false
         self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .contours
         self.backdropEnvironment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .backdropEnvironment)
+        let rawAX = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormX)
+        let rawAY = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormY)
+        self.ambientAnchorNormX = rawAX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
+        self.ambientAnchorNormY = rawAY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
     }
 
     public static var defaultFileURL: URL {
@@ -963,6 +975,7 @@ public enum HitAction {
     case swiftuiSelectSimulator(String)
     case swiftuiClearSelectedSimulator
     case swiftuiCaptureSimulatorScreenshot(String)
+    case swiftuiSimulatorButton(String)
     case swiftuiSendDiagnosticsToAgent
 }
 
@@ -1783,6 +1796,11 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onGesturePreferencesChanged: (() -> Void)?
     /// Live pointer hover signal over the Ambient Floating Sky Orb/Capsule.
     public var ambientPointerHovering: Bool = false
+    /// Normalized `[0...1]` desktop anchor center for the draggable Ambient Floating Orb / Capsule (`nil` = default bottom-center).
+    public var ambientAnchorNormX: Double? = nil
+    public var ambientAnchorNormY: Double? = nil
+    /// True while the user is actively dragging the collapsed Ambient Floating Orb / Capsule across the screen.
+    public var isDraggingAmbientCapsule: Bool = false
     /// Last rendered Sky Orb center in flipped window points (used for accurate 3D pointer gaze vectors).
     public var lastSkyOrbCenterPt: CGPoint? = nil
     /// True during frames when the centered 116pt Empty-Stage Hero Companion is visible on the open canvas.
@@ -2510,7 +2528,9 @@ public final class WorkspaceState: @unchecked Sendable {
             voiceReplyPersona: voiceReplyPersona,
             lightMode: lightModeTarget,
             backdropStyle: backdropConfig.style,
-            backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil
+            backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil,
+            ambientAnchorNormX: ambientAnchorNormX,
+            ambientAnchorNormY: ambientAnchorNormY
         )
     }
 
@@ -2786,7 +2806,7 @@ public final class WorkspaceState: @unchecked Sendable {
             || !composerEditor.isEmpty
             || !pendingAttachments.isEmpty
             || !pendingRequests.isEmpty
-            || voiceRecording
+            || (voiceModeActive ? (hasLiveVoiceTranscript || isSpeakingReply) : voiceRecording)
     }
 
     public func syncAmbientPillSpring(immediate: Bool = false) {

@@ -122,6 +122,8 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
         if !isAutomatedHarness {
             let savedPrefs = AppPreferences.load()
             wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
+            wsState.ambientAnchorNormX = savedPrefs.ambientAnchorNormX
+            wsState.ambientAnchorNormY = savedPrefs.ambientAnchorNormY
             wsState.fiveFingerSpaceGesture = savedPrefs.fiveFingerSpaceGesture
             wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
             wsState.wakePhrase = savedPrefs.wakePhrase

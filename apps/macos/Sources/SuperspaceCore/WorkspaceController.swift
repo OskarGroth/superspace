@@ -41,6 +41,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func refreshLocalSwiftUISimulators()
     func stopSwiftUIPreview()
     func captureSwiftUISimulatorScreenshot(_ udid: String)
+    func sendSwiftUISimulatorButton(_ name: String)
     func sendSwiftUIDiagnosticsToAgent()
 }
 
@@ -1037,6 +1038,10 @@ public final class WorkspaceController {
 
         case .swiftuiCaptureSimulatorScreenshot(let udid):
             hostDelegate?.captureSwiftUISimulatorScreenshot(udid)
+            state.markDirty()
+
+        case .swiftuiSimulatorButton(let name):
+            hostDelegate?.sendSwiftUISimulatorButton(name)
             state.markDirty()
 
         case .swiftuiSendDiagnosticsToAgent:

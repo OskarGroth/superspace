@@ -189,6 +189,7 @@ public enum SwiftUIPreviewSlotView {
                 drawRightPill("Devices", active: false, action: .swiftuiClearSelectedSimulator)
                 if hasLiveTex && provider?.isSimulatorStreaming == true {
                     drawRightPill("Attach PNG", active: false, action: .swiftuiCaptureSimulatorScreenshot(simId))
+                    drawRightPill("Home", active: false, action: .swiftuiSimulatorButton("home"))
                 }
             } else {
                 drawRightPill("Refresh", active: false, action: .swiftuiRefreshSimulators)

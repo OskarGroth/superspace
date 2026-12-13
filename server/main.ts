@@ -23,6 +23,7 @@ import { MissionEngine } from './missions.ts';
 import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
 import { listSimulators, performSimulatorAction, readSwiftUIPreviewSource, scanSwiftUIPreviews } from './swiftui.ts';
 import { SwiftUIHostPreviewManager, type SwiftUIHostInputEvent } from './swiftuiHost.ts';
+import { SimulatorStreamManager, type SimulatorStreamInputEvent } from './simHost.ts';
 import { digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
@@ -293,7 +294,11 @@ const orchestration = new OrchestrationStore(db, {
 // Host-owned Interactive PTY Terminals & Malleable Declarative Sandboxed Widgets.
 const terminals = new TerminalManager();
 const swiftuiHostPreviews = new SwiftUIHostPreviewManager();
-process.on('exit', () => swiftuiHostPreviews.stopAll(true));
+const simStreams = new SimulatorStreamManager();
+process.on('exit', () => {
+  swiftuiHostPreviews.stopAll(true);
+  simStreams.stopAll(true);
+});
 const widgets = new WidgetRegistry(db);
 let widgetBroadcastTimer: NodeJS.Timeout | undefined;
 function scheduleWidgetBroadcast(spaceId?: string): void {
@@ -1763,21 +1768,53 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     return notFound(res);
   }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'action' && parts.length === 4) {
-    if (contexts.get(req)?.via !== 'local') {
-      throw new DriveError(403, 'Simulator controls are local-only on the host Mac.');
-    }
     const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
     const action =
       body?.action === 'boot' || body?.action === 'open' || body?.action === 'appearance' || body?.action === 'screenshot'
         ? body.action
         : undefined;
     if (!udid || !action) throw new DriveError(400, 'Provide valid udid and action ("boot" | "open" | "appearance" | "screenshot").');
+    // Allow authenticated remote Tailscale clients to grab Simulator screenshots & appearance sync; keep GUI `open` local-only.
+    if (action === 'open' && contexts.get(req)?.via !== 'local') {
+      throw new DriveError(403, 'Opening Simulator.app is local-only on the host Mac.');
+    }
     const appearance = body?.appearance === 'light' ? 'light' : body?.appearance === 'dark' ? 'dark' : undefined;
     try {
       const result = await performSimulatorAction({ udid, action, appearance });
       return json(res, result);
     } catch (err) {
       throw new DriveError(400, err instanceof Error ? err.message : 'Simulator action failed.');
+    }
+  }
+  if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'stream') {
+    if (parts[4] === 'start' && parts.length === 5) {
+      const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
+      if (!udid) throw new DriveError(400, 'Provide a valid Simulator udid.');
+      try {
+        const started = simStreams.start({
+          udid,
+          appearance: body?.appearance === 'light' ? 'light' : 'dark',
+        });
+        oplog('swiftui-sim-stream-start', { udid, runId: started.runId, by });
+        return json(res, started);
+      } catch (err) {
+        throw new DriveError(400, err instanceof Error ? err.message : 'Could not start headless Simulator stream.');
+      }
+    }
+    if (parts.length === 6 && parts[5] === 'input') {
+      const runId = parts[4] ?? '';
+      const event = body as SimulatorStreamInputEvent;
+      if (!runId || !event || typeof event.type !== 'string') {
+        throw new DriveError(400, 'Invalid simulator input event.');
+      }
+      const ok = simStreams.sendInput(runId, event);
+      if (!ok) return json(res, { ok: false, error: 'Simulator stream is not active.' }, 404);
+      return json(res, { ok: true });
+    }
+    if (parts.length === 6 && parts[5] === 'stop') {
+      const runId = parts[4] ?? '';
+      const ok = runId ? simStreams.stopRun(runId) : false;
+      return json(res, { ok });
     }
   }
   if (parts[1] === 'settings' && parts.length === 3 && parts[2] === 'default-mode') {
@@ -3091,11 +3128,15 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     return;
   }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts.length === 3) {
-    if (contexts.get(req)?.via !== 'local') {
-      return json(res, { error: 'Simulator discovery is local-only on the host Mac.' }, 403);
-    }
     const simulators = await listSimulators();
     return json(res, { simulators });
+  }
+  if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'stream' && parts.length === 6 && parts[5] === 'events') {
+    const runId = parts[4] ?? '';
+    if (!runId || !simStreams.attachEvents(runId, res)) {
+      return json(res, { error: 'Simulator stream not found or ended.' }, 404);
+    }
+    return;
   }
   const id = parts[2];
   if (parts[1] !== 'sessions' || !id || !SESSION_ID.test(id)) return notFound(res);
