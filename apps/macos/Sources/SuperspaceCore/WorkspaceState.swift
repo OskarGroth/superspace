@@ -1414,6 +1414,17 @@ public final class WorkspaceState: @unchecked Sendable {
                 selectedSwiftUIProjectPreviewId = nil
                 swiftuiPendingPackageBuildPreviewId = nil
                 invalidatePendingAffect()
+                agentPresenceProjection = nil
+                agentPresenceEmote = nil
+                agentPresenceProgress = nil
+                agentPresenceExpiresAt = 0
+                if agentPresenceReactionGen != 0 && skyOrbAnimator.choreographyGeneration == agentPresenceReactionGen {
+                    skyOrbAnimator.clearChoreography()
+                } else {
+                    skyOrbAnimator.clearLocalChoreography()
+                }
+                agentPresenceReactionExpiresAt = 0
+                agentPresenceReactionGen = 0
                 lastEvaluatedAssistantEntryId = nil
                 turnBaselineAssistantIds.removeAll(keepingCapacity: true)
                 companionMoodValence = 0
@@ -1741,8 +1752,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onGesturePreferencesChanged: (() -> Void)?
     /// Live pointer hover signal over the Ambient Floating Sky Orb/Capsule.
     public var ambientPointerHovering: Bool = false
-    /// Last rendered Sky Orb center in flipped window points (used for accurate 3D pointer gaze vectors).
+    /// Last rendered Sky Orb center and diameter in flipped window points (used for 3D pointer gaze & directional pokes).
     public var lastSkyOrbCenterPt: CGPoint? = nil
+    public var lastSkyOrbSizePt: Float = 20
     /// True during frames when the centered 116pt Empty-Stage Hero Companion is visible on the open canvas.
     public var heroCompanionVisible: Bool = false
     /// Target flipped-window rect for the Empty-Stage Hero Companion, computed by `ChatView` and flown smoothly by `SkyOverlayView`.
@@ -1757,6 +1769,24 @@ public final class WorkspaceState: @unchecked Sendable {
     public var agentPresenceEmote: LivingOrbEmote? = nil
     public var agentPresenceProgress: Float? = nil
     public var agentPresenceExpiresAt: Double = 0
+    /// Expiration timestamp & originating choreography generation protecting explicit `set_presence(reaction:)`
+    /// playback from premature poke/affect override without ever leaking to unrelated choreography.
+    public var agentPresenceReactionExpiresAt: Double = 0
+    public var agentPresenceReactionGen: UInt64 = 0
+    /// True while either an explicit projection/emote/progress `set_presence` or the originating explicit
+    /// `set_presence(reaction:)` choreography is still active within its TTL.
+    public var hasActiveExplicitAgentPresence: Bool {
+        if agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt {
+            return true
+        }
+        if agentPresenceReactionGen != 0
+            && skyOrbAnimator.hasActiveChoreography
+            && skyOrbAnimator.choreographyGeneration == agentPresenceReactionGen
+            && elapsedTime < agentPresenceReactionExpiresAt {
+            return true
+        }
+        return false
+    }
     /// Unified Living Glass Canvas animator driving smooth SDF morphs, 3D gaze, & reaction beats for the Sky Orb.
     public let skyOrbAnimator = LivingOrbAnimator()
     /// On-device non-deterministic affect director (`FoundationModels` on macOS 26+ with `< 1 ms` `NLEmbedding` fallback).
@@ -2303,11 +2333,15 @@ public final class WorkspaceState: @unchecked Sendable {
         invalidatePendingAffect()
         let clampedDuration = max(0.5, min(15.0, durationSeconds))
         if let reaction {
-            agentPresenceProjection = nil
-            agentPresenceEmote = nil
-            agentPresenceProgress = nil
-            agentPresenceExpiresAt = 0
-            triggerSkyOrbReaction(reaction)
+            // Preserve existing explicit showcase ownership & TTL if replacement is rejected (e.g. during an active showcase).
+            if triggerSkyOrbReaction(reaction) {
+                agentPresenceProjection = nil
+                agentPresenceEmote = nil
+                agentPresenceProgress = nil
+                agentPresenceExpiresAt = 0
+                agentPresenceReactionExpiresAt = elapsedTime + clampedDuration
+                agentPresenceReactionGen = skyOrbAnimator.choreographyGeneration
+            }
             return
         }
         // Security/semantic invariant: agents can never spoof `.needsYou` amber alerts.
@@ -2319,6 +2353,8 @@ public final class WorkspaceState: @unchecked Sendable {
             }
             // Explicit agent presence takes priority over interruptible local poke/affect beats.
             skyOrbAnimator.clearLocalChoreography()
+            agentPresenceReactionExpiresAt = 0
+            agentPresenceReactionGen = 0
             agentPresenceProjection = safeProj ?? ((emote != nil) ? .eyes : ((progress != nil) ? .progressArc : nil))
             agentPresenceEmote = emote
             agentPresenceProgress = progress.map { max(0.0, min(1.0, $0)) }
@@ -2331,7 +2367,10 @@ public final class WorkspaceState: @unchecked Sendable {
     }
 
     /// Triggers a choreographed multi-beat reaction on the Sky Orb and wakes the compositor cleanly.
-    public func triggerSkyOrbReaction(_ reaction: LivingOrbReaction) {
+    /// Returns `true` when accepted and played; skips protected states (needsYou, voice, showcase) without
+    /// injecting head velocity or expression impulses.
+    @discardableResult
+    public func triggerSkyOrbReaction(_ reaction: LivingOrbReaction) -> Bool {
         invalidatePendingAffect()
         let canPlayReaction = !skyOrbAnimator.isShowcaseRunning
             && !skyOrbAnimator.hasSyncedSpeechCue
@@ -2339,11 +2378,16 @@ public final class WorkspaceState: @unchecked Sendable {
             && pendingRequests.isEmpty
             && !voiceRecording
             && !isSpeakingReply
-        if canPlayReaction {
-            recordMoodSignal(forReaction: reaction)
+        guard canPlayReaction else {
+            return false
         }
+        // Clear any prior explicit reaction protection so an ordinary reaction never inherits it.
+        agentPresenceReactionExpiresAt = 0
+        agentPresenceReactionGen = 0
+        recordMoodSignal(forReaction: reaction)
         skyOrbAnimator.playReaction(reaction)
         markDirty()
+        return true
     }
 
     /// Purely analytical monotonic mood decay (`tau = 45s`, snaps cleanly to `0` below `0.08`).
@@ -2424,22 +2468,36 @@ public final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
+    /// Converts a pointer-originated window coordinate (flipped AppKit Y) into a normalized
+    /// `[-1, 1]` offset (`+Y` up) relative to the last rendered Sky Orb center and diameter.
+    public func normalizedOrbPokeOffset(forPointerPoint pt: CGPoint) -> CGPoint? {
+        guard let center = lastSkyOrbCenterPt else { return nil }
+        let rad = max(10.0, CGFloat(lastSkyOrbSizePt) * 0.5)
+        let nx = max(-1.0, min(1.0, (pt.x - center.x) / rad))
+        let ny = max(-1.0, min(1.0, -(pt.y - center.y) / rad))
+        return CGPoint(x: nx, y: ny)
+    }
+
     /// Tactile direct-click / poke physics on the Companion orb: injects a springy liquid-glass recoil
     /// and plays an organically varied, non-repeating micro-beat (without overriding host `needsYou`,
     /// `listening`, active explicit `set_presence`, or synced voice showcase).
     @discardableResult
-    public func pokeCompanionOrb() -> LivingOrbEmote {
+    public func pokeCompanionOrb(atNormalizedOffset offset: CGPoint? = nil) -> LivingOrbEmote {
         noteUserInput()
         orbTapRecoilSpring.velocity = -4.2
         orbTapRecoilSpring.animate(to: 0.0)
 
-        let hasActiveExplicitPresence = (agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt)
         if livePendingCount > 0 || !pendingRequests.isEmpty || voiceRecording || isSpeakingReply
-            || hasActiveExplicitPresence
+            || hasActiveExplicitAgentPresence
             || skyOrbAnimator.isShowcaseRunning || skyOrbAnimator.hasSyncedSpeechCue {
             markDirty()
             return skyOrbAnimator.emoteB
         }
+
+        // Only inject 3D directional head impulse & anticipation blink when the orb is not in a protected state.
+        // Pointer clicks pass their exact normalized offset (`+Y` up); VoiceOver/keyboard passes `nil` (gentle upward perk).
+        let normOffset: (Float, Float) = offset.map { (Float($0.x), Float($0.y)) } ?? (0, -0.28)
+        skyOrbAnimator.applyPokeImpulse(normX: normOffset.0, normY: normOffset.1)
 
         invalidatePendingAffect()
         let variants: [(LivingOrbProjection, LivingOrbEmote, Float, Float)] = [
@@ -2462,7 +2520,8 @@ public final class WorkspaceState: @unchecked Sendable {
             lookX: pick.2,
             lookY: pick.3
         )
-        skyOrbAnimator.playChoreography([beat])
+        // Suppress the synchronous expression nod so it never cancels or reverses the directional physical poke recoil.
+        skyOrbAnimator.playChoreography([beat], suppressExpressionImpulse: true)
         markDirty()
         return pick.1
     }
@@ -2494,7 +2553,7 @@ public final class WorkspaceState: @unchecked Sendable {
         if skyOrbAnimator.isShowcaseRunning || skyOrbAnimator.hasSyncedSpeechCue {
             return
         }
-        if agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt {
+        if hasActiveExplicitAgentPresence {
             return
         }
         lastAffectSource = directive.source
@@ -3170,14 +3229,25 @@ public final class WorkspaceState: @unchecked Sendable {
             agentPresenceProgress = nil
             agentPresenceExpiresAt = 0
         }
+        if agentPresenceReactionGen != 0 {
+            let sameOrigin = (skyOrbAnimator.choreographyGeneration == agentPresenceReactionGen)
+            if !sameOrigin || !skyOrbAnimator.hasActiveChoreography {
+                agentPresenceReactionExpiresAt = 0
+                agentPresenceReactionGen = 0
+            } else if elapsedTime >= agentPresenceReactionExpiresAt {
+                // Enforce the explicit `set_presence(reaction:, durationMs:)` TTL by terminating originating playback cleanly.
+                skyOrbAnimator.clearChoreography()
+                agentPresenceReactionExpiresAt = 0
+                agentPresenceReactionGen = 0
+            }
+        }
         if let pendingSid = pendingTurnFinishAffectSessionId, elapsedTime >= pendingTurnFinishAffectDeadline {
             pendingTurnFinishAffectSessionId = nil
             pendingTurnFinishAffectDeadline = 0
-            let hasExplicitPresence = (agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt)
             if pendingSid == activeSessionId
                 && livePhase != "working" && livePhase != "starting"
                 && pendingRequests.isEmpty && liveError == nil
-                && !hasExplicitPresence {
+                && !hasActiveExplicitAgentPresence {
                 triggerSkyOrbReaction(.turnSuccess)
             }
         }

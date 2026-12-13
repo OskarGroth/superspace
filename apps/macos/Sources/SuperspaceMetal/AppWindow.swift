@@ -147,6 +147,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 realtimeVoice.stopStandbyWake()
                 clientHeartbeatTimer?.invalidate()
                 clientHeartbeatTimer = nil
+                state.affectDirector.shutdown()
             }
         }
     }
@@ -1934,6 +1935,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.markDirty()
         requestRender()
         if !inHarnessMode {
+            state.affectDirector.prewarm()
             syncHoldToTalkMonitors()
             syncWakeWordStandby()
             syncFiveFingerGestureController()
@@ -1991,6 +1993,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func shutdown() {
+        state.affectDirector.shutdown()
         multitouchGesture.stop(restoreSystemGestures: !inHarnessMode)
         if let obs = windowCloseObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -2941,6 +2944,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 pendingInlineClickAction = nil
                 updatePreviewIntent(forAction: region.action)
                 controller.handle(action: region.action)
+                return
+            case .tapCompanionOrb:
+                pendingInlineClickAction = nil
+                let normOffset = state.normalizedOrbPokeOffset(forPointerPoint: pt)
+                controller.handleTapCompanionOrb(atNormalizedOffset: normOffset)
                 return
             default:
                 pendingInlineClickAction = nil

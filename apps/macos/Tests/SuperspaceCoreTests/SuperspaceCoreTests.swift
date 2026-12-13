@@ -4113,6 +4113,113 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         XCTAssertGreaterThan(ws.skyOrbAnimator.headYaw, 0.10, "Pointer to the right should turn orb right")
         XCTAssertGreaterThan(ws.skyOrbAnimator.headPitch, 0.08, "Pointer above orb in flipped AppKit coords should pitch orb upward")
+
+        // 6. Directional 3D poke impulse nudges head springs away from click on BOTH axes and settles cleanly back to 0Hz.
+        // Also assert the production Metal shader source uses the `+sp * s1.z` pitch sign so +headPitch maps upward (+p.y).
+        XCTAssertTrue(
+            MetalShaderSource.source.contains("float3 s2 = float3(s1.x, cp * s1.y + sp * s1.z, -sp * s1.y + cp * s1.z);"),
+            "Production Metal shader livingSphereFaceCoords must map positive headPitch upward (+p.y)"
+        )
+
+        let pokeRight = LivingOrbAnimator(initialProjection: .eyes)
+        pokeRight.applyPokeImpulse(normX: 0.8, normY: 0.0)
+        pokeRight.step(dt: 1.0 / 60.0)
+        XCTAssertLessThan(pokeRight.headYaw, -0.01, "Poking right edge should nudge 3D sphere left before rebounding")
+        XCTAssertFalse(pokeRight.isSettled)
+        for _ in 0..<240 { pokeRight.step(dt: 1.0 / 60.0) }
+        XCTAssertTrue(pokeRight.isSettled, "Directional 3D poke springs must settle cleanly back to 0Hz")
+
+        let pokeTop = LivingOrbAnimator(initialProjection: .eyes)
+        pokeTop.applyPokeImpulse(normX: 0.0, normY: 0.8)
+        pokeTop.step(dt: 1.0 / 60.0)
+        XCTAssertLessThan(pokeTop.headPitch, -0.01, "Poking top edge (+Y) should pitch face downward (-headPitch) away from finger")
+
+        let pokeBottom = LivingOrbAnimator(initialProjection: .eyes)
+        pokeBottom.applyPokeImpulse(normX: 0.0, normY: -0.8)
+        pokeBottom.step(dt: 1.0 / 60.0)
+        XCTAssertGreaterThan(pokeBottom.headPitch, 0.01, "Poking bottom edge (-Y) should pitch face upward (+headPitch) away from finger")
+
+        // 7. Deterministic expression nod suppression: upper poke + explicit .joyful beat keeps downward recoil,
+        // and protected eyes-visible voice/explicit-presence states receive zero unsolicited head motion or blink.
+        let detAnim = LivingOrbAnimator(initialProjection: .eyes)
+        detAnim.applyPokeImpulse(normX: 0.0, normY: 0.8)
+        detAnim.playChoreography(
+            [LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 1.15, lookX: 0.0, lookY: 0.16)],
+            suppressExpressionImpulse: true
+        )
+        detAnim.step(dt: 1.0 / 60.0)
+        XCTAssertLessThan(detAnim.headPitch, -0.01, "Upper poke recoil must not be reversed by deterministic .joyful beat")
+
+        let guardedWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        guardedWs.skyOrbAnimator.setTargetProjection(.eyes)
+        for _ in 0..<60 { guardedWs.skyOrbAnimator.step(dt: 1.0 / 60.0) }
+        XCTAssertEqual(guardedWs.skyOrbAnimator.projB, .eyes)
+        guardedWs.isSpeakingReply = true
+        _ = guardedWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.8, y: 0.8))
+        guardedWs.stepSprings(dt: 1.0 / 60.0)
+        XCTAssertEqual(guardedWs.skyOrbAnimator.headYaw, 0.0, accuracy: 0.0001, "Protected voice state on eyes must not receive unsolicited head motion")
+        XCTAssertEqual(guardedWs.skyOrbAnimator.blink, 0.0, accuracy: 0.0001, "Protected voice state on eyes must not receive forced blink")
+
+        // Protected voice state also rejects triggerSkyOrbReaction without injecting expression impulses
+        XCTAssertFalse(guardedWs.triggerSkyOrbReaction(.turnSuccess))
+        guardedWs.stepSprings(dt: 1.0 / 60.0)
+        XCTAssertEqual(guardedWs.skyOrbAnimator.headPitch, 0.0, accuracy: 0.0001, "Protected state must not receive reaction expression impulse")
+
+        // Explicit set_presence reaction is protected from immediate poke interruption, terminates on TTL,
+        // never leaks protection to unrelated reactions, and clears cleanly on session switch.
+        let presenceWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        presenceWs.activeSessionId = "s-1"
+        presenceWs.applyAgentPresence(projection: nil, emote: nil, reaction: .turnSuccess, progress: nil, durationSeconds: 0.5)
+        XCTAssertTrue(presenceWs.hasActiveExplicitAgentPresence)
+        let emoteBeforePoke = presenceWs.skyOrbAnimator.emoteB
+        let emoteAfterPoke = presenceWs.pokeCompanionOrb(atNormalizedOffset: CGPoint(x: 0.7, y: 0.0))
+        XCTAssertEqual(emoteAfterPoke, emoteBeforePoke, "Explicit set_presence reaction must not be displaced by a direct poke")
+
+        // Enforcing requested 0.5s TTL stops the 2.3s celebrate playback on time
+        for _ in 0..<35 { presenceWs.stepSprings(dt: 1.0 / 60.0) }
+        XCTAssertFalse(presenceWs.hasActiveExplicitAgentPresence, "Explicit reaction protection must expire after requested TTL")
+        XCTAssertFalse(presenceWs.skyOrbAnimator.hasActiveChoreography, "Explicit reaction playback must terminate when its TTL expires")
+
+        // Ordinary reaction replacing an explicit reaction does not inherit explicit protection
+        presenceWs.applyAgentPresence(projection: nil, emote: nil, reaction: .userThanks, progress: nil, durationSeconds: 5.0)
+        XCTAssertTrue(presenceWs.hasActiveExplicitAgentPresence)
+        XCTAssertTrue(presenceWs.triggerSkyOrbReaction(.turnError))
+        XCTAssertFalse(presenceWs.hasActiveExplicitAgentPresence, "Replacing an explicit reaction with an ordinary reaction must not transfer protection")
+
+        // Switching sessions clears active explicit reaction & protection immediately
+        presenceWs.applyAgentPresence(projection: nil, emote: nil, reaction: .userThanks, progress: nil, durationSeconds: 5.0)
+        XCTAssertTrue(presenceWs.hasActiveExplicitAgentPresence)
+        presenceWs.activeSessionId = "s-2"
+        XCTAssertFalse(presenceWs.hasActiveExplicitAgentPresence, "Session switch must clear prior session's explicit reaction protection")
+        XCTAssertFalse(presenceWs.skyOrbAnimator.hasActiveChoreography, "Session switch must clear prior session's explicit reaction choreography")
+
+        // Synced speech cue increments choreographyGeneration so an expiring explicit reaction cannot terminate it
+        presenceWs.applyAgentPresence(projection: nil, emote: nil, reaction: .userThanks, progress: nil, durationSeconds: 0.5)
+        presenceWs.skyOrbAnimator.setSyncedSpeechCue(LivingOrbSpeechCue(key: "lunar", projection: .lunarEclipse, emote: .curious, label: "Lunar"))
+        for _ in 0..<35 { presenceWs.stepSprings(dt: 1.0 / 60.0) }
+        XCTAssertTrue(presenceWs.skyOrbAnimator.hasSyncedSpeechCue, "Expiring explicit reaction TTL must never terminate a newer synced speech cue")
+        presenceWs.skyOrbAnimator.clearSyncedSpeechCue()
+
+        // Rejected replacement during an active explicit showcase preserves the showcase's TTL and session-switch cleanup
+        let showcaseWs = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        showcaseWs.activeSessionId = "s-show-1"
+        showcaseWs.applyAgentPresence(projection: nil, emote: nil, reaction: .showcase, progress: nil, durationSeconds: 0.5)
+        XCTAssertTrue(showcaseWs.skyOrbAnimator.isShowcaseRunning)
+        XCTAssertTrue(showcaseWs.hasActiveExplicitAgentPresence)
+        // Rejected replacement reaction during active showcase must NOT clear showcase ownership/TTL
+        showcaseWs.applyAgentPresence(projection: nil, emote: nil, reaction: .taskWink, progress: nil, durationSeconds: 2.0)
+        XCTAssertTrue(showcaseWs.hasActiveExplicitAgentPresence, "Rejected replacement must preserve active showcase ownership")
+        for _ in 0..<35 { showcaseWs.stepSprings(dt: 1.0 / 60.0) }
+        XCTAssertFalse(showcaseWs.skyOrbAnimator.isShowcaseRunning, "Active showcase must still terminate when its original TTL expires")
+
+        // Also verify rejected replacement and no-op clearSyncedSpeechCue still preserve showcase ownership & cleanup
+        showcaseWs.applyAgentPresence(projection: nil, emote: nil, reaction: .showcase, progress: nil, durationSeconds: 5.0)
+        showcaseWs.applyAgentPresence(projection: nil, emote: nil, reaction: .taskWink, progress: nil, durationSeconds: 2.0)
+        showcaseWs.skyOrbAnimator.clearSyncedSpeechCue()
+        XCTAssertTrue(showcaseWs.hasActiveExplicitAgentPresence, "No-op clearSyncedSpeechCue must not invalidate active showcase ownership")
+        showcaseWs.activeSessionId = "s-show-2"
+        XCTAssertFalse(showcaseWs.skyOrbAnimator.isShowcaseRunning, "Session switch must still clear active explicit showcase after a no-op clearSyncedSpeechCue")
+        XCTAssertFalse(showcaseWs.hasActiveExplicitAgentPresence)
     }
 
     func testLivingOrbAgentPresenceParsingPriorityAndZeroHzExpiry() {

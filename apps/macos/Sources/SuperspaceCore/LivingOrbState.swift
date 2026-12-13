@@ -894,6 +894,9 @@ public final class LivingOrbAnimator {
     private var activeBeat: LivingOrbBeat? = nil
     private var activeBeatRemaining: Float = 0
     private var choreographyProtectedFromListening: Bool = false
+    /// Monotonic token incremented whenever a new choreography starts or clears so callers can bind
+    /// TTL/protection strictly to the originating reaction and never transfer it to unrelated beats.
+    public private(set) var choreographyGeneration: UInt64 = 0
     // Audio-locked speech-synced cue (held exactly as long as the spoken segment plays)
     private var syncedSpeechCue: LivingOrbSpeechCue? = nil
 
@@ -937,6 +940,7 @@ public final class LivingOrbAnimator {
     /// Locks the orb to an exact mode/emote in real-time synchronization with spoken audio.
     /// Held cleanly until the next spoken cue starts, `clearSyncedSpeechCue()` is called, or `.needsYou` preempts.
     public func setSyncedSpeechCue(_ cue: LivingOrbSpeechCue) {
+        choreographyGeneration &+= 1
         activeBeat = nil
         activeBeatRemaining = 0
         choreographyProtectedFromListening = false
@@ -948,6 +952,8 @@ public final class LivingOrbAnimator {
 
     /// Releases the active audio-synced speech cue so normal runtime telemetry resumes cleanly.
     public func clearSyncedSpeechCue() {
+        guard syncedSpeechCue != nil else { return }
+        choreographyGeneration &+= 1
         syncedSpeechCue = nil
     }
 
@@ -963,18 +969,24 @@ public final class LivingOrbAnimator {
     }
 
     /// Plays an ordered sequence of timed beats, automatically punctuating transitions with anticipation blinks.
-    public func playChoreography(_ beats: [LivingOrbBeat], protectFromListening: Bool = false) {
+    public func playChoreography(
+        _ beats: [LivingOrbBeat],
+        protectFromListening: Bool = false,
+        suppressExpressionImpulse: Bool = false
+    ) {
         guard !beats.isEmpty else { return }
+        choreographyGeneration &+= 1
         syncedSpeechCue = nil
         choreographyProtectedFromListening = protectFromListening
         beatQueue = Array(beats.dropFirst())
-        activateBeat(beats[0])
+        activateBeat(beats[0], applyExpressionImpulse: !suppressExpressionImpulse)
     }
 
     /// Cancels only interruptible local beats (pokes, local affect directives, turn reactions)
     /// while leaving protected voice showcases and synced speech cues intact.
     public func clearLocalChoreography() {
         guard hasInterruptibleLocalChoreography else { return }
+        choreographyGeneration &+= 1
         activeBeat = nil
         activeBeatRemaining = 0
         beatQueue.removeAll(keepingCapacity: true)
@@ -982,6 +994,7 @@ public final class LivingOrbAnimator {
 
     /// Cancels any active reaction choreography or synced speech cue (e.g. on `.needsYou` or user barge-in).
     public func clearChoreography() {
+        choreographyGeneration &+= 1
         activeBeat = nil
         activeBeatRemaining = 0
         choreographyProtectedFromListening = false
@@ -1078,6 +1091,18 @@ public final class LivingOrbAnimator {
         if blinkTimer <= 0.001 {
             blinkTimer = 0.19
         }
+    }
+
+    /// Applies a directional 3D physical poke impulse to the sphere's head/roll springs
+    /// (`normX`/`normY` in `[-1, 1]` relative to orb center, `+Y` up) so tapping any edge
+    /// nudges the liquid crystal cleanly away from the finger before rebounding to 0Hz settle.
+    public func applyPokeImpulse(normX: Float, normY: Float) {
+        let nx = max(-1.0, min(1.0, normX))
+        let ny = max(-1.0, min(1.0, normY))
+        yawVel = max(-4.5, min(4.5, yawVel - nx * 2.4))
+        pitchVel = max(-3.5, min(3.5, pitchVel - ny * 2.1))
+        rollVel = max(-3.5, min(3.5, rollVel + nx * 1.6))
+        triggerAnticipationBlink()
     }
 
     /// True when all choreography beats, SDF morphs, emote blends, head springs, and blink impulses
@@ -1210,11 +1235,27 @@ public final class LivingOrbAnimator {
         return (targetLookX, targetLookY)
     }
 
-    private func activateBeat(_ beat: LivingOrbBeat) {
+    private func activateBeat(_ beat: LivingOrbBeat, applyExpressionImpulse: Bool = true) {
         activeBeat = beat
         activeBeatRemaining = beat.duration
         applyProjectionTarget(beat.projection)
         setTargetEmote(beat.emote)
+        // Subtle physically weighted spring nod/tilt impulse on expression beats (always settles back to 0Hz)
+        if applyExpressionImpulse && beat.projection == .eyes {
+            switch beat.emote {
+            case .joyful, .amazed, .love:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 1.25))
+            case .happy, .wink:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 0.75))
+                rollVel = max(-3.5, min(3.5, rollVel + (beat.emote == .wink ? 0.95 : -0.55)))
+            case .skeptical, .confused:
+                rollVel = max(-3.5, min(3.5, rollVel + 1.05))
+            case .focused:
+                pitchVel = max(-3.5, min(3.5, pitchVel - 0.85))
+            default:
+                break
+            }
+        }
     }
 
     private func applyProjectionTarget(_ next: LivingOrbProjection) {

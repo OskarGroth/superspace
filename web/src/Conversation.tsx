@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
 import type { JSX } from '@solidjs/web';
 import type {
   BackendId,
@@ -284,14 +284,85 @@ export function Conversation(props: {
   });
 
   const presenceMap = fromStore(presenceStore);
-  const emptyHeroOrb = createMemo(() =>
-    resolveWebCompanionState({
-      isWaiting: (props.session.pendingCount ?? 0) > 0 || props.session.status === 'waiting',
-      isWorking: props.session.status === 'working',
-      isEmptyThread: true,
-      presence: presenceMap().bySession[props.session.id],
+  const POKE_BEATS: ReadonlyArray<{ projection: 'eyes' | 'raindrop'; emote: 'wink' | 'joyful' | 'amazed' | 'love' | 'curious' }> = [
+    { projection: 'eyes', emote: 'wink' },
+    { projection: 'eyes', emote: 'joyful' },
+    { projection: 'raindrop', emote: 'curious' },
+    { projection: 'eyes', emote: 'amazed' },
+    { projection: 'eyes', emote: 'love' },
+  ];
+  const [pokeState, setPokeState] = createSignal<{ sessionId: string; idx: number; seq: number } | null>(null);
+  let lastPokeIdx = -1;
+
+  const isSessionWaiting = () =>
+    (props.session.pendingCount ?? 0) > 0 ||
+    props.session.status === 'waiting' ||
+    (live()?.pending.length ?? 0) > 0;
+
+  const isSessionWorking = () =>
+    props.session.status === 'working' ||
+    phase() === 'working' ||
+    phase() === 'starting';
+
+  const isPokeBlocked = () => {
+    const activePresence = presenceMap().bySession[props.session.id];
+    const hasActivePresence = Boolean(activePresence && activePresence.expiresAt > Date.now());
+    return isSessionWaiting() || isSessionWorking() || hasActivePresence;
+  };
+
+  // Invalidate any active poke immediately when higher-priority state arrives (summary OR live stream)
+  // or the session changes so a blocked poke can never resurface after transient presence expires.
+  createEffect(
+    () => ({
+      sid: props.session.id,
+      blocked: isPokeBlocked(),
+      presenceSeq: presenceMap().bySession[props.session.id]?.seq ?? 0,
     }),
+    ({ sid, blocked }) => {
+      const cur = pokeState();
+      if (!cur) return;
+      if (blocked || cur.sessionId !== sid) {
+        setPokeState(null);
+      }
+    },
   );
+
+  createEffect(
+    () => pokeState()?.seq ?? 0,
+    (seq) => {
+      if (!seq) return;
+      const timer = setTimeout(() => {
+        setPokeState((cur) => (cur?.seq === seq ? null : cur));
+      }, 1500);
+      return () => clearTimeout(timer);
+    },
+  );
+
+  const onPokeEmptyHero = () => {
+    if (isPokeBlocked()) return;
+    let next = Math.floor(Math.random() * POKE_BEATS.length);
+    if (next === lastPokeIdx) next = (next + 1) % POKE_BEATS.length;
+    lastPokeIdx = next;
+    const sid = props.session.id;
+    setPokeState((cur) => ({ sessionId: sid, idx: next, seq: (cur?.seq ?? 0) + 1 }));
+  };
+
+  const emptyHeroOrb = createMemo(() => {
+    const activePresence = presenceMap().bySession[props.session.id];
+    const base = resolveWebCompanionState({
+      isWaiting: isSessionWaiting(),
+      isWorking: isSessionWorking(),
+      isEmptyThread: true,
+      presence: activePresence,
+    });
+    const poke = pokeState();
+    // Never override host waiting, active working, or explicit SSE presence; auto-scoped to active session
+    if (poke && poke.sessionId === props.session.id && !isPokeBlocked() && base.projection === 'eyes') {
+      const beat = POKE_BEATS[poke.idx];
+      if (beat) return { projection: beat.projection, emote: beat.emote };
+    }
+    return base;
+  });
 
   return (
     <div ref={(el) => (convEl = el)} class={['conversation', { embedded: !!props.embedded }]}>
@@ -533,12 +604,20 @@ export function Conversation(props: {
                 when={live()?.phase === 'working' ? live() : undefined}
                 fallback={
                   <div class="empty empty-companion-hero">
-                    <LivingOrb
-                      projection={emptyHeroOrb().projection}
-                      emote={emptyHeroOrb().emote}
-                      progress={emptyHeroOrb().progress}
-                      size={88}
-                    />
+                    <button
+                      type="button"
+                      class="empty-companion-btn"
+                      aria-label="Living Glass Companion"
+                      title="Tap Companion"
+                      onClick={onPokeEmptyHero}
+                    >
+                      <LivingOrb
+                        projection={emptyHeroOrb().projection}
+                        emote={emptyHeroOrb().emote}
+                        progress={emptyHeroOrb().progress}
+                        size={88}
+                      />
+                    </button>
                     <span class="empty-companion-label">No messages yet</span>
                   </div>
                 }

@@ -728,9 +728,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .tapCompanionOrb:
-            _ = state.pokeCompanionOrb()
-            hostDelegate?.performCompanionHaptic()
-            state.markDirty()
+            handleTapCompanionOrb(atNormalizedOffset: nil)
 
         case .voiceModeToggleCaptions:
             state.voiceModeShowCaptions.toggle()
@@ -1326,5 +1324,13 @@ public final class WorkspaceController {
                 state.markDirty()
             }
         }
+    }
+
+    /// Dispatches a companion orb tap with an optional pointer-originated normalized offset (`[-1, 1]`, `+Y` up).
+    /// Accessibility / keyboard activation passes `nil` so it never inherits an unrelated pointer position.
+    public func handleTapCompanionOrb(atNormalizedOffset offset: CGPoint? = nil) {
+        _ = state.pokeCompanionOrb(atNormalizedOffset: offset)
+        hostDelegate?.performCompanionHaptic()
+        state.markDirty()
     }
 }

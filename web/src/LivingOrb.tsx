@@ -258,6 +258,40 @@ function drawLivingOrbFrame(
     ctx.beginPath();
     ctx.arc(cx + ox, cy + oy, coreR, 0, Math.PI * 2);
     ctx.fill();
+  } else if (proj === 'raindrop') {
+    const drawRipple = (phase: number, ox: number, oy: number) => {
+      const ph = (((t * 0.42 + phase) % 1) + 1) % 1;
+      const life = Math.sin(ph * Math.PI);
+      const rr = r * (0.12 + 0.70 * Math.pow(ph, 0.82));
+      const rx = cx + ox * r;
+      const ry = cy + oy * r;
+      const grad = ctx.createRadialGradient(
+        rx,
+        ry,
+        Math.max(0.5, rr - r * 0.14),
+        rx,
+        ry,
+        rr + r * 0.14,
+      );
+      if (light) {
+        grad.addColorStop(0, 'rgba(46, 190, 248, 0)');
+        grad.addColorStop(0.5, `rgba(74, 134, 248, ${(0.84 * life).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(182, 114, 244, 0)');
+      } else {
+        grad.addColorStop(0, 'rgba(54, 221, 255, 0)');
+        grad.addColorStop(0.5, `rgba(210, 244, 255, ${(0.90 * life).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(93, 124, 255, 0)');
+      }
+      ctx.save();
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = Math.max(1.5, r * (0.09 + 0.05 * ph));
+      ctx.beginPath();
+      ctx.arc(rx, ry, rr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawRipple(0.28, -0.14, 0.10);
+    drawRipple(0.78, 0.14, -0.10);
   } else {
     const amp = proj === 'calm' ? r * 0.05 : r * (proj === 'listening' ? 0.24 : 0.17);
     const freq = proj === 'helix' ? 4.2 : proj === 'listening' ? 3.2 : 2.1;

@@ -177,6 +177,31 @@
   gap: 14px;
 }
 
+.empty-companion-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  padding: 4px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.empty-companion-btn:active {
+  transform: scale(0.92);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .empty-companion-btn {
+    transition: none;
+  }
+  .empty-companion-btn:active {
+    transform: none;
+  }
+}
+
 .empty-companion-label {
   font-size: 0.9rem;
   opacity: 0.78;

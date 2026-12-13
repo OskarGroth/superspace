@@ -389,8 +389,8 @@ uniform float uEmoteMorph;
 uniform vec2 uBlinkLR;   // Independent staggered left/right blink [0..1]
 uniform vec3 uHeadRot;   // Real 3D head pose: (yaw, pitch, roll) in radians
 uniform vec2 uEyeGaze;   // Independent iris gaze offset (eyes lead, 3D head follows!)
-uniform vec2 uEyeSquash; // Area-preserving Pixar squash-and-stretch (scaleX, scaleY)
-uniform float uDizzy;    // Playful Starboy shake-to-dizzy swirl [0..1]
+uniform vec2 uEyeSquash; // Area-preserving companion squash-and-stretch (scaleX, scaleY)
+uniform float uDizzy;    // Playful companion shake-to-dizzy swirl [0..1]
 uniform float uTime;
 uniform float uDay;
 uniform float uRefract;
@@ -493,7 +493,7 @@ vec3 glassVessel(vec2 p, vec2 n, float r, float z, float fr, float depth, float 
 // shading a single photon — so the glowing light physically bends, curls,
 // condenses into 3D ferrofluid, uncoils into 3D orbits, or opens into caustics!
 // ============================================================================
-// Exact rounded circular-arc SDF (used for crisp Pixar/Grok-Bot smiling crescents & winks — zero stray streaks!)
+// Exact rounded circular-arc SDF (used for crisp companion smiling crescents & winks — zero stray streaks!)
 float sdArc(vec2 p, float rad, float aperture, float thickness) {
   p.x = abs(p.x);
   vec2 sc = vec2(sin(aperture), cos(aperture));
@@ -558,7 +558,7 @@ float sdSpiral(vec2 p, float side) {
   return min(dCoil, rr - 0.022);
 }
 
-// Articulated Grok Bot × Apple Liquid Glass Eye Rig per eye (`side`: -1 = left, +1 = right)
+// Articulated Superspace Companion × Apple Liquid Glass Eye Rig per eye (`side`: -1 = left, +1 = right)
 struct EyeRig {
   vec2  rad;      // Luminous capsule half-size (rx, ry)
   vec2  offset;   // Per-eye asymmetric vertical/horizontal offset
@@ -576,7 +576,7 @@ struct EyeRig {
 
 EyeRig getEyeRig(float side, int emote) {
   EyeRig E;
-  // Sleek Grok Bot vertical luminous pill silhouette
+  // Sleek Superspace Companion vertical luminous pill silhouette
   E.rad = vec2(0.126, 0.208);
   E.offset = vec2(0.0, 0.0);
   E.upLid = 0.24;
@@ -612,7 +612,7 @@ EyeRig getEyeRig(float side, int emote) {
       E.loCurve = 0.16;
     }
   } else if (emote == 3) {
-    // Skeptical: Classic Grok Bot asymmetry — tall open left eye, smooth flat-lidded right eye
+    // Skeptical: expressive companion asymmetry — tall open left eye, smooth flat-lidded right eye
     if (side < 0.0) {
       E.rad = vec2(0.128, 0.220);
       E.offset = vec2(0.0, 0.028);
@@ -663,7 +663,7 @@ EyeRig getEyeRig(float side, int emote) {
     E.loLid = -0.25;
     E.spiralShape = 1.0;
   } else if (emote == 9) {
-    // Confused: Playful Pixar big-eye / tiny-squint asymmetry
+    // Confused: expressive big-eye / tiny-squint asymmetry
     if (side < 0.0) {
       E.rad = vec2(0.152, 0.218);
       E.offset = vec2(0.0, 0.032);
@@ -709,7 +709,7 @@ EyeRig evalEyeRig(float side) {
   return mixEyeRig(A, B, sat(uEmoteMorph));
 }
 
-// Signed distance for one pure luminous Grok Bot / Liquid Glass sculpted eye
+// Signed distance for one pure luminous Superspace Companion / Liquid Glass sculpted eye
 float sdArticulatedEye(vec2 q, float side, EyeRig E, float blink) {
   vec2 p = vec2((q.x - E.offset.x) / max(0.5, uEyeSquash.x), (q.y - E.offset.y) / max(0.5, uEyeSquash.y));
 
@@ -741,7 +741,7 @@ float sdArticulatedEye(vec2 q, float side, EyeRig E, float blink) {
   float dChevron = sdSegment(cp, vec2(0.0, 0.072), vec2(0.142, -0.056)) - 0.028;
   if (E.chevronShape > 0.98) return dChevron;
 
-  // Sleek vertical rounded pill capsule (Grok Bot silhouette)
+  // Sleek vertical rounded pill capsule (Superspace Companion silhouette)
   float cornerR = min(E.rad.x, E.rad.y) * 0.92;
   float dBase = sdCapsuleBox(p, E.rad, cornerR);
 
@@ -770,17 +770,17 @@ float emoteWeight(int target) {
        + (uEmoteB == target ? sat(uEmoteMorph) : 0.0);
 }
 
-// 3D Rodrigues / Euler inverse head-rotation onto the curved inner glass sphere (Grok Bot "Eyes on a Sphere"!)
+// 3D Rodrigues / Euler inverse head-rotation onto the curved inner glass sphere ("Eyes on a Sphere")
 vec2 sphereFaceCoords(vec2 p, float z, vec3 headRot, out float facing) {
   // Lift 2D pixel onto the curved 3D inner surface of the liquid-glass sphere
   vec3 S = vec3(p.x, p.y, max(0.05, z));
 
-  // Inverse yaw (around Y) -> inverse pitch (around X) -> inverse roll (around Z)
+  // Inverse yaw (around Y) -> inverse pitch (around X, +pitch tilts UP) -> inverse roll (around Z)
   float cy = cos(-headRot.x), sy = sin(-headRot.x);
   vec3 s1 = vec3(cy*S.x + sy*S.z, S.y, -sy*S.x + cy*S.z);
 
   float cp = cos(-headRot.y), sp = sin(-headRot.y);
-  vec3 s2 = vec3(s1.x, cp*s1.y - sp*s1.z, sp*s1.y + cp*s1.z);
+  vec3 s2 = vec3(s1.x, cp*s1.y + sp*s1.z, -sp*s1.y + cp*s1.z);
 
   float cr = cos(-headRot.z), sr = sin(-headRot.z);
   vec3 s3 = vec3(cr*s2.x - sr*s2.y, sr*s2.x + cr*s2.y, s2.z);
@@ -1165,11 +1165,11 @@ Field evalField(int proj, vec2 p, vec2 n, float r, float z, float small, vec2 sp
     return F;
   }
 
-  // --- 7: EYES (Grok Bot × Apple Liquid Glass Pure Luminous Sculpted 3D Eyes) ---
+  // --- 7: EYES (Superspace Companion × Apple Liquid Glass Pure Luminous Sculpted 3D Eyes) ---
   {
     vec2 fUV = sphUV;
 
-    // Iconic Grok Bot spacing on the curved 3D inner glass sphere
+    // Balanced Superspace Companion spacing on the curved 3D inner glass sphere
     float sep = 0.320;
     vec2 leftP  = fUV - vec2(-sep, 0.015);
     vec2 rightP = fUV - vec2( sep, 0.015);
@@ -1635,7 +1635,7 @@ void main() {
   let emoteA = targetEmote, emoteB = targetEmote;
   let emoteMorph = 1.0, emoteMorphVel = 0.0;
 
-  // True 3D spring head pose (yaw, pitch, roll) + Pixar squash-and-stretch + staggered anticipation blinks!
+  // True 3D spring head pose (yaw, pitch, roll) + squash-and-stretch + staggered anticipation blinks!
   const yawParam = params.get("yaw");
   const headPose = {
     yaw:   yawParam !== null ? Number(yawParam) : EMOTES[targetEmote].yaw,
@@ -1645,7 +1645,7 @@ void main() {
   };
   let squashVal = 1.0, squashVel = 0.0; // >1 = tall stretch, <1 = wide squash (area-preserving!)
 
-  // Independent iris gaze spring (snappier than headPose -> authentic Disney "eyes dart first, head follows"!)
+  // Independent iris gaze spring (snappier than headPose -> "eyes dart first, head follows")
   const eyeGaze = { x: headPose.yaw * 0.9, y: headPose.pitch * 0.9, vx: 0, vy: 0 };
   let dizzyVal = 0.0, lastPtrX = 0, shakeEnergy = 0.0;
 
@@ -1723,7 +1723,7 @@ void main() {
     targetEmote = nextEmote;
     emoteMorph = 0.0;
     emoteMorphVel = 1.05;
-    // Grok-Bot / Pixar anticipation blink + elastic squash-and-stretch pop on emote shift!
+    // Superspace Companion anticipation blink + elastic squash-and-stretch pop on emote shift
     triggerBlink(true);
     squashVel += (nextEmote === 5 ? 3.2 : -2.6);
     heroScaleVel += 0.44;
@@ -1743,7 +1743,7 @@ void main() {
     const r = heroEl.getBoundingClientRect();
     const nx = ((e.clientX - r.left)/r.width)*2 - 1;
     const ny = -(((e.clientY - r.top)/r.height)*2 - 1);
-    // Starboy shake-to-dizzy: rapid horizontal wiggle makes his irises swirl playfully!
+    // Companion shake-to-dizzy: rapid horizontal wiggle makes his eyes swirl playfully
     const dx = Math.abs(nx - lastPtrX);
     lastPtrX = nx;
     if (dx > 0.16) shakeEnergy = Math.min(2.2, shakeEnergy + dx * 0.85);
@@ -1754,8 +1754,15 @@ void main() {
     pointerHovering = false;
     tilt.tx = 0; tilt.ty = 0;
   });
-  heroEl.addEventListener("pointerdown", () => {
-    heroScaleVel += 0.55;
+  heroEl.addEventListener("pointerdown", e => {
+    const r = heroEl.getBoundingClientRect();
+    const nx = Math.max(-1, Math.min(1, ((e.clientX - r.left)/r.width)*2 - 1));
+    const ny = Math.max(-1, Math.min(1, -(((e.clientY - r.top)/r.height)*2 - 1)));
+    // Directional 3D liquid-glass poke recoil applied directly to head springs (works for both mouse and touch taps)
+    headPose.vy -= nx * 3.0;
+    headPose.vp -= ny * 2.4;
+    headPose.vr += nx * 1.8;
+    heroScaleVel -= 0.42;
     if (targetProj === 7) {
       triggerBlink(false);
       squashVel -= 3.2;
@@ -2048,11 +2055,11 @@ void main() {
         morphPos += morphVel * sh;
       }
 
-      // Emote SDF morph spring (snappy Pixar expression shift!)
+      // Emote SDF morph spring (snappy companion expression shift)
       emoteMorphVel += (95*(1.0 - emoteMorph) - 12.6*emoteMorphVel) * sh;
       emoteMorph += emoteMorphVel * sh;
 
-      // Area-preserving Pixar squash-and-stretch spring around 1.0
+      // Area-preserving squash-and-stretch spring around 1.0
       squashVel += (220*(1.0 - squashVal) - 14.5*squashVel) * sh;
       squashVal += squashVel * sh;
 
@@ -2072,7 +2079,7 @@ void main() {
       const tgtPitch = pointerHovering ? tilt.y * 0.36 : (basePitch + (isEyes ? 0.03 : 0.015)*Math.cos(simTime*0.52));
       const tgtRoll  = baseRoll - tgtYaw * (isEyes ? 0.26 : 0.14) + (isEyes ? 0.03 : 0.01)*Math.sin(simTime*0.72);
 
-      // Disney Lead-and-Follow! Irises dart fast (k=210) while the 3D sphere head catches up smoothly (k=72)!
+      // Lead-and-Follow: irises dart fast (k=210) while the 3D sphere head catches up smoothly (k=72)
       const gazeTgtX = Math.max(-0.65, Math.min(0.65, tgtYaw * 1.15));
       const gazeTgtY = Math.max(-0.55, Math.min(0.55, tgtPitch * 1.15));
       eyeGaze.vx += (210*(gazeTgtX - eyeGaze.x) - 18.0*eyeGaze.vx) * sh;
@@ -2120,7 +2127,7 @@ void main() {
       if (blinkElapsed >= blinkDuration + 0.016) {
         blinkElapsed = -1.0;
         blinkL = 0.0; blinkR = 0.0;
-        squashVel += 1.45; // Subtle joyful Pixar eye-open bounce!
+        squashVel += 1.45; // Subtle joyful eye-open bounce
       }
     } else {
       blinkL = 0.0; blinkR = 0.0;
@@ -2131,7 +2138,7 @@ void main() {
       }
     }
 
-    // Decay Starboy shake-to-dizzy smoothly
+    // Decay shake-to-dizzy smoothly
     shakeEnergy *= Math.exp(-dt * 2.4);
     const dizzyTgt = shakeEnergy > 0.75 ? Math.min(1, (shakeEnergy - 0.75) * 0.9) : 0;
     dizzyVal += (dizzyTgt - dizzyVal) * (1 - Math.exp(-dt * 4.5));

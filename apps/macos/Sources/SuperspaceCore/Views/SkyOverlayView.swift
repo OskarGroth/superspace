@@ -841,6 +841,7 @@ public enum SkyOverlayView {
             let ownsOrb = !state.voiceModeActive && voiceT < 0.25
             if ownsOrb {
                 state.lastSkyOrbCenterPt = CGPoint(x: orbRect.midX, y: orbRect.midY)
+                state.lastSkyOrbSizePt = orbSize
             }
 
             if voiceHandoffAlpha > 0.001 {

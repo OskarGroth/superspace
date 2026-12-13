@@ -1281,7 +1281,7 @@ inline float2 livingSphereFaceCoords(float2 p, float z, float3 headRot, thread f
     float3 s1 = float3(cy * S.x + sy * S.z, S.y, -sy * S.x + cy * S.z);
 
     float cp = cos(-headRot.y), sp = sin(-headRot.y);
-    float3 s2 = float3(s1.x, cp * s1.y - sp * s1.z, sp * s1.y + cp * s1.z);
+    float3 s2 = float3(s1.x, cp * s1.y + sp * s1.z, -sp * s1.y + cp * s1.z);
 
     float cr = cos(-headRot.z), sr = sin(-headRot.z);
     float3 s3 = float3(cr * s2.x - sr * s2.y, sr * s2.x + cr * s2.y, s2.z);
