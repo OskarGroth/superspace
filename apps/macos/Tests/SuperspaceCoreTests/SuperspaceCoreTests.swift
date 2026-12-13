@@ -3128,6 +3128,8 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(hostSb.contains("dev.superspace.swiftui.123.1"))
         XCTAssertTrue(hostSb.contains("(subpath \"/tmp/ss-test/tmp\")"))
         XCTAssertTrue(hostSb.contains("(subpath \"/private/tmp/ss-test/tmp\")"))
+        XCTAssertTrue(hostSb.contains("(literal \"/Applications/Superspace.app/Contents/Helpers\")"))
+        XCTAssertFalse(hostSb.contains("(subpath \"/Applications/Superspace.app/Contents/Helpers\")"))
 
         let compSb = SwiftUISourceExtractor.buildCompilerSeatbeltProfile(scratchDir: "/var/folders/test/T/ss-comp")
         XCTAssertTrue(compSb.contains("(deny default)"))

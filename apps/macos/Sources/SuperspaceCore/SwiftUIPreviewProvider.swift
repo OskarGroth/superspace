@@ -556,7 +556,9 @@ public enum SwiftUISourceExtractor {
         }
 
         // Standalone agent artifact compilation (auto-detect `#Preview`, `PreviewProvider`, `: View`, or inline View body)
-        if let macro = extractMacroPreviewBody(from: userSource, previewIndex: previewIndex) {
+        // Strip `@main` if an agent included an App entry point so `-emit-library` compiles cleanly.
+        let cleanedSource = userSource.replacingOccurrences(of: #"(?m)^(\s*)@main\b"#, with: "$1", options: .regularExpression)
+        if let macro = extractMacroPreviewBody(from: cleanedSource, previewIndex: previewIndex) {
             let code = """
             \(header)\(macro.strippedSource)
 
@@ -575,9 +577,9 @@ public enum SwiftUISourceExtractor {
             return .success(WrappedSource(source: code, userCodeLineOffset: headerLineCount, detectedPlatform: platform))
         }
 
-        if let provider = previewProviderNames(in: userSource).first {
+        if let provider = previewProviderNames(in: cleanedSource).first {
             let code = """
-            \(header)\(userSource)
+            \(header)\(cleanedSource)
 
             @_cdecl("superspace_make_view")
             public func superspace_make_view() -> UnsafeMutableRawPointer {
@@ -588,9 +590,9 @@ public enum SwiftUISourceExtractor {
             return .success(WrappedSource(source: code, userCodeLineOffset: headerLineCount, detectedPlatform: platform))
         }
 
-        if let viewName = primaryViewStructName(in: userSource) {
+        if let viewName = primaryViewStructName(in: cleanedSource) {
             let code = """
-            \(header)\(userSource)
+            \(header)\(cleanedSource)
 
             @_cdecl("superspace_make_view")
             public func superspace_make_view() -> UnsafeMutableRawPointer {
@@ -604,7 +606,7 @@ public enum SwiftUISourceExtractor {
         let code = """
         \(header)private struct _SuperspaceInlineView: View {
             var body: some View {
-        \(userSource)
+        \(cleanedSource)
             }
         }
 
@@ -741,6 +743,13 @@ public enum SwiftUISourceExtractor {
         let binLiterals = bins
             .map { "    (literal \"\(escapeSBPLPath($0))\")" }
             .joined(separator: "\n")
+        // Allow literal directory read of the helper binary's parent dir (NOT subpath!) so
+        // `CFBundleGetMainBundle()` succeeds and SwiftUI `LocalizedStringKey` literals (`Text("...")`,
+        // `Button("...")`, `Toggle("...")`) resolve cleanly without exposing sibling files.
+        let binParentDir = URL(fileURLWithPath: hostBinaryPath).deletingLastPathComponent().path
+        let binParentLiterals = seatbeltPathVariants(binParentDir)
+            .map { "    (literal \"\(escapeSBPLPath($0))\")" }
+            .joined(separator: "\n")
         let svc = escapeSBPLPath(machServiceName)
         return """
         (version 1)
@@ -774,6 +783,7 @@ public enum SwiftUISourceExtractor {
             (literal "/dev/zero")
         \(sDirSubpaths)
         \(binLiterals)
+        \(binParentLiterals)
         )
         (allow file-write*
         \(sDirTmpSubpaths)

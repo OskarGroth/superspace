@@ -434,6 +434,19 @@ export interface SimulatorActionResult {
   screenshotBase64?: string;
 }
 
+/** Resolves Xcode 27 `DeviceHub.app` (or classic `Simulator.app`) open arguments. */
+function simulatorOpenArgs(udid: string): string[] {
+  const deviceHub = '/Applications/Xcode.app/Contents/Applications/DeviceHub.app';
+  if (existsSync(deviceHub)) {
+    return [deviceHub, '--args', '-CurrentDeviceUDID', udid];
+  }
+  const classicSim = '/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app';
+  if (existsSync(classicSim)) {
+    return [classicSim, '--args', '-CurrentDeviceUDID', udid];
+  }
+  return ['-a', 'Simulator', '--args', '-CurrentDeviceUDID', udid];
+}
+
 /** Explicit human-only Apple Simulator actions (`boot`, `open`, `appearance`, `screenshot`). */
 export async function performSimulatorAction(opts: {
   udid: string;
@@ -454,11 +467,11 @@ export async function performSimulatorAction(opts: {
           throw new Error(msg.trim() || 'Could not boot Simulator.');
         }
       }
-      await execFileAsync('open', ['-a', 'Simulator', '--args', '-CurrentDeviceUDID', opts.udid], { timeout: 10_000 });
+      await execFileAsync('open', simulatorOpenArgs(opts.udid), { timeout: 10_000 });
       return { ok: true, udid: opts.udid, action: 'boot' };
     }
     case 'open': {
-      await execFileAsync('open', ['-a', 'Simulator', '--args', '-CurrentDeviceUDID', opts.udid], { timeout: 10_000 });
+      await execFileAsync('open', simulatorOpenArgs(opts.udid), { timeout: 10_000 });
       return { ok: true, udid: opts.udid, action: 'open' };
     }
     case 'appearance': {

@@ -1033,7 +1033,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             let simWindows = (content?.windows ?? []).filter { w in
                 let bundle = w.owningApplication?.bundleIdentifier ?? ""
                 let isSimHost = (bundle == "com.apple.iphonesimulator" || bundle == "com.apple.dt.Devices")
-                return isSimHost && w.frame.width >= 120 && w.frame.height >= 160
+                return isSimHost && w.windowLayer == 0 && w.frame.width >= 120 && w.frame.height >= 160
             }
 
             // 1. Prefer exact device name + runtime version match (disambiguates identical device names across runtimes).
@@ -1641,7 +1641,14 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             environment: env,
             timeoutSeconds: 5.0
         )
-        let swiftc = SwiftUISourceExtractor.canonicalSeatbeltPath(swRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+        // CRITICAL: Never dereference `swiftc` itself (`swiftc` is a symlink to `swift-frontend`,
+        // a multicall binary that inspects `argv[0]` to select compiler mode!). Canonicalize ONLY
+        // its parent directory so Seatbelt sees real `/private/...` paths while `argv[0]` stays `swiftc`.
+        let rawSwiftc = swRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSwiftcURL = URL(fileURLWithPath: rawSwiftc)
+        let swiftcDir = SwiftUISourceExtractor.canonicalSeatbeltPath(rawSwiftcURL.deletingLastPathComponent().path)
+        let swiftc = URL(fileURLWithPath: swiftcDir, isDirectory: true)
+            .appendingPathComponent(rawSwiftcURL.lastPathComponent).path
         let sdk = SwiftUISourceExtractor.canonicalSeatbeltPath(sdkRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
         let devRaw = devRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let dev = devRaw.isEmpty ? "/Applications/Xcode.app/Contents/Developer" : SwiftUISourceExtractor.canonicalSeatbeltPath(devRaw)
