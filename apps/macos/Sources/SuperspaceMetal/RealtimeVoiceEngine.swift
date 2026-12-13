@@ -1318,13 +1318,17 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                                 _hasUnconfirmedEchoCandidate = true
                                 return .none
                             }
-                            let candWords = VoiceBargeInFilter.words(in: combined, minLength: 3)
-                            let overdriveEcho: Bool = {
-                                guard candWords.count >= 3, !_ttsRecentWords.isEmpty else { return false }
-                                let hits = candWords.filter { _ttsRecentWords.contains($0) }.count
-                                return Double(hits) / Double(candWords.count) >= 0.80
-                            }()
-                            if overdriveEcho {
+                            // AEC is not perfect: residual speaker leakage still reaches ASR, and early 1-2 word
+                            // partials ("Sure we") used to bypass any vocabulary check and self-interrupt Ari.
+                            // Run the same echo filter as the non-AEC path (external-speaker thresholds).
+                            let echoDecision = _ttsRecentWords.isEmpty
+                                ? VoiceBargeInDecision.allowBargeIn
+                                : VoiceBargeInFilter.evaluate(
+                                    candidateText: combined,
+                                    ttsSpokenWords: _ttsRecentWords,
+                                    usingBuiltInSpeaker: false
+                                )
+                            if echoDecision != .allowBargeIn {
                                 _consumedCommittedCount = _rawCommitted.count
                                 _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
                                 _hasUnconfirmedEchoCandidate = false
