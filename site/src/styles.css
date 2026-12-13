@@ -726,7 +726,11 @@ html[data-theme='light'] .seg-btn.active {
   gap: 20px;
 }
 
-.footer-links a:hover {
+.footer a {
+  transition: color 0.16s ease;
+}
+
+.footer a:hover {
   color: var(--text);
 }
 
