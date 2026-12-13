@@ -380,24 +380,59 @@ public enum VoiceModeView {
             return
         }
 
-        // Priority 2: Active spoken brief or latest assistant reply
-        let captionRaw: String?
-        if state.isSpeakingReply, let spoken = state.voiceModeLastSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines), !spoken.isEmpty {
-            captionRaw = spoken
-        } else if let latestAssistant = latestAssistantCaption(in: state.entries) {
-            captionRaw = latestAssistant
-        } else if let spoken = state.voiceModeLastSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines), !spoken.isEmpty {
-            captionRaw = spoken
+        // Priority 2: Active spoken brief, pending voice prompt, or latest current-turn caption
+        // (NEVER fall back past a newer user turn to display an old assistant reply while thinking!)
+        enum CaptionKind {
+            case spoken(String)
+            case assistant(String)
+            case userPrompt(String)
+        }
+        let resolvedCaption: CaptionKind?
+        if state.isSpeakingReply,
+           let spoken = state.voiceModeLastSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !spoken.isEmpty {
+            resolvedCaption = .spoken(spoken)
+        } else if let pendingPrompt = state.voiceModePendingPromptCaption?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !pendingPrompt.isEmpty {
+            resolvedCaption = .userPrompt(pendingPrompt)
+        } else if let turnCaption = latestTurnCaption(in: state.entries) {
+            switch turnCaption {
+            case .assistant(let text):
+                resolvedCaption = .assistant(text)
+            case .userPrompt(let text):
+                resolvedCaption = .userPrompt(text)
+            }
+        } else if let spoken = state.voiceModeLastSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !spoken.isEmpty {
+            resolvedCaption = .spoken(spoken)
         } else {
-            captionRaw = nil
+            resolvedCaption = nil
         }
 
-        guard let text = captionRaw, !text.isEmpty else { return }
+        guard let resolved = resolvedCaption else { return }
+        let text: String
+        let baseOpacity: Float
+        let col: SIMD4<Float>
+        switch resolved {
+        case .spoken(let s):
+            text = s
+            baseOpacity = state.isSpeakingReply ? 0.90 : 0.66
+            col = state.isSpeakingReply ? pal.textPrimary : pal.textSecondary
+        case .assistant(let s):
+            text = s
+            let isFresh = state.isSpeakingReply || state.livePhase == "working"
+            baseOpacity = isFresh ? 0.90 : 0.66
+            col = isFresh ? pal.textPrimary : pal.textSecondary
+        case .userPrompt(let s):
+            // Calmly echo back what the user just asked while Ari thinks — never confusingly showing an old reply
+            text = "“\(s)”"
+            baseOpacity = 0.64
+            col = pal.textMuted
+        }
+
+        guard !text.isEmpty else { return }
         let lines = wrapCaptionLines(text, maxWidth: maxWidth, role: .regular, sizePt: sizePt, atlas: atlas)
         let visible = Array(lines.suffix(maxLines))
-        let isFresh = state.isSpeakingReply || state.livePhase == "working"
-        let baseOpacity: Float = isFresh ? 0.90 : 0.66
-        let col = isFresh ? pal.textPrimary : pal.textSecondary
         for (idx, line) in visible.enumerated() {
             let lw = Float(atlas.measureWidth(text: line, role: .regular, sizePt: sizePt))
             let fade: Float = (lines.count > maxLines && idx == 0) ? 0.52 : 1.0
@@ -620,11 +655,25 @@ public enum VoiceModeView {
         return collapsed
     }
 
-    private static func latestAssistantCaption(in entries: [ChatEntry]) -> String? {
-        for entry in entries.reversed() where entry.kind == "assistant" {
-            let cleaned = sanitizeCaptionText(entry.text)
-            if !cleaned.isEmpty {
-                return cleaned
+    public enum TurnCaption: Equatable, Sendable {
+        case assistant(String)
+        case userPrompt(String)
+    }
+
+    /// Walks entries from newest to oldest, stopping at the first non-empty assistant OR user entry
+    /// so an older assistant reply is NEVER displayed after the user has spoken a new prompt.
+    public static func latestTurnCaption(in entries: [ChatEntry]) -> TurnCaption? {
+        for entry in entries.reversed() {
+            if entry.kind == "assistant" {
+                let cleaned = sanitizeCaptionText(entry.text)
+                if !cleaned.isEmpty {
+                    return .assistant(cleaned)
+                }
+            } else if entry.kind == "user" {
+                let cleaned = sanitizeCaptionText(entry.text)
+                if !cleaned.isEmpty {
+                    return .userPrompt(cleaned)
+                }
             }
         }
         return nil

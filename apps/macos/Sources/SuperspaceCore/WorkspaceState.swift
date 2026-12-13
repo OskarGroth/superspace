@@ -1459,6 +1459,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var voiceModeMuted: Bool = false
     public var voiceModeShowCaptions: Bool = true
     public var voiceModeLastSpokenText: String? = nil
+    /// Displays the user's just-committed spoken prompt while awaiting interrupt settlement before the user turn entry lands.
+    public var voiceModePendingPromptCaption: String? = nil
     public var voiceModeSpring: Spring1D = Spring1D(position: 0, target: 0, stiffness: 280, damping: 28)
     public var onVoicePreferencesChanged: (() -> Void)?
     public var onSpeakEntry: ((String, String) -> Void)?

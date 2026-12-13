@@ -4745,5 +4745,18 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.skyOrbAnimator.activeBeatLabel, "Emote · Wink")
         XCTAssertEqual(state.skyOrbAnimator.emoteB, .wink)
         state.skyOrbAnimator.clearSyncedSpeechCue()
+
+        // 9. VoiceModeView.latestTurnCaption must NEVER fall back past a newer user turn to an older assistant reply
+        let thinkingEntries = [
+            ChatEntry(id: "u1", kind: "user", text: "Old question", toolName: nil, isError: false),
+            ChatEntry(id: "a1", kind: "assistant", text: "Old assistant answer that must not reappear", toolName: nil, isError: false),
+            ChatEntry(id: "u2", kind: "user", text: "Show me all your emotes", toolName: nil, isError: false),
+            ChatEntry(id: "t1", kind: "tool", text: "set_presence", toolName: "set_presence", isError: false)
+        ]
+        XCTAssertEqual(VoiceModeView.latestTurnCaption(in: thinkingEntries), .userPrompt("Show me all your emotes"))
+        let repliedEntries = thinkingEntries + [
+            ChatEntry(id: "a2", kind: "assistant", text: "Here are all my modes and emotes!", toolName: nil, isError: false)
+        ]
+        XCTAssertEqual(VoiceModeView.latestTurnCaption(in: repliedEntries), .assistant("Here are all my modes and emotes!"))
     }
 }

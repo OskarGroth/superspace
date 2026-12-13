@@ -1022,6 +1022,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         state.voiceLiveFinalText = ""
         state.voiceLiveVolatileText = ""
+        state.voiceModeLastSpokenText = nil
+        state.voiceModePendingPromptCaption = nil
         state.voiceModeMuted = false
         voiceModeInterruptSessionId = nil
         voiceModeInterruptPendingSettlementSessionId = nil
@@ -1062,6 +1064,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         voiceModeInterruptPendingSettlementSessionId = nil
         voiceModeInterruptCompletions.removeAll(keepingCapacity: true)
         voiceModePendingSend = nil
+        state.voiceModePendingPromptCaption = nil
         voiceModeUtteranceSessionId = nil
         legacyVoiceCaptureSessionId = nil
         voiceModeTurnInterrupted = false
@@ -1297,6 +1300,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         // Re-check approval safety before flushing a queued voice send!
         guard state.pendingRequests.isEmpty && state.livePendingCount == 0 else {
             voiceModePendingSend = nil
+            state.voiceModePendingPromptCaption = nil
             voiceModePendingSendWorkItem?.cancel()
             voiceModePendingSendWorkItem = nil
             state.composerStatusNote = "Resolve the pending request first"
@@ -1306,6 +1310,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
         voiceModePendingSend = nil
+        state.voiceModePendingPromptCaption = nil
         voiceModePendingSendWorkItem?.cancel()
         voiceModePendingSendWorkItem = nil
         // Mark any partial assistant replies from the interrupted turn as consumed so fallback TTS never speaks them
@@ -4088,6 +4093,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 voiceModeActionGen &+= 1
                 cancelVoiceModeTimers()
                 voiceModePendingSend = nil
+                state.voiceModePendingPromptCaption = nil
                 voiceOutput.stop(fadeMs: 20)
                 state.skyOrbAnimator.clearChoreography()
                 if state.pendingRequests.isEmpty && (state.livePhase == "working" || state.livePhase == "starting"),
@@ -4148,12 +4154,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             )
             if needsInterrupt {
                 voiceModePendingSend = (gen: sendGen, sessionId: targetSid, text: trimmed)
+                state.voiceModePendingPromptCaption = trimmed
                 interruptOngoingVoiceModeTurn(sessionId: targetSid) { [weak self] ok in
                     guard let self,
                           self.voiceModeActionGen == sendGen,
                           self.voiceModePendingSend?.gen == sendGen else { return }
                     guard ok else {
                         self.voiceModePendingSend = nil
+                        self.state.voiceModePendingPromptCaption = nil
                         self.state.composerStatusNote = "Could not interrupt previous turn"
                         self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
                         self.state.markDirty()
@@ -4174,6 +4182,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 }
             } else {
                 voiceModePendingSend = nil
+                state.voiceModePendingPromptCaption = nil
                 submitVoiceModePrompt(trimmed, targetSessionId: targetSid)
             }
 
