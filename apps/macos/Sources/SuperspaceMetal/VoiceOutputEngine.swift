@@ -56,8 +56,15 @@ final class VoiceOutputEngine: @unchecked Sendable {
 
     // ~160ms jitter buffer at 24kHz s16le (24000 * 2 * 0.16 = 7680 bytes) prevents chunk underruns over Tailscale
     private let minPrebufferBytes = 7_680
-    // Gentle pitch-preserved cadence lift so Jarvis feels crisp and conversational
-    private let playbackRate: Float = 1.08
+    // Per-persona playback rate: Jarvis keeps a subtle 1.08x lift; Ari plays at natural 1.0x with time-pitch bypassed
+    private var activePlaybackRate: Float = 1.0
+
+    private static func playbackRate(for voice: VoiceReplyPersona) -> Float {
+        switch voice {
+        case .jarvis: return 1.08
+        default: return 1.0
+        }
+    }
 
     var onSpeakingStateChanged: ((_ isSpeaking: Bool, _ entryId: String?, _ spokenText: String?) -> Void)?
     var onSpokenTextResolved: ((String) -> Void)?
@@ -97,9 +104,11 @@ final class VoiceOutputEngine: @unchecked Sendable {
         // Interrupt any prior speech immediately
         stop(fadeMs: 0)
 
+        let rate = Self.playbackRate(for: voice)
         let gen: UInt64 = lock.withLock {
             generation &+= 1
             activeEntryId = entryId
+            activePlaybackRate = rate
             isSpeakingFlag = true
             hasStartedPlaying = false
             receivedAnyAudio = false
@@ -176,9 +185,11 @@ final class VoiceOutputEngine: @unchecked Sendable {
 
         stop(fadeMs: 0)
 
+        let rate = Self.playbackRate(for: voice)
         let gen: UInt64 = lock.withLock {
             generation &+= 1
             activeEntryId = entryId
+            activePlaybackRate = rate
             isSpeakingFlag = true
             hasStartedPlaying = false
             receivedAnyAudio = false
@@ -683,8 +694,8 @@ final class VoiceOutputEngine: @unchecked Sendable {
     }
 
     private func ensureAudioGraph(sampleRate: Double) -> Bool {
-        let needsRebuild = lock.withLock {
-            engine == nil || playerNode == nil || abs(currentSampleRate - sampleRate) > 1.0
+        let (needsRebuild, targetRate): (Bool, Float) = lock.withLock {
+            (engine == nil || playerNode == nil || abs(currentSampleRate - sampleRate) > 1.0, activePlaybackRate)
         }
         if needsRebuild {
             if let old = lock.withLock({ engine }) {
@@ -693,8 +704,9 @@ final class VoiceOutputEngine: @unchecked Sendable {
             let newEngine = AVAudioEngine()
             let newPlayer = AVAudioPlayerNode()
             let newTimePitch = AVAudioUnitTimePitch()
-            newTimePitch.rate = playbackRate
+            newTimePitch.rate = targetRate
             newTimePitch.pitch = 0
+            newTimePitch.bypass = abs(targetRate - 1.0) < 0.001
             newEngine.attach(newPlayer)
             newEngine.attach(newTimePitch)
             guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
@@ -715,6 +727,10 @@ final class VoiceOutputEngine: @unchecked Sendable {
                 currentSampleRate = sampleRate
             }
             return true
+        }
+        if let tp = lock.withLock({ timePitchNode }) {
+            tp.rate = targetRate
+            tp.bypass = abs(targetRate - 1.0) < 0.001
         }
         if let eng = lock.withLock({ engine }), !eng.isRunning {
             do {
