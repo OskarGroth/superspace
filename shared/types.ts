@@ -24,8 +24,59 @@ export const SUPERSPACE_TOOLS = [
   'submit_brief',
   'list_backends',
   'stop_session',
+  'set_presence',
 ] as const;
 export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
+
+/**
+ * Host-validated Living Glass Companion projections an agent may request via `set_presence`.
+ * Intentionally omits `needs_you` so semantic amber attention remains strictly host-owned.
+ */
+export const PRESENCE_PROJECTIONS = [
+  'calm',
+  'listening',
+  'thinking',
+  'exploring',
+  'orchestrating',
+  'converging',
+  'eyes',
+  'progress',
+  'eclipse',
+  'raindrop',
+  'helix',
+] as const;
+export type PresenceProjection = (typeof PRESENCE_PROJECTIONS)[number];
+
+/** Host-validated Superspace Companion eye expressions. */
+export const PRESENCE_EMOTES = [
+  'curious',
+  'happy',
+  'wink',
+  'skeptical',
+  'focused',
+  'amazed',
+  'sleepy',
+  'love',
+  'dizzy',
+  'confused',
+  'joyful',
+] as const;
+export type PresenceEmote = (typeof PRESENCE_EMOTES)[number];
+
+/** Host-validated multi-beat choreographed reactions on the Living Glass Companion. */
+export const PRESENCE_REACTIONS = ['celebrate', 'wink', 'skeptical', 'love', 'dizzy'] as const;
+export type PresenceReaction = (typeof PRESENCE_REACTIONS)[number];
+
+/** Ephemeral SSE payload broadcast when an agent updates its Living Glass Companion presence. */
+export interface PresenceEvent {
+  sessionId: string;
+  projection?: PresenceProjection;
+  emote?: PresenceEmote;
+  reaction?: PresenceReaction;
+  progress?: number;
+  durationMs: number;
+  at: number;
+}
 
 /** Where one of Superspace's sessions stands. */
 export type SessionStatus = 'working' | 'waiting' | 'idle' | 'not-running';

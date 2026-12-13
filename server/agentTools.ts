@@ -13,6 +13,9 @@ import {
   EFFORTS,
   MISSION_TASK_STATUSES,
   PERMISSION_MODES,
+  PRESENCE_EMOTES,
+  PRESENCE_PROJECTIONS,
+  PRESENCE_REACTIONS,
   PRESENT_STAGE_MODES,
   SUPERSPACE_TOOLS,
   SURFACE_STEP_STATUSES,
@@ -55,7 +58,8 @@ Living Generative Surface Guide:
 - Live-patch your own existing surface, visual, or document in place by passing id to present_artifact (or use patch_artifact for targeted edits to any Space visual, document, or surface).
 - Use get_workspace / mutate_workspace for multi-slot stage choreography or propose_widget for reusable scoped widgets.
 - Connected Client Mac apps: the user may connect from another Mac (e.g. a MacBook Pro while you run on a Mac Studio). When asked to open, show, or work with a desktop app (Signal, Messages, Safari, Linear, Notes, Slack, etc.), call list_client_apps first to see what is open or installed on their connected Mac, and call present_client_app to stream that live app window into their Space. Never assume an app is missing just because it is not installed on this host machine. present_client_app is strictly visual presentation (it never clicks, types, or sends messages on the user's behalf).
-- Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.`;
+- Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
+- Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -610,6 +614,44 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'set_presence',
+    description:
+      'Optionally steer Superspace’s Living Glass Companion orb for a brief visual moment (projection, Companion emote, choreographed reaction, or 0..1 progress arc). Purely ephemeral presentation data with a 0.5–15s TTL; host-owned approvals/alerts always take priority.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projection: {
+          type: 'string',
+          enum: [...PRESENCE_PROJECTIONS],
+          description: 'Optional Living Glass projection (calm, listening, thinking, exploring, orchestrating, converging, eyes, progress, eclipse, raindrop, helix)',
+        },
+        emote: {
+          type: 'string',
+          enum: [...PRESENCE_EMOTES],
+          description: 'Optional Superspace Companion eye expression (curious, happy, wink, skeptical, focused, amazed, sleepy, love, dizzy, confused, joyful)',
+        },
+        reaction: {
+          type: 'string',
+          enum: [...PRESENCE_REACTIONS],
+          description: 'Optional choreographed multi-beat reaction (celebrate, wink, skeptical, love, dizzy)',
+        },
+        progress: {
+          type: 'number',
+          minimum: 0,
+          maximum: 1,
+          description: 'Optional 0..1 completion fraction (automatically selects the progress arc projection if projection is omitted)',
+        },
+        durationMs: {
+          type: 'integer',
+          minimum: 500,
+          maximum: 15000,
+          description: 'Optional duration in milliseconds before settling back to normal state (500–15000, default 3500)',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function superspaceTools(call: (tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolAnswer>): McpSdkServerConfigWithInstance {
@@ -1003,6 +1045,38 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
           reason: z.string().optional().describe('Optional short reason why this child worker is being stopped'),
         },
         async (args, extra) => run('stop_session', args, extra),
+      ),
+      tool(
+        'set_presence',
+        TOOL_SPECS.find((t) => t.name === 'set_presence')!.description,
+        {
+          projection: z
+            .enum(PRESENCE_PROJECTIONS)
+            .optional()
+            .describe('Optional Living Glass projection (calm, listening, thinking, exploring, orchestrating, converging, eyes, progress, eclipse, raindrop, helix)'),
+          emote: z
+            .enum(PRESENCE_EMOTES)
+            .optional()
+            .describe('Optional Superspace Companion eye expression (curious, happy, wink, skeptical, focused, amazed, sleepy, love, dizzy, confused, joyful)'),
+          reaction: z
+            .enum(PRESENCE_REACTIONS)
+            .optional()
+            .describe('Optional choreographed multi-beat reaction (celebrate, wink, skeptical, love, dizzy)'),
+          progress: z
+            .number()
+            .min(0)
+            .max(1)
+            .optional()
+            .describe('Optional 0..1 completion fraction (automatically selects the progress arc projection if projection is omitted)'),
+          durationMs: z
+            .number()
+            .int()
+            .min(500)
+            .max(15000)
+            .optional()
+            .describe('Optional duration in milliseconds before settling back to normal state (500–15000, default 3500)'),
+        },
+        async (args, extra) => run('set_presence', args, extra),
       ),
     ],
   });

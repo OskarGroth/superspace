@@ -357,7 +357,45 @@ public final class RenderContext {
         ))
     }
 
-    /// Emits a Mode 2 Volumetric 3D Pearl Sky Orb (`orbState`: 0=calm, 1=working, 2=waiting, 3=voiceRecording).
+    /// Emits a Mode 2 Living Glass Canvas Orb supporting all 12 projections, physical SDF morphing,
+    /// universal 3D spherical projection, 11 Superspace Companion emotes, and live Snell RGB refraction.
+    public func addLivingOrb(
+        x: Float, y: Float, size: Float,
+        time: Float,
+        params: LivingOrbParams,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        guard opacity > 0.005, size > 0.5 else { return }
+        if size >= 26 {
+            glassRectsPx.append(CGRect(
+                x: CGFloat(x * scale),
+                y: CGFloat(y * scale),
+                width: CGFloat(size * scale),
+                height: CGFloat(size * scale)
+            ))
+        }
+        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, size * scale, size * scale),
+            clipRect: clipPx,
+            fillColor: SIMD4<Float>(
+                Float(params.projA.rawValue),
+                params.packedEmote,
+                params.headYaw,
+                params.headPitch
+            ),
+            borderColor: SIMD4<Float>(
+                params.headRoll,
+                params.blink,
+                params.eyeGazeX,
+                params.eyeGazeY
+            ),
+            params0: SIMD4<Float>((size * 0.5) * scale, max(0.0, min(1.0, params.morph)), 2, opacity),
+            params1: SIMD4<Float>(light, max(0.0, min(1.0, params.audioLevel)), time, Float(params.projB.rawValue))
+        ))
+    }
+
+    /// Emits a Mode 2 Living Glass Orb from legacy 4-state `orbState` (`0=calm, 1=working, 2=waiting, 3=voiceRecording`).
     public func addPearlOrb(
         x: Float, y: Float, size: Float,
         time: Float,
@@ -365,14 +403,13 @@ public final class RenderContext {
         audioLevel: Float = 0,
         opacity: Float = 1.0
     ) {
-        layerUI[activeLayer.rawValue].append(UIInstanceGPU(
-            rect: SIMD4<Float>(x * scale, y * scale, size * scale, size * scale),
-            clipRect: .zero,
-            fillColor: .zero,
-            borderColor: .zero,
-            params0: SIMD4<Float>((size * 0.5) * scale, 0, 2, opacity),
-            params1: SIMD4<Float>(light, audioLevel, time, orbState)
-        ))
+        let proj = LivingOrbProjection.fromLegacyOrbState(orbState)
+        addLivingOrb(
+            x: x, y: y, size: size,
+            time: time,
+            params: .steady(proj, audioLevel: audioLevel),
+            opacity: opacity
+        )
     }
 
     public func drawLine(

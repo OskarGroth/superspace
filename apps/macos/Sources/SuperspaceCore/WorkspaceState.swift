@@ -1715,6 +1715,17 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onGesturePreferencesChanged: (() -> Void)?
     /// Live pointer hover signal over the Ambient Floating Sky Orb/Capsule.
     public var ambientPointerHovering: Bool = false
+    /// Last rendered Sky Orb center in flipped window points (used for accurate 3D pointer gaze vectors).
+    public var lastSkyOrbCenterPt: CGPoint? = nil
+    /// True during frames when the centered 116pt Empty-Stage Hero Companion is visible on the open canvas.
+    public var heroCompanionVisible: Bool = false
+    /// Optional host-validated agent presence override (from `set_presence` MCP tool -> SSE `presence` event).
+    public var agentPresenceProjection: LivingOrbProjection? = nil
+    public var agentPresenceEmote: LivingOrbEmote? = nil
+    public var agentPresenceProgress: Float? = nil
+    public var agentPresenceExpiresAt: Double = 0
+    /// Unified Living Glass Canvas animator driving smooth SDF morphs, 3D gaze, & reaction beats for the Sky Orb.
+    public let skyOrbAnimator = LivingOrbAnimator()
     /// Live pointer hover signal near the top edge to animate the Vision AI Menu Bar Strip.
     public var menuBarPointerHovering: Bool = false
     /// Explicit pin override (used by `--show-menubar` / visual verification harnesses).
@@ -2051,7 +2062,94 @@ public final class WorkspaceState: @unchecked Sendable {
         chatHandleYSpring.isSettled &&
         sidebarHandleFocusSpring.isSettled &&
         chatHandleFocusSpring.isSettled &&
+        skyOrbAnimator.isSettled &&
         slotsSettled
+    }
+
+    /// Maps the current live workspace cognitive state, active tools, and optional host-validated agent presence
+    /// to a semantic Living Glass Orb projection (semantic `listening` & `needsYou` ALWAYS take top priority).
+    public var desiredSkyOrbProjection: LivingOrbProjection {
+        if voiceRecording || isSpeakingReply {
+            return .listening
+        }
+        if livePendingCount > 0 || !pendingRequests.isEmpty {
+            return .needsYou
+        }
+        if let agentProj = agentPresenceProjection, elapsedTime < agentPresenceExpiresAt {
+            return agentProj
+        }
+        if livePhase == "working" || livePhase == "starting" {
+            let toolList = liveActiveTools.isEmpty ? activeToolNames : liveActiveTools.map(\.name)
+            return LivingOrbReflex.workingProjection(
+                toolNames: toolList,
+                hasConstellation: activeSessionHasConstellation
+            )
+        }
+        if ambientPointerHovering || heroCompanionVisible {
+            return .eyes
+        }
+        return .calm
+    }
+
+    /// Applies a host-validated agent presence cue (`set_presence` MCP -> SSE `presence`).
+    /// Never allows spoofing `.needsYou` (semantic amber stays strictly host-owned).
+    public func applyAgentPresence(
+        projection: LivingOrbProjection?,
+        emote: LivingOrbEmote?,
+        reaction: LivingOrbReaction?,
+        progress: Float?,
+        durationSeconds: Double
+    ) {
+        let clampedDuration = max(0.5, min(15.0, durationSeconds))
+        if let reaction {
+            agentPresenceProjection = nil
+            agentPresenceEmote = nil
+            agentPresenceProgress = nil
+            agentPresenceExpiresAt = 0
+            triggerSkyOrbReaction(reaction)
+            return
+        }
+        // Security/semantic invariant: agents can never spoof `.needsYou` amber alerts.
+        let safeProj: LivingOrbProjection? = (projection == .needsYou) ? nil : projection
+        if safeProj != nil || emote != nil || progress != nil {
+            agentPresenceProjection = safeProj ?? ((emote != nil) ? .eyes : ((progress != nil) ? .progressArc : nil))
+            agentPresenceEmote = emote
+            agentPresenceProgress = progress.map { max(0.0, min(1.0, $0)) }
+            agentPresenceExpiresAt = elapsedTime + clampedDuration
+            if let e = emote {
+                skyOrbAnimator.setTargetEmote(e)
+            }
+            markDirty()
+        }
+    }
+
+    /// Triggers a choreographed multi-beat reaction on the Sky Orb and wakes the compositor cleanly.
+    public func triggerSkyOrbReaction(_ reaction: LivingOrbReaction) {
+        skyOrbAnimator.playReaction(reaction)
+        markDirty()
+    }
+
+    /// Feeds live flipped-point pointer coordinates into the Sky Orb's 3D spherical gaze & shake-reflex springs.
+    public func updateSkyOrbPointer(at pt: CGPoint?) {
+        guard let pt, let center = lastSkyOrbCenterPt else {
+            // Gently glance toward the composer text when focused & typing; otherwise relax to neutral center
+            if composerFocused && !composerText.isEmpty {
+                skyOrbAnimator.setLookTarget(x: 0.32, y: 0.06)
+            } else {
+                skyOrbAnimator.setLookTarget(x: 0, y: 0)
+            }
+            return
+        }
+        let dx = Float(pt.x - center.x)
+        let dy = Float(pt.y - center.y)
+        let dist = hypot(dx, dy)
+        // Smooth radial normalization (~240pt reach = full 3D head turn; flip Y because AppKit view isFlipped)
+        let normX = max(-1.0, min(1.0, dx / 240.0))
+        let normY = max(-1.0, min(1.0, -dy / 200.0))
+        let nearOrb = dist <= 130.0
+        if skyOrbAnimator.recordPointerSample(normX: normX, normY: normY, time: elapsedTime, nearOrb: nearOrb) {
+            markDirty()
+        }
     }
 
     public var currentPreferences: AppPreferences {
@@ -2084,6 +2182,9 @@ public final class WorkspaceState: @unchecked Sendable {
             return false
         }
         if copiedBadgeId != nil && elapsedTime < copiedBadgeExpiry {
+            return false
+        }
+        if agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt {
             return false
         }
         // Keep living animated backdrops (`Contours` / `Aurora`) drifting smoothly in foreground unless explicitly suspended or collapsed to Ambient Sky
@@ -2588,6 +2689,17 @@ public final class WorkspaceState: @unchecked Sendable {
         chatHandleYSpring.step(dt: dt)
         sidebarHandleFocusSpring.step(dt: dt)
         chatHandleFocusSpring.step(dt: dt)
+        if agentPresenceProjection != nil && elapsedTime >= agentPresenceExpiresAt {
+            agentPresenceProjection = nil
+            agentPresenceEmote = nil
+            agentPresenceProgress = nil
+            agentPresenceExpiresAt = 0
+        }
+        skyOrbAnimator.setTargetProjection(desiredSkyOrbProjection)
+        let skyOrbLevel: Float = voiceRecording
+            ? voiceAudioLevel
+            : (isSpeakingReply ? max(0.18, speakingAudioLevel) : (agentPresenceProgress ?? 0))
+        skyOrbAnimator.step(dt: dt, audioLevel: skyOrbLevel)
         for kind in CompanionSlotKind.allCases {
             if var sp = slotPresenceSprings[kind] {
                 sp.step(dt: dt)

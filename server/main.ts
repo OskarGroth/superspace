@@ -347,6 +347,10 @@ const messaging = new Messaging(driver, {
       deviceId: args.deviceId,
     }),
   submitBrief: (caller, callKey, text) => briefs.submitDraft(caller, callKey, text),
+  onPresenceEvent: (ev) => {
+    const raw = JSON.stringify(ev);
+    for (const res of listClients) send(res, 'presence', raw);
+  },
   listBackends: async (caller) => {
     const [profiles, codexAuth, agyAuth] = await Promise.all([
       profileAuth.options(),

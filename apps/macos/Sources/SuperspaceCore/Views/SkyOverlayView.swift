@@ -805,25 +805,23 @@ public enum SkyOverlayView {
                 glassStrength: 1.0
             )
 
-            // Volumetric 3D Pearl Sky Orb (Mode 2): smoothly glides to dead-center when tucked into circular medallion!
-            let orbState: Float = state.voiceRecording
-                ? 3
-                : ((state.livePendingCount > 0 || !state.pendingRequests.isEmpty) ? 2 : (state.livePhase == "working" ? 1 : 0))
+            // Living Glass Canvas Sky Orb (Mode 2): smoothly SDF-morphs across cognitive states,
+            // scaling from 20pt inside the expanded Sky Capsule to 34pt inside the tucked 44pt floating medallion!
             let orbTuckT = ambientBlend * (1.0 - smoothstep(0.0, 0.75, ambientPillExpand))
-            let orbX = cx + mixFloat(12, max(12, (cw - 20) * 0.5), orbTuckT)
-            let orbY = cy + mixFloat(ch - 32, (ch - 20) * 0.5, orbTuckT)
-            let orbRect = CGRect(x: CGFloat(orbX), y: CGFloat(orbY), width: 20, height: 20)
+            let orbSize = mixFloat(20, 34, orbTuckT)
+            let orbX = cx + mixFloat(12, max(5, (cw - orbSize) * 0.5), orbTuckT)
+            let orbY = cy + mixFloat(ch - 32, (ch - orbSize) * 0.5, orbTuckT)
+            let orbRect = CGRect(x: CGFloat(orbX), y: CGFloat(orbY), width: CGFloat(orbSize), height: CGFloat(orbSize))
+            if !state.heroCompanionVisible {
+                state.lastSkyOrbCenterPt = CGPoint(x: orbRect.midX, y: orbRect.midY)
+            }
             let effectiveOrbLevel: Float = state.voiceRecording
                 ? state.voiceAudioLevel
-                : (state.isSpeakingReply ? max(0.18, state.speakingAudioLevel) : 0)
-            let effectiveOrbState: Float = (state.isSpeakingReply && !state.voiceRecording && orbState == 0)
-                ? 1
-                : orbState
-            ctx.addPearlOrb(
-                x: Float(orbRect.minX), y: Float(orbRect.minY), size: 20,
+                : (state.isSpeakingReply ? max(0.18, state.speakingAudioLevel) : (state.agentPresenceProgress ?? 0))
+            ctx.addLivingOrb(
+                x: Float(orbRect.minX), y: Float(orbRect.minY), size: orbSize,
                 time: Float(state.elapsedTime),
-                orbState: effectiveOrbState,
-                audioLevel: effectiveOrbLevel,
+                params: state.skyOrbAnimator.params(audioLevel: effectiveOrbLevel),
                 opacity: 1.0
             )
             if ambientBlend > 0.5 {

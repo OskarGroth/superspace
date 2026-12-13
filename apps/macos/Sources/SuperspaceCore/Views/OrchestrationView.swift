@@ -484,22 +484,22 @@ public enum OrchestrationView {
                 )
             }
 
-            // Analytical 3D Glassen Refractive Orb (`0=calm`, `1=working`, `2=waiting/needs-you`)
-            let orbStateVal: Float = {
+            // Living Glass Canvas Orb (`needsYou`, `orchestrating`, `thinking`, or `calm`)
+            let orbProj: LivingOrbProjection = {
                 switch st {
-                case "needs_you", "error": return 2.0
-                case "working": return 1.0
-                default: return 0.0
+                case "needs_you", "error": return .needsYou
+                case "working": return (node.role == "root" || node.role == "orchestrator") ? .orchestrating : .thinking
+                default: return .calm
                 }
             }()
             let orbOpacity: Float = (st == "idle" || st == "exited") ? (alpha * 0.72) : alpha
-            let animTime = (orbStateVal > 0.5) ? Float(state.elapsedTime) : 0.0
-            ctx.addPearlOrb(
+            let animTime = (orbProj != .calm) ? Float(state.elapsedTime) : 0.0
+            ctx.addLivingOrb(
                 x: cx - r, y: cy - r, size: r * 2,
                 time: animTime,
-                orbState: orbStateVal,
-                audioLevel: 0,
-                opacity: orbOpacity
+                params: .steady(orbProj),
+                opacity: orbOpacity,
+                clipPx: clipPx
             )
 
             // Centered 2-line sentence-case caption underneath orb

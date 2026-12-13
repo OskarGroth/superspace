@@ -1,7 +1,9 @@
 import XCTest
 import Foundation
 import CoreGraphics
+import ImageIO
 import Metal
+import UniformTypeIdentifiers
 import simd
 import SuperspaceCore
 
@@ -3976,5 +3978,477 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(colorEmojiVerts.count, 12, "Expected 2 emoji quads (12 vertices) marked as full-color emoji")
         XCTAssertGreaterThan(tintedTextVerts.count, 0, "Expected regular glyphs to retain tinted text vertex color")
         XCTAssertEqual(colorEmojiVerts.first?.color.w ?? 0, 0.8, accuracy: 0.001, "Emoji vertices must preserve opacity")
+    }
+
+    // MARK: - Living Glass Canvas (Mode 2 Metal Port)
+
+    func testLivingOrbAnimatorMorphSpringsAndIdleSettle() {
+        let anim = LivingOrbAnimator(initialProjection: .calm)
+        XCTAssertTrue(anim.isSettled)
+        XCTAssertEqual(anim.projB, .calm)
+
+        // Transitioning projection begins an organic physical SDF morph (0 -> 1)
+        anim.setTargetProjection(.thinking)
+        XCTAssertFalse(anim.isSettled)
+        XCTAssertEqual(anim.projA, .calm)
+        XCTAssertEqual(anim.projB, .thinking)
+        XCTAssertEqual(anim.morph, 0.0, accuracy: 0.001)
+
+        // Mid-morph step produces an intermediate field blend
+        for _ in 0..<22 {
+            anim.step(dt: 1.0 / 60.0)
+        }
+        XCTAssertGreaterThan(anim.morph, 0.35)
+        XCTAssertLessThan(anim.morph, 0.70)
+
+        // Stepping through completion settles cleanly back to 0Hz idle
+        for _ in 0..<120 {
+            anim.step(dt: 1.0 / 60.0)
+        }
+        XCTAssertEqual(anim.projA, .thinking)
+        XCTAssertEqual(anim.projB, .thinking)
+        XCTAssertEqual(anim.morph, 1.0, accuracy: 0.001)
+        XCTAssertTrue(anim.isSettled)
+
+        // Emote packing preserves emoteA, emoteB, and fractional morph progress
+        let packed = LivingOrbParams(
+            projA: .eyes,
+            projB: .eyes,
+            morph: 1.0,
+            emoteA: .curious,
+            emoteB: .skeptical,
+            emoteMorph: 0.5
+        ).packedEmote
+        XCTAssertEqual(Int(floor(packed)) & 15, LivingOrbEmote.curious.rawValue)
+        XCTAssertEqual((Int(floor(packed)) >> 4) & 15, LivingOrbEmote.skeptical.rawValue)
+        XCTAssertEqual(packed - floor(packed), 0.5, accuracy: 0.01)
+
+        // Legacy 4-state orb mapping preserves semantic correspondence
+        XCTAssertEqual(LivingOrbProjection.fromLegacyOrbState(0), .calm)
+        XCTAssertEqual(LivingOrbProjection.fromLegacyOrbState(1), .thinking)
+        XCTAssertEqual(LivingOrbProjection.fromLegacyOrbState(2), .needsYou)
+        XCTAssertEqual(LivingOrbProjection.fromLegacyOrbState(3), .listening)
+    }
+
+    func testLivingOrbChoreographyReflexesPointerGazeAndPreemption() {
+        let anim = LivingOrbAnimator(initialProjection: .calm)
+
+        // 1. Multi-beat turnSuccess choreography: Amazed -> Happy -> settles cleanly back to Calm (0Hz idle)
+        anim.playReaction(.turnSuccess)
+        XCTAssertTrue(anim.hasActiveChoreography)
+        XCTAssertFalse(anim.isSettled)
+        XCTAssertEqual(anim.projB, .eyes)
+        XCTAssertEqual(anim.emoteB, .amazed)
+
+        // Advance ~1.2s into second beat (Happy)
+        for _ in 0..<75 {
+            anim.setTargetProjection(.calm)
+            anim.step(dt: 1.0 / 60.0)
+        }
+        XCTAssertTrue(anim.hasActiveChoreography)
+        XCTAssertEqual(anim.emoteB, .happy)
+
+        // Advance through completion of second beat + SDF morph back to Calm + spring settle
+        for _ in 0..<240 {
+            anim.setTargetProjection(.calm)
+            anim.step(dt: 1.0 / 60.0)
+        }
+        XCTAssertFalse(anim.hasActiveChoreography)
+        XCTAssertEqual(anim.projB, .calm)
+        XCTAssertTrue(anim.isSettled, "Choreography must settle cleanly back to 0Hz idle")
+
+        // 2. High-priority runtime states (`needsYou`, `listening`) preempt choreography immediately
+        anim.playReaction(.turnSuccess)
+        XCTAssertTrue(anim.hasActiveChoreography)
+        anim.setTargetProjection(.needsYou)
+        XCTAssertFalse(anim.hasActiveChoreography)
+        XCTAssertEqual(anim.projB, .needsYou)
+
+        // 3. Offline tool-telemetry & prompt reflex classifiers
+        XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: ["grep_search", "read_file"], hasConstellation: false), .exploring)
+        XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: ["swift test"], hasConstellation: false), .converging)
+        XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: [], hasConstellation: true), .orchestrating)
+        XCTAssertEqual(LivingOrbReflex.workingProjection(toolNames: [], hasConstellation: false), .thinking)
+
+        XCTAssertEqual(LivingOrbReflex.reaction(forUserPrompt: "Thanks so much!"), .userThanks)
+        XCTAssertEqual(LivingOrbReflex.reaction(forUserPrompt: "Whoa that looks awesome"), .userAmazed)
+        XCTAssertEqual(LivingOrbReflex.reaction(forUserPrompt: "Wait what happened here?"), .userSkeptical)
+        XCTAssertEqual(LivingOrbReflex.reaction(forUserPrompt: "Hey!"), .userGreeting)
+        XCTAssertEqual(LivingOrbReflex.reaction(forUserPrompt: "Can you debug this crash"), .userFocused)
+        XCTAssertNil(LivingOrbReflex.reaction(forUserPrompt: "Update the padding to 12px"))
+
+        // 4. Cursor shake reflex triggers dizzy reaction only when rapidly shaking near the orb
+        let shakeAnim = LivingOrbAnimator(initialProjection: .eyes)
+        var triggered = false
+        let xs: [Float] = [-0.5, 0.5, -0.5, 0.5, -0.5, 0.5]
+        for (i, x) in xs.enumerated() {
+            if shakeAnim.recordPointerSample(normX: x, normY: 0, time: Double(i) * 0.05, nearOrb: true) {
+                triggered = true
+            }
+        }
+        XCTAssertTrue(triggered, "Rapid horizontal cursor shake near orb should trigger dizzy reflex")
+        XCTAssertTrue(shakeAnim.hasActiveChoreography)
+
+        // 5. WorkspaceState flipped-Y pointer gaze mapping (pointer ABOVE orb => positive upward pitch)
+        let ws = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        ws.lastSkyOrbCenterPt = CGPoint(x: 400, y: 600)
+        ws.updateSkyOrbPointer(at: CGPoint(x: 520, y: 460))
+        for _ in 0..<45 {
+            ws.stepSprings(dt: 1.0 / 60.0)
+        }
+        XCTAssertGreaterThan(ws.skyOrbAnimator.headYaw, 0.10, "Pointer to the right should turn orb right")
+        XCTAssertGreaterThan(ws.skyOrbAnimator.headPitch, 0.08, "Pointer above orb in flipped AppKit coords should pitch orb upward")
+    }
+
+    func testLivingOrbAgentPresenceParsingPriorityAndZeroHzExpiry() {
+        // 1. Valid SSE presence payload parses cleanly and auto-selects `.progressArc` on `progress`
+        let progressJSON = #"{"sessionId":"s-1","progress":0.64,"durationMs":4200}"#.data(using: .utf8)!
+        let parsedProgress = SuperspaceClient.parsePresenceEvent(progressJSON)
+        XCTAssertEqual(parsedProgress?.sessionId, "s-1")
+        XCTAssertEqual(parsedProgress?.projection, .progressArc)
+        XCTAssertEqual(parsedProgress?.progress ?? -1, 0.64, accuracy: 0.001)
+        XCTAssertEqual(parsedProgress?.durationSeconds ?? -1, 4.2, accuracy: 0.001)
+
+        // 2. Clamps durationMs and progress; maps reaction strings
+        let celebrateJSON = #"{"sessionId":"s-1","reaction":"celebrate","durationMs":99999}"#.data(using: .utf8)!
+        let parsedCelebrate = SuperspaceClient.parsePresenceEvent(celebrateJSON)
+        XCTAssertEqual(parsedCelebrate?.reaction, .turnSuccess)
+        XCTAssertEqual(parsedCelebrate?.durationSeconds ?? -1, 15.0, accuracy: 0.001)
+
+        // 3. Defense-in-depth: strictly rejects `needs_you` spoofing, boolean progress, and unknown enums
+        XCTAssertNil(SuperspaceClient.parsePresenceEvent(#"{"projection":"needs_you"}"#.data(using: .utf8)!))
+        XCTAssertNil(SuperspaceClient.parsePresenceEvent(#"{"projection":"needsyou"}"#.data(using: .utf8)!))
+        XCTAssertNil(SuperspaceClient.parsePresenceEvent(#"{"progress":true}"#.data(using: .utf8)!))
+        XCTAssertNil(SuperspaceClient.parsePresenceEvent(#"{"emote":"invalid"}"#.data(using: .utf8)!))
+        XCTAssertNil(SuperspaceClient.parsePresenceEvent(#"{}"#.data(using: .utf8)!))
+
+        // 4. WorkspaceState.applyAgentPresence drives projection, blocks `.needsYou`, yields to host priority, and expires to 0Hz
+        let ws = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        ws.applyAgentPresence(projection: .needsYou, emote: nil, reaction: nil, progress: nil, durationSeconds: 3.0)
+        XCTAssertNotEqual(ws.desiredSkyOrbProjection, .needsYou, "Agent presence must never activate semantic amber needsYou")
+
+        ws.applyAgentPresence(projection: .lunarEclipse, emote: nil, reaction: nil, progress: nil, durationSeconds: 1.0)
+        XCTAssertEqual(ws.desiredSkyOrbProjection, .lunarEclipse)
+        XCTAssertFalse(ws.canSuspendTo0Hz, "Active timed presence must keep compositor awake until TTL expires")
+
+        // Voice recording strictly preempts agent presence
+        ws.voiceRecording = true
+        XCTAssertEqual(ws.desiredSkyOrbProjection, .listening)
+        ws.voiceRecording = false
+        XCTAssertEqual(ws.desiredSkyOrbProjection, .lunarEclipse)
+
+        // Host pending approval strictly preempts agent presence
+        ws.pendingRequests = [PendingRequestModel(requestId: "req-1", kind: "approval", toolName: "Bash", title: "Run command")]
+        XCTAssertEqual(ws.desiredSkyOrbProjection, .needsYou)
+        ws.pendingRequests = []
+
+        // After TTL elapses and springs settle, agent presence clears cleanly back to calm
+        for _ in 0..<240 {
+            ws.stepSprings(dt: 1.0 / 60.0)
+        }
+        XCTAssertNil(ws.agentPresenceProjection)
+        XCTAssertEqual(ws.desiredSkyOrbProjection, .calm)
+
+        // 5. Empty-stage Hero Companion promotes calm idle orb to live `.eyes`
+        ws.heroCompanionVisible = true
+        XCTAssertEqual(ws.desiredSkyOrbProjection, .eyes)
+        ws.heroCompanionVisible = false
+        XCTAssertEqual(ws.desiredSkyOrbProjection, .calm)
+    }
+
+    func testLivingOrbMetalShaderCompilesAndRendersAllProjectionsAndEmotes() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+
+        // 1. Compile the full production Metal shader library (`MetalShaderSource.source`)
+        let library = try device.makeLibrary(source: MetalShaderSource.source, options: nil)
+        guard let vertFn = library.makeFunction(name: "uiSurfaceVertex"),
+              let fragFn = library.makeFunction(name: "uiSurfaceFragment"),
+              let textVertFn = library.makeFunction(name: "textVertex"),
+              let textFragFn = library.makeFunction(name: "textFragment") else {
+            XCTFail("Missing Metal shader entry points")
+            return
+        }
+
+        let uiDesc = MTLRenderPipelineDescriptor()
+        uiDesc.vertexFunction = vertFn
+        uiDesc.fragmentFunction = fragFn
+        uiDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        uiDesc.colorAttachments[0].isBlendingEnabled = true
+        uiDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        uiDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        uiDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        uiDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        let uiPipe = try device.makeRenderPipelineState(descriptor: uiDesc)
+
+        let textDesc = MTLRenderPipelineDescriptor()
+        textDesc.vertexFunction = textVertFn
+        textDesc.fragmentFunction = textFragFn
+        textDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        textDesc.colorAttachments[0].isBlendingEnabled = true
+        textDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        textDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        textDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        textDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        let textPipe = try device.makeRenderPipelineState(descriptor: textDesc)
+
+        let scale: Float = 2.0
+        let widthPt: Float = 1140
+        let heightPt: Float = 1020
+        let widthPx = Int(widthPt * scale)
+        let heightPx = Int(heightPt * scale)
+
+        func makeTex() throws -> MTLTexture {
+            let td = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: widthPx,
+                height: heightPx,
+                mipmapped: false
+            )
+            td.usage = [.renderTarget, .shaderRead]
+            td.storageMode = .shared
+            guard let t = device.makeTexture(descriptor: td) else {
+                throw NSError(domain: "LivingOrbTest", code: 1)
+            }
+            return t
+        }
+
+        let sceneTex = try makeTex()
+        let blurTex = try makeTex()
+        let outTex = try makeTex()
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+
+        let isLightShowcase = ProcessInfo.processInfo.environment["SUPERSPACE_RENDER_ORB_LIGHT"] == "1"
+        let showcaseLight: Float = isLightShowcase ? 1.0 : 0.0
+
+        // 2. Render live background scene (`sceneTex`) with showcase backdrop + refraction panels
+        let bgCtx = RenderContext(atlas: atlas, selection: selection)
+        bgCtx.beginFrame(scale: scale, light: showcaseLight)
+        bgCtx.activeLayer = .base
+        let bgFill = isLightShowcase
+            ? SIMD4<Float>(0.945, 0.950, 0.964, 1.0)
+            : SIMD4<Float>(0.024, 0.025, 0.032, 1.0)
+        let titleCol = isLightShowcase
+            ? SIMD4<Float>(0.08, 0.09, 0.12, 0.92)
+            : SIMD4<Float>(0.94, 0.95, 0.97, 0.92)
+        let subCol = isLightShowcase
+            ? SIMD4<Float>(0.34, 0.36, 0.42, 0.84)
+            : SIMD4<Float>(0.68, 0.70, 0.75, 0.78)
+        let capCol = isLightShowcase
+            ? SIMD4<Float>(0.24, 0.26, 0.32, 0.88)
+            : SIMD4<Float>(0.78, 0.80, 0.86, 0.86)
+        bgCtx.addSolidRect(x: 0, y: 0, w: widthPt, h: heightPt, radius: 0, fill: bgFill)
+        // Bottom refraction split panels: Left Dark Obsidian, Right Nordic Daylight
+        bgCtx.addSolidRect(x: 0, y: 780, w: 570, h: 240, radius: 0, fill: SIMD4<Float>(0.024, 0.025, 0.032, 1.0))
+        bgCtx.addSolidRect(x: 570, y: 780, w: 570, h: 240, radius: 0, fill: SIMD4<Float>(0.955, 0.960, 0.972, 1.0))
+        bgCtx.drawLine("Superspace", x: 118, y: 862, role: .semibold, sizePt: 58, color: SIMD4<Float>(0.92, 0.94, 0.98, 0.88), opacity: 1.0)
+        bgCtx.drawLine("Superspace", x: 688, y: 862, role: .semibold, sizePt: 58, color: SIMD4<Float>(0.08, 0.09, 0.12, 0.85), opacity: 1.0)
+
+        let modeTitle = isLightShowcase
+            ? "Superspace · Native Metal Light Opal Crystal (12 Projections · 11 Emotes)"
+            : "Superspace · Native Metal Living Glass Canvas (12 Projections · 11 Emotes)"
+        bgCtx.drawLine(modeTitle, x: 36, y: 20, role: .semibold, sizePt: 15, color: titleCol, opacity: 1.0)
+        bgCtx.drawLine("Cognitive & Ambient Art Projections (Unified 3D Sphere + Physical SDF Morphing)", x: 36, y: 48, role: .medium, sizePt: 12, color: subCol, opacity: 1.0)
+        bgCtx.drawLine("Superspace Companion Emotes (11 Articulated Expressions + 50% Physical SDF Morph)", x: 36, y: 416, role: .medium, sizePt: 12, color: subCol, opacity: 1.0)
+        bgCtx.drawLine("Live Metal sceneTex Snell RGB Refraction · Dark Obsidian", x: 36, y: 794, role: .medium, sizePt: 12, color: SIMD4<Float>(0.68, 0.70, 0.75, 0.78), opacity: 1.0)
+        bgCtx.drawLine("Live Metal sceneTex Snell RGB Refraction · Light Opal Crystal", x: 606, y: 794, role: .medium, sizePt: 12, color: SIMD4<Float>(0.34, 0.36, 0.42, 0.82), opacity: 1.0)
+
+        let colStep: Float = 180
+        let orbSize: Float = 132
+        let projLabels = [
+            "Calm", "Listening", "Thinking", "Exploring", "Orchestrating", "Converging",
+            "Needs you", "Eyes", "Progress Arc", "Lunar Eclipse", "Raindrop", "Resonance Helix"
+        ]
+        for (i, label) in projLabels.enumerated() {
+            let row = i / 6
+            let col = i % 6
+            let x = 36 + Float(col) * colStep
+            let y: Float = (row == 0) ? 210 : 382
+            bgCtx.drawLine(label, x: x + 16, y: y, role: .medium, sizePt: 11.5, color: capCol, opacity: 1.0)
+        }
+        let emoteLabels = [
+            "Curious", "Happy", "Wink", "Skeptical", "Focused", "Amazed",
+            "Sleepy", "Love", "Dizzy", "Confused", "Joyful", "50% SDF Morph"
+        ]
+        for (i, label) in emoteLabels.enumerated() {
+            let row = i / 6
+            let col = i % 6
+            let x = 36 + Float(col) * colStep
+            let y: Float = (row == 0) ? 578 : 750
+            bgCtx.drawLine(label, x: x + 16, y: y, role: .medium, sizePt: 11.5, color: capCol, opacity: 1.0)
+        }
+
+        // 3. Emit all 12 projections + all 11 emotes + 50% morph + 2 refraction heroes
+        let orbCtx = RenderContext(atlas: atlas, selection: selection)
+        orbCtx.beginFrame(scale: scale, light: showcaseLight)
+        orbCtx.activeLayer = .base
+        let t: Float = 2.6
+
+        for (i, proj) in LivingOrbProjection.allCases.enumerated() {
+            let row = i / 6
+            let col = i % 6
+            let x = 36 + Float(col) * colStep
+            let y: Float = (row == 0) ? 72 : 244
+            let audioLvl: Float = (proj == .listening) ? 0.55 : ((proj == .progressArc) ? 0.72 : 0.18)
+            let p = LivingOrbParams.steady(
+                proj,
+                emote: .curious,
+                headYaw: proj == .eyes ? 0.24 : 0.0,
+                audioLevel: audioLvl
+            )
+            orbCtx.addLivingOrb(x: x, y: y, size: orbSize, time: t, params: p)
+        }
+
+        let emotePoses: [(LivingOrbEmote, Float, Float, Float)] = [
+            (.curious,   0.26,  0.03,  0.04),
+            (.happy,     0.00,  0.10, -0.05),
+            (.wink,     -0.14,  0.05,  0.14),
+            (.skeptical, 0.22,  0.10, -0.12),
+            (.focused,   0.00, -0.08,  0.00),
+            (.amazed,    0.00,  0.06,  0.00),
+            (.sleepy,   -0.06, -0.14,  0.06),
+            (.love,      0.00,  0.08, -0.05),
+            (.dizzy,     0.00,  0.02,  0.00),
+            (.confused,  0.22,  0.10,  0.20),
+            (.joyful,    0.00,  0.10,  0.00)
+        ]
+        for (i, (emote, yaw, pitch, roll)) in emotePoses.enumerated() {
+            let row = i / 6
+            let col = i % 6
+            let x = 36 + Float(col) * colStep
+            let y: Float = (row == 0) ? 440 : 612
+            let p = LivingOrbParams.steady(.eyes, emote: emote, headYaw: yaw, headPitch: pitch, headRoll: roll, blink: 0)
+            orbCtx.addLivingOrb(x: x, y: y, size: orbSize, time: t, params: p)
+        }
+        let morphParams = LivingOrbParams(
+            projA: .thinking,
+            projB: .eyes,
+            morph: 0.50,
+            emoteA: .curious,
+            emoteB: .curious,
+            emoteMorph: 1.0,
+            blink: 0,
+            audioLevel: 0.2
+        )
+        orbCtx.addLivingOrb(x: 36 + 5 * colStep, y: 612, size: orbSize, time: t, params: morphParams)
+
+        // Row 5 Left: Dark Obsidian Hero refracting live "Superspace" `sceneTex`
+        orbCtx.light = 0.0
+        orbCtx.addLivingOrb(
+            x: 192, y: 816, size: 178, time: t,
+            params: .steady(.helix, audioLevel: 0.35)
+        )
+        // Row 5 Right: Light Opal Crystal Hero refracting live "Superspace" `sceneTex`
+        orbCtx.light = 1.0
+        orbCtx.addLivingOrb(
+            x: 762, y: 816, size: 178, time: t,
+            params: .steady(.eyes, emote: .love, headYaw: 0.16, headPitch: 0.06, headRoll: -0.05, blink: 0)
+        )
+
+        var resPx = SIMD2<Float>(Float(widthPx), Float(heightPx))
+
+        func encodeUI(instances: [UIInstanceGPU], textVerts: [TextVertexGPU], into target: MTLTexture, readScene: MTLTexture, readBlur: MTLTexture, clear: Bool, cmdBuf: MTLCommandBuffer) {
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = target
+            rp.colorAttachments[0].loadAction = clear ? .clear : .load
+            rp.colorAttachments[0].storeAction = .store
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.024, 0.025, 0.032, 1.0)
+            guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return }
+            if !instances.isEmpty {
+                enc.setRenderPipelineState(uiPipe)
+                let buf = device.makeBuffer(bytes: instances, length: MemoryLayout<UIInstanceGPU>.stride * instances.count, options: .storageModeShared)
+                enc.setVertexBuffer(buf, offset: 0, index: 0)
+                enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                enc.setFragmentTexture(readBlur, index: 0)
+                enc.setFragmentTexture(readScene, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
+            }
+            if !textVerts.isEmpty {
+                enc.setRenderPipelineState(textPipe)
+                let tbuf = device.makeBuffer(bytes: textVerts, length: MemoryLayout<TextVertexGPU>.stride * textVerts.count, options: .storageModeShared)
+                enc.setVertexBuffer(tbuf, offset: 0, index: 0)
+                enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                enc.setFragmentTexture(atlas.texture, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
+            }
+            enc.endEncoding()
+        }
+
+        guard let cmd = queue.makeCommandBuffer() else {
+            XCTFail("Failed to allocate Metal command buffer")
+            return
+        }
+        let bgInst = bgCtx.layerUI[RenderLayer.base.rawValue]
+        let bgText = bgCtx.layerText[RenderLayer.base.rawValue]
+        let orbInst = orbCtx.layerUI[RenderLayer.base.rawValue]
+
+        // Pass 1: Render live background + typography into `sceneTex`, `blurTex`, and `outTex`
+        encodeUI(instances: bgInst, textVerts: bgText, into: sceneTex, readScene: outTex, readBlur: outTex, clear: true, cmdBuf: cmd)
+        encodeUI(instances: bgInst, textVerts: bgText, into: blurTex, readScene: outTex, readBlur: outTex, clear: true, cmdBuf: cmd)
+        encodeUI(instances: bgInst, textVerts: bgText, into: outTex, readScene: sceneTex, readBlur: blurTex, clear: true, cmdBuf: cmd)
+        // Pass 2: Composite all Living Glass Orbs ON TOP of the live backdrop, sampling real `sceneTex` & `blurTex`
+        encodeUI(instances: orbInst, textVerts: [], into: outTex, readScene: sceneTex, readBlur: blurTex, clear: false, cmdBuf: cmd)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        XCTAssertNil(cmd.error, "Metal command buffer failed: \(String(describing: cmd.error))")
+
+        // 4. Read back GPU framebuffer and verify every rendered orb produced distinct non-background luminance
+        let bytesPerRow = widthPx * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * heightPx)
+        outTex.getBytes(&pixels, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, widthPx, heightPx), mipmapLevel: 0)
+
+        func avgCenterLuma(xPt: Float, yPt: Float, sizePt: Float) -> Float {
+            let cx = Int((xPt + sizePt * 0.5) * scale)
+            let cy = Int((yPt + sizePt * 0.5) * scale)
+            let half = Int(sizePt * 0.35 * scale)
+            var sum: Float = 0
+            var count: Float = 0
+            for py in stride(from: cy - half, through: cy + half, by: 4) {
+                for px in stride(from: cx - half, through: cx + half, by: 4) {
+                    let off = py * bytesPerRow + px * 4
+                    let b = Float(pixels[off]) / 255.0
+                    let g = Float(pixels[off + 1]) / 255.0
+                    let r = Float(pixels[off + 2]) / 255.0
+                    sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    count += 1
+                }
+            }
+            return sum / max(count, 1)
+        }
+
+        for i in 0..<12 {
+            let row = i / 6
+            let col = i % 6
+            let luma = avgCenterLuma(xPt: 36 + Float(col) * colStep, yPt: (row == 0) ? 72 : 244, sizePt: orbSize)
+            XCTAssertGreaterThan(luma, 0.035, "Projection \(i) rendered empty/black in Metal")
+        }
+        for i in 0..<12 {
+            let row = i / 6
+            let col = i % 6
+            let luma = avgCenterLuma(xPt: 36 + Float(col) * colStep, yPt: (row == 0) ? 440 : 612, sizePt: orbSize)
+            XCTAssertGreaterThan(luma, 0.035, "Emote/morph \(i) rendered empty/black in Metal")
+        }
+
+        // Optional visual showcase capture for inspection
+        if let outPath = ProcessInfo.processInfo.environment["SUPERSPACE_RENDER_ORB_SHOWCASE"], !outPath.isEmpty {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue))
+            if let provider = CGDataProvider(data: Data(pixels) as CFData),
+               let cgImg = CGImage(
+                width: widthPx, height: heightPx,
+                bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
+                space: colorSpace, bitmapInfo: bitmapInfo,
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+               ),
+               let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: outPath) as CFURL, UTType.png.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cgImg, nil)
+                XCTAssertTrue(CGImageDestinationFinalize(dest), "Failed to write Metal showcase PNG to \(outPath)")
+            } else {
+                XCTFail("Failed to construct CGImage from Metal framebuffer")
+            }
+        }
     }
 }

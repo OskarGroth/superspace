@@ -4190,11 +4190,146 @@ public final class SuperspaceClient: @unchecked Sendable {
                     self?.onVoiceBrief?(ev)
                 }
             }
+        } else if name == "presence" {
+            if let ev = Self.parsePresenceEvent(data),
+               ev.sessionId == nil || currentActiveSessionId == nil || ev.sessionId == currentActiveSessionId {
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.applyAgentPresence(
+                        projection: ev.projection,
+                        emote: ev.emote,
+                        reaction: ev.reaction,
+                        progress: ev.progress,
+                        durationSeconds: ev.durationSeconds
+                    )
+                }
+            }
         } else if name == "orchestration" || name == "goal" {
             if let sid = currentActiveSessionId, !sid.hasPrefix("offline-") {
                 fetchOrchestration(sessionId: sid)
             }
         }
+    }
+
+    /// Parsed payload from a host `event: presence` SSE frame (`set_presence` MCP tool).
+    public struct PresenceEventPayload: Equatable, Sendable {
+        public let sessionId: String?
+        public let projection: LivingOrbProjection?
+        public let emote: LivingOrbEmote?
+        public let reaction: LivingOrbReaction?
+        public let progress: Float?
+        public let durationSeconds: Double
+
+        public init(
+            sessionId: String?,
+            projection: LivingOrbProjection?,
+            emote: LivingOrbEmote?,
+            reaction: LivingOrbReaction?,
+            progress: Float?,
+            durationSeconds: Double
+        ) {
+            self.sessionId = sessionId
+            self.projection = projection
+            self.emote = emote
+            self.reaction = reaction
+            self.progress = progress
+            self.durationSeconds = durationSeconds
+        }
+    }
+
+    /// Parses a host `event: presence` SSE JSON payload cleanly, enforcing the strict allowlist
+    /// (including rejecting `needs_you` so semantic amber attention stays strictly host-owned).
+    public static func parsePresenceEvent(_ data: Data) -> PresenceEventPayload? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let sessionId = (obj["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptySessionId = (sessionId?.isEmpty == false) ? sessionId : nil
+
+        var projection: LivingOrbProjection?
+        if let rawProj = (obj["projection"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            switch rawProj {
+            case "calm": projection = .calm
+            case "listening": projection = .listening
+            case "thinking": projection = .thinking
+            case "exploring": projection = .exploring
+            case "orchestrating": projection = .orchestrating
+            case "converging": projection = .converging
+            case "eyes": projection = .eyes
+            case "progress", "progress_arc": projection = .progressArc
+            case "eclipse", "lunar_eclipse": projection = .lunarEclipse
+            case "raindrop": projection = .raindrop
+            case "helix": projection = .helix
+            case "needs_you", "needsyou":
+                // Security invariant: never allow presence events to spoof host amber alerts.
+                return nil
+            default:
+                return nil
+            }
+        }
+
+        var emote: LivingOrbEmote?
+        if let rawEmote = (obj["emote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            switch rawEmote {
+            case "curious": emote = .curious
+            case "happy": emote = .happy
+            case "wink": emote = .wink
+            case "skeptical": emote = .skeptical
+            case "focused": emote = .focused
+            case "amazed": emote = .amazed
+            case "sleepy": emote = .sleepy
+            case "love": emote = .love
+            case "dizzy": emote = .dizzy
+            case "confused": emote = .confused
+            case "joyful": emote = .joyful
+            default:
+                return nil
+            }
+        }
+
+        var reaction: LivingOrbReaction?
+        if let rawReaction = (obj["reaction"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            switch rawReaction {
+            case "celebrate": reaction = .turnSuccess
+            case "wink": reaction = .taskWink
+            case "skeptical": reaction = .turnError
+            case "love": reaction = .userThanks
+            case "dizzy": reaction = .dizzyShake
+            default:
+                return nil
+            }
+        }
+
+        var progress: Float?
+        if let num = obj["progress"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+            let val = num.doubleValue
+            if val.isFinite {
+                progress = Float(max(0.0, min(1.0, val)))
+                if projection == nil {
+                    projection = .progressArc
+                }
+            }
+        }
+
+        guard projection != nil || emote != nil || reaction != nil || progress != nil else {
+            return nil
+        }
+
+        let durationMs: Double
+        if let num = obj["durationMs"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(), num.doubleValue.isFinite {
+            durationMs = max(500.0, min(15_000.0, num.doubleValue))
+        } else {
+            durationMs = 3500.0
+        }
+
+        return PresenceEventPayload(
+            sessionId: nonEmptySessionId,
+            projection: projection,
+            emote: emote,
+            reaction: reaction,
+            progress: progress,
+            durationSeconds: durationMs / 1000.0
+        )
     }
 
     /// Parses a host `event: voice_brief` SSE JSON payload cleanly.
@@ -4632,6 +4767,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.pendingRequests = pendingModels
                 s.livePendingCount = pendingModels.count
                 s.activeToolNames = tools
+                if wasWorking && phase != "working" && pendingModels.isEmpty {
+                    s.triggerSkyOrbReaction((s.liveError != nil) ? .turnError : .turnSuccess)
+                }
                 if let pm = permissionMode, !pm.isEmpty {
                     s.activePermissionMode = pm
                 }
@@ -5122,6 +5260,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             verb = "Briefed"
             category = .other
             target = firstArgString(["text"], maxLen: 72) ?? "summary"
+        } else if canonical == "set_presence" {
+            verb = "Signaled"
+            category = .other
+            let cue = firstArgString(["reaction", "emote", "projection"], maxLen: 32)
+            target = cue.map { "companion (\($0))" } ?? "companion"
         } else if ["run_command", "bash", "shell", "exec", "exec_command", "run_shell_command", "shell_command", "terminal"].contains(lower) {
             verb = "Ran"
             category = .command

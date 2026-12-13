@@ -462,6 +462,36 @@ public enum ChatView {
             }
         }
 
+        // Empty-Stage Living Glass Companion Hero (116pt calm presence on open canvas when thread has no messages yet)
+        if visibleBlocks.isEmpty && !state.loadingEarlier && splitChatAlpha > 0.05 && threadH >= 190 {
+            state.heroCompanionVisible = true
+            let heroSize: Float = min(124, max(84, min(cw * 0.28, threadH * 0.34)))
+            let heroX = cx + (cw - heroSize) * 0.5
+            let heroY = threadTop + (threadH - heroSize) * 0.44
+            let heroRect = CGRect(x: CGFloat(heroX), y: CGFloat(heroY), width: CGFloat(heroSize), height: CGFloat(heroSize))
+            state.lastSkyOrbCenterPt = CGPoint(x: heroRect.midX, y: heroRect.midY)
+
+            // Quiet ground lift shadow in Light Opal; clean floating presence in Dark Obsidian
+            let heroShadowAlpha = mixFloat(0.18, 0.14, light) * splitChatAlpha
+            ctx.addShadowRect(
+                x: heroX + heroSize * 0.08, y: heroY + heroSize * 0.14,
+                w: heroSize * 0.84, h: heroSize * 0.84,
+                radius: heroSize * 0.42, spread: 24, opacity: heroShadowAlpha
+            )
+            let effectiveHeroLevel: Float = state.voiceRecording
+                ? state.voiceAudioLevel
+                : (state.isSpeakingReply ? max(0.18, state.speakingAudioLevel) : (state.agentPresenceProgress ?? 0))
+            ctx.addLivingOrb(
+                x: heroX, y: heroY, size: heroSize,
+                time: Float(state.elapsedTime),
+                params: state.skyOrbAnimator.params(audioLevel: effectiveHeroLevel),
+                opacity: splitChatAlpha,
+                clipPx: threadClipPx
+            )
+        } else {
+            state.heroCompanionVisible = false
+        }
+
         if state.loadingEarlier && splitChatAlpha > 0.3 {
             let loadStr = "Loading earlier messages…"
             let loadW = Float(atlas.measureWidth(text: loadStr, role: .medium, sizePt: 10.5))

@@ -673,6 +673,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.markDirty()
             return
         }
+        if let reaction = LivingOrbReflex.reaction(forUserPrompt: payload) {
+            state.triggerSkyOrbReaction(reaction)
+        }
         if fromVoice, let sid = state.activeSessionId {
             activeVoiceTurnSessionId = sid
         }
@@ -2288,6 +2291,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let pt = convert(event.locationInWindow, from: nil)
         requestRender()
 
+        state.updateSkyOrbPointer(at: pt)
         updateVisionMenuBarHover(at: pt)
         updateFloatingResizeHandles(at: pt, dragging: activeResizeDivider)
 
@@ -2322,6 +2326,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseExited(with event: NSEvent) {
+        state.updateSkyOrbPointer(at: nil)
         updateVisionMenuBarHover(at: nil)
         updateFloatingResizeHandles(at: nil, dragging: activeResizeDivider)
         if activeResizeDivider == nil {

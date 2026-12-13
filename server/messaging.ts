@@ -31,6 +31,9 @@ import {
   PERMISSION_MODES,
   PERMISSION_MODE_RANK,
   permissionModeRank,
+  PRESENCE_EMOTES,
+  PRESENCE_PROJECTIONS,
+  PRESENCE_REACTIONS,
   PRESENT_STAGE_MODES,
   sanitizeModelId,
   WIDGET_SCOPES,
@@ -39,6 +42,10 @@ import {
   type LiveState,
   type MissionTaskStatus,
   type PermissionMode,
+  type PresenceEmote,
+  type PresenceEvent,
+  type PresenceProjection,
+  type PresenceReaction,
   type PresentStageMode,
   type WidgetScope,
   type WorkspaceMutationPatch,
@@ -209,6 +216,8 @@ export interface MessagingOptions {
   ) => { ok: boolean; replayed: boolean; text: string; replacesRemaining: number };
   /** Optional PII-free backend readiness & model catalog provider (`list_backends`, read-only). */
   listBackends?: (caller: string) => Promise<Array<{ id: BackendId; label: string; ready: boolean; models: Array<{ value: string; label: string }> }>>;
+  /** Optional ephemeral SSE relay for agent-requested Living Glass Companion presence (`set_presence`). */
+  onPresenceEvent?: (event: PresenceEvent) => void;
 }
 
 const MIN = 60_000;
@@ -243,6 +252,7 @@ export class Messaging extends EventEmitter {
   private presentClientApp?: MessagingOptions['presentClientApp'];
   private submitBrief?: MessagingOptions['submitBrief'];
   private listBackends?: MessagingOptions['listBackends'];
+  private onPresenceEvent?: MessagingOptions['onPresenceEvent'];
   private handling = new Set<string>();
   private pumping = new Set<string>();
   /** Per target: when to try delivering again after a failure, and since when it has been failing. */
@@ -301,6 +311,7 @@ export class Messaging extends EventEmitter {
     this.presentClientApp = opts.presentClientApp;
     this.submitBrief = opts.submitBrief;
     this.listBackends = opts.listBackends;
+    this.onPresenceEvent = opts.onPresenceEvent;
   }
 
   /** Plain error code if the latest mailbox write failed, for /api/health. */
@@ -1087,6 +1098,8 @@ export class Messaging extends EventEmitter {
           return { text: (err as Error).message, error: true };
         }
       }
+      case 'set_presence':
+        return this.handleSetPresence(caller, args);
       default:
         return { text: `Superspace has no tool called ${call.tool}.`, error: true };
     }
@@ -1116,6 +1129,109 @@ export class Messaging extends EventEmitter {
     } catch (err) {
       return { text: (err as Error).message, error: true };
     }
+  }
+
+  private handleSetPresence(caller: string, args: Record<string, unknown>): ToolAnswer {
+    const allowedKeys = new Set(['projection', 'emote', 'reaction', 'progress', 'durationMs']);
+    for (const k of Object.keys(args)) {
+      if (!allowedKeys.has(k)) {
+        return { text: `Unknown set_presence argument "${k}".`, error: true };
+      }
+    }
+
+    let projection: PresenceProjection | undefined;
+    if (args.projection !== undefined) {
+      if (typeof args.projection !== 'string') {
+        return { text: 'projection must be a string.', error: true };
+      }
+      const p = args.projection.trim().toLowerCase();
+      if (p === 'needs_you' || p === 'needsyou') {
+        return {
+          text: 'The "needs_you" amber attention state is strictly host-owned and cannot be requested by agents.',
+          error: true,
+        };
+      }
+      if (!(PRESENCE_PROJECTIONS as readonly string[]).includes(p)) {
+        return {
+          text: `Unsupported projection "${args.projection}". Allowed: ${PRESENCE_PROJECTIONS.join(', ')}.`,
+          error: true,
+        };
+      }
+      projection = p as PresenceProjection;
+    }
+
+    let emote: PresenceEmote | undefined;
+    if (args.emote !== undefined) {
+      if (typeof args.emote !== 'string') {
+        return { text: 'emote must be a string.', error: true };
+      }
+      const e = args.emote.trim().toLowerCase();
+      if (!(PRESENCE_EMOTES as readonly string[]).includes(e)) {
+        return {
+          text: `Unsupported emote "${args.emote}". Allowed: ${PRESENCE_EMOTES.join(', ')}.`,
+          error: true,
+        };
+      }
+      emote = e as PresenceEmote;
+    }
+
+    let reaction: PresenceReaction | undefined;
+    if (args.reaction !== undefined) {
+      if (typeof args.reaction !== 'string') {
+        return { text: 'reaction must be a string.', error: true };
+      }
+      const r = args.reaction.trim().toLowerCase();
+      if (!(PRESENCE_REACTIONS as readonly string[]).includes(r)) {
+        return {
+          text: `Unsupported reaction "${args.reaction}". Allowed: ${PRESENCE_REACTIONS.join(', ')}.`,
+          error: true,
+        };
+      }
+      reaction = r as PresenceReaction;
+    }
+
+    let progress: number | undefined;
+    if (args.progress !== undefined) {
+      if (typeof args.progress !== 'number' || !Number.isFinite(args.progress)) {
+        return { text: 'progress must be a finite number between 0 and 1.', error: true };
+      }
+      progress = Math.max(0, Math.min(1, args.progress));
+      if (!projection) projection = 'progress';
+    }
+
+    let durationMs = 3500;
+    if (args.durationMs !== undefined) {
+      if (typeof args.durationMs !== 'number' || !Number.isFinite(args.durationMs)) {
+        return { text: 'durationMs must be a finite number (500–15000).', error: true };
+      }
+      durationMs = Math.round(Math.max(500, Math.min(15_000, args.durationMs)));
+    }
+
+    if (!projection && !emote && !reaction && progress === undefined) {
+      return {
+        text: 'Provide at least one of projection, emote, reaction, or progress.',
+        error: true,
+      };
+    }
+
+    const event: PresenceEvent = {
+      sessionId: caller,
+      ...(projection ? { projection } : {}),
+      ...(emote ? { emote } : {}),
+      ...(reaction ? { reaction } : {}),
+      ...(progress !== undefined ? { progress } : {}),
+      durationMs,
+      at: Date.now(),
+    };
+    this.onPresenceEvent?.(event);
+
+    const parts: string[] = [];
+    if (projection) parts.push(`projection=${projection}`);
+    if (emote) parts.push(`emote=${emote}`);
+    if (reaction) parts.push(`reaction=${reaction}`);
+    if (progress !== undefined) parts.push(`progress=${Math.round(progress * 100)}%`);
+    parts.push(`ttl=${durationMs}ms`);
+    return { text: `Updated Living Glass Companion presence (${parts.join(', ')}).` };
   }
 
   private materializeArtifactOnStage(
