@@ -714,6 +714,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         if let reaction = LivingOrbReflex.reaction(forUserPrompt: payload) {
             state.triggerSkyOrbReaction(reaction)
+        } else {
+            state.evaluateAffect(text: payload, trigger: .userPrompt)
         }
         if fromVoice, let sid = state.activeSessionId {
             activeVoiceTurnSessionId = sid
@@ -1125,6 +1127,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         requestRender()
     }
 
+    func performCompanionHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
     func handleVoiceModeOrbTap() {
         cancelVoiceModeTimers()
         if voiceOutput.isSpeaking {
@@ -1346,6 +1352,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         if let reaction = LivingOrbReflex.reaction(forUserPrompt: trimmed) {
             state.triggerSkyOrbReaction(reaction)
+        } else {
+            state.evaluateAffect(text: trimmed, trigger: .userPrompt)
         }
         activeVoiceTurnSessionId = targetSessionId
         state.markDirty()

@@ -514,11 +514,26 @@ public enum SceneBuilder {
         var approvalCardRectPt: CGRect? = nil
         if let pendingReq = state.pendingRequests.first {
             let prevTop = approvalTopY
+            // When Voice Mode is active, anchor ApprovalCard cleanly above Voice Mode's 56pt bottom dock
+            // so approval buttons and the Voice Mode dock never overlap at any window height.
+            let approvalAnchorRect: CGRect
+            if voiceT > 0.05 {
+                let voiceDockTopY = CGFloat(H) - CGFloat(96 + safeBottomPt)
+                let cardAnchorW = min(520, CGFloat(W) - 48)
+                approvalAnchorRect = CGRect(
+                    x: (CGFloat(W) - cardAnchorW) * 0.5,
+                    y: voiceDockTopY - 8,
+                    width: cardAnchorW,
+                    height: 44
+                )
+            } else {
+                approvalAnchorRect = capsuleRect
+            }
             let approvalOut = ApprovalCardView.render(
                 ctx: ctx,
                 req: pendingReq,
                 state: state,
-                capsuleRect: capsuleRect,
+                capsuleRect: approvalAnchorRect,
                 windowW: W
             )
             approvalTopY = approvalOut.topY
@@ -598,7 +613,8 @@ public enum SceneBuilder {
                 safeTopPt: safeTopPt,
                 safeBottomPt: safeBottomPt,
                 voiceT: voiceT,
-                hasApprovalCard: approvalCardRectPt != nil
+                hasApprovalCard: approvalCardRectPt != nil,
+                approvalCardRectPt: approvalCardRectPt
             )
         }
 

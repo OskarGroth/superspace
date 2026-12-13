@@ -481,6 +481,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "voice-mode-mute", title: explicit ?? (state.voiceModeMuted ? "Unmute Microphone" : "Mute Microphone"), approvalSnapshot: nil)
         case .voiceModeOrbTap:
             return ButtonDescriptor(key: "voice-mode-orb", title: explicit ?? (state.isSpeakingReply ? "Interrupt and Listen" : "Living Companion Orb"), approvalSnapshot: nil)
+        case .tapCompanionOrb:
+            return ButtonDescriptor(key: "companion-orb", title: explicit ?? "Living Glass Companion", approvalSnapshot: nil)
         case .voiceModeToggleCaptions:
             return ButtonDescriptor(key: "voice-mode-captions", title: explicit ?? (state.voiceModeShowCaptions ? "Hide Captions" : "Show Captions"), approvalSnapshot: nil)
         case .voiceModeCyclePersona:
@@ -723,6 +725,7 @@ final class WorkspaceAccessibilityBridge {
         case (.exitVoiceMode, .exitVoiceMode): return true
         case (.voiceModeToggleMute, .voiceModeToggleMute): return true
         case (.voiceModeOrbTap, .voiceModeOrbTap): return true
+        case (.tapCompanionOrb, .tapCompanionOrb): return true
         case (.voiceModeToggleCaptions, .voiceModeToggleCaptions): return true
         case (.voiceModeCyclePersona, .voiceModeCyclePersona): return true
         case (.toggleSettings, .toggleSettings): return true

@@ -1676,9 +1676,12 @@ inline LivingField livingEvalField(
 
     // 7: EYES (Superspace Companion Pure Luminous Sculpted 3D Eyes)
     {
-        float sep = 0.320;
-        float2 leftP  = sphUV - float2(-sep, 0.015);
-        float2 rightP = sphUV - float2( sep, 0.015);
+        // Subtle size-adaptive LOD at tiny capsule sizes (`small`) + gentle vocal breath lift (`e`)
+        float eyeLift = 0.015 + 0.014 * e;
+        float sep = mix(0.320, 0.332, small);
+        float eyeScaleInv = mix(1.0, 0.93, small);
+        float2 leftP  = (sphUV - float2(-sep, eyeLift)) * eyeScaleInv;
+        float2 rightP = (sphUV - float2( sep, eyeLift)) * eyeScaleInv;
 
         LivingEyeRig rigL = livingEvalEyeRig(-1.0, emoteA, emoteB, emoteMorph);
         LivingEyeRig rigR = livingEvalEyeRig( 1.0, emoteA, emoteB, emoteMorph);
@@ -1710,7 +1713,7 @@ inline LivingField livingEvalField(
         F.eyeL = leftP  - rigL.offset;
         F.eyeR = rightP - rigR.offset;
 
-        float vis = (1.0 - 0.18 * isSleepy + 0.14 * max(isAmazed, isLove)) * facing;
+        float vis = (1.0 - 0.18 * isSleepy + 0.14 * max(isAmazed, isLove) + 0.10 * e) * facing;
         F.mask1 = facing;
         F.mask2 = facing;
         F.fillGlow = 1.0;
@@ -1929,6 +1932,9 @@ fragment float4 uiSurfaceFragment(
 
         float sizePx = radPx * 2.0;
         float small = 1.0 - smoothstep(28.0, 120.0, sizePx);
+        // Scale-friendly hero optical threshold: 84–124pt heroes activate smoothly on both 1x and 2x Retina,
+        // while 20pt capsule (20–40px) and 34pt medallion (34–68px) stay at 0.0
+        float heroLOD = smoothstep(76.0, 180.0, sizePx);
         float clarity = small * 2.0 / max(sizePx * 0.5, 1.0);
         float z = sqrt(max(0.0, 1.0 - r * r));
         float2 n = p / max(r, 0.00001);
@@ -1984,14 +1990,17 @@ fragment float4 uiSurfaceFragment(
         float facingAdv = 1.0;
         float2 sphAdv = livingSphereFaceCoords(pAdv, z, uHeadRot, facingAdv);
 
+        // Isolate progress scalar from Eyes vocal breath when morphing between Eyes (7) and Progress Arc (8)
+        float eA = (projA == 7 && projB == 8) ? 0.0 : e;
+        float eB = (projB == 7 && projA == 8) ? 0.0 : e;
         LivingField F;
         if (projA == projB || m >= 0.999) {
-            F = livingEvalField(projB, p, r, z, small, sphUV, facing, uTime, e, uTilt, emoteA, emoteB, emoteMorph, blinkLR);
+            F = livingEvalField(projB, p, r, z, small, sphUV, facing, uTime, eB, uTilt, emoteA, emoteB, emoteMorph, blinkLR);
         } else if (m <= 0.001) {
-            F = livingEvalField(projA, p, r, z, small, sphUV, facing, uTime, e, uTilt, emoteA, emoteB, emoteMorph, blinkLR);
+            F = livingEvalField(projA, p, r, z, small, sphUV, facing, uTime, eA, uTilt, emoteA, emoteB, emoteMorph, blinkLR);
         } else {
-            LivingField FA = livingEvalField(projA, pAdv, r, z, small, sphAdv, facingAdv, uTime, e, uTilt, emoteA, emoteB, emoteMorph, blinkLR);
-            LivingField FB = livingEvalField(projB, pAdv, r, z, small, sphAdv, facingAdv, uTime, e, uTilt, emoteA, emoteB, emoteMorph, blinkLR);
+            LivingField FA = livingEvalField(projA, pAdv, r, z, small, sphAdv, facingAdv, uTime, eA, uTilt, emoteA, emoteB, emoteMorph, blinkLR);
+            LivingField FB = livingEvalField(projB, pAdv, r, z, small, sphAdv, facingAdv, uTime, eB, uTilt, emoteA, emoteB, emoteMorph, blinkLR);
             F = livingMorphFields(FA, FB, m, midLiquid);
         }
 
@@ -2015,6 +2024,7 @@ fragment float4 uiSurfaceFragment(
         clearGlass += bowl * F.pearlBowl * bowlVis * mix(0.17, 0.02, uDay)
                     * (0.58 + 0.42 * z + 0.14 * orbBell(qGlass.x / 0.55)) * float3(0.92, 0.95, 1.0);
 
+        float3 envAbsorb = float3(0.0);
         if (liveRefract > 0.001) {
             constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
             float bendPx = radPx * (0.14 * r * z + 0.32 * lip);
@@ -2033,11 +2043,21 @@ fragment float4 uiSurfaceFragment(
             float clarityMask = mix(0.54, 0.82, bowl) * (0.76 + 0.24 * z);
             float3 refractedTarget = mix(bg * (0.92 + 0.14 * bowl) + 0.04 * fr, bg * 0.96 + float3(0.025), uDay);
             clearGlass = mix(clearGlass, refractedTarget, liveRefract * clarityMask);
+
+            // Live backdrop environmental color absorption: sample coarse blurred scene at orb center
+            // so the glass rim & lower bowl gently adopt the real surrounding hue without muddying Light Opal
+            float2 centerUV = clamp((in.rect.xy + halfSize) * in.invRes, float2(0.001), float2(0.999));
+            float3 envRaw = blurTex.sample(s, centerUV).rgb;
+            float envLum = dot(envRaw, float3(0.2126, 0.7152, 0.0722));
+            envAbsorb = clamp(mix(float3(envLum), envRaw, 1.35), 0.0, 1.0);
+            clearGlass += envAbsorb * (bowl * (1.0 - uDay) * 0.065 * liveRefract);
         }
 
         clearGlass += mix(0.048, 0.022, uDay) * orbBell((qGlass.y + 0.82) / 0.13) * orbBell(qGlass.x / 0.46);
         float softbox = orbBell((z - 0.44 - 0.12 * n.x - 0.07 * uTilt.y) / 0.036);
-        clearGlass += mix(0.14, 0.16, uDay) * softbox * orbPwr(n.y, 11.0) * orbBell((n.x + 0.22 - 0.22 * uTilt.x) / 0.40);
+        clearGlass += mix(0.14, 0.16, uDay) * (1.0 + 0.22 * heroLOD) * softbox * orbPwr(n.y, 11.0) * orbBell((n.x + 0.22 - 0.22 * uTilt.x) / 0.40);
+        // Subtle environmental Fresnel rim bounce on larger glass spheres (dark obsidian picks up subtle room glow)
+        clearGlass += envAbsorb * fr * (1.0 - uDay) * 0.14 * liveRefract * (0.35 + 0.65 * (key + kick));
         clearGlass += fr * mix(0.09, -0.065, uDay) * (0.35 + 0.65 * (key + kick + abs(n.y) * 0.45));
 
         float3 darkDomeObsidian = float3(0.012, 0.014, 0.020)
@@ -2069,11 +2089,12 @@ fragment float4 uiSurfaceFragment(
         float k1 = F.mask1 * F.bright1 * waveWeight;
         float k2 = F.mask2 * F.bright2 * waveWeight;
 
+        float ePrism = (projA == 8 || projB == 8) ? 0.0 : e;
         float3 prism = float3(0.0);
         prism += F.warm  * (g1W * k1 * 0.88 + g2W * k2 * 0.72);
         prism += F.gold  * (g1G * k1 * 0.62 + crossing * 0.55 * waveWeight);
         prism += F.cyan  * (g1C * k1 * 0.94 + g2C * k2 * 0.78);
-        prism += F.deep  * (g1D * k1 * 0.82 + g2D * k2 * 0.68) * (0.48 + 0.72 * e);
+        prism += F.deep  * (g1D * k1 * 0.82 + g2D * k2 * 0.68) * (0.48 + 0.72 * ePrism);
         prism += F.spine * (g1S * k1 * 0.86 + g2S * k2 * 0.64 + crossing * 1.45 * waveWeight);
 
         // Superspace Companion Eye Optics (Luminous Plasma in Dark <-> Sculpted Obsidian-Jewel Glass in Light Opal!)
@@ -2173,7 +2194,7 @@ fragment float4 uiSurfaceFragment(
         float wS = (g1S * k1 + g2S * k2) + crossing * 1.05 * waveWeight;
         float wW = (g1W * k1 * 0.84 + g2W * k2 * 0.68) + g1G * k1 * 0.54;
         float wC = (g1C * k1 * 0.92 + g2C * k2 * 0.74);
-        float wD = (g1D * k1 * 0.52 + g2D * k2 * 0.42) * (0.50 + 0.50 * e);
+        float wD = (g1D * k1 * 0.52 + g2D * k2 * 0.42) * (0.50 + 0.50 * ePrism);
 
         float isAmberField = saturate(F.warm.r - F.cyan.b);
         float coolBias = smoothstep(-0.42, 0.42, (wC + wD) - wW);

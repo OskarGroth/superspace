@@ -22,7 +22,10 @@ public enum ChatView {
         imageCache: ChatImageTextureCache? = nil,
         onRequestSessionImage: ((String, String) -> Void)? = nil
     ) -> (clipPx: SIMD4<Float>, maxScrollY: Double, anchoredScrollY: Double?, viewportRectPt: CGRect) {
-        guard splitChatAlpha > 0.01 else { return (.zero, state.threadMaxScrollY, nil, .zero) }
+        guard splitChatAlpha > 0.01 else {
+            state.heroCompanionVisible = false
+            return (.zero, state.threadMaxScrollY, nil, .zero)
+        }
 
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -462,32 +465,20 @@ public enum ChatView {
             }
         }
 
-        // Empty-Stage Living Glass Companion Hero (116pt calm presence on open canvas when thread has no messages yet)
-        if visibleBlocks.isEmpty && !state.loadingEarlier && splitChatAlpha > 0.05 && threadH >= 190 {
-            state.heroCompanionVisible = true
+        // Empty-Stage Living Glass Companion Hero anchor: ChatView computes the centered 116pt anchor
+        // while SkyOverlayView flies the ONE unified Living Glass sphere smoothly between Hero & Sky Capsule!
+        // Never float above an active approval card (keeps approval buttons unobstructed & clickable).
+        if visibleBlocks.isEmpty && !state.loadingEarlier
+            && state.pendingRequests.isEmpty && state.livePendingCount == 0
+            && splitChatAlpha > 0.05 && threadH >= 190 {
             let heroSize: Float = min(124, max(84, min(cw * 0.28, threadH * 0.34)))
             let heroX = cx + (cw - heroSize) * 0.5
             let heroY = threadTop + (threadH - heroSize) * 0.44
-            let heroRect = CGRect(x: CGFloat(heroX), y: CGFloat(heroY), width: CGFloat(heroSize), height: CGFloat(heroSize))
-            state.lastSkyOrbCenterPt = CGPoint(x: heroRect.midX, y: heroRect.midY)
-
-            // Quiet ground lift shadow in Light Opal; clean floating presence in Dark Obsidian
-            let heroShadowAlpha = mixFloat(0.18, 0.14, light) * splitChatAlpha
-            ctx.addShadowRect(
-                x: heroX + heroSize * 0.08, y: heroY + heroSize * 0.14,
-                w: heroSize * 0.84, h: heroSize * 0.84,
-                radius: heroSize * 0.42, spread: 24, opacity: heroShadowAlpha
+            state.heroOrbAnchorRectPt = CGRect(
+                x: CGFloat(heroX), y: CGFloat(heroY),
+                width: CGFloat(heroSize), height: CGFloat(heroSize)
             )
-            let effectiveHeroLevel: Float = state.voiceRecording
-                ? state.voiceAudioLevel
-                : (state.isSpeakingReply ? max(0.18, state.speakingAudioLevel) : (state.agentPresenceProgress ?? 0))
-            ctx.addLivingOrb(
-                x: heroX, y: heroY, size: heroSize,
-                time: Float(state.elapsedTime),
-                params: state.skyOrbAnimator.params(audioLevel: effectiveHeroLevel),
-                opacity: splitChatAlpha,
-                clipPx: threadClipPx
-            )
+            state.heroCompanionVisible = true
         } else {
             state.heroCompanionVisible = false
         }

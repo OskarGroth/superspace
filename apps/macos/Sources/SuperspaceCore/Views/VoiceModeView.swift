@@ -21,7 +21,8 @@ public enum VoiceModeView {
         safeTopPt: Float,
         safeBottomPt: Float,
         voiceT: Float,
-        hasApprovalCard: Bool
+        hasApprovalCard: Bool,
+        approvalCardRectPt: CGRect? = nil
     ) {
         let alpha = smoothstep(0.14, 0.96, voiceT)
         guard alpha > 0.01 else { return }
@@ -115,92 +116,103 @@ public enum VoiceModeView {
             ctx.hitRegions.append(HitRegion(rectPt: personaRect, action: .voiceModeCyclePersona))
         }
 
-        // 2. Monumental Centered Living Glass Companion Orb
+        // 2. Monumental Centered Living Glass Companion Orb (strictly mutually exclusive with SkyOverlay at voiceT >= 0.25)
         let dockY = windowH - 96 - safeBottomPt
         let usableTop = topY + 34
-        let usableH = max(240, dockY - usableTop)
-        let baseOrbSize: Float = min(244, max(164, min(windowW * 0.30, usableH * 0.44)))
-        let entranceScale: Float = 0.86 + 0.14 * smoothstep(0.0, 1.0, voiceT)
-        let effectiveAudio: Float
-        if let beatProg = state.skyOrbAnimator.activeBeatProgress {
-            effectiveAudio = beatProg
-        } else if state.hasLiveVoiceTranscript {
-            effectiveAudio = state.voiceAudioLevel
-        } else if state.isSpeakingReply {
-            effectiveAudio = max(0.20, state.speakingAudioLevel)
-        } else if state.voiceRecording && !state.voiceModeMuted && state.livePhase != "working" && state.livePhase != "starting" {
-            effectiveAudio = state.voiceAudioLevel
-        } else {
-            effectiveAudio = state.agentPresenceProgress ?? 0
-        }
+        let statusReserveH: Float = 28
+        let approvalCeilY: Float = approvalCardRectPt.map { Float($0.minY) - 12 } ?? dockY
+        let orbRegionBottom = hasApprovalCard ? min(dockY, approvalCeilY) : dockY
+        let rawAvailableH = orbRegionBottom - usableTop
+        let orbAvailableH = hasApprovalCard ? (rawAvailableH - statusReserveH) : rawAvailableH
+        let hasRoomForOrb = !hasApprovalCard || orbAvailableH >= 52
+        let clampedOrbH = max(44, orbAvailableH)
+        let baseOrbSize: Float = hasApprovalCard
+            ? min(184, max(44, min(windowW * 0.26, clampedOrbH * 0.86)))
+            : min(244, max(164, min(windowW * 0.30, clampedOrbH * 0.44)))
+        let entranceScale: Float = 0.86 + 0.14 * smoothstep(0.25, 1.0, voiceT)
+        let effectiveAudio = state.effectiveAudioLevelForDisplayedOrb()
         // Subtle organic breath swell when speaking or listening (kept calm during showcase beats)
         let activelyVoicing = !state.skyOrbAnimator.isShowcaseRunning && (state.hasLiveVoiceTranscript || state.isSpeakingReply || (state.voiceRecording && !state.voiceModeMuted && state.livePhase != "working"))
         let audioSwell: Float = activelyVoicing ? (1.0 + min(0.055, effectiveAudio * 0.055)) : 1.0
-        let orbSize = baseOrbSize * entranceScale * audioSwell
+        let tapRecoil: Float = max(0.88, min(1.10, 1.0 + Float(state.orbTapRecoilSpring.position) * 0.075))
+        let orbSize = min(clampedOrbH * 0.90, baseOrbSize * entranceScale * audioSwell * tapRecoil)
         let orbCenterX = windowW * 0.5
-        let orbCenterY = usableTop + usableH * (hasApprovalCard ? 0.30 : (state.voiceModeShowCaptions ? 0.39 : 0.48))
+        let orbCenterY: Float = hasApprovalCard
+            ? (usableTop + clampedOrbH * 0.50)
+            : (usableTop + clampedOrbH * (state.voiceModeShowCaptions ? 0.39 : 0.48))
         let orbX = orbCenterX - orbSize * 0.5
         let orbY = orbCenterY - orbSize * 0.5
         let orbRect = CGRect(x: CGFloat(orbX), y: CGFloat(orbY), width: CGFloat(orbSize), height: CGFloat(orbSize))
 
-        // Anchor 3D head rotation & eye gaze lead directly onto the monumental hero orb
-        state.lastSkyOrbCenterPt = CGPoint(x: CGFloat(orbCenterX), y: CGFloat(orbCenterY))
+        let orbIntersectsApproval = approvalCardRectPt.map { orbRect.intersects($0.insetBy(dx: -4, dy: -4)) } ?? false
 
-        // Soft ambient lift shadow beneath the crystal sphere
-        let shadowOpacity = mixFloat(0.24, 0.12, light) * alpha
-        ctx.addShadowRect(
-            x: orbX + orbSize * 0.08,
-            y: orbY + orbSize * 0.14,
-            w: orbSize * 0.84,
-            h: orbSize * 0.84,
-            radius: orbSize * 0.42,
-            spread: 36,
-            opacity: shadowOpacity
-        )
+        // Strictly mutually exclusive orb handoff at voiceT == 0.25 (zero frames ever draw two orbs)
+        let voiceOrbAlpha = (voiceT >= 0.25) ? smoothstep(0.25, 0.65, voiceT) : 0.0
+        let drawVoiceOrb = (voiceT >= 0.25) && hasRoomForOrb && !orbIntersectsApproval
+        if drawVoiceOrb {
+            state.lastSkyOrbCenterPt = CGPoint(x: CGFloat(orbCenterX), y: CGFloat(orbCenterY))
 
-        ctx.addLivingOrb(
-            x: orbX,
-            y: orbY,
-            size: orbSize,
-            time: Float(state.elapsedTime),
-            params: state.skyOrbAnimator.params(audioLevel: effectiveAudio),
-            opacity: alpha
-        )
+            // Soft ambient lift shadow beneath the crystal sphere
+            let shadowOpacity = mixFloat(0.24, 0.12, light) * voiceOrbAlpha
+            ctx.addShadowRect(
+                x: orbX + orbSize * 0.08,
+                y: orbY + orbSize * 0.14,
+                w: orbSize * 0.84,
+                h: orbSize * 0.84,
+                radius: orbSize * 0.42,
+                spread: 36,
+                opacity: shadowOpacity
+            )
 
-        if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: orbRect, action: .voiceModeOrbTap))
+            ctx.addLivingOrb(
+                x: orbX,
+                y: orbY,
+                size: orbSize,
+                time: Float(state.elapsedTime),
+                params: state.skyOrbAnimator.params(audioLevel: effectiveAudio),
+                opacity: voiceOrbAlpha
+            )
+
+            if interactive {
+                ctx.hitRegions.append(HitRegion(rectPt: orbRect, action: .voiceModeOrbTap))
+            }
         }
 
-        // 3. Calm sentence-case status whisper beneath the orb
-        let statusY = orbY + orbSize + 24
-        let statusInfo = currentStatusLine(state: state)
-        let statusW = Float(atlas.measureWidth(text: statusInfo.text, role: .medium, sizePt: 13.0))
-        let hasDot = statusInfo.dotColor != nil
-        let dotSpan: Float = hasDot ? 13 : 0
-        let totalStatusW = statusW + dotSpan
-        let statusX = orbCenterX - totalStatusW * 0.5
-        if let dotCol = statusInfo.dotColor {
-            ctx.addSolidRect(
-                x: statusX,
-                y: statusY + 5.5,
-                w: 6,
-                h: 6,
-                radius: 3,
-                fill: dotCol,
-                border: .zero,
-                borderWidth: 0,
-                opacity: 0.92 * alpha
+        // 3. Calm sentence-case status whisper beneath the orb (suppressed when an approval card fills the viewport)
+        let statusY: Float = hasApprovalCard
+            ? (drawVoiceOrb ? (orbY + orbSize + 10) : (usableTop + 6))
+            : (orbY + orbSize + 24)
+        let hasRoomForStatus = !hasApprovalCard || (rawAvailableH >= 24 && (statusY + 18 <= orbRegionBottom))
+        if hasRoomForStatus {
+            let statusInfo = currentStatusLine(state: state)
+            let statusW = Float(atlas.measureWidth(text: statusInfo.text, role: .medium, sizePt: 13.0))
+            let hasDot = statusInfo.dotColor != nil
+            let dotSpan: Float = hasDot ? 13 : 0
+            let totalStatusW = statusW + dotSpan
+            let statusX = orbCenterX - totalStatusW * 0.5
+            if let dotCol = statusInfo.dotColor {
+                ctx.addSolidRect(
+                    x: statusX,
+                    y: statusY + 5.5,
+                    w: 6,
+                    h: 6,
+                    radius: 3,
+                    fill: dotCol,
+                    border: .zero,
+                    borderWidth: 0,
+                    opacity: 0.92 * alpha
+                )
+            }
+            ctx.drawLine(
+                statusInfo.text,
+                x: statusX + dotSpan,
+                y: statusY,
+                role: .medium,
+                sizePt: 13.0,
+                color: statusInfo.isAmber ? pal.warnAmber : pal.textMuted,
+                opacity: (statusInfo.isAmber ? 0.95 : 0.82) * alpha
             )
         }
-        ctx.drawLine(
-            statusInfo.text,
-            x: statusX + dotSpan,
-            y: statusY,
-            role: .medium,
-            sizePt: 13.0,
-            color: statusInfo.isAmber ? pal.warnAmber : pal.textMuted,
-            opacity: (statusInfo.isAmber ? 0.95 : 0.82) * alpha
-        )
 
         // 4. Subtle Editorial Live Captions (centered, generous breathing room, max 4 trailing lines)
         if state.voiceModeShowCaptions && !hasApprovalCard {

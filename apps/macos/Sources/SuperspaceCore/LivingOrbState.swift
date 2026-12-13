@@ -921,6 +921,11 @@ public final class LivingOrbAnimator {
         (activeBeat != nil || !beatQueue.isEmpty) && choreographyProtectedFromListening
     }
 
+    /// True while an interruptible local reaction/affect/poke beat is running (not a protected showcase or synced cue).
+    public var hasInterruptibleLocalChoreography: Bool {
+        (activeBeat != nil || !beatQueue.isEmpty) && !choreographyProtectedFromListening && !hasSyncedSpeechCue
+    }
+
     public var activeBeatLabel: String? {
         syncedSpeechCue?.label ?? activeBeat?.label
     }
@@ -964,6 +969,15 @@ public final class LivingOrbAnimator {
         choreographyProtectedFromListening = protectFromListening
         beatQueue = Array(beats.dropFirst())
         activateBeat(beats[0])
+    }
+
+    /// Cancels only interruptible local beats (pokes, local affect directives, turn reactions)
+    /// while leaving protected voice showcases and synced speech cues intact.
+    public func clearLocalChoreography() {
+        guard hasInterruptibleLocalChoreography else { return }
+        activeBeat = nil
+        activeBeatRemaining = 0
+        beatQueue.removeAll(keepingCapacity: true)
     }
 
     /// Cancels any active reaction choreography or synced speech cue (e.g. on `.needsYou` or user barge-in).
@@ -1101,6 +1115,11 @@ public final class LivingOrbAnimator {
                     activeBeat = nil
                     activeBeatRemaining = 0
                     choreographyProtectedFromListening = false
+                    // Return naturally to calm neutral `.curious` eyes once a transient beat finishes
+                    // so expired wink/amazed pokes never freeze at 0Hz on idle `.eyes` surfaces.
+                    if emoteB != .curious {
+                        setTargetEmote(.curious)
+                    }
                 }
             }
         }

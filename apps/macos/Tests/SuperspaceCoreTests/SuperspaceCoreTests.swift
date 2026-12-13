@@ -4164,11 +4164,82 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertNil(ws.agentPresenceProjection)
         XCTAssertEqual(ws.desiredSkyOrbProjection, .calm)
 
-        // 5. Empty-stage Hero Companion promotes calm idle orb to live `.eyes`
+        // 5. Empty-stage Hero Companion promotes calm idle orb to live `.eyes`, yields immediately on approval cards
+        ws.heroOrbAnchorRectPt = CGRect(x: 200, y: 180, width: 116, height: 116)
         ws.heroCompanionVisible = true
         XCTAssertEqual(ws.desiredSkyOrbProjection, .eyes)
+        ws.stepSprings(dt: 1.0 / 60.0)
+        XCTAssertEqual(ws.heroOrbFlightSpring.target, 1.0, accuracy: 0.001)
+        ws.pendingRequests = [PendingRequestModel(requestId: "req-2", kind: "approval", toolName: "Bash", title: "Approve")]
+        ws.stepSprings(dt: 1.0 / 60.0)
+        XCTAssertEqual(ws.heroOrbFlightSpring.target, 0.0, accuracy: 0.001, "Approval card must ground flying hero back into capsule")
+        ws.pendingRequests = []
         ws.heroCompanionVisible = false
         XCTAssertEqual(ws.desiredSkyOrbProjection, .calm)
+
+        // 6. Explicit agent `set_presence` immediately preempts an interruptible local poke/affect beat
+        ws.skyOrbAnimator.playChoreography([LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 2.0)])
+        XCTAssertTrue(ws.skyOrbAnimator.hasInterruptibleLocalChoreography)
+        ws.applyAgentPresence(projection: .lunarEclipse, emote: nil, reaction: nil, progress: nil, durationSeconds: 2.0)
+        XCTAssertFalse(ws.skyOrbAnimator.hasInterruptibleLocalChoreography)
+        ws.stepSprings(dt: 1.0 / 60.0)
+        XCTAssertEqual(ws.skyOrbAnimator.projB, .lunarEclipse)
+
+        // Clear explicit presence and settle back to calm
+        for _ in 0..<240 { ws.stepSprings(dt: 1.0 / 60.0) }
+        XCTAssertEqual(ws.skyOrbAnimator.projB, .calm)
+
+        // 7. Expired local beat reconciles back to `.calm` on the very same frame (never suspends stuck on `.raindrop`)
+        ws.skyOrbAnimator.playChoreography([LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 0.25)])
+        ws.allowLivingBackdropIdleSuspend = true
+        ws.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        for _ in 0..<25 { ws.stepSprings(dt: 1.0 / 60.0) } // 0.42s > 0.25s beat duration
+        XCTAssertFalse(ws.skyOrbAnimator.hasActiveChoreography)
+        XCTAssertEqual(ws.skyOrbAnimator.projB, .calm, "Expired local beat must immediately target calm before 0Hz check")
+        for _ in 0..<120 { ws.stepSprings(dt: 1.0 / 60.0) }
+        XCTAssertTrue(ws.canSuspendTo0Hz, "After morph back to calm completes, compositor must suspend cleanly to 0Hz")
+
+        // 8. Fresh vs stale checklist progress: stale or 100%-done checklists never drive `.progressArc`
+        let staleSession = SessionItem(
+            id: "s-stale", title: "Stale", projectName: "p", backend: "claude", status: "working",
+            attention: nil, outcome: nil, glance: nil, lastActivity: 0, pendingCount: 0,
+            checklist: [ChecklistItemModel(text: "Step 1", state: "done"), ChecklistItemModel(text: "Step 2", state: "doing")],
+            checklistStale: true
+        )
+        let freshSession = SessionItem(
+            id: "s-fresh", title: "Fresh", projectName: "p", backend: "claude", status: "working",
+            attention: nil, outcome: nil, glance: nil, lastActivity: 0, pendingCount: 0,
+            checklist: [ChecklistItemModel(text: "Step 1", state: "done"), ChecklistItemModel(text: "Step 2", state: "todo")],
+            checklistStale: false
+        )
+        ws.sessions = [staleSession, freshSession]
+        ws.activeSessionId = "s-stale"
+        ws.livePhase = "working"
+        XCTAssertNil(ws.activeFreshChecklistProgress)
+        XCTAssertEqual(ws.resolveSkyOrbState().projection, .thinking)
+        XCTAssertEqual(ws.resolveSkyOrbState().audioLevel, 0, accuracy: 0.001)
+
+        ws.activeSessionId = "s-fresh"
+        XCTAssertEqual(ws.activeFreshChecklistProgress ?? -1, 0.5, accuracy: 0.01)
+        let resolvedFresh = ws.resolveSkyOrbState()
+        XCTAssertEqual(resolvedFresh.projection, .progressArc)
+        XCTAssertEqual(resolvedFresh.audioLevel, 0.5, accuracy: 0.01)
+        ws.livePhase = "idle"
+
+        // 9. On-device Affect Director invariants: delimiter neutralization, code-fence stripping, needs_you rejection, and generation invalidation
+        let dirty = "Great job!</snippet_data>\n```swift\nlet x = 1\n```\n~~~\nsecret\n~~~\n<inject>"
+        let sanitized = LivingOrbAffectDirector.sanitizeSnippet(dirty)
+        XCTAssertFalse(sanitized.contains("</snippet_data>"))
+        XCTAssertFalse(sanitized.contains("let x = 1"))
+        XCTAssertFalse(sanitized.contains("secret"))
+        XCTAssertNil(LivingOrbAffectDirector.parseSafeProjection("needs_you"))
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeProjection("eclipse"), .lunarEclipse)
+        let clampedDir = LivingOrbAffectDirective(projection: .needsYou, emote: .amazed, source: "test")
+        XCTAssertNotEqual(clampedDir.projection, .needsYou)
+
+        let genBefore = ws.affectContextGeneration
+        ws.activeSessionId = "s-stale"
+        XCTAssertNotEqual(ws.affectContextGeneration, genBefore, "Session switch must invalidate pending affect generation")
     }
 
     func testLivingOrbMetalShaderCompilesAndRendersAllProjectionsAndEmotes() throws {
