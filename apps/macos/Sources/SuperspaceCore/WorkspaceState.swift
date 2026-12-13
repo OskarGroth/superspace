@@ -2108,8 +2108,12 @@ public final class WorkspaceState: @unchecked Sendable {
             }
             if livePhase == "working" || livePhase == "starting" {
                 let toolList = liveActiveTools.isEmpty ? activeToolNames : liveActiveTools.map(\.name)
+                let toolSummaries = liveActiveTools.compactMap(\.summary)
+                let latestPrompt = voiceModePendingPromptCaption ?? entries.last(where: { $0.kind == "user" })?.text
                 return LivingOrbReflex.workingProjection(
                     toolNames: toolList,
+                    toolSummaries: toolSummaries,
+                    userPrompt: latestPrompt,
                     hasConstellation: activeSessionHasConstellation
                 )
             }
@@ -2126,8 +2130,12 @@ public final class WorkspaceState: @unchecked Sendable {
         }
         if livePhase == "working" || livePhase == "starting" {
             let toolList = liveActiveTools.isEmpty ? activeToolNames : liveActiveTools.map(\.name)
+            let toolSummaries = liveActiveTools.compactMap(\.summary)
+            let latestPrompt = entries.last(where: { $0.kind == "user" })?.text
             return LivingOrbReflex.workingProjection(
                 toolNames: toolList,
+                toolSummaries: toolSummaries,
+                userPrompt: latestPrompt,
                 hasConstellation: activeSessionHasConstellation
             )
         }

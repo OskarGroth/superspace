@@ -4758,5 +4758,35 @@ final class SuperspaceCoreTests: XCTestCase {
             ChatEntry(id: "a2", kind: "assistant", text: "Here are all my modes and emotes!", toolName: nil, isError: false)
         ]
         XCTAssertEqual(VoiceModeView.latestTurnCaption(in: repliedEntries), .assistant("Here are all my modes and emotes!"))
+
+        // 10. Task-aware workingProjection uses tool summaries & user prompt intent across all cognitive modes
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Bash"], toolSummaries: ["swift test && npm run lint"], hasConstellation: false),
+            .converging
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Edit"], toolSummaries: ["VoiceModeView.swift"], hasConstellation: false),
+            .helix
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Bash"], toolSummaries: ["git status"], hasConstellation: false),
+            .exploring
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: ["Bash"], toolSummaries: ["rsync dist/"], hasConstellation: false),
+            .raindrop
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: [], userPrompt: "Build a SwiftUI audio visualizer", hasConstellation: false),
+            .helix
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: [], userPrompt: "Search the repo for voice barge-in", hasConstellation: false),
+            .exploring
+        )
+        XCTAssertEqual(
+            LivingOrbReflex.workingProjection(toolNames: [], userPrompt: "Explain quantum entanglement", hasConstellation: false),
+            .thinking
+        )
     }
 }

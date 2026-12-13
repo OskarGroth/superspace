@@ -168,27 +168,89 @@ public enum LivingOrbReaction: Equatable, Sendable {
 
 /// Zero-latency offline Tier-3 reflex classifiers for immediate user-prompt and tool-telemetry mapping.
 public enum LivingOrbReflex {
-    /// Classifies active tool names into the cleanest cognitive projection metaphor
-    /// (`exploring` for search/read/web, `converging` for test/build/diff/lint, `thinking` otherwise).
+    /// Classifies active tool telemetry (names + summaries) and current-turn user prompt intent
+    /// into the most expressive semantic Living Glass projection:
+    /// - `.orchestrating` (Orbital Planes): multi-agent / subagent / council / messaging
+    /// - `.converging` (Caustic Converging): tests, builds, lint, typecheck, diffs, reviews, commits
+    /// - `.helix` (Resonance Helix): writing/editing code, creating/patching artifacts, SwiftUI previews, design
+    /// - `.exploring` (Nebula Satin Silk): reading, searching, grep, web research, listing, inspecting
+    /// - `.raindrop` (Raindrop Ripples): shell commands, external MCP tools, client apps, sync/deploy
+    /// - `.thinking` (Ferrofluid Pearl): pure open-ended reasoning
     public static func workingProjection(
         toolNames: [String],
+        toolSummaries: [String] = [],
+        userPrompt: String? = nil,
         hasConstellation: Bool
     ) -> LivingOrbProjection {
-        let joined = toolNames.joined(separator: " ").lowercased()
-        if !joined.isEmpty {
-            let convergingTokens = ["test", "lint", "typecheck", "build", "verify", "diff", "check", "commit", "review"]
-            if convergingTokens.contains(where: { joined.contains($0) }) {
+        let toolJoined = (toolNames + toolSummaries)
+            .joined(separator: " ")
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !toolJoined.isEmpty {
+            let orchestratingTokens = ["spawn_agent", "send_message", "list_sessions", "read_session", "subagent", "swarm", "council", "agent"]
+            if hasConstellation || matchesAnyToken(toolJoined, tokens: orchestratingTokens) {
+                return .orchestrating
+            }
+            let convergingTokens = ["test", "vitest", "lint", "typecheck", "tsc", "build", "xcodebuild", "verify", "diff", "check", "commit", "review", "audit", "codesign"]
+            if matchesAnyToken(toolJoined, tokens: convergingTokens) {
                 return .converging
             }
-            let exploringTokens = ["search", "grep", "find", "glob", "read", "list", "web", "fetch", "browse", "inspect"]
-            if exploringTokens.contains(where: { joined.contains($0) }) {
+            let helixTokens = ["edit", "write", "multiedit", "notebookedit", "present_artifact", "patch_artifact", "propose_widget", "mutate_workspace", "swiftui"]
+            if matchesAnyToken(toolJoined, tokens: helixTokens) {
+                return .helix
+            }
+            let exploringTokens = ["search", "grep", "rg", "find", "glob", "read", "list", "web", "fetch", "browse", "inspect", "get_workspace", "status", "log"]
+            if matchesAnyToken(toolJoined, tokens: exploringTokens) {
                 return .exploring
             }
+            let raindropTokens = ["bash", "shell", "run_command", "mcp__", "external:", "present_client_app", "curl", "rsync", "ssh", "deploy"]
+            if matchesAnyToken(toolJoined, tokens: raindropTokens) {
+                return .raindrop
+            }
         }
+
         if hasConstellation {
             return .orchestrating
         }
+
+        // Before the first tool call fires (or during pure reasoning), infer immediate intent from the user's task prompt
+        if let prompt = userPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !prompt.isEmpty {
+            let promptOrchestrate = ["spawn", "subagent", "council", "astra", "orchestrate", "delegate", "team"]
+            if matchesAnyToken(prompt, tokens: promptOrchestrate) {
+                return .orchestrating
+            }
+            let promptConverge = ["test", "verify", "audit", "review", "lint", "typecheck", "diff", "commit", "merge", "deploy", "ship"]
+            if matchesAnyToken(prompt, tokens: promptConverge) {
+                return .converging
+            }
+            let promptHelix = ["build", "create", "design", "write", "edit", "implement", "refactor", "fix", "make", "swiftui", "artifact", "ui", "shader", "animate"]
+            if matchesAnyToken(prompt, tokens: promptHelix) {
+                return .helix
+            }
+            let promptExplore = ["search", "find", "look up", "research", "explore", "read", "check", "list", "inspect", "browse", "what is", "where is", "how does", "why"]
+            if matchesAnyToken(prompt, tokens: promptExplore) {
+                return .exploring
+            }
+        }
+
         return .thinking
+    }
+
+    private static func matchesAnyToken(_ haystack: String, tokens: [String]) -> Bool {
+        let words = Set(
+            haystack
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        )
+        for token in tokens {
+            if token.contains(" ") || token.contains("_") || token.contains(":") {
+                if haystack.contains(token) { return true }
+            } else if words.contains(token) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Lightweight offline lexical reflex on user-submitted prompts so the orb responds the
