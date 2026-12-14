@@ -9196,6 +9196,76 @@ final class SuperspaceCoreTests: XCTestCase {
             let path = "\(outDir)/08-settings-narrow-dark.png"
             XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: CGSize(width: 780, height: 820), backingScale: 2.0, captureToPNGPath: path))
         }
+
+        // 9. Milestone 9 — Open-Canvas Syntax-Highlighted File Viewer (Dark Obsidian & Light Opal)
+        for t in themes {
+            let s = makeDemoState(light: t.light)
+            s.companionSlots = [.fileViewer]
+            s.filePreview = FilePreviewModel(
+                path: "apps/macos/Sources/SuperspaceCore/Views/FileViewerView.swift",
+                kind: "code",
+                mime: "text/plain; charset=utf-8",
+                size: 4820,
+                truncated: false,
+                lines: [
+                    "import Foundation",
+                    "import CoreGraphics",
+                    "import simd",
+                    "",
+                    "/// Stateless open-canvas pure-Metal syntax-highlighted File Viewer.",
+                    "public enum FileViewerView {",
+                    "    public static let maxAskAgentLines: Int = 80",
+                    "    public static let maxAskAgentChars: Int = 4_000",
+                    "",
+                    "    /// Computes 1-based inclusive visible line range for `Ask agent`.",
+                    "    public static func visibleLineRange(",
+                    "        totalLines: Int,",
+                    "        scrollY: Float,",
+                    "        viewportHeight: Float",
+                    "    ) -> (start: Int, end: Int) {",
+                    "        guard totalLines > 0 else { return (1, 1) }",
+                    "        let firstIdx = max(0, Int(floor(max(0, scrollY) / lineHeightPt)))",
+                    "        let count = min(maxAskAgentLines, max(1, Int(ceil(viewportHeight / lineHeightPt))))",
+                    "        return (firstIdx + 1, min(totalLines, firstIdx + count))",
+                    "    }",
+                    "}"
+                ],
+                error: nil
+            )
+            s.snapSpaceSlotTransitions()
+            let path = "\(outDir)/09-file-viewer-\(t.suffix).png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+        }
+
+        // 10. Milestone 9 — Native Document & Plan Review Bar (`Proceed` / `Request changes`) (Dark Obsidian & Light Opal)
+        for t in themes {
+            let s = makeDemoState(light: t.light)
+            s.companionSlots = [.surface]
+            let planDoc = SpaceArtifact(
+                id: "art-plan-proof",
+                kind: "document",
+                title: "Adaptive Surface Architecture Plan",
+                content: """
+                Superspace separates calm **Focus Flow** from durable workspace layouts so agents surface decisions without clobbering your open canvas.
+
+                ## Key Decisions
+                - Keep **Focus Flow** and **Overview** 100% borderless on the open obsidian canvas.
+                - Require explicit human confirmation on `Proceed` and `Request changes` via revision-checked `POST /api/artifacts/:id/review`.
+                - Preserve **0Hz idle suspension** once Apple springs settle.
+                """,
+                sessionId: "demo-1",
+                updatedAt: 1_760_000_000_000,
+                surfacePayload: nil,
+                revision: 3,
+                reviewState: "review",
+                requestFeedback: true
+            )
+            s.spaceArtifacts = [planDoc]
+            s.selectedArtifactId = planDoc.id
+            s.snapSpaceSlotTransitions()
+            let path = "\(outDir)/10-doc-review-bar-\(t.suffix).png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+        }
     }
 
     // MARK: - Wave-3 Milestone 9: Zero-Tab-Out Code & Plan Craft
@@ -9325,7 +9395,7 @@ final class SuperspaceCoreTests: XCTestCase {
             XCTAssertFalse(ctx.layerText[ctx.activeLayer.rawValue].isEmpty, "Syntax-highlighted code glyphs must be emitted")
         }
 
-        // 4. `Ask agent` drafts bounded excerpt (<= 80 lines, <= 4,000 chars, path:Lstart-Lend) and NEVER auto-sends!
+        // 4. `Ask agent` drafts bounded excerpt (<= 80 TOTAL lines including envelope, <= 4,000 chars, path:Lstart-Lend) and NEVER auto-sends!
         let oversizedDraft = FileViewerView.formatAskAgentExcerpt(
             filePath: "Sources/LargeSample.swift",
             language: "swift",
@@ -9334,16 +9404,20 @@ final class SuperspaceCoreTests: XCTestCase {
             endLine: 120
         )
         XCTAssertLessThanOrEqual(oversizedDraft.count, FileViewerView.maxAskAgentChars)
-        XCTAssertTrue(oversizedDraft.hasPrefix("In `Sources/LargeSample.swift:L1-L80`:\n```swift\n"))
-        let excerptBodyLines = oversizedDraft.components(separatedBy: "\n").filter { $0.hasPrefix("public let line") }
-        XCTAssertLessThanOrEqual(excerptBodyLines.count, FileViewerView.maxAskAgentLines)
+        XCTAssertTrue(oversizedDraft.hasPrefix("In `Sources/LargeSample.swift:L1-L77`:\n```swift\n"))
+        let allOversizedLines = oversizedDraft.split(separator: "\n", omittingEmptySubsequences: false)
+        XCTAssertLessThanOrEqual(allOversizedLines.count, FileViewerView.maxAskAgentLines)
 
         controller.handle(action: .askAgentFileViewer(startLine: 5, endLine: 120))
         XCTAssertEqual(state.focusTarget, .composer)
         XCTAssertEqual(spy.focusComposerCalls, 1)
         XCTAssertEqual(spy.submitComposerCalls, 0, "Ask agent in FileViewerView must NEVER auto-send")
-        XCTAssertTrue(state.composerEditor.text.contains("Sources/LargeSample.swift:L5-L84"))
+        XCTAssertTrue(state.composerEditor.text.contains("Sources/LargeSample.swift:L5-L81"))
         XCTAssertLessThanOrEqual(state.composerEditor.text.count, FileViewerView.maxAskAgentChars)
+        XCTAssertLessThanOrEqual(
+            state.composerEditor.text.split(separator: "\n", omittingEmptySubsequences: false).count,
+            FileViewerView.maxAskAgentLines
+        )
 
         // 5. Binary/image kind renders read-only metadata summary without `Ask agent`
         state.filePreview = decodedImage
@@ -9612,6 +9686,7 @@ final class SuperspaceCoreTests: XCTestCase {
 
         for lightVal: Double in [0.0, 1.0] {
             state.themeSpring.snap(to: lightVal)
+            ctx.clearFrameLists()
             let scene = SceneBuilder.build(
                 ctx: ctx,
                 state: state,
@@ -9646,6 +9721,7 @@ final class SuperspaceCoreTests: XCTestCase {
         // Toggle to iPhone -> OSR lifecycle synced & SceneBuilder emits exact centered 390pt web viewport!
         controller.handle(action: .setWebPreviewViewportMode(.iphone))
         XCTAssertEqual(state.webPreviewViewportMode, .iphone)
+        ctx.clearFrameLists()
         let iphoneScene = SceneBuilder.build(
             ctx: ctx,
             state: state,
@@ -9664,6 +9740,16 @@ final class SuperspaceCoreTests: XCTestCase {
         )
         XCTAssertEqual(iphoneScene.webSlotGeo?.rectPt.width ?? 0, 390.0, accuracy: 0.01)
         XCTAssertEqual(iphoneScene.webSlotSizePt?.width ?? 0, 390.0, accuracy: 0.01)
+        let webRect = try XCTUnwrap(iphoneScene.webSlotRectPt)
+        let slotFocusHits = iphoneScene.hitRegions.filter {
+            if case .focusSlot(0) = $0.action { return true }
+            return false
+        }
+        XCTAssertFalse(slotFocusHits.isEmpty)
+        for hit in slotFocusHits {
+            XCTAssertEqual(hit.rectPt.minX, webRect.minX, accuracy: 0.5)
+            XCTAssertEqual(hit.rectPt.width, webRect.width, accuracy: 0.5)
+        }
 
         // Snap to Chat invokes callback and NEVER auto-sends!
         var snapCount = 0
@@ -9671,5 +9757,73 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .snapWebPreviewToChat)
         XCTAssertEqual(snapCount, 1)
         XCTAssertEqual(spy.submitComposerCalls, 0, "Snap to Chat must NEVER auto-send")
+    }
+
+    func testMilestone9AstraRound11HardeningRegressions() throws {
+        // 1. Query encoding preserves literal `+` as `%2B`
+        let encoded = SuperspaceClient.percentEncodeQueryValue("src/a+b/file+1.swift")
+        XCTAssertTrue(encoded.contains("%2B"), "Literal + must be percent-encoded as %2B")
+        XCTAssertFalse(encoded.contains("+"))
+
+        // 2. Ask agent excerpt keeps TOTAL lines <= 80 even under char-budget truncation
+        let longLines = (1...120).map { "let line\($0) = \"" + String(repeating: "x", count: 80) + "\"" }
+        let truncatedDraft = FileViewerView.formatAskAgentExcerpt(
+            filePath: "src/Long.swift",
+            language: "swift",
+            lines: longLines,
+            startLine: 1,
+            endLine: 120
+        )
+        XCTAssertLessThanOrEqual(truncatedDraft.count, FileViewerView.maxAskAgentChars)
+        XCTAssertLessThanOrEqual(
+            truncatedDraft.split(separator: "\n", omittingEmptySubsequences: false).count,
+            FileViewerView.maxAskAgentLines
+        )
+
+        // 3. Unique clientId per deliberate review submission; reused ONLY on explicit retry
+        let p1 = SuperspaceClient.buildDocumentReviewPayload(artifactId: "art-1", action: "changes_requested", note: "First note", expectedRevision: 2)
+        let p2 = SuperspaceClient.buildDocumentReviewPayload(artifactId: "art-1", action: "changes_requested", note: "Second note", expectedRevision: 2)
+        XCTAssertNotEqual(p1.clientId, p2.clientId, "Distinct deliberate submissions must not share a deterministic clientId")
+        let pRetry = SuperspaceClient.buildDocumentReviewPayload(artifactId: "art-1", action: "changes_requested", note: "First note", expectedRevision: 2, clientId: p1.clientId)
+        XCTAssertEqual(pRetry.clientId, p1.clientId)
+
+        // 4. UTF-16 > 2,000 note is rejected BEFORE submission without truncating/wiping the user's draft
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let selection = NativeTextSelectionController()
+        let controller = WorkspaceController(state: state, selection: selection)
+        let doc = SpaceArtifact(
+            id: "art-utf16",
+            kind: "document",
+            title: "Spec",
+            content: "# Spec",
+            sessionId: "sess-1",
+            updatedAt: 1,
+            surfacePayload: nil,
+            revision: 2,
+            reviewState: "review",
+            requestFeedback: true
+        )
+        state.spaceArtifacts = [doc]
+        state.selectedArtifactId = doc.id
+        state.companionSlots = [.surface]
+        controller.handle(action: .openDocumentReviewFeedback(artifactId: doc.id, revision: doc.revision))
+        let overLimitEmoji = String(repeating: "😀", count: 1_005) // 2,010 UTF-16 code units (> 2,000)
+        XCTAssertGreaterThan(overLimitEmoji.utf16.count, SuperspaceClient.maxDocumentReviewNoteUTF16)
+        state.documentReviewNoteEditor.setText(overLimitEmoji, selectEnd: true, recordUndo: false)
+        controller.handle(action: .submitDocumentReview(artifactId: doc.id, action: "changes_requested", expectedRevision: doc.revision))
+        XCTAssertEqual(state.documentReviewNoteEditor.text, overLimitEmoji, "Over-limit feedback must never be silently truncated or discarded")
+        XCTAssertEqual(state.focusTarget, .documentReviewNote)
+
+        // 5. Stale retry banner is cleared and NOT dispatched if live artifact moved to newer revision
+        state.documentReviewRetryBanner = DocumentReviewPendingRetry(
+            artifactId: doc.id,
+            revision: 1, // stale vs current doc.revision == 2
+            action: "approve",
+            note: nil,
+            clientId: "old-op-id",
+            errorMessage: "offline"
+        )
+        controller.handle(action: .retryDocumentReviewDelivery(artifactId: doc.id, revision: 1))
+        XCTAssertNil(state.documentReviewRetryBanner, "Stale revision retry banner must be cleared")
     }
 }

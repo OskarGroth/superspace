@@ -33,7 +33,8 @@ public enum FileViewerView {
     }
 
     /// Formats a clean fenced Markdown excerpt for 1-click `Ask agent` on the currently visible file lines.
-    /// Strictly bounded to `<= 80` lines and `<= 4,000` total characters, carrying `path:Lstart-Lend`.
+    /// Strictly bounded to `<= 80` TOTAL lines (including Markdown header, fences, and any truncation marker)
+    /// and `<= 4,000` total characters, carrying `path:Lstart-Lend`.
     public static func formatAskAgentExcerpt(
         filePath: String,
         language: String,
@@ -42,13 +43,15 @@ public enum FileViewerView {
         endLine: Int
     ) -> String {
         guard !lines.isEmpty else {
-            let fallback = "In `\(filePath)`:\n"
+            let fallback = "In `\(filePath)`:"
             return fallback.count <= maxAskAgentChars ? fallback : String(fallback.prefix(maxAskAgentChars))
         }
 
+        // Reserve 3 envelope lines (`In \`path\`:`, opening fence, closing fence) inside the 80-line ceiling.
+        let maxSourceLines = max(1, maxAskAgentLines - 3)
         let clampedStart = max(1, min(startLine, lines.count))
         let requestedEnd = max(clampedStart, min(endLine, lines.count))
-        let cappedEnd = min(requestedEnd, clampedStart + maxAskAgentLines - 1)
+        let cappedEnd = min(requestedEnd, clampedStart + maxSourceLines - 1)
         let slice = Array(lines[(clampedStart - 1)...(cappedEnd - 1)])
 
         let cleanLang = sanitizeFenceLanguage(language)
@@ -56,14 +59,17 @@ public enum FileViewerView {
             ? "\(filePath):L\(clampedStart)"
             : "\(filePath):L\(clampedStart)-L\(cappedEnd)"
         let prefix = "In `\(rangeTag)`:\n```\(cleanLang)\n"
-        let suffix = "\n```\n"
+        let suffix = "\n```"
         let body = slice.joined(separator: "\n")
         let full = prefix + body + suffix
         if full.count <= maxAskAgentChars {
             return full
         }
 
+        // Character-bounded truncation: also reserve 1 line for `… (truncated)` so total lines stay <= maxAskAgentLines.
         let truncationMarker = "\n… (truncated)"
+        let maxTruncatedSourceLines = max(1, maxAskAgentLines - 4)
+        let truncatedSlice = Array(slice.prefix(maxTruncatedSourceLines))
         let budget = max(0, maxAskAgentChars - prefix.count - suffix.count)
         if budget <= truncationMarker.count {
             let trimmedPrefix = String(prefix.prefix(max(0, maxAskAgentChars - suffix.count)))
@@ -72,7 +78,7 @@ public enum FileViewerView {
 
         let bodyBudget = budget - truncationMarker.count
         var acc = ""
-        for (idx, line) in slice.enumerated() {
+        for (idx, line) in truncatedSlice.enumerated() {
             let piece = (idx == 0 ? "" : "\n") + line
             if acc.count + piece.count <= bodyBudget {
                 acc += piece
@@ -459,11 +465,20 @@ public enum FileViewerView {
                 )
 
                 let rawLine = preview.lines[idx]
-                let visibleCode = atlas.truncateSingleLine(
-                    text: rawLine,
+                let expandedLine = rawLine.replacingOccurrences(of: "\t", with: "    ")
+                let leadingSpaceCount = expandedLine.prefix(while: { $0 == " " }).count
+                let indentStr = leadingSpaceCount > 0 ? String(repeating: " ", count: leadingSpaceCount) : ""
+                let indentW = leadingSpaceCount > 0
+                    ? Float(atlas.measureWidth(text: indentStr, role: .mono, sizePt: 11.5))
+                    : 0.0
+                let tailText = leadingSpaceCount > 0 ? String(expandedLine.dropFirst(leadingSpaceCount)) : expandedLine
+                let remainingW = max(24.0, codeMaxW - indentW)
+                let visibleTail = atlas.truncateSingleLine(
+                    text: tailText,
                     role: .mono, sizePt: 11.5,
-                    maxWidthPt: CGFloat(codeMaxW)
+                    maxWidthPt: CGFloat(remainingW)
                 )
+                let visibleCode = indentStr + visibleTail
 
                 if alpha > 0.5 && drawY + lineH >= bodyTop && drawY <= bodyTop + bodyH {
                     let measuredW = max(12, atlas.measureWidth(text: visibleCode, role: .mono, sizePt: 11.5))

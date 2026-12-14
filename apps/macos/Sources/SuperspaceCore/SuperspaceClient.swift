@@ -2182,15 +2182,81 @@ public final class SuperspaceClient: @unchecked Sendable {
         )
     }
 
+    internal struct AtomicRequestContext {
+        let baseURL: URL
+        let origin: String
+        let verifiedSecret: String?
+        let clientDeviceId: String?
+        let session: URLSession
+    }
+
+    internal func snapshotRequestContext() -> AtomicRequestContext {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return AtomicRequestContext(
+            baseURL: _baseURL,
+            origin: Self.canonicalOrigin(for: _baseURL),
+            verifiedSecret: _verifiedSecret,
+            clientDeviceId: _clientDeviceId,
+            session: _session
+        )
+    }
+
+    internal static func makeAuthenticatedPost(
+        url: URL,
+        body: [String: Any],
+        context: AtomicRequestContext
+    ) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(context.origin, forHTTPHeaderField: "Origin")
+        if let devId = context.clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
+        if let key = context.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return req
+    }
+
+    /// Percent-encodes a single URL query parameter value, explicitly encoding literal `+` as `%2B`
+    /// so Express/URLSearchParams never decode `+` as a space.
+    public static func percentEncodeQueryValue(_ value: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=#%?")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    /// Synchronously allocates the next generation for a session file search so late-starting async tasks
+    /// can never supersede a newer user query.
+    public func beginSessionFilesFetch() -> UInt64 {
+        stateLock.withLock {
+            sessionFilesFetchGen &+= 1
+            return sessionFilesFetchGen
+        }
+    }
+
+    /// Synchronously allocates the next generation for a file preview fetch so late-starting async tasks
+    /// can never supersede a newer file selection.
+    public func beginFilePreviewFetch() -> UInt64 {
+        stateLock.withLock {
+            filePreviewFetchGen &+= 1
+            return filePreviewFetchGen
+        }
+    }
+
     /// Debounces live query fetches while typing in `⌘P` Quick File Picker.
     public func scheduleSessionFilesFetch(sessionId: String, query: String) {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        let gen = beginSessionFilesFetch()
         let prevTask: Task<Void, Never>? = stateLock.withLock {
             let old = sessionFilesDebounceTask
             sessionFilesDebounceTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 90_000_000)
                 guard !Task.isCancelled, let self else { return }
-                _ = await self.fetchSessionFiles(sessionId: sessionId, query: query)
+                _ = await self.fetchSessionFiles(sessionId: sessionId, query: query, generation: gen)
             }
             return old
         }
@@ -2198,36 +2264,41 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Fetches matching relative file paths for a session (`GET /api/sessions/:id/files?q=...`).
-    /// Commits strictly on main thread iff origin, active session, and fetch sequence still match.
+    /// Captures an immutable host/auth context and commits strictly on main thread iff origin, active session,
+    /// and fetch sequence still match.
     @discardableResult
-    public func fetchSessionFiles(sessionId: String, query: String = "") async -> [String]? {
+    public func fetchSessionFiles(
+        sessionId: String,
+        query: String = "",
+        generation: UInt64? = nil
+    ) async -> [String]? {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"),
-              let encodedSid = Self.encodePathSegment(sessionId),
-              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+              let encodedSid = Self.encodePathSegment(sessionId) else {
+            return nil
+        }
+        let ctx = snapshotRequestContext()
+        let myGen = generation ?? beginSessionFilesFetch()
+        guard var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
         comps.percentEncodedPath = "/api/sessions/\(encodedSid)/files"
-        comps.queryItems = [URLQueryItem(name: "q", value: query)]
+        comps.percentEncodedQuery = "q=\(Self.percentEncodeQueryValue(query))"
         guard let url = comps.url else { return nil }
 
-        let reqOrigin = originString
-        let myGen: UInt64 = stateLock.withLock {
-            sessionFilesFetchGen &+= 1
-            return sessionFilesFetchGen
+        var req = URLRequest(url: url)
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
         }
 
-        var req = URLRequest(url: url)
-        applyAuthHeaders(to: &req)
-
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await ctx.session.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let files = Self.parseSessionFiles(data) else {
                 return nil
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state else { return }
-                guard self.originString == reqOrigin else { return }
+                guard self.originString == ctx.origin else { return }
                 guard s.activeSessionId == sessionId else { return }
                 let isLatest = self.stateLock.withLock { self.sessionFilesFetchGen == myGen }
                 guard isLatest else { return }
@@ -2243,32 +2314,34 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Fetches verified read-only workspace file preview metadata & inline text (`GET /api/sessions/:id/file?path=...&meta=1`).
-    /// Commits strictly on main thread iff origin, `state.activeSessionId == sessionId`, and latest request sequence match.
+    /// Captures an immutable host/auth context and commits strictly on main thread iff origin, `state.activeSessionId`,
+    /// requested path, and latest request sequence match.
     @discardableResult
-    public func fetchFilePreview(sessionId: String, path: String) async -> FilePreviewModel? {
+    public func fetchFilePreview(
+        sessionId: String,
+        path: String,
+        generation: UInt64? = nil
+    ) async -> FilePreviewModel? {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), !path.isEmpty,
-              let encodedSid = Self.encodePathSegment(sessionId),
-              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+              let encodedSid = Self.encodePathSegment(sessionId) else {
+            return nil
+        }
+        let ctx = snapshotRequestContext()
+        let myGen = generation ?? beginFilePreviewFetch()
+        guard var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
         comps.percentEncodedPath = "/api/sessions/\(encodedSid)/file"
-        comps.queryItems = [
-            URLQueryItem(name: "path", value: path),
-            URLQueryItem(name: "meta", value: "1")
-        ]
+        comps.percentEncodedQuery = "path=\(Self.percentEncodeQueryValue(path))&meta=1"
         guard let url = comps.url else { return nil }
 
-        let reqOrigin = originString
-        let myGen: UInt64 = stateLock.withLock {
-            filePreviewFetchGen &+= 1
-            return filePreviewFetchGen
+        var req = URLRequest(url: url)
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
         }
 
-        var req = URLRequest(url: url)
-        applyAuthHeaders(to: &req)
-
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await ctx.session.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let result: FilePreviewModel
             if status == 200, let parsed = Self.parseFilePreview(data) {
@@ -2297,8 +2370,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state else { return }
-                guard self.originString == reqOrigin else { return }
+                guard self.originString == ctx.origin else { return }
                 guard s.activeSessionId == sessionId else { return }
+                guard s.filePreviewLoadingPath == nil || s.filePreviewLoadingPath == path else { return }
                 let isLatest = self.stateLock.withLock { self.filePreviewFetchGen == myGen }
                 guard isLatest else { return }
                 s.filePreview = result
@@ -2320,8 +2394,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             )
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state else { return }
-                guard self.originString == reqOrigin else { return }
+                guard self.originString == ctx.origin else { return }
                 guard s.activeSessionId == sessionId else { return }
+                guard s.filePreviewLoadingPath == nil || s.filePreviewLoadingPath == path else { return }
                 let isLatest = self.stateLock.withLock { self.filePreviewFetchGen == myGen }
                 guard isLatest else { return }
                 s.filePreview = errModel
@@ -4619,7 +4694,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                         guard let self, self.originString == currentOrigin, let s = self.state else { return }
                         s.connected = false
                         s.needsPairing = true
-                        s.statusLabel = "Pairing required (⌘P)"
+                        s.statusLabel = "Pairing required (⌘,)"
                         if allowDemo {
                             s.populateOfflineFallbackIfEmpty()
                             self.syncShadowSessionIds(from: s)

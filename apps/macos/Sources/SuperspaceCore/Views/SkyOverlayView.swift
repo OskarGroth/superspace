@@ -613,7 +613,21 @@ public enum SkyOverlayView {
                 // When Live Web Preview (`.web`) is open, surface detected dev ports, borderless responsive
                 // viewport switcher (`Desktop | iPhone`), and 1-click `Snap to Chat` cleanly inside the
                 // hover-revealed top ribbon (never floating on top of or clipping the webpage itself!).
+                // Reserve width for viewport + snapshot controls FIRST so optional dev port labels never crowd them out.
                 if webSlotRectPt != nil && webSlotOpacity > 0.3 {
+                    let modes: [WebPreviewViewportMode] = [.desktop, .iphone]
+                    let segPadX: Float = 9.0
+                    let segWidths: [Float] = modes.map { mode in
+                        Float(atlas.measureWidth(text: mode.label, role: .medium, sizePt: 11.2)) + segPadX * 2
+                    }
+                    let trackPad: Float = 2.0
+                    let trackW: Float = segWidths.reduce(0, +) + trackPad * 2
+                    let snapLabel = "Snap to Chat"
+                    let snapTextW = Float(atlas.measureWidth(text: snapLabel, role: .medium, sizePt: 11.2))
+                    let snapW = snapTextW + 18.0
+                    let reservedControlsW = trackW + 10.0 + snapW + 12.0
+                    let portsMaxX = leftMaxX - reservedControlsW
+
                     if !state.previewStatus.ports.isEmpty {
                         let filteredPorts = state.previewStatus.ports.filter {
                             !$0.command.localizedCaseInsensitiveContains("ControlCenter")
@@ -624,7 +638,7 @@ public enum SkyOverlayView {
                             let lbl = ":\(p.port) \(p.command)"
                             let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 11.0, maxWidthPt: 110)
                             let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 11.0))
-                            if lx + pw > leftMaxX { break }
+                            if lx + pw > portsMaxX { break }
                             ctx.drawLine(
                                 shortLbl,
                                 x: lx, y: textY + 0.5,
@@ -650,13 +664,6 @@ public enum SkyOverlayView {
                     }
 
                     // Compact borderless `Desktop | iPhone` responsive viewport toggle
-                    let modes: [WebPreviewViewportMode] = [.desktop, .iphone]
-                    let segPadX: Float = 9.0
-                    let segWidths: [Float] = modes.map { mode in
-                        Float(atlas.measureWidth(text: mode.label, role: .medium, sizePt: 11.2)) + segPadX * 2
-                    }
-                    let trackPad: Float = 2.0
-                    let trackW: Float = segWidths.reduce(0, +) + trackPad * 2
                     let trackH: Float = 22.0
                     let trackY: Float = rowMidY - trackH * 0.5
                     let trackFill = mixColor(
@@ -709,9 +716,6 @@ public enum SkyOverlayView {
                     }
 
                     // Quiet borderless `Snap to Chat` pill (single-shot IOSurface PNG capture -> pending attachments, NEVER auto-sends)
-                    let snapLabel = "Snap to Chat"
-                    let snapTextW = Float(atlas.measureWidth(text: snapLabel, role: .medium, sizePt: 11.2))
-                    let snapW = snapTextW + 18.0
                     let snapH: Float = 22.0
                     let snapY: Float = rowMidY - snapH * 0.5
                     if lx + snapW <= leftMaxX {

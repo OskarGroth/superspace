@@ -377,7 +377,9 @@ public enum NativeSurfaceView {
             let sendW = min(width, max(116, Float(atlas.measureWidth(text: sendLabel, role: .semibold, sizePt: 12.0)) + 26))
             let cancelLabel = "Cancel"
             let cancelW = min(width, max(72, Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 12.0)) + 22))
-            let canSend = !trimmedNote.isEmpty && !isSubmitting
+            let utf16Count = trimmedNote.utf16.count
+            let isTooLong = utf16Count > SuperspaceClient.maxDocumentReviewNoteUTF16
+            let canSend = !trimmedNote.isEmpty && !isTooLong && !isSubmitting
 
             let sendRect = UIPrimitives.drawPrimaryButton(
                 ctx: ctx,
@@ -404,6 +406,22 @@ public enum NativeSurfaceView {
                 clipPx: clipPx
             )
             appendClippedHit(cancelRect, action: .cancelDocumentReviewFeedback, label: "Cancel feedback")
+
+            if utf16Count >= 1_600 {
+                let countLabel = isTooLong
+                    ? "\(utf16Count) / 2,000 · too long"
+                    : "\(utf16Count) / 2,000"
+                let countW = Float(atlas.measureWidth(text: countLabel, role: .mono, sizePt: 10.6))
+                let countColor = isTooLong ? pal.badRose : pal.textMuted
+                if cancelX + cancelW + 10 + countW <= x + width {
+                    ctx.drawLine(
+                        countLabel,
+                        x: x + width - countW, y: cancelY + 8.5,
+                        role: .mono, sizePt: 10.6,
+                        color: countColor, opacity: alpha * 0.92, clipPx: clipPx
+                    )
+                }
+            }
             cy = cancelY + 38
         }
 

@@ -442,8 +442,11 @@ public final class CommandPaletteController {
         var list: [Candidate] = []
         list.reserveCapacity(state.sessionFiles.count)
         for (idx, rawPath) in state.sessionFiles.enumerated() {
-            let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !path.isEmpty else { continue }
+            guard !rawPath.isEmpty,
+                  !rawPath.contains("\n"),
+                  !rawPath.contains("\r"),
+                  !rawPath.contains("\0") else { continue }
+            let path = rawPath
             let nsPath = path as NSString
             let leaf = nsPath.lastPathComponent
             let dir = nsPath.deletingLastPathComponent

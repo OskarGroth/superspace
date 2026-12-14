@@ -1528,12 +1528,13 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             _inFlightResizeSentAt = 0
         }
         let scaleChanged = _desiredScale > 0 && _lastRequestedScale > 0 && abs(_desiredScale - _lastRequestedScale) >= 0.05
+        let exactMatched = (_desiredSizePt.0 == _lastRequestedSizePt.0 && _desiredSizePt.1 == _lastRequestedSizePt.1)
         let desiredQ = (
             Self.quantizeDragDimension(_desiredSizePt.0, minVal: Self.minViewportWidthPt, maxVal: Self.maxViewportWidthPt),
             Self.quantizeDragDimension(_desiredSizePt.1, minVal: Self.minViewportHeightPt, maxVal: Self.maxViewportHeightPt)
         )
         let needsUpdate = (_desiredSizePt.0 >= Self.minViewportWidthPt && _desiredSizePt.1 >= Self.minViewportHeightPt) &&
-            (desiredQ.0 != _lastRequestedSizePt.0 || desiredQ.1 != _lastRequestedSizePt.1 || scaleChanged)
+            (scaleChanged || (!exactMatched && (desiredQ.0 != _lastRequestedSizePt.0 || desiredQ.1 != _lastRequestedSizePt.1)))
 
         if needsUpdate && _inFlightResizeSeq == 0 {
             let now = CFAbsoluteTimeGetCurrent()
@@ -1590,6 +1591,11 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         }
 
         let scaleChanged = _desiredScale > 0 && _lastRequestedScale > 0 && abs(_desiredScale - _lastRequestedScale) >= 0.05
+        let exactMatched = (exactW == _lastRequestedSizePt.0 && exactH == _lastRequestedSizePt.1)
+        if !scaleChanged && exactMatched {
+            stateLock.unlock()
+            return
+        }
         let targetW = settleExact ? exactW : Self.quantizeDragDimension(exactW, minVal: Self.minViewportWidthPt, maxVal: Self.maxViewportWidthPt)
         let targetH = settleExact ? exactH : Self.quantizeDragDimension(exactH, minVal: Self.minViewportHeightPt, maxVal: Self.maxViewportHeightPt)
 

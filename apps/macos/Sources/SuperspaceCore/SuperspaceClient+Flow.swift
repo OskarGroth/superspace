@@ -807,9 +807,13 @@ public extension SuperspaceClient {
         }
     }
 
+    /// Server-enforced maximum feedback note length in UTF-16 code units (`server/spaces.ts`).
+    static let maxDocumentReviewNoteUTF16: Int = 2_000
+
     /// Builds the canonical `POST /api/artifacts/:id/review` payload for reviewable `document`/plan artifacts.
     /// Maps `"request_changes"` -> server-canonical `"changes_requested"`, attaches `expectedRevision`,
-    /// and generates a safe deterministic idempotency `clientId` (`/^[\w:-]{1,120}$/`).
+    /// and generates a unique per-submission idempotency `clientId` (`/^[\w:-]{1,120}$/`) unless explicitly
+    /// retrying a prior delivery with its saved `clientId`.
     static func buildDocumentReviewPayload(
         artifactId: String,
         action: String,
@@ -825,10 +829,8 @@ public extension SuperspaceClient {
             if let existing = clientId?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
                 return String(existing.prefix(120))
             }
-            let safeArt = artifactId.map { ch -> Character in
-                (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == ":")) ? ch : "_"
-            }
-            let raw = "native-doc-\(String(safeArt))-\(expectedRevision)-\(normalizedAction)"
+            let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            let raw = "native-doc-\(expectedRevision)-\(normalizedAction)-\(nonce)"
             return String(raw.prefix(120))
         }()
 
@@ -838,14 +840,14 @@ public extension SuperspaceClient {
             "clientId": resolvedClientId
         ]
         if let trimmedNote, !trimmedNote.isEmpty {
-            body["note"] = String(trimmedNote.prefix(2000))
+            body["note"] = trimmedNote
         }
         return (normalizedAction, resolvedClientId, body)
     }
 
     /// Submits a human-authenticated review (`"approve"` or `"changes_requested"`) for a reviewable `document` artifact
-    /// via `POST /api/artifacts/:id/review` with `Origin` + pairing headers (`makeAuthenticatedPost`).
-    /// Handles `delivered == false` by surfacing a calm retry banner strictly scoped to `(artifactId, revision)`.
+    /// via `POST /api/artifacts/:id/review` with an atomic host/auth snapshot (`Origin` + pairing headers).
+    /// Handles `delivered == false` by surfacing a calm retry banner strictly scoped to `(artifactId, revision, clientId)`.
     @discardableResult
     func submitDocumentReview(
         artifactId: String,
@@ -854,8 +856,9 @@ public extension SuperspaceClient {
         expectedRevision: Int,
         retryClientId: String? = nil
     ) async -> Bool {
+        let ctx = snapshotRequestContext()
         guard let encoded = Self.encodePathSegment(artifactId),
-              let url = URL(string: "/api/artifacts/\(encoded)/review", relativeTo: baseURL) else {
+              let url = URL(string: "/api/artifacts/\(encoded)/review", relativeTo: ctx.baseURL) else {
             return false
         }
         let built = Self.buildDocumentReviewPayload(
@@ -868,9 +871,19 @@ public extension SuperspaceClient {
         let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         if built.action == "changes_requested" && (trimmedNote?.isEmpty != false) && retryClientId == nil {
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state else { return }
+                guard let self, self.originString == ctx.origin, let s = self.state else { return }
                 s.composerStatusNote = "Add a brief note describing the requested changes"
                 s.composerStatusExpiry = s.elapsedTime + 2.8
+                s.markDirty()
+            }
+            return false
+        }
+        if let trimmedNote, trimmedNote.utf16.count > Self.maxDocumentReviewNoteUTF16 {
+            let count = trimmedNote.utf16.count
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.originString == ctx.origin, let s = self.state else { return }
+                s.composerStatusNote = "Feedback exceeds 2,000 characters (\(count)/2,000)"
+                s.composerStatusExpiry = s.elapsedTime + 3.2
                 s.markDirty()
             }
             return false
@@ -878,14 +891,14 @@ public extension SuperspaceClient {
 
         let submitKey = "\(artifactId)#\(expectedRevision)"
         DispatchQueue.main.async { [weak self] in
-            guard let s = self?.state else { return }
+            guard let self, self.originString == ctx.origin, let s = self.state else { return }
             s.documentReviewSubmittingKey = submitKey
             s.markDirty()
         }
 
-        let req = makeAuthenticatedPost(url: url, body: built.body)
+        let req = Self.makeAuthenticatedPost(url: url, body: built.body, context: ctx)
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await ctx.session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             if code >= 200 && code < 300 {
@@ -895,29 +908,49 @@ public extension SuperspaceClient {
                 let updatedRevision = (artObj?["revision"] as? Int)
                     ?? (artObj?["revision"] as? Double).map { Int($0) }
                     ?? expectedRevision
+                let returnedClientId = artObj?["reviewClientId"] as? String
+                let matchesSubmittedOp = (returnedClientId == built.clientId)
                 let pendingDelivery = (artObj?["reviewPendingDelivery"] as? Bool) ?? !delivered
                 DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state else { return }
+                    guard let self, self.originString == ctx.origin, let s = self.state else { return }
                     if s.documentReviewSubmittingKey == submitKey {
                         s.documentReviewSubmittingKey = nil
                     }
+                    let ownsOpenEditor = (s.documentReviewFeedbackOpenForKey == submitKey)
                     if pendingDelivery {
-                        s.documentReviewRetryBanner = DocumentReviewPendingRetry(
-                            artifactId: artifactId,
-                            revision: updatedRevision,
-                            action: built.action,
-                            note: trimmedNote,
-                            clientId: built.clientId,
-                            errorMessage: deliveryError
-                        )
-                        s.documentReviewFeedbackOpenForKey = nil
-                        s.composerStatusNote = "Review saved — waiting for session delivery"
+                        if matchesSubmittedOp {
+                            s.documentReviewRetryBanner = DocumentReviewPendingRetry(
+                                artifactId: artifactId,
+                                revision: updatedRevision,
+                                action: built.action,
+                                note: trimmedNote,
+                                clientId: built.clientId,
+                                errorMessage: deliveryError
+                            )
+                            s.composerStatusNote = "Review saved — waiting for session delivery"
+                        } else {
+                            if s.documentReviewRetryBanner?.artifactId == artifactId {
+                                s.documentReviewRetryBanner = nil
+                            }
+                            s.composerStatusNote = "Document updated — refreshing"
+                        }
+                        if ownsOpenEditor {
+                            s.documentReviewFeedbackOpenForKey = nil
+                            if s.focusTarget == .documentReviewNote {
+                                s.focusTarget = .none
+                            }
+                        }
                     } else {
                         if s.documentReviewRetryBanner?.artifactId == artifactId {
                             s.documentReviewRetryBanner = nil
                         }
-                        s.documentReviewFeedbackOpenForKey = nil
-                        s.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                        if ownsOpenEditor {
+                            s.documentReviewFeedbackOpenForKey = nil
+                            s.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                            if s.focusTarget == .documentReviewNote {
+                                s.focusTarget = .none
+                            }
+                        }
                         s.composerStatusNote = (built.action == "approve") ? "Approved — proceeding" : "Changes requested"
                     }
                     s.composerStatusExpiry = s.elapsedTime + 3.0
@@ -930,12 +963,20 @@ public extension SuperspaceClient {
 
             let errMsg = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state else { return }
+                guard let self, self.originString == ctx.origin, let s = self.state else { return }
                 if s.documentReviewSubmittingKey == submitKey {
                     s.documentReviewSubmittingKey = nil
                 }
                 if code == 409 {
-                    s.documentReviewFeedbackOpenForKey = nil
+                    if s.documentReviewFeedbackOpenForKey == submitKey {
+                        s.documentReviewFeedbackOpenForKey = nil
+                        if s.focusTarget == .documentReviewNote {
+                            s.focusTarget = .none
+                        }
+                    }
+                    if s.documentReviewRetryBanner?.artifactId == artifactId {
+                        s.documentReviewRetryBanner = nil
+                    }
                     s.composerStatusNote = "Document updated — refreshing"
                 } else {
                     s.composerStatusNote = (errMsg?.isEmpty == false)
@@ -950,7 +991,7 @@ public extension SuperspaceClient {
             return false
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state else { return }
+                guard let self, self.originString == ctx.origin, let s = self.state else { return }
                 if s.documentReviewSubmittingKey == submitKey {
                     s.documentReviewSubmittingKey = nil
                 }

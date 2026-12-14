@@ -3756,6 +3756,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.activeFullscreenSlotIndex = idx
             let kind = state.companionSlots[idx]
             if kind == .web, let webRect = webSlotRectPt() {
+                guard webRect.contains(pt) else {
+                    controller.setFocus(.none)
+                    return
+                }
                 controller.setFocus(.webPreview)
                 if state.presentationMode == .window && pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
                     window?.performDrag(with: event)
@@ -3834,10 +3838,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let hitSlot = slotKindAndRect(at: pt) {
             state.activeFullscreenSlotIndex = hitSlot.index
             if hitSlot.kind == .web {
+                guard let webRect = webSlotRectPt(), webRect.contains(pt) else {
+                    controller.setFocus(.none)
+                    return
+                }
                 controller.setFocus(.webPreview)
                 osrMouseDownActive = true
                 osrPressedButton = "left"
-                let rel = clampedOSRPoint(for: pt, in: hitSlot.rect)
+                let rel = clampedOSRPoint(for: pt, in: webRect)
                 lastOsrMousePt = rel
                 osrBridge.sendMouseDown(
                     xPt: rel.x,
@@ -4200,7 +4208,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let hit = slotKindAndRect(at: pt) {
             switch hit.kind {
             case .web:
-                let webRect = renderer.lastScene?.webSlotRectPt ?? hit.rect
+                guard let webRect = renderer.lastScene?.webSlotRectPt, webRect.contains(pt) else {
+                    return
+                }
                 let rel = clampedOSRPoint(for: pt, in: webRect)
                 osrBridge.sendMouseWheel(
                     xPt: rel.x,
@@ -5526,11 +5536,144 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     // MARK: - Keyboard Dispatch (Search, Selection, Terminal PTY, Web OSR, Composer)
 
+    /// Returns the live `(artifactId, revision)` target when the inline Document Review feedback editor
+    /// is actively focused and still backed by a visible, non-withdrawn document artifact at that exact revision.
+    /// Automatically clears stale focus if the surface closed, artifact changed, revision bumped, or was withdrawn.
+    private func activeDocumentReviewNoteTarget() -> (artifactId: String, revision: Int)? {
+        guard state.focusTarget == .documentReviewNote else { return nil }
+        guard !state.newSessionSheet.isOpen,
+              !state.pairHostSheet.isOpen,
+              !renderer.commandPalette.isOpen,
+              !state.voiceModeActive,
+              !state.showOrbQuickMenu,
+              state.companionSlots.contains(.surface),
+              let openKey = state.documentReviewFeedbackOpenForKey else {
+            controller.setFocus(.none)
+            return nil
+        }
+        let parts = openKey.split(separator: "#", maxSplits: 1)
+        guard parts.count == 2, let rev = Int(parts[1]) else {
+            state.documentReviewFeedbackOpenForKey = nil
+            controller.setFocus(.none)
+            return nil
+        }
+        let artId = String(parts[0])
+        if let activeArt = state.selectedArtifact ?? state.spaceArtifacts.first(where: { $0.id == artId }) {
+            guard activeArt.id == artId,
+                  activeArt.kind == "document",
+                  activeArt.reviewState != "withdrawn",
+                  activeArt.revision == rev else {
+                state.documentReviewFeedbackOpenForKey = nil
+                controller.setFocus(.none)
+                return nil
+            }
+        }
+        return (artId, rev)
+    }
+
     override func keyDown(with event: NSEvent) {
         state.noteUserInput()
         state.markDirty()
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers ?? ""
+
+        // Isolate focused Native Document Review feedback note editor AHEAD of global shortcuts
+        // so ⌘Return submits feedback (never toggles fullscreen), ⌘V pastes into the note (never composer),
+        // and global ⌘K / ⌘P / etc. never steal keystrokes while editing review feedback.
+        if let reviewTarget = activeDocumentReviewNoteTarget() {
+            if event.keyCode == 53 { // Escape cancels feedback editor
+                controller.handle(action: .cancelDocumentReviewFeedback)
+                return
+            }
+            if flags.contains(.command) {
+                let lower = chars.lowercased()
+                if event.keyCode == 36 || event.keyCode == 76 || lower == "\r" {
+                    controller.handle(action: .submitDocumentReview(
+                        artifactId: reviewTarget.artifactId,
+                        action: "changes_requested",
+                        expectedRevision: reviewTarget.revision
+                    ))
+                    return
+                }
+                if lower == "v" {
+                    let pasteStr = NSPasteboard.general.string(forType: .string) ?? ""
+                    if !pasteStr.isEmpty {
+                        state.documentReviewNoteEditor.paste(pasteStr)
+                        state.markDirty()
+                    }
+                    return
+                }
+                if lower == "c" {
+                    let toCopy = state.documentReviewNoteEditor.hasSelection
+                        ? state.documentReviewNoteEditor.selectedText
+                        : state.documentReviewNoteEditor.text
+                    if !toCopy.isEmpty {
+                        copyToClipboard(toCopy)
+                    }
+                    return
+                }
+                if lower == "x" {
+                    if let cut = state.documentReviewNoteEditor.cutSelectedText(), !cut.isEmpty {
+                        copyToClipboard(cut)
+                        state.markDirty()
+                    }
+                    return
+                }
+                if lower == "a" {
+                    state.documentReviewNoteEditor.apply(.selectAll)
+                    state.markDirty()
+                    return
+                }
+                if lower == "z" {
+                    state.documentReviewNoteEditor.apply(flags.contains(.shift) ? .redo : .undo)
+                    state.markDirty()
+                    return
+                }
+                // Consume all other Cmd shortcuts while focused inside the feedback editor
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return submits unless Shift/Option held (newline)
+                if !flags.contains(.shift) && !flags.contains(.option) {
+                    controller.handle(action: .submitDocumentReview(
+                        artifactId: reviewTarget.artifactId,
+                        action: "changes_requested",
+                        expectedRevision: reviewTarget.revision
+                    ))
+                    return
+                }
+                state.documentReviewNoteEditor.insertText("\n")
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                state.documentReviewNoteEditor.apply(.deleteBackward)
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 117 { // Forward delete
+                state.documentReviewNoteEditor.apply(.deleteForward)
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 123 { // Left arrow
+                state.documentReviewNoteEditor.apply(flags.contains(.shift) ? .moveLeftAndModifySelection : .moveLeft)
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 124 { // Right arrow
+                state.documentReviewNoteEditor.apply(flags.contains(.shift) ? .moveRightAndModifySelection : .moveRight)
+                state.markDirty()
+                return
+            }
+            if !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                state.documentReviewNoteEditor.insertText(typed)
+                state.markDirty()
+                return
+            }
+            return
+        }
 
         if flags.contains(.command) {
             if handleGlobalCommandShortcut(event) {
@@ -5762,42 +5905,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // 0B2. Active Native Document Review Bar feedback note editor typing
-        if state.focusTarget == .documentReviewNote, let openKey = state.documentReviewFeedbackOpenForKey {
-            if event.keyCode == 53 { // Escape cancels feedback editor
-                controller.handle(action: .cancelDocumentReviewFeedback)
-                return
-            }
-            if event.keyCode == 36 || event.keyCode == 76 { // Return (or ⌘↵) submits feedback if non-empty
-                if !flags.contains(.shift) {
-                    let parts = openKey.split(separator: "#", maxSplits: 1)
-                    if parts.count == 2, let rev = Int(parts[1]) {
-                        controller.handle(action: .submitDocumentReview(
-                            artifactId: String(parts[0]),
-                            action: "changes_requested",
-                            expectedRevision: rev
-                        ))
-                    }
-                    return
-                }
-                state.documentReviewNoteEditor.insertText("\n")
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 51 { // Backspace
-                state.documentReviewNoteEditor.apply(.deleteBackward)
-                state.markDirty()
-                return
-            }
-            if !flags.contains(.command) && !flags.contains(.control),
-               let typed = event.characters, !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                state.documentReviewNoteEditor.insertText(typed)
-                state.markDirty()
-                return
-            }
-            return
-        }
+        // (Native Document Review feedback note editor is isolated at the top of `keyDown(with:)`.)
 
         // 0C. Active Settings instant `⌘F` search bar typing
         if state.companionSlots.contains(.settings) && state.settingsSearchFocused {
@@ -6034,6 +6142,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     // MARK: - Standard macOS Edit Menu Actions (Zero NSTextView!)
 
     @objc func copy(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            let toCopy = state.documentReviewNoteEditor.hasSelection
+                ? state.documentReviewNoteEditor.selectedText
+                : state.documentReviewNoteEditor.text
+            if !toCopy.isEmpty {
+                copyToClipboard(toCopy)
+            }
+            return
+        }
         let toCopy: String
         if state.composerFocused && state.composerEditor.hasSelection {
             toCopy = state.composerEditor.selectedText
@@ -6052,6 +6169,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @objc func cut(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            if let cut = state.documentReviewNoteEditor.cutSelectedText(), !cut.isEmpty {
+                copyToClipboard(cut)
+                state.markDirty()
+            }
+            return
+        }
         guard state.composerFocused else { return }
         if let cut = state.composerEditor.cutSelectedText(), !cut.isEmpty {
             copyToClipboard(cut)
@@ -6081,9 +6205,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
                 if renderer.commandPalette.isInActionPanel {
                     renderer.commandPalette.updateSubActionQuery(renderer.commandPalette.subActionQuery + singleLine)
+                    state.markDirty()
                 } else {
-                    renderer.commandPalette.updateQuery(renderer.commandPalette.query + singleLine, state: state)
+                    controller.updateCommandPaletteQuery(renderer.commandPalette.query + singleLine)
                 }
+            }
+            return
+        }
+        if activeDocumentReviewNoteTarget() != nil {
+            if !pasteStr.isEmpty {
+                state.documentReviewNoteEditor.paste(pasteStr)
                 state.markDirty()
             }
             return
@@ -6145,6 +6276,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @objc override func selectAll(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            state.documentReviewNoteEditor.apply(.selectAll)
+            state.markDirty()
+            return
+        }
         if state.composerFocused {
             state.composerEditor.apply(.selectAll, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
             resetCaretBlinkTimer()
@@ -6167,6 +6303,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @objc func undo(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            state.documentReviewNoteEditor.apply(.undo)
+            state.markDirty()
+            return
+        }
         guard state.composerFocused else { return }
         state.composerEditor.apply(.undo, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
         resetCaretBlinkTimer()
@@ -6174,6 +6315,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @objc func redo(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            state.documentReviewNoteEditor.apply(.redo)
+            state.markDirty()
+            return
+        }
         guard state.composerFocused else { return }
         state.composerEditor.apply(.redo, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
         resetCaretBlinkTimer()

@@ -368,7 +368,8 @@ public final class WorkspaceController {
         setFocus(.commandPalette)
         commandPalette.openFilePicker(state: state)
         if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
-            Task { _ = await client.fetchSessionFiles(sessionId: sid, query: "") }
+            let gen = client.beginSessionFilesFetch()
+            Task { _ = await client.fetchSessionFiles(sessionId: sid, query: "", generation: gen) }
         }
         state.markDirty()
     }
@@ -1637,8 +1638,10 @@ public final class WorkspaceController {
             executePaletteCommand(.openSettingsCategory(.companion))
 
         case .openWorkspaceFile(let path):
-            let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanPath.isEmpty else { return }
+            guard !path.isEmpty,
+                  !path.contains("\n"),
+                  !path.contains("\r"),
+                  !path.contains("\0") else { return }
             pauseFollowIfUserNavigated(reason: "openWorkspaceFile")
             state.showOrbQuickMenu = false
             setFocus(.none)
@@ -1654,14 +1657,15 @@ public final class WorkspaceController {
             if let idx = state.companionSlots.firstIndex(of: .fileViewer) {
                 state.activeFullscreenSlotIndex = idx
             }
-            state.filePreviewLoadingPath = cleanPath
-            if state.filePreview?.path != cleanPath {
+            state.filePreviewLoadingPath = path
+            if state.filePreview?.path != path {
                 state.filePreview = nil
             }
             state.fileViewerScrollSpring.snap(to: 0)
             state.fileViewerScrollY = 0
             if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
-                Task { _ = await client.fetchFilePreview(sessionId: sid, path: cleanPath) }
+                let gen = client.beginFilePreviewFetch()
+                Task { _ = await client.fetchFilePreview(sessionId: sid, path: path, generation: gen) }
             }
             if hadWeb != state.hasWebSlotOpen {
                 state.onWebContentChanged?()
@@ -1737,12 +1741,35 @@ public final class WorkspaceController {
             let normalizedAction = (action == "request_changes" || action == "changes_requested")
                 ? "changes_requested"
                 : "approve"
+            // Verify artifact is still active and at expectedRevision when present in current snapshot
+            if let currentArt = state.spaceArtifacts.first(where: { $0.id == artifactId }),
+               currentArt.reviewState == "withdrawn" || currentArt.revision != expectedRevision {
+                if state.documentReviewFeedbackOpenForKey == "\(artifactId)#\(expectedRevision)" {
+                    state.documentReviewFeedbackOpenForKey = nil
+                    if state.focusTarget == .documentReviewNote {
+                        setFocus(.none)
+                    }
+                }
+                state.composerStatusNote = (currentArt.reviewState == "withdrawn")
+                    ? "Document withdrawn"
+                    : "Document updated — refreshing"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+                return
+            }
             let noteText: String? = (normalizedAction == "changes_requested")
                 ? state.documentReviewNoteEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 : nil
             if normalizedAction == "changes_requested" && (noteText?.isEmpty != false) {
                 state.composerStatusNote = "Add a brief note describing the requested changes"
                 state.composerStatusExpiry = state.elapsedTime + 2.8
+                setFocus(.documentReviewNote)
+                state.markDirty()
+                return
+            }
+            if let noteText, noteText.utf16.count > SuperspaceClient.maxDocumentReviewNoteUTF16 {
+                state.composerStatusNote = "Feedback exceeds 2,000 characters (\(noteText.utf16.count)/2,000)"
+                state.composerStatusExpiry = state.elapsedTime + 3.2
                 setFocus(.documentReviewNote)
                 state.markDirty()
                 return
@@ -1760,8 +1787,10 @@ public final class WorkspaceController {
                     )
                 }
             } else {
-                state.documentReviewFeedbackOpenForKey = nil
-                state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                if state.documentReviewFeedbackOpenForKey == "\(artifactId)#\(expectedRevision)" {
+                    state.documentReviewFeedbackOpenForKey = nil
+                    state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                }
                 state.composerStatusNote = (normalizedAction == "approve")
                     ? "Review requires live host"
                     : "Feedback requires live host"
@@ -1770,21 +1799,41 @@ public final class WorkspaceController {
             }
 
         case .retryDocumentReviewDelivery(let artifactId, let revision):
+            // Revalidate against the live artifact snapshot before dispatching any retry so an older
+            // pending banner can never re-apply a stale action onto a newer revision.
+            let currentArt = state.spaceArtifacts.first(where: { $0.id == artifactId })
+            if let currentArt,
+               currentArt.reviewState == "withdrawn" || currentArt.revision != revision || !currentArt.reviewPendingDelivery {
+                if state.documentReviewRetryBanner?.artifactId == artifactId {
+                    state.documentReviewRetryBanner = nil
+                }
+                state.composerStatusNote = "Document updated — refresh to review"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+                return
+            }
             let retryAction: String
             let retryNote: String?
             let retryClientId: String?
             if let banner = state.documentReviewRetryBanner,
                banner.artifactId == artifactId,
-               banner.revision == revision {
+               banner.revision == revision,
+               (currentArt?.reviewClientId == nil || currentArt?.reviewClientId == banner.clientId) {
                 retryAction = banner.action
                 retryNote = banner.note
                 retryClientId = banner.clientId
-            } else if let art = state.spaceArtifacts.first(where: { $0.id == artifactId && $0.revision == revision }),
-                      art.reviewPendingDelivery {
-                retryAction = (art.reviewState == "changes_requested") ? "changes_requested" : "approve"
-                retryNote = art.reviewNote
-                retryClientId = art.reviewClientId
+            } else if let currentArt,
+                      currentArt.revision == revision,
+                      currentArt.reviewPendingDelivery,
+                      let cid = currentArt.reviewClientId, !cid.isEmpty {
+                retryAction = (currentArt.reviewState == "changes_requested") ? "changes_requested" : "approve"
+                retryNote = currentArt.reviewNote
+                retryClientId = cid
             } else {
+                if state.documentReviewRetryBanner?.artifactId == artifactId {
+                    state.documentReviewRetryBanner = nil
+                    state.markDirty()
+                }
                 return
             }
             if let client {

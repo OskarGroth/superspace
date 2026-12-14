@@ -257,11 +257,14 @@ public enum SceneBuilder {
                 Float(rectPt.height) * scale
             )
 
+            let hitRectPt: CGRect = (kind == .web)
+                ? Self.computeWebViewportRect(in: rectPt, mode: state.webPreviewViewportMode)
+                : rectPt
             if let activeIdx = slots.firstIndex(of: kind), presence > 0.45 {
-                ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusSlot(activeIdx)))
+                ctx.hitRegions.append(HitRegion(rectPt: hitRectPt, action: .focusSlot(activeIdx)))
             }
             if isFS && presence > 0.45 {
-                ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .artifactArea))
+                ctx.hitRegions.append(HitRegion(rectPt: hitRectPt, action: .artifactArea))
             }
 
             switch kind {
