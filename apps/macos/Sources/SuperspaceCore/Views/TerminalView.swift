@@ -50,14 +50,20 @@ public enum TerminalView {
         let topPad: Float = radiusPt < 1.0 ? (10 + safeTopInset) : 0
         let headerY = ay + topPad
         let contentY = headerY + headerH
-        let contentH = max(20, ah - headerH - topPad)
+        let contentH = max(0, ah - headerH - topPad)
         let terminalContentRect = CGRect(
             x: CGFloat(ax),
             y: CGFloat(contentY),
-            width: CGFloat(aw),
+            width: CGFloat(max(0, aw)),
             height: CGFloat(contentH)
+        ).intersection(rectPt)
+        let hasUsableContent = !terminalContentRect.isNull && terminalContentRect.width > 24 && terminalContentRect.height > 8
+        let termClip = SIMD4<Float>(
+            Float(terminalContentRect.minX) * scale,
+            Float(terminalContentRect.minY) * scale,
+            Float(max(0, terminalContentRect.width)) * scale,
+            Float(max(0, terminalContentRect.height)) * scale
         )
-        let termClip = SIMD4<Float>(ax * scale, contentY * scale, aw * scale, contentH * scale)
 
         // Minimal bounded viewport header bar
         let isTermActive = terminalProvider.isRunning || isRemoteConnected
@@ -102,6 +108,9 @@ public enum TerminalView {
         // Render VT100 TerminalSnapshot grouping contiguous same-style cells per row!
         let snap = terminalProvider.snapshot()
         let clampedScroll = max(0, min(snap.scrollbackCount, state.terminalScrollLines))
+        guard hasUsableContent else {
+            return (gridSize: (cols: fitCols, rows: fitRows), clampedScrollLines: clampedScroll)
+        }
 
         let totalLines = snap.lines.count
         let visibleRowCount = min(fitRows, snap.rows)
@@ -247,7 +256,7 @@ public enum TerminalView {
 
             let effectiveHoverPt = hoverPointPt ?? state.hoverPointPt
             if alpha > 0.5, let hoverPt = effectiveHoverPt, terminalContentRect.contains(hoverPt) {
-                let lastLineAbsRow = snap.baseAbsRow + max(0, totalLines - 1)
+                let cursorAbsRow = snap.baseAbsRow + snap.scrollbackCount + snap.cursorRow
                 let hoverY = Float(hoverPt.y)
 
                 for idx in snap.commandBlocks.indices {
@@ -257,11 +266,16 @@ public enum TerminalView {
 
                     let rawEndAbs: Int
                     if let endAbs = block.endAbsRow {
-                        rawEndAbs = max(spanStartAbs, endAbs > spanStartAbs ? endAbs - 1 : endAbs)
+                        if block.endCol > 0 {
+                            rawEndAbs = max(spanStartAbs, endAbs)
+                        } else {
+                            rawEndAbs = max(spanStartAbs, endAbs > spanStartAbs ? endAbs - 1 : endAbs)
+                        }
                     } else if let nextP = nextPromptAbs {
                         rawEndAbs = max(spanStartAbs, nextP - 1)
                     } else {
-                        rawEndAbs = max(spanStartAbs, lastLineAbsRow)
+                        // Bound running block to the live cursor row (never blank rows below the cursor).
+                        rawEndAbs = max(spanStartAbs, cursorAbsRow)
                     }
                     let spanEndAbs = nextPromptAbs.map { min(rawEndAbs, max(spanStartAbs, $0 - 1)) } ?? rawEndAbs
 
@@ -293,18 +307,18 @@ public enum TerminalView {
                     let pillY = max(minPillY, min(maxPillY, idealPillY))
 
                     let pillFill = mixColor(
-                        SIMD4<Float>(0.11, 0.13, 0.18, 0.90),
-                        SIMD4<Float>(0.16, 0.19, 0.25, 0.92),
+                        SIMD4<Float>(0.11, 0.13, 0.18, 0.94),
+                        SIMD4<Float>(0.16, 0.19, 0.25, 0.95),
                         pal.light
                     )
                     let pillHoverFill = mixColor(
-                        SIMD4<Float>(0.19, 0.22, 0.29, 0.96),
-                        SIMD4<Float>(0.24, 0.28, 0.36, 0.96),
+                        SIMD4<Float>(0.19, 0.22, 0.29, 0.98),
+                        SIMD4<Float>(0.24, 0.28, 0.36, 0.98),
                         pal.light
                     )
                     let pillTextCol = mixColor(
-                        SIMD4<Float>(0.92, 0.94, 0.97, 0.92),
-                        SIMD4<Float>(0.96, 0.97, 0.99, 0.96),
+                        SIMD4<Float>(0.92, 0.94, 0.97, 0.94),
+                        SIMD4<Float>(0.96, 0.97, 0.99, 0.98),
                         pal.light
                     )
 
@@ -312,6 +326,12 @@ public enum TerminalView {
                         (copyLabel, copyX, copyW, .copyTerminalBlockOutput(block.id), "Copy command output"),
                         (askLabel, askX, askW, .askAgentTerminalBlock(block.id), "Ask agent about command")
                     ]
+
+                    // Draw hover pills in a strictly later Z-layer so their backgrounds ALWAYS occlude
+                    // underlying terminal glyphs (within a single layer Metal draws all rects before all text).
+                    let savedLayer = ctx.activeLayer
+                    ctx.activeLayer = (savedLayer == .nativeArtifact) ? .base : .skyTop
+                    defer { ctx.activeLayer = savedLayer }
 
                     for pill in pills {
                         let rawRect = CGRect(

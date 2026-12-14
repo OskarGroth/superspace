@@ -714,35 +714,56 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
 
     // MARK: - Ephemeral Non-Invasive Zsh `OSC 133` + `OSC 7` Bootstrap
 
-    /// Creates a `0700` temporary `ZDOTDIR` in `NSTemporaryDirectory()/superspace-zsh-<uuid>`
-    /// that preserves and sources the user's real `.zshenv`/`.zprofile`/`.zshrc`/`.zlogin` untouched
-    /// (NEVER mutating any file in `$HOME`) and installs lightweight Ghostty/FinalTerm `OSC 133` + `OSC 7` hooks.
+    /// Creates an exclusively-owned `0700` temporary `ZDOTDIR` in `NSTemporaryDirectory()/superspace-zsh-<uuid>`
+    /// using atomic `mkdir(2)` and `O_CREAT | O_EXCL | O_NOFOLLOW` `0600` file descriptors so symlinks/collisions
+    /// are impossible. Never touches any file in `$HOME`.
     private static func createEphemeralZshBootstrap() -> URL? {
         let fm = FileManager.default
         let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        let dirURL = tempRoot.appendingPathComponent("superspace-zsh-\(UUID().uuidString)", isDirectory: true)
-        do {
-            try fm.createDirectory(
-                at: dirURL,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            let files: [(name: String, content: String)] = [
-                (".zshenv", Self.zshBootstrapEnvScript),
-                (".zprofile", Self.zshBootstrapProfileScript),
-                (".zshrc", Self.zshBootstrapRcScript),
-                (".zlogin", Self.zshBootstrapLoginScript)
-            ]
-            for file in files {
-                let fileURL = dirURL.appendingPathComponent(file.name, isDirectory: false)
-                try file.content.write(to: fileURL, atomically: true, encoding: .utf8)
-                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        var createdDirURL: URL? = nil
+        for _ in 0..<4 {
+            let candidate = tempRoot.appendingPathComponent("superspace-zsh-\(UUID().uuidString)", isDirectory: true)
+            if Darwin.mkdir(candidate.path, 0o700) == 0 {
+                createdDirURL = candidate
+                break
             }
-            return dirURL
-        } catch {
-            try? fm.removeItem(at: dirURL)
-            return nil
         }
+        guard let dirURL = createdDirURL else { return nil }
+
+        let files: [(name: String, content: String)] = [
+            (".zshenv", Self.zshBootstrapEnvScript),
+            (".zprofile", Self.zshBootstrapProfileScript),
+            (".zshrc", Self.zshBootstrapRcScript),
+            (".zlogin", Self.zshBootstrapLoginScript)
+        ]
+        for file in files {
+            let fileURL = dirURL.appendingPathComponent(file.name, isDirectory: false)
+            let fd = Darwin.open(fileURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else {
+                try? fm.removeItem(at: dirURL)
+                return nil
+            }
+            let bytes = Array(file.content.utf8)
+            var written = 0
+            var writeOK = true
+            bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                while written < bytes.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), bytes.count - written)
+                    if n <= 0 {
+                        writeOK = false
+                        break
+                    }
+                    written += n
+                }
+            }
+            _ = Darwin.close(fd)
+            if !writeOK {
+                try? fm.removeItem(at: dirURL)
+                return nil
+            }
+        }
+        return dirURL
     }
 
     private static func cleanupEphemeralZshBootstrap(_ dirURL: URL) {
@@ -766,9 +787,12 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
       if [[ -r "${SUPERSPACE_ORIG_ZDOTDIR}/.zshenv" ]]; then
         builtin source "${SUPERSPACE_ORIG_ZDOTDIR}/.zshenv"
       fi
-      if [[ -n "${ZDOTDIR:-}" ]]; then
+      if (( ${+ZDOTDIR} )) && [[ -n "$ZDOTDIR" ]]; then
         SUPERSPACE_ORIG_ZDOTDIR="$ZDOTDIR"
         SUPERSPACE_ORIG_ZDOTDIR_WAS_SET=1
+      else
+        SUPERSPACE_ORIG_ZDOTDIR="${HOME}"
+        SUPERSPACE_ORIG_ZDOTDIR_WAS_SET=0
       fi
       if [[ -o interactive && -n "${SUPERSPACE_ZDOTDIR:-}" ]]; then
         export ZDOTDIR="$SUPERSPACE_ZDOTDIR"
@@ -777,8 +801,23 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
     """
 
     private static let zshBootstrapProfileScript = """
+    if [[ "${SUPERSPACE_ORIG_ZDOTDIR_WAS_SET:-0}" == "1" ]]; then
+      export ZDOTDIR="$SUPERSPACE_ORIG_ZDOTDIR"
+    else
+      unset ZDOTDIR
+    fi
     if [[ -n "${SUPERSPACE_ORIG_ZDOTDIR:-}" && -r "${SUPERSPACE_ORIG_ZDOTDIR}/.zprofile" ]]; then
       builtin source "${SUPERSPACE_ORIG_ZDOTDIR}/.zprofile"
+    fi
+    if (( ${+ZDOTDIR} )) && [[ -n "$ZDOTDIR" ]]; then
+      SUPERSPACE_ORIG_ZDOTDIR="$ZDOTDIR"
+      SUPERSPACE_ORIG_ZDOTDIR_WAS_SET=1
+    else
+      SUPERSPACE_ORIG_ZDOTDIR="${HOME}"
+      SUPERSPACE_ORIG_ZDOTDIR_WAS_SET=0
+    fi
+    if [[ -o interactive && -n "${SUPERSPACE_ZDOTDIR:-}" ]]; then
+      export ZDOTDIR="$SUPERSPACE_ZDOTDIR"
     fi
     """
 
@@ -790,6 +829,13 @@ final class LocalTerminalPTY: TerminalSurfaceProvider, @unchecked Sendable {
     fi
     if [[ -n "${SUPERSPACE_ORIG_ZDOTDIR:-}" && -r "${SUPERSPACE_ORIG_ZDOTDIR}/.zshrc" ]]; then
       builtin source "${SUPERSPACE_ORIG_ZDOTDIR}/.zshrc"
+    fi
+    if (( ${+ZDOTDIR} )) && [[ -n "$ZDOTDIR" ]]; then
+      SUPERSPACE_ORIG_ZDOTDIR="$ZDOTDIR"
+      SUPERSPACE_ORIG_ZDOTDIR_WAS_SET=1
+    else
+      SUPERSPACE_ORIG_ZDOTDIR="${HOME}"
+      SUPERSPACE_ORIG_ZDOTDIR_WAS_SET=0
     fi
 
     if [[ -o interactive && -z "${__SUPERSPACE_OSC133_LOADED:-}" ]]; then

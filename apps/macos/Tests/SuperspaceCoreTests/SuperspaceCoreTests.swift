@@ -8133,4 +8133,88 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(controller.jumpTerminalPrompt(direction: 1))
         XCTAssertLessThan(state.terminalScrollLines, jumpedUp)
     }
+
+    func testTerminalEmulatorAstraRound7HardeningAltScreenResizeClearBoundsOSC7AndPillLayer() throws {
+        // 1. Independent 100-block cap verification (large scrollback so eviction does not mask cap)
+        let capEmu = TerminalEmulator(cols: 80, rows: 10, maxScrollback: 500)
+        for i in 1...120 {
+            capEmu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}c\(i)\r\n\u{1B}]133;C\u{07}o\(i)\r\n\u{1B}]133;D;0\u{07}".utf8))
+        }
+        XCTAssertEqual(capEmu.commandBlocks.count, 100, "Must enforce strict 100-block retention cap independently of scrollback eviction")
+        XCTAssertEqual(capEmu.commandBlocks.first?.commandText, "c21")
+        XCTAssertEqual(capEmu.commandBlocks.last?.commandText, "c120")
+
+        // 2. CSI 2J invalidates erased screen blocks so new output is never misattributed to stale commands
+        let clearEmu = TerminalEmulator(cols: 80, rows: 10, maxScrollback: 100)
+        clearEmu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}old-cmd\r\n\u{1B}]133;C\u{07}old-out\r\n\u{1B}]133;D;0\u{07}".utf8))
+        XCTAssertEqual(clearEmu.commandBlocks.count, 1)
+        clearEmu.feed(Data("\u{1B}[2J\u{1B}[Hnew unrelated text\r\n".utf8))
+        XCTAssertTrue(clearEmu.commandBlocks.isEmpty, "CSI 2J must invalidate command blocks on erased primary-screen rows")
+
+        // 3. Alternate-screen resize preserves primary-screen row accounting & command output attribution
+        let altEmu = TerminalEmulator(cols: 80, rows: 8, maxScrollback: 100)
+        for i in 1...4 {
+            altEmu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}cmd-\(i)\r\n\u{1B}]133;C\u{07}out-\(i)\r\n\u{1B}]133;D;0\u{07}".utf8))
+        }
+        let targetId = try XCTUnwrap(altEmu.commandBlocks.last?.id)
+        altEmu.feed(Data("\u{1B}[?1049h".utf8)) // enter alt-screen
+        XCTAssertTrue(altEmu.commandBlocks.isEmpty, "commandBlocks getter must stay empty on alternate screen")
+        XCTAssertNil(altEmu.formatAskAgentDraft(blockId: targetId), "formatAskAgentDraft must return nil on alternate screen")
+        // Ignore OSC 7 on alt-screen
+        altEmu.feed(Data("\u{1B}]7;file://host/should/not/leak\u{07}".utf8))
+        altEmu.resize(cols: 80, rows: 4) // shrink while in alt-screen -> top rows of savedPrimary move cleanly to scrollback
+        altEmu.feed(Data("\u{1B}[?1049l".utf8)) // exit alt-screen
+        XCTAssertNil(altEmu.currentWorkingDirectory, "OSC 7 emitted on alternate screen must not leak")
+        XCTAssertEqual(altEmu.extractCommandOutput(blockId: targetId), "out-4", "Primary-screen block coordinates must survive alt-screen resize")
+
+        // 4. Malformed / invalid UTF-8 / C1 / BiDi OSC 7 rejected + backtick cwd safely escaped in Markdown
+        let oscEmu = TerminalEmulator(cols: 80, rows: 6, maxScrollback: 20)
+        oscEmu.feed(Data("\u{1B}]7;file://host/bad%2\u{07}".utf8)) // truncated % escape
+        XCTAssertNil(oscEmu.currentWorkingDirectory)
+        oscEmu.feed(Data("\u{1B}]7;file://host/bad%FF\u{07}".utf8)) // invalid UTF-8 byte
+        XCTAssertNil(oscEmu.currentWorkingDirectory)
+        oscEmu.feed(Data("\u{1B}]7;file://host/bad\u{202E}rtl\u{07}".utf8)) // BiDi override
+        XCTAssertNil(oscEmu.currentWorkingDirectory)
+        oscEmu.feed(Data("\u{1B}]7;file://host/Users/oskar/dir%60tick\u{07}".utf8)) // valid backtick dir
+        XCTAssertEqual(oscEmu.currentWorkingDirectory, "/Users/oskar/dir`tick")
+        oscEmu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}echo ok\r\n\u{1B}]133;C\u{07}ok\r\n\u{1B}]133;D;0\u{07}".utf8))
+        let tickBlock = try XCTUnwrap(oscEmu.commandBlocks.last)
+        let draft = try XCTUnwrap(oscEmu.formatAskAgentDraft(blockId: tickBlock.id))
+        XCTAssertTrue(draft.contains("``/Users/oskar/dir`tick``"), "Backticks inside OSC 7 cwd must be safely fenced")
+
+        // 5. Duplicate OSC 133;C ignored & combining scalars bounded
+        let dosEmu = TerminalEmulator(cols: 80, rows: 6, maxScrollback: 20)
+        let combiningSpam = "a" + String(repeating: "\u{0301}", count: 50)
+        dosEmu.feed(Data(combiningSpam.utf8))
+        let cell0 = dosEmu.snapshot().lines[0][0].char
+        XCTAssertLessThanOrEqual(cell0.unicodeScalars.count, 8, "Combining scalars per cell must be strictly bounded")
+        dosEmu.feed(Data("\r\n\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}first\r\n\u{1B}]133;C\u{07}line1\r\n\u{1B}]133;C\u{07}line2\r\n\u{1B}]133;D;0\u{07}".utf8))
+        let dupBlock = try XCTUnwrap(dosEmu.commandBlocks.last)
+        XCTAssertEqual(dupBlock.commandText, "first", "Duplicate OSC 133;C must not overwrite original command text")
+
+        // 6. Hover pills render on a strictly later Z-layer than terminal glyphs
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let provider = StubTerminalProvider(cols: 60, rows: 8, maxScrollback: 20)
+        provider.emulator.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}ls\r\n\u{1B}]133;C\u{07}README.md\r\n\u{1B}]133;D;0\u{07}".utf8))
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        ctx.activeLayer = RenderLayer.nativeArtifact
+        _ = TerminalView.render(
+            ctx: ctx,
+            state: state,
+            terminalProvider: provider,
+            isRemoteConnected: false,
+            remoteStatusLabel: nil,
+            rectPt: CGRect(x: 100, y: 40, width: 500, height: 220),
+            radiusPt: 14,
+            alpha: 1.0,
+            hoverPointPt: CGPoint(x: 200, y: 80)
+        )
+        XCTAssertEqual(ctx.activeLayer, RenderLayer.nativeArtifact, "TerminalView must restore activeLayer after drawing hover pills")
+        XCTAssertGreaterThanOrEqual(ctx.layerUI[RenderLayer.base.rawValue].count, 2, "Hover pills must render in elevated .base layer above .nativeArtifact terminal glyphs")
+        XCTAssertGreaterThan(ctx.layerText[RenderLayer.base.rawValue].count, 0, "Hover pill labels must render in elevated .base layer")
+    }
 }
