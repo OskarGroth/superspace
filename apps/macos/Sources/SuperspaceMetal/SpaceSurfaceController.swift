@@ -235,7 +235,7 @@ final class GlobalSummonHotkey {
 
 /// Coordinates macOS window geometry, SkyLight `SLSSpace` attachment, click-through hit-testing
 /// in Ambient Floating Sky mode, previous-app focus handoff, and the global `⌥Space` hotkey.
-final class SpaceSurfaceController {
+final class SpaceSurfaceController: NSObject, NSWindowDelegate {
     private weak var window: NSWindow?
     private weak var contentView: NSView?
     private let skyLight = SkyLightSpaceBridge()
@@ -247,6 +247,12 @@ final class SpaceSurfaceController {
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var ambientTuckTimer: Timer?
+    private var windowLifecycleObservers: [NSObjectProtocol] = []
+    private var isInNativeFullScreenTransition: Bool = false
+    private var isDeminiaturizing: Bool = false
+    private var pendingTransition: (mode: WindowPresentationMode, summoned: Bool)?
+    private var onPendingTransitionCompleted: (() -> Void)?
+    private var onFullScreenExitFailed: (() -> Void)?
     private weak var latestState: WorkspaceState?
     private var ambientInteractiveRectsViewPt: [CGRect] = []
     private var isAmbientClickThroughActive: Bool = false
@@ -285,16 +291,137 @@ final class SpaceSurfaceController {
 
     var isUsingSkyLightSpace: Bool { skyLight.isAttached }
 
-    func attach(window: NSWindow, contentView: NSView, onGlobalHotkey: @escaping () -> Void) {
+    func attach(
+        window: NSWindow,
+        contentView: NSView,
+        onGlobalHotkey: @escaping () -> Void,
+        onPendingTransitionCompleted: (() -> Void)? = nil,
+        onFullScreenExitFailed: (() -> Void)? = nil
+    ) {
+        detachWindow()
         self.window = window
         self.contentView = contentView
+        self.onPendingTransitionCompleted = onPendingTransitionCompleted
+        self.onFullScreenExitFailed = onFullScreenExitFailed
+        if window.delegate == nil {
+            window.delegate = self
+        }
+        installWindowLifecycleObservers(for: window)
         globalHotkey.registerOptionSpace(onTrigger: onGlobalHotkey)
     }
 
+    /// Detaches observers, delegate, and window-specific transition state when the view leaves its window.
+    func detachWindow() {
+        removeWindowLifecycleObservers()
+        if let win = window, win.delegate === self {
+            win.delegate = nil
+        }
+        pendingTransition = nil
+        isInNativeFullScreenTransition = false
+        isDeminiaturizing = false
+        window = nil
+        contentView = nil
+    }
+
     func shutdown() {
+        detachWindow()
+        onPendingTransitionCompleted = nil
+        onFullScreenExitFailed = nil
         stopAmbientMouseMonitors()
         globalHotkey.unregister()
         skyLight.detach()
+    }
+
+    private func isWindowMutationBlocked(_ win: NSWindow) -> Bool {
+        win.styleMask.contains(.fullScreen)
+            || isInNativeFullScreenTransition
+            || win.isMiniaturized
+            || isDeminiaturizing
+    }
+
+    private func installWindowLifecycleObservers(for win: NSWindow) {
+        removeWindowLifecycleObservers()
+        let nc = NotificationCenter.default
+        let willEnter = nc.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: win, queue: .main) { [weak self] _ in
+            self?.isInNativeFullScreenTransition = true
+        }
+        let didEnter = nc.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: win, queue: .main) { [weak self] _ in
+            guard let self, let w = self.window else { return }
+            self.isInNativeFullScreenTransition = false
+            // If a transition to OS Space arrived while macOS was mid-entering Full Screen, cleanly exit now.
+            if let pending = self.pendingTransition, pending.mode == .osPlane, w.styleMask.contains(.fullScreen) {
+                self.isInNativeFullScreenTransition = true
+                w.toggleFullScreen(nil)
+            }
+        }
+        let willExit = nc.addObserver(forName: NSWindow.willExitFullScreenNotification, object: win, queue: .main) { [weak self] _ in
+            self?.isInNativeFullScreenTransition = true
+        }
+        let didExit = nc.addObserver(forName: NSWindow.didExitFullScreenNotification, object: win, queue: .main) { [weak self] _ in
+            guard let self, let w = self.window else { return }
+            self.isInNativeFullScreenTransition = false
+            self.resumePendingTransitionIfReady(window: w)
+        }
+        let didDeminiaturize = nc.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: win, queue: .main) { [weak self] _ in
+            guard let self, let w = self.window else { return }
+            self.isDeminiaturizing = false
+            self.resumePendingTransitionIfReady(window: w)
+        }
+        windowLifecycleObservers = [willEnter, didEnter, willExit, didExit, didDeminiaturize]
+    }
+
+    private func removeWindowLifecycleObservers() {
+        let nc = NotificationCenter.default
+        for obs in windowLifecycleObservers {
+            nc.removeObserver(obs)
+        }
+        windowLifecycleObservers.removeAll()
+    }
+
+    private func resumePendingTransitionIfReady(window w: NSWindow) {
+        guard !isWindowMutationBlocked(w) else {
+            // If we just deminiaturized into a native Full Screen window while .osPlane is pending, exit Full Screen now.
+            if let pending = pendingTransition,
+               pending.mode == .osPlane,
+               w.styleMask.contains(.fullScreen),
+               !isInNativeFullScreenTransition,
+               !w.isMiniaturized {
+                isInNativeFullScreenTransition = true
+                w.toggleFullScreen(nil)
+            }
+            return
+        }
+        guard let pending = pendingTransition else { return }
+        pendingTransition = nil
+        let desiredMode = latestState?.presentationMode ?? pending.mode
+        let desiredSummoned = latestState?.isSummonedTarget ?? pending.summoned
+        if desiredMode != activeMode {
+            transition(window: w, to: desiredMode, summoned: desiredSummoned)
+        }
+        if let cb = onPendingTransitionCompleted {
+            cb()
+        } else if let st = latestState {
+            sync(state: st, scene: nil, inHarnessMode: false)
+        }
+    }
+
+    // MARK: - NSWindowDelegate (Explicit Native Full Screen Failure Handling)
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        guard window === self.window else { return }
+        isInNativeFullScreenTransition = false
+        resumePendingTransitionIfReady(window: window)
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        guard window === self.window else { return }
+        isInNativeFullScreenTransition = false
+        let failedMode = pendingTransition?.mode
+        pendingTransition = nil
+        if failedMode == .osPlane, window.styleMask.contains(.fullScreen) {
+            // macOS refused to exit native Full Screen; canonically roll back & persist .window mode.
+            onFullScreenExitFailed?()
+        }
     }
 
     deinit {
@@ -309,12 +436,16 @@ final class SpaceSurfaceController {
 
         if activeMode != state.presentationMode {
             transition(window: win, to: state.presentationMode, summoned: state.isSummonedTarget)
+        } else if pendingTransition != nil {
+            pendingTransition = nil
         }
 
         // Always sync hardware safe-area insets (handles OS Space, macOS Full Screen, and multi-monitor moves!)
         syncSafeArea(for: win, state: state)
 
-        guard state.presentationMode == .osPlane else {
+        // While gracefully exiting macOS native Full Screen before entering OS Plane, wait for didExitFullScreen
+        // so we never attach SkyLight SLSSpace or modify styleMask/mouse-passthrough on a native fullscreen window.
+        guard state.presentationMode == .osPlane && activeMode == .osPlane else {
             state.isSkyLightSpaceActive = false
             skyLight.setWindowBlurRadius(0, windowNumber: win.windowNumber)
             if state.ambientPointerHovering {
@@ -367,6 +498,14 @@ final class SpaceSurfaceController {
     /// Called right before summoning (`0 -> 1`) so we remember the user's previous app and focus Superspace cleanly.
     func willSummonOSPlane() {
         guard let win = window else { return }
+        // Never mutate frame on a window currently in/transitioning native Full Screen or miniaturized.
+        if win.isMiniaturized && !isDeminiaturizing {
+            isDeminiaturizing = true
+            pendingTransition = (mode: .osPlane, summoned: true)
+            win.deminiaturize(nil)
+            return
+        }
+        guard !isWindowMutationBlocked(win) else { return }
         if let front = NSWorkspace.shared.frontmostApplication,
            front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousFrontApp = front
@@ -396,6 +535,22 @@ final class SpaceSurfaceController {
     // MARK: - Window <-> OS Plane Transition
 
     private func transition(window win: NSWindow, to mode: WindowPresentationMode, summoned: Bool) {
+        // AppKit throws NSInternalInconsistencyException inside `-[NSWindow setStyleMask:]` if
+        // `.fullScreen` is removed directly or styleMask is mutated during a native Full Screen transition
+        // or while miniaturized. Defer mutations until AppKit posts `didExitFullScreen` / `didDeminiaturize`.
+        if isWindowMutationBlocked(win) {
+            pendingTransition = (mode: mode, summoned: summoned)
+            if win.isMiniaturized && !isDeminiaturizing {
+                isDeminiaturizing = true
+                win.deminiaturize(nil)
+            } else if mode == .osPlane && win.styleMask.contains(.fullScreen) && !isInNativeFullScreenTransition {
+                isInNativeFullScreenTransition = true
+                win.toggleFullScreen(nil)
+            }
+            return
+        }
+
+        pendingTransition = nil
         activeMode = mode
 
         switch mode {
@@ -408,7 +563,7 @@ final class SpaceSurfaceController {
                 previousFrontApp = front
             }
             let targetScreen = screenUnderPointer() ?? win.screen ?? NSScreen.main
-            if win.styleMask != [.borderless] {
+            if !win.styleMask.contains(.fullScreen) && win.styleMask != [.borderless] {
                 win.styleMask = [.borderless]
             }
             win.isOpaque = false
@@ -445,7 +600,9 @@ final class SpaceSurfaceController {
             win.ignoresMouseEvents = false
             win.level = .normal
             win.collectionBehavior = [.fullScreenPrimary]
-            win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            if !win.styleMask.contains(.fullScreen) {
+                win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            }
             win.titleVisibility = .hidden
             win.titlebarAppearsTransparent = true
             win.isOpaque = true

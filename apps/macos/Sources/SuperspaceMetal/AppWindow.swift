@@ -2565,6 +2565,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         isWindowLiveResizing = false
 
         guard let win = window else {
+            spaceSurfaceController.detachWindow()
             caretBlinkTimer?.invalidate()
             caretBlinkTimer = nil
             menuBarHideTimer?.invalidate()
@@ -2592,10 +2593,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         isWindowOccluded = !win.occlusionState.contains(.visible)
         metalLayer.isOpaque = (state.presentationMode == .window)
 
-        spaceSurfaceController.attach(window: win, contentView: self) { [weak self] in
-            guard let self, !self.inHarnessMode else { return }
-            self.controller.handle(action: .toggleSpaceSummon)
-        }
+        spaceSurfaceController.attach(
+            window: win,
+            contentView: self,
+            onGlobalHotkey: { [weak self] in
+                guard let self, !self.inHarnessMode else { return }
+                self.controller.handle(action: .toggleSpaceSummon)
+            },
+            onPendingTransitionCompleted: { [weak self] in
+                guard let self, !self.inHarnessMode else { return }
+                self.syncPresentationMode(summoning: self.state.isSummonedTarget)
+            },
+            onFullScreenExitFailed: { [weak self] in
+                guard let self, !self.inHarnessMode else { return }
+                if self.state.presentationMode == .osPlane {
+                    self.controller.handle(action: .setPresentationMode(.window))
+                }
+            }
+        )
         if let displayKey = SpaceSurfaceController.displayKey(for: win.screen ?? NSScreen.main) {
             state.setActiveDisplayKey(displayKey)
         }
