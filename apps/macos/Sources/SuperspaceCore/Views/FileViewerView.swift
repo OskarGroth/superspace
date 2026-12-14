@@ -362,9 +362,8 @@ public enum FileViewerView {
 
         func finalizeBlurHeight(_ drawnContentH: Float) {
             if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-                let totalH = hasReviewPins
-                    ? max(56, ah - topPad - 6)
-                    : max(56, min(ah - topPad - 8, headerHeightPt + drawnContentH + 16))
+                let extra = hasReviewPins ? (trayH + 20) : 16
+                let totalH = max(56, min(ah - topPad - 8, headerHeightPt + drawnContentH + extra))
                 ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = totalH * scale
             }
         }
@@ -501,20 +500,24 @@ public enum FileViewerView {
                     radius: 0, fill: pal.hairlineColor, opacity: alpha * 0.75, clipPx: bodyClipPx
                 )
 
-                appendClippedHit(
-                    gutterRect,
-                    in: bodyRect,
-                    action: .toggleReviewLinePin(
-                        source: .file,
-                        path: preview.path,
-                        lineSide: "L",
-                        lineNumber: lineNumber,
-                        snippet: rawLine
-                    ),
-                    label: isPinned
-                        ? "Unpin \(preview.path) line \(lineNumber)"
-                        : "Pin \(preview.path) line \(lineNumber) for review"
-                )
+                if let pinSid = state.activeReviewPinSessionKey {
+                    let safeAXPath = ReviewPinModel.sanitizeInline(preview.path, maxChars: 120)
+                    appendClippedHit(
+                        gutterRect,
+                        in: bodyRect,
+                        action: .toggleReviewLinePin(
+                            sessionId: pinSid,
+                            source: .file,
+                            path: preview.path,
+                            lineSide: "L",
+                            lineNumber: lineNumber,
+                            snippet: rawLine
+                        ),
+                        label: isPinned
+                            ? "Unpin \(safeAXPath) line \(lineNumber)"
+                            : "Pin \(safeAXPath) line \(lineNumber) for review"
+                    )
+                }
 
                 let expandedLine = rawLine.replacingOccurrences(of: "\t", with: "    ")
                 let leadingSpaceCount = expandedLine.prefix(while: { $0 == " " }).count

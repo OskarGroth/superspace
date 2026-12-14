@@ -11315,25 +11315,68 @@ final class SuperspaceCoreTests: XCTestCase {
             ReviewPinToggleResult.capacityReached
         )
 
-        // Draft stays strictly bounded <= maxDraftChars (4,000)
+        // Draft stays strictly bounded <= maxDraftChars (4,000) AND NEVER slices closing backticks!
         let bigPins = (1...20).map {
-            ReviewPinModel(source: .file, path: String(repeating: "dir/", count: 20) + "file\($0).swift", lineSide: "L", lineNumber: $0, snippet: String(repeating: "x", count: 140))
+            ReviewPinModel(
+                source: .file,
+                path: String(repeating: "dir/", count: 12) + "file\($0).swift",
+                lineSide: "L",
+                lineNumber: $0,
+                snippet: String(repeating: "x", count: 140)
+            )
         }
-        let bigDraft = ReviewPinModel.formatDraft(pins: bigPins)
-        XCTAssertLessThanOrEqual(bigDraft.count, ReviewPinModel.maxDraftChars)
+        let bigFormatted = ReviewPinModel.formatDraftWithCount(pins: bigPins)
+        XCTAssertLessThanOrEqual(bigFormatted.draft.count, ReviewPinModel.maxDraftChars)
+        XCTAssertGreaterThan(bigFormatted.insertedCount, 0)
+        XCTAssertLessThan(bigFormatted.insertedCount, 20)
+        // Every bullet line must have balanced backticks (even count per bullet line!)
+        for line in bigFormatted.draft.split(separator: "\n") where line.hasPrefix("- ") {
+            let tickCount = line.filter { $0 == "`" }.count
+            XCTAssertEqual(tickCount % 2, 0, "Truncation must never slice through a bullet's closing backtick: \(line)")
+        }
 
-        // 4. Draft-only insertion preserves existing composer text, clears pins, and focuses `.composer`
+        // U+2028/U+2029 line/paragraph separators and combining sequences stay bounded in single pass
+        let lineSepClean = ReviewPinModel.sanitizeInline("a\u{2028}b\u{2029}c" + String(repeating: "\u{0301}", count: 500), maxChars: 20)
+        XCTAssertFalse(lineSepClean.contains("\u{2028}"))
+        XCTAssertFalse(lineSepClean.contains("\u{2029}"))
+        XCTAssertLessThanOrEqual(lineSepClean.unicodeScalars.count, 20)
+
+        // 4. Draft-only insertion preserves existing composer text, sets composerContainsRepoCode,
+        //    retains any omitted pins, and isolates composer draft + undo stack across session switches!
         state.clearCurrentReviewPins()
         _ = state.toggleReviewPin(source: .diff, path: "Views/DiffsView.swift", lineSide: "+", lineNumber: 15, snippet: "let a = 1")
         state.composerEditor.setText("Please double-check these:", selectEnd: true, recordUndo: false)
         ctrl.handle(action: .insertReviewPinsToDraft)
         XCTAssertTrue(state.composerEditor.text.hasPrefix("Please double-check these:\n\nReview notes:\n"))
         XCTAssertTrue(state.composerEditor.text.contains("`Views/DiffsView.swift:L15` (added)"))
-        XCTAssertTrue(state.currentReviewPins.isEmpty, "Inserting into draft must clear queued pins")
+        XCTAssertTrue(state.composerContainsRepoCode, "Repo-derived pin drafts must disable native app-intent matching")
+        XCTAssertTrue(state.currentReviewPins.isEmpty, "Inserting all pins into draft must clear queued pins")
         XCTAssertEqual(state.focusTarget, .composer, "Inserting review pins must focus composer")
 
-        // 5. Render verification in BOTH DiffsView and FileViewerView (Dark + Light):
-        //    gutter pin hit regions + bottom Review Pin Tray hit regions (`insertReviewPinsToDraft`, `clearReviewPins`)
+        // Switching to session 2 MUST isolate composer draft AND clear undo history so Undo cannot leak session 1's code!
+        state.activeSessionId = s2.id
+        XCTAssertEqual(state.composerEditor.text, "")
+        XCTAssertFalse(state.composerContainsRepoCode)
+        state.composerEditor.apply(.undo)
+        XCTAssertEqual(state.composerEditor.text, "", "Undo in Session 2 must NEVER recover Session 1's inserted code")
+        // Switching back to session 1 restores session 1's draft cleanly
+        state.activeSessionId = s1.id
+        XCTAssertTrue(state.composerEditor.text.contains("`Views/DiffsView.swift:L15` (added)"))
+        XCTAssertTrue(state.composerContainsRepoCode)
+
+        // Stale-session pin click MUST be silently ignored
+        let beforeStale = state.currentReviewPins.count
+        ctrl.handle(action: .toggleReviewLinePin(sessionId: s2.id, source: .file, path: "wrong.swift", lineSide: "L", lineNumber: 7, snippet: "x"))
+        XCTAssertEqual(state.currentReviewPins.count, beforeStale)
+
+        // Omitted pins on 4,000-char overflow are retained instead of silently dropped
+        state.reviewPinsBySession[s1.id] = bigPins
+        state.composerEditor.reset(text: "")
+        ctrl.handle(action: .insertReviewPinsToDraft)
+        XCTAssertEqual(state.currentReviewPins.count, bigPins.count - bigFormatted.insertedCount, "Omitted pins must be retained")
+
+        // 5. Render verification in BOTH DiffsView and FileViewerView (Dark + Light + narrow 120pt tray):
+        state.clearCurrentReviewPins()
         state.sessionChanges = WorkspaceState.offlineSyntheticChanges
         let firstDiffFile = WorkspaceState.offlineSyntheticChanges.files.first!
         state.selectedDiffFilePath = firstDiffFile.path
@@ -11350,9 +11393,9 @@ final class SuperspaceCoreTests: XCTestCase {
             ctx.beginFrame(scale: 2.0, light: lightVal)
             _ = DiffsView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
             XCTAssertTrue(ctx.hitRegions.contains(where: {
-                if case .toggleReviewLinePin(source: .diff, _, _, _, _) = $0.action { return true }
+                if case .toggleReviewLinePin(sessionId: s1.id, source: .diff, _, _, _, _) = $0.action { return true }
                 return false
-            }), "DiffsView must emit gutter review-pin hit regions")
+            }), "DiffsView must emit session-bound gutter review-pin hit regions")
             XCTAssertTrue(ctx.hitRegions.contains(where: {
                 if case .insertReviewPinsToDraft = $0.action { return true }
                 return false
@@ -11361,13 +11404,24 @@ final class SuperspaceCoreTests: XCTestCase {
                 if case .clearReviewPins = $0.action { return true }
                 return false
             }), "DiffsView must render bottom Review Pin Tray clear CTA when pins exist")
-            // Ensure gutter hit regions stay strictly left of code column (`innerX + gutterW`)
             for hr in ctx.hitRegions {
-                if case .toggleReviewLinePin(source: .diff, _, _, _, _) = hr.action {
+                if case .toggleReviewLinePin(_, source: .diff, _, _, _, _) = hr.action {
                     XCTAssertLessThanOrEqual(hr.rectPt.maxX, slotRect.minX + 14 + 68, "Diff gutter hit must not overlap code selection")
                 }
             }
         }
+
+        // Narrow 120pt Review Pin Tray renders cleanly with zero overlapping hit regions
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        let narrowBounds = CGRect(x: 0, y: 0, width: 120, height: 40)
+        UIPrimitives.drawReviewPinTray(
+            ctx: ctx, state: state, x: 0, y: 3, w: 120, h: 34, bounds: narrowBounds, alpha: 1.0, clipPx: .zero
+        )
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .insertReviewPinsToDraft = $0.action { return true }
+            return false
+        }))
 
         // FileViewerView render check
         state.filePreview = FilePreviewModel(
@@ -11385,9 +11439,9 @@ final class SuperspaceCoreTests: XCTestCase {
             ctx.beginFrame(scale: 2.0, light: lightVal)
             _ = FileViewerView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
             XCTAssertTrue(ctx.hitRegions.contains(where: {
-                if case .toggleReviewLinePin(source: .file, _, _, _, _) = $0.action { return true }
+                if case .toggleReviewLinePin(sessionId: s1.id, source: .file, _, _, _, _) = $0.action { return true }
                 return false
-            }), "FileViewerView must emit gutter review-pin hit regions")
+            }), "FileViewerView must emit session-bound gutter review-pin hit regions")
             XCTAssertTrue(ctx.hitRegions.contains(where: {
                 if case .insertReviewPinsToDraft = $0.action { return true }
                 return false

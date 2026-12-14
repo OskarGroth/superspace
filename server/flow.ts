@@ -628,6 +628,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ...(goal ? { goalObjective: cleanText(goal.objective, 160), goalProgress: formatGoalProgress(goal) } : {}),
       ...(proof ? { proof } : {}),
       lastActivity,
+      sourceLastActivity: root.lastActivity,
       ...(canBlindAudit ? { canBlindAudit: true } : {}),
     };
   });

@@ -358,15 +358,25 @@ public final class WorkspaceController {
         }
     }
 
-    /// Cycles smoothly across visible root sessions in sidebar order (`direction`: `-1` previous, `+1` next).
+    /// Cycles smoothly across visible root sessions in exact Sidebar lineage order
+    /// (`direction`: `-1` previous, `+1` next), resolving nested workers/auditors recursively with cycle protection.
     @discardableResult
     public func stepRootSession(direction: Int) -> Bool {
-        let roots = state.sessions.filter { $0.parentOrReviewId == nil }
+        let orderedRows = SidebarView.orderedLineageRows(from: state.sessions, collapsedRootIds: [])
+        let roots = orderedRows.filter { $0.depth == 0 }.map { $0.session }
         guard roots.count > 1 else { return false }
+        let byId = Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) })
         let step = direction < 0 ? -1 : 1
         let activeRootId: String? = {
-            guard let active = state.activeSession else { return nil }
-            return active.parentOrReviewId ?? active.id
+            guard var cur = state.activeSession else { return nil }
+            var seen = Set<String>([cur.id])
+            while let pid = cur.parentOrReviewId,
+                  pid != cur.id,
+                  let parent = byId[pid],
+                  seen.insert(pid).inserted {
+                cur = parent
+            }
+            return cur.id
         }()
         let curIdx = activeRootId.flatMap { id in roots.firstIndex(where: { $0.id == id }) } ?? 0
         let nextIdx = ((curIdx + step) % roots.count + roots.count) % roots.count
@@ -802,6 +812,7 @@ public final class WorkspaceController {
             }
             let draft = DiffsView.formatAskAgentHunkDraft(filePath: file.path, hunk: file.hunks[hunkIndex])
             state.composerEditor.setText(draft, selectEnd: true, recordUndo: true)
+            state.composerContainsRepoCode = true
             setFocus(.composer)
             state.markDirty()
 
@@ -1798,6 +1809,7 @@ public final class WorkspaceController {
                 endLine: endLine
             )
             state.composerEditor.setText(draft, selectEnd: true, recordUndo: true)
+            state.composerContainsRepoCode = true
             setFocus(.composer)
             state.markDirty()
 
@@ -2111,7 +2123,8 @@ public final class WorkspaceController {
                 state.markDirty()
             }
 
-        case .toggleReviewLinePin(let source, let path, let lineSide, let lineNumber, let snippet):
+        case .toggleReviewLinePin(let sessionId, let source, let path, let lineSide, let lineNumber, let snippet):
+            guard !sessionId.isEmpty, state.activeReviewPinSessionKey == sessionId else { return }
             let res = state.toggleReviewPin(
                 source: source,
                 path: path,
@@ -2127,23 +2140,29 @@ public final class WorkspaceController {
 
         case .insertReviewPinsToDraft:
             // Strictly draft-only: stages formatted Markdown review references into composer
-            // and focuses `.composer` — NEVER auto-sends!
+            // and focuses `.composer` — NEVER auto-sends! Retains any pins omitted by the 4,000-char cap.
             let pins = state.currentReviewPins
             guard !pins.isEmpty else { return }
-            let draft = ReviewPinModel.formatDraft(pins: pins)
-            guard !draft.isEmpty else { return }
+            let formatted = ReviewPinModel.formatDraftWithCount(pins: pins)
+            guard formatted.insertedCount > 0, !formatted.draft.isEmpty else { return }
             let existing = state.composerEditor.text
             let combined: String
             if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                combined = draft
+                combined = formatted.draft
             } else if existing.hasSuffix("\n") {
-                combined = existing + "\n" + draft
+                combined = existing + "\n" + formatted.draft
             } else {
-                combined = existing + "\n\n" + draft
+                combined = existing + "\n\n" + formatted.draft
             }
             state.composerEditor.setText(combined, selectEnd: true, recordUndo: true)
-            state.clearCurrentReviewPins()
-            state.composerStatusNote = "Inserted \(pins.count) pinned \(pins.count == 1 ? "line" : "lines") into draft"
+            state.composerContainsRepoCode = true
+            state.dropInsertedReviewPins(count: formatted.insertedCount)
+            let remaining = state.currentReviewPins.count
+            if remaining > 0 {
+                state.composerStatusNote = "Inserted \(formatted.insertedCount) pinned lines (\(remaining) kept)"
+            } else {
+                state.composerStatusNote = "Inserted \(formatted.insertedCount) pinned \(formatted.insertedCount == 1 ? "line" : "lines") into draft"
+            }
             state.composerStatusExpiry = state.elapsedTime + 2.5
             setFocus(.composer)
             state.markDirty()

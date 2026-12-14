@@ -664,10 +664,18 @@ public enum DiffsView {
                         }
                         ctx.addSolidRect(x: innerX + gutterW - 4, y: drawY, w: 0.5, h: lineH, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: bodyClipPx)
 
-                        if alpha > 0.5 && pinLineNo >= 1 && !clippedGutterRect.isNull && clippedGutterRect.width >= 4 && clippedGutterRect.height >= 4 {
+                        if alpha > 0.5,
+                           pinLineNo >= 1,
+                           let pinSid = state.activeReviewPinSessionKey,
+                           !clippedGutterRect.isNull,
+                           clippedGutterRect.width >= 4,
+                           clippedGutterRect.height >= 4 {
+                            let safeAXPath = ReviewPinModel.sanitizeInline(file.path, maxChars: 120)
+                            let sideLabel = pinSide == "+" ? "added" : (pinSide == "-" ? "removed" : "context")
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: clippedGutterRect,
                                 action: .toggleReviewLinePin(
+                                    sessionId: pinSid,
                                     source: .diff,
                                     path: file.path,
                                     lineSide: pinSide,
@@ -675,8 +683,8 @@ public enum DiffsView {
                                     snippet: codeText
                                 ),
                                 accessibilityLabel: isPinned
-                                    ? "Unpin \(file.path) line \(pinLineNo)"
-                                    : "Pin \(file.path) line \(pinLineNo) for review"
+                                    ? "Unpin \(safeAXPath) \(sideLabel) line \(pinLineNo)"
+                                    : "Pin \(safeAXPath) \(sideLabel) line \(pinLineNo) for review"
                             ))
                         }
 

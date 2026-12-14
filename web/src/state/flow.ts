@@ -10,6 +10,7 @@
 
 import type { Artifact, BackendId, DecisionPayload, FlowItem, FlowSnapshot, FlowStream } from '../../../shared/types.ts';
 import { fetchFlow, post, postHeaders, sessionPath, snoozeFlowItem, unsnoozeFlowItem } from '../api.ts';
+import { pairingGeneration, unpaired } from './key.ts';
 import { Store } from './store.ts';
 
 export const DEFAULT_FLOW_SNOOZE_MS = 15 * 60 * 1000;
@@ -343,15 +344,20 @@ export function reconcileFlowSnapshot(
       continue;
     }
     const stream = streamById.get(sid);
-    if (!stream || stream.canBlindAudit !== true) {
+    if (!stream) {
       auditsChanged = true;
       continue;
     }
-    if (
-      entry.status === 'started' &&
-      entry.forLastActivity !== undefined &&
-      stream.lastActivity > entry.forLastActivity
-    ) {
+    const sourceActivity = stream.sourceLastActivity ?? stream.lastActivity;
+    if (entry.status === 'started') {
+      if (entry.forLastActivity !== undefined && sourceActivity > entry.forLastActivity) {
+        auditsChanged = true;
+        continue;
+      }
+      nextAudits[sid] = entry;
+      continue;
+    }
+    if (stream.canBlindAudit !== true) {
       auditsChanged = true;
       continue;
     }
@@ -366,15 +372,22 @@ export function reconcileFlowSnapshot(
       continue;
     }
     const stream = streamById.get(sid);
-    if (!stream || stream.canBlindAudit !== true) {
+    if (!stream) {
       councilsChanged = true;
       continue;
     }
-    if (
-      entry.status === 'started' &&
-      entry.forLastActivity !== undefined &&
-      stream.lastActivity > entry.forLastActivity
-    ) {
+    const sourceActivity = stream.sourceLastActivity ?? stream.lastActivity;
+    if (entry.status === 'started') {
+      // Keep completed Council marker across auditor worker activity so the unchanged builder turn
+      // cannot re-enable and duplicate-launch auditors; only clear when builder's own turn advances.
+      if (entry.forLastActivity !== undefined && sourceActivity > entry.forLastActivity) {
+        councilsChanged = true;
+        continue;
+      }
+      nextCouncils[sid] = entry;
+      continue;
+    }
+    if (stream.canBlindAudit !== true) {
       councilsChanged = true;
       continue;
     }
@@ -688,21 +701,21 @@ export function closeFlow(): void {
   stopWebVoicePulse();
   flowStore.update((cur) => {
     if (!cur.open) return cur;
-    const pendingAudits: Record<string, FlowBlindAuditState> = {};
+    const keptAudits: Record<string, FlowBlindAuditState> = {};
     for (const [sid, entry] of Object.entries(cur.blindAuditBySession)) {
-      if (entry.status === 'pending') pendingAudits[sid] = entry;
+      if (entry.status === 'pending' || entry.status === 'started') keptAudits[sid] = entry;
     }
-    const pendingCouncils: Record<string, FlowCouncilState> = {};
+    const keptCouncils: Record<string, FlowCouncilState> = {};
     for (const [sid, entry] of Object.entries(cur.councilBySession)) {
-      if (entry.status === 'pending') pendingCouncils[sid] = entry;
+      if (entry.status === 'pending' || entry.status === 'started') keptCouncils[sid] = entry;
     }
     return {
       ...cur,
       open: false,
       withdrawnBanner: null,
       pendingDisappearedDecision: null,
-      blindAuditBySession: pendingAudits,
-      councilBySession: pendingCouncils,
+      blindAuditBySession: keptAudits,
+      councilBySession: keptCouncils,
     };
   });
 }
@@ -799,20 +812,28 @@ export async function refreshFlow(
 
   const runLoop = async (): Promise<FlowSnapshot | null> => {
     let lastSnapshot: FlowSnapshot | null = null;
+    const startGen = flowAuditGeneration;
     try {
       do {
         queuedRefresh = false;
+        const iterGen = flowAuditGeneration;
         flowStore.update((cur) => (cur.snapshot ? cur : { ...cur, loading: true, error: null }));
         try {
           const snapshot = await fetchFlow();
+          if (flowAuditGeneration !== iterGen || flowAuditGeneration !== startGen) {
+            return null;
+          }
           flowStore.update((cur) => reconcileFlowSnapshot(cur, snapshot, latestArtifactsForRefresh));
           lastSnapshot = snapshot;
         } catch (err) {
+          if (flowAuditGeneration !== iterGen || flowAuditGeneration !== startGen) {
+            return null;
+          }
           const message = err instanceof Error ? err.message : 'Could not load flow';
           flowStore.update((cur) => ({ ...cur, loading: false, error: message }));
           lastSnapshot = null;
         }
-      } while (queuedRefresh);
+      } while (queuedRefresh && flowAuditGeneration === startGen);
       return lastSnapshot;
     } finally {
       activeRefreshPromise = null;
@@ -999,6 +1020,27 @@ export function launchBlindAudit(
 }
 
 const inFlightCouncils = new Map<string, Promise<LaunchCouncilResult>>();
+const councilClientIdByKey = new Map<string, string>();
+
+/** Invalidates all host/pairing-scoped Flow requests and cached launch state on re-pairing or disconnect. */
+export function invalidateFlowHostContext(): void {
+  flowAuditGeneration += 1;
+  queuedRefresh = false;
+  inFlightBlindAudits.clear();
+  inFlightCouncils.clear();
+  councilClientIdByKey.clear();
+  flowStore.set(initialFlowState());
+}
+
+pairingGeneration.subscribe(() => {
+  invalidateFlowHostContext();
+});
+
+unpaired.subscribe(() => {
+  if (unpaired.get()) {
+    invalidateFlowHostContext();
+  }
+});
 
 function makeWebCouncilClientId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -1009,7 +1051,8 @@ function makeWebCouncilClientId(): string {
 
 /**
  * Launches a 1-click cross-model blind review council (`POST /api/sessions/:id/council`) on a ready
- * non-auditor workstream. Guarded by live eligibility, in-flight deduplication, and `lastActivity` pruning.
+ * non-auditor workstream. Guarded by live snapshot eligibility (fail-closed), stable source-turn
+ * activity tracking, idempotent retry clientIds, and pairing/host generation invalidation.
  */
 export function launchCouncil(
   sessionId: string,
@@ -1018,18 +1061,37 @@ export function launchCouncil(
   const existing = inFlightCouncils.get(sessionId);
   if (existing) return existing;
 
-  const currentSnap = flowStore.get().snapshot;
+  const currentState = flowStore.get();
+  const currentSnap = currentState.snapshot;
   const matchingStream = currentSnap?.streams.find((st) => st.sessionId === sessionId);
-  if (currentSnap && (!matchingStream || matchingStream.canBlindAudit !== true)) {
+  if (!currentSnap || !matchingStream || matchingStream.canBlindAudit !== true) {
     return Promise.resolve({
       ok: false,
       auditorCount: 0,
       message: 'Workstream is no longer eligible for a cross-model council',
     });
   }
-  const capturedLastActivity = matchingStream?.lastActivity;
+  const capturedSourceActivity = matchingStream.sourceLastActivity ?? matchingStream.lastActivity;
+  const existingEntry = currentState.councilBySession[sessionId];
+  if (
+    existingEntry?.status === 'started' &&
+    existingEntry.forLastActivity !== undefined &&
+    capturedSourceActivity <= existingEntry.forLastActivity
+  ) {
+    return Promise.resolve({
+      ok: true,
+      auditorCount: existingEntry.auditorCount,
+      message: existingEntry.message,
+    });
+  }
+
   const launchGen = flowAuditGeneration;
-  const clientId = makeWebCouncilClientId();
+  const retryKey = `${sessionId}:${capturedSourceActivity}`;
+  let clientId = councilClientIdByKey.get(retryKey);
+  if (!clientId) {
+    clientId = makeWebCouncilClientId();
+    councilClientIdByKey.set(retryKey, clientId);
+  }
 
   flowStore.update((cur) => ({
     ...cur,
@@ -1038,7 +1100,7 @@ export function launchCouncil(
       [sessionId]: {
         status: 'pending',
         auditorCount: 0,
-        ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+        forLastActivity: capturedSourceActivity,
         message: 'Launching…',
       },
     },
@@ -1047,17 +1109,25 @@ export function launchCouncil(
   let task!: Promise<LaunchCouncilResult>;
   task = (async (): Promise<LaunchCouncilResult> => {
     try {
-      const res = await post<{ auditors?: Array<{ sessionId?: string }> }>(
-        sessionPath(sessionId, 'council'),
-        { clientId },
-      );
-      const count = Array.isArray(res?.auditors) ? res.auditors.length : 0;
-      const msg =
-        count === 1
-          ? 'Council started (1)'
-          : count > 1
-            ? `Council started (${count})`
-            : 'Council started';
+      const res = await post<{
+        ok?: boolean;
+        sourceSessionId?: string;
+        auditors?: Array<{ sessionId?: string }>;
+        error?: string;
+      }>(sessionPath(sessionId, 'council'), { clientId });
+      const validAuditors = Array.isArray(res?.auditors)
+        ? res.auditors.filter((a) => typeof a?.sessionId === 'string' && a.sessionId.trim().length > 0)
+        : [];
+      if (
+        res?.ok === false ||
+        validAuditors.length === 0 ||
+        (res?.sourceSessionId !== undefined && res.sourceSessionId !== sessionId)
+      ) {
+        throw new Error(res?.error || 'Cross-model council did not start any auditors');
+      }
+      const count = validAuditors.length;
+      const msg = count === 1 ? 'Council started (1)' : `Council started (${count})`;
+      councilClientIdByKey.delete(retryKey);
       if (flowAuditGeneration === launchGen) {
         flowStore.update((cur) => ({
           ...cur,
@@ -1066,7 +1136,7 @@ export function launchCouncil(
             [sessionId]: {
               status: 'started',
               auditorCount: count,
-              ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+              forLastActivity: capturedSourceActivity,
               message: msg,
             },
           },
@@ -1087,7 +1157,7 @@ export function launchCouncil(
             [sessionId]: {
               status: 'error',
               auditorCount: 0,
-              ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+              forLastActivity: capturedSourceActivity,
               message,
             },
           },

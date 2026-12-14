@@ -1038,8 +1038,9 @@ public enum UIPrimitives {
         var rightCursor = x + w - 6
 
         // Primary monochrome CTA: `Insert into draft` (compact on narrow slots; measured at 12pt to match drawPrimaryButton)
-        let insertLabel = w < 300 ? "Insert draft" : "Insert into draft"
-        let insertW = min(max(88, Float(atlas.measureWidth(text: insertLabel, role: .semibold, sizePt: 12)) + 26), max(88, w * 0.52))
+        let insertLabel = w < 210 ? "Insert" : (w < 300 ? "Insert draft" : "Insert into draft")
+        let desiredInsertW = Float(atlas.measureWidth(text: insertLabel, role: .semibold, sizePt: 12)) + 24
+        let insertW = min(max(62, desiredInsertW), max(62, w - 16))
         let insertX = rightCursor - insertW
         let insertRect = drawPrimaryButton(
             ctx: ctx,
@@ -1050,10 +1051,10 @@ public enum UIPrimitives {
         appendHit(insertRect, action: .insertReviewPinsToDraft, label: "Insert \(pins.count) pinned review \(pins.count == 1 ? "line" : "lines") into draft")
         rightCursor = insertX - 6
 
-        // Quiet borderless `Clear` button
+        // Quiet borderless `Clear` button (stays accessible down to ~150pt widths)
         let clearLabel = "Clear"
         let clearW = Float(atlas.measureWidth(text: clearLabel, role: .medium, sizePt: 11)) + 16
-        if rightCursor - clearW > x + 64 {
+        if rightCursor - clearW >= x + 28 {
             let clearX = rightCursor - clearW
             let clearRect = CGRect(x: CGFloat(clearX), y: CGFloat(btnY), width: CGFloat(clearW), height: CGFloat(btnH))
             ctx.addSolidRect(
@@ -1072,33 +1073,42 @@ public enum UIPrimitives {
             rightCursor = clearX - 8
         }
 
-        // Left: crisp 5pt pin accent dot + quiet count whisper
+        // Left: crisp 5pt pin accent dot + quiet count whisper (strictly bounded by rightCursor — zero overlap!)
         let dotSz: Float = 5.5
-        let dotX = x + 11
+        let dotX = x + 10
         let dotY = y + (h - dotSz) * 0.5
-        ctx.addSolidRect(
-            x: dotX, y: dotY, w: dotSz, h: dotSz,
-            radius: dotSz * 0.5, fill: pal.accentBlue,
-            border: .zero, borderWidth: 0,
-            opacity: alpha * 0.92, clipPx: clipPx
-        )
+        if dotX + dotSz + 4 <= rightCursor {
+            ctx.addSolidRect(
+                x: dotX, y: dotY, w: dotSz, h: dotSz,
+                radius: dotSz * 0.5, fill: pal.accentBlue,
+                border: .zero, borderWidth: 0,
+                opacity: alpha * 0.92, clipPx: clipPx
+            )
+        }
 
-        let distinctFiles = Set(pins.map { $0.path }).count
-        let summaryText = distinctFiles > 1
-            ? "\(pins.count) lines pinned · \(distinctFiles) files"
-            : "\(pins.count) \(pins.count == 1 ? "line" : "lines") pinned"
-        let textX = dotX + dotSz + 8
-        let maxSummaryW = max(24, rightCursor - textX)
-        let fittedSummary = atlas.truncateSingleLine(
-            text: summaryText,
-            role: .medium, sizePt: 11.4,
-            maxWidthPt: CGFloat(maxSummaryW)
-        )
-        ctx.drawLine(
-            fittedSummary,
-            x: textX, y: y + (h - 13.6) * 0.5,
-            role: .medium, sizePt: 11.4,
-            color: pal.textPrimary, opacity: alpha * 0.92, clipPx: clipPx
-        )
+        let textX = dotX + dotSz + 7
+        let availableTextW = rightCursor - textX
+        if availableTextW >= 18 {
+            let distinctFiles = Set(pins.map { $0.rawPath }).count
+            let summaryText: String
+            if availableTextW < 64 {
+                summaryText = "\(pins.count)"
+            } else if distinctFiles > 1 {
+                summaryText = "\(pins.count) lines pinned · \(distinctFiles) files"
+            } else {
+                summaryText = "\(pins.count) \(pins.count == 1 ? "line" : "lines") pinned"
+            }
+            let fittedSummary = atlas.truncateSingleLine(
+                text: summaryText,
+                role: .medium, sizePt: 11.4,
+                maxWidthPt: CGFloat(availableTextW)
+            )
+            ctx.drawLine(
+                fittedSummary,
+                x: textX, y: y + (h - 13.6) * 0.5,
+                role: .medium, sizePt: 11.4,
+                color: pal.textPrimary, opacity: alpha * 0.92, clipPx: clipPx
+            )
+        }
     }
 }

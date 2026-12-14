@@ -1454,6 +1454,8 @@ export interface FlowStream {
   goalProgress?: string;
   proof?: FlowProofRef;
   lastActivity: number;
+  /** Root builder session's own last activity (excludes spawned auditor/worker activity). */
+  sourceLastActivity?: number;
   /** True when this stream is a completed non-auditor workstream eligible for 1-click blind cross-model audit. */
   canBlindAudit?: boolean;
 }

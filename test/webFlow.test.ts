@@ -17,6 +17,7 @@ import {
   flowStore,
   groupOverviewStreams,
   initialFlowState,
+  invalidateFlowHostContext,
   isConfirmedWithdrawnArtifact,
   isRuntimeNeedsYouItem,
   launchBlindAudit,
@@ -1019,13 +1020,83 @@ describe('Milestone 11: Catch-Up Brief, project-scoped Overview, and 1-click bli
     expect(res).toEqual({ ok: true, auditorCount: 2, message: 'Council started (2)' });
     expect(flowStore.get().councilBySession['sess-c1']?.status).toBe('started');
 
-    // Advancing `lastActivity` on a subsequent turn clears stale started state so Council re-enables cleanly
+    // Auditor activity advances rolled-up `lastActivity` while `sourceLastActivity` stays at 1_000 -> MUST NOT re-enable!
+    const auditorWorkingSnap = makeSnapshot({
+      streams: [
+        makeStream({
+          sessionId: 'sess-c1',
+          projectName: 'Superspace',
+          state: 'working',
+          canBlindAudit: undefined,
+          lastActivity: 1_900,
+          sourceLastActivity: 1_000,
+        }),
+      ],
+    });
+    flowStore.set(reconcileFlowSnapshot(flowStore.get(), auditorWorkingSnap));
+    expect(flowStore.get().councilBySession['sess-c1']?.status).toBe('started');
+
+    // Closing Flow preserves completed Council state so reopening cannot double-launch unchanged turn
+    flowStore.update((c) => ({ ...c, open: true }));
+    closeFlow();
+    expect(flowStore.get().councilBySession['sess-c1']?.status).toBe('started');
+
+    // Advancing builder's own `sourceLastActivity` on a genuinely newer turn clears started state cleanly
     const newerSnap = makeSnapshot({
       streams: [
-        makeStream({ sessionId: 'sess-c1', projectName: 'Superspace', state: 'ready', canBlindAudit: true, lastActivity: 2_500 }),
+        makeStream({
+          sessionId: 'sess-c1',
+          projectName: 'Superspace',
+          state: 'ready',
+          canBlindAudit: true,
+          lastActivity: 2_500,
+          sourceLastActivity: 2_500,
+        }),
       ],
     });
     flowStore.set(reconcileFlowSnapshot(flowStore.get(), newerSnap));
     expect(flowStore.get().councilBySession['sess-c1']).toBeUndefined();
+
+    // Ambiguous network error retry reuses exact same clientId (server idempotency) & rejects empty auditors
+    const retryIds: string[] = [];
+    let attempt = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url.includes('/council')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { clientId?: string };
+          retryIds.push(String(body.clientId ?? ''));
+          attempt += 1;
+          if (attempt === 1) throw new Error('network dropped');
+          if (attempt === 2) {
+            return new Response(JSON.stringify({ ok: true, auditors: [] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({ ok: true, sourceSessionId: 'sess-c1', auditors: [{ sessionId: 'a3' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify(newerSnap), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+    const r1 = await launchCouncil('sess-c1');
+    expect(r1.ok).toBe(false);
+    const r2 = await launchCouncil('sess-c1');
+    expect(r2.ok).toBe(false); // empty auditors rejected!
+    const r3 = await launchCouncil('sess-c1');
+    expect(r3.ok).toBe(true);
+    expect(retryIds).toHaveLength(3);
+    expect(new Set(retryIds).size).toBe(1); // identical idempotent clientId across all retries!
+
+    // Fails closed without snapshot & pairing invalidation cancels stale errors
+    invalidateFlowHostContext();
+    expect(flowStore.get().snapshot).toBeNull();
+    const noSnapRes = await launchCouncil('sess-c1');
+    expect(noSnapRes.ok).toBe(false);
   });
 });

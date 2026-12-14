@@ -805,6 +805,10 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.sessionChanges = nil
             s.selectedDiffFilePath = nil
             s.reviewPinsBySession = [:]
+            s.composerDraftBySession = [:]
+            s.composerDraftContainsRepoCodeBySession = [:]
+            s.composerContainsRepoCode = false
+            s.composerEditor.reset(text: "")
             s.sessionFiles = []
             s.sessionFilesSessionId = nil
             s.filePreview = nil

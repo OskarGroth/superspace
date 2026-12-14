@@ -1468,7 +1468,7 @@ public enum HitAction {
     case launchCouncil(sessionId: String)
 
     // Multi-Line Gutter Review Pinning & Batched Draft Tray (`DiffsView` + `FileViewerView`)
-    case toggleReviewLinePin(source: ReviewPinModel.Source, path: String, lineSide: String, lineNumber: Int, snippet: String)
+    case toggleReviewLinePin(sessionId: String, source: ReviewPinModel.Source, path: String, lineSide: String, lineNumber: Int, snippet: String)
     case insertReviewPinsToDraft
     case clearReviewPins
 }
@@ -1490,6 +1490,9 @@ public struct ReviewPinModel: Identifiable, Equatable, Hashable, Sendable {
 
     public let id: String
     public let source: Source
+    /// Exact original source path for collision-free identity.
+    public let rawPath: String
+    /// Display- and Markdown-safe sanitized path.
     public let path: String
     public let lineNumber: Int
     public let lineSide: String
@@ -1501,6 +1504,7 @@ public struct ReviewPinModel: Identifiable, Equatable, Hashable, Sendable {
 
     public init(source: Source, path: String, lineSide: String, lineNumber: Int, snippet: String) {
         self.source = source
+        self.rawPath = path
         let cleanPath = Self.sanitizeInline(path, maxChars: 240)
         let cleanSide: String = {
             switch lineSide {
@@ -1512,26 +1516,34 @@ public struct ReviewPinModel: Identifiable, Equatable, Hashable, Sendable {
         self.lineSide = cleanSide
         self.lineNumber = max(1, lineNumber)
         self.snippet = Self.sanitizeInline(snippet, maxChars: Self.maxSnippetChars)
-        self.id = Self.makeId(source: source, path: cleanPath, lineSide: cleanSide, lineNumber: self.lineNumber)
+        self.id = Self.makeId(source: source, rawPath: path, lineSide: cleanSide, lineNumber: self.lineNumber)
     }
 
-    public static func makeId(source: Source, path: String, lineSide: String, lineNumber: Int) -> String {
-        "\(source.rawValue)|\(path)|\(lineSide)|\(lineNumber)"
+    public static func makeId(source: Source, rawPath: String, lineSide: String, lineNumber: Int) -> String {
+        "\(source.rawValue)|\(rawPath)|\(lineSide)|\(lineNumber)"
     }
 
-    /// Strips C0/C1 control chars (including U+009B CSI), Bidi overrides, newlines, and backticks
-    /// so untrusted file paths or source lines can never escape inline Markdown code spans.
+    /// Single-pass O(n) inline sanitizer with strict Unicode scalar AND UTF-8 byte budgets.
+    /// Strips C0/C1 controls (including U+009B CSI) and Bidi overrides, normalizes newlines/tabs
+    /// and U+2028/U+2029 line/paragraph separators into single spaces, and neutralizes backticks
+    /// so untrusted file paths or source lines can never escape Markdown inline code spans.
     public static func sanitizeInline(_ raw: String, maxChars: Int = maxSnippetChars) -> String {
         guard maxChars > 0 else { return "" }
+        let maxBytes = maxChars * 4
         var out = ""
-        out.reserveCapacity(min(raw.count, maxChars))
+        out.reserveCapacity(min(raw.utf8.count, maxBytes))
+        var scalarCount = 0
+        var byteCount = 0
         var lastWasSpace = true
         for scalar in raw.unicodeScalars {
             let v = scalar.value
-            // Collapse whitespace/newlines/tabs into single spaces
-            if v == 0x09 || v == 0x0A || v == 0x0D || v == 0x20 || v == 0x00A0 {
+            // Collapse ASCII whitespace, NBSP, and Unicode line/paragraph separators (U+2028/U+2029)
+            if v == 0x09 || v == 0x0A || v == 0x0D || v == 0x20 || v == 0x00A0 || v == 0x2028 || v == 0x2029 {
                 if !lastWasSpace {
+                    if scalarCount + 1 > maxChars || byteCount + 1 > maxBytes { break }
                     out.append(" ")
+                    scalarCount += 1
+                    byteCount += 1
                     lastWasSpace = true
                 }
                 continue
@@ -1544,29 +1556,30 @@ public struct ReviewPinModel: Identifiable, Equatable, Hashable, Sendable {
                 continue
             }
             // Neutralize backticks so untrusted code cannot close inline code spans
-            if v == 0x60 {
-                out.append("'")
-                lastWasSpace = false
-            } else {
-                out.unicodeScalars.append(scalar)
-                lastWasSpace = false
-            }
-            if out.count >= maxChars {
+            let emitted: UnicodeScalar = (v == 0x60) ? UnicodeScalar(0x27)! : scalar
+            let emittedBytes = emitted.utf8.count
+            if scalarCount + 1 > maxChars || byteCount + emittedBytes > maxBytes {
                 break
             }
+            out.unicodeScalars.append(emitted)
+            scalarCount += 1
+            byteCount += emittedBytes
+            lastWasSpace = false
         }
         return out.trimmingCharacters(in: .whitespaces)
     }
 
-    /// Formats a bounded (`<= 4,000` char) structured Markdown review note list for composer drafting.
-    /// Strictly draft-only — never auto-sent.
-    public static func formatDraft(pins: [ReviewPinModel]) -> String {
-        guard !pins.isEmpty else { return "" }
+    /// Formats a bounded (`<= 4,000` char) structured Markdown review note list, ALWAYS reserving
+    /// truncation marker space before appending each complete bullet so closing backticks are never
+    /// sliced. Returns both the formatted draft and the exact count of pins included.
+    public static func formatDraftWithCount(pins: [ReviewPinModel]) -> (draft: String, insertedCount: Int) {
+        guard !pins.isEmpty else { return ("", 0) }
         let header = "Review notes:"
         let truncationMarker = "\n… (truncated)"
         var result = header
-        for pin in pins {
-            let safePath = sanitizeInline(pin.path, maxChars: 240)
+        var inserted = 0
+        for (idx, pin) in pins.enumerated() {
+            let safePath = pin.path.isEmpty ? sanitizeInline(pin.rawPath, maxChars: 240) : pin.path
             guard !safePath.isEmpty else { continue }
             let safeSnippet = sanitizeInline(pin.snippet, maxChars: maxSnippetChars)
             let sideTag: String
@@ -1584,19 +1597,25 @@ public struct ReviewPinModel: Identifiable, Equatable, Hashable, Sendable {
             let bullet = safeSnippet.isEmpty
                 ? "\n- `\(safePath):L\(pin.lineNumber)`\(sideTag)"
                 : "\n- `\(safePath):L\(pin.lineNumber)`\(sideTag): `\(safeSnippet)`"
-            if result.count + bullet.count <= maxDraftChars {
+            let hasMoreAfter = (idx + 1) < pins.count
+            let needed = bullet.count + (hasMoreAfter ? truncationMarker.count : 0)
+            if result.count + needed <= maxDraftChars {
                 result += bullet
+                inserted += 1
             } else {
-                if result.count + truncationMarker.count <= maxDraftChars {
+                if inserted > 0 && result.count + truncationMarker.count <= maxDraftChars {
                     result += truncationMarker
-                } else {
-                    let allowed = max(0, maxDraftChars - truncationMarker.count)
-                    result = String(result.prefix(allowed)) + truncationMarker
                 }
                 break
             }
         }
-        return result.count <= maxDraftChars ? result : String(result.prefix(maxDraftChars))
+        guard inserted > 0 else { return ("", 0) }
+        return (result, inserted)
+    }
+
+    /// Convenience wrapper returning only the formatted draft string.
+    public static func formatDraft(pins: [ReviewPinModel]) -> String {
+        formatDraftWithCount(pins: pins).draft
     }
 }
 
@@ -2089,6 +2108,26 @@ public final class WorkspaceState: @unchecked Sendable {
                 recentMoodArc.removeAll(keepingCapacity: true)
                 lastAffectSource = nil
                 lastAffectLatencyMs = 0
+                // Session-isolate composer draft & undo history so pinned repository snippets
+                // from session A can never leak into session B (even via Cmd+Z undo).
+                if let prevSid = oldValue, !prevSid.isEmpty {
+                    let prevText = composerEditor.text
+                    if prevText.isEmpty {
+                        composerDraftBySession.removeValue(forKey: prevSid)
+                        composerDraftContainsRepoCodeBySession.removeValue(forKey: prevSid)
+                    } else {
+                        composerDraftBySession[prevSid] = prevText
+                        composerDraftContainsRepoCodeBySession[prevSid] = composerContainsRepoCode
+                    }
+                }
+                if let nextSid = activeSessionId, !nextSid.isEmpty {
+                    let restored = composerDraftBySession[nextSid] ?? ""
+                    composerEditor.reset(text: restored)
+                    composerContainsRepoCode = restored.isEmpty ? false : (composerDraftContainsRepoCodeBySession[nextSid] ?? false)
+                } else {
+                    composerEditor.reset(text: "")
+                    composerContainsRepoCode = false
+                }
                 resetReviewForwardPanelState()
                 onSwiftUISessionChanged?()
             }
@@ -2206,6 +2245,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var reviewedDiffFiles: [String: String] = [:]
     /// Session-scoped multi-line review pins shared across `DiffsView` and `FileViewerView`.
     public var reviewPinsBySession: [String: [ReviewPinModel]] = [:]
+    /// Per-session composer draft isolation (cleared on host switch).
+    public var composerDraftBySession: [String: String] = [:]
+    /// Tracks whether a session's composer draft includes untrusted repository code excerpts/pins
+    /// so the native app-window intent matcher is strictly disabled on submission.
+    public var composerDraftContainsRepoCodeBySession: [String: Bool] = [:]
+    public var composerContainsRepoCode: Bool = false
     public var diffScrollY: Double = 0
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
@@ -2284,8 +2329,7 @@ public final class WorkspaceState: @unchecked Sendable {
         lineNumber: Int
     ) -> Bool {
         guard lineNumber >= 1, let sid = activeReviewPinSessionKey else { return false }
-        let cleanPath = ReviewPinModel.sanitizeInline(path, maxChars: 240)
-        let id = ReviewPinModel.makeId(source: source, path: cleanPath, lineSide: lineSide, lineNumber: lineNumber)
+        let id = ReviewPinModel.makeId(source: source, rawPath: path, lineSide: lineSide, lineNumber: lineNumber)
         return reviewPinsBySession[sid]?.contains(where: { $0.id == id }) ?? false
     }
 
@@ -2324,6 +2368,17 @@ public final class WorkspaceState: @unchecked Sendable {
     public func clearCurrentReviewPins() {
         guard let sid = activeReviewPinSessionKey else { return }
         reviewPinsBySession.removeValue(forKey: sid)
+    }
+
+    public func dropInsertedReviewPins(count: Int) {
+        guard count > 0, let sid = activeReviewPinSessionKey else { return }
+        guard var list = reviewPinsBySession[sid], !list.isEmpty else { return }
+        if count >= list.count {
+            reviewPinsBySession.removeValue(forKey: sid)
+        } else {
+            list.removeFirst(count)
+            reviewPinsBySession[sid] = list
+        }
     }
 
     // Constellation (Multi-Agent Orchestration) state
@@ -3000,6 +3055,8 @@ public final class WorkspaceState: @unchecked Sendable {
         if let maxDiff = scene.diffMaxScrollY {
             diffMaxScrollY = maxDiff
             diffScrollY = max(0, min(diffMaxScrollY, diffScrollY))
+            if diffScrollSpring.target > diffMaxScrollY { diffScrollSpring.target = diffMaxScrollY }
+            if diffScrollSpring.position > diffMaxScrollY { diffScrollSpring.snap(to: diffMaxScrollY) }
         }
         if let maxSettings = scene.settingsMaxScrollY {
             settingsMaxScrollY = maxSettings
@@ -3028,6 +3085,8 @@ public final class WorkspaceState: @unchecked Sendable {
         if let maxFileViewer = scene.fileViewerMaxScrollY {
             fileViewerMaxScrollY = maxFileViewer
             fileViewerScrollY = max(0, min(fileViewerMaxScrollY, fileViewerScrollY))
+            if fileViewerScrollSpring.target > fileViewerMaxScrollY { fileViewerScrollSpring.target = fileViewerMaxScrollY }
+            if fileViewerScrollSpring.position > fileViewerMaxScrollY { fileViewerScrollSpring.snap(to: fileViewerMaxScrollY) }
         }
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll

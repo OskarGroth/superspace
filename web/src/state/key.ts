@@ -10,6 +10,9 @@ const FORMAT = /^[0-9a-f]{64}$/;
 /** Set when the host refused a change because this browser isn't paired. */
 export const unpaired = new Store(false);
 
+/** Monotonically increments whenever a new pairing key is installed in this browser. */
+export const pairingGeneration = new Store(0);
+
 /** Optional status/error note when a QR link `#pair-code=...` is being redeemed or expired. */
 export const pairNotice = new Store<{ busy: boolean; error?: string }>({ busy: false });
 
@@ -32,6 +35,7 @@ export function pair(text: string): boolean {
   }
   unpaired.set(false);
   pairNotice.set({ busy: false });
+  pairingGeneration.set(pairingGeneration.get() + 1);
   return true;
 }
 

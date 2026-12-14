@@ -1127,8 +1127,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let attachments = state.pendingAttachments
         guard !payload.isEmpty || !attachments.isEmpty else { return }
 
-        if attachments.isEmpty && handleAppWindowIntentIfMatched(for: payload) {
+        // Never allow untrusted repository snippets / review drafts to trigger native app actions.
+        let hasStructuredRepoDraft = state.composerContainsRepoCode
+            || payload.contains("Review notes:\n- `")
+            || payload.contains("```")
+        if attachments.isEmpty && !hasStructuredRepoDraft && handleAppWindowIntentIfMatched(for: payload) {
             state.composerEditor.clear()
+            state.composerContainsRepoCode = false
             state.composerHeightPt = 44
             resetCaretBlinkTimer()
             state.markDirty()
@@ -1153,6 +1158,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             renderer.imageCache.remove(forKey: "pending/\(att.id)")
         }
         state.composerEditor.clear()
+        state.composerContainsRepoCode = false
         state.composerHeightPt = 44
         resetCaretBlinkTimer()
         state.markDirty()
@@ -4524,7 +4530,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard !controller.commandPalette.isOpen,
                   !state.newSessionSheet.isOpen,
                   !state.pairHostSheet.isOpen,
-                  !state.voiceModeActive else {
+                  !state.voiceModeActive,
+                  !state.terminalFocused,
+                  !state.webSlotFocused,
+                  state.focusTarget != .swiftuiPreview,
+                  state.focusTarget != .findBar,
+                  state.focusTarget != .documentReviewNote,
+                  !state.settingsSearchFocused else {
                 return false
             }
             controller.handle(action: .toggleSlot(.orchestration))
@@ -4535,7 +4547,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                   !state.pairHostSheet.isOpen,
                   !state.voiceModeActive,
                   !state.terminalFocused,
-                  !state.webSlotFocused else {
+                  !state.webSlotFocused,
+                  state.focusTarget != .swiftuiPreview,
+                  state.focusTarget != .findBar,
+                  state.focusTarget != .documentReviewNote,
+                  !state.settingsSearchFocused else {
                 return false
             }
             return controller.stepRootSession(direction: -1)
@@ -4545,7 +4561,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                   !state.pairHostSheet.isOpen,
                   !state.voiceModeActive,
                   !state.terminalFocused,
-                  !state.webSlotFocused else {
+                  !state.webSlotFocused,
+                  state.focusTarget != .swiftuiPreview,
+                  state.focusTarget != .findBar,
+                  state.focusTarget != .documentReviewNote,
+                  !state.settingsSearchFocused else {
                 return false
             }
             return controller.stepRootSession(direction: 1)
