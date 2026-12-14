@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CryptoKit
 import ImageIO
+import UniformTypeIdentifiers
 import Metal
 import IOSurface
 import ScreenCaptureKit
@@ -193,6 +194,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     // MARK: - Core State
 
     private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue?
     private let lock = NSLock()
     /// Serializes tracked compile process registration, launch, and cancellation so a cancel can never
     /// race between setting `activeCompileProc` and calling `proc.run()`.
@@ -342,8 +344,9 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         })
     }
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, commandQueue: MTLCommandQueue? = nil) {
         self.device = device
+        self.commandQueue = commandQueue ?? device.makeCommandQueue()
         self.liveMacAppRunner = LiveMacAppRunner(device: device)
         super.init()
         var cache: CVMetalTextureCache?
@@ -2139,6 +2142,104 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         if let gen = matchingGen {
             failBuild(gen: gen, note: "Simulator stream stopped: \(error.localizedDescription)", diagnostics: [])
         }
+    }
+
+    /// Explicit 1-click single-shot snapshot of the current SwiftUI Preview / Mac App / Simulator GPU frame
+    /// as in-memory PNG bytes. Zero background capture, zero polling, and zero disk writes; called strictly on user click.
+    func captureCurrentPreviewPNG() -> Data? {
+        let captured: (texture: MTLTexture, ioSurface: IOSurface?, cvTexture: CVMetalTexture?)? = {
+            if let macTex = liveMacAppRunner.latestTexture, liveMacAppRunner.activeRunKey != nil {
+                return (macTex, nil, nil)
+            }
+            return lock.withLock {
+                guard let tex = _latestTexture else { return nil }
+                return (tex, _retainedIOSurface, _retainedCVMetalTexture)
+            }
+        }()
+        guard let captured, let commandQueue else { return nil }
+        let srcTex = captured.texture
+        let width = srcTex.width
+        let height = srcTex.height
+        guard width > 0, height > 0 else { return nil }
+        guard srcTex.pixelFormat == .bgra8Unorm || srcTex.pixelFormat == .bgra8Unorm_srgb else { return nil }
+
+        let stagingDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: srcTex.pixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        stagingDesc.usage = [.shaderRead]
+        stagingDesc.storageMode = .shared
+        guard let stagingTex = device.makeTexture(descriptor: stagingDesc),
+              let cmdBuf = commandQueue.makeCommandBuffer(),
+              let blit = cmdBuf.makeBlitCommandEncoder() else {
+            return nil
+        }
+
+        blit.copy(
+            from: srcTex,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: width, height: height, depth: 1),
+            to: stagingTex,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+        )
+        blit.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        // Keep backing IOSurface / CVMetalTexture alive until GPU blit completes.
+        _ = captured.ioSurface
+        _ = captured.cvTexture
+        guard cmdBuf.status == .completed else { return nil }
+
+        let bytesPerRow = width * 4
+        var pixelData = Data(count: bytesPerRow * height)
+        pixelData.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            stagingTex.getBytes(
+                base,
+                bytesPerRow: bytesPerRow,
+                from: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0
+            )
+        }
+
+        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )
+        guard let cgImage = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     func captureSimulatorScreenshot(udid: String, completion: @escaping (Data?) -> Void) {

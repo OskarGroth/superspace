@@ -698,6 +698,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "web-viewport-\(mode.rawValue)", title: explicit ?? "\(mode.label) viewport", approvalSnapshot: nil)
         case .snapWebPreviewToChat:
             return ButtonDescriptor(key: "web-snap-to-chat", title: explicit ?? "Snap to Chat", approvalSnapshot: nil)
+        case .snapSwiftUIPreviewToChat:
+            return ButtonDescriptor(key: "swiftui-snap-to-chat", title: explicit ?? "Snap to Chat", approvalSnapshot: nil)
         }
     }
 
@@ -791,6 +793,16 @@ final class WorkspaceAccessibilityBridge {
         case .focusSettingsSearch: return "Search Settings"
         case .clearSettingsSearch: return "Clear Settings Search"
         case .setLightMode(let light): return light ? "Light Theme" : "Dark Theme"
+        case .selectCompanionPreset(let preset):
+            let active = LivingOrbPreset.matching(
+                vessel: state.companionVesselFinish,
+                idleStyle: state.companionIdleStyle,
+                expressivity: state.companionExpressivity,
+                eyeColor: state.companionEyeColor
+            ) == preset
+            return active
+                ? "Companion Preset: \(preset.label) (Selected)"
+                : "Companion Preset: \(preset.label)"
         case .setCompanionEyeColor(let color):
             return color == state.companionEyeColor
                 ? "Companion Eyes: \(color.label) (Selected)"
@@ -984,6 +996,7 @@ final class WorkspaceAccessibilityBridge {
             return a1 == a2 && r1 == r2
         case (.setWebPreviewViewportMode(let a), .setWebPreviewViewportMode(let b)): return a == b
         case (.snapWebPreviewToChat, .snapWebPreviewToChat): return true
+        case (.snapSwiftUIPreviewToChat, .snapSwiftUIPreviewToChat): return true
         default:
             return false
         }
