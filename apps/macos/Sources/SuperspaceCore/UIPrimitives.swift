@@ -56,19 +56,27 @@ public enum UIPrimitives {
         clipPx: SIMD4<Float> = .zero
     ) -> CGRect {
         let pal = ctx.pal
-        let fill = mixColor(
-            SIMD4<Float>(0.96, 0.96, 0.97, 0.97),
-            SIMD4<Float>(0.09, 0.09, 0.10, 0.95),
-            pal.light
-        )
-        let ink = mixColor(
-            SIMD4<Float>(0.05, 0.05, 0.06, 0.98),
-            SIMD4<Float>(0.98, 0.98, 0.99, 0.98),
-            pal.light
-        )
+        let fill = enabled
+            ? mixColor(
+                SIMD4<Float>(0.96, 0.96, 0.97, 0.97),
+                SIMD4<Float>(0.09, 0.09, 0.10, 0.95),
+                pal.light
+            )
+            : mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.11),
+                SIMD4<Float>(0.07, 0.07, 0.09, 0.09),
+                pal.light
+            )
+        let ink = enabled
+            ? mixColor(
+                SIMD4<Float>(0.05, 0.05, 0.06, 0.98),
+                SIMD4<Float>(0.98, 0.98, 0.99, 0.98),
+                pal.light
+            )
+            : pal.textMuted
 
-        let fillOpacity: Float = enabled ? 1.0 : 0.36
-        let textOpacity: Float = enabled ? 1.0 : 0.56
+        let fillOpacity: Float = 1.0
+        let textOpacity: Float = enabled ? 1.0 : 0.78
 
         ctx.addSolidRect(
             x: x, y: y, w: w, h: h,

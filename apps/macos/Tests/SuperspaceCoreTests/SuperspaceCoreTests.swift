@@ -9008,4 +9008,193 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .dismissOrbQuickMenu)
         XCTAssertFalse(state.showOrbQuickMenu)
     }
+
+    /// Env-gated headless Metal Retina PNG visual proof generator (`SUPERSPACE_CAPTURE_PROOFS_DIR=/abs/dir`).
+    /// No-ops cleanly in normal CI runs when the env var is unset.
+    func testOvernightVisualProofCaptureGallery() throws {
+        guard let outDir = ProcessInfo.processInfo.environment["SUPERSPACE_CAPTURE_PROOFS_DIR"],
+              !outDir.isEmpty else {
+            return
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available for headless visual proof capture")
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+
+        let termProvider = StubTerminalProvider(cols: 90, rows: 24, maxScrollback: 120)
+        termProvider.isRunning = true
+        termProvider.emulator.feed(Data("\u{1B}]7;file://mac/Users/oskar/superspace\u{07}".utf8))
+        termProvider.emulator.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}npm run lint\r\n\u{1B}]133;C\u{07}Found 0 warnings and 0 errors.\r\nFinished in 316ms on 91 files.\r\n\u{1B}]133;D;0\u{07}".utf8))
+        termProvider.emulator.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}swift test -Xswiftc -warnings-as-errors\r\n\u{1B}]133;C\u{07}Executed 81 tests, with 0 failures in 0.57s\r\n\u{1B}]133;D;0\u{07}".utf8))
+        termProvider.emulator.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}curl -sf http://localhost:4317/api/health\r\n\u{1B}]133;C\u{07}curl: (7) Failed to connect to port 4318\r\n\u{1B}]133;D;7\u{07}".utf8))
+
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: termProvider
+        )
+
+        func makeDemoState(light: Bool) -> WorkspaceState {
+            let s = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            s.sessions = [
+                SessionItem(
+                    id: "sess-sync",
+                    title: "Sync worker cache invalidation",
+                    projectName: "superspace",
+                    cwd: "/Users/oskar/superspace",
+                    backend: "claude",
+                    status: "waiting",
+                    attention: "needs-you",
+                    outcome: nil,
+                    glance: nil,
+                    lastActivity: Date().timeIntervalSince1970 * 1000,
+                    pendingCount: 1
+                ),
+                SessionItem(
+                    id: "sess-flow",
+                    title: "Adaptive Flow Metal surface",
+                    projectName: "superspace",
+                    cwd: "/Users/oskar/superspace",
+                    backend: "codex",
+                    status: "working",
+                    attention: nil,
+                    outcome: nil,
+                    glance: "Verifying 0Hz idle suspension",
+                    lastActivity: Date().timeIntervalSince1970 * 1000 - 30_000,
+                    pendingCount: 0,
+                    parent: "sess-sync"
+                ),
+                SessionItem(
+                    id: "sess-orb",
+                    title: "Living Glass Companion Orb",
+                    projectName: "superspace",
+                    cwd: "/Users/oskar/superspace",
+                    backend: "antigravity",
+                    status: "idle",
+                    attention: nil,
+                    outcome: "4 vessel finishes & quick menu ready",
+                    glance: nil,
+                    lastActivity: Date().timeIntervalSince1970 * 1000 - 120_000,
+                    pendingCount: 0
+                )
+            ]
+            s.activeSessionId = "sess-sync"
+            s.setLightMode(light, immediate: true)
+            s.menuBarRevealSpring.snap(to: 1.0)
+            s.spaceSummonSpring.snap(to: 1.0)
+            s.ambientPillSpring.snap(to: 1.0)
+            s.elapsedTime = 4.2
+            s.followProofEnabled = true
+            s.snapSpaceSlotTransitions()
+            return s
+        }
+
+        let desktopSize = CGSize(width: 1440, height: 900)
+        let themes: [(suffix: String, light: Bool)] = [("dark", false), ("light", true)]
+
+        for t in themes {
+            // 1. Adaptive Flow — Focus Mode (Interactive Decision Card with active choice)
+            do {
+                let s = makeDemoState(light: t.light)
+                s.companionSlots = [.flow]
+                s.flowDisplayMode = .focus
+                if let firstDec = s.effectiveFlowSnapshot?.decisions.first,
+                   let aid = firstDec.artifactId {
+                    s.selectedDecisionOptions["\(aid)#\(firstDec.revision)"] = "wal"
+                }
+                s.snapSpaceSlotTransitions()
+                let path = "\(outDir)/01-flow-focus-\(t.suffix).png"
+                XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+            }
+
+            // 2. Adaptive Flow — Overview Mode (Linear-grade monochrome lanes)
+            do {
+                let s = makeDemoState(light: t.light)
+                s.companionSlots = [.flow]
+                s.flowDisplayMode = .overview
+                s.snapSpaceSlotTransitions()
+                let path = "\(outDir)/02-flow-overview-\(t.suffix).png"
+                XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+            }
+
+            // 3. 2-Tier Searchable Settings — Companion Category (4 Vessel Finishes + Expressivity + Idle Styles)
+            do {
+                let s = makeDemoState(light: t.light)
+                s.companionSlots = [.settings]
+                s.selectedSettingsCategory = .companion
+                s.setCompanionVesselFinish(t.light ? .quartz : .bronze)
+                s.snapSpaceSlotTransitions()
+                let path = "\(outDir)/03-settings-companion-\(t.suffix).png"
+                XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+            }
+
+            // 4. Living Companion Orb + Functional Liquid Glass Quick-Actions Popover
+            do {
+                let s = makeDemoState(light: t.light)
+                s.companionSlots = []
+                s.setCompanionVesselFinish(t.light ? .mercury : .bronze)
+                s.snapSpaceSlotTransitions()
+                // Warm one pass so hero/capsule orb anchor is populated, then open Quick-Actions popover
+                _ = renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0)
+                s.showOrbQuickMenu = true
+                let path = "\(outDir)/04-orb-quickmenu-\(t.suffix).png"
+                XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+            }
+
+            // 5. Constellation Agent Observation + Live Telemetry & Handoff Edge Inspector
+            do {
+                let s = makeDemoState(light: t.light)
+                s.companionSlots = [.orchestration]
+                s.orchestrationSnapshot = WorkspaceState.demoOrchestrationSnapshot
+                s.selectedOrchestrationEventId = WorkspaceState.demoOrchestrationSnapshot.events.first?.id
+                s.snapSpaceSlotTransitions()
+                let path = "\(outDir)/05-constellation-\(t.suffix).png"
+                XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+            }
+
+            // 6. Raycast 2-Stage Cmd+K Command Palette (Stage 2 Contextual Action Panel)
+            do {
+                let s = makeDemoState(light: t.light)
+                s.companionSlots = []
+                s.snapSpaceSlotTransitions()
+                renderer.commandPalette.open(state: s)
+                // Enter Stage 2 Action Panel for the first session/item that supports actions
+                if let idx = renderer.commandPalette.results.firstIndex(where: { renderer.commandPalette.supportsActionPanel(for: $0) }) {
+                    renderer.commandPalette.selectedIndex = idx
+                    _ = renderer.commandPalette.enterActionPanel()
+                }
+                let path = "\(outDir)/06-palette-stage2-\(t.suffix).png"
+                XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+                renderer.commandPalette.close()
+            }
+
+            // 7. Split Ghostty OSC 133 Terminal (hovered block pills) + Zed/Cursor Multi-File Diffs
+            do {
+                let s = makeDemoState(light: t.light)
+                s.companionSlots = [.diffs, .terminal]
+                s.diffFilesExpanded = true
+                s.terminalFocused = true
+                if let firstFile = s.resolvedSessionChanges()?.files.first {
+                    let key = s.diffReviewKey(for: firstFile.path)
+                    s.reviewedDiffFiles[key] = DiffFileHash.contentHash(for: firstFile)
+                }
+                s.snapSpaceSlotTransitions()
+                // Hover directly over the failing curl command block in the right-side terminal slot
+                s.hoverPointPt = CGPoint(x: 1200, y: 150)
+                let path = "\(outDir)/07-terminal-diffs-\(t.suffix).png"
+                XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+            }
+        }
+
+        // 8. Narrow Responsive Settings (< 520pt fallback with horizontal category tabs)
+        do {
+            let s = makeDemoState(light: false)
+            s.companionSlots = [.settings]
+            s.selectedSettingsCategory = .general
+            s.snapSpaceSlotTransitions()
+            let path = "\(outDir)/08-settings-narrow-dark.png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: CGSize(width: 780, height: 820), backingScale: 2.0, captureToPNGPath: path))
+        }
+    }
 }

@@ -675,7 +675,7 @@ public enum SettingsSurfaceView {
             let chipGapX: Float = 6
             let chipGapY: Float = 6
             let chipH: Float = 24
-            let chipPadX: Float = 10
+            let chipPadX: Float = 14
 
             struct PlacedCatChip {
                 let category: SettingsCategory
@@ -994,8 +994,8 @@ public enum SettingsSurfaceView {
         case .companionEyeColor:
             return (min(206, innerW), 26)
         case .companionVesselFinish:
-            let w = min(312, innerW)
-            let twoRows = isNarrowCard || (w < 284)
+            let w = min(352, innerW)
+            let twoRows = isNarrowCard || (w < 328)
             return (w, twoRows ? 56 : 26)
         case .voicePersona:
             let w = min(304, innerW)
