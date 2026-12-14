@@ -392,10 +392,14 @@ public final class CommandPaletteController {
                     }()
                     let safeBase = ReviewPinModel.sanitizeInline(base.isEmpty ? match.path : base, maxChars: 80)
                     let safeDir = ReviewPinModel.sanitizeInline(compactDir, maxChars: 32)
+                    let safePreview = ReviewPinModel.sanitizeInline(
+                        match.preview.isEmpty ? match.path : match.preview,
+                        maxChars: 160
+                    )
                     return PaletteItem(
                         id: "codesearch:\(match.id)",
                         title: "\(safeBase):L\(match.line)",
-                        subtitle: match.preview.isEmpty ? match.path : match.preview,
+                        subtitle: safePreview,
                         category: safeDir,
                         shortcut: nil,
                         action: .openWorkspaceFileAtLine(path: match.path, line: match.line)

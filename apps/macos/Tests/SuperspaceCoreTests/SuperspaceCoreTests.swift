@@ -11645,6 +11645,20 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(ctrl.commandPalette.results.count, 1)
         XCTAssertEqual(ctrl.commandPalette.results[0].action, .openWorkspaceFileAtLine(path: "server/codeSearch.ts", line: 42))
 
+        // M20 polish: palette renders full path+line AX label and calm truncation whisper footer (+28pt)
+        state.codeSearchTruncated = false
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        let normalBounds = CommandPaletteView.renderPalette(ctx: ctx, palette: ctrl.commandPalette, state: state, windowW: 1280, windowH: 800)
+        XCTAssertTrue(ctx.hitRegions.contains(where: { $0.accessibilityLabel == "server/codeSearch.ts line 42" }))
+
+        state.codeSearchTruncated = true
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 1.0)
+        let truncBounds = CommandPaletteView.renderPalette(ctx: ctx, palette: ctrl.commandPalette, state: state, windowW: 1280, windowH: 800)
+        XCTAssertEqual(Double(truncBounds.height - normalBounds.height), 28.0, accuracy: 0.5, "Truncation whisper footer must add 28pt cleanly")
+        state.codeSearchTruncated = false
+
         // 3. Selecting a match opens FileViewerView, sets jump highlight, and scrolls target line into view
         state.filePreview = FilePreviewModel(
             path: "server/codeSearch.ts",
