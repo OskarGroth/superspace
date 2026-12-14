@@ -44,6 +44,29 @@ public enum VoiceReplyPersona: String, Codable, Equatable, Sendable {
     }
 }
 
+/// Normalized `[0...1]` screen-space anchor for the draggable Ambient Floating Orb / Capsule.
+public struct AmbientAnchorPoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x.isFinite ? max(0.0, min(1.0, x)) : 0.5
+        self.y = y.isFinite ? max(0.0, min(1.0, y)) : 0.92
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case x
+        case y
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawX = try container.decode(Double.self, forKey: .x)
+        let rawY = try container.decode(Double.self, forKey: .y)
+        self.init(x: rawX, y: rawY)
+    }
+}
+
 public struct AppPreferences: Codable, Equatable, Sendable {
     public var presentationMode: WindowPresentationMode
     public var ambientAutoTuck: Bool
@@ -59,6 +82,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var backdropEnvironment: BackdropEnvironment?
     public var ambientAnchorNormX: Double?
     public var ambientAnchorNormY: Double?
+    public var ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint]?
     public var companionEyeColor: LivingOrbEyeColor
     public var companionVesselFinish: LivingOrbVesselFinish
     public var companionExpressivity: LivingOrbExpressivity
@@ -79,6 +103,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         backdropEnvironment: BackdropEnvironment? = nil,
         ambientAnchorNormX: Double? = nil,
         ambientAnchorNormY: Double? = nil,
+        ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint]? = nil,
         companionEyeColor: LivingOrbEyeColor = .glacier,
         companionVesselFinish: LivingOrbVesselFinish = .obsidian,
         companionExpressivity: LivingOrbExpressivity = .balanced,
@@ -98,6 +123,17 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.backdropEnvironment = backdropEnvironment
         self.ambientAnchorNormX = ambientAnchorNormX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.ambientAnchorNormY = ambientAnchorNormY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
+        if let rawPositions = ambientOrbPositionsByDisplay {
+            var sanitized: [String: AmbientAnchorPoint] = [:]
+            for (k, pt) in rawPositions {
+                let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedKey.isEmpty else { continue }
+                sanitized[trimmedKey] = AmbientAnchorPoint(x: pt.x, y: pt.y)
+            }
+            self.ambientOrbPositionsByDisplay = sanitized.isEmpty ? nil : sanitized
+        } else {
+            self.ambientOrbPositionsByDisplay = nil
+        }
         self.companionEyeColor = companionEyeColor
         self.companionVesselFinish = companionVesselFinish
         self.companionExpressivity = companionExpressivity
@@ -119,6 +155,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case backdropEnvironment
         case ambientAnchorNormX
         case ambientAnchorNormY
+        case ambientOrbPositionsByDisplay
         case companionEyeColor
         case companionVesselFinish
         case companionExpressivity
@@ -145,6 +182,17 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         let rawAY = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormY)
         self.ambientAnchorNormX = rawAX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.ambientAnchorNormY = rawAY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
+        if let rawPositions = try container.decodeIfPresent([String: AmbientAnchorPoint].self, forKey: .ambientOrbPositionsByDisplay) {
+            var sanitized: [String: AmbientAnchorPoint] = [:]
+            for (k, pt) in rawPositions {
+                let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedKey.isEmpty else { continue }
+                sanitized[trimmedKey] = AmbientAnchorPoint(x: pt.x, y: pt.y)
+            }
+            self.ambientOrbPositionsByDisplay = sanitized.isEmpty ? nil : sanitized
+        } else {
+            self.ambientOrbPositionsByDisplay = nil
+        }
         self.companionEyeColor = try container.decodeIfPresent(LivingOrbEyeColor.self, forKey: .companionEyeColor) ?? .glacier
         self.companionVesselFinish = try container.decodeIfPresent(LivingOrbVesselFinish.self, forKey: .companionVesselFinish) ?? .obsidian
         self.companionExpressivity = try container.decodeIfPresent(LivingOrbExpressivity.self, forKey: .companionExpressivity) ?? .balanced
@@ -458,6 +506,44 @@ public struct SessionChangesModel: Equatable, Sendable {
         self.branch = branch
         self.files = files
         self.note = note
+    }
+}
+
+/// Deterministic FNV-1a 64-bit content hash for changed diff files so reviewed state
+/// automatically invalidates whenever an agent modifies a file again.
+public enum DiffFileHash {
+    private static let fnvOffsetBasis: UInt64 = 14_695_981_039_346_656_037
+    private static let fnvPrime: UInt64 = 1_099_511_628_211
+
+    private static func update(_ hash: inout UInt64, string: String) {
+        for byte in string.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* fnvPrime
+        }
+        hash ^= 0
+        hash = hash &* fnvPrime
+    }
+
+    public static func contentHash(for file: ChangedFileModel) -> String {
+        var h = fnvOffsetBasis
+        update(&h, string: file.path)
+        update(&h, string: file.oldPath ?? "")
+        update(&h, string: file.status)
+        update(&h, string: file.binary ? "1" : "0")
+        update(&h, string: "\(file.added)")
+        update(&h, string: "\(file.removed)")
+        for hunk in file.hunks {
+            update(&h, string: "@@ -\(hunk.oldStart),\(hunk.oldLines) +\(hunk.newStart),\(hunk.newLines) @@")
+            for line in hunk.lines {
+                update(&h, string: line)
+            }
+        }
+        return String(format: "%016llx", h)
+    }
+
+    public static func reviewKey(sessionId: String?, filePath: String) -> String {
+        let sid = (sessionId?.isEmpty == false) ? sessionId! : "local"
+        return "\(sid)::\(filePath)"
     }
 }
 
@@ -941,6 +1027,13 @@ public enum HitAction {
     case submitQuestionAnswers(requestId: String, revision: String?, ended: Bool)
     case selectDiffFile(String)
     case refreshDiffs
+    case toggleDiffFilesExpanded
+    case toggleDiffFileReviewed(String)
+    case stepDiffHunk(Int)
+    case jumpToNextUnreviewedDiffFile
+    case askAgentDiffHunk(filePath: String, hunkIndex: Int)
+    case stageClipboardContext
+    case snapFrontmostExternalApp
     case cyclePermissionMode
     case interruptTurn
     case promptNewSession
@@ -1244,6 +1337,7 @@ public enum FocusTarget: Equatable, Sendable {
     case none
     case composer
     case terminal
+    case diffs
     case webPreview
     case swiftuiPreview
     case commandPalette
@@ -1628,9 +1722,44 @@ public final class WorkspaceState: @unchecked Sendable {
     public var activePermissionMode: String = "default"
     public var sessionChanges: SessionChangesModel? = nil
     public var selectedDiffFilePath: String? = nil
+    public var diffFilesExpanded: Bool = false
+    public var activeDiffHunkIndex: Int = 0
+    /// Content-hash-keyed diff review memory (`"\(sessionId)::\(filePath)" -> fnv1aHexHash`).
+    public var reviewedDiffFiles: [String: String] = [:]
     public var diffScrollY: Double = 0
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+
+    public var diffsSlotFocused: Bool {
+        get { focusTarget == .diffs }
+        set {
+            if newValue {
+                focusTarget = .diffs
+            } else if focusTarget == .diffs {
+                focusTarget = .none
+            }
+        }
+    }
+
+    public func resolvedSessionChanges() -> SessionChangesModel? {
+        let allowDemoFallback = demoMode || (activeSessionId?.hasPrefix("offline-") == true)
+        return sessionChanges ?? (allowDemoFallback ? Self.offlineSyntheticChanges : nil)
+    }
+
+    public func diffReviewKey(for filePath: String) -> String {
+        let sid = activeSessionId ?? sessions.first?.id
+        return DiffFileHash.reviewKey(sessionId: sid, filePath: filePath)
+    }
+
+    public func isDiffFileReviewed(_ file: ChangedFileModel) -> Bool {
+        let key = diffReviewKey(for: file.path)
+        guard let stored = reviewedDiffFiles[key] else { return false }
+        return stored == DiffFileHash.contentHash(for: file)
+    }
+
+    public func reviewedDiffFileCount(in changes: SessionChangesModel) -> Int {
+        changes.files.reduce(0) { $0 + (isDiffFileReviewed($1) ? 1 : 0) }
+    }
 
     // Constellation (Multi-Agent Orchestration) state
     public var orchestrationSnapshot: OrchestrationSnapshotModel? = nil
@@ -1961,6 +2090,45 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Normalized `[0...1]` desktop anchor center for the draggable Ambient Floating Orb / Capsule (`nil` = default bottom-center).
     public var ambientAnchorNormX: Double? = nil
     public var ambientAnchorNormY: Double? = nil
+    /// Opaque stable display identifier populated by the macOS shell (zero AppKit in `SuperspaceCore`).
+    public var activeDisplayKey: String = ""
+    /// Per-display normalized anchor map (`displayKey -> AmbientAnchorPoint`), persisted in `AppPreferences`.
+    public var ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint] = [:]
+
+    /// Commits a normalized `[0...1]` orb anchor for the active display (if known) and live state.
+    public func commitAmbientAnchor(normX: Double, normY: Double) {
+        let pt = AmbientAnchorPoint(x: normX, y: normY)
+        ambientAnchorNormX = pt.x
+        ambientAnchorNormY = pt.y
+        let key = activeDisplayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty {
+            ambientOrbPositionsByDisplay[key] = pt
+        }
+    }
+
+    /// Updates `activeDisplayKey` and restores that display's saved ambient orb anchor (if any).
+    public func setActiveDisplayKey(_ rawKey: String) {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != activeDisplayKey else { return }
+        let previousKey = activeDisplayKey
+        activeDisplayKey = trimmed
+        if let saved = ambientOrbPositionsByDisplay[trimmed] {
+            ambientAnchorNormX = saved.x
+            ambientAnchorNormY = saved.y
+            markDirty()
+        } else if previousKey.isEmpty && ambientOrbPositionsByDisplay.isEmpty,
+                  let legacyX = ambientAnchorNormX,
+                  let legacyY = ambientAnchorNormY {
+            // Preserve legacy single-display preference on first launch after upgrade
+            let pt = AmbientAnchorPoint(x: legacyX, y: legacyY)
+            ambientAnchorNormX = pt.x
+            ambientAnchorNormY = pt.y
+        } else {
+            ambientAnchorNormX = nil
+            ambientAnchorNormY = nil
+            markDirty()
+        }
+    }
     /// True while the user is actively dragging the collapsed Ambient Floating Orb / Capsule across the screen.
     public var isDraggingAmbientCapsule: Bool = false
     /// Last rendered Sky Orb center and diameter in flipped window points (used for 3D pointer gaze & directional pokes).
@@ -3064,6 +3232,7 @@ public final class WorkspaceState: @unchecked Sendable {
             backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil,
             ambientAnchorNormX: ambientAnchorNormX,
             ambientAnchorNormY: ambientAnchorNormY,
+            ambientOrbPositionsByDisplay: ambientOrbPositionsByDisplay.isEmpty ? nil : ambientOrbPositionsByDisplay,
             companionEyeColor: companionEyeColor,
             companionVesselFinish: companionVesselFinish,
             companionExpressivity: companionExpressivity,

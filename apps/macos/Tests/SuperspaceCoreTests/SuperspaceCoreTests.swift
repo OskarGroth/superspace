@@ -8133,4 +8133,369 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(controller.jumpTerminalPrompt(direction: 1))
         XCTAssertLessThan(state.terminalScrollLines, jumpedUp)
     }
+
+    // MARK: - Wave-2 Milestone 7: Diffs Craft & Live macOS Ambient Transcendence
+
+    func testMilestone7DiffsMultiFileExpandReviewedAutoInvalidationHunkStepAndAskAgentNeverAutoSends() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.activeSessionId = "sess-m7"
+        state.companionSlots = [.diffs]
+
+        // Build 11 changed files (proving `.prefix(6)` cap is gone) including multi-hunk & oversized hunk
+        let longHunkLines: [String] = (1...90).map { i in
+            "+let generatedLineNumber\(i) = \"\(String(repeating: "x", count: 60))\""
+        }
+        var files: [ChangedFileModel] = []
+        for idx in 1...11 {
+            let path = String(format: "Sources/Module/File%02d.swift", idx)
+            let hunks: [DiffHunkModel]
+            if idx == 1 {
+                hunks = [
+                    DiffHunkModel(oldStart: 10, oldLines: 2, newStart: 10, newLines: 3, lines: [
+                        " func alpha() {",
+                        "-    return 1",
+                        "+    return 2",
+                        "+    // updated"
+                    ]),
+                    DiffHunkModel(oldStart: 40, oldLines: 2, newStart: 41, newLines: 3, lines: [
+                        " func beta() {",
+                        "-    return false",
+                        "+    return true",
+                        "+    // verified"
+                    ])
+                ]
+            } else if idx == 2 {
+                hunks = [
+                    DiffHunkModel(oldStart: 1, oldLines: 1, newStart: 1, newLines: 90, lines: longHunkLines)
+                ]
+            } else {
+                hunks = [
+                    DiffHunkModel(oldStart: 5, oldLines: 1, newStart: 5, newLines: 2, lines: [
+                        "-let old\(idx) = 0",
+                        "+let new\(idx) = \(idx)"
+                    ])
+                ]
+            }
+            files.append(ChangedFileModel(
+                path: path,
+                oldPath: nil,
+                status: "modified",
+                hunks: hunks,
+                added: idx == 2 ? 90 : 2,
+                removed: 1,
+                binary: false,
+                tier: nil
+            ))
+        }
+        state.sessionChanges = SessionChangesModel(git: true, branch: "feat/m7", files: files, note: nil)
+        state.selectedDiffFilePath = files[0].path
+
+        let spy = TerminalBlockSpyDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+        controller.setFocus(.diffs)
+
+        let slotRect = CGRect(x: 420, y: 20, width: 460, height: 640)
+
+        // 1. Collapsed vs expanded: zero silent 6-file truncation, all 11 files accessible, Dark & Light parity, borderless
+        for lightVal: Float in [0.0, 1.0] {
+            state.diffFilesExpanded = false
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = DiffsView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .toggleDiffFilesExpanded = $0.action { return true }
+                return false
+            }), "Collapsed 11-file diff list must expose Show all N files toggle")
+
+            // Borderless check: zero stroked solid controls/chips in DiffsView (`mode == 0` and `borderWidth > 0`)
+            let bordered = ctx.layerUI[ctx.activeLayer.rawValue].filter { $0.params0.z == 0 && $0.params0.y > 0.01 }
+            XCTAssertTrue(bordered.isEmpty, "All DiffsView controls and chips must remain borderless")
+
+            // Expand all files
+            controller.handle(action: .toggleDiffFilesExpanded)
+            XCTAssertTrue(state.diffFilesExpanded)
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = DiffsView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+            let fileSelectPaths: Set<String> = Set(ctx.hitRegions.compactMap {
+                if case .selectDiffFile(let p) = $0.action { return p }
+                return nil
+            })
+            XCTAssertEqual(fileSelectPaths.count, 11, "Expanding must make all 11 files directly clickable (no .prefix(6) cap)")
+            XCTAssertTrue(fileSelectPaths.contains("Sources/Module/File11.swift"))
+
+            // Verify Ask agent hit regions are clipped strictly inside scroll viewport even when partially scrolled
+            state.diffScrollY = 34 // scrolls hunk 0 header partway into top edge
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = DiffsView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+            let askHits = ctx.hitRegions.filter {
+                if case .askAgentDiffHunk = $0.action { return true }
+                return false
+            }
+            XCTAssertFalse(askHits.isEmpty, "Visible diff hunks must expose Ask agent pill")
+            for hit in askHits {
+                XCTAssertGreaterThanOrEqual(hit.rectPt.minY, slotRect.minY + 60, "Ask agent hit region must stay clipped below Diffs header")
+                XCTAssertTrue(slotRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt), "Ask agent hit region must stay inside Diffs slot")
+            }
+            state.diffScrollY = 0
+        }
+
+        // 2. Content-hash reviewed state & automatic invalidation when agent modifies file again
+        let file1 = files[0]
+        XCTAssertFalse(state.isDiffFileReviewed(file1))
+        controller.handle(action: .toggleDiffFileReviewed(file1.path))
+        XCTAssertTrue(state.isDiffFileReviewed(file1))
+        XCTAssertEqual(state.reviewedDiffFileCount(in: state.sessionChanges!), 1)
+        XCTAssertEqual(
+            state.reviewedDiffFiles["sess-m7::\(file1.path)"],
+            DiffFileHash.contentHash(for: file1)
+        )
+
+        // Agent edits file1 -> content hash changes -> automatically unreviewed!
+        let editedFile1 = ChangedFileModel(
+            path: file1.path,
+            oldPath: nil,
+            status: "modified",
+            hunks: [
+                DiffHunkModel(oldStart: 10, oldLines: 2, newStart: 10, newLines: 3, lines: [
+                    " func alpha() {",
+                    "-    return 1",
+                    "+    return 42"
+                ])
+            ],
+            added: 1,
+            removed: 1,
+            binary: false,
+            tier: nil
+        )
+        XCTAssertNotEqual(DiffFileHash.contentHash(for: file1), DiffFileHash.contentHash(for: editedFile1))
+        XCTAssertFalse(state.isDiffFileReviewed(editedFile1), "Modified file must automatically become unreviewed")
+
+        // 3. Continuous cross-file hunk stepping (`]` / `[`) and scroll offset tracking
+        state.selectedDiffFilePath = files[0].path
+        state.activeDiffHunkIndex = 0
+        state.diffScrollY = 0
+        XCTAssertTrue(controller.handleDiffsKeyCommand(.nextHunk))
+        XCTAssertEqual(state.selectedDiffFilePath, files[0].path)
+        XCTAssertEqual(state.activeDiffHunkIndex, 1)
+        XCTAssertGreaterThan(state.diffScrollY, 0, "Stepping to hunk 2 must scroll diffScrollY to that hunk")
+
+        // Stepping past last hunk of file 1 crosses into file 2 hunk 0
+        XCTAssertTrue(controller.handleDiffsKeyCommand(.nextHunk))
+        XCTAssertEqual(state.selectedDiffFilePath, files[1].path)
+        XCTAssertEqual(state.activeDiffHunkIndex, 0)
+
+        // Stepping backward from file 2 hunk 0 crosses back into file 1's last hunk
+        XCTAssertTrue(controller.handleDiffsKeyCommand(.prevHunk))
+        XCTAssertEqual(state.selectedDiffFilePath, files[0].path)
+        XCTAssertEqual(state.activeDiffHunkIndex, 1)
+
+        // 4. Next-unreviewed jumping (`n`) + calm "All changed files reviewed" whisper
+        state.selectedDiffFilePath = files[0].path // file 1 is reviewed
+        XCTAssertTrue(controller.handleDiffsKeyCommand(.nextUnreviewedFile))
+        XCTAssertEqual(state.selectedDiffFilePath, files[1].path)
+
+        // Mark all 11 files reviewed -> next unreviewed reports calm status note
+        for f in files {
+            state.reviewedDiffFiles[state.diffReviewKey(for: f.path)] = DiffFileHash.contentHash(for: f)
+        }
+        XCTAssertFalse(controller.jumpToNextUnreviewedDiffFile())
+        XCTAssertEqual(state.composerStatusNote, "All changed files reviewed")
+
+        // 5. Diffs keyboard velocity MUST NOT fire when composer or modal is focused
+        controller.setFocus(.composer)
+        XCTAssertFalse(controller.handleDiffsKeyCommand(.nextHunk))
+        XCTAssertFalse(controller.handleDiffsKeyCommand(.prevHunk))
+        XCTAssertFalse(controller.handleDiffsKeyCommand(.nextUnreviewedFile))
+        controller.setFocus(.diffs)
+
+        // 6. 1-Click `Ask agent` on oversized 90-line hunk: capped <= 60 lines & <= 3,000 chars, NEVER auto-sends!
+        controller.handle(action: .askAgentDiffHunk(filePath: files[1].path, hunkIndex: 0))
+        let draft = state.composerEditor.text
+        XCTAssertTrue(draft.contains(files[1].path))
+        XCTAssertTrue(draft.contains("@@ -1,1 +1,90 @@"))
+        XCTAssertTrue(draft.contains("```diff"))
+        XCTAssertLessThanOrEqual(draft.count, 3_000, "Ask agent diff draft must be strictly capped <= 3,000 chars")
+        let diffLineCount = draft.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { $0.hasPrefix("+let generatedLineNumber") }.count
+        XCTAssertLessThanOrEqual(diffLineCount, 60, "Ask agent diff draft must include <= 60 hunk lines")
+        XCTAssertTrue(state.composerFocused, "Ask agent must focus composer")
+        XCTAssertEqual(spy.focusComposerCalls, 2) // 1 from earlier setFocus(.composer) + 1 from Ask agent
+        XCTAssertEqual(spy.submitComposerCalls, 0, "Ask agent MUST NEVER auto-send!")
+        XCTAssertTrue(state.entries.isEmpty, "Ask agent MUST NEVER submit into chat entries!")
+    }
+
+    func testMilestone7PerDisplayAmbientOrbPositionsBackwardsCompatAndDisplaySwitch() throws {
+        // 1. Legacy preferences JSON without `ambientOrbPositionsByDisplay` decodes cleanly
+        let legacyJSON = """
+        {
+          "presentationMode": "osPlane",
+          "ambientAutoTuck": true,
+          "ambientAnchorNormX": 0.22,
+          "ambientAnchorNormY": 0.84
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(AppPreferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacyDecoded.presentationMode, .osPlane)
+        XCTAssertEqual(legacyDecoded.ambientAnchorNormX ?? -1, 0.22, accuracy: 0.0001)
+        XCTAssertEqual(legacyDecoded.ambientAnchorNormY ?? -1, 0.84, accuracy: 0.0001)
+        XCTAssertNil(legacyDecoded.ambientOrbPositionsByDisplay)
+
+        // 2. Out-of-bounds AmbientAnchorPoint coordinates clamp strictly to 0...1
+        let clamped = AmbientAnchorPoint(x: -0.4, y: 1.75)
+        XCTAssertEqual(clamped.x, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(clamped.y, 1.0, accuracy: 0.0001)
+
+        // 3. Round-trip persistence of per-display positions across save/load
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-m7-displays-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let prefURL = tmpDir.appendingPathComponent("preferences.json")
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.setActiveDisplayKey("DISPLAY-UUID-STUDIO")
+        state.commitAmbientAnchor(normX: 0.14, normY: 0.28)
+        state.setActiveDisplayKey("DISPLAY-UUID-BUILTIN")
+        XCTAssertNil(state.ambientAnchorNormX, "New display with no saved position should start at default anchor")
+        state.commitAmbientAnchor(normX: 0.86, normY: 0.74)
+
+        state.currentPreferences.save(to: prefURL)
+        let loaded = AppPreferences.load(from: prefURL)
+        XCTAssertEqual(loaded.ambientOrbPositionsByDisplay?["DISPLAY-UUID-STUDIO"], AmbientAnchorPoint(x: 0.14, y: 0.28))
+        XCTAssertEqual(loaded.ambientOrbPositionsByDisplay?["DISPLAY-UUID-BUILTIN"], AmbientAnchorPoint(x: 0.86, y: 0.74))
+
+        // 4. Display switching restores each display's exact saved anchor
+        let restored = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        restored.ambientOrbPositionsByDisplay = loaded.ambientOrbPositionsByDisplay ?? [:]
+        restored.setActiveDisplayKey("DISPLAY-UUID-STUDIO")
+        XCTAssertEqual(restored.ambientAnchorNormX ?? -1, 0.14, accuracy: 0.0001)
+        XCTAssertEqual(restored.ambientAnchorNormY ?? -1, 0.28, accuracy: 0.0001)
+
+        restored.setActiveDisplayKey("DISPLAY-UUID-BUILTIN")
+        XCTAssertEqual(restored.ambientAnchorNormX ?? -1, 0.86, accuracy: 0.0001)
+        XCTAssertEqual(restored.ambientAnchorNormY ?? -1, 0.74, accuracy: 0.0001)
+    }
+
+    func testMilestone7AmbientFloatingSkyClipboardAndSnapAppDarkLightAndZeroHzIdle() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.setPresentationMode(.osPlane, summoned: false, immediate: true)
+        state.ambientAutoTuck = true
+        state.ambientPointerHovering = true
+        state.syncAmbientPillSpring(immediate: true)
+
+        let spy = TerminalBlockSpyDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+        var clipboardTriggered = 0
+        var snapAppTriggered = 0
+        controller.onStageClipboardContext = { clipboardTriggered += 1 }
+        controller.onSnapFrontmostExternalApp = { snapAppTriggered += 1 }
+
+        let capsuleRect = CGRect(x: 430, y: 828, width: 580, height: 44)
+        let chatRect = CGRect(x: 240, y: 0, width: 960, height: 900)
+        let dummyWeb = StubWebProvider()
+
+        for lightVal: Float in [0.0, 1.0] {
+            // A) Expanded Ambient Floating Sky -> exposes borderless clipped `Clipboard` and `Snap app` chips
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = SkyOverlayView.renderTopChromeAndCapsule(
+                ctx: ctx,
+                state: state,
+                slots: [],
+                fsIdx: 0,
+                webSlotRectPt: nil,
+                webSlotOpacity: 0,
+                shaderSlotRectPt: nil,
+                shaderSlotOpacity: 0,
+                webProvider: dummyWeb,
+                chatRect: chatRect,
+                capsuleRect: capsuleRect,
+                windowW: 1440,
+                expClamped: 0,
+                splitChatAlpha: 0,
+                workspaceAlpha: 0,
+                ambientBlend: 1.0,
+                ambientPillExpand: 1.0,
+                useNativeOverlayComposer: false
+            )
+            let clipHitOpt = ctx.hitRegions.first(where: {
+                if case .stageClipboardContext = $0.action { return true }
+                return false
+            })
+            let snapHitOpt = ctx.hitRegions.first(where: {
+                if case .snapFrontmostExternalApp = $0.action { return true }
+                return false
+            })
+            let clipHit = try XCTUnwrap(clipHitOpt, "Expanded Ambient Sky bar must expose Clipboard chip")
+            let snapHit = try XCTUnwrap(snapHitOpt, "Expanded Ambient Sky bar must expose Snap app chip")
+            XCTAssertTrue(capsuleRect.insetBy(dx: -0.5, dy: -0.5).contains(clipHit.rectPt))
+            XCTAssertTrue(capsuleRect.insetBy(dx: -0.5, dy: -0.5).contains(snapHit.rectPt))
+
+            // B) Tucked Ambient Orb -> neither chip registered
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = SkyOverlayView.renderTopChromeAndCapsule(
+                ctx: ctx,
+                state: state,
+                slots: [],
+                fsIdx: 0,
+                webSlotRectPt: nil,
+                webSlotOpacity: 0,
+                shaderSlotRectPt: nil,
+                shaderSlotOpacity: 0,
+                webProvider: dummyWeb,
+                chatRect: chatRect,
+                capsuleRect: CGRect(x: 698, y: 828, width: 44, height: 44),
+                windowW: 1440,
+                expClamped: 0,
+                splitChatAlpha: 0,
+                workspaceAlpha: 0,
+                ambientBlend: 1.0,
+                ambientPillExpand: 0.0,
+                useNativeOverlayComposer: false
+            )
+            XCTAssertFalse(ctx.hitRegions.contains(where: {
+                if case .stageClipboardContext = $0.action { return true }
+                if case .snapFrontmostExternalApp = $0.action { return true }
+                return false
+            }))
+        }
+
+        // C) Actions dispatch cleanly to controller callbacks and stageClipboardText truncates <= 8,000 chars without auto-sending
+        controller.handle(action: .stageClipboardContext)
+        controller.handle(action: .snapFrontmostExternalApp)
+        XCTAssertEqual(clipboardTriggered, 1)
+        XCTAssertEqual(snapAppTriggered, 1)
+
+        let hugeClipboard = String(repeating: "A", count: 12_500)
+        XCTAssertTrue(controller.stageClipboardText(hugeClipboard))
+        XCTAssertEqual(state.composerEditor.text.count, 8_000, "Clipboard text must truncate strictly to <= 8,000 chars")
+        XCTAssertTrue(state.composerFocused)
+        XCTAssertEqual(spy.submitComposerCalls, 0, "Clipboard staging MUST NEVER auto-send!")
+        XCTAssertTrue(state.entries.isEmpty)
+
+        // D) 0Hz idle suspension preserved cleanly in Ambient Floating Sky once settled
+        state.composerStatusNote = nil
+        state.elapsedTime = 10.0
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        for _ in 0..<240 {
+            state.stepSprings(dt: 1.0 / 120.0)
+        }
+        XCTAssertTrue(state.canSuspendTo0Hz, "Expanded Ambient Sky must settle cleanly to 0Hz idle suspension")
+    }
 }

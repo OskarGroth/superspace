@@ -1031,6 +1031,48 @@ public enum SkyOverlayView {
                     }
                 }
 
+                // Expanded Ambient Floating Sky quick context chips (`Clipboard` & `Snap app` — borderless, clipped, never auto-sends)
+                if ambientBlend > 0.5 {
+                    let capsuleClipPx = SIMD4<Float>(cx * scale, cy * scale, cw * scale, ch * scale)
+                    let ambientChips: [(label: String, action: HitAction, axLabel: String)] = [
+                        ("Snap app", .snapFrontmostExternalApp, "Snap frontmost app window"),
+                        ("Clipboard", .stageClipboardContext, "Stage clipboard context")
+                    ]
+                    for chip in ambientChips {
+                        let chipW = Float(atlas.measureWidth(text: chip.label, role: .medium, sizePt: 10.5)) + 16
+                        if rightEdge - chipW <= cx + 150 { break }
+                        let chipRect = CGRect(
+                            x: CGFloat(rightEdge - chipW),
+                            y: CGFloat(cy + ch - 33),
+                            width: CGFloat(chipW),
+                            height: 22
+                        )
+                        ctx.addSolidRect(
+                            x: Float(chipRect.minX), y: Float(chipRect.minY), w: chipW, h: 22,
+                            radius: 11, fill: microBg, border: .zero, borderWidth: 0,
+                            opacity: 0.92 * pillContentReveal, clipPx: capsuleClipPx
+                        )
+                        ctx.drawLine(
+                            chip.label,
+                            x: Float(chipRect.minX) + 8, y: Float(chipRect.minY) + 4,
+                            role: .medium, sizePt: 10.5,
+                            color: pal.skyTextPrimary, opacity: 0.92 * pillContentReveal,
+                            clipPx: capsuleClipPx
+                        )
+                        if pillContentReveal > 0.5 {
+                            let clipped = chipRect.intersection(capsuleRect)
+                            if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: clipped,
+                                    action: chip.action,
+                                    accessibilityLabel: chip.axLabel
+                                ))
+                            }
+                        }
+                        rightEdge -= (chipW + 6)
+                    }
+                }
+
                 // Quiet borderless Voice Mic toggle (subtle coral halo while recording; whisper-quiet dot when wake-word standby is armed)
                 let micW: Float = 24
                 let micRect = CGRect(x: CGFloat(rightEdge - micW), y: CGFloat(cy + ch - 33), width: CGFloat(micW), height: 22)

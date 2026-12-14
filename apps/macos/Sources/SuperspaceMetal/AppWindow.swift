@@ -536,6 +536,69 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 }
             }
         }
+        controller.onStageClipboardContext = { [weak self] in
+            guard let self else { return }
+            let pb = NSPasteboard.general
+            let res = AttachmentDropHelper.extractFromPasteboard(pb, existing: self.state.pendingAttachments)
+            if !res.added.isEmpty || res.error != nil {
+                self.addPendingAttachments(res.added, error: res.error)
+                if !res.added.isEmpty {
+                    self.state.ambientPointerHovering = true
+                    self.state.syncAmbientPillSpring()
+                    self.controller.setFocus(.composer)
+                }
+                self.requestRender()
+                return
+            }
+            if let text = pb.string(forType: .string) {
+                _ = self.controller.stageClipboardText(text)
+            } else {
+                self.state.composerStatusNote = "Clipboard is empty"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
+                self.state.markDirty()
+            }
+            self.requestRender()
+        }
+        controller.onSnapFrontmostExternalApp = { [weak self] in
+            guard let self else { return }
+            let preferredPID = self.spaceSurfaceController.lastExternalFrontmostPID
+            self.appWindowBridge.captureFrontmostExternalWindowPNG(preferredPID: preferredPID) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let payload):
+                    let safeBase = payload.appName
+                        .lowercased()
+                        .replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                    let fileName = (safeBase.isEmpty ? "app" : safeBase) + "-snap.png"
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: payload.pngData,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.state.pendingAttachments.append(att)
+                        if att.isImage {
+                            self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                        }
+                        self.state.ambientPointerHovering = true
+                        self.state.syncAmbientPillSpring()
+                        self.state.composerStatusNote = "Snapped \(payload.appName)"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                        self.controller.setFocus(.composer)
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                    }
+                case .failure(let err):
+                    self.state.composerStatusNote = err.localizedDescription
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.6
+                }
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
         terminalPTY.onOutput = { [weak self] in
             self?.requestRender()
         }
@@ -2289,6 +2352,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self, !self.inHarnessMode else { return }
             self.controller.handle(action: .toggleSpaceSummon)
         }
+        if let displayKey = SpaceSurfaceController.displayKey(for: win.screen ?? NSScreen.main) {
+            state.setActiveDisplayKey(displayKey)
+        }
 
         // Strictly on-demand: do NOT eagerly boot Chromium OSR or PTY unless those slots are open!
         syncOSRLifecycle()
@@ -2326,7 +2392,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             object: win,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.window != nil else { return }
+            guard let self, let currentWindow = self.window else { return }
+            if let displayKey = SpaceSurfaceController.displayKey(for: currentWindow.screen ?? NSScreen.main) {
+                self.state.setActiveDisplayKey(displayKey)
+            }
             self.startDisplayLink()
             self.preSizeOSRForTargetLayout(immediate: true)
             self.syncAppWindowTargetSize()
@@ -3287,8 +3356,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let maxCenterY = max(minCenterY, H - max(edgePad, CGFloat(state.safeArea.bottom) + 12) - capSize.height * 0.5)
                 let desiredCenterX = max(minCenterX, min(maxCenterX, pt.x - ambientDragCenterOffset.x))
                 let desiredCenterY = max(minCenterY, min(maxCenterY, pt.y - ambientDragCenterOffset.y))
-                state.ambientAnchorNormX = Double(desiredCenterX / W)
-                state.ambientAnchorNormY = Double(desiredCenterY / H)
+                state.commitAmbientAnchor(normX: Double(desiredCenterX / W), normY: Double(desiredCenterY / H))
                 state.markDirty()
                 requestRender()
             }
@@ -3391,7 +3459,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 guard let region else { return false }
                 switch region.action {
                 case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
-                     .removePendingAttachment, .toggleSlot:
+                     .removePendingAttachment, .toggleSlot, .stageClipboardContext, .snapFrontmostExternalApp:
                     return true
                 case .toggleSpaceSummon:
                     return state.ambientPillSpring.position >= 0.45 && region.rectPt.midX > capRect.minX + 64
@@ -3526,7 +3594,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Check native text selection in Chat / Diffs
         if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-            controller.setFocus(.none)
+            if let diffRect = renderer.lastScene?.diffsSlotRectPt, diffRect.contains(pt) {
+                controller.setFocus(.diffs)
+            } else {
+                controller.setFocus(.none)
+            }
             textSelectionDragging = renderer.selection.isDragging
             textSelectionPointerDownPt = pt
             textSelectionDidMove = false
@@ -3590,8 +3662,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
             if kind == .diffs {
+                controller.setFocus(.diffs)
                 if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-                    controller.setFocus(.none)
                     textSelectionDragging = renderer.selection.isDragging
                     textSelectionPointerDownPt = pt
                     textSelectionDidMove = false
@@ -3599,6 +3671,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     window?.makeFirstResponder(self)
                     return
                 }
+                if event.clickCount == 2 {
+                    controller.handle(action: .toggleFullscreen)
+                }
+                return
             }
         }
         controller.setFocus(.none)
@@ -3656,8 +3732,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
             if hitSlot.kind == .diffs {
+                controller.setFocus(.diffs)
                 if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-                    controller.setFocus(.none)
                     textSelectionDragging = renderer.selection.isDragging
                     textSelectionPointerDownPt = pt
                     textSelectionDidMove = false
@@ -3665,6 +3741,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     window?.makeFirstResponder(self)
                     return
                 }
+                if event.clickCount == 2 {
+                    controller.handle(action: .toggleFullscreen)
+                }
+                return
             }
         }
         controller.setFocus(.none)
@@ -5668,6 +5748,28 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return nil
             }()
             if let cmd = flowCmd, controller.handleFlowKeyCommand(cmd) {
+                return
+            }
+        }
+
+        // 3D. Changes / Diffs keyboard velocity (`]` next hunk, `[` prev hunk, `n` next unreviewed file)
+        // Active ONLY when `.diffs` is open & focused and NO text editor, search input, or modal sheet is active.
+        if state.companionSlots.contains(.diffs)
+            && state.focusTarget == .diffs
+            && !flags.contains(.command)
+            && !flags.contains(.control)
+            && !flags.contains(.option) {
+            if event.keyCode == 53 {
+                controller.setFocus(.none)
+                return
+            }
+            let diffCmd: DiffsKeyCommand? = {
+                if chars == "]" { return .nextHunk }
+                if chars == "[" { return .prevHunk }
+                if chars.lowercased() == "n" { return .nextUnreviewedFile }
+                return nil
+            }()
+            if let cmd = diffCmd, controller.handleDiffsKeyCommand(cmd) {
                 return
             }
         }

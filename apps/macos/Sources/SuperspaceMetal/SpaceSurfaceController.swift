@@ -251,6 +251,35 @@ final class SpaceSurfaceController {
     private var ambientInteractiveRectsViewPt: [CGRect] = []
     private var isAmbientClickThroughActive: Bool = false
 
+    /// PID of the most recent non-Superspace frontmost macOS application (used by 1-click `Snap app`).
+    var lastExternalFrontmostPID: pid_t? {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            return front.processIdentifier
+        }
+        if let prev = previousFrontApp, !prev.isTerminated {
+            return prev.processIdentifier
+        }
+        return nil
+    }
+
+    /// Derives a stable per-display key from `NSScreenNumber` via `CGDisplayCreateUUIDFromDisplayID`,
+    /// falling back to `"screen-\(displayID)"` if CoreGraphics returns no UUID.
+    static func displayKey(for screen: NSScreen?) -> String? {
+        guard let screen,
+              let screenNum = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return nil
+        }
+        let displayID = CGDirectDisplayID(screenNum.uint32Value)
+        if let uuidRef = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() {
+            let uuidStr = CFUUIDCreateString(nil, uuidRef) as String
+            if !uuidStr.isEmpty {
+                return uuidStr
+            }
+        }
+        return "screen-\(displayID)"
+    }
+
     private let summonedLevel: Int32 = Int32(CGWindowLevelForKey(.mainMenuWindow)) + 1
     private let ambientLevel: Int32 = Int32(CGWindowLevelForKey(.floatingWindow))
 
@@ -506,6 +535,9 @@ final class SpaceSurfaceController {
 
     private func syncSafeArea(for win: NSWindow, screenOverride: NSScreen? = nil, state: WorkspaceState) {
         guard let screen = screenOverride ?? win.screen ?? NSScreen.main else { return }
+        if let key = Self.displayKey(for: screen) {
+            state.setActiveDisplayKey(key)
+        }
         let insets = screen.safeAreaInsets
         let computed = SafeAreaInsets.computeOverlap(
             windowFrameScreen: win.frame,

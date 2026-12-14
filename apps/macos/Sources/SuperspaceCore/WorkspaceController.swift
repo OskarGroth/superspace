@@ -88,6 +88,14 @@ public enum FlowKeyCommand: Equatable, Sendable {
     case escape
 }
 
+/// Keyboard navigation commands routed to the Changes / Diffs surface when focused
+/// and no text editor, search input, or modal sheet is active.
+public enum DiffsKeyCommand: Equatable, Sendable {
+    case nextHunk
+    case prevHunk
+    case nextUnreviewedFile
+}
+
 /// Single canonical action & focus coordinator for the Superspace native workspace.
 /// Owns mutually exclusive `FocusTarget` transitions, safe permission-mode cycling,
 /// session-switch terminal reset, outbox retry, and unified `HitAction` / `PaletteCommandID` dispatch.
@@ -104,6 +112,10 @@ public final class WorkspaceController {
     public weak var hostDelegate: WorkspaceHostDelegate?
     /// Optional override for local UI preferences persistence (defaults to `AppPreferences.defaultFileURL`).
     public var preferencesURL: URL? = nil
+    /// Explicit 1-click ambient context pull: reads clipboard image or text into composer/attachments (NEVER auto-sends).
+    public var onStageClipboardContext: (() -> Void)?
+    /// Explicit 1-click ambient context pull: captures a single still PNG of the frontmost external macOS app (NEVER auto-sends).
+    public var onSnapFrontmostExternalApp: (() -> Void)?
 
     private var lastNotifiedTerminalGrid: (cols: Int, rows: Int) = (0, 0)
     private var lastChatViewportHeightPt: Float = 0
@@ -201,6 +213,11 @@ public final class WorkspaceController {
                 state.activeFullscreenSlotIndex = tIdx
             }
             hostDelegate?.syncTerminalLifecycle()
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .diffs:
+            if let dIdx = state.companionSlots.firstIndex(of: .diffs) {
+                state.activeFullscreenSlotIndex = dIdx
+            }
             hostDelegate?.makeWorkspaceFirstResponder()
         case .webPreview, .swiftuiPreview:
             selection.clearSelection()
@@ -547,12 +564,15 @@ public final class WorkspaceController {
             } else {
                 state.toggleCompanionSlot(kind)
             }
-            // Clear stale Settings focus whenever Settings leaves the stage (prevents Return falling through to composer)
+            // Clear stale Settings / Diffs focus whenever those slots leave the stage
             if !state.companionSlots.contains(.settings) {
                 state.settingsSearchFocused = false
                 if state.focusTarget == .settings {
                     setFocus(.none)
                 }
+            }
+            if !state.companionSlots.contains(.diffs) && state.focusTarget == .diffs {
+                setFocus(.none)
             }
             // Clear stale Flow proof ownership whenever that slot leaves the layout
             if let peeked = state.flowPeekedSlotKind, !state.companionSlots.contains(peeked) {
@@ -567,8 +587,13 @@ public final class WorkspaceController {
                         Task { _ = await client.fetchFlowSnapshot() }
                     }
                 }
-            } else if kind == .diffs, let sid = activeSessionId {
-                client?.fetchChanges(sessionId: sid)
+            } else if kind == .diffs {
+                if state.companionSlots.contains(.diffs) {
+                    setFocus(.diffs)
+                    if let sid = activeSessionId {
+                        client?.fetchChanges(sessionId: sid)
+                    }
+                }
             } else if kind == .orchestration, state.companionSlots.contains(.orchestration), let sid = activeSessionId {
                 client?.fetchOrchestration(sessionId: sid)
             } else if kind == .swiftui {
@@ -656,8 +681,12 @@ public final class WorkspaceController {
 
         case .selectDiffFile(let path):
             state.selectedDiffFilePath = path
+            state.activeDiffHunkIndex = 0
             state.diffScrollSpring.snap(to: 0)
             state.diffScrollY = 0
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
             if let sid = activeSessionId,
                let file = state.sessionChanges?.files.first(where: { $0.path == path }),
                file.hunks.isEmpty && !file.binary {
@@ -666,9 +695,55 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .refreshDiffs:
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
             if let sid = activeSessionId {
                 client?.fetchChanges(sessionId: sid)
             }
+
+        case .toggleDiffFilesExpanded:
+            state.diffFilesExpanded.toggle()
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
+            state.markDirty()
+
+        case .toggleDiffFileReviewed(let path):
+            toggleDiffFileReviewed(path: path)
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
+
+        case .stepDiffHunk(let direction):
+            stepDiffHunk(direction: direction)
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
+
+        case .jumpToNextUnreviewedDiffFile:
+            jumpToNextUnreviewedDiffFile()
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
+
+        case .askAgentDiffHunk(let filePath, let hunkIndex):
+            // Strictly draft-only: populate composer with capped fenced diff excerpt & focus `.composer` — NEVER auto-send!
+            guard let changes = state.resolvedSessionChanges(),
+                  let file = changes.files.first(where: { $0.path == filePath }),
+                  hunkIndex >= 0, hunkIndex < file.hunks.count else {
+                return
+            }
+            let draft = DiffsView.formatAskAgentHunkDraft(filePath: file.path, hunk: file.hunks[hunkIndex])
+            state.composerEditor.setText(draft, selectEnd: true, recordUndo: true)
+            setFocus(.composer)
+            state.markDirty()
+
+        case .stageClipboardContext:
+            onStageClipboardContext?()
+
+        case .snapFrontmostExternalApp:
+            onSnapFrontmostExternalApp?()
 
         case .cyclePermissionMode:
             let nextMode = Self.nextSafePermissionMode(after: state.activePermissionMode)
@@ -2348,6 +2423,195 @@ public final class WorkspaceController {
             }
             return true
         }
+    }
+
+    // MARK: - Multi-File Diff Review Velocity (`]` / `[` / `N` + Content-Hash Reviewed State)
+
+    /// Toggles the content-hash-keyed reviewed marker for `path`.
+    /// Returns `true` if the file is now marked reviewed, `false` if unmarked.
+    @discardableResult
+    public func toggleDiffFileReviewed(path: String) -> Bool {
+        guard let changes = state.resolvedSessionChanges(),
+              let file = changes.files.first(where: { $0.path == path }) else {
+            return false
+        }
+        let key = state.diffReviewKey(for: file.path)
+        let currentHash = DiffFileHash.contentHash(for: file)
+        let nowReviewed: Bool
+        if state.reviewedDiffFiles[key] == currentHash {
+            state.reviewedDiffFiles.removeValue(forKey: key)
+            nowReviewed = false
+        } else {
+            state.reviewedDiffFiles[key] = currentHash
+            nowReviewed = true
+        }
+        state.markDirty()
+        return nowReviewed
+    }
+
+    /// Steps smoothly through diff hunks (`+1` next, `-1` prev), automatically crossing into
+    /// the next or previous changed file at file boundaries and scrolling `diffScrollY` directly to the hunk.
+    @discardableResult
+    public func stepDiffHunk(direction: Int) -> Bool {
+        guard let changes = state.resolvedSessionChanges(), !changes.files.isEmpty else {
+            return false
+        }
+        let dir = (direction >= 0) ? 1 : -1
+        let selectedPath = state.selectedDiffFilePath ?? changes.files.first?.path
+        let currentIdx = selectedPath.flatMap { sel in
+            changes.files.firstIndex(where: { $0.path == sel })
+        } ?? 0
+        let currentFile = changes.files[currentIdx]
+        let clampedCurHunk = currentFile.hunks.isEmpty
+            ? 0
+            : max(0, min(state.activeDiffHunkIndex, currentFile.hunks.count - 1))
+
+        let targetFileIdx: Int
+        let targetHunkIdx: Int
+        let switchedFile: Bool
+
+        if dir > 0 {
+            if !currentFile.hunks.isEmpty && clampedCurHunk + 1 < currentFile.hunks.count {
+                targetFileIdx = currentIdx
+                targetHunkIdx = clampedCurHunk + 1
+                switchedFile = false
+            } else {
+                targetFileIdx = (currentIdx + 1) % changes.files.count
+                targetHunkIdx = 0
+                switchedFile = (targetFileIdx != currentIdx)
+            }
+        } else {
+            if !currentFile.hunks.isEmpty && clampedCurHunk - 1 >= 0 {
+                targetFileIdx = currentIdx
+                targetHunkIdx = clampedCurHunk - 1
+                switchedFile = false
+            } else {
+                targetFileIdx = (currentIdx - 1 + changes.files.count) % changes.files.count
+                let prevFile = changes.files[targetFileIdx]
+                targetHunkIdx = max(0, prevFile.hunks.count - 1)
+                switchedFile = (targetFileIdx != currentIdx)
+            }
+        }
+
+        let targetFile = changes.files[targetFileIdx]
+        state.selectedDiffFilePath = targetFile.path
+        state.activeDiffHunkIndex = targetHunkIdx
+
+        let rawTargetY = Double(DiffsView.hunkContentOffsetY(in: targetFile, hunkIndex: targetHunkIdx))
+        if switchedFile {
+            state.diffMaxScrollY = max(state.diffMaxScrollY, rawTargetY)
+            state.diffScrollSpring.snap(to: rawTargetY)
+            state.diffScrollY = rawTargetY
+            if let sid = activeSessionId, targetFile.hunks.isEmpty && !targetFile.binary {
+                client?.fetchChanges(sessionId: sid, file: targetFile.path)
+            }
+        } else {
+            let clampedY = state.diffMaxScrollY > 0 ? min(state.diffMaxScrollY, rawTargetY) : rawTargetY
+            state.diffMaxScrollY = max(state.diffMaxScrollY, clampedY)
+            state.diffScrollSpring.animate(to: clampedY)
+            state.diffScrollY = clampedY
+        }
+        state.diffScrollActivityTime = state.elapsedTime
+        state.markDirty()
+        return true
+    }
+
+    /// Jumps straight to the next file whose content hash is not yet marked reviewed (wrapping around).
+    /// Shows a calm `"All changed files reviewed"` status note if none remain.
+    @discardableResult
+    public func jumpToNextUnreviewedDiffFile() -> Bool {
+        guard let changes = state.resolvedSessionChanges(), !changes.files.isEmpty else {
+            return false
+        }
+        let count = changes.files.count
+        let currentIdx = state.selectedDiffFilePath.flatMap { sel in
+            changes.files.firstIndex(where: { $0.path == sel })
+        }
+
+        for step in 1...count {
+            let idx = currentIdx.map { ($0 + step) % count } ?? ((step - 1) % count)
+            let candidate = changes.files[idx]
+            if !state.isDiffFileReviewed(candidate) {
+                state.selectedDiffFilePath = candidate.path
+                state.activeDiffHunkIndex = 0
+                state.diffScrollSpring.snap(to: 0)
+                state.diffScrollY = 0
+                state.diffScrollActivityTime = state.elapsedTime
+                if let sid = activeSessionId, candidate.hunks.isEmpty && !candidate.binary {
+                    client?.fetchChanges(sessionId: sid, file: candidate.path)
+                }
+                state.markDirty()
+                return true
+            }
+        }
+
+        state.composerStatusNote = "All changed files reviewed"
+        state.composerStatusExpiry = state.elapsedTime + 2.8
+        state.markDirty()
+        return false
+    }
+
+    /// Keyboard velocity handler for Changes / Diffs (`]` next hunk, `[` prev hunk, `n` next unreviewed file).
+    /// Active ONLY when `.diffs` is open & focused and NO text editor, search input, or modal sheet is active.
+    @discardableResult
+    public func handleDiffsKeyCommand(_ command: DiffsKeyCommand) -> Bool {
+        guard state.companionSlots.contains(.diffs),
+              state.focusTarget == .diffs,
+              !commandPalette.isOpen,
+              !state.newSessionSheet.isOpen,
+              !state.pairHostSheet.isOpen,
+              !selection.searchOpen,
+              !state.settingsSearchFocused,
+              !state.appWindowFilterFocused,
+              !state.voiceModeActive else {
+            return false
+        }
+        switch command {
+        case .nextHunk:
+            return stepDiffHunk(direction: 1)
+        case .prevHunk:
+            return stepDiffHunk(direction: -1)
+        case .nextUnreviewedFile:
+            _ = jumpToNextUnreviewedDiffFile()
+            return true
+        }
+    }
+
+    // MARK: - Ambient Context Staging (Strictly Draft-Only — Never Auto-Sends)
+
+    public static let maxClipboardTextChars: Int = 8_000
+
+    /// Stages text pulled from the macOS clipboard into `state.composerEditor` (strictly capped to `<= 8,000` chars)
+    /// and focuses `.composer` — NEVER auto-sends!
+    @discardableResult
+    public func stageClipboardText(_ rawText: String) -> Bool {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            state.composerStatusNote = "Clipboard is empty"
+            state.composerStatusExpiry = state.elapsedTime + 2.4
+            state.markDirty()
+            return false
+        }
+        let wasTruncated = trimmed.count > Self.maxClipboardTextChars
+        let staged = wasTruncated ? String(trimmed.prefix(Self.maxClipboardTextChars)) : trimmed
+        let existing = state.composerEditor.text
+        let nextText: String
+        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            nextText = staged
+        } else {
+            let sep = existing.hasSuffix("\n") ? "\n" : "\n\n"
+            nextText = existing + sep + staged
+        }
+        state.composerEditor.setText(nextText, selectEnd: true, recordUndo: true)
+        state.ambientPointerHovering = true
+        state.syncAmbientPillSpring()
+        state.composerStatusNote = wasTruncated
+            ? "Clipboard staged (truncated to 8,000 chars)"
+            : "Clipboard text staged"
+        state.composerStatusExpiry = state.elapsedTime + 2.8
+        setFocus(.composer)
+        state.markDirty()
+        return true
     }
 
     // MARK: - SwiftPM Mac App Read-Only Target Discovery (Never Auto-Builds or Auto-Runs)

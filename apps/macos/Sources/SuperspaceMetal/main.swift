@@ -124,6 +124,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
             wsState.ambientAnchorNormX = savedPrefs.ambientAnchorNormX
             wsState.ambientAnchorNormY = savedPrefs.ambientAnchorNormY
+            wsState.ambientOrbPositionsByDisplay = savedPrefs.ambientOrbPositionsByDisplay ?? [:]
             wsState.fiveFingerSpaceGesture = savedPrefs.fiveFingerSpaceGesture
             wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
             wsState.wakePhrase = savedPrefs.wakePhrase
