@@ -1394,7 +1394,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             baseURL: _baseURL,
             origin: Self.canonicalOrigin(for: _baseURL),
             verifiedSecret: _verifiedSecret,
-            clientDeviceId: clientDeviceId,
+            clientDeviceId: _clientDeviceId,
             session: _session
         )
         let capturedHostGen = hostSwitchGen
@@ -1503,7 +1503,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             baseURL: _baseURL,
             origin: Self.canonicalOrigin(for: _baseURL),
             verifiedSecret: _verifiedSecret,
-            clientDeviceId: clientDeviceId,
+            clientDeviceId: _clientDeviceId,
             session: _session
         )
         let capturedHostGen = hostSwitchGen

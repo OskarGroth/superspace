@@ -11673,5 +11673,15 @@ final class SuperspaceCoreTests: XCTestCase {
                 return false
             }))
         }
+
+        // Astra Round 19 regression: sendMessage + retryOutbox must capture AtomicRequestContext via _clientDeviceId
+        // inside stateLock without deadlocking on non-recursive NSLock.
+        let outboxClient = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:1")!, stateDir: nil, state: state)
+        outboxClient.allowDemoFallback = true
+        outboxClient.selectSession("sess-search")
+        let enqueued = outboxClient.sendMessage(text: "Deadlock regression check", targetSessionId: "sess-search")
+        XCTAssertTrue(enqueued)
+        outboxClient.retryOutbox(sessionId: "sess-search")
+        outboxClient.stop()
     }
 }
