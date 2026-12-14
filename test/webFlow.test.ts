@@ -1,0 +1,557 @@
+// Unit tests for Milestone 5 — Solid 2 iPhone / Web Adaptive Flow state,
+// Ari Voice Pulse brief composition, snooze/unsnooze reconciliation, and CSS/TSX static hygiene.
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Artifact, FlowItem, FlowSnapshot, FlowStream } from '../shared/types.ts';
+import {
+  applyOptimisticSnooze,
+  applyOptimisticUnsnooze,
+  closeFlow,
+  composeWebVoicePulse,
+  decisionDraftKey,
+  detectWithdrawnDecisionBanner,
+  flowStore,
+  groupOverviewStreams,
+  initialFlowState,
+  isConfirmedWithdrawnArtifact,
+  isRuntimeNeedsYouItem,
+  nextFlowItem,
+  prevFlowItem,
+  pruneDecisionDrafts,
+  reconcileFlowSnapshot,
+  resolveSelectedFlowItemId,
+  setDecisionDraft,
+  setDecisionNote,
+  snoozeFlow,
+  stepFlowItemId,
+  unsnoozeFlow,
+  type FlowState,
+} from '../web/src/state/flow.ts';
+import { pair } from '../web/src/state/key.ts';
+
+function makeItem(overrides: Partial<FlowItem> & { id: string }): FlowItem {
+  return {
+    kind: overrides.kind ?? 'approval',
+    sessionId: overrides.sessionId ?? 'sess-1',
+    sessionTitle: overrides.sessionTitle ?? 'Main thread',
+    projectName: overrides.projectName ?? 'Superspace',
+    revision: overrides.revision ?? '1',
+    title: overrides.title ?? `Item ${overrides.id}`,
+    summary: overrides.summary ?? 'Summary text',
+    createdAt: overrides.createdAt ?? 1000,
+    ...overrides,
+  };
+}
+
+function makeStream(overrides: Partial<FlowStream> & { sessionId: string }): FlowStream {
+  return {
+    title: overrides.title ?? `Stream ${overrides.sessionId}`,
+    projectName: overrides.projectName ?? 'Superspace',
+    state: overrides.state ?? 'working',
+    summary: overrides.summary ?? 'Working steadily',
+    workerCount: overrides.workerCount ?? 0,
+    activeWorkers: overrides.activeWorkers ?? 0,
+    needsYouCount: overrides.needsYouCount ?? 0,
+    openDecisionCount: overrides.openDecisionCount ?? 0,
+    lastActivity: overrides.lastActivity ?? 1000,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(overrides: Partial<FlowSnapshot> = {}): FlowSnapshot {
+  const decisions = overrides.decisions ?? [];
+  const snoozed = overrides.snoozed ?? [];
+  const streams = overrides.streams ?? [];
+  const outcomes = overrides.outcomes ?? [];
+  const needsYouCount =
+    overrides.needsYouCount ?? decisions.filter((i) => isRuntimeNeedsYouItem(i)).length;
+  const openDecisionCount =
+    overrides.openDecisionCount ?? decisions.filter((i) => i.kind === 'decision').length;
+  return {
+    generatedAt: overrides.generatedAt ?? 2000,
+    ...(overrides.focus !== undefined
+      ? { focus: overrides.focus }
+      : decisions[0]
+        ? { focus: decisions[0] }
+        : {}),
+    decisions,
+    snoozed,
+    streams,
+    outcomes,
+    workingCount: overrides.workingCount ?? 0,
+    needsYouCount,
+    openDecisionCount,
+  };
+}
+
+function makeDecisionArtifact(overrides: Partial<Artifact> & { id: string }): Artifact {
+  return {
+    kind: 'decision',
+    title: overrides.title ?? 'Pick approach',
+    sessionId: overrides.sessionId ?? 'sess-1',
+    reviewState: overrides.reviewState ?? 'review',
+    revision: overrides.revision ?? 1,
+    createdAt: overrides.createdAt ?? 1000,
+    updatedAt: overrides.updatedAt ?? 1000,
+    content:
+      overrides.content ??
+      JSON.stringify({
+        question: 'Which approach should we ship?',
+        options: [
+          { id: 'a', label: 'Option A', recommended: true },
+          { id: 'b', label: 'Option B' },
+        ],
+      }),
+    ...overrides,
+  };
+}
+
+function wordCount(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  closeFlow();
+  flowStore.set(initialFlowState());
+});
+
+describe('Stable-ID cursor survival & stepping (never index-based)', () => {
+  it('stays pinned to the selected stable item ID across reorder and prepend', () => {
+    const a = makeItem({ id: 'req:s1:r1', createdAt: 100 });
+    const b = makeItem({ id: 'dec:art-1', kind: 'decision', artifactId: 'art-1', createdAt: 200 });
+    const c = makeItem({ id: 'req:s2:r2', createdAt: 50 });
+
+    const snap1 = makeSnapshot({ decisions: [a, b] });
+    const snap2 = makeSnapshot({ decisions: [c, b, a] });
+
+    // Even though `b` shifted from index 1 to index 1 (or after prepend/reorder), cursor stays on `b`.
+    expect(resolveSelectedFlowItemId(b.id, snap1, snap2)).toBe(b.id);
+    expect(resolveSelectedFlowItemId(a.id, snap1, snap2)).toBe(a.id);
+  });
+
+  it('advances cleanly to the next surviving ID on withdrawal, or previous if last, or null at Decision Zero', () => {
+    const a = makeItem({ id: 'req:s1:r1' });
+    const b = makeItem({ id: 'dec:art-1', kind: 'decision', artifactId: 'art-1' });
+    const c = makeItem({ id: 'dec:art-2', kind: 'decision', artifactId: 'art-2' });
+
+    const snapFull = makeSnapshot({ decisions: [a, b, c] });
+    // Withdraw middle item `b` -> advances forward to `c`
+    expect(resolveSelectedFlowItemId(b.id, snapFull, makeSnapshot({ decisions: [a, c] }))).toBe(c.id);
+    // Withdraw last item `c` -> steps backward to `b`
+    expect(resolveSelectedFlowItemId(c.id, snapFull, makeSnapshot({ decisions: [a, b] }))).toBe(b.id);
+    // All items cleared -> null (Decision Zero)
+    expect(resolveSelectedFlowItemId(a.id, snapFull, makeSnapshot({ decisions: [] }))).toBeNull();
+  });
+
+  it('steps next/prev strictly by item ID and clamps cleanly at boundaries', () => {
+    const a = makeItem({ id: 'a' });
+    const b = makeItem({ id: 'b' });
+    const c = makeItem({ id: 'c' });
+    const list = [a, b, c];
+
+    expect(stepFlowItemId(list, 'a', -1)).toBeNull();
+    expect(stepFlowItemId(list, 'a', 1)).toBe('b');
+    expect(stepFlowItemId(list, 'b', 1)).toBe('c');
+    expect(stepFlowItemId(list, 'c', 1)).toBeNull();
+    expect(stepFlowItemId(list, 'c', -1)).toBe('b');
+
+    flowStore.set({
+      ...initialFlowState(),
+      snapshot: makeSnapshot({ decisions: list }),
+      selectedItemId: 'a',
+    });
+    expect(nextFlowItem()).toBe('b');
+    expect(flowStore.get().selectedItemId).toBe('b');
+    expect(prevFlowItem()).toBe('a');
+    expect(flowStore.get().selectedItemId).toBe('a');
+    expect(prevFlowItem()).toBeNull();
+  });
+});
+
+describe('Confirmed-only withdrawn decision banner', () => {
+  it('emits banner ONLY when the focused decision artifact is confirmed withdrawn', () => {
+    const decItem = makeItem({
+      id: 'dec:art-9',
+      kind: 'decision',
+      artifactId: 'art-9',
+      title: 'Choose caching layer',
+      revision: '2',
+    });
+    const prevSnap = makeSnapshot({ decisions: [decItem] });
+    const nextSnap = makeSnapshot({ decisions: [] });
+
+    // 1. Missing artifacts map -> NEVER emit unconfirmed banner
+    expect(detectWithdrawnDecisionBanner(prevSnap, decItem.id, nextSnap, undefined)).toBeNull();
+
+    // 2. Artifact still in review (not confirmed withdrawn) -> NEVER emit
+    const stillReview = new Map([['art-9', makeDecisionArtifact({ id: 'art-9', reviewState: 'review' })]]);
+    expect(detectWithdrawnDecisionBanner(prevSnap, decItem.id, nextSnap, stillReview)).toBeNull();
+
+    // 3. Artifact approved by user -> NEVER emit
+    const approved = new Map([['art-9', makeDecisionArtifact({ id: 'art-9', reviewState: 'approved' })]]);
+    expect(detectWithdrawnDecisionBanner(prevSnap, decItem.id, nextSnap, approved)).toBeNull();
+
+    // 4. Item moved to snoozed -> NEVER emit
+    const snoozedSnap = makeSnapshot({ decisions: [], snoozed: [{ ...decItem, snoozedUntil: 99_000 }] });
+    const withdrawnMap = new Map([
+      ['art-9', makeDecisionArtifact({ id: 'art-9', reviewState: 'withdrawn' })],
+    ]);
+    expect(detectWithdrawnDecisionBanner(prevSnap, decItem.id, snoozedSnap, withdrawnMap)).toBeNull();
+
+    // 5. Confirmed `reviewState === 'withdrawn'` -> emits calm banner!
+    expect(detectWithdrawnDecisionBanner(prevSnap, decItem.id, nextSnap, withdrawnMap)).toEqual({
+      id: 'dec:art-9',
+      title: 'Choose caching layer',
+    });
+
+    // 6. Confirmed via payload `withdrawnAt` -> also confirmed!
+    const withdrawnViaPayload = makeDecisionArtifact({
+      id: 'art-9',
+      reviewState: 'draft',
+      content: JSON.stringify({
+        question: 'Choose caching layer',
+        options: [{ id: 'a', label: 'A' }],
+        withdrawnAt: 123456,
+        withdrawnReason: 'Resolved automatically by worker.',
+      }),
+    });
+    expect(isConfirmedWithdrawnArtifact(withdrawnViaPayload)).toBe(true);
+    expect(
+      detectWithdrawnDecisionBanner(prevSnap, decItem.id, nextSnap, new Map([['art-9', withdrawnViaPayload]])),
+    ).toEqual({
+      id: 'dec:art-9',
+      title: 'Choose caching layer',
+    });
+  });
+
+  it('never emits withdrawn banner for runtime approval or hold items', () => {
+    const approval = makeItem({ id: 'req:s1:r1', kind: 'approval', requestId: 'r1' });
+    const prevSnap = makeSnapshot({ decisions: [approval] });
+    const nextSnap = makeSnapshot({ decisions: [] });
+    expect(detectWithdrawnDecisionBanner(prevSnap, approval.id, nextSnap, new Map())).toBeNull();
+  });
+});
+
+describe('Revision-bound decision drafts & pruning', () => {
+  it('keys drafts by `${artifactId}#${revision}` and clears stale drafts on revision change or resolution', () => {
+    const decRev1 = makeItem({
+      id: 'dec:art-1',
+      kind: 'decision',
+      artifactId: 'art-1',
+      revision: '1',
+    });
+    const decRev2 = makeItem({
+      id: 'dec:art-1',
+      kind: 'decision',
+      artifactId: 'art-1',
+      revision: '2',
+    });
+
+    const key1 = decisionDraftKey('art-1', 1);
+    const key2 = decisionDraftKey('art-1', 2);
+    expect(key1).toBe('art-1#1');
+    expect(key2).toBe('art-1#2');
+
+    let state: FlowState = {
+      ...initialFlowState(),
+      snapshot: makeSnapshot({ decisions: [decRev1] }),
+      selectedItemId: decRev1.id,
+      decisionDrafts: { [key1]: 'opt-a' },
+      decisionNotes: { [key1]: 'Looks good' },
+    };
+
+    // Unchanged revision preserves drafts
+    state = reconcileFlowSnapshot(state, makeSnapshot({ decisions: [decRev1] }));
+    expect(state.decisionDrafts[key1]).toBe('opt-a');
+    expect(state.decisionNotes[key1]).toBe('Looks good');
+
+    // Revision advances 1 -> 2: stale draft #1 is cleared automatically!
+    state = reconcileFlowSnapshot(state, makeSnapshot({ decisions: [decRev2] }));
+    expect(state.decisionDrafts[key1]).toBeUndefined();
+    expect(state.decisionNotes[key1]).toBeUndefined();
+
+    // Direct helper test with snoozed retention + resolved pruning
+    const retained = pruneDecisionDrafts(
+      { 'art-1#2': 'opt-b', 'art-old#1': 'opt-a' },
+      makeSnapshot({ decisions: [], snoozed: [decRev2] }),
+    );
+    expect(retained).toEqual({ 'art-1#2': 'opt-b' });
+
+    // Store helpers write cleanly under `${artifactId}#${revision}`
+    setDecisionDraft('art-1', 2, 'opt-b');
+    setDecisionNote('art-1', 2, 'Ship it');
+    expect(flowStore.get().decisionDrafts['art-1#2']).toBe('opt-b');
+    expect(flowStore.get().decisionNotes['art-1#2']).toBe('Ship it');
+  });
+});
+
+describe('Snooze & unsnooze reconciliation (never drifts on API error)', () => {
+  it('optimistically updates counts without confusing runtime needsYouCount and openDecisionCount', () => {
+    const reqItem = makeItem({ id: 'req:s1:r1', kind: 'approval', revision: 'rev-1' });
+    const decItem = makeItem({ id: 'dec:art-1', kind: 'decision', artifactId: 'art-1', revision: '3' });
+    const base = {
+      ...initialFlowState(),
+      snapshot: makeSnapshot({ decisions: [reqItem, decItem] }),
+      selectedItemId: decItem.id,
+    };
+
+    const afterDecSnooze = applyOptimisticSnooze(base, decItem.id, 900_000, 10_000);
+    expect(afterDecSnooze.snapshot?.decisions.map((i) => i.id)).toEqual([reqItem.id]);
+    expect(afterDecSnooze.snapshot?.snoozed.map((i) => i.id)).toEqual([decItem.id]);
+    expect(afterDecSnooze.snapshot?.needsYouCount).toBe(1);
+    expect(afterDecSnooze.snapshot?.openDecisionCount).toBe(0);
+    expect(afterDecSnooze.selectedItemId).toBe(reqItem.id);
+
+    const afterRestore = applyOptimisticUnsnooze(afterDecSnooze, decItem.id);
+    expect(afterRestore.snapshot?.snoozed).toHaveLength(0);
+    expect(afterRestore.snapshot?.decisions.map((i) => i.id)).toEqual([reqItem.id, decItem.id]);
+    expect(afterRestore.snapshot?.openDecisionCount).toBe(1);
+    expect(afterRestore.selectedItemId).toBe(decItem.id);
+  });
+
+  it('sends pairing key header on POST /api/flow/snooze & DELETE /api/flow/snooze/:id and re-fetches on failure', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+      clear: () => store.clear(),
+    });
+    const fakeKey = 'a'.repeat(64);
+    expect(pair(fakeKey)).toBe(true);
+
+    const reqItem = makeItem({ id: 'req:s1:r1', kind: 'approval', revision: 'rev-7' });
+    const hostSnap = makeSnapshot({ decisions: [reqItem] });
+    flowStore.set({
+      ...initialFlowState(),
+      snapshot: hostSnap,
+      selectedItemId: reqItem.id,
+    });
+
+    const calls: Array<{ url: string; method: string; keyHeader: string | null }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      calls.push({ url, method, keyHeader: headers.get('x-superspace-key') });
+
+      if (url === '/api/flow/snooze' && method === 'POST') {
+        return new Response(JSON.stringify({ error: 'Host busy' }), { status: 503 });
+      }
+      if (url.startsWith('/api/flow/snooze/') && method === 'DELETE') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify(hostSnap), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Snooze fails -> must still re-fetch `/api/flow` so the item comes right back (zero drift!)
+    const ok = await snoozeFlow(reqItem, 900_000);
+    expect(ok).toBe(false);
+    expect(calls[0]).toEqual({ url: '/api/flow/snooze', method: 'POST', keyHeader: fakeKey });
+    expect(calls[1]?.url).toBe('/api/flow');
+    expect(flowStore.get().snapshot?.decisions.map((i) => i.id)).toEqual([reqItem.id]);
+    expect(flowStore.get().error).toContain('Host busy');
+
+    // Unsnooze sends DELETE with pairing key + encoded itemId and refreshes `/api/flow`
+    const restored = await unsnoozeFlow(reqItem.id);
+    expect(restored).toBe(true);
+    expect(calls[2]).toEqual({
+      url: `/api/flow/snooze/${encodeURIComponent(reqItem.id)}`,
+      method: 'DELETE',
+      keyHeader: fakeKey,
+    });
+    expect(calls[3]?.url).toBe('/api/flow');
+  });
+});
+
+describe('composeWebVoicePulse (20–55 words, strictly read-only)', () => {
+  const cases: Array<{ name: string; snap: FlowSnapshot; mustMatch: RegExp[] }> = [
+    {
+      name: 'empty quiet state',
+      snap: makeSnapshot({ workingCount: 0, decisions: [], outcomes: [] }),
+      mustMatch: [/All clear/i, /no approvals or decisions/i],
+    },
+    {
+      name: 'working-only state',
+      snap: makeSnapshot({
+        workingCount: 2,
+        streams: [
+          makeStream({
+            sessionId: 's1',
+            projectName: 'superspace',
+            state: 'working',
+            ephemeralStep: 'Running Vitest suite',
+          }),
+        ],
+      }),
+      mustMatch: [/All clear/i, /Two agents are working quietly on Superspace/i, /Running Vitest suite/i],
+    },
+    {
+      name: 'needs-you approval state',
+      snap: makeSnapshot({
+        workingCount: 1,
+        decisions: [
+          makeItem({
+            id: 'req:s1:r1',
+            kind: 'approval',
+            title: 'Allow Bash command for migration check',
+            proof: { kind: 'diffs', label: 'Changes', sessionId: 's1' },
+          }),
+        ],
+      }),
+      mustMatch: [/One approval is waiting/i, /First up: Allow Bash command/i, /peek proof/i],
+    },
+    {
+      name: 'decision-only state',
+      snap: makeSnapshot({
+        decisions: [
+          makeItem({
+            id: 'dec:a1',
+            kind: 'decision',
+            artifactId: 'a1',
+            title: 'Pick monochrome layout density for mobile',
+          }),
+        ],
+      }),
+      mustMatch: [/One decision is waiting for your call/i, /Pick monochrome layout density/i],
+    },
+    {
+      name: 'mixed approvals + decisions + working with long title ceiling',
+      snap: makeSnapshot({
+        workingCount: 4,
+        decisions: [
+          makeItem({
+            id: 'req:s1:r1',
+            kind: 'approval',
+            title: 'Allow extremely verbose shell pipeline command with many flags and arguments to verify capping',
+            proof: { kind: 'diffs', label: 'Changes', sessionId: 's1' },
+          }),
+          makeItem({ id: 'req:s2:r2', kind: 'plan', title: 'Review plan' }),
+          makeItem({ id: 'dec:a1', kind: 'decision', artifactId: 'a1', title: 'Choose color token' }),
+        ],
+      }),
+      mustMatch: [/Two approvals and one decision are waiting/i, /Four agents are still working/i],
+    },
+    {
+      name: 'outcomes-only state',
+      snap: makeSnapshot({
+        workingCount: 0,
+        outcomes: [makeItem({ id: 'out:s1:b1', kind: 'outcome', title: 'Adaptive Flow server projection' })],
+      }),
+      mustMatch: [/All clear/i, /Most recent outcome: Adaptive Flow server projection/i],
+    },
+  ];
+
+  it.each(cases)('produces 20–55 calm read-only words for $name', ({ snap, mustMatch }) => {
+    const brief = composeWebVoicePulse(snap);
+    const words = wordCount(brief);
+    expect(words, `brief="${brief}"`).toBeGreaterThanOrEqual(20);
+    expect(words, `brief="${brief}"`).toBeLessThanOrEqual(55);
+    for (const re of mustMatch) {
+      expect(brief).toMatch(re);
+    }
+    // Hard invariant: Voice Pulse NEVER instructs or implies approving by voice!
+    expect(brief).not.toMatch(/\b(say approve|say allow|voice approve|auto-approve)\b/i);
+  });
+});
+
+describe('Overview lane grouping & runtime vs decision separation', () => {
+  it('groups streams cleanly into Needs you, Working, Ready to review, and Idle lanes', () => {
+    const grouped = groupOverviewStreams([
+      makeStream({ sessionId: 's1', state: 'needs_you', needsYouCount: 1 }),
+      makeStream({ sessionId: 's2', state: 'working', activeWorkers: 2, workerCount: 2 }),
+      makeStream({ sessionId: 's3', state: 'ready', openDecisionCount: 1 }),
+      makeStream({ sessionId: 's4', state: 'idle' }),
+    ]);
+
+    expect(grouped.needsYou.map((s) => s.sessionId)).toEqual(['s1']);
+    expect(grouped.working.map((s) => s.sessionId)).toEqual(['s2']);
+    expect(grouped.ready.map((s) => s.sessionId)).toEqual(['s3']);
+    expect(grouped.idle.map((s) => s.sessionId)).toEqual(['s4']);
+
+    // Structured decisions are NEVER host-owned runtime needs-you items.
+    expect(isRuntimeNeedsYouItem(makeItem({ id: 'd1', kind: 'decision' }))).toBe(false);
+    expect(isRuntimeNeedsYouItem(makeItem({ id: 'o1', kind: 'outcome' }))).toBe(false);
+    expect(isRuntimeNeedsYouItem(makeItem({ id: 'a1', kind: 'approval' }))).toBe(true);
+    expect(isRuntimeNeedsYouItem(makeItem({ id: 'p1', kind: 'plan' }))).toBe(true);
+    expect(isRuntimeNeedsYouItem(makeItem({ id: 'q1', kind: 'question' }))).toBe(true);
+    expect(isRuntimeNeedsYouItem(makeItem({ id: 'h1', kind: 'hold' }))).toBe(true);
+  });
+});
+
+describe('FlowSurface & DecisionPane static CSS / TSX hygiene guardrails', () => {
+  const flowCssPath = fileURLToPath(new URL('../web/src/construct/flowSurface.css', import.meta.url));
+  const flowTsxPath = fileURLToPath(new URL('../web/src/construct/FlowSurface.tsx', import.meta.url));
+  const decisionTsxPath = fileURLToPath(new URL('../web/src/construct/DecisionPane.tsx', import.meta.url));
+  const reviewableCssPath = fileURLToPath(new URL('../web/src/construct/reviewable.css', import.meta.url));
+
+  const rawFlowCss = readFileSync(flowCssPath, 'utf8');
+  const flowCss = rawFlowCss.replace(/\/\*[\s\S]*?\*\//g, '');
+  const flowTsx = readFileSync(flowTsxPath, 'utf8');
+  const decisionTsx = readFileSync(decisionTsxPath, 'utf8');
+  const reviewableCss = readFileSync(reviewableCssPath, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+
+  it('enforces zero position: fixed, zero backdrop-filter: var(...), zero ALL-CAPS, full light-theme parity, mobile targets, and reduced-motion coverage', () => {
+    expect(flowCss).not.toMatch(/position\s*:\s*fixed\b/i);
+    expect(flowCss).not.toMatch(/backdrop-filter\s*:\s*var\(/i);
+    expect(flowCss).toMatch(/-webkit-backdrop-filter\s*:\s*blur\(/i);
+    expect(flowCss).toMatch(/backdrop-filter\s*:\s*blur\(/i);
+    expect(flowCss).not.toMatch(/text-transform\s*:\s*uppercase/i);
+    expect(reviewableCss).not.toMatch(/text-transform\s*:\s*uppercase/i);
+
+    // Light Opal parity across both explicit theme attribute and system preference
+    expect(flowCss).toContain(":root[data-theme='light']");
+    expect(flowCss).toContain('@media (prefers-color-scheme: light)');
+    expect(flowCss).toContain('@media (prefers-reduced-motion: reduce)');
+
+    // iPhone / Tailscale PWA layout & touch target invariants
+    expect(flowCss).toContain('100dvh');
+    expect(flowCss).toContain('env(safe-area-inset-top)');
+    expect(flowCss).toContain('env(safe-area-inset-bottom)');
+    expect(flowCss).toContain('min-height: 44px');
+
+    // Balanced CSS braces (no accidentally nested top-level rule)
+    let depth = 0;
+    let atRule = 0;
+    for (const line of flowCss.split('\n')) {
+      if (/^[^\s@}]/.test(line) && line.includes('{')) {
+        expect(depth - atRule, line).toBe(0);
+      }
+      for (const ch of line) {
+        if (ch === '{') {
+          if (depth === 0 && line.trimStart().startsWith('@')) atRule = 1;
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) atRule = 0;
+        }
+      }
+      expect(depth).toBeGreaterThanOrEqual(0);
+    }
+    expect(depth).toBe(0);
+  });
+
+  it('preserves approval safety, zero Approve-all, zero keycap badges, and DecisionPane withdrawn/comparison support', () => {
+    const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    const cleanFlowTsx = stripComments(flowTsx);
+
+    expect(cleanFlowTsx).not.toMatch(/(approve|allow)\s+all/i);
+    expect(cleanFlowTsx).not.toContain('<kbd');
+    expect(cleanFlowTsx).not.toMatch(/position:\s*['"]fixed['"]/);
+    expect(cleanFlowTsx).toContain('ARMING_DELAY_MS = 450');
+    expect(cleanFlowTsx).toContain('visibilitychange');
+    expect(cleanFlowTsx).toContain('expectedRevision');
+    expect(cleanFlowTsx).toContain('delivered === false');
+    expect(cleanFlowTsx).toContain('PendingCard');
+
+    // DecisionPane handles withdrawn state & comparison peek cleanly
+    expect(decisionTsx).toContain("reviewState === 'withdrawn'");
+    expect(decisionTsx).toContain('Resolved by worker');
+    expect(decisionTsx).toContain('Peek comparison');
+    expect(decisionTsx).toContain('withdrawnReason');
+  });
+});

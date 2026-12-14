@@ -53,10 +53,17 @@ export function parseDecisionPayload(content?: string): DecisionPayload | undefi
       question: raw.question,
       ...(typeof raw.reason === 'string' && raw.reason ? { reason: raw.reason } : {}),
       options,
+      ...(typeof raw.artifactId === 'string' && raw.artifactId.trim() ? { artifactId: raw.artifactId.trim() } : {}),
+      ...(Array.isArray(raw.sessionIds)
+        ? { sessionIds: raw.sessionIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0) }
+        : {}),
       ...(typeof raw.selectedOptionId === 'string' ? { selectedOptionId: raw.selectedOptionId } : {}),
       ...(typeof raw.customNote === 'string' ? { customNote: raw.customNote } : {}),
       ...(typeof raw.resolvedAt === 'number' ? { resolvedAt: raw.resolvedAt } : {}),
       ...(typeof raw.resolvedBy === 'string' ? { resolvedBy: raw.resolvedBy } : {}),
+      ...(typeof raw.withdrawnAt === 'number' ? { withdrawnAt: raw.withdrawnAt } : {}),
+      ...(typeof raw.withdrawnReason === 'string' && raw.withdrawnReason ? { withdrawnReason: raw.withdrawnReason } : {}),
+      ...(typeof raw.withdrawnBy === 'string' && raw.withdrawnBy ? { withdrawnBy: raw.withdrawnBy } : {}),
     };
   } catch {
     return undefined;
@@ -108,14 +115,20 @@ export function DecisionPane(props: {
   artifact: Artifact;
   mode?: 'pane' | 'tile';
   onReview?: ReviewSubmitFn;
+  onPeekArtifact?: (artifactId: string) => void;
 }) {
   const payload = createMemo(() => parseDecisionPayload(props.artifact.content));
+  const isWithdrawn = createMemo(
+    () => props.artifact.reviewState === 'withdrawn' || payload()?.withdrawnAt !== undefined,
+  );
   const resolvedOption = createMemo(() => {
     const p = payload();
     if (!p?.selectedOptionId) return undefined;
     return p.options.find((o) => o.id === p.selectedOptionId);
   });
-  const isResolved = createMemo(() => !!resolvedOption() && props.artifact.reviewState === 'approved');
+  const isResolved = createMemo(
+    () => !isWithdrawn() && !!resolvedOption() && props.artifact.reviewState === 'approved',
+  );
 
   const [pickedId, setPickedId] = createSignal<string | undefined>(undefined);
   const [note, setNote] = createSignal('');
@@ -124,6 +137,18 @@ export function DecisionPane(props: {
   const [error, setError] = createSignal<string | undefined>(undefined);
   const [pendingRetry, setPendingRetry] = createSignal<ReviewSubmitBody | undefined>(undefined);
   const [deliveryWarn, setDeliveryWarn] = createSignal<string | undefined>(undefined);
+
+  // Clear local draft selection whenever the decision artifact or its revision changes.
+  createEffect(
+    () => `${props.artifact.id}#${props.artifact.revision}`,
+    () => {
+      setPickedId(undefined);
+      setNote('');
+      setReopening(false);
+      setError(undefined);
+    },
+    { defer: true },
+  );
 
   const selectedId = createMemo(() => {
     const opts = payload()?.options ?? [];
@@ -222,8 +247,15 @@ export function DecisionPane(props: {
                   }}
                 </For>
               </div>
-              <Show when={isResolved()} fallback={<span class="review-pill review">Decision</span>}>
-                <span class="review-pill approved">Decided</span>
+              <Show
+                when={isWithdrawn()}
+                fallback={
+                  <Show when={isResolved()} fallback={<span class="review-pill review">Decision</span>}>
+                    <span class="review-pill approved">Decided</span>
+                  </Show>
+                }
+              >
+                <span class="review-pill withdrawn">Resolved by worker</span>
               </Show>
             </div>
           }
@@ -233,10 +265,29 @@ export function DecisionPane(props: {
               <div class="decision-head-meta">
                 <span class="decision-kicker">Decision</span>
                 <Show
-                  when={isResolved()}
-                  fallback={<span class="review-pill review">Awaiting choice</span>}
+                  when={isWithdrawn()}
+                  fallback={
+                    <Show
+                      when={isResolved()}
+                      fallback={<span class="review-pill review">Awaiting choice</span>}
+                    >
+                      <span class="review-pill approved">Resolved</span>
+                    </Show>
+                  }
                 >
-                  <span class="review-pill approved">Resolved</span>
+                  <span class="review-pill withdrawn">Resolved by worker</span>
+                </Show>
+                <Show when={p().artifactId && props.onPeekArtifact}>
+                  <button
+                    type="button"
+                    class="decision-ghost-btn decision-peek-btn"
+                    onClick={() => {
+                      const compId = p().artifactId;
+                      if (compId) props.onPeekArtifact?.(compId);
+                    }}
+                  >
+                    Peek comparison
+                  </button>
                 </Show>
               </div>
               <h2 class="decision-question">{p().question}</h2>
@@ -245,6 +296,17 @@ export function DecisionPane(props: {
               </Show>
             </header>
 
+            <Show
+              when={!isWithdrawn()}
+              fallback={
+                <div class="decision-withdrawn" role="status">
+                  <div class="decision-withdrawn-title">Resolved by worker</div>
+                  <Show when={p().withdrawnReason}>
+                    {(reason) => <p class="decision-withdrawn-reason">{reason()}</p>}
+                  </Show>
+                </div>
+              }
+            >
             <Show
               when={!isResolved() || reopening()}
               fallback={
@@ -346,6 +408,7 @@ export function DecisionPane(props: {
                   </button>
                 </Show>
               </div>
+            </Show>
             </Show>
 
             <Show when={error()}>

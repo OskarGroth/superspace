@@ -10,7 +10,12 @@ export interface StreamHandlers {
 
 const QUIET_MS = 40_000;
 
-export function openStream(url: string, handlers: StreamHandlers, onState?: (connected: boolean) => void): () => void {
+export function openStream(
+  url: string,
+  handlers: StreamHandlers,
+  onState?: (connected: boolean) => void,
+  onWake?: () => void,
+): () => void {
   let es: EventSource | undefined;
   let lastEvent = Date.now();
   let closed = false;
@@ -53,9 +58,15 @@ export function openStream(url: string, handlers: StreamHandlers, onState?: (con
     }
   }, 5000);
   const wake = () => {
-    if (document.visibilityState === 'visible' && Date.now() - lastEvent > 20_000) connect();
+    if (document.visibilityState === 'visible') {
+      onWake?.();
+      if (Date.now() - lastEvent > 20_000) connect();
+    }
   };
-  const online = () => connect();
+  const online = () => {
+    onWake?.();
+    connect();
+  };
   document.addEventListener('visibilitychange', wake);
   addEventListener('online', online);
   connect();
