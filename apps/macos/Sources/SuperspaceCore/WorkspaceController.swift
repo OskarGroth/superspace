@@ -358,6 +358,24 @@ public final class WorkspaceController {
         }
     }
 
+    /// Cycles smoothly across visible root sessions in sidebar order (`direction`: `-1` previous, `+1` next).
+    @discardableResult
+    public func stepRootSession(direction: Int) -> Bool {
+        let roots = state.sessions.filter { $0.parentOrReviewId == nil }
+        guard roots.count > 1 else { return false }
+        let step = direction < 0 ? -1 : 1
+        let activeRootId: String? = {
+            guard let active = state.activeSession else { return nil }
+            return active.parentOrReviewId ?? active.id
+        }()
+        let curIdx = activeRootId.flatMap { id in roots.firstIndex(where: { $0.id == id }) } ?? 0
+        let nextIdx = ((curIdx + step) % roots.count + roots.count) % roots.count
+        let target = roots[nextIdx]
+        guard target.id != state.activeSessionId else { return false }
+        handle(action: .selectSession(target.id))
+        return true
+    }
+
     /// Opens the `⌘P` Quick File Picker inside the Liquid Glass Command Palette.
     /// Guarded by caller against active modal sheets / Voice Mode; toggles closed if already open in file mode.
     public func openFilePicker() {

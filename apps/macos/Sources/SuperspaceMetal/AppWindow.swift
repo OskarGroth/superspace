@@ -4520,6 +4520,35 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             controller.handle(action: .toggleSlot(.flow))
             return true
+        case "2":
+            guard !controller.commandPalette.isOpen,
+                  !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive else {
+                return false
+            }
+            controller.handle(action: .toggleSlot(.orchestration))
+            return true
+        case "[" where flags.contains(.shift), "{" where flags.contains(.shift):
+            guard !controller.commandPalette.isOpen,
+                  !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive,
+                  !state.terminalFocused,
+                  !state.webSlotFocused else {
+                return false
+            }
+            return controller.stepRootSession(direction: -1)
+        case "]" where flags.contains(.shift), "}" where flags.contains(.shift):
+            guard !controller.commandPalette.isOpen,
+                  !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive,
+                  !state.terminalFocused,
+                  !state.webSlotFocused else {
+                return false
+            }
+            return controller.stepRootSession(direction: 1)
         case "d":
             controller.handle(action: .toggleSlot(.diffs))
             return true

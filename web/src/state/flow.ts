@@ -43,6 +43,20 @@ export interface LaunchBlindAuditResult {
   message: string;
 }
 
+export interface FlowCouncilState {
+  status: 'pending' | 'started' | 'error';
+  auditorCount: number;
+  /** Snapshot `stream.lastActivity` when this council was started so newer ready turns re-enable the button. */
+  forLastActivity?: number;
+  message: string;
+}
+
+export interface LaunchCouncilResult {
+  ok: boolean;
+  auditorCount: number;
+  message: string;
+}
+
 export interface FlowState {
   open: boolean;
   snapshot: FlowSnapshot | null;
@@ -64,6 +78,8 @@ export interface FlowState {
   decisionNotes: Record<string, string>;
   /** Per-session 1-click blind cross-model audit feedback in Overview mode. */
   blindAuditBySession: Record<string, FlowBlindAuditState>;
+  /** Per-session 1-click cross-model council feedback in Overview mode. */
+  councilBySession: Record<string, FlowCouncilState>;
 }
 
 export function initialFlowState(): FlowState {
@@ -81,6 +97,7 @@ export function initialFlowState(): FlowState {
     decisionDrafts: {},
     decisionNotes: {},
     blindAuditBySession: {},
+    councilBySession: {},
   };
 }
 
@@ -341,6 +358,29 @@ export function reconcileFlowSnapshot(
     nextAudits[sid] = entry;
   }
 
+  let councilsChanged = false;
+  const nextCouncils: Record<string, FlowCouncilState> = {};
+  for (const [sid, entry] of Object.entries(prev.councilBySession)) {
+    if (entry.status === 'pending') {
+      nextCouncils[sid] = entry;
+      continue;
+    }
+    const stream = streamById.get(sid);
+    if (!stream || stream.canBlindAudit !== true) {
+      councilsChanged = true;
+      continue;
+    }
+    if (
+      entry.status === 'started' &&
+      entry.forLastActivity !== undefined &&
+      stream.lastActivity > entry.forLastActivity
+    ) {
+      councilsChanged = true;
+      continue;
+    }
+    nextCouncils[sid] = entry;
+  }
+
   return {
     ...prev,
     snapshot: nextSnapshot,
@@ -353,6 +393,7 @@ export function reconcileFlowSnapshot(
     decisionDrafts: nextDrafts,
     decisionNotes: nextNotes,
     blindAuditBySession: auditsChanged ? nextAudits : prev.blindAuditBySession,
+    councilBySession: councilsChanged ? nextCouncils : prev.councilBySession,
   };
 }
 
@@ -651,12 +692,17 @@ export function closeFlow(): void {
     for (const [sid, entry] of Object.entries(cur.blindAuditBySession)) {
       if (entry.status === 'pending') pendingAudits[sid] = entry;
     }
+    const pendingCouncils: Record<string, FlowCouncilState> = {};
+    for (const [sid, entry] of Object.entries(cur.councilBySession)) {
+      if (entry.status === 'pending') pendingCouncils[sid] = entry;
+    }
     return {
       ...cur,
       open: false,
       withdrawnBanner: null,
       pendingDisappearedDecision: null,
       blindAuditBySession: pendingAudits,
+      councilBySession: pendingCouncils,
     };
   });
 }
@@ -949,6 +995,113 @@ export function launchBlindAudit(
   })();
 
   inFlightBlindAudits.set(sessionId, task);
+  return task;
+}
+
+const inFlightCouncils = new Map<string, Promise<LaunchCouncilResult>>();
+
+function makeWebCouncilClientId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `web-council-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+  return `web-council-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Launches a 1-click cross-model blind review council (`POST /api/sessions/:id/council`) on a ready
+ * non-auditor workstream. Guarded by live eligibility, in-flight deduplication, and `lastActivity` pruning.
+ */
+export function launchCouncil(
+  sessionId: string,
+  artifactsById?: ReadonlyMap<string, Artifact>,
+): Promise<LaunchCouncilResult> {
+  const existing = inFlightCouncils.get(sessionId);
+  if (existing) return existing;
+
+  const currentSnap = flowStore.get().snapshot;
+  const matchingStream = currentSnap?.streams.find((st) => st.sessionId === sessionId);
+  if (currentSnap && (!matchingStream || matchingStream.canBlindAudit !== true)) {
+    return Promise.resolve({
+      ok: false,
+      auditorCount: 0,
+      message: 'Workstream is no longer eligible for a cross-model council',
+    });
+  }
+  const capturedLastActivity = matchingStream?.lastActivity;
+  const launchGen = flowAuditGeneration;
+  const clientId = makeWebCouncilClientId();
+
+  flowStore.update((cur) => ({
+    ...cur,
+    councilBySession: {
+      ...cur.councilBySession,
+      [sessionId]: {
+        status: 'pending',
+        auditorCount: 0,
+        ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+        message: 'Launching…',
+      },
+    },
+  }));
+
+  let task!: Promise<LaunchCouncilResult>;
+  task = (async (): Promise<LaunchCouncilResult> => {
+    try {
+      const res = await post<{ auditors?: Array<{ sessionId?: string }> }>(
+        sessionPath(sessionId, 'council'),
+        { clientId },
+      );
+      const count = Array.isArray(res?.auditors) ? res.auditors.length : 0;
+      const msg =
+        count === 1
+          ? 'Council started (1)'
+          : count > 1
+            ? `Council started (${count})`
+            : 'Council started';
+      if (flowAuditGeneration === launchGen) {
+        flowStore.update((cur) => ({
+          ...cur,
+          councilBySession: {
+            ...cur.councilBySession,
+            [sessionId]: {
+              status: 'started',
+              auditorCount: count,
+              ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+              message: msg,
+            },
+          },
+        }));
+        await refreshFlow(artifactsById);
+      }
+      return { ok: true, auditorCount: count, message: msg };
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Could not launch cross-model council';
+      if (flowAuditGeneration === launchGen) {
+        flowStore.update((cur) => ({
+          ...cur,
+          councilBySession: {
+            ...cur.councilBySession,
+            [sessionId]: {
+              status: 'error',
+              auditorCount: 0,
+              ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+              message,
+            },
+          },
+        }));
+      }
+      return { ok: false, auditorCount: 0, message };
+    } finally {
+      if (inFlightCouncils.get(sessionId) === task) {
+        inFlightCouncils.delete(sessionId);
+      }
+    }
+  })();
+
+  inFlightCouncils.set(sessionId, task);
   return task;
 }
 

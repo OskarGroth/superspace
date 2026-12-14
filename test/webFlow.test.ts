@@ -20,6 +20,7 @@ import {
   isConfirmedWithdrawnArtifact,
   isRuntimeNeedsYouItem,
   launchBlindAudit,
+  launchCouncil,
   nextFlowItem,
   pickContrastingAuditBackend,
   prevFlowItem,
@@ -957,5 +958,74 @@ describe('Milestone 11: Catch-Up Brief, project-scoped Overview, and 1-click bli
     const played = await speakCatchUpBrief('1 workstream is ready to review. Up first: Say allow this now.');
     expect(played).toBe('speech-synthesis');
     expect(spokenUtterances).toEqual(['1 workstream is ready to review.']);
+  });
+
+  it('launches 1-click cross-model council via POST /api/sessions/:id/council with dedupe, eligibility guard, and newer-turn re-enable', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+      clear: () => store.clear(),
+    });
+    expect(pair('c'.repeat(64))).toBe(true);
+
+    const readySnap = makeSnapshot({
+      streams: [
+        makeStream({ sessionId: 'sess-c1', projectName: 'Superspace', state: 'ready', canBlindAudit: true, lastActivity: 1_000 }),
+        makeStream({ sessionId: 'sess-auditor', projectName: 'Superspace', state: 'ready', canBlindAudit: undefined, lastActivity: 1_000 }),
+      ],
+    });
+    flowStore.set(reconcileFlowSnapshot(initialFlowState(), readySnap));
+
+    // Ineligible session (`canBlindAudit` missing) fails closed before any fetch
+    const blocked = await launchCouncil('sess-auditor');
+    expect(blocked.ok).toBe(false);
+
+    let resolvePost!: () => void;
+    const postCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url.includes('/council')) {
+          postCalls.push({ url, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+          await new Promise<void>((resolve) => {
+            resolvePost = resolve;
+          });
+          return new Response(
+            JSON.stringify({ ok: true, auditors: [{ sessionId: 'a1' }, { sessionId: 'a2' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify(readySnap), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    const p1 = launchCouncil('sess-c1');
+    const p2 = launchCouncil('sess-c1');
+    expect(p2).toBe(p1);
+    await Promise.resolve();
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0]?.url).toBe('/api/sessions/sess-c1/council');
+    expect(String(postCalls[0]?.body.clientId)).toMatch(/^web-council-.+/);
+
+    resolvePost();
+    const res = await p1;
+    expect(res).toEqual({ ok: true, auditorCount: 2, message: 'Council started (2)' });
+    expect(flowStore.get().councilBySession['sess-c1']?.status).toBe('started');
+
+    // Advancing `lastActivity` on a subsequent turn clears stale started state so Council re-enables cleanly
+    const newerSnap = makeSnapshot({
+      streams: [
+        makeStream({ sessionId: 'sess-c1', projectName: 'Superspace', state: 'ready', canBlindAudit: true, lastActivity: 2_500 }),
+      ],
+    });
+    flowStore.set(reconcileFlowSnapshot(flowStore.get(), newerSnap));
+    expect(flowStore.get().councilBySession['sess-c1']).toBeUndefined();
   });
 });

@@ -37,6 +37,7 @@ import {
   isConfirmedWithdrawnArtifact,
   isRuntimeNeedsYouItem,
   launchBlindAudit,
+  launchCouncil,
   nextFlowItem,
   prevFlowItem,
   refreshFlow,
@@ -609,6 +610,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
     const workers = createMemo(() => formatWorkerCount(stream));
     const detail = createMemo(() => stream.ephemeralStep || stream.summary || stream.goalProgress || '');
     const auditState = createMemo(() => ui().blindAuditBySession[stream.sessionId]);
+    const councilState = createMemo(() => ui().councilBySession[stream.sessionId]);
     return (
       <div class="flow-stream-row">
         <div class="flow-stream-main">
@@ -637,6 +639,11 @@ export function FlowSurface(props: FlowSurfaceProps) {
           <Show when={auditState()?.status === 'error'}>
             <p class="flow-stream-whisper is-error" role="status">
               {auditState()?.message}
+            </p>
+          </Show>
+          <Show when={councilState()?.status === 'error'}>
+            <p class="flow-stream-whisper is-error" role="status">
+              {councilState()?.message}
             </p>
           </Show>
         </div>
@@ -668,6 +675,22 @@ export function FlowSurface(props: FlowSurfaceProps) {
                 : auditState()?.status === 'started'
                   ? 'Audit started'
                   : 'Blind audit'}
+            </button>
+            <button
+              type="button"
+              class={['flow-quiet-btn', { 'is-muted': councilState()?.status === 'started' }]}
+              disabled={
+                !props.connected ||
+                councilState()?.status === 'pending' ||
+                councilState()?.status === 'started'
+              }
+              onClick={() => void launchCouncil(stream.sessionId, props.artifacts)}
+            >
+              {councilState()?.status === 'pending'
+                ? 'Launching…'
+                : councilState()?.status === 'started'
+                  ? councilState()?.message ?? 'Council started'
+                  : 'Council'}
             </button>
           </Show>
           <button

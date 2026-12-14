@@ -11175,5 +11175,26 @@ final class SuperspaceCoreTests: XCTestCase {
             if case .launchCouncil = $0.action { return true }
             return false
         }), "CommandPalette must NEVER offer Launch cross-model council on a reviewOf auditor session")
+
+        // M15: stepRootSession cycles cleanly across root sessions (skipping nested children/auditors)
+        let secondRoot = SessionItem(
+            id: "sess-root-2",
+            title: "Second root",
+            projectName: "superspace",
+            backend: "claude",
+            status: "idle",
+            attention: nil,
+            outcome: nil,
+            glance: nil,
+            lastActivity: 1_760_000_000_000,
+            pendingCount: 0
+        )
+        state.sessions = [builderSession, auditSession, secondRoot]
+        state.activeSessionId = auditSession.id // child of builderSession -> resolves to builderSession
+        let stepCtrl = WorkspaceController(state: state, selection: selection)
+        XCTAssertTrue(stepCtrl.stepRootSession(direction: 1))
+        XCTAssertEqual(state.activeSessionId, secondRoot.id)
+        XCTAssertTrue(stepCtrl.stepRootSession(direction: -1))
+        XCTAssertEqual(state.activeSessionId, builderSession.id)
     }
 }
