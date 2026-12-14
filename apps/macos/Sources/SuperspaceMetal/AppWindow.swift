@@ -49,6 +49,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var lastMagnification: CGFloat = 0
     private var pinchActive: Bool = false
     private var osrMouseDownActive: Bool = false
+    private var swiftuiSnapInFlight: Bool = false
     private var osrPressedButton: String = "left"
     private var lastOsrMousePt: (x: Double, y: Double) = (0, 0)
     private var textSelectionDragging: Bool = false
@@ -588,17 +589,33 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         state.onSnapSwiftUIPreviewToChat = { [weak self] in
             guard let self else { return }
+            guard !self.swiftuiSnapInFlight else { return }
+            let expectedRunKey = self.state.expectedSwiftUIRunKey
+            guard let expectedRunKey,
+                  self.swiftuiBridge.buildPhase == .running,
+                  self.swiftuiBridge.activeRunKey == expectedRunKey else {
+                self.state.composerStatusNote = "No live SwiftUI preview frame available"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                self.state.markDirty()
+                self.requestRender()
+                return
+            }
             let initiatingSessionId = self.state.activeSessionId
             let initiatingHostOrigin = self.client.originString
             let previewMode = self.state.swiftuiPreviewMode
             let bridge = self.swiftuiBridge
+            self.swiftuiSnapInFlight = true
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let png = bridge.captureCurrentPreviewPNG()
+                let png = bridge.captureCurrentPreviewPNG(expectedRunKey: expectedRunKey)
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    // Session & host guard: never stage a snapshot into a switched session or different host.
+                    self.swiftuiSnapInFlight = false
+                    // Session, host, and preview identity guard: never stage a snapshot into a switched session,
+                    // different host, or superseded/failed preview run.
                     guard self.state.activeSessionId == initiatingSessionId,
-                          self.client.originString == initiatingHostOrigin else {
+                          self.client.originString == initiatingHostOrigin,
+                          self.state.expectedSwiftUIRunKey == expectedRunKey,
+                          self.swiftuiBridge.buildPhase == .running else {
                         return
                     }
                     guard let png, !png.isEmpty else {
@@ -629,7 +646,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         }
                         self.state.composerStatusNote = "Snapped SwiftUI Preview"
                         self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
-                        self.controller.setFocus(.composer)
+                        // Preserve newer modal/palette/voice focus if the user opened one while capture ran.
+                        let modalOwnsFocus = self.state.newSessionSheet.isOpen
+                            || self.state.pairHostSheet.isOpen
+                            || self.renderer.commandPalette.isOpen
+                            || self.state.voiceModeActive
+                            || self.state.showOrbQuickMenu
+                        if !modalOwnsFocus {
+                            self.controller.setFocus(.composer)
+                        }
                     case .failure(let err):
                         self.state.composerStatusNote = err.localizedDescription
                         self.state.composerStatusExpiry = self.state.elapsedTime + 3.0

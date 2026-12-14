@@ -44,15 +44,19 @@ public enum SkyOverlayView {
     }
 
     /// Pure hover micro-whisper for the Sky Capsule Companion Orb derived strictly from trusted
-    /// host-owned runtime counts (never untrusted agent titles or arbitrary prompt text).
-    public static func orbHoverWhisper(state: WorkspaceState) -> (text: String, isNeedsYou: Bool) {
+    /// host-owned runtime counts (never untrusted agent titles or arbitrary prompt text) and the
+    /// actual click action available in the current layout mode.
+    public static func orbHoverWhisper(
+        state: WorkspaceState,
+        actionHint: String = "Quick actions"
+    ) -> (text: String, isNeedsYou: Bool) {
         let needsYouCount = state.flowNeedsYouCount
         if needsYouCount > 0 {
-            return ("\(needsYouCount) needs you · Quick actions", true)
+            return ("\(needsYouCount) needs you · \(actionHint)", true)
         }
         let openDecisionCount = state.effectiveFlowSnapshot?.openDecisionCount ?? 0
         if openDecisionCount > 0 {
-            return ("\(openDecisionCount) open \(openDecisionCount == 1 ? "decision" : "decisions") · Quick actions", false)
+            return ("\(openDecisionCount) open \(openDecisionCount == 1 ? "decision" : "decisions") · \(actionHint)", false)
         }
         let workingCount: Int = {
             if let snap = state.effectiveFlowSnapshot {
@@ -65,9 +69,9 @@ public enum SkyOverlayView {
             return sessionWorking
         }()
         if workingCount > 0 {
-            return ("\(workingCount) \(workingCount == 1 ? "agent" : "agents") working · Quick actions", false)
+            return ("\(workingCount) \(workingCount == 1 ? "agent" : "agents") working · \(actionHint)", false)
         }
-        return ("All clear · Quick actions", false)
+        return ("All clear · \(actionHint)", false)
     }
     /// Tail-fits `text` to `maxWidthPt` so the newest spoken words remain visible inside the composer capsule.
     private static func tailFitText(
@@ -278,7 +282,8 @@ public enum SkyOverlayView {
         ambientPillExpand: Float = 1.0,
         topInset: Float = 0.0,
         useNativeOverlayComposer: Bool,
-        imageCache: ChatImageTextureCache? = nil
+        imageCache: ChatImageTextureCache? = nil,
+        isCommandPaletteOpen: Bool = false
     ) -> ComposerRenderOutput {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -1103,8 +1108,14 @@ public enum SkyOverlayView {
                !state.showOrbQuickMenu,
                !state.voiceModeActive,
                !state.newSessionSheet.isOpen,
-               !state.pairHostSheet.isOpen {
-                let whisper = Self.orbHoverWhisper(state: state)
+               !state.pairHostSheet.isOpen,
+               !isCommandPaletteOpen {
+                let actionHint: String = {
+                    if ambientBlend > 0.5 { return "Open Space" }
+                    if expClamped > 0.5 { return "Toggle cards" }
+                    return "Quick actions"
+                }()
+                let whisper = Self.orbHoverWhisper(state: state, actionHint: actionHint)
                 let padX: Float = 10.0
                 let dotSize: Float = 5.5
                 let dotGap: Float = 6.0
@@ -1121,7 +1132,10 @@ public enum SkyOverlayView {
                 let pillW = min(maxPillW, textW + padX * 2 + dotReserve)
                 let pillH: Float = 24
                 let pillX = max(12, min(max(12, windowW - pillW - 12), Float(orbRect.midX) - pillW * 0.5))
-                let pillY = max(12, Float(orbRect.minY) - 32)
+                // Reserve vertical clearance above pending attachment chips when staged above the capsule.
+                let hasStagedChips = !state.pendingAttachments.isEmpty && (ambientBlend <= 0.5)
+                let anchorTopY = min(Float(orbRect.minY), Float(capsuleRect.minY))
+                let pillY = max(12, anchorTopY - (hasStagedChips ? 66.0 : 32.0))
                 let whisperAlpha = 0.96 * voiceHandoffAlpha
 
                 ctx.addShadowRect(

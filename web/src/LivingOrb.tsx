@@ -155,6 +155,8 @@ export interface LivingOrbProps {
   vesselFinish?: CompanionVesselFinish;
   expressivity?: CompanionExpressivity;
   idleStyle?: OrbIdleStyle;
+  /** True ONLY when the orb is in true resting idle (not an explicit SSE `calm` presence projection). */
+  restingIdle?: boolean;
 }
 
 function isLightTheme(): boolean {
@@ -192,14 +194,14 @@ function drawLivingOrbFrame(
   vesselFinish: CompanionVesselFinish,
   expressivity: CompanionExpressivity,
   idleStyle: OrbIdleStyle,
+  restingIdle: boolean,
 ): void {
   const cx = size * 0.5;
   const cy = size * 0.5;
   const r = size * 0.46;
   const vesselPal = VESSEL_PALETTES[vesselFinish] ?? VESSEL_PALETTES.obsidian;
   const tEff = t * expressivityRate(expressivity);
-  const isRestingIdle = proj === 'calm';
-  const effectiveProj: WebOrbProjection | 'horizon' = isRestingIdle
+  const effectiveProj: WebOrbProjection | 'horizon' = restingIdle
     ? idleStyle === 'eyes'
       ? 'eyes'
       : idleStyle === 'eclipse'
@@ -597,10 +599,10 @@ function drawLivingOrbFrame(
     const sunX = cx - r * 0.05;
     const sunY = cy - r * 0.03;
     const sunR = r * 0.455;
-    const moonX = isRestingIdle
+    const moonX = restingIdle
       ? cx + r * 0.05
       : cx + r * (0.045 + 0.035 * Math.sin(tEff * 0.6));
-    const moonY = isRestingIdle
+    const moonY = restingIdle
       ? cy + r * 0.025
       : cy + r * (0.02 + 0.022 * Math.cos(tEff * 0.5));
     const moonR = r * 0.425;
@@ -934,13 +936,15 @@ export function LivingOrb(props: LivingOrbProps) {
   createEffect(
     () => {
       const projection = props.projection;
-      // Subscribe to `resolvedIdleStyle()` ONLY while rendering `calm` (idle) and to `activeEyeColor()`
-      // ONLY while rendering eyes so customization changes never interrupt protected active animations.
-      const idleStyle: OrbIdleStyle = projection === 'calm' ? resolvedIdleStyle() : 'eyes';
+      const restingIdle = Boolean(props.restingIdle);
+      // Subscribe to `resolvedIdleStyle()` ONLY while truly resting idle so explicit SSE `calm`
+      // presence projections and active animations are never overridden.
+      const idleStyle: OrbIdleStyle = restingIdle ? resolvedIdleStyle() : 'eyes';
       const usesEyeColor =
-        projection === 'eyes' || (projection === 'calm' && idleStyle === 'eyes');
+        (!restingIdle && projection === 'eyes') || (restingIdle && idleStyle === 'eyes');
       return {
         projection,
+        restingIdle,
         emote: props.emote ?? 'curious',
         progress: props.progress,
         size: props.size ?? 22,
@@ -992,6 +996,7 @@ export function LivingOrb(props: LivingOrbProps) {
           cfg.vesselFinish,
           cfg.expressivity,
           cfg.idleStyle,
+          cfg.restingIdle,
         );
         ctx.restore();
       };

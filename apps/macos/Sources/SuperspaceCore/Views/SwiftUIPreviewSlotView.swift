@@ -170,7 +170,7 @@ public enum SwiftUIPreviewSlotView {
                     : .swiftuiApproveAndRun(artifactId: art.id, revision: art.revision, contentDigest: digest)
                 drawRightPill(runLabel, primary: !isApproved || !hasLiveTex, action: runAction)
                 drawRightPill(state.swiftuiShowSource ? "Preview" : "Code", active: state.swiftuiShowSource, action: .swiftuiToggleShowSource)
-                if isApproved && !state.swiftuiShowSource && hasLiveTex {
+                if isApproved && !state.swiftuiShowSource && phase == .running && hasLiveTex {
                     drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap SwiftUI preview to chat")
                 }
                 if let undo = state.undoableArtifactEdit, undo.artifactId == art.id {
@@ -184,7 +184,7 @@ public enum SwiftUIPreviewSlotView {
                 if let expKey = expectedKey {
                     drawRightPill(phase == .compiling ? "Building…" : "Rebuild", active: false, action: .swiftuiRetryBuild(runKey: expKey))
                 }
-                if hasLiveTex {
+                if phase == .running && hasLiveTex {
                     drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap SwiftUI preview to chat")
                 }
             } else {

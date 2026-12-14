@@ -676,7 +676,8 @@ public enum SceneBuilder {
                 ambientPillExpand: ambientPillExpand,
                 topInset: workspaceTopOffset,
                 useNativeOverlayComposer: useNativeOverlayComposer,
-                imageCache: imageCache
+                imageCache: imageCache,
+                isCommandPaletteOpen: commandPalette.isOpen
             )
         } else {
             composerOut = SkyOverlayView.ComposerRenderOutput(

@@ -1545,6 +1545,21 @@
   }
 }
 
+@media (pointer: coarse) {
+  .smodal-seg-btn,
+  .smodal-btn,
+  .smodal-preset-pill,
+  .smodal-eye-swatch,
+  .smodal-emote-chip {
+    min-height: 44px;
+  }
+
+  .smodal-switch-hit {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
 /* ---- Reduced Motion Parity ---- */
 
 @media (prefers-reduced-motion: reduce) {

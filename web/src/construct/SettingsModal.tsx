@@ -180,7 +180,7 @@ export function SettingsModal(props: SettingsModalProps) {
     const nodes = dialogRef.querySelectorAll<HTMLElement>(
       'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
     );
-    return Array.from(nodes).filter((el) => el.offsetParent !== null);
+    return Array.from(nodes).filter((el) => el.offsetParent !== null && el.tabIndex >= 0);
   };
 
   const handleRadioGroupKeyDown = <T extends string>(
@@ -534,6 +534,7 @@ export function SettingsModal(props: SettingsModalProps) {
         <div class="smodal-orb-well" aria-label="Live Companion Orb preview">
           <LivingOrb
             projection={previewOverrideEyes() ? 'eyes' : 'calm'}
+            restingIdle={!previewOverrideEyes()}
             emote={previewEmote()}
             size={72}
           />

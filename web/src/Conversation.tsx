@@ -405,16 +405,16 @@ export function Conversation(props: {
     const poke = pokeState();
     // Never override host waiting, active working, or explicit SSE presence; auto-scoped to active session
     if (poke && poke.sessionId === props.session.id && !isPokeBlocked() && base.projection === 'eyes') {
-      return { projection: poke.beat.projection, emote: poke.beat.emote };
+      return { projection: poke.beat.projection, emote: poke.beat.emote, progress: undefined, restingIdle: false };
     }
     const isRestingIdle =
       !isSessionWaiting() &&
       !isSessionWorking() &&
       !(activePresence && activePresence.expiresAt > now);
     if (isRestingIdle && base.projection === 'eyes') {
-      return { projection: 'calm' as const, emote: base.emote };
+      return { projection: 'calm' as const, emote: base.emote, progress: undefined, restingIdle: true };
     }
-    return base;
+    return { ...base, restingIdle: false };
   });
 
   return (
@@ -668,6 +668,7 @@ export function Conversation(props: {
                         projection={emptyHeroOrb().projection}
                         emote={emptyHeroOrb().emote}
                         progress={emptyHeroOrb().progress}
+                        restingIdle={emptyHeroOrb().restingIdle}
                         size={88}
                       />
                     </button>

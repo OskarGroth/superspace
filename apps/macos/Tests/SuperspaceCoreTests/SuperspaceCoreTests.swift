@@ -10609,7 +10609,8 @@ final class SuperspaceCoreTests: XCTestCase {
             return false
         }), "Snap button must not appear when no live SwiftUI texture is rendered")
 
-        // With live texture: quiet Snap button appears in Dark & Light
+        // With live texture and running phase: quiet Snap button appears in Dark & Light
+        swProvider.buildPhase = .running
         swProvider.latestTexture = mockTex
         for lightVal: Float in [0.0, 1.0] {
             ctx.reset()
@@ -10624,6 +10625,20 @@ final class SuperspaceCoreTests: XCTestCase {
                 return false
             }), "Live SwiftUI #Preview must render Snap button in header")
         }
+
+        // Failed rebuild with stale retained texture must suppress Snap button (diagnostics own viewport!)
+        swProvider.buildPhase = .error
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SwiftUIPreviewSlotView.render(
+            ctx: ctx, state: state, provider: swProvider,
+            rectPt: CGRect(x: 0, y: 0, width: 640, height: 760),
+            isFullscreenSlot: false, expClamped: 0, safeTopInset: 0, alpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .snapSwiftUIPreviewToChat = $0.action { return true }
+            return false
+        }), "Snap button must be suppressed when rebuild failed and diagnostics own the viewport")
 
         // Clicking .snapSwiftUIPreviewToChat invokes callback and NEVER auto-sends!
         var swiftuiSnapCount = 0
