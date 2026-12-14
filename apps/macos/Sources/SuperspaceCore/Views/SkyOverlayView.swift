@@ -494,6 +494,58 @@ public enum SkyOverlayView {
                     }
                 }
 
+                // 6B. Quiet borderless monochrome `Follow` Living Proof toggle beside `Flow` (elevated neutral fill when ON, never amber)
+                do {
+                    let followOn = state.followProofEnabled
+                    let followLabel = "Follow"
+                    let followRole: FontRole = followOn ? .medium : .regular
+                    let followTextW = Float(atlas.measureWidth(text: followLabel, role: followRole, sizePt: 12.0))
+                    let dotSpace: Float = followOn ? 9.5 : 0.0
+                    let pillPadX: Float = followOn ? 9.0 : 0.0
+                    let itemW = followTextW + dotSpace + pillPadX * 2.0
+                    if rx - 18 - itemW > notchMaxX {
+                        rx -= (18 + itemW)
+                        if followOn {
+                            let pillH: Float = 20.0
+                            let pillY = rowMidY - pillH * 0.5
+                            let pillFill = mixColor(
+                                SIMD4<Float>(1, 1, 1, 0.14),
+                                SIMD4<Float>(0.07, 0.07, 0.08, 0.10),
+                                light
+                            )
+                            ctx.addSolidRect(
+                                x: rx, y: pillY, w: itemW, h: pillH,
+                                radius: pillH * 0.5, fill: pillFill,
+                                border: .zero, borderWidth: 0,
+                                opacity: easeAlpha
+                            )
+                        }
+                        var labelX = rx + pillPadX
+                        if followOn {
+                            ctx.addSolidRect(
+                                x: labelX, y: rowMidY - 2.25, w: 4.5, h: 4.5,
+                                radius: 2.25, fill: activeTextCol,
+                                opacity: easeAlpha * 0.88
+                            )
+                            labelX += dotSpace
+                        }
+                        ctx.drawLine(
+                            followLabel,
+                            x: labelX, y: textY,
+                            role: followRole, sizePt: 12.0,
+                            color: followOn ? activeTextCol : quietTextCol,
+                            opacity: easeAlpha * (followOn ? 0.96 : 0.52)
+                        )
+                        if canHit {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(rx - 6), y: 0, width: CGFloat(itemW + 12), height: CGFloat(hitH)),
+                                action: .toggleFollowProof,
+                                accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof"
+                            ))
+                        }
+                    }
+                }
+
                 let leftMaxX = hasNotchBand ? notchMinX : (rx - 28)
 
                 // --- Left Cluster: Pure minimal context (no fake macOS app menu!) ---
@@ -1488,5 +1540,242 @@ public enum SkyOverlayView {
             clampedScrollY: computedClampedScrollY,
             layout: computedComposerLayout
         )
+    }
+
+    // MARK: - Living Companion Orb Quick-Actions Popover
+
+    /// Renders a compact Apple Liquid Glass (`mode == 1`, `borderWidth: 0` interior rows) quick-actions popover
+    /// anchored beside the Living Companion Orb, strictly clamped inside the window viewport (`inset 12pt`)
+    /// with a full-viewport click-absorbing backdrop so clicks never pass through to chat or artifacts underneath.
+    @discardableResult
+    public static func renderOrbQuickMenu(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        capsuleRect: CGRect,
+        windowW: Float,
+        windowH: Float,
+        workspaceAlpha: Float
+    ) -> CGRect {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let scale = ctx.scale
+        let light = ctx.light
+
+        let prevLayer = ctx.activeLayer
+        ctx.activeLayer = .skyTop
+        defer { ctx.activeLayer = prevLayer }
+
+        let inset: Float = 12.0
+        let popW: Float = min(232.0, max(172.0, windowW - inset * 2.0))
+        let rowH: Float = 32.0
+        let padY: Float = 6.0
+        let rowCount: Int = 5
+        let popH: Float = padY * 2.0 + Float(rowCount) * rowH
+
+        let orbCenter = state.lastSkyOrbCenterPt ?? CGPoint(x: capsuleRect.minX + 22, y: capsuleRect.midY)
+        let orbSize = max(20.0, state.lastSkyOrbSizePt)
+        let orbRadius = orbSize * 0.5
+
+        let desiredX: Float
+        let desiredY: Float
+        if orbSize > 48.0 {
+            // Hero Companion Orb: anchor cleanly beside right edge (flip left if overflowing)
+            let rightCandidate = Float(orbCenter.x) + orbRadius + 14.0
+            if rightCandidate + popW <= windowW - inset {
+                desiredX = rightCandidate
+            } else {
+                desiredX = Float(orbCenter.x) - orbRadius - 14.0 - popW
+            }
+            desiredY = Float(orbCenter.y) - popH * 0.5
+        } else {
+            // Sky Capsule Orb: anchor cleanly above the orb & capsule left edge
+            desiredX = Float(orbCenter.x) - 16.0
+            desiredY = Float(capsuleRect.minY) - popH - 10.0
+        }
+
+        let maxX = max(inset, windowW - popW - inset)
+        let maxY = max(inset, windowH - popH - inset)
+        let popX = max(inset, min(maxX, desiredX))
+        let popY = max(inset, min(maxY, desiredY))
+        let popRect = CGRect(x: CGFloat(popX), y: CGFloat(popY), width: CGFloat(popW), height: CGFloat(popH))
+        let popClip = SIMD4<Float>(popX * scale, popY * scale, popW * scale, popH * scale)
+
+        // 1. Click-absorbing full-viewport backdrop hit region (dismisses popover on click-outside; blocks pass-through!)
+        ctx.hitRegions.append(HitRegion(
+            rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
+            action: .dismissOrbQuickMenu,
+            accessibilityLabel: "Dismiss Companion quick actions"
+        ))
+
+        // 2. Apple Liquid Glass (`mode == 1`) popover shell with soft ambient lift shadow
+        ctx.addShadowRect(
+            x: popX, y: popY + 7, w: popW, h: popH,
+            radius: 14, spread: 24, opacity: mixFloat(0.32, 0.14, light) * workspaceAlpha
+        )
+        ctx.addSkyGlassRect(
+            x: popX, y: popY, w: popW, h: popH,
+            radius: 14,
+            fill: pal.glassFill,
+            border: pal.glassBorder,
+            borderWidth: 1.0,
+            opacity: 0.98 * workspaceAlpha,
+            glassStrength: 1.0
+        )
+
+        enum RowTrailing {
+            case none
+            case flowBadge(count: Int, needsYou: Bool)
+            case quietText(String)
+            case toggleBadge(on: Bool)
+            case swatch(SIMD4<Float>)
+        }
+
+        let flowNeedsYou = state.flowNeedsYouCount
+        let flowTrailing: RowTrailing = {
+            if flowNeedsYou > 0 {
+                return .flowBadge(count: flowNeedsYou, needsYou: true)
+            }
+            if let snap = state.effectiveFlowSnapshot, !snap.decisions.isEmpty {
+                return .flowBadge(count: snap.decisions.count, needsYou: false)
+            }
+            return .none
+        }()
+
+        let rows: [(label: String, trailing: RowTrailing, action: HitAction, axLabel: String)] = [
+            ("Flow", flowTrailing, .toggleSlot(.flow), "Open Flow"),
+            ("Voice", .quietText(state.voiceReplyPersona.displayName), .enterVoiceMode, "Start Voice Mode"),
+            ("Follow", .toggleBadge(on: state.followProofEnabled), .toggleFollowProof, state.followProofEnabled ? "Follow On" : "Follow Off"),
+            ("Vessel · \(state.companionVesselFinish.label)", .swatch(state.companionVesselFinish.swatchColor), .cycleOrbVesselFinish, "Cycle Orb Vessel Finish"),
+            ("Companion settings", .none, .openCompanionSettings, "Open Companion Settings")
+        ]
+
+        let hoverFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.095),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.075),
+            light
+        )
+        let onPillFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.145),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.11),
+            light
+        )
+
+        for (idx, row) in rows.enumerated() {
+            let ry = popY + padY + Float(idx) * rowH
+            let rowRect = CGRect(
+                x: CGFloat(popX + 6),
+                y: CGFloat(ry),
+                width: CGFloat(max(40, popW - 12)),
+                height: CGFloat(rowH)
+            )
+            let isHovered = state.hoverPointPt.map { rowRect.contains($0) } ?? false
+            if isHovered {
+                ctx.addSolidRect(
+                    x: Float(rowRect.minX), y: Float(rowRect.minY) + 1,
+                    w: Float(rowRect.width), h: rowH - 2,
+                    radius: 8, fill: hoverFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: workspaceAlpha, clipPx: popClip
+                )
+            }
+
+            // Right-aligned quiet indicator
+            var rightReserve: Float = 14
+            switch row.trailing {
+            case .none:
+                break
+            case .flowBadge(let count, let needsYou):
+                let countStr = "\(count)"
+                let countW = Float(atlas.measureWidth(text: countStr, role: .medium, sizePt: 11.2))
+                let countX = popX + popW - 14 - countW
+                ctx.drawLine(
+                    countStr,
+                    x: countX, y: ry + 9.0,
+                    role: .medium, sizePt: 11.2,
+                    color: pal.skyTextMuted, opacity: 0.88 * workspaceAlpha, clipPx: popClip
+                )
+                rightReserve += countW + 8
+                if needsYou {
+                    let dotSz: Float = 5.5
+                    ctx.addSolidRect(
+                        x: countX - dotSz - 6.0, y: ry + (rowH - dotSz) * 0.5,
+                        w: dotSz, h: dotSz, radius: dotSz * 0.5,
+                        fill: pal.warnAmber, opacity: 0.94 * workspaceAlpha, clipPx: popClip
+                    )
+                    rightReserve += dotSz + 8
+                }
+            case .quietText(let text):
+                let tw = Float(atlas.measureWidth(text: text, role: .regular, sizePt: 11.2))
+                ctx.drawLine(
+                    text,
+                    x: popX + popW - 14 - tw, y: ry + 9.0,
+                    role: .regular, sizePt: 11.2,
+                    color: pal.skyTextMuted, opacity: 0.78 * workspaceAlpha, clipPx: popClip
+                )
+                rightReserve += tw + 8
+            case .toggleBadge(let isOn):
+                let badgeStr = isOn ? "On" : "Off"
+                let role: FontRole = isOn ? .medium : .regular
+                let bw = Float(atlas.measureWidth(text: badgeStr, role: role, sizePt: 11.0))
+                if isOn {
+                    let pillW = bw + 12
+                    let pillH: Float = 18
+                    let px = popX + popW - 12 - pillW
+                    let py = ry + (rowH - pillH) * 0.5
+                    ctx.addSolidRect(
+                        x: px, y: py, w: pillW, h: pillH,
+                        radius: 9, fill: onPillFill,
+                        border: .zero, borderWidth: 0,
+                        opacity: workspaceAlpha, clipPx: popClip
+                    )
+                    ctx.drawLine(
+                        badgeStr,
+                        x: px + 6, y: py + 2.5,
+                        role: role, sizePt: 11.0,
+                        color: pal.skyTextPrimary, opacity: 0.95 * workspaceAlpha, clipPx: popClip
+                    )
+                    rightReserve += pillW + 8
+                } else {
+                    ctx.drawLine(
+                        badgeStr,
+                        x: popX + popW - 14 - bw, y: ry + 9.0,
+                        role: role, sizePt: 11.0,
+                        color: pal.skyTextMuted, opacity: 0.72 * workspaceAlpha, clipPx: popClip
+                    )
+                    rightReserve += bw + 8
+                }
+            case .swatch(let col):
+                let sz: Float = 8.0
+                ctx.addSolidRect(
+                    x: popX + popW - 14 - sz, y: ry + (rowH - sz) * 0.5,
+                    w: sz, h: sz, radius: sz * 0.5,
+                    fill: col, border: .zero, borderWidth: 0,
+                    opacity: 0.94 * workspaceAlpha, clipPx: popClip
+                )
+                rightReserve += sz + 10
+            }
+
+            let labelMaxW = CGFloat(max(40, popW - 22 - rightReserve))
+            let fittedLabel = atlas.truncateSingleLine(
+                text: row.label,
+                role: .medium,
+                sizePt: 12.5,
+                maxWidthPt: labelMaxW
+            )
+            ctx.drawLine(
+                fittedLabel,
+                x: popX + 14, y: ry + 8.5,
+                role: .medium, sizePt: 12.5,
+                color: pal.skyTextPrimary, opacity: 0.96 * workspaceAlpha, clipPx: popClip
+            )
+
+            ctx.hitRegions.append(HitRegion(
+                rectPt: rowRect,
+                action: row.action,
+                accessibilityLabel: row.axLabel
+            ))
+        }
+
+        return popRect
     }
 }

@@ -194,6 +194,9 @@ public final class WorkspaceController {
         if target != .findBar && selection.searchOpen {
             clearFindBarState()
         }
+        if state.showOrbQuickMenu {
+            state.showOrbQuickMenu = false
+        }
 
         // Update focus target BEFORE calling `blurComposer()` so any AppKit `resignFirstResponder`
         // callback sees the new target and never overwrites it with `.none`.
@@ -365,6 +368,8 @@ public final class WorkspaceController {
     }
 
     private func openSettingsSlot() {
+        pauseFollowIfUserNavigated(reason: "settings")
+        state.showOrbQuickMenu = false
         state.settingsOpen = false
         setFocus(.settings)
         let hadWeb = state.hasWebSlotOpen
@@ -421,6 +426,7 @@ public final class WorkspaceController {
     }
 
     private func closeSettingsSlot() {
+        pauseFollowIfUserNavigated(reason: "closeSettings")
         state.settingsOpen = false
         state.settingsSearchFocused = false
         state.settingsSearchQuery = ""
@@ -469,6 +475,10 @@ public final class WorkspaceController {
     public func handle(action: HitAction) {
         switch action {
         case .selectSession(let sid):
+            if sid != state.activeSessionId {
+                pauseFollowIfUserNavigated(reason: "selectSession")
+            }
+            state.showOrbQuickMenu = false
             setFocus(.none)
             selection.clearSelection()
             chatVirtualizer?.resetForSessionChange(sessionId: sid)
@@ -494,6 +504,10 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .selectArtifact(let aid):
+            if aid != state.selectedArtifactId {
+                pauseFollowIfUserNavigated(reason: "selectArtifact")
+            }
+            state.showOrbQuickMenu = false
             setFocus(.none)
             state.selectArtifact(aid)
             hostDelegate?.syncOSRLifecycle()
@@ -516,6 +530,8 @@ public final class WorkspaceController {
             setFocus(.composer)
 
         case .selectScene(let mode):
+            pauseFollowIfUserNavigated(reason: "selectScene")
+            state.showOrbQuickMenu = false
             setFocus(.none)
             state.selectScene(mode)
             hostDelegate?.syncOSRLifecycle()
@@ -543,6 +559,8 @@ public final class WorkspaceController {
             hostDelegate?.submitComposer()
 
         case .toggleSlot(let kind):
+            pauseFollowIfUserNavigated(reason: "toggleSlot:\(kind.rawValue)")
+            state.showOrbQuickMenu = false
             if state.focusTarget == .composer {
                 setFocus(.none)
             }
@@ -895,6 +913,7 @@ public final class WorkspaceController {
             hostDelegate?.toggleVoiceRecording()
 
         case .enterVoiceMode:
+            state.showOrbQuickMenu = false
             state.voiceModeActive = true
             state.voiceModeMuted = false
             state.voiceModePeekVisible = false
@@ -1007,6 +1026,7 @@ public final class WorkspaceController {
             hostDelegate?.syncPresentationMode(summoning: summoning)
 
         case .toggleSpaceSummon:
+            state.showOrbQuickMenu = false
             let willSummon = (state.presentationMode == .window) || !state.isSummonedTarget
             let prevMode = state.presentationMode
             state.toggleSpaceSummon()
@@ -1155,6 +1175,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .closeOrchestrationSlot:
+            pauseFollowIfUserNavigated(reason: "closeOrchestration")
             state.companionSlots.removeAll { $0 == .orchestration }
             state.orchestrationReplayPlaying = false
             if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
@@ -1380,6 +1401,7 @@ public final class WorkspaceController {
                   let match = state.swiftpmExecutableTargets.first(where: { $0.packageDir == packageDir && $0.name == targetName }) else {
                 state.macAppBuildPhase = .error
                 state.macAppStatusNote = isLocalHost ? "Target not found in active local workspace" : "Mac App runner is local-host only"
+                state.triggerErrorWince()
                 state.markDirty()
                 return
             }
@@ -1442,6 +1464,7 @@ public final class WorkspaceController {
             }
 
         case .peekFlowProof(let proof):
+            pauseFollowIfUserNavigated(reason: "peekFlowProof")
             peekFlowProof(proof)
 
         case .selectDecisionOption(let artifactId, let optionId):
@@ -1476,6 +1499,7 @@ public final class WorkspaceController {
             }
 
         case .peekComparisonArtifact(let artifactId):
+            pauseFollowIfUserNavigated(reason: "peekComparisonArtifact")
             let kind = state.resolvedSpaceArtifact(id: artifactId)?.kind
             let proof = FlowProofRefModel(
                 kind: .artifact,
@@ -1489,7 +1513,29 @@ public final class WorkspaceController {
         case .acceptPendingPeekOffer:
             guard let offer = state.pendingPeekOffer else { return }
             state.pendingPeekOffer = nil
-            if state.companionSlots.contains(.flow) {
+            let normalizedOfferKind = offer.kind.lowercased()
+            if normalizedOfferKind == "diffs" {
+                openProofSlotBesideFlow(.diffs)
+                if let sid = activeSessionId {
+                    client?.fetchChanges(sessionId: sid)
+                }
+                state.markDirty()
+            } else if normalizedOfferKind == "simulator" {
+                state.swiftuiPreviewMode = .simulator
+                openProofSlotBesideFlow(.swiftui)
+                hostDelegate?.refreshLocalSwiftUISimulators()
+                state.markDirty()
+            } else if normalizedOfferKind == "macapp" {
+                state.swiftuiPreviewMode = .macApp
+                openProofSlotBesideFlow(.swiftui)
+                state.markDirty()
+            } else if normalizedOfferKind == "swiftui" && offer.artifactId.isEmpty {
+                if state.swiftuiPreviewMode == .macApp || state.swiftuiPreviewMode == .simulator {
+                    state.swiftuiPreviewMode = .projectPreview
+                }
+                openProofSlotBesideFlow(.swiftui)
+                state.markDirty()
+            } else if state.companionSlots.contains(.flow) {
                 let proof = FlowProofRefModel(
                     kind: offer.kind == "swiftui" ? .swiftui : .artifact,
                     label: offer.title,
@@ -1515,11 +1561,48 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .closeFlowSlot:
+            pauseFollowIfUserNavigated(reason: "closeFlow")
             closeFlowSlot()
 
         case .toggleFlowShowSnoozed:
             state.flowShowSnoozed.toggle()
             state.markDirty()
+
+        case .toggleFollowProof:
+            state.followProofEnabled.toggle()
+            state.lastFollowedProofKey = nil
+            state.composerStatusNote = state.followProofEnabled ? "Follow on" : "Follow off"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.markDirty()
+
+        case .toggleOrbQuickMenu:
+            if !state.voiceModeActive
+                && !state.newSessionSheet.isOpen
+                && !state.pairHostSheet.isOpen
+                && !commandPalette.isOpen {
+                state.showOrbQuickMenu.toggle()
+                state.markDirty()
+            }
+
+        case .dismissOrbQuickMenu:
+            if state.showOrbQuickMenu {
+                state.showOrbQuickMenu = false
+                state.markDirty()
+            }
+
+        case .cycleOrbVesselFinish:
+            let all = LivingOrbVesselFinish.allCases
+            let idx = all.firstIndex(of: state.companionVesselFinish) ?? 0
+            let next = all[(idx + 1) % all.count]
+            state.setCompanionVesselFinish(next)
+            state.currentPreferences.save(to: preferencesURL)
+            state.composerStatusNote = "Vessel · \(next.label)"
+            state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+
+        case .openCompanionSettings:
+            state.showOrbQuickMenu = false
+            executePaletteCommand(.openSettingsCategory(.companion))
 
         case .artifactArea:
             break
@@ -2040,10 +2123,221 @@ public final class WorkspaceController {
     }
 
     /// Dispatches a companion orb tap with an optional pointer-originated normalized offset (`[-1, 1]`, `+Y` up).
-    /// Accessibility / keyboard activation passes `nil` so it never inherits an unrelated pointer position.
+    /// Preserves tactile 3D poke physics + haptic, and toggles the compact Companion Orb quick-actions popover
+    /// when invoked in the main workspace (never in Voice Mode, collapsed Ambient Sky, or behind modal sheets).
     public func handleTapCompanionOrb(atNormalizedOffset offset: CGPoint? = nil) {
         _ = state.pokeCompanionOrb(atNormalizedOffset: offset)
         hostDelegate?.performCompanionHaptic()
+        let inCollapsedAmbient = (state.presentationMode == .osPlane && !state.isSummonedTarget)
+        if !state.voiceModeActive
+            && !inCollapsedAmbient
+            && !state.newSessionSheet.isOpen
+            && !state.pairHostSheet.isOpen
+            && !commandPalette.isOpen {
+            state.showOrbQuickMenu.toggle()
+        }
+        state.markDirty()
+    }
+
+    // MARK: - Opt-In "Follow Living Proof" Adaptive Choreography & Focus-Ownership Auto-Detach
+
+    /// Immediately pauses opt-in Follow mode whenever the user manually navigates, switches sessions/artifacts,
+    /// opens Settings/Flow/Constellation/Diffs/Terminal, or dismisses a companion slot. Superspace never fights the user.
+    public func pauseFollowIfUserNavigated(reason: String? = nil) {
+        guard state.followProofEnabled else { return }
+        _ = reason
+        state.followProofEnabled = false
+        state.composerStatusNote = "Follow paused"
+        state.composerStatusExpiry = state.elapsedTime + 2.2
+        state.markDirty()
+    }
+
+    /// Surfaces a companion proof slot for Follow Living Proof without triggering manual-navigation auto-detach,
+    /// preserving `.flow` beside the proof if `.flow` is open and tearing down stale capture cleanly.
+    private func surfaceFollowProofSlot(_ targetSlot: CompanionSlotKind) {
+        let hadWeb = state.hasWebSlotOpen
+        let hadAppWindow = state.companionSlots.contains(.appWindow)
+        if state.companionSlots.contains(.flow) {
+            if targetSlot != .flow {
+                state.companionSlots = [.flow, targetSlot]
+                state.activeFullscreenSlotIndex = 1
+            }
+        } else if !state.companionSlots.contains(targetSlot) {
+            if state.companionSlots.count < 2 {
+                state.companionSlots.append(targetSlot)
+                state.activeFullscreenSlotIndex = state.companionSlots.count - 1
+            } else {
+                state.companionSlots[1] = targetSlot
+                state.activeFullscreenSlotIndex = 1
+            }
+        } else if let idx = state.companionSlots.firstIndex(of: targetSlot) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        if hadAppWindow && !state.companionSlots.contains(.appWindow) {
+            state.selectedAppWindowID = nil
+            state.capturedAppWindow = nil
+            state.onStopAppWindowCapture?()
+        }
+        if targetSlot == .web {
+            state.sceneMode = .webOSR
+        } else if targetSlot == .surface {
+            state.sceneMode = .nativeSurface
+        }
+        if hadWeb != state.hasWebSlotOpen || targetSlot == .web {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+    }
+
+    /// Handles a newly arrived living proof signal (`.swiftuiPreview`, `.macApp`, `.simulator`, `.artifact`, `.diffs`).
+    /// - Deduplicates identical consecutive proof signals by stable key.
+    /// - When `followProofEnabled == false`: NEVER steals focus or mutates occupied slots; populates `pendingPeekOffer`
+    ///   (without downgrading an already-shown higher-priority offer).
+    /// - When `followProofEnabled == true`: respects blocking runtime approvals and open modal sheets/Voice Mode,
+    ///   otherwise smoothly surfaces the matching companion proof slot, whispers `"Following · <label>"`, and glances the orb.
+    /// Returns `true` if Follow actively surfaced the proof slot, `false` otherwise.
+    @discardableResult
+    public func onProofSignalArrived(
+        kind: ProofSignalKind,
+        label: String,
+        artifactId: String? = nil,
+        sessionId: String? = nil
+    ) -> Bool {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayLabel = trimmedLabel.isEmpty ? kind.rawValue : trimmedLabel
+        let effectiveSession = sessionId ?? state.activeSessionId ?? ""
+        let stableKey = "\(kind.rawValue)|\(effectiveSession)|\(artifactId ?? "")|\(displayLabel)"
+
+        // Deduplicate identical repeated updates so we never churn slots or whispers.
+        if state.lastFollowedProofKey == stableKey {
+            return false
+        }
+
+        // Resolve canonical offer kind string for artifact signals so Peek opens the right slot kind.
+        let resolvedArtifactKind: String? = {
+            guard let aid = artifactId, !aid.isEmpty else { return nil }
+            return state.resolvedSpaceArtifact(id: aid)?.kind
+        }()
+
+        // Follow OFF: strictly non-destructive — NEVER steal focus or mutate companionSlots!
+        if !state.followProofEnabled {
+            if let existing = state.pendingPeekOffer {
+                let existingPriority = ProofSignalKind.fromPendingOfferKind(existing.kind).priorityRank
+                if existingPriority > kind.priorityRank {
+                    return false
+                }
+            }
+            let offerKind: String = (kind == .artifact)
+                ? (resolvedArtifactKind ?? kind.pendingOfferKind)
+                : kind.pendingOfferKind
+            state.pendingPeekOffer = (artifactId: artifactId ?? "", title: displayLabel, kind: offerKind)
+            state.lastFollowedProofKey = stableKey
+            state.markDirty()
+            return false
+        }
+
+        // Follow ON safety guard: NEVER hijack focus from a blocking runtime approval or open modal/sheet/Voice Mode!
+        let hasBlockingRuntimeApproval = !state.pendingRequests.isEmpty || state.livePendingCount > 0
+        let hasOpenModalOrSheet = commandPalette.isOpen
+            || state.settingsOpen
+            || state.companionSlots.contains(.settings)
+            || state.newSessionSheet.isOpen
+            || state.pairHostSheet.isOpen
+            || state.voiceModeActive
+            || state.showOrbQuickMenu
+        if hasBlockingRuntimeApproval || hasOpenModalOrSheet {
+            return false
+        }
+
+        state.lastFollowedProofKey = stableKey
+        if state.pendingPeekOffer != nil {
+            state.pendingPeekOffer = nil
+        }
+
+        switch kind {
+        case .swiftuiPreview:
+            if let aid = artifactId, !aid.isEmpty {
+                state.selectedSwiftUIArtifactId = aid
+                state.swiftuiPreviewMode = .artifact
+            } else if state.swiftuiPreviewMode == .macApp || state.swiftuiPreviewMode == .simulator {
+                state.swiftuiPreviewMode = .projectPreview
+            }
+            surfaceFollowProofSlot(.swiftui)
+
+        case .macApp:
+            state.swiftuiPreviewMode = .macApp
+            surfaceFollowProofSlot(.swiftui)
+
+        case .simulator:
+            state.swiftuiPreviewMode = .simulator
+            surfaceFollowProofSlot(.swiftui)
+
+        case .artifact:
+            if let aid = artifactId, !aid.isEmpty {
+                state.selectedArtifactId = aid
+                state.artifactScrollSpring.snap(to: 0)
+                state.artifactScrollY = 0
+                if resolvedArtifactKind == "visual" || resolvedArtifactKind == "preview" {
+                    surfaceFollowProofSlot(.web)
+                } else if resolvedArtifactKind == "swiftui" {
+                    state.selectedSwiftUIArtifactId = aid
+                    state.swiftuiPreviewMode = .artifact
+                    surfaceFollowProofSlot(.swiftui)
+                } else {
+                    surfaceFollowProofSlot(.surface)
+                }
+            } else {
+                surfaceFollowProofSlot(.surface)
+            }
+
+        case .diffs:
+            surfaceFollowProofSlot(.diffs)
+        }
+
+        state.composerStatusNote = "Following · \(displayLabel)"
+        state.composerStatusExpiry = state.elapsedTime + 2.6
+        state.triggerProofReadyGlance()
+        state.markDirty()
+        return true
+    }
+
+    /// Updates `swiftuiBuildPhase` and triggers a finite empathetic orb wince on transition into `.error`,
+    /// or a Follow Living Proof arrival signal on transition into `.ready`.
+    public func notifySwiftUIBuildPhaseChanged(_ nextPhase: SwiftUIBuildPhase) {
+        let prevPhase = state.swiftuiBuildPhase
+        state.swiftuiBuildPhase = nextPhase
+        if nextPhase == .error && prevPhase != .error {
+            state.triggerErrorWince()
+        } else if nextPhase == .running && prevPhase != .running
+            && (state.followProofEnabled || !state.companionSlots.contains(.swiftui)) {
+            if state.swiftuiPreviewMode == .simulator {
+                onProofSignalArrived(kind: .simulator, label: "iOS Simulator", sessionId: state.activeSessionId)
+            } else {
+                let title = state.activeSwiftUIArtifact?.title ?? "SwiftUI Preview"
+                onProofSignalArrived(
+                    kind: .swiftuiPreview,
+                    label: title,
+                    artifactId: state.activeSwiftUIArtifact?.id,
+                    sessionId: state.activeSessionId
+                )
+            }
+        }
+        state.markDirty()
+    }
+
+    /// Updates `macAppBuildPhase` and triggers a finite empathetic orb wince on transition into `.error`,
+    /// or a Follow Living Proof arrival signal on transition into `.ready`.
+    public func notifyMacAppBuildPhaseChanged(_ nextPhase: SwiftUIBuildPhase) {
+        let prevPhase = state.macAppBuildPhase
+        state.macAppBuildPhase = nextPhase
+        if nextPhase == .error && prevPhase != .error {
+            state.triggerErrorWince()
+        } else if nextPhase == .running && prevPhase != .running
+            && (state.followProofEnabled || !state.companionSlots.contains(.swiftui)) {
+            let title = state.selectedMacAppTarget?.name ?? "Mac App"
+            onProofSignalArrived(kind: .macApp, label: title, sessionId: state.activeSessionId)
+        }
         state.markDirty()
     }
 
@@ -2218,6 +2512,9 @@ public final class WorkspaceController {
         if state.selectedFlowItemId == itemId || state.selectedFlowItemId == nil {
             state.selectedFlowItemId = nextDecisions.first?.id
         }
+        if !snap.decisions.isEmpty && nextDecisions.isEmpty {
+            state.triggerDecisionZeroPulse()
+        }
     }
 
     private func optimisticallyUnsnoozeFlowItem(itemId: String) {
@@ -2322,6 +2619,9 @@ public final class WorkspaceController {
             state.flowSnapshot = updated
             if state.selectedFlowItemId == itemId {
                 state.selectedFlowItemId = nextDecisions.first?.id
+            }
+            if !snap.decisions.isEmpty && nextDecisions.isEmpty {
+                state.triggerDecisionZeroPulse()
             }
         }
     }

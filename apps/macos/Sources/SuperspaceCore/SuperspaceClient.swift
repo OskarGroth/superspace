@@ -325,6 +325,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Optional hook called on the main queue whenever sessions or pending approvals update.
     public var onAttentionChanged: (() -> Void)?
     public var onSpaceArtifactsUpdated: ((String?) -> Void)?
+    public var onSessionChangesUpdated: ((String, SessionChangesModel) -> Void)?
 
     /// Optional hook called on the main queue when `/api/sessions` SSE connects or reconnects.
     public var onSessionsConnected: (() -> Void)?
@@ -2146,6 +2147,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                     s.diffScrollY = offsetY
                 }
                 s.markDirty()
+                if let latestChanges = s.sessionChanges {
+                    self?.onSessionChangesUpdated?(sessionId, latestChanges)
+                }
             }
         } catch {
             // Host offline or session folder has no git repo

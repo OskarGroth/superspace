@@ -355,6 +355,47 @@ public enum FlowDisplayMode: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+/// Proof arrival kinds for opt-in "Follow Living Proof" adaptive choreography,
+/// ordered by deterministic visual priority (`swiftuiPreview`/`macApp` > `simulator` > `artifact` > `diffs`).
+public enum ProofSignalKind: String, CaseIterable, Equatable, Sendable {
+    case swiftuiPreview
+    case macApp
+    case simulator
+    case artifact
+    case diffs
+
+    /// Deterministic priority rank (`swiftuiPreview`/`macApp`: 4 > `simulator`: 3 > `artifact`: 2 > `diffs`: 1).
+    public var priorityRank: Int {
+        switch self {
+        case .swiftuiPreview, .macApp: return 4
+        case .simulator: return 3
+        case .artifact: return 2
+        case .diffs: return 1
+        }
+    }
+
+    /// Canonical `pendingPeekOffer.kind` tag when Follow mode is OFF.
+    public var pendingOfferKind: String {
+        switch self {
+        case .swiftuiPreview: return "swiftui"
+        case .macApp: return "macApp"
+        case .simulator: return "simulator"
+        case .artifact: return "surface"
+        case .diffs: return "diffs"
+        }
+    }
+
+    public static func fromPendingOfferKind(_ raw: String) -> ProofSignalKind {
+        switch raw.lowercased() {
+        case "swiftui": return .swiftuiPreview
+        case "macapp": return .macApp
+        case "simulator": return .simulator
+        case "diffs", "diff": return .diffs
+        default: return .artifact
+        }
+    }
+}
+
 // MARK: - Pending Approval / Question / Plan Models (Matches shared/types.ts PendingRequest)
 
 public struct PendingQuestionOption: Equatable, Sendable {
@@ -1146,6 +1187,13 @@ public enum HitAction {
     case dismissPendingPeekOffer
     case closeFlowSlot
     case toggleFlowShowSnoozed
+
+    // Follow Living Proof & Living Companion Orb Quick-Actions Popover
+    case toggleFollowProof
+    case toggleOrbQuickMenu
+    case dismissOrbQuickMenu
+    case cycleOrbVesselFinish
+    case openCompanionSettings
 }
 
 // MARK: - Multi-Agent Constellation Models
@@ -1383,6 +1431,7 @@ public struct RenderScene {
     public let modalPromptRectPt: CGRect?
     public let commandPaletteRectPt: CGRect
     public let settingsSheetRectPt: CGRect
+    public let orbQuickMenuRectPt: CGRect?
     public let webSlotRectPt: CGRect?
     public let terminalSlotRectPt: CGRect?
     public let diffsSlotRectPt: CGRect?
@@ -1444,6 +1493,7 @@ public struct RenderScene {
         modalPromptRectPt: CGRect?,
         commandPaletteRectPt: CGRect = .zero,
         settingsSheetRectPt: CGRect = .zero,
+        orbQuickMenuRectPt: CGRect? = nil,
         webSlotRectPt: CGRect?,
         terminalSlotRectPt: CGRect?,
         diffsSlotRectPt: CGRect?,
@@ -1504,6 +1554,7 @@ public struct RenderScene {
         self.modalPromptRectPt = modalPromptRectPt
         self.commandPaletteRectPt = commandPaletteRectPt
         self.settingsSheetRectPt = settingsSheetRectPt
+        self.orbQuickMenuRectPt = orbQuickMenuRectPt
         self.webSlotRectPt = webSlotRectPt
         self.terminalSlotRectPt = terminalSlotRectPt
         self.diffsSlotRectPt = diffsSlotRectPt
@@ -1793,6 +1844,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var selectedDecisionOptions: [String: String] = [:] // artifactId -> optionId
     public var withdrawnBannerItem: (id: String, title: String, shownAt: Double)? = nil
     public var pendingPeekOffer: (artifactId: String, title: String, kind: String)? = nil
+    /// Strictly opt-in "Follow Living Proof" adaptive choreography toggle (OFF by default).
+    public var followProofEnabled: Bool = false
+    /// Deduplication key for the most recently handled proof arrival signal.
+    public var lastFollowedProofKey: String? = nil
+    /// Compact Apple Liquid Glass quick-actions popover anchored beside the Companion Orb.
+    public var showOrbQuickMenu: Bool = false
     public var flowShowSnoozed: Bool = false
     public var flowScrollY: Double = 0
     public var flowMaxScrollY: Double = 0
@@ -2194,7 +2251,11 @@ public final class WorkspaceState: @unchecked Sendable {
     /// User-chosen Living Glass Orb optical vessel material finish (persisted in `AppPreferences`, mirrored to `skyOrbAnimator.vesselFinish`).
     public private(set) var companionVesselFinish: LivingOrbVesselFinish = .obsidian
     /// Controls how lively or restrained autonomous companion emotes and hover micro-pokes are.
-    public var companionExpressivity: LivingOrbExpressivity = .balanced
+    public var companionExpressivity: LivingOrbExpressivity = .balanced {
+        didSet {
+            skyOrbAnimator.expressivity = companionExpressivity
+        }
+    }
     /// Controls the calm resting projection displayed when agents are idle.
     public var companionIdleStyle: LivingOrbIdleStyle = .eyes
 
@@ -2946,6 +3007,22 @@ public final class WorkspaceState: @unchecked Sendable {
         if companionExpressivity != .quiet && skyOrbAnimator.projB == .eyes && !skyOrbAnimator.hasActiveChoreography {
             skyOrbAnimator.applyCuriousHeadCock(direction: 0.7)
         }
+    }
+
+    /// Warm serene breathe envelope (`<= 1.2s`) when Flow transitions into Decision Zero ("All clear").
+    public func triggerDecisionZeroPulse() {
+        guard !isCompanionOrbProtected else { return }
+        skyOrbAnimator.expressivity = companionExpressivity
+        skyOrbAnimator.triggerDecisionZeroPulse(expressivity: companionExpressivity)
+        markDirty()
+    }
+
+    /// Gentle empathetic micro-dip envelope (`<= 1.2s`) when a command or build enters an error state.
+    public func triggerErrorWince() {
+        guard !isCompanionOrbProtected else { return }
+        skyOrbAnimator.expressivity = companionExpressivity
+        skyOrbAnimator.triggerErrorWince(expressivity: companionExpressivity)
+        markDirty()
     }
 
     /// Converts a pointer-originated window coordinate (flipped AppKit Y) into a normalized
@@ -4668,6 +4745,11 @@ public final class WorkspaceState: @unchecked Sendable {
 
         // Prune acted IDs that have settled out of the active decisions list.
         recentlyActedFlowItemIds = recentlyActedFlowItemIds.filter { nextDecisionIds.contains($0) }
+
+        // Warm serene Decision Zero pulse when Flow transitions cleanly from pending decisions to All clear
+        if let prev = prevSnap, !prev.decisions.isEmpty, next.decisions.isEmpty {
+            triggerDecisionZeroPulse()
+        }
         markDirty()
     }
 }

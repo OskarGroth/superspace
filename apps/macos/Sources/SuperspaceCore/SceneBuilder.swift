@@ -821,6 +821,26 @@ public enum SceneBuilder {
             ctx.activeLayer = prevLayer
         }
 
+        // 5G4. Compact Apple Liquid Glass Living Companion Orb Quick-Actions Popover
+        // Anchored beside the orb, strictly clamped inside window viewport (`inset 12pt`), with a click-absorbing backdrop.
+        var orbQuickMenuRectPt: CGRect? = nil
+        if state.showOrbQuickMenu,
+           !state.voiceModeActive,
+           voiceT < 0.05,
+           !state.newSessionSheet.isOpen,
+           !state.pairHostSheet.isOpen,
+           !commandPalette.isOpen,
+           workspaceAlpha > 0.25 {
+            orbQuickMenuRectPt = SkyOverlayView.renderOrbQuickMenu(
+                ctx: ctx,
+                state: state,
+                capsuleRect: capsuleRect,
+                windowW: W,
+                windowH: H,
+                workspaceAlpha: workspaceAlpha
+            )
+        }
+
         // 5H. Liquid Glass `⌘K` Command Palette or Modal Sheets (`⌘N` / `⌘P`)
         var modalPromptRectPt: CGRect? = nil
         var commandPaletteRectPt: CGRect = .zero
@@ -909,6 +929,7 @@ public enum SceneBuilder {
             modalPromptRectPt: modalPromptRectPt,
             commandPaletteRectPt: commandPaletteRectPt,
             settingsSheetRectPt: settingsSheetRectPt,
+            orbQuickMenuRectPt: orbQuickMenuRectPt,
             webSlotRectPt: webSlotRectPt,
             terminalSlotRectPt: terminalSlotRectPt,
             diffsSlotRectPt: diffsSlotRectPt,
