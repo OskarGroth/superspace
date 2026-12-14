@@ -1,7 +1,7 @@
 {
   "name": "superspace",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "The space for superintelligence — an open-source, local-first post-AI agentic workspace.",
   "license": "MIT",
   "homepage": "https://superspace.sh",

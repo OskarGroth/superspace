@@ -7,6 +7,7 @@ cd "$SCRIPT_DIR"
 
 SKIP_BUILD=0
 WITH_ELECTRON=0
+RELEASE_SIGN=0
 for arg in "$@"; do
     case "$arg" in
         --no-build)
@@ -15,18 +16,25 @@ for arg in "$@"; do
         --with-electron)
             WITH_ELECTRON=1
             ;;
+        --release)
+            RELEASE_SIGN=1
+            ;;
         -h|--help)
-            echo "Usage: $(basename "$0") [--no-build] [--with-electron]"
+            echo "Usage: $(basename "$0") [--no-build] [--with-electron] [--release]"
             echo "Packages apps/macos into dist/Superspace.app."
+            echo "  --release   Sign inside-out with Developer ID + Hardened Runtime + secure timestamp."
             exit 0
             ;;
         *)
             echo "Error: Unknown argument: $arg" >&2
-            echo "Usage: $(basename "$0") [--no-build] [--with-electron]" >&2
+            echo "Usage: $(basename "$0") [--no-build] [--with-electron] [--release]" >&2
             exit 1
             ;;
     esac
 done
+if [[ "${SUPERSPACE_RELEASE:-0}" == "1" ]]; then
+    RELEASE_SIGN=1
+fi
 
 APP_NAME="Superspace"
 DIST_DIR="$SCRIPT_DIR/dist"
@@ -153,6 +161,8 @@ else
 fi
 
 echo "[4/5] Writing Contents/Info.plist..."
+APP_VERSION="${SUPERSPACE_VERSION:-$(node -p "require('$REPO_ROOT/package.json').version" 2>/dev/null || echo "0.2.0")}"
+APP_BUILD="${SUPERSPACE_BUILD_NUMBER:-$(git -C "$REPO_ROOT" rev-list --count HEAD 2>/dev/null || echo "2")}"
 ICON_NAME_XML=""
 if [ "$HAS_ASSETS_CAR" -eq 1 ]; then
     ICON_NAME_XML="    <key>CFBundleIconName</key>
@@ -182,9 +192,9 @@ ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${APP_BUILD}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
@@ -203,20 +213,70 @@ ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
 </plist>
 EOF
 
-# Prefer an explicit SUPERSPACE_SIGN_IDENTITY, otherwise auto-select the first valid local
-# "Apple Development" certificate so macOS TCC permissions (Screen Recording, Mic, Speech)
-# bind to a stable Team ID + Bundle ID instead of breaking on every ad-hoc rebuild.
+ENTITLEMENTS_DIR="$SCRIPT_DIR/entitlements"
+APP_ENTITLEMENTS="$ENTITLEMENTS_DIR/Superspace.entitlements"
+SWIFTUI_HOST_ENTITLEMENTS="$ENTITLEMENTS_DIR/SwiftUIHost.entitlements"
+
 SIGN_IDENTITY="${SUPERSPACE_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
-  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-    | awk -F'"' '/"Apple Development:/ { print $2; exit }')"
-fi
-if [[ -n "$SIGN_IDENTITY" ]]; then
-  echo "[5/5] Signing $APP_DIR with '$SIGN_IDENTITY' (stable TCC identity)..."
-  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
-else
-  echo "[5/5] Ad-hoc signing $APP_DIR (set SUPERSPACE_SIGN_IDENTITY for persistent TCC permissions)..."
-  codesign --force --deep --sign - "$APP_DIR"
+    if [[ "$RELEASE_SIGN" -eq 1 ]]; then
+        SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+            | awk -F'"' '/"Developer ID Application:/ { print $2; exit }')"
+        if [[ -z "$SIGN_IDENTITY" ]]; then
+            echo "Error: --release requires a 'Developer ID Application' signing identity (or SUPERSPACE_SIGN_IDENTITY)." >&2
+            exit 1
+        fi
+    else
+        SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+            | awk -F'"' '/"Apple Development:/ { print $2; exit }')"
+    fi
 fi
 
-echo "Bundled: $APP_DIR"
+sign_macho_exec() {
+    local target="$1"
+    local entitlements="${2:-}"
+    local args=(--force --sign "$SIGN_IDENTITY")
+    if [[ "$RELEASE_SIGN" -eq 1 ]]; then
+        args+=(--options runtime --timestamp)
+    fi
+    if [[ -n "$entitlements" && -f "$entitlements" ]]; then
+        args+=(--entitlements "$entitlements")
+    fi
+    codesign "${args[@]}" "$target"
+}
+
+sign_macho_lib() {
+    local target="$1"
+    local args=(--force --sign "$SIGN_IDENTITY")
+    if [[ "$RELEASE_SIGN" -eq 1 ]]; then
+        args+=(--timestamp)
+    fi
+    codesign "${args[@]}" "$target"
+}
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    MODE_LABEL="stable TCC identity"
+    if [[ "$RELEASE_SIGN" -eq 1 ]]; then
+        MODE_LABEL="Developer ID + Hardened Runtime + timestamp"
+    fi
+    echo "[5/5] Signing $APP_DIR inside-out with '$SIGN_IDENTITY' ($MODE_LABEL)..."
+
+    # 1. Nested Mach-O shared libraries / native addons
+    if [ -f "$OSR_DIR/iosurface_sender.node" ]; then
+        sign_macho_lib "$OSR_DIR/iosurface_sender.node"
+    fi
+    # 2. Nested helper executables (SwiftUI preview host gets disable-library-validation inside Seatbelt)
+    if [ -f "$HELPERS_DIR/superspace-swiftui-host" ]; then
+        sign_macho_exec "$HELPERS_DIR/superspace-swiftui-host" "$SWIFTUI_HOST_ENTITLEMENTS"
+    fi
+    if [ -f "$HELPERS_DIR/superspace-sim-host" ]; then
+        sign_macho_exec "$HELPERS_DIR/superspace-sim-host"
+    fi
+    # 3. Main app bundle (strict Hardened Runtime + audio-input entitlement)
+    sign_macho_exec "$APP_DIR" "$APP_ENTITLEMENTS"
+else
+    echo "[5/5] Ad-hoc signing $APP_DIR (set SUPERSPACE_SIGN_IDENTITY for persistent TCC permissions)..."
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+
+echo "Bundled: $APP_DIR (v${APP_VERSION} build ${APP_BUILD})"
