@@ -989,4 +989,116 @@ public enum UIPrimitives {
         )
         return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
     }
+
+    /// Calm, single-row borderless Review Pin Tray shared by `DiffsView` and `FileViewerView`.
+    /// Appears ONLY when the active session has >= 1 pinned lines; strictly draft-only insertion.
+    public static func drawReviewPinTray(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float = 34,
+        bounds: CGRect,
+        alpha: Float,
+        clipPx: SIMD4<Float>
+    ) {
+        let pins = state.currentReviewPins
+        guard !pins.isEmpty, alpha > 0.01, w >= 120, h >= 26 else { return }
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+
+        let trayFill = mixColor(
+            SIMD4<Float>(0.11, 0.115, 0.125, 0.92),
+            SIMD4<Float>(0.935, 0.938, 0.948, 0.94),
+            pal.light
+        )
+        let subtleFill = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.072),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.064),
+            pal.light
+        )
+
+        ctx.addSolidRect(
+            x: x, y: y, w: w, h: h,
+            radius: 11, fill: trayFill,
+            border: .zero, borderWidth: 0,
+            opacity: alpha, clipPx: clipPx
+        )
+
+        func appendHit(_ rect: CGRect, action: HitAction, label: String) {
+            guard alpha > 0.5 else { return }
+            let clipped = rect.intersection(bounds)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
+
+        let btnH: Float = 24
+        let btnY = y + (h - btnH) * 0.5
+        var rightCursor = x + w - 6
+
+        // Primary monochrome CTA: `Insert into draft` (compact on narrow slots; measured at 12pt to match drawPrimaryButton)
+        let insertLabel = w < 300 ? "Insert draft" : "Insert into draft"
+        let insertW = min(max(88, Float(atlas.measureWidth(text: insertLabel, role: .semibold, sizePt: 12)) + 26), max(88, w * 0.52))
+        let insertX = rightCursor - insertW
+        let insertRect = drawPrimaryButton(
+            ctx: ctx,
+            label: insertLabel,
+            x: insertX, y: btnY, w: insertW, h: btnH,
+            enabled: true, opacity: alpha, clipPx: clipPx
+        )
+        appendHit(insertRect, action: .insertReviewPinsToDraft, label: "Insert \(pins.count) pinned review \(pins.count == 1 ? "line" : "lines") into draft")
+        rightCursor = insertX - 6
+
+        // Quiet borderless `Clear` button
+        let clearLabel = "Clear"
+        let clearW = Float(atlas.measureWidth(text: clearLabel, role: .medium, sizePt: 11)) + 16
+        if rightCursor - clearW > x + 64 {
+            let clearX = rightCursor - clearW
+            let clearRect = CGRect(x: CGFloat(clearX), y: CGFloat(btnY), width: CGFloat(clearW), height: CGFloat(btnH))
+            ctx.addSolidRect(
+                x: clearX, y: btnY, w: clearW, h: btnH,
+                radius: 8, fill: subtleFill,
+                border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            ctx.drawLine(
+                clearLabel,
+                x: clearX + 8, y: btnY + (btnH - 13.0) * 0.5,
+                role: .medium, sizePt: 11,
+                color: pal.textSecondary, opacity: alpha * 0.94, clipPx: clipPx
+            )
+            appendHit(clearRect, action: .clearReviewPins, label: "Clear pinned review lines")
+            rightCursor = clearX - 8
+        }
+
+        // Left: crisp 5pt pin accent dot + quiet count whisper
+        let dotSz: Float = 5.5
+        let dotX = x + 11
+        let dotY = y + (h - dotSz) * 0.5
+        ctx.addSolidRect(
+            x: dotX, y: dotY, w: dotSz, h: dotSz,
+            radius: dotSz * 0.5, fill: pal.accentBlue,
+            border: .zero, borderWidth: 0,
+            opacity: alpha * 0.92, clipPx: clipPx
+        )
+
+        let distinctFiles = Set(pins.map { $0.path }).count
+        let summaryText = distinctFiles > 1
+            ? "\(pins.count) lines pinned · \(distinctFiles) files"
+            : "\(pins.count) \(pins.count == 1 ? "line" : "lines") pinned"
+        let textX = dotX + dotSz + 8
+        let maxSummaryW = max(24, rightCursor - textX)
+        let fittedSummary = atlas.truncateSingleLine(
+            text: summaryText,
+            role: .medium, sizePt: 11.4,
+            maxWidthPt: CGFloat(maxSummaryW)
+        )
+        ctx.drawLine(
+            fittedSummary,
+            x: textX, y: y + (h - 13.6) * 0.5,
+            role: .medium, sizePt: 11.4,
+            color: pal.textPrimary, opacity: alpha * 0.92, clipPx: clipPx
+        )
+    }
 }

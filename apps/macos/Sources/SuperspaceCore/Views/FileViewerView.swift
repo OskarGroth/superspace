@@ -192,7 +192,10 @@ public enum FileViewerView {
         let preview = state.filePreview
         let displayPath = preview?.path ?? state.filePreviewLoadingPath ?? ""
         let bodyTop = headerY + headerHeightPt
-        let rawBodyH = max(0, (ay + ah) - bodyTop - 6)
+        let hasReviewPins = !state.currentReviewPins.isEmpty && ah > 140
+        let trayH: Float = 34
+        let trayReserve: Float = hasReviewPins ? (trayH + 10) : 0
+        let rawBodyH = max(0, (ay + ah) - bodyTop - 6 - trayReserve)
         let bodyRect = CGRect(x: CGFloat(ax), y: CGFloat(bodyTop), width: CGFloat(max(0, aw)), height: CGFloat(rawBodyH)).intersection(rectPt)
 
         // --- Header: Close (`×`), Ask agent, Copy path (right-to-left) + Path & whisper subtitle (left) ---
@@ -332,6 +335,20 @@ public enum FileViewerView {
             radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: clipPx
         )
 
+        if hasReviewPins {
+            UIPrimitives.drawReviewPinTray(
+                ctx: ctx,
+                state: state,
+                x: innerX,
+                y: ay + ah - trayH - 6,
+                w: innerW,
+                h: trayH,
+                bounds: rectPt,
+                alpha: alpha,
+                clipPx: clipPx
+            )
+        }
+
         guard !bodyRect.isNull && bodyRect.width > 12 && bodyRect.height > 8 else {
             return 0
         }
@@ -345,7 +362,9 @@ public enum FileViewerView {
 
         func finalizeBlurHeight(_ drawnContentH: Float) {
             if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-                let totalH = max(56, min(ah - topPad - 8, headerHeightPt + drawnContentH + 16))
+                let totalH = hasReviewPins
+                    ? max(56, ah - topPad - 6)
+                    : max(56, min(ah - topPad - 8, headerHeightPt + drawnContentH + 16))
                 ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = totalH * scale
             }
         }
@@ -450,21 +469,53 @@ public enum FileViewerView {
         for idx in 0..<lineCount {
             if scrollVP.isVisible(y: contentCursor, height: lineH) {
                 let drawY = bodyTop + contentCursor - scrollVP.scrollOffset
-                let lineNoStr = "\(idx + 1)"
+                let lineNumber = idx + 1
+                let rawLine = preview.lines[idx]
+                let gutterRect = CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(gutterW), height: CGFloat(lineH))
+                let clippedGutterRect = gutterRect.intersection(bodyRect)
+                let isPinned = state.isReviewLinePinned(source: .file, path: preview.path, lineSide: "L", lineNumber: lineNumber)
+                let isGutterHovered = !clippedGutterRect.isNull
+                    && (state.hoverPointPt.map { clippedGutterRect.contains($0) } ?? false)
+
+                if isPinned {
+                    let pinRowTint = mixColor(SIMD4<Float>(0.36, 0.64, 0.96, 0.085), SIMD4<Float>(0.16, 0.44, 0.86, 0.075), pal.light)
+                    ctx.addSolidRect(x: innerX, y: drawY, w: innerW, h: lineH, radius: 0, fill: pinRowTint, opacity: alpha, clipPx: bodyClipPx)
+                    ctx.addSolidRect(x: innerX, y: drawY + 2, w: 2.5, h: lineH - 4, radius: 1.25, fill: pal.accentBlue, opacity: alpha * 0.92, clipPx: bodyClipPx)
+                } else if isGutterHovered {
+                    ctx.addSolidRect(x: innerX, y: drawY, w: gutterW, h: lineH, radius: 3, fill: subtleChipFill, opacity: alpha, clipPx: bodyClipPx)
+                }
+
+                let lineNoStr = "\(lineNumber)"
                 let lineNoW = Float(atlas.measureWidth(text: lineNoStr, role: .mono, sizePt: 10.5))
                 ctx.drawLine(
                     lineNoStr,
-                    x: innerX + max(2, gutterW - 8 - lineNoW),
+                    x: innerX + max(4, gutterW - 8 - lineNoW),
                     y: drawY + 2.0,
                     role: .mono, sizePt: 10.5,
-                    color: pal.textMuted, opacity: alpha * 0.72, clipPx: bodyClipPx
+                    color: isPinned ? pal.accentBlue : pal.textMuted,
+                    opacity: alpha * (isPinned ? 0.96 : 0.72),
+                    clipPx: bodyClipPx
                 )
                 ctx.addSolidRect(
                     x: innerX + gutterW, y: drawY, w: 0.5, h: lineH,
                     radius: 0, fill: pal.hairlineColor, opacity: alpha * 0.75, clipPx: bodyClipPx
                 )
 
-                let rawLine = preview.lines[idx]
+                appendClippedHit(
+                    gutterRect,
+                    in: bodyRect,
+                    action: .toggleReviewLinePin(
+                        source: .file,
+                        path: preview.path,
+                        lineSide: "L",
+                        lineNumber: lineNumber,
+                        snippet: rawLine
+                    ),
+                    label: isPinned
+                        ? "Unpin \(preview.path) line \(lineNumber)"
+                        : "Pin \(preview.path) line \(lineNumber) for review"
+                )
+
                 let expandedLine = rawLine.replacingOccurrences(of: "\t", with: "    ")
                 let leadingSpaceCount = expandedLine.prefix(while: { $0 == " " }).count
                 let indentStr = leadingSpaceCount > 0 ? String(repeating: " ", count: leadingSpaceCount) : ""

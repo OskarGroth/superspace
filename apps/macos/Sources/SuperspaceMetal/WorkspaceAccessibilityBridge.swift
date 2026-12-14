@@ -714,6 +714,16 @@ final class WorkspaceAccessibilityBridge {
             )
         case .launchCouncil(let sid):
             return ButtonDescriptor(key: "council-launch:\(sid)", title: explicit ?? "Launch cross-model council", approvalSnapshot: nil)
+        case .toggleReviewLinePin(let source, let path, let lineSide, let lineNumber, _):
+            return ButtonDescriptor(
+                key: "review-pin:\(source.rawValue):\(path):\(lineSide):\(lineNumber)",
+                title: explicit ?? "Pin \(path) line \(lineNumber)",
+                approvalSnapshot: nil
+            )
+        case .insertReviewPinsToDraft:
+            return ButtonDescriptor(key: "review-pins-insert", title: explicit ?? "Insert pinned lines into draft", approvalSnapshot: nil)
+        case .clearReviewPins:
+            return ButtonDescriptor(key: "review-pins-clear", title: explicit ?? "Clear pinned review lines", approvalSnapshot: nil)
         }
     }
 
@@ -1018,6 +1028,10 @@ final class WorkspaceAccessibilityBridge {
         case (.confirmReviewForward(let s1, let t1, let d1, let r1), .confirmReviewForward(let s2, let t2, let d2, let r2)):
             return s1 == s2 && t1 == t2 && d1 == d2 && r1 == r2
         case (.launchCouncil(let s1), .launchCouncil(let s2)): return s1 == s2
+        case (.toggleReviewLinePin(let src1, let p1, let side1, let ln1, _), .toggleReviewLinePin(let src2, let p2, let side2, let ln2, _)):
+            return src1 == src2 && p1 == p2 && side1 == side2 && ln1 == ln2
+        case (.insertReviewPinsToDraft, .insertReviewPinsToDraft): return true
+        case (.clearReviewPins, .clearReviewPins): return true
         default:
             return false
         }

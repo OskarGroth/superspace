@@ -9508,6 +9508,57 @@ final class SuperspaceCoreTests: XCTestCase {
             let path = "\(outDir)/14-review-forward-bar-\(t.suffix).png"
             XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
         }
+
+        // 15. M16: Multi-Line Gutter Review Pinning & Calm Batched Draft Tray (`DiffsView` + `FileViewerView`)
+        for t in themes {
+            let s = makeDemoState(light: t.light)
+            let sid = s.sessions.first?.id ?? "sess-m16"
+            s.activeSessionId = sid
+            s.entries = [
+                ChatEntry(
+                    id: "m16-u1",
+                    kind: "user",
+                    text: "Make ChromiumOSRBridge lazy-start on first preview open instead of at launch.",
+                    toolName: nil,
+                    isError: false
+                ),
+                ChatEntry(
+                    id: "m16-a1",
+                    kind: "assistant",
+                    text: "Updated `ChromiumOSRBridge.swift` so Chromium starts lazily inside `ensureStarted(widthPt:heightPt:)` and cancels any pending idle shutdown timer before resizing. Ready for your review in Changes.",
+                    toolName: nil,
+                    isError: false
+                )
+            ]
+            s.sessionChanges = WorkspaceState.offlineSyntheticChanges
+            let firstFile = WorkspaceState.offlineSyntheticChanges.files.first!
+            s.selectedDiffFilePath = firstFile.path
+            _ = s.toggleReviewPin(
+                source: .diff,
+                path: firstFile.path,
+                lineSide: "+",
+                lineNumber: 153,
+                snippet: "func ensureStarted(widthPt: Int, heightPt: Int) {"
+            )
+            _ = s.toggleReviewPin(
+                source: .diff,
+                path: firstFile.path,
+                lineSide: "+",
+                lineNumber: 155,
+                snippet: "if isRunning { updateViewportSize(widthPt: widthPt, heightPt: heightPt); return }"
+            )
+            _ = s.toggleReviewPin(
+                source: .file,
+                path: "apps/macos/Sources/SuperspaceCore/UIPrimitives.swift",
+                lineSide: "L",
+                lineNumber: 998,
+                snippet: "public static func drawReviewPinTray(ctx: RenderContext, state: WorkspaceState)"
+            )
+            s.companionSlots = [.diffs]
+            s.snapSpaceSlotTransitions()
+            let path = "\(outDir)/15-review-pins-\(t.suffix).png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+        }
     }
 
     // MARK: - Wave-3 Milestone 9: Zero-Tab-Out Code & Plan Craft
@@ -11196,5 +11247,151 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.activeSessionId, secondRoot.id)
         XCTAssertTrue(stepCtrl.stepRootSession(direction: -1))
         XCTAssertEqual(state.activeSessionId, builderSession.id)
+    }
+
+    // MARK: - Wave-6 Milestone 16: Multi-Line Gutter Review Pinning & Calm Batched Draft Tray
+
+    func testM16ReviewLinePinningAndBatchedDraftTray() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let s1 = SessionItem(
+            id: "sess-pin-1", title: "Session 1", projectName: "superspace", backend: "claude",
+            status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 100, pendingCount: 0
+        )
+        let s2 = SessionItem(
+            id: "sess-pin-2", title: "Session 2", projectName: "superspace", backend: "codex",
+            status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 90, pendingCount: 0
+        )
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.sessions = [s1, s2]
+        state.activeSessionId = s1.id
+        let ctrl = WorkspaceController(state: state, selection: selection)
+
+        // 1. Toggle pin & unpin + invalid lineNumber=0 rejection
+        XCTAssertEqual(
+            state.toggleReviewPin(source: .diff, path: "a.swift", lineSide: "+", lineNumber: 0, snippet: "bad"),
+            ReviewPinToggleResult.invalid
+        )
+        XCTAssertEqual(
+            state.toggleReviewPin(source: .diff, path: "a.swift", lineSide: "+", lineNumber: 42, snippet: "let x = `raw`\nnext"),
+            ReviewPinToggleResult.pinned
+        )
+        XCTAssertTrue(state.isReviewLinePinned(source: .diff, path: "a.swift", lineSide: "+", lineNumber: 42))
+        XCTAssertEqual(state.currentReviewPins.count, 1)
+
+        // Sanitization strips backticks, newlines, C1 CSI (U+009B), and Bidi RLO (U+202E)
+        let dirtySnippet = "ok\u{009B}31m\u{202E}`injected`\nline2"
+        XCTAssertEqual(
+            state.toggleReviewPin(source: .file, path: "b.swift", lineSide: "L", lineNumber: 12, snippet: dirtySnippet),
+            ReviewPinToggleResult.pinned
+        )
+        let draft = ReviewPinModel.formatDraft(pins: state.currentReviewPins)
+        XCTAssertTrue(draft.hasPrefix("Review notes:\n"))
+        XCTAssertTrue(draft.contains("`a.swift:L42` (added)"))
+        XCTAssertTrue(draft.contains("`b.swift:L12`"))
+        XCTAssertFalse(draft.contains("\u{009B}"))
+        XCTAssertFalse(draft.contains("\u{202E}"))
+        XCTAssertFalse(draft.contains("`injected`"), "Untrusted backticks must be neutralized")
+
+        // 2. Session isolation
+        state.activeSessionId = s2.id
+        XCTAssertTrue(state.currentReviewPins.isEmpty)
+        state.activeSessionId = s1.id
+        XCTAssertEqual(state.currentReviewPins.count, 2)
+
+        // 3. Cap enforcement (`maxPinsPerSession = 20`)
+        for line in 100..<(100 + ReviewPinModel.maxPinsPerSession) {
+            _ = state.toggleReviewPin(source: .file, path: "cap.swift", lineSide: "L", lineNumber: line, snippet: "line \(line)")
+        }
+        XCTAssertEqual(state.currentReviewPins.count, ReviewPinModel.maxPinsPerSession)
+        XCTAssertEqual(
+            state.toggleReviewPin(source: .file, path: "cap.swift", lineSide: "L", lineNumber: 999, snippet: "overflow"),
+            ReviewPinToggleResult.capacityReached
+        )
+
+        // Draft stays strictly bounded <= maxDraftChars (4,000)
+        let bigPins = (1...20).map {
+            ReviewPinModel(source: .file, path: String(repeating: "dir/", count: 20) + "file\($0).swift", lineSide: "L", lineNumber: $0, snippet: String(repeating: "x", count: 140))
+        }
+        let bigDraft = ReviewPinModel.formatDraft(pins: bigPins)
+        XCTAssertLessThanOrEqual(bigDraft.count, ReviewPinModel.maxDraftChars)
+
+        // 4. Draft-only insertion preserves existing composer text, clears pins, and focuses `.composer`
+        state.clearCurrentReviewPins()
+        _ = state.toggleReviewPin(source: .diff, path: "Views/DiffsView.swift", lineSide: "+", lineNumber: 15, snippet: "let a = 1")
+        state.composerEditor.setText("Please double-check these:", selectEnd: true, recordUndo: false)
+        ctrl.handle(action: .insertReviewPinsToDraft)
+        XCTAssertTrue(state.composerEditor.text.hasPrefix("Please double-check these:\n\nReview notes:\n"))
+        XCTAssertTrue(state.composerEditor.text.contains("`Views/DiffsView.swift:L15` (added)"))
+        XCTAssertTrue(state.currentReviewPins.isEmpty, "Inserting into draft must clear queued pins")
+        XCTAssertEqual(state.focusTarget, .composer, "Inserting review pins must focus composer")
+
+        // 5. Render verification in BOTH DiffsView and FileViewerView (Dark + Light):
+        //    gutter pin hit regions + bottom Review Pin Tray hit regions (`insertReviewPinsToDraft`, `clearReviewPins`)
+        state.sessionChanges = WorkspaceState.offlineSyntheticChanges
+        let firstDiffFile = WorkspaceState.offlineSyntheticChanges.files.first!
+        state.selectedDiffFilePath = firstDiffFile.path
+        _ = state.toggleReviewPin(
+            source: .diff,
+            path: firstDiffFile.path,
+            lineSide: "+",
+            lineNumber: (firstDiffFile.hunks.first?.newStart ?? 1) + 2,
+            snippet: "pinned diff line"
+        )
+        let slotRect = CGRect(x: 40, y: 20, width: 540, height: 600)
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = DiffsView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .toggleReviewLinePin(source: .diff, _, _, _, _) = $0.action { return true }
+                return false
+            }), "DiffsView must emit gutter review-pin hit regions")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .insertReviewPinsToDraft = $0.action { return true }
+                return false
+            }), "DiffsView must render bottom Review Pin Tray insert CTA when pins exist")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .clearReviewPins = $0.action { return true }
+                return false
+            }), "DiffsView must render bottom Review Pin Tray clear CTA when pins exist")
+            // Ensure gutter hit regions stay strictly left of code column (`innerX + gutterW`)
+            for hr in ctx.hitRegions {
+                if case .toggleReviewLinePin(source: .diff, _, _, _, _) = hr.action {
+                    XCTAssertLessThanOrEqual(hr.rectPt.maxX, slotRect.minX + 14 + 68, "Diff gutter hit must not overlap code selection")
+                }
+            }
+        }
+
+        // FileViewerView render check
+        state.filePreview = FilePreviewModel(
+            path: "Sources/Demo.swift",
+            kind: "code",
+            mime: "text/x-swift",
+            language: "swift",
+            size: 120,
+            truncated: false,
+            lines: ["import Foundation", "    let indented = true", "return indented"],
+            error: nil
+        )
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = FileViewerView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .toggleReviewLinePin(source: .file, _, _, _, _) = $0.action { return true }
+                return false
+            }), "FileViewerView must emit gutter review-pin hit regions")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .insertReviewPinsToDraft = $0.action { return true }
+                return false
+            }), "FileViewerView must render Review Pin Tray when pins exist")
+        }
     }
 }

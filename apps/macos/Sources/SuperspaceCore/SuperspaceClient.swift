@@ -804,6 +804,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.activePermissionMode = "default"
             s.sessionChanges = nil
             s.selectedDiffFilePath = nil
+            s.reviewPinsBySession = [:]
             s.sessionFiles = []
             s.sessionFilesSessionId = nil
             s.filePreview = nil

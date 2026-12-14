@@ -2111,6 +2111,48 @@ public final class WorkspaceController {
                 state.markDirty()
             }
 
+        case .toggleReviewLinePin(let source, let path, let lineSide, let lineNumber, let snippet):
+            let res = state.toggleReviewPin(
+                source: source,
+                path: path,
+                lineSide: lineSide,
+                lineNumber: lineNumber,
+                snippet: snippet
+            )
+            if res == .capacityReached {
+                state.composerStatusNote = "Pin limit reached (\(ReviewPinModel.maxPinsPerSession) lines)"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+            }
+            state.markDirty()
+
+        case .insertReviewPinsToDraft:
+            // Strictly draft-only: stages formatted Markdown review references into composer
+            // and focuses `.composer` — NEVER auto-sends!
+            let pins = state.currentReviewPins
+            guard !pins.isEmpty else { return }
+            let draft = ReviewPinModel.formatDraft(pins: pins)
+            guard !draft.isEmpty else { return }
+            let existing = state.composerEditor.text
+            let combined: String
+            if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                combined = draft
+            } else if existing.hasSuffix("\n") {
+                combined = existing + "\n" + draft
+            } else {
+                combined = existing + "\n\n" + draft
+            }
+            state.composerEditor.setText(combined, selectEnd: true, recordUndo: true)
+            state.clearCurrentReviewPins()
+            state.composerStatusNote = "Inserted \(pins.count) pinned \(pins.count == 1 ? "line" : "lines") into draft"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            setFocus(.composer)
+            state.markDirty()
+
+        case .clearReviewPins:
+            guard !state.currentReviewPins.isEmpty else { return }
+            state.clearCurrentReviewPins()
+            state.markDirty()
+
         case .artifactArea:
             break
         }

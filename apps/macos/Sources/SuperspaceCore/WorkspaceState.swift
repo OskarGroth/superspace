@@ -1466,6 +1466,138 @@ public enum HitAction {
     case refreshReviewForwardInfo
     case confirmReviewForward(sessionId: String, targetId: String, replyDigest: String, allowResume: Bool)
     case launchCouncil(sessionId: String)
+
+    // Multi-Line Gutter Review Pinning & Batched Draft Tray (`DiffsView` + `FileViewerView`)
+    case toggleReviewLinePin(source: ReviewPinModel.Source, path: String, lineSide: String, lineNumber: Int, snippet: String)
+    case insertReviewPinsToDraft
+    case clearReviewPins
+}
+
+// MARK: - Multi-Line Review Pinning Models
+
+public enum ReviewPinToggleResult: Equatable, Sendable {
+    case pinned
+    case unpinned
+    case capacityReached
+    case invalid
+}
+
+public struct ReviewPinModel: Identifiable, Equatable, Hashable, Sendable {
+    public enum Source: String, Equatable, Hashable, Sendable {
+        case diff
+        case file
+    }
+
+    public let id: String
+    public let source: Source
+    public let path: String
+    public let lineNumber: Int
+    public let lineSide: String
+    public let snippet: String
+
+    public static let maxSnippetChars: Int = 140
+    public static let maxPinsPerSession: Int = 20
+    public static let maxDraftChars: Int = 4_000
+
+    public init(source: Source, path: String, lineSide: String, lineNumber: Int, snippet: String) {
+        self.source = source
+        let cleanPath = Self.sanitizeInline(path, maxChars: 240)
+        let cleanSide: String = {
+            switch lineSide {
+            case "+", "-", " ", "L": return lineSide
+            default: return source == .file ? "L" : " "
+            }
+        }()
+        self.path = cleanPath
+        self.lineSide = cleanSide
+        self.lineNumber = max(1, lineNumber)
+        self.snippet = Self.sanitizeInline(snippet, maxChars: Self.maxSnippetChars)
+        self.id = Self.makeId(source: source, path: cleanPath, lineSide: cleanSide, lineNumber: self.lineNumber)
+    }
+
+    public static func makeId(source: Source, path: String, lineSide: String, lineNumber: Int) -> String {
+        "\(source.rawValue)|\(path)|\(lineSide)|\(lineNumber)"
+    }
+
+    /// Strips C0/C1 control chars (including U+009B CSI), Bidi overrides, newlines, and backticks
+    /// so untrusted file paths or source lines can never escape inline Markdown code spans.
+    public static func sanitizeInline(_ raw: String, maxChars: Int = maxSnippetChars) -> String {
+        guard maxChars > 0 else { return "" }
+        var out = ""
+        out.reserveCapacity(min(raw.count, maxChars))
+        var lastWasSpace = true
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            // Collapse whitespace/newlines/tabs into single spaces
+            if v == 0x09 || v == 0x0A || v == 0x0D || v == 0x20 || v == 0x00A0 {
+                if !lastWasSpace {
+                    out.append(" ")
+                    lastWasSpace = true
+                }
+                continue
+            }
+            // Strip C0, DEL, C1 (including 0x009B CSI), and Unicode Bidi controls
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)
+                || v == 0x061C || (v >= 0x200E && v <= 0x200F)
+                || (v >= 0x202A && v <= 0x202E)
+                || (v >= 0x2066 && v <= 0x2069) {
+                continue
+            }
+            // Neutralize backticks so untrusted code cannot close inline code spans
+            if v == 0x60 {
+                out.append("'")
+                lastWasSpace = false
+            } else {
+                out.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            }
+            if out.count >= maxChars {
+                break
+            }
+        }
+        return out.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Formats a bounded (`<= 4,000` char) structured Markdown review note list for composer drafting.
+    /// Strictly draft-only — never auto-sent.
+    public static func formatDraft(pins: [ReviewPinModel]) -> String {
+        guard !pins.isEmpty else { return "" }
+        let header = "Review notes:"
+        let truncationMarker = "\n… (truncated)"
+        var result = header
+        for pin in pins {
+            let safePath = sanitizeInline(pin.path, maxChars: 240)
+            guard !safePath.isEmpty else { continue }
+            let safeSnippet = sanitizeInline(pin.snippet, maxChars: maxSnippetChars)
+            let sideTag: String
+            if pin.source == .diff {
+                if pin.lineSide == "+" {
+                    sideTag = " (added)"
+                } else if pin.lineSide == "-" {
+                    sideTag = " (removed)"
+                } else {
+                    sideTag = ""
+                }
+            } else {
+                sideTag = ""
+            }
+            let bullet = safeSnippet.isEmpty
+                ? "\n- `\(safePath):L\(pin.lineNumber)`\(sideTag)"
+                : "\n- `\(safePath):L\(pin.lineNumber)`\(sideTag): `\(safeSnippet)`"
+            if result.count + bullet.count <= maxDraftChars {
+                result += bullet
+            } else {
+                if result.count + truncationMarker.count <= maxDraftChars {
+                    result += truncationMarker
+                } else {
+                    let allowed = max(0, maxDraftChars - truncationMarker.count)
+                    result = String(result.prefix(allowed)) + truncationMarker
+                }
+                break
+            }
+        }
+        return result.count <= maxDraftChars ? result : String(result.prefix(maxDraftChars))
+    }
 }
 
 // MARK: - Multi-Agent Constellation Models
@@ -2072,6 +2204,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var activeDiffHunkIndex: Int = 0
     /// Content-hash-keyed diff review memory (`"\(sessionId)::\(filePath)" -> fnv1aHexHash`).
     public var reviewedDiffFiles: [String: String] = [:]
+    /// Session-scoped multi-line review pins shared across `DiffsView` and `FileViewerView`.
+    public var reviewPinsBySession: [String: [ReviewPinModel]] = [:]
     public var diffScrollY: Double = 0
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
@@ -2129,6 +2263,67 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public func reviewedDiffFileCount(in changes: SessionChangesModel) -> Int {
         changes.files.reduce(0) { $0 + (isDiffFileReviewed($1) ? 1 : 0) }
+    }
+
+    public var activeReviewPinSessionKey: String? {
+        if let sid = activeSessionId, !sid.isEmpty {
+            return sid
+        }
+        return demoMode ? sessions.first?.id : nil
+    }
+
+    public var currentReviewPins: [ReviewPinModel] {
+        guard let sid = activeReviewPinSessionKey else { return [] }
+        return reviewPinsBySession[sid] ?? []
+    }
+
+    public func isReviewLinePinned(
+        source: ReviewPinModel.Source,
+        path: String,
+        lineSide: String,
+        lineNumber: Int
+    ) -> Bool {
+        guard lineNumber >= 1, let sid = activeReviewPinSessionKey else { return false }
+        let cleanPath = ReviewPinModel.sanitizeInline(path, maxChars: 240)
+        let id = ReviewPinModel.makeId(source: source, path: cleanPath, lineSide: lineSide, lineNumber: lineNumber)
+        return reviewPinsBySession[sid]?.contains(where: { $0.id == id }) ?? false
+    }
+
+    @discardableResult
+    public func toggleReviewPin(
+        source: ReviewPinModel.Source,
+        path: String,
+        lineSide: String,
+        lineNumber: Int,
+        snippet: String
+    ) -> ReviewPinToggleResult {
+        guard lineNumber >= 1,
+              let sid = activeReviewPinSessionKey else {
+            return .invalid
+        }
+        let pin = ReviewPinModel(source: source, path: path, lineSide: lineSide, lineNumber: lineNumber, snippet: snippet)
+        guard !pin.path.isEmpty else { return .invalid }
+        var list = reviewPinsBySession[sid] ?? []
+        if let existingIdx = list.firstIndex(where: { $0.id == pin.id }) {
+            list.remove(at: existingIdx)
+            if list.isEmpty {
+                reviewPinsBySession.removeValue(forKey: sid)
+            } else {
+                reviewPinsBySession[sid] = list
+            }
+            return .unpinned
+        }
+        if list.count >= ReviewPinModel.maxPinsPerSession {
+            return .capacityReached
+        }
+        list.append(pin)
+        reviewPinsBySession[sid] = list
+        return .pinned
+    }
+
+    public func clearCurrentReviewPins() {
+        guard let sid = activeReviewPinSessionKey else { return }
+        reviewPinsBySession.removeValue(forKey: sid)
     }
 
     // Constellation (Multi-Agent Orchestration) state

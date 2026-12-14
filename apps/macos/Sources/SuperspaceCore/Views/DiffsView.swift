@@ -425,8 +425,24 @@ public enum DiffsView {
         let bodyTop = changes.files.isEmpty ? (headerY + 32) : chipsBottomY
         ctx.addSolidRect(x: innerX, y: bodyTop - 4, w: innerW, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: clipPx)
 
-        let rawBodyH = max(0, (ay + ah) - bodyTop - 6)
+        let hasReviewPins = !state.currentReviewPins.isEmpty && ah > 140
+        let trayH: Float = 34
+        let trayReserve: Float = hasReviewPins ? (trayH + 10) : 0
+        let rawBodyH = max(0, (ay + ah) - bodyTop - 6 - trayReserve)
         let bodyRect = CGRect(x: CGFloat(ax), y: CGFloat(bodyTop), width: CGFloat(max(0, aw)), height: CGFloat(rawBodyH)).intersection(rectPt)
+        if hasReviewPins {
+            UIPrimitives.drawReviewPinTray(
+                ctx: ctx,
+                state: state,
+                x: innerX,
+                y: ay + ah - trayH - 6,
+                w: innerW,
+                h: trayH,
+                bounds: rectPt,
+                alpha: alpha,
+                clipPx: clipPx
+            )
+        }
         guard !bodyRect.isNull && bodyRect.width > 12 && bodyRect.height > 8 else {
             return 0
         }
@@ -595,36 +611,74 @@ public enum DiffsView {
 
                     let oldStr: String
                     let newStr: String
+                    let pinSide: String
+                    let pinLineNo: Int
                     if isAdd {
                         oldStr = ""
                         newStr = "\(newLineNo)"
+                        pinSide = "+"
+                        pinLineNo = newLineNo
                         newLineNo += 1
                     } else if isRem {
                         oldStr = "\(oldLineNo)"
                         newStr = ""
+                        pinSide = "-"
+                        pinLineNo = oldLineNo
                         oldLineNo += 1
                     } else {
                         oldStr = "\(oldLineNo)"
                         newStr = "\(newLineNo)"
+                        pinSide = " "
+                        pinLineNo = newLineNo
                         oldLineNo += 1
                         newLineNo += 1
                     }
 
                     if scrollVP.isVisible(y: contentCursor, height: lineH) {
                         let drawY = bodyTop + contentCursor - scrollVP.scrollOffset
+                        let gutterRect = CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(gutterW - 4), height: CGFloat(lineH))
+                        let clippedGutterRect = gutterRect.intersection(bodyRect)
+                        let isPinned = state.isReviewLinePinned(source: .diff, path: file.path, lineSide: pinSide, lineNumber: pinLineNo)
+                        let isGutterHovered = !clippedGutterRect.isNull
+                            && (state.hoverPointPt.map { clippedGutterRect.contains($0) } ?? false)
+
                         if isAdd {
                             ctx.addSolidRect(x: innerX, y: drawY, w: innerW, h: lineH, radius: 0, fill: addTint, opacity: alpha, clipPx: bodyClipPx)
                         } else if isRem {
                             ctx.addSolidRect(x: innerX, y: drawY, w: innerW, h: lineH, radius: 0, fill: remTint, opacity: alpha, clipPx: bodyClipPx)
                         }
 
+                        if isPinned {
+                            let pinRowTint = mixColor(SIMD4<Float>(0.36, 0.64, 0.96, 0.085), SIMD4<Float>(0.16, 0.44, 0.86, 0.075), pal.light)
+                            ctx.addSolidRect(x: innerX, y: drawY, w: innerW, h: lineH, radius: 0, fill: pinRowTint, opacity: alpha, clipPx: bodyClipPx)
+                            ctx.addSolidRect(x: innerX, y: drawY + 2, w: 2.5, h: lineH - 4, radius: 1.25, fill: pal.accentBlue, opacity: alpha * 0.92, clipPx: bodyClipPx)
+                        } else if isGutterHovered {
+                            ctx.addSolidRect(x: innerX, y: drawY, w: gutterW - 4, h: lineH, radius: 3, fill: subtleChipFill, opacity: alpha, clipPx: bodyClipPx)
+                        }
+
                         if !oldStr.isEmpty {
-                            ctx.drawLine(oldStr, x: innerX + 4, y: drawY + 2, role: .mono, sizePt: 10.2, color: pal.textMuted, opacity: alpha * 0.78, clipPx: bodyClipPx)
+                            ctx.drawLine(oldStr, x: innerX + 5, y: drawY + 2, role: .mono, sizePt: 10.2, color: isPinned ? pal.accentBlue : pal.textMuted, opacity: alpha * (isPinned ? 0.95 : 0.78), clipPx: bodyClipPx)
                         }
                         if !newStr.isEmpty {
-                            ctx.drawLine(newStr, x: innerX + 34, y: drawY + 2, role: .mono, sizePt: 10.2, color: pal.textMuted, opacity: alpha * 0.78, clipPx: bodyClipPx)
+                            ctx.drawLine(newStr, x: innerX + 34, y: drawY + 2, role: .mono, sizePt: 10.2, color: isPinned ? pal.accentBlue : pal.textMuted, opacity: alpha * (isPinned ? 0.95 : 0.78), clipPx: bodyClipPx)
                         }
                         ctx.addSolidRect(x: innerX + gutterW - 4, y: drawY, w: 0.5, h: lineH, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: bodyClipPx)
+
+                        if alpha > 0.5 && pinLineNo >= 1 && !clippedGutterRect.isNull && clippedGutterRect.width >= 4 && clippedGutterRect.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: clippedGutterRect,
+                                action: .toggleReviewLinePin(
+                                    source: .diff,
+                                    path: file.path,
+                                    lineSide: pinSide,
+                                    lineNumber: pinLineNo,
+                                    snippet: codeText
+                                ),
+                                accessibilityLabel: isPinned
+                                    ? "Unpin \(file.path) line \(pinLineNo)"
+                                    : "Pin \(file.path) line \(pinLineNo) for review"
+                            ))
+                        }
 
                         let signX = innerX + gutterW + 2
                         if isAdd {
@@ -635,7 +689,19 @@ public enum DiffsView {
 
                         let codeX = innerX + gutterW + 14
                         let codeMaxW = max(60, innerW - gutterW - 18)
-                        let visibleCode = atlas.truncateSingleLine(text: codeText, role: .mono, sizePt: 11.5, maxWidthPt: CGFloat(codeMaxW))
+                        let expandedCode = codeText.replacingOccurrences(of: "\t", with: "    ")
+                        let leadingSpaces = expandedCode.prefix(while: { $0 == " " }).count
+                        let indentStr = leadingSpaces > 0 ? String(repeating: " ", count: leadingSpaces) : ""
+                        let indentW = leadingSpaces > 0
+                            ? Float(atlas.measureWidth(text: indentStr, role: .mono, sizePt: 11.5))
+                            : 0.0
+                        let tailCode = leadingSpaces > 0 ? String(expandedCode.dropFirst(leadingSpaces)) : expandedCode
+                        let visibleTail = atlas.truncateSingleLine(
+                            text: tailCode,
+                            role: .mono, sizePt: 11.5,
+                            maxWidthPt: CGFloat(max(24, codeMaxW - indentW))
+                        )
+                        let visibleCode = indentStr + visibleTail
 
                         if alpha > 0.5 && drawY + lineH >= bodyTop && drawY <= bodyTop + bodyH {
                             let measuredW = max(12, atlas.measureWidth(text: visibleCode, role: .mono, sizePt: 11.5))
