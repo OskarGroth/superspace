@@ -1390,6 +1390,14 @@ public final class SuperspaceClient: @unchecked Sendable {
         )
         outboxBySession[sid, default: []].append(outboxMessage)
         shouldPersistToDisk = !_allowDemoFallback
+        let capturedContext = AtomicRequestContext(
+            baseURL: _baseURL,
+            origin: Self.canonicalOrigin(for: _baseURL),
+            verifiedSecret: _verifiedSecret,
+            clientDeviceId: clientDeviceId,
+            session: _session
+        )
+        let capturedHostGen = hostSwitchGen
         stateLock.unlock()
 
         if shouldPersistToDisk {
@@ -1462,13 +1470,12 @@ public final class SuperspaceClient: @unchecked Sendable {
             DispatchQueue.main.async(execute: applyOptimisticUI)
         }
 
-        // 3. Deliver asynchronously with stable `clientId`, bound to the initiating host snapshot.
-        let captured = snapshotRequestContextWithHostGen()
+        // 3. Deliver asynchronously with stable `clientId`, bound atomically to the enqueue-time host snapshot.
         Task { [weak self] in
             await self?.deliverOutboxMessage(
                 outboxMessage,
-                capturedContext: captured.context,
-                capturedHostGen: captured.hostGen
+                capturedContext: capturedContext,
+                capturedHostGen: capturedHostGen
             )
         }
         return true
@@ -1492,6 +1499,14 @@ public final class SuperspaceClient: @unchecked Sendable {
                 schedulePersistOutboxLocked()
             }
         }
+        let capturedContext = AtomicRequestContext(
+            baseURL: _baseURL,
+            origin: Self.canonicalOrigin(for: _baseURL),
+            verifiedSecret: _verifiedSecret,
+            clientDeviceId: clientDeviceId,
+            session: _session
+        )
+        let capturedHostGen = hostSwitchGen
         stateLock.unlock()
 
         guard !toRetry.isEmpty else { return }
@@ -1522,13 +1537,12 @@ public final class SuperspaceClient: @unchecked Sendable {
             DispatchQueue.main.async(execute: updateUI)
         }
 
-        let captured = snapshotRequestContextWithHostGen()
         for msg in toRetry {
             Task { [weak self] in
                 await self?.deliverOutboxMessage(
                     msg,
-                    capturedContext: captured.context,
-                    capturedHostGen: captured.hostGen
+                    capturedContext: capturedContext,
+                    capturedHostGen: capturedHostGen
                 )
             }
         }
@@ -1582,7 +1596,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(ctx.origin, forHTTPHeaderField: "Origin")
-        if let devId = clientDeviceId, !devId.isEmpty {
+        if let devId = ctx.clientDeviceId, !devId.isEmpty {
             req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
         }
         if let key = ctx.verifiedSecret {
