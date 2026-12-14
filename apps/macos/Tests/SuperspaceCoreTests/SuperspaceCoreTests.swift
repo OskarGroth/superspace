@@ -9559,6 +9559,69 @@ final class SuperspaceCoreTests: XCTestCase {
             let path = "\(outDir)/15-review-pins-\(t.suffix).png"
             XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
         }
+
+        // 16. M18: Zero-Tab-Out Workspace Code Search (`⌘⌥F`) + Jump-to-Line Highlight in `FileViewerView`
+        for t in themes {
+            let s = makeDemoState(light: t.light)
+            let sid = s.sessions.first?.id ?? "sess-m18"
+            s.activeSessionId = sid
+            let demoLines = [
+                "import Foundation",
+                "",
+                "public struct ReviewForwardGuard {",
+                "    private var hostSwitchGen: UInt64 = 0",
+                "",
+                "    public mutating func beginFetch() -> UInt64 {",
+                "        hostSwitchGen &+= 1",
+                "        return hostSwitchGen",
+                "    }",
+                "",
+                "    public func isCurrent(_ gen: UInt64) -> Bool {",
+                "        return hostSwitchGen == gen",
+                "    }",
+                "}"
+            ]
+            s.filePreview = FilePreviewModel(
+                path: "apps/macos/Sources/SuperspaceCore/SuperspaceClient.swift",
+                kind: "code",
+                mime: "text/x-swift",
+                language: "swift",
+                size: 428,
+                truncated: false,
+                lines: demoLines,
+                error: nil
+            )
+            s.fileViewerHighlightPath = "apps/macos/Sources/SuperspaceCore/SuperspaceClient.swift"
+            s.fileViewerHighlightLine = 7
+            s.companionSlots = [.fileViewer]
+            s.codeSearchMatches = [
+                WorkspaceSearchMatchModel(
+                    path: "apps/macos/Sources/SuperspaceCore/SuperspaceClient.swift",
+                    line: 7,
+                    column: 9,
+                    preview: "hostSwitchGen &+= 1"
+                ),
+                WorkspaceSearchMatchModel(
+                    path: "apps/macos/Sources/SuperspaceCore/SuperspaceClient+Flow.swift",
+                    line: 142,
+                    column: 17,
+                    preview: "guard self.hostSwitchGen == capturedHostGen else { return }"
+                ),
+                WorkspaceSearchMatchModel(
+                    path: "server/codeSearch.ts",
+                    line: 84,
+                    column: 11,
+                    preview: "resolved = await resolveWorkspaceFile(cwd, relPath, guardedDirs);"
+                )
+            ]
+            s.codeSearchQuery = "hostSwitchGen"
+            s.snapSpaceSlotTransitions()
+            renderer.commandPalette.openCodeSearch(state: s)
+            renderer.commandPalette.updateQuery("hostSwitchGen", state: s)
+            let path = "\(outDir)/16-code-search-jump-\(t.suffix).png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+            renderer.commandPalette.close()
+        }
     }
 
     // MARK: - Wave-3 Milestone 9: Zero-Tab-Out Code & Plan Craft
@@ -11489,5 +11552,87 @@ final class SuperspaceCoreTests: XCTestCase {
         state.swiftuiPreviewMode = .simulator
         state.simulatorAppearanceLight = false
         XCTAssertFalse(state.effectiveSwiftUIPreviewLightMode)
+    }
+
+    func testM18WorkspaceCodeSearchPaletteAndFileViewerJumpToLine() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.sessions = [
+            SessionItem(
+                id: "sess-search", title: "Search test", projectName: "superspace", backend: "claude",
+                status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 100, pendingCount: 0
+            )
+        ]
+        state.activeSessionId = "sess-search"
+        let ctrl = WorkspaceController(state: state, selection: selection)
+
+        // 1. JSON parser sanitizes C1/Bidi controls and drops invalid line numbers
+        let rawJSON = """
+        {
+          "query": "hostSwitchGen",
+          "truncated": true,
+          "matches": [
+            { "path": "server/codeSearch.ts", "line": 42, "column": 5, "preview": "ok \\u009b31m\\u202ehostSwitchGen" },
+            { "path": "bad.ts", "line": 0, "column": 1, "preview": "ignored" }
+          ]
+        }
+        """.data(using: .utf8)!
+        let parsed = try XCTUnwrap(SuperspaceClient.parseCodeSearchResult(rawJSON))
+        XCTAssertTrue(parsed.truncated)
+        XCTAssertEqual(parsed.matches.count, 1)
+        XCTAssertEqual(parsed.matches[0].path, "server/codeSearch.ts")
+        XCTAssertEqual(parsed.matches[0].line, 42)
+        XCTAssertFalse(parsed.matches[0].preview.contains("\u{009B}"))
+        XCTAssertFalse(parsed.matches[0].preview.contains("\u{202E}"))
+
+        // 2. Command Palette exposes "Search workspace code" in root mode and switches to Code Search mode cleanly
+        ctrl.commandPalette.open(state: state)
+        ctrl.commandPalette.updateQuery("search workspace code", state: state)
+        XCTAssertTrue(ctrl.commandPalette.results.contains(where: { $0.action == .openCodeSearch }))
+
+        ctrl.openCodeSearch()
+        XCTAssertTrue(ctrl.commandPalette.isOpen)
+        XCTAssertTrue(ctrl.commandPalette.isCodeSearchMode)
+        state.codeSearchMatches = parsed.matches
+        ctrl.commandPalette.updateQuery("h", state: state)
+        XCTAssertTrue(ctrl.commandPalette.results.isEmpty, "1-char query must not show stale code matches")
+        ctrl.commandPalette.updateQuery("hostSwitchGen", state: state)
+        XCTAssertEqual(ctrl.commandPalette.results.count, 1)
+        XCTAssertEqual(ctrl.commandPalette.results[0].action, .openWorkspaceFileAtLine(path: "server/codeSearch.ts", line: 42))
+
+        // 3. Selecting a match opens FileViewerView, sets jump highlight, and scrolls target line into view
+        state.filePreview = FilePreviewModel(
+            path: "server/codeSearch.ts",
+            kind: "code",
+            mime: "text/typescript",
+            language: "ts",
+            size: 1024,
+            truncated: false,
+            lines: (1...60).map { "const line\($0) = \($0);" },
+            error: nil
+        )
+        ctrl.executePaletteCommand(.openWorkspaceFileAtLine(path: "server/codeSearch.ts", line: 42))
+        XCTAssertTrue(state.companionSlots.contains(.fileViewer))
+        XCTAssertEqual(state.fileViewerHighlightPath, "server/codeSearch.ts")
+        XCTAssertEqual(state.fileViewerHighlightLine, 42)
+        XCTAssertGreaterThan(state.fileViewerScrollY, 0)
+
+        // Render FileViewerView with highlighted target line in both Dark Obsidian and Light Opal
+        let slotRect = CGRect(x: 40, y: 20, width: 540, height: 600)
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = FileViewerView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .toggleReviewLinePin(_, source: .file, _, _, lineNumber: 42, _) = $0.action { return true }
+                return false
+            }))
+        }
     }
 }

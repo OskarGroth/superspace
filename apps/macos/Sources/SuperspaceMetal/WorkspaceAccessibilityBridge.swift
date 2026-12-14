@@ -680,6 +680,9 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "orb-companion-settings", title: explicit ?? "Companion Settings", approvalSnapshot: nil)
         case .openWorkspaceFile(let path):
             return ButtonDescriptor(key: "open-file-\(path)", title: explicit ?? "Open \(path)", approvalSnapshot: nil)
+        case .openWorkspaceFileAtLine(let path, let line):
+            let safePath = ReviewPinModel.sanitizeInline(path, maxChars: 120)
+            return ButtonDescriptor(key: "open-file-line-\(path)-\(line)", title: explicit ?? "Open \(safePath) line \(line)", approvalSnapshot: nil)
         case .askAgentFileViewer(let s, let e):
             return ButtonDescriptor(key: "file-ask-agent-\(s)-\(e)", title: explicit ?? "Ask agent", approvalSnapshot: nil)
         case .closeFileViewer:
@@ -808,7 +811,9 @@ final class WorkspaceAccessibilityBridge {
         case .requestCrossModelHandoff(let backend): return "Handoff to \(backend)"
         case .forkActiveSession: return "Fork Active Session"
         case .undoArtifactChange(_, let rev, _): return "Undo Artifact Change (Rev \(rev))"
-        case .openWorkspaceFile(let path): return "Open File \(path)"
+        case .openWorkspaceFile(let path): return "Open File \(ReviewPinModel.sanitizeInline(path, maxChars: 120))"
+        case .openWorkspaceFileAtLine(let path, let line): return "Open File \(ReviewPinModel.sanitizeInline(path, maxChars: 120)) line \(line)"
+        case .openCodeSearch: return "Search workspace code"
         case .launchCouncil: return "Launch cross-model council"
         }
     }
@@ -1013,6 +1018,7 @@ final class WorkspaceAccessibilityBridge {
         case (.cycleOrbVesselFinish, .cycleOrbVesselFinish): return true
         case (.openCompanionSettings, .openCompanionSettings): return true
         case (.openWorkspaceFile(let a), .openWorkspaceFile(let b)): return a == b
+        case (.openWorkspaceFileAtLine(let p1, let l1), .openWorkspaceFileAtLine(let p2, let l2)): return p1 == p2 && l1 == l2
         case (.askAgentFileViewer(let s1, let e1), .askAgentFileViewer(let s2, let e2)): return s1 == s2 && e1 == e2
         case (.closeFileViewer, .closeFileViewer): return true
         case (.submitDocumentReview(let a1, let c1, let r1), .submitDocumentReview(let a2, let c2, let r2)):

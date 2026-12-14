@@ -473,9 +473,15 @@ public enum FileViewerView {
                 let gutterRect = CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(gutterW), height: CGFloat(lineH))
                 let clippedGutterRect = gutterRect.intersection(bodyRect)
                 let isPinned = state.isReviewLinePinned(source: .file, path: preview.path, lineSide: "L", lineNumber: lineNumber)
+                let isJumpHighlight = (state.fileViewerHighlightPath == preview.path && state.fileViewerHighlightLine == lineNumber)
                 let isGutterHovered = !clippedGutterRect.isNull
                     && (state.hoverPointPt.map { clippedGutterRect.contains($0) } ?? false)
 
+                if isJumpHighlight && !isPinned {
+                    let jumpTint = mixColor(SIMD4<Float>(1.0, 1.0, 1.0, 0.068), SIMD4<Float>(0.08, 0.08, 0.10, 0.058), pal.light)
+                    ctx.addSolidRect(x: innerX, y: drawY, w: innerW, h: lineH, radius: 0, fill: jumpTint, opacity: alpha, clipPx: bodyClipPx)
+                    ctx.addSolidRect(x: innerX, y: drawY + 2, w: 2.0, h: lineH - 4, radius: 1.0, fill: pal.textSecondary, opacity: alpha * 0.72, clipPx: bodyClipPx)
+                }
                 if isPinned {
                     let pinRowTint = mixColor(SIMD4<Float>(0.36, 0.64, 0.96, 0.085), SIMD4<Float>(0.16, 0.44, 0.86, 0.075), pal.light)
                     ctx.addSolidRect(x: innerX, y: drawY, w: innerW, h: lineH, radius: 0, fill: pinRowTint, opacity: alpha, clipPx: bodyClipPx)

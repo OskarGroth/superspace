@@ -38,6 +38,8 @@ public enum PaletteAction: Equatable {
     case forkActiveSession
     case undoArtifactChange(artifactId: String, targetRevision: Int, expectedRevision: Int)
     case openWorkspaceFile(String)
+    case openWorkspaceFileAtLine(path: String, line: Int)
+    case openCodeSearch
     case launchCouncil(sessionId: String)
 }
 
@@ -69,6 +71,7 @@ public struct PaletteItem: Identifiable, Equatable {
 public final class CommandPaletteController {
     public var isOpen: Bool = false
     public var isFileMode: Bool = false
+    public var isCodeSearchMode: Bool = false
     public var query: String = ""
     public var selectedIndex: Int = 0
     public var results: [PaletteItem] = []
@@ -98,6 +101,7 @@ public final class CommandPaletteController {
     public func open(state: WorkspaceState) {
         isOpen = true
         isFileMode = false
+        isCodeSearchMode = false
         query = ""
         selectedIndex = 0
         subActionContext = nil
@@ -111,6 +115,21 @@ public final class CommandPaletteController {
     public func openFilePicker(state: WorkspaceState) {
         isOpen = true
         isFileMode = true
+        isCodeSearchMode = false
+        query = ""
+        selectedIndex = 0
+        subActionContext = nil
+        subActionQuery = ""
+        subActionSelectedIndex = 0
+        filteredSubActions = []
+        updateQuery("", state: state)
+    }
+
+    /// Opens the palette in Instant Workspace Code Search (`⌘⌥F`) mode, jumping directly to file:line in `FileViewerView`.
+    public func openCodeSearch(state: WorkspaceState) {
+        isOpen = true
+        isFileMode = false
+        isCodeSearchMode = true
         query = ""
         selectedIndex = 0
         subActionContext = nil
@@ -123,6 +142,7 @@ public final class CommandPaletteController {
     public func close() {
         isOpen = false
         isFileMode = false
+        isCodeSearchMode = false
         query = ""
         selectedIndex = 0
         results = []
@@ -355,8 +375,47 @@ public final class CommandPaletteController {
         let previousSelectedId = (selectedIndex >= 0 && selectedIndex < results.count) ? results[selectedIndex].id : nil
         query = q
 
-        let candidates = isFileMode ? buildFileCandidates(state: state) : buildCandidates(state: state)
         let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if isCodeSearchMode {
+            if trimmed.count < 2 {
+                results = []
+            } else {
+                results = state.codeSearchMatches.prefix(Self.maxResults).map { match in
+                    let base = (match.path as NSString).lastPathComponent
+                    let dir = (match.path as NSString).deletingLastPathComponent
+                    let compactDir: String = {
+                        if dir.isEmpty { return "Code" }
+                        let parts = dir.split(separator: "/")
+                        if parts.count <= 2 { return dir }
+                        return parts.suffix(2).joined(separator: "/")
+                    }()
+                    let safeBase = ReviewPinModel.sanitizeInline(base.isEmpty ? match.path : base, maxChars: 80)
+                    let safeDir = ReviewPinModel.sanitizeInline(compactDir, maxChars: 32)
+                    return PaletteItem(
+                        id: "codesearch:\(match.id)",
+                        title: "\(safeBase):L\(match.line)",
+                        subtitle: match.preview.isEmpty ? match.path : match.preview,
+                        category: safeDir,
+                        shortcut: nil,
+                        action: .openWorkspaceFileAtLine(path: match.path, line: match.line)
+                    )
+                }
+            }
+            if results.isEmpty {
+                selectedIndex = 0
+            } else if queryChanged {
+                selectedIndex = 0
+            } else if let prevId = previousSelectedId,
+                      let preservedIdx = results.firstIndex(where: { $0.id == prevId }) {
+                selectedIndex = preservedIdx
+            } else {
+                selectedIndex = max(0, min(selectedIndex, results.count - 1))
+            }
+            return
+        }
+
+        let candidates = isFileMode ? buildFileCandidates(state: state) : buildCandidates(state: state)
 
         if trimmed.isEmpty {
             if isFileMode {
@@ -622,6 +681,20 @@ public final class CommandPaletteController {
                 keywords: "council blind audit second opinion cross model review",
                 basePriority: 84
             ))
+        }
+        list.append(Candidate(
+            item: PaletteItem(
+                id: "cmd:workspace-code-search",
+                title: "Search workspace code",
+                subtitle: "Find text across session files and jump to line",
+                category: "Command",
+                shortcut: "⌘⌥F",
+                action: .openCodeSearch
+            ),
+            keywords: "search code grep find symbol workspace files jump line",
+            basePriority: 78
+        ))
+        if let active = state.activeSession, (active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
             let allBackends: [(id: String, label: String)] = [
                 ("claude", "Claude"),
                 ("codex", "Codex"),

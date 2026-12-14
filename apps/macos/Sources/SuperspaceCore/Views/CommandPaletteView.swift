@@ -124,6 +124,8 @@ public enum CommandPaletteView {
             let placeholder: String
             if isActionPanel {
                 placeholder = "Filter actions…"
+            } else if palette.isCodeSearchMode {
+                placeholder = "Search code across workspace…"
             } else if palette.isFileMode {
                 placeholder = "Open file in workspace…"
             } else {
@@ -178,6 +180,14 @@ public enum CommandPaletteView {
             let emptyMsg: String
             if isActionPanel {
                 emptyMsg = "No matching actions"
+            } else if palette.isCodeSearchMode {
+                if activeQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 {
+                    emptyMsg = "Type 2+ characters to search code across workspace…"
+                } else if state.codeSearchLoading {
+                    emptyMsg = "Searching workspace…"
+                } else {
+                    emptyMsg = "No code matches found"
+                }
             } else if palette.isFileMode {
                 emptyMsg = activeQuery.isEmpty ? "No files indexed in workspace yet" : "No matching files"
             } else {

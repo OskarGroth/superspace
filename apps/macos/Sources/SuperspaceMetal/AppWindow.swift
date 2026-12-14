@@ -672,6 +672,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.requestRender()
             }
         }
+        client.onCodeSearchUpdated = { [weak self] in
+            guard let self else { return }
+            if self.renderer.commandPalette.isOpen && self.renderer.commandPalette.isCodeSearchMode {
+                self.renderer.commandPalette.updateQuery(self.renderer.commandPalette.query, state: self.state)
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
         state.onSnapCapturedAppWindow = { [weak self] in
             guard let self else { return }
             let rawApp = self.state.capturedAppWindow?.appName ?? "window"
@@ -4471,6 +4479,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             } else {
                 controller.toggleCommandPalette()
             }
+            return true
+        case "f" where flags.contains(.option):
+            guard !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive,
+                  !state.terminalFocused,
+                  !state.webSlotFocused,
+                  state.focusTarget != .swiftuiPreview else {
+                return false
+            }
+            controller.openCodeSearch()
             return true
         case "f" where flags.contains(.shift):
             guard !state.newSessionSheet.isOpen,

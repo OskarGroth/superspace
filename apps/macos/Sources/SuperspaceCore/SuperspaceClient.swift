@@ -327,6 +327,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     public var onSpaceArtifactsUpdated: ((String?) -> Void)?
     public var onSessionChangesUpdated: ((String, SessionChangesModel) -> Void)?
     public var onSessionFilesUpdated: (() -> Void)?
+    public var onCodeSearchUpdated: (() -> Void)?
 
     /// Optional hook called on the main queue when `/api/sessions` SSE connects or reconnects.
     public var onSessionsConnected: (() -> Void)?
@@ -378,8 +379,10 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var inFlightCouncilSessionIds: Set<String> = []
     internal var flowDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
+    private var codeSearchFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
     private var sessionFilesDebounceTask: Task<Void, Never>?
+    private var codeSearchDebounceTask: Task<Void, Never>?
     private var outboxBySession: [String: [OutboxMessage]] = [:]
     private var confirmedServerEntryIdsBySession: [String: Set<String>] = [:]
 
@@ -707,11 +710,14 @@ public final class SuperspaceClient: @unchecked Sendable {
         reviewForwardSendGen &+= 1
         inFlightCouncilSessionIds.removeAll()
         sessionFilesFetchGen &+= 1
+        codeSearchFetchGen &+= 1
         filePreviewFetchGen &+= 1
         let prevFlowTask = flowDebounceTask
         let prevFilesTask = sessionFilesDebounceTask
+        let prevSearchTask = codeSearchDebounceTask
         flowDebounceTask = nil
         sessionFilesDebounceTask = nil
+        codeSearchDebounceTask = nil
         allowDemo = _allowDemoFallback
         stateLock.unlock()
 
@@ -720,6 +726,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevSpaces?.cancel()
         prevFlowTask?.cancel()
         prevFilesTask?.cancel()
+        prevSearchTask?.cancel()
         oldSession.invalidateAndCancel()
 
         if !allowDemo {
@@ -811,8 +818,14 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.composerEditor.reset(text: "")
             s.sessionFiles = []
             s.sessionFilesSessionId = nil
+            s.codeSearchMatches = []
+            s.codeSearchQuery = ""
+            s.codeSearchLoading = false
+            s.codeSearchTruncated = false
             s.filePreview = nil
             s.filePreviewLoadingPath = nil
+            s.fileViewerHighlightPath = nil
+            s.fileViewerHighlightLine = nil
             s.fileViewerScrollSpring.snap(to: 0)
             s.fileViewerScrollY = 0
             s.documentReviewFeedbackOpenForKey = nil
@@ -2314,6 +2327,139 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    public func beginCodeSearchFetch() -> UInt64 {
+        let prev: Task<Void, Never>? = stateLock.withLock {
+            codeSearchFetchGen &+= 1
+            let old = codeSearchDebounceTask
+            codeSearchDebounceTask = nil
+            return old
+        }
+        prev?.cancel()
+        return stateLock.withLock { codeSearchFetchGen }
+    }
+
+    public func cancelCodeSearchFetch() {
+        let prev: Task<Void, Never>? = stateLock.withLock {
+            codeSearchFetchGen &+= 1
+            let old = codeSearchDebounceTask
+            codeSearchDebounceTask = nil
+            return old
+        }
+        prev?.cancel()
+    }
+
+    /// Debounces live literal code search fetches while typing in `⌘⌥F` Workspace Code Search.
+    public func scheduleCodeSearchFetch(sessionId: String, query: String) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else {
+            cancelCodeSearchFetch()
+            return
+        }
+        let gen: UInt64 = stateLock.withLock {
+            codeSearchFetchGen &+= 1
+            return codeSearchFetchGen
+        }
+        let prevTask: Task<Void, Never>? = stateLock.withLock {
+            let old = codeSearchDebounceTask
+            codeSearchDebounceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, let self else { return }
+                _ = await self.fetchCodeSearch(sessionId: sessionId, query: trimmed, generation: gen)
+            }
+            return old
+        }
+        prevTask?.cancel()
+    }
+
+    /// Parses `GET /api/sessions/:id/search` JSON response into sanitized `WorkspaceSearchMatchModel` items.
+    public static func parseCodeSearchResult(_ data: Data) -> (matches: [WorkspaceSearchMatchModel], truncated: Bool)? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawMatches = obj["matches"] as? [[String: Any]] else {
+            return nil
+        }
+        let truncated = (obj["truncated"] as? Bool) ?? false
+        let matches: [WorkspaceSearchMatchModel] = rawMatches.compactMap { m in
+            guard let path = m["path"] as? String, !path.isEmpty,
+                  let line = m["line"] as? Int, line >= 1 else {
+                return nil
+            }
+            let col = (m["column"] as? Int) ?? 1
+            let preview = (m["preview"] as? String) ?? ""
+            return WorkspaceSearchMatchModel(path: path, line: line, column: col, preview: preview)
+        }
+        return (matches, truncated)
+    }
+
+    /// Executes a generation- and host-guarded literal workspace code search (`GET /api/sessions/:id/search?q=...`).
+    @discardableResult
+    public func fetchCodeSearch(
+        sessionId: String,
+        query: String,
+        generation: UInt64? = nil
+    ) async -> [WorkspaceSearchMatchModel]? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), trimmed.count >= 2,
+              let encodedSid = Self.encodePathSegment(sessionId) else {
+            return nil
+        }
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
+        let myGen = generation ?? stateLock.withLock {
+            codeSearchFetchGen &+= 1
+            return codeSearchFetchGen
+        }
+        guard var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/search"
+        comps.percentEncodedQuery = "q=\(Self.percentEncodeQueryValue(trimmed))&limit=30"
+        guard let url = comps.url else { return nil }
+
+        var req = URLRequest(url: url)
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            let parsed = ok ? Self.parseCodeSearchResult(data) : nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let s = self.state else { return }
+                let stillValid = self.stateLock.withLock {
+                    self.hostSwitchGen == myHostGen && self.codeSearchFetchGen == myGen
+                }
+                guard stillValid, self.originString == ctx.origin, s.activeSessionId == sessionId else { return }
+                s.codeSearchLoading = false
+                s.codeSearchQuery = trimmed
+                if let parsed {
+                    s.codeSearchMatches = parsed.matches
+                    s.codeSearchTruncated = parsed.truncated
+                } else {
+                    s.codeSearchMatches = []
+                    s.codeSearchTruncated = false
+                }
+                s.markDirty()
+                self.onCodeSearchUpdated?()
+            }
+            return parsed?.matches
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let s = self.state else { return }
+                let stillValid = self.stateLock.withLock {
+                    self.hostSwitchGen == myHostGen && self.codeSearchFetchGen == myGen
+                }
+                guard stillValid, self.originString == ctx.origin, s.activeSessionId == sessionId else { return }
+                s.codeSearchLoading = false
+                s.markDirty()
+                self.onCodeSearchUpdated?()
+            }
+            return nil
+        }
+    }
+
     /// Synchronously allocates the next generation for a file preview fetch so late-starting async tasks
     /// can never supersede a newer file selection.
     public func beginFilePreviewFetch() -> UInt64 {
@@ -2396,7 +2542,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     public func fetchFilePreview(
         sessionId: String,
         path: String,
-        generation: UInt64? = nil
+        generation: UInt64? = nil,
+        jumpToLine: Int? = nil
     ) async -> FilePreviewModel? {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), !path.isEmpty,
               let encodedSid = Self.encodePathSegment(sessionId) else {
@@ -2453,8 +2600,19 @@ public final class SuperspaceClient: @unchecked Sendable {
                 guard isLatest else { return }
                 s.filePreview = result
                 s.filePreviewLoadingPath = nil
-                s.fileViewerScrollSpring.snap(to: 0)
-                s.fileViewerScrollY = 0
+                if let target = jumpToLine, target >= 1, result.error == nil, result.isInlineTextKind, !result.lines.isEmpty {
+                    let clampedLine = max(1, min(target, result.lines.count))
+                    s.fileViewerHighlightPath = result.path
+                    s.fileViewerHighlightLine = clampedLine
+                    let targetY = max(0.0, Double(clampedLine - 4) * Double(FileViewerView.lineHeightPt))
+                    s.fileViewerScrollSpring.snap(to: targetY)
+                    s.fileViewerScrollY = targetY
+                } else {
+                    s.fileViewerHighlightPath = nil
+                    s.fileViewerHighlightLine = nil
+                    s.fileViewerScrollSpring.snap(to: 0)
+                    s.fileViewerScrollY = 0
+                }
                 s.markDirty()
             }
             return result

@@ -1460,6 +1460,21 @@ export interface FlowStream {
   canBlindAudit?: boolean;
 }
 
+/** One sanitized literal match returned by `GET /api/sessions/:id/search`. */
+export interface WorkspaceSearchMatch {
+  path: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+/** Bounded read-only workspace code search result (`GET /api/sessions/:id/search`). */
+export interface WorkspaceSearchResult {
+  query: string;
+  matches: WorkspaceSearchMatch[];
+  truncated: boolean;
+}
+
 export interface FlowSnoozeEntry {
   itemId: string;
   revision: string;

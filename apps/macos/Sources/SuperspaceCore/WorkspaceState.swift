@@ -362,6 +362,22 @@ public enum WebPreviewViewportMode: String, CaseIterable, Equatable, Sendable {
 }
 
 /// Read-only workspace file preview model populated by `GET /api/sessions/:id/file?meta=1`.
+public struct WorkspaceSearchMatchModel: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let path: String
+    public let line: Int
+    public let column: Int
+    public let preview: String
+
+    public init(path: String, line: Int, column: Int, preview: String) {
+        self.path = path
+        self.line = max(1, line)
+        self.column = max(1, column)
+        self.preview = ReviewPinModel.sanitizeInline(preview, maxChars: 160)
+        self.id = "\(path):\(self.line):\(self.column)"
+    }
+}
+
 public struct FilePreviewModel: Equatable, Sendable {
     public let path: String
     public let name: String
@@ -1449,6 +1465,7 @@ public enum HitAction {
 
     // Quick File Viewer, Document Review Bar & Responsive Web Preview actions
     case openWorkspaceFile(String)
+    case openWorkspaceFileAtLine(path: String, line: Int)
     case askAgentFileViewer(startLine: Int, endLine: Int)
     case closeFileViewer
     case submitDocumentReview(artifactId: String, action: String, expectedRevision: Int)
@@ -2157,6 +2174,12 @@ public final class WorkspaceState: @unchecked Sendable {
                     composerContainsRepoCode = false
                 }
                 resetReviewForwardPanelState()
+                codeSearchMatches = []
+                codeSearchQuery = ""
+                codeSearchLoading = false
+                codeSearchTruncated = false
+                fileViewerHighlightPath = nil
+                fileViewerHighlightLine = nil
                 onSwiftUISessionChanged?()
             }
         }
@@ -2283,11 +2306,17 @@ public final class WorkspaceState: @unchecked Sendable {
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
 
-    // Quick File Switcher (`⌘P`) & Pure-Metal File Viewer (`.fileViewer`)
+    // Quick File Switcher (`⌘P`), Workspace Code Search (`⌘⌥F`) & Pure-Metal File Viewer (`.fileViewer`)
     public var sessionFiles: [String] = []
     public var sessionFilesSessionId: String? = nil
+    public var codeSearchMatches: [WorkspaceSearchMatchModel] = []
+    public var codeSearchQuery: String = ""
+    public var codeSearchLoading: Bool = false
+    public var codeSearchTruncated: Bool = false
     public var filePreview: FilePreviewModel? = nil
     public var filePreviewLoadingPath: String? = nil
+    public var fileViewerHighlightPath: String? = nil
+    public var fileViewerHighlightLine: Int? = nil
     public var fileViewerScrollY: Double = 0
     public var fileViewerMaxScrollY: Double = 0
     public var fileViewerScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)

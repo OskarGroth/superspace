@@ -172,6 +172,10 @@ public final class WorkspaceController {
 
         // Close competing modal/overlay states when focus moves away
         if target != .commandPalette && commandPalette.isOpen {
+            if commandPalette.isCodeSearchMode {
+                client?.cancelCodeSearchFetch()
+                state.codeSearchLoading = false
+            }
             commandPalette.close()
         }
         if target != .settings {
@@ -402,14 +406,46 @@ public final class WorkspaceController {
         state.markDirty()
     }
 
-    /// Updates the root Command Palette query and triggers debounced server file search in File Mode.
+    /// Opens the `⌘⌥F` Instant Workspace Code Search inside the Liquid Glass Command Palette.
+    /// Guarded by caller against active modal sheets / Voice Mode; toggles closed if already open in code search mode.
+    public func openCodeSearch() {
+        if commandPalette.isOpen && commandPalette.isCodeSearchMode {
+            client?.cancelCodeSearchFetch()
+            state.codeSearchLoading = false
+            setFocus(.none)
+            return
+        }
+        client?.cancelCodeSearchFetch()
+        state.codeSearchMatches = []
+        state.codeSearchQuery = ""
+        state.codeSearchLoading = false
+        state.codeSearchTruncated = false
+        setFocus(.commandPalette)
+        commandPalette.openCodeSearch(state: state)
+        state.markDirty()
+    }
+
+    /// Updates the root Command Palette query and triggers debounced server file/code search when applicable.
     public func updateCommandPaletteQuery(_ query: String) {
         commandPalette.updateQuery(query, state: state)
-        if commandPalette.isFileMode,
-           let client,
-           let sid = activeSessionId,
-           !sid.isEmpty,
-           !sid.hasPrefix("offline-") {
+        if commandPalette.isCodeSearchMode {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count < 2 {
+                client?.cancelCodeSearchFetch()
+                state.codeSearchMatches = []
+                state.codeSearchQuery = ""
+                state.codeSearchLoading = false
+                state.codeSearchTruncated = false
+                commandPalette.updateQuery(query, state: state)
+            } else if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
+                state.codeSearchLoading = true
+                client.scheduleCodeSearchFetch(sessionId: sid, query: trimmed)
+            }
+        } else if commandPalette.isFileMode,
+                  let client,
+                  let sid = activeSessionId,
+                  !sid.isEmpty,
+                  !sid.hasPrefix("offline-") {
             client.scheduleSessionFilesFetch(sessionId: sid, query: query)
         }
         state.markDirty()
@@ -1753,44 +1789,10 @@ public final class WorkspaceController {
             executePaletteCommand(.openSettingsCategory(.companion))
 
         case .openWorkspaceFile(let path):
-            guard !path.isEmpty,
-                  !path.contains("\n"),
-                  !path.contains("\r"),
-                  !path.contains("\0") else { return }
-            pauseFollowIfUserNavigated(reason: "openWorkspaceFile")
-            state.showOrbQuickMenu = false
-            setFocus(.none)
-            let hadWeb = state.hasWebSlotOpen
-            let hadAppWindow = state.hasAppWindowSlotOpen
-            if !state.companionSlots.contains(.fileViewer) {
-                if state.companionSlots.count < 2 {
-                    state.companionSlots.append(.fileViewer)
-                } else {
-                    state.companionSlots[1] = .fileViewer
-                }
-            }
-            if let idx = state.companionSlots.firstIndex(of: .fileViewer) {
-                state.activeFullscreenSlotIndex = idx
-            }
-            state.filePreviewLoadingPath = path
-            if state.filePreview?.path != path {
-                state.filePreview = nil
-            }
-            state.fileViewerScrollSpring.snap(to: 0)
-            state.fileViewerScrollY = 0
-            if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
-                let gen = client.beginFilePreviewFetch()
-                Task { _ = await client.fetchFilePreview(sessionId: sid, path: path, generation: gen) }
-            }
-            if hadWeb != state.hasWebSlotOpen {
-                state.onWebContentChanged?()
-            }
-            if hadAppWindow && !state.hasAppWindowSlotOpen {
-                state.onStopAppWindowCapture?()
-            }
-            hostDelegate?.syncOSRLifecycle()
-            hostDelegate?.syncTerminalLifecycle()
-            state.markDirty()
+            openWorkspaceFileImpl(path: path, jumpToLine: nil)
+
+        case .openWorkspaceFileAtLine(let path, let line):
+            openWorkspaceFileImpl(path: path, jumpToLine: max(1, line))
 
         case .askAgentFileViewer(let startLine, let endLine):
             // Strictly draft-only: stages bounded fenced Markdown excerpt (<= 80 lines, <= 4,000 chars)
@@ -2614,9 +2616,67 @@ public final class WorkspaceController {
         case .openWorkspaceFile(let path):
             handle(action: .openWorkspaceFile(path))
 
+        case .openWorkspaceFileAtLine(let path, let line):
+            handle(action: .openWorkspaceFileAtLine(path: path, line: line))
+
+        case .openCodeSearch:
+            openCodeSearch()
+
         case .launchCouncil(let sessionId):
             handle(action: .launchCouncil(sessionId: sessionId))
         }
+    }
+
+    private func openWorkspaceFileImpl(path: String, jumpToLine: Int?) {
+        guard !path.isEmpty,
+              !path.contains("\n"),
+              !path.contains("\r"),
+              !path.contains("\0") else { return }
+        pauseFollowIfUserNavigated(reason: "openWorkspaceFile")
+        state.showOrbQuickMenu = false
+        setFocus(.none)
+        let hadWeb = state.hasWebSlotOpen
+        let hadAppWindow = state.hasAppWindowSlotOpen
+        if !state.companionSlots.contains(.fileViewer) {
+            if state.companionSlots.count < 2 {
+                state.companionSlots.append(.fileViewer)
+            } else {
+                state.companionSlots[1] = .fileViewer
+            }
+        }
+        if let idx = state.companionSlots.firstIndex(of: .fileViewer) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        let alreadyLoadedSameFile = (state.filePreview?.path == path && state.filePreview?.error == nil)
+        state.filePreviewLoadingPath = path
+        if !alreadyLoadedSameFile {
+            state.filePreview = nil
+        }
+        if let line = jumpToLine, line >= 1 {
+            state.fileViewerHighlightPath = path
+            state.fileViewerHighlightLine = line
+            let targetY = max(0.0, Double(line - 4) * Double(FileViewerView.lineHeightPt))
+            state.fileViewerScrollSpring.snap(to: targetY)
+            state.fileViewerScrollY = targetY
+        } else {
+            state.fileViewerHighlightPath = nil
+            state.fileViewerHighlightLine = nil
+            state.fileViewerScrollSpring.snap(to: 0)
+            state.fileViewerScrollY = 0
+        }
+        if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
+            let gen = client.beginFilePreviewFetch()
+            Task { _ = await client.fetchFilePreview(sessionId: sid, path: path, generation: gen, jumpToLine: jumpToLine) }
+        }
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        if hadAppWindow && !state.hasAppWindowSlotOpen {
+            state.onStopAppWindowCapture?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+        state.markDirty()
     }
 
     /// Dispatches a strictly safe Ari Voice Pulse navigation/triage command.
