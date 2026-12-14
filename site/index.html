@@ -156,26 +156,44 @@
             </p>
           </div>
 
-          <div class="companion-stage">
-            <div class="companion-frame">
-              <video
-                id="ari-video"
-                src="/ari-showcase.mp4"
-                poster="/ari-showcase-poster.jpg"
-                autoplay
-                muted
-                loop
-                playsinline
-                preload="metadata"
-                aria-label="Ari Companion Orb showcase transitioning across Calm, Listening, Ferrofluid, Exploring, Orchestrating, Converging, Needs you, Eureka, Eyes emotes, and Dark Obsidian to Light Opal split"
-              ></video>
-              <div class="companion-controls" role="group" aria-label="Ari showcase playback">
-                <button type="button" class="video-pill" id="ari-sound-btn" aria-pressed="false">
-                  Sound off
-                </button>
-                <button type="button" class="video-pill" id="ari-play-btn" aria-pressed="false">
-                  Pause
-                </button>
+          <div class="companion-showcase" data-companion-showcase>
+            <canvas class="orb-canvas" data-orb-canvas aria-hidden="true"></canvas>
+
+            <div class="orb-shell">
+              <div class="orb-top-actions" role="group" aria-label="Companion Orb demo actions">
+                <button type="button" class="orb-pill" data-orb-celebrate>Celebrate</button>
+                <button type="button" class="orb-pill" data-orb-journey aria-pressed="false">Auto journey</button>
+                <button type="button" class="orb-pill" data-orb-mic aria-pressed="false">Use mic</button>
+                <button type="button" class="orb-pill" data-orb-refract aria-pressed="false">Refract</button>
+              </div>
+
+              <div class="orb-center">
+                <div
+                  class="orb-hero-slot"
+                  data-orb-hero
+                  role="img"
+                  aria-label="Interactive Ari Companion Orb — move pointer to guide Ari's gaze or click to interact"
+                ></div>
+
+                <div class="orb-meta">
+                  <div class="orb-title" data-orb-title>Eyes · Curious</div>
+                  <div class="orb-sub" data-orb-sub>
+                    Luminous liquid-glass presence that tracks your cursor, blinks, and expresses emotes.
+                  </div>
+                </div>
+
+                <div class="orb-mind-rail" data-orb-mind-rail role="group" aria-label="Cognitive projection state"></div>
+                <div class="orb-emote-rail" data-orb-emote-rail role="group" aria-label="Eye emote"></div>
+                <div class="orb-color-rail" data-orb-color-rail role="group" aria-label="Eye color"></div>
+              </div>
+
+              <div class="orb-footer">
+                <div class="orb-capsule">
+                  <span class="orb-mini orb-cap-mini" data-orb-cap aria-hidden="true"></span>
+                  <span class="orb-cap-text" data-orb-cap-text>Curious &amp; watching</span>
+                  <small>20 px</small>
+                </div>
+                <div class="orb-strip" data-orb-strip role="group" aria-label="Live projection strip"></div>
               </div>
             </div>
           </div>

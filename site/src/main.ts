@@ -1,4 +1,5 @@
 import './styles.css';
+import { mountCompanionOrbShowcase, type CompanionOrbController } from './companion-orb';
 
 const themeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-theme-btn]'));
 const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
@@ -71,6 +72,7 @@ for (const btn of stageTabs) {
 }
 
 const THEME_STORAGE_KEY = 'superspace-site-theme';
+let orbShowcase: CompanionOrbController | null = null;
 
 function readStoredTheme(): 'dark' | 'light' {
   try {
@@ -82,6 +84,7 @@ function readStoredTheme(): 'dark' | 'light' {
 
 function applyTheme(theme: 'dark' | 'light', syncStage = false, persist = false) {
   document.documentElement.dataset.theme = theme;
+  orbShowcase?.setTheme(theme);
   if (persist) {
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, theme);
@@ -182,40 +185,8 @@ for (const block of Array.from(document.querySelectorAll<HTMLElement>('[data-cmd
   setTab('demo');
 }
 
-// Ari Companion Orb showcase video controls (autoplay muted by default; 1-click unmute for live Ari voice)
-const ariVideo = document.getElementById('ari-video') as HTMLVideoElement | null;
-const ariSoundBtn = document.getElementById('ari-sound-btn') as HTMLButtonElement | null;
-const ariPlayBtn = document.getElementById('ari-play-btn') as HTMLButtonElement | null;
-
-if (ariVideo && ariSoundBtn && ariPlayBtn) {
-  const syncAriControls = () => {
-    const soundOn = !ariVideo.muted;
-    ariSoundBtn.textContent = soundOn ? 'Sound on' : 'Sound off';
-    ariSoundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
-    const paused = ariVideo.paused;
-    ariPlayBtn.textContent = paused ? 'Play' : 'Pause';
-    ariPlayBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
-  };
-
-  ariSoundBtn.addEventListener('click', () => {
-    ariVideo.muted = !ariVideo.muted;
-    if (!ariVideo.muted) {
-      if (ariVideo.currentTime > 36) ariVideo.currentTime = 0;
-      void ariVideo.play().catch(() => {});
-    }
-    syncAriControls();
-  });
-
-  ariPlayBtn.addEventListener('click', () => {
-    if (ariVideo.paused) {
-      void ariVideo.play().catch(() => {});
-    } else {
-      ariVideo.pause();
-    }
-    syncAriControls();
-  });
-
-  ariVideo.addEventListener('play', syncAriControls);
-  ariVideo.addEventListener('pause', syncAriControls);
-  syncAriControls();
+// Mount live interactive WebGL2 Ari Companion Orb showcase
+const showcaseRoot = document.querySelector<HTMLElement>('[data-companion-showcase]');
+if (showcaseRoot) {
+  orbShowcase = mountCompanionOrbShowcase(showcaseRoot, readStoredTheme());
 }
