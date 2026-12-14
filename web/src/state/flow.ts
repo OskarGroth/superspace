@@ -8,8 +8,8 @@
 // - Snooze & unsnooze ALWAYS re-fetch `/api/flow` on completion or failure so client state never drifts from host truth.
 // - Ari Voice Pulse is strictly read-only summary audio (20–55 words); it NEVER triggers approvals or mutations.
 
-import type { Artifact, DecisionPayload, FlowItem, FlowSnapshot, FlowStream } from '../../../shared/types.ts';
-import { fetchFlow, postHeaders, snoozeFlowItem, unsnoozeFlowItem } from '../api.ts';
+import type { Artifact, BackendId, DecisionPayload, FlowItem, FlowSnapshot, FlowStream } from '../../../shared/types.ts';
+import { fetchFlow, post, postHeaders, sessionPath, snoozeFlowItem, unsnoozeFlowItem } from '../api.ts';
 import { Store } from './store.ts';
 
 export const DEFAULT_FLOW_SNOOZE_MS = 15 * 60 * 1000;
@@ -27,12 +27,28 @@ export interface PendingDisappearedDecision {
   title: string;
 }
 
+export interface FlowBlindAuditState {
+  status: 'pending' | 'started' | 'error';
+  backend: BackendId;
+  auditorSessionId?: string;
+  message: string;
+}
+
+export interface LaunchBlindAuditResult {
+  ok: boolean;
+  backend: BackendId;
+  auditorSessionId?: string;
+  message: string;
+}
+
 export interface FlowState {
   open: boolean;
   snapshot: FlowSnapshot | null;
   displayMode: FlowDisplayMode;
   /** Stable FlowItem.id of the focused item (NEVER a list index). */
   selectedItemId: string | null;
+  /** Selected project filter in Overview mode (`null` = All). Auto-resets when project disappears. */
+  selectedProject: string | null;
   showSnoozed: boolean;
   /** Shown ONLY when the currently viewed decision artifact is confirmed withdrawn by a worker. */
   withdrawnBanner: FlowWithdrawnBanner | null;
@@ -44,6 +60,8 @@ export interface FlowState {
   decisionDrafts: Record<string, string>;
   /** Revision-bound decision note draft map: `${artifactId}#${revision}` -> note. */
   decisionNotes: Record<string, string>;
+  /** Per-session 1-click blind cross-model audit feedback in Overview mode. */
+  blindAuditBySession: Record<string, FlowBlindAuditState>;
 }
 
 export function initialFlowState(): FlowState {
@@ -52,6 +70,7 @@ export function initialFlowState(): FlowState {
     snapshot: null,
     displayMode: 'focus',
     selectedItemId: null,
+    selectedProject: null,
     showSnoozed: false,
     withdrawnBanner: null,
     pendingDisappearedDecision: null,
@@ -59,6 +78,7 @@ export function initialFlowState(): FlowState {
     error: null,
     decisionDrafts: {},
     decisionNotes: {},
+    blindAuditBySession: {},
   };
 }
 
@@ -291,11 +311,13 @@ export function reconcileFlowSnapshot(
 
   const nextDrafts = pruneDecisionDrafts(prev.decisionDrafts, nextSnapshot);
   const nextNotes = pruneDecisionDrafts(prev.decisionNotes, nextSnapshot);
+  const nextSelectedProject = resolveSelectedProject(prev.selectedProject, nextSnapshot);
 
   return {
     ...prev,
     snapshot: nextSnapshot,
     selectedItemId: nextSelectedId,
+    selectedProject: nextSelectedProject,
     withdrawnBanner: promotedBanner ?? prev.withdrawnBanner,
     pendingDisappearedDecision: carriedPending,
     loading: false,
@@ -386,6 +408,47 @@ export function groupOverviewStreams(streams: readonly FlowStream[]): GroupedOve
     else idle.push(s);
   }
   return { needsYou, working, ready, idle };
+}
+
+/**
+ * Reconciles the Overview project filter against `snapshot.digest.distinctProjects`.
+ * Auto-resets back to `null` ("All") whenever <= 1 project exists or the selected project
+ * disappears on a subsequent refresh (no empty ghost filter).
+ */
+export function resolveSelectedProject(
+  selectedProject: string | null,
+  snapshot: FlowSnapshot | null,
+): string | null {
+  if (!selectedProject) return null;
+  const projects = snapshot?.digest?.distinctProjects ?? [];
+  if (projects.length <= 1) return null;
+  return projects.includes(selectedProject) ? selectedProject : null;
+}
+
+/** Filters Overview workstreams by active project (`null` = All). */
+export function filterStreamsByProject(
+  streams: readonly FlowStream[],
+  selectedProject: string | null,
+): FlowStream[] {
+  if (!selectedProject) return [...streams];
+  return streams.filter((s) => s.projectName === selectedProject);
+}
+
+/** Filters Overview outcomes by active project (`null` = All). */
+export function filterOutcomesByProject(
+  outcomes: readonly FlowItem[],
+  selectedProject: string | null,
+): FlowItem[] {
+  if (!selectedProject) return [...outcomes];
+  return outcomes.filter((o) => o.projectName === selectedProject);
+}
+
+/** Picks a contrasting model family for 1-click blind cross-model review. */
+export function pickContrastingAuditBackend(backend?: BackendId): BackendId {
+  if (backend === 'claude') return 'codex';
+  if (backend === 'codex') return 'claude';
+  if (backend === 'antigravity') return 'codex';
+  return 'codex';
 }
 
 // ---- Ari Voice Pulse Brief Composer (20–55 words, strictly read-only) ------------------
@@ -553,15 +616,31 @@ export function openFlow(mode?: FlowDisplayMode): void {
 
 export function closeFlow(): void {
   stopWebVoicePulse();
-  flowStore.update((cur) =>
-    cur.open
-      ? { ...cur, open: false, withdrawnBanner: null, pendingDisappearedDecision: null }
-      : cur,
-  );
+  flowStore.update((cur) => {
+    if (!cur.open) return cur;
+    const pendingAudits: Record<string, FlowBlindAuditState> = {};
+    for (const [sid, entry] of Object.entries(cur.blindAuditBySession)) {
+      if (entry.status === 'pending') pendingAudits[sid] = entry;
+    }
+    return {
+      ...cur,
+      open: false,
+      withdrawnBanner: null,
+      pendingDisappearedDecision: null,
+      blindAuditBySession: pendingAudits,
+    };
+  });
 }
 
 export function setFlowDisplayMode(displayMode: FlowDisplayMode): void {
   flowStore.update((cur) => (cur.displayMode === displayMode ? cur : { ...cur, displayMode }));
+}
+
+export function setFlowProjectFilter(projectName: string | null): void {
+  flowStore.update((cur) => {
+    const next = resolveSelectedProject(projectName, cur.snapshot);
+    return cur.selectedProject === next ? cur : { ...cur, selectedProject: next };
+  });
 }
 
 export function selectFlowItem(itemId: string | null): void {
@@ -728,6 +807,93 @@ export async function unsnoozeFlow(
     }
     return false;
   }
+}
+
+// ---- 1-Click Blind Cross-Model Audit Launch --------------------------------------------
+
+const inFlightBlindAudits = new Map<string, Promise<LaunchBlindAuditResult>>();
+
+function makeWebAuditClientId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `web-audit-${crypto.randomUUID()}`;
+  }
+  return `web-audit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Launches a 1-click blind cross-model review on a ready workstream (`POST /api/sessions/:id/review`).
+ * Guarded against duplicate in-flight clicks per `sessionId`, surfaces calm status/error feedback,
+ * and refreshes `/api/flow` on success.
+ */
+export function launchBlindAudit(
+  sessionId: string,
+  sourceBackend?: BackendId,
+  artifactsById?: ReadonlyMap<string, Artifact>,
+): Promise<LaunchBlindAuditResult> {
+  const existing = inFlightBlindAudits.get(sessionId);
+  if (existing) return existing;
+
+  const contrasting = pickContrastingAuditBackend(sourceBackend);
+  const clientId = makeWebAuditClientId();
+
+  flowStore.update((cur) => ({
+    ...cur,
+    blindAuditBySession: {
+      ...cur.blindAuditBySession,
+      [sessionId]: { status: 'pending', backend: contrasting, message: 'Auditing…' },
+    },
+  }));
+
+  let task!: Promise<LaunchBlindAuditResult>;
+  task = (async (): Promise<LaunchBlindAuditResult> => {
+    try {
+      const res = await post<{ id?: string }>(sessionPath(sessionId, 'review'), {
+        backend: contrasting,
+        clientId,
+      });
+      const auditorSessionId = typeof res?.id === 'string' && res.id ? res.id : undefined;
+      const entry: FlowBlindAuditState = {
+        status: 'started',
+        backend: contrasting,
+        ...(auditorSessionId ? { auditorSessionId } : {}),
+        message: 'Audit started',
+      };
+      flowStore.update((cur) => ({
+        ...cur,
+        blindAuditBySession: {
+          ...cur.blindAuditBySession,
+          [sessionId]: entry,
+        },
+      }));
+      await refreshFlow(artifactsById);
+      return {
+        ok: true,
+        backend: contrasting,
+        ...(auditorSessionId ? { auditorSessionId } : {}),
+        message: 'Audit started',
+      };
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Could not start blind audit';
+      flowStore.update((cur) => ({
+        ...cur,
+        blindAuditBySession: {
+          ...cur.blindAuditBySession,
+          [sessionId]: { status: 'error', backend: contrasting, message },
+        },
+      }));
+      return { ok: false, backend: contrasting, message };
+    } finally {
+      if (inFlightBlindAudits.get(sessionId) === task) {
+        inFlightBlindAudits.delete(sessionId);
+      }
+    }
+  })();
+
+  inFlightBlindAudits.set(sessionId, task);
+  return task;
 }
 
 // ---- Web Audio + SpeechSynthesis 1-Tap Ari Voice Pulse Playback ------------------------
@@ -946,4 +1112,65 @@ export async function speakWebVoicePulse(
   } finally {
     if (activePulseAbort === ac) activePulseAbort = null;
   }
+}
+
+const CATCH_UP_SAFE_FALLBACK = 'Your catch-up brief is ready on screen.';
+
+function stripControlChars(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? ' ' : input[i]!;
+  }
+  return out;
+}
+
+/**
+ * Sanitizes a host `digest.spokenBrief` into plain, calm, read-only speech:
+ * strips HTML/control chars/markdown punctuation and removes any clause containing
+ * imperative or approval-impersonating phrasing. Never triggers approvals.
+ */
+export function sanitizeCatchUpBrief(
+  raw: string | undefined,
+  fallbackSnapshot?: FlowSnapshot,
+): string {
+  if (!raw) {
+    return fallbackSnapshot ? composeWebVoicePulse(fallbackSnapshot) : '';
+  }
+  const stripped = stripControlChars(raw.replace(/<[^>]*>/g, ' '))
+    .replace(/[`*_#~<>[\]{}|\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) {
+    return fallbackSnapshot ? composeWebVoicePulse(fallbackSnapshot) : '';
+  }
+
+  const sentences = stripped.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const safeSentences = sentences.filter((s) => !INSTRUCTION_IMPERSONATION_RE.test(s));
+  const joined = safeSentences.join(' ').trim();
+  if (!joined) {
+    return fallbackSnapshot ? composeWebVoicePulse(fallbackSnapshot) : CATCH_UP_SAFE_FALLBACK;
+  }
+
+  const words = joined.split(/\s+/).filter(Boolean);
+  if (words.length <= 65) return joined;
+  const capped = words
+    .slice(0, 65)
+    .join(' ')
+    .replace(/[,:;\-–—]+$/, '');
+  return /[.!?]$/.test(capped) ? capped : `${capped}.`;
+}
+
+/**
+ * Speaks the "Since You Were Away" Catch-Up Brief strictly through local-only speech
+ * (sanitized plain text, local host TTS or `localService === true` browser voice only —
+ * never sends text to remote/cloud TTS, never triggers approvals).
+ */
+export async function speakCatchUpBrief(
+  rawBrief: string | undefined,
+  fallbackSnapshot?: FlowSnapshot,
+): Promise<'host-tts' | 'speech-synthesis' | 'unavailable'> {
+  const safeText = sanitizeCatchUpBrief(rawBrief, fallbackSnapshot);
+  if (!safeText) return 'unavailable';
+  return speakWebVoicePulse(safeText);
 }

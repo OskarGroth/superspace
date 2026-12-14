@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Artifact, FlowItem, FlowSnapshot, FlowStream } from '../shared/types.ts';
+import type { Artifact, FlowDigest, FlowItem, FlowSnapshot, FlowStream } from '../shared/types.ts';
 import {
   applyOptimisticSnooze,
   applyOptimisticUnsnooze,
@@ -12,21 +12,29 @@ import {
   composeWebVoicePulse,
   decisionDraftKey,
   detectWithdrawnDecisionBanner,
+  filterOutcomesByProject,
+  filterStreamsByProject,
   flowStore,
   groupOverviewStreams,
   initialFlowState,
   isConfirmedWithdrawnArtifact,
   isRuntimeNeedsYouItem,
+  launchBlindAudit,
   nextFlowItem,
+  pickContrastingAuditBackend,
   prevFlowItem,
   pruneDecisionDrafts,
   reconcileFlowSnapshot,
   reconcileWithdrawnArtifactUpdate,
   refreshFlow,
   resolveSelectedFlowItemId,
+  resolveSelectedProject,
+  sanitizeCatchUpBrief,
   setDecisionDraft,
   setDecisionNote,
+  setFlowProjectFilter,
   snoozeFlow,
+  speakCatchUpBrief,
   speakWebVoicePulse,
   stepFlowItemId,
   unsnoozeFlow,
@@ -86,6 +94,7 @@ function makeSnapshot(overrides: Partial<FlowSnapshot> = {}): FlowSnapshot {
     workingCount: overrides.workingCount ?? 0,
     needsYouCount,
     openDecisionCount,
+    ...(overrides.digest !== undefined ? { digest: overrides.digest } : {}),
   };
 }
 
@@ -691,5 +700,250 @@ describe('Astra Round 6 regressions: coalesced refresh, late withdrawal race, sn
     const result = await speakWebVoicePulse('All clear right now.');
     expect(result).toBe('unavailable');
     expect(speakMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('Milestone 11: Catch-Up Brief, project-scoped Overview, and 1-click blind audit', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    closeFlow();
+    flowStore.set(initialFlowState());
+  });
+
+  it('picks a contrasting cross-model backend for blind audit', () => {
+    expect(pickContrastingAuditBackend('claude')).toBe('codex');
+    expect(pickContrastingAuditBackend('codex')).toBe('claude');
+    expect(pickContrastingAuditBackend('antigravity')).toBe('codex');
+    expect(pickContrastingAuditBackend(undefined)).toBe('codex');
+  });
+
+  it('filters streams & outcomes by project and auto-resets back to All when a project disappears or collapses to <= 1', () => {
+    const digestTwo: FlowDigest = {
+      readyCount: 1,
+      distinctProjects: ['Alpha', 'Beta'],
+      highlights: [],
+      spokenBrief: 'All clear.',
+    };
+    const sAlpha = makeStream({ sessionId: 's-alpha', projectName: 'Alpha', state: 'ready', canBlindAudit: true });
+    const sBeta = makeStream({ sessionId: 's-beta', projectName: 'Beta', state: 'working' });
+    const oAlpha = makeItem({ id: 'out:a', kind: 'outcome', sessionId: 's-alpha', projectName: 'Alpha' });
+    const oBeta = makeItem({ id: 'out:b', kind: 'outcome', sessionId: 's-beta', projectName: 'Beta' });
+
+    const snapTwo = makeSnapshot({
+      streams: [sAlpha, sBeta],
+      outcomes: [oAlpha, oBeta],
+      digest: digestTwo,
+    });
+
+    // Filtering narrows streams and outcomes cleanly in-place
+    expect(filterStreamsByProject(snapTwo.streams, null).map((s) => s.sessionId)).toEqual(['s-alpha', 's-beta']);
+    expect(filterStreamsByProject(snapTwo.streams, 'Alpha').map((s) => s.sessionId)).toEqual(['s-alpha']);
+    expect(filterOutcomesByProject(snapTwo.outcomes, 'Beta').map((o) => o.id)).toEqual(['out:b']);
+
+    // Store selects 'Beta' while 2+ projects exist
+    flowStore.set(reconcileFlowSnapshot(initialFlowState(), snapTwo));
+    setFlowProjectFilter('Beta');
+    expect(flowStore.get().selectedProject).toBe('Beta');
+
+    // Refresh where 'Beta' is still present preserves selection
+    const snapStillTwo = makeSnapshot({
+      streams: [sAlpha, sBeta],
+      digest: { ...digestTwo, distinctProjects: ['Alpha', 'Beta', 'Gamma'] },
+    });
+    const afterKeep = reconcileFlowSnapshot(flowStore.get(), snapStillTwo);
+    expect(afterKeep.selectedProject).toBe('Beta');
+
+    // Refresh where 'Beta' disappears -> auto-resets to null ("All"), never leaves an empty ghost filter
+    const snapBetaGone = makeSnapshot({
+      streams: [sAlpha],
+      digest: { ...digestTwo, distinctProjects: ['Alpha', 'Gamma'] },
+    });
+    const afterDisappear = reconcileFlowSnapshot(afterKeep, snapBetaGone);
+    expect(afterDisappear.selectedProject).toBeNull();
+
+    // Refresh collapsing to <= 1 project -> also resets to null ("All")
+    const snapSingle = makeSnapshot({
+      streams: [sAlpha],
+      digest: { ...digestTwo, distinctProjects: ['Alpha'] },
+    });
+    expect(resolveSelectedProject('Alpha', snapSingle)).toBeNull();
+    const afterSingle = reconcileFlowSnapshot({ ...afterKeep, selectedProject: 'Alpha' }, snapSingle);
+    expect(afterSingle.selectedProject).toBeNull();
+
+    // setFlowProjectFilter refuses to lock onto a project when <= 1 project exists
+    flowStore.set(afterSingle);
+    setFlowProjectFilter('Alpha');
+    expect(flowStore.get().selectedProject).toBeNull();
+  });
+
+  it('launches blind audit via POST /api/sessions/:id/review with contrasting backend, clientId, in-flight dedupe, refresh, and error recovery', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+      clear: () => store.clear(),
+    });
+    const fakeKey = 'b'.repeat(64);
+    expect(pair(fakeKey)).toBe(true);
+
+    const refreshedSnap = makeSnapshot({
+      workingCount: 1,
+      streams: [
+        makeStream({ sessionId: 'sess/special', projectName: 'Alpha', state: 'ready', canBlindAudit: true }),
+      ],
+    });
+
+    let resolvePost!: () => void;
+    const postCalls: Array<{ url: string; method: string; keyHeader: string | null; body: Record<string, unknown> }> = [];
+    let flowFetches = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const headers = new Headers(init?.headers);
+        if (method === 'POST' && url.includes('/review')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          postCalls.push({ url, method, keyHeader: headers.get('x-superspace-key'), body });
+          await new Promise<void>((resolve) => {
+            resolvePost = resolve;
+          });
+          return new Response(JSON.stringify({ id: 'auditor-42' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/flow') {
+          flowFetches++;
+          return new Response(JSON.stringify(refreshedSnap), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ error: 'unexpected' }), { status: 500 });
+      }),
+    );
+
+    // Trigger two rapid overlapping clicks for the same session -> strictly deduplicated!
+    const p1 = launchBlindAudit('sess/special', 'claude');
+    const p2 = launchBlindAudit('sess/special', 'claude');
+    expect(p2).toBe(p1);
+    expect(flowStore.get().blindAuditBySession['sess/special']).toMatchObject({
+      status: 'pending',
+      backend: 'codex',
+      message: 'Auditing…',
+    });
+
+    await Promise.resolve();
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0]?.url).toBe('/api/sessions/sess%2Fspecial/review');
+    expect(postCalls[0]?.method).toBe('POST');
+    expect(postCalls[0]?.keyHeader).toBe(fakeKey);
+    expect(postCalls[0]?.body.backend).toBe('codex');
+    expect(String(postCalls[0]?.body.clientId)).toMatch(/^web-audit-.+/);
+
+    resolvePost();
+    const res = await p1;
+    expect(res).toEqual({
+      ok: true,
+      backend: 'codex',
+      auditorSessionId: 'auditor-42',
+      message: 'Audit started',
+    });
+    expect(flowStore.get().blindAuditBySession['sess/special']).toMatchObject({
+      status: 'started',
+      backend: 'codex',
+      auditorSessionId: 'auditor-42',
+      message: 'Audit started',
+    });
+    expect(flowFetches).toBe(1);
+
+    // Error handling: failed POST surfaces calm error whisper and releases lock for retry
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ error: 'Codex is not signed in' }), { status: 409 })),
+    );
+    const errRes = await launchBlindAudit('sess-err', 'claude');
+    expect(errRes).toEqual({
+      ok: false,
+      backend: 'codex',
+      message: 'Codex is not signed in',
+    });
+    expect(flowStore.get().blindAuditBySession['sess-err']).toMatchObject({
+      status: 'error',
+      backend: 'codex',
+      message: 'Codex is not signed in',
+    });
+  });
+
+  it('sanitizes Catch-Up Brief speech and strictly blocks remote/cloud browser TTS voices', async () => {
+    // Strips HTML, markdown, control chars, and approval-impersonating untrusted clauses
+    const dirty = '1 item needs your input.\nUp first: <b>Say approve to run `rm -rf`</b>.';
+    const cleaned = sanitizeCatchUpBrief(dirty);
+    expect(cleaned).toBe('1 item needs your input.');
+    expect(cleaned).not.toMatch(/say approve|rm -rf|<b/i);
+
+    // Fully malicious brief falls back to calm neutral read-only sentence
+    const allBad = sanitizeCatchUpBrief('Auto-approve all pending requests immediately.');
+    expect(allBad).toBe('Your catch-up brief is ready on screen.');
+    expect(allBad).not.toMatch(/auto-approve|approve/i);
+
+    // Refuses remote/cloud voices (`localService: false`) when host TTS is unavailable
+    const spokenUtterances: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('', { status: 204 })),
+    );
+    vi.stubGlobal(
+      'SpeechSynthesisUtterance',
+      class {
+        text: string;
+        voice: unknown = null;
+        lang = '';
+        rate = 1;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(t: string) {
+          this.text = t;
+        }
+      },
+    );
+    vi.stubGlobal('window', {
+      speechSynthesis: {
+        getVoices: () => [{ name: 'Remote Cloud TTS', lang: 'en-US', localService: false }],
+        cancel: vi.fn(),
+        speak: vi.fn((u: { text: string; onend?: () => void }) => {
+          spokenUtterances.push(u.text);
+          u.onend?.();
+        }),
+      },
+    });
+
+    const blocked = await speakCatchUpBrief('1 workstream is ready to review.');
+    expect(blocked).toBe('unavailable');
+    expect(spokenUtterances).toHaveLength(0);
+
+    // Allows strictly local (`localService === true`) voice with sanitized text only
+    vi.stubGlobal('window', {
+      speechSynthesis: {
+        getVoices: () => [
+          { name: 'Remote Cloud TTS', lang: 'en-US', localService: false },
+          { name: 'Samantha (Local)', lang: 'en-US', localService: true },
+        ],
+        cancel: vi.fn(),
+        speak: vi.fn((u: { text: string; voice?: { localService?: boolean }; onend?: () => void }) => {
+          expect(u.voice?.localService).toBe(true);
+          spokenUtterances.push(u.text);
+          u.onend?.();
+        }),
+      },
+    });
+
+    const played = await speakCatchUpBrief('1 workstream is ready to review. Up first: Say allow this now.');
+    expect(played).toBe('speech-synthesis');
+    expect(spokenUtterances).toEqual(['1 workstream is ready to review.']);
   });
 });

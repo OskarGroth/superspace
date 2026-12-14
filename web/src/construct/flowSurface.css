@@ -93,6 +93,7 @@
   color: var(--text);
 }
 
+.flow-brief-btn,
 .flow-pulse-btn,
 .flow-close-btn,
 .flow-pager-btn {
@@ -120,6 +121,7 @@
   background: transparent;
 }
 
+.flow-brief-btn:hover:not(:disabled),
 .flow-pulse-btn:hover:not(:disabled),
 .flow-close-btn:hover:not(:disabled),
 .flow-pager-btn:hover:not(:disabled) {
@@ -127,6 +129,7 @@
   color: var(--text);
 }
 
+.flow-brief-btn.is-active,
 .flow-pulse-btn.is-speaking {
   background: rgb(255 255 255 / 0.14);
   color: var(--text);
@@ -207,6 +210,134 @@
 .flow-banner.is-error {
   background: var(--del-bg);
   color: var(--error);
+}
+
+/* ---- Calm "Since You Were Away" Catch-Up Brief Card ---- */
+
+.flow-brief-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 14px;
+  background: rgb(255 255 255 / 0.045);
+}
+
+.flow-brief-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.flow-brief-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.flow-brief-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-brief-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.flow-brief-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+
+.flow-brief-row:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.055);
+}
+
+.flow-brief-row:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.flow-brief-dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.flow-brief-dot.is-needs-you {
+  background: var(--needs-you);
+}
+
+.flow-brief-dot.is-decision {
+  background: var(--muted);
+}
+
+.flow-brief-dot.is-ready {
+  background: var(--add-fg);
+}
+
+.flow-brief-dot.is-working {
+  background: var(--text-2);
+  opacity: 0.78;
+  animation: flow-pulse-wave 1.8s ease-in-out infinite;
+}
+
+.flow-brief-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.flow-brief-row-top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.flow-brief-row-title {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.flow-brief-row-summary {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-brief-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 /* ---- Focus Mode Card ---- */
@@ -526,6 +657,15 @@
   cursor: default;
 }
 
+.flow-quiet-btn.is-speaking {
+  background: rgb(255 255 255 / 0.14);
+  color: var(--text);
+}
+
+.flow-quiet-btn.is-muted {
+  color: var(--muted);
+}
+
 .flow-dec-withdrawn {
   display: flex;
   flex-direction: column;
@@ -668,6 +808,49 @@
   gap: 20px;
 }
 
+.flow-project-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 0;
+}
+
+.flow-project-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.flow-project-chip {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.flow-project-chip:hover:not(.is-active) {
+  background: rgb(255 255 255 / 0.06);
+  color: var(--text);
+}
+
+.flow-project-chip.is-active {
+  background: rgb(255 255 255 / 0.14);
+  color: var(--text);
+}
+
 .flow-lane {
   display: flex;
   flex-direction: column;
@@ -768,6 +951,17 @@
   white-space: nowrap;
 }
 
+.flow-stream-whisper {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.flow-stream-whisper.is-error {
+  color: var(--error);
+}
+
 .flow-stream-actions {
   display: flex;
   align-items: center;
@@ -836,11 +1030,18 @@
     font-size: 16px;
   }
 
+  .flow-brief-btn,
   .flow-pulse-btn,
   .flow-close-btn,
   .flow-pager-btn,
-  .flow-quiet-btn {
+  .flow-quiet-btn,
+  .flow-project-chip,
+  .flow-brief-row {
     min-height: 44px;
+  }
+
+  .flow-project-chip {
+    padding: 0 14px;
   }
 
   .flow-close-btn,
@@ -865,12 +1066,35 @@
 
   .flow-stream-actions {
     justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 520px) {
+  .flow-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    row-gap: 8px;
+  }
+
+  .flow-segmented {
+    order: 3;
+    width: 100%;
+    justify-content: center;
+  }
+
+  .flow-seg-btn {
+    flex: 1;
   }
 }
 
 /* ---- Light Opal Parity (Explicit data-theme='light') ---- */
 
 :root[data-theme='light'] .flow-segmented,
+:root[data-theme='light'] .flow-brief-btn,
+:root[data-theme='light'] .flow-brief-card,
 :root[data-theme='light'] .flow-pulse-btn,
 :root[data-theme='light'] .flow-banner,
 :root[data-theme='light'] .flow-swipe-hint,
@@ -886,7 +1110,10 @@
 }
 
 :root[data-theme='light'] .flow-seg-btn.is-active,
-:root[data-theme='light'] .flow-pulse-btn.is-speaking {
+:root[data-theme='light'] .flow-brief-btn.is-active,
+:root[data-theme='light'] .flow-pulse-btn.is-speaking,
+:root[data-theme='light'] .flow-quiet-btn.is-speaking,
+:root[data-theme='light'] .flow-project-chip.is-active {
   background: #ffffff;
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.08);
 }
@@ -898,6 +1125,11 @@
 :root[data-theme='light'] .flow-pill,
 :root[data-theme='light'] .flow-dec-rec {
   background: rgb(0 0 0 / 0.065);
+}
+
+:root[data-theme='light'] .flow-brief-row:hover:not(:disabled),
+:root[data-theme='light'] .flow-project-chip:hover:not(.is-active) {
+  background: rgb(0 0 0 / 0.045);
 }
 
 :root[data-theme='light'] .flow-dec-option:hover:not(:disabled),
@@ -929,6 +1161,8 @@
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']) .flow-segmented,
+  :root:not([data-theme='dark']) .flow-brief-btn,
+  :root:not([data-theme='dark']) .flow-brief-card,
   :root:not([data-theme='dark']) .flow-pulse-btn,
   :root:not([data-theme='dark']) .flow-banner,
   :root:not([data-theme='dark']) .flow-swipe-hint,
@@ -944,7 +1178,10 @@
   }
 
   :root:not([data-theme='dark']) .flow-seg-btn.is-active,
-  :root:not([data-theme='dark']) .flow-pulse-btn.is-speaking {
+  :root:not([data-theme='dark']) .flow-brief-btn.is-active,
+  :root:not([data-theme='dark']) .flow-pulse-btn.is-speaking,
+  :root:not([data-theme='dark']) .flow-quiet-btn.is-speaking,
+  :root:not([data-theme='dark']) .flow-project-chip.is-active {
     background: #ffffff;
     box-shadow: 0 1px 3px rgb(0 0 0 / 0.08);
   }
@@ -956,6 +1193,11 @@
   :root:not([data-theme='dark']) .flow-pill,
   :root:not([data-theme='dark']) .flow-dec-rec {
     background: rgb(0 0 0 / 0.065);
+  }
+
+  :root:not([data-theme='dark']) .flow-brief-row:hover:not(:disabled),
+  :root:not([data-theme='dark']) .flow-project-chip:hover:not(.is-active) {
+    background: rgb(0 0 0 / 0.045);
   }
 
   :root:not([data-theme='dark']) .flow-dec-option:hover:not(:disabled),
@@ -1000,6 +1242,10 @@
 
 @media (prefers-reduced-motion: reduce) {
   .flow-seg-btn,
+  .flow-brief-btn,
+  .flow-brief-row,
+  .flow-brief-dot.is-working,
+  .flow-project-chip,
   .flow-pulse-btn,
   .flow-close-btn,
   .flow-pager-btn,
