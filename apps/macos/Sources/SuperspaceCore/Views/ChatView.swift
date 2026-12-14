@@ -906,7 +906,7 @@ public enum ChatView {
             viewportHeight: threadH,
             scrollYFromBottom: Float(state.threadScrollY),
             driftY: driftY,
-            overscan: 80
+            overscan: state.isLiveResizing ? 80 : 380
         )
         let totalContentH = resolvedVisible.totalContentHeight
         let computedMaxScrollY = Double(max(0, totalContentH - threadH + 16))

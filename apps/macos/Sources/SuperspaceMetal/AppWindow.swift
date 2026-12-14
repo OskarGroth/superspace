@@ -42,6 +42,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     let state: WorkspaceState
     let client: SuperspaceClient
     let controller: WorkspaceController
+    let appUpdater = NativeAppUpdater()
 
     private var displayLink: CADisplayLink?
     private var lastFrameTimestamp: CFTimeInterval = 0
@@ -70,6 +71,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var lastIMEAnchorRectPt: CGRect = .zero
     private var activeResizeDivider: String? = nil
     private var isWindowLiveResizing: Bool = false
+    private var hasActivated: Bool = false
     private var needsSynchronousResizeDraw: Bool = false
     private var lastSynchronousResizeSizePx: (Int, Int) = (0, 0)
     private var lastSynchronousRenderTime: CFTimeInterval = 0
@@ -217,6 +219,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 realtimeVoice.stopStandbyWake()
                 clientHeartbeatTimer?.invalidate()
                 clientHeartbeatTimer = nil
+                appUpdater.syncAutoCheckSchedule(enabled: false, inHarnessMode: true)
                 state.affectDirector.shutdown()
             }
         }
@@ -291,6 +294,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Wire macOS Dock badge & privacy-safe local approval notifications
         attentionNotifier.suppressNotifications = inHarnessMode
+        state.appVersionString = appUpdater.currentVersionString
+        state.appBuildNumber = appUpdater.currentBuildNumber
+        appUpdater.onStatusChanged = { [weak self] newStatus in
+            guard let self else { return }
+            guard self.state.updateStatus != newStatus else { return }
+            self.state.updateStatus = newStatus
+            self.state.markDirty()
+        }
         attentionNotifier.onActivateSession = { [weak self] sessionId in
             guard let self else { return }
             self.window?.makeKeyAndOrderFront(nil)
@@ -1059,7 +1070,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     self.legacyVoiceCaptureSessionId = nil
                 }
                 if let text = spokenText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                    self.state.voiceModeLastSpokenText = LivingOrbSpeechCueParser.stripInlineTags(text)
+                    self.state.voiceModeLastSpokenText = MarkdownParser.cleanInlineMarkdown(
+                        LivingOrbSpeechCueParser.stripInlineTags(text)
+                    )
                 }
             } else {
                 self.voiceModeLastTTSEndedAt = CFAbsoluteTimeGetCurrent()
@@ -1077,7 +1090,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         voiceOutput.onSpokenTextResolved = { [weak self] actualSpoken in
             guard let self else { return }
-            let clean = actualSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = MarkdownParser.cleanInlineMarkdown(
+                LivingOrbSpeechCueParser.stripInlineTags(actualSpoken)
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty {
                 self.state.voiceModeLastSpokenText = clean
             }
@@ -2567,6 +2582,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         window?.makeFirstResponder(self)
     }
 
+    func checkForUpdates() {
+        appUpdater.checkForUpdates(manual: true)
+    }
+
+    func downloadAvailableUpdate() {
+        appUpdater.downloadAvailableUpdate()
+    }
+
+    func installReadyUpdate() {
+        appUpdater.installReadyUpdate()
+    }
+
+    func syncAutoCheckUpdatesPreference() {
+        appUpdater.syncAutoCheckSchedule(enabled: state.autoCheckUpdates, inHarnessMode: inHarnessMode)
+    }
+
     func startResizeDivider(_ divider: String) {
         activeResizeDivider = divider
         NSCursor.resizeLeftRight.set()
@@ -2840,12 +2871,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         state.markDirty()
         requestRender()
-        if !inHarnessMode {
+        if !inHarnessMode && !hasActivated {
+            hasActivated = true
             state.affectDirector.prewarm()
             syncHoldToTalkMonitors()
             syncWakeWordStandby()
             syncFiveFingerGestureController()
             startClientDeviceHeartbeatLoop()
+            appUpdater.cleanupPreviousBackupIfHealthy()
+            appUpdater.syncAutoCheckSchedule(enabled: state.autoCheckUpdates, inHarnessMode: inHarnessMode)
             // Quietly pre-populate capturable macOS windows ONLY if permission is already granted
             // (never triggers an unsolicited macOS Screen Recording prompt on launch).
             if CGPreflightScreenCaptureAccess() {
@@ -2891,6 +2925,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private func beginLiveResize() {
         guard !isWindowLiveResizing else { return }
         isWindowLiveResizing = true
+        state.isLiveResizing = true
         if !inHarnessMode {
             metalLayer.presentsWithTransaction = true
         }
@@ -2899,11 +2934,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private func endLiveResize() {
         let wasResizing = isWindowLiveResizing || metalLayer.presentsWithTransaction
         isWindowLiveResizing = false
+        state.isLiveResizing = false
         metalLayer.presentsWithTransaction = false
         guard wasResizing else { return }
         syncMetalLayerGeometry()
         preSizeOSRForTargetLayout(immediate: true)
         syncAppWindowTargetSize()
+        let chatH = chatViewportHeightPt()
+        if chatH > 40 {
+            let prewarm = renderer.chatVirtualizer.prewarmAroundViewport(
+                viewportHeight: chatH,
+                scrollYFromBottom: Float(state.threadScrollY),
+                overscan: 640
+            )
+            if let anchored = prewarm.anchoredScrollY {
+                state.threadScrollY = Double(anchored)
+                state.scrollSpring.snap(to: Double(anchored))
+            }
+        }
         state.markDirty()
         requestRender()
     }
@@ -3038,6 +3086,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         menuBarClockTimer = nil
         clientHeartbeatTimer?.invalidate()
         clientHeartbeatTimer = nil
+        appUpdater.shutdown()
         spaceSurfaceController.shutdown()
         stopDisplayLink()
         attentionNotifier.clearBadge()

@@ -494,6 +494,16 @@ public enum KeyboardFocusNavigator {
             return "constellation-goal:\(gid):\(act):\(rev)"
         case .toggleReviewLinePin(let sid, let src, let p, let side, let ln, _):
             return "review-pin:\(sid):\(src.rawValue):\(p):\(side):\(ln)"
+        case .checkForUpdates:
+            return "update-check"
+        case .downloadAvailableUpdate:
+            return "update-download"
+        case .installReadyUpdate:
+            return "update-install"
+        case .openUpdateReleaseNotes:
+            return "update-notes"
+        case .toggleAutoCheckUpdates:
+            return "update-auto-check"
         }
     }
 
@@ -551,6 +561,11 @@ public enum KeyboardFocusNavigator {
         case .loadStressTest: return "stress"
         case .shutdownOSR: return "osr-sleep"
         case .closeSettingsSlot: return "close"
+        case .checkForUpdates: return "update-check"
+        case .downloadAvailableUpdate: return "update-download"
+        case .installReadyUpdate: return "update-install"
+        case .openUpdateReleaseNotes: return "update-notes"
+        case .toggleAutoCheckUpdates: return "update-auto-check"
         }
     }
 

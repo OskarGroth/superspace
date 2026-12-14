@@ -163,6 +163,16 @@ fi
 echo "[4/5] Writing Contents/Info.plist..."
 APP_VERSION="${SUPERSPACE_VERSION:-$(node -p "require('$REPO_ROOT/package.json').version" 2>/dev/null || echo "0.2.0")}"
 APP_BUILD="${SUPERSPACE_BUILD_NUMBER:-$(git -C "$REPO_ROOT" rev-list --count HEAD 2>/dev/null || echo "2")}"
+UPDATER_PUBKEY_FILE="$REPO_ROOT/tools/updater-public-ed25519-key.txt"
+if [[ ! -f "$UPDATER_PUBKEY_FILE" ]]; then
+    echo "Error: Missing updater public key file: $UPDATER_PUBKEY_FILE" >&2
+    exit 1
+fi
+UPDATER_PUBKEY="$(tr -d '[:space:]' < "$UPDATER_PUBKEY_FILE")"
+if [[ -z "$UPDATER_PUBKEY" ]]; then
+    echo "Error: Updater public key file is empty: $UPDATER_PUBKEY_FILE" >&2
+    exit 1
+fi
 ICON_NAME_XML=""
 if [ "$HAS_ASSETS_CAR" -eq 1 ]; then
     ICON_NAME_XML="    <key>CFBundleIconName</key>
@@ -209,6 +219,8 @@ ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
     <string>Superspace uses ScreenCaptureKit to stream live macOS app windows directly inside your local Space canvas. Video frames stay strictly in local GPU memory and never leave your Mac.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>SuperspaceUpdaterPublicEDKey</key>
+    <string>${UPDATER_PUBKEY}</string>
 </dict>
 </plist>
 EOF

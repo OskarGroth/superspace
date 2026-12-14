@@ -87,6 +87,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var companionVesselFinish: LivingOrbVesselFinish
     public var companionExpressivity: LivingOrbExpressivity
     public var companionIdleStyle: LivingOrbIdleStyle
+    public var autoCheckUpdates: Bool
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -107,7 +108,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         companionEyeColor: LivingOrbEyeColor = .glacier,
         companionVesselFinish: LivingOrbVesselFinish = .obsidian,
         companionExpressivity: LivingOrbExpressivity = .balanced,
-        companionIdleStyle: LivingOrbIdleStyle = .eyes
+        companionIdleStyle: LivingOrbIdleStyle = .eyes,
+        autoCheckUpdates: Bool = true
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -138,6 +140,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.companionVesselFinish = companionVesselFinish
         self.companionExpressivity = companionExpressivity
         self.companionIdleStyle = companionIdleStyle
+        self.autoCheckUpdates = autoCheckUpdates
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -160,6 +163,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case companionVesselFinish
         case companionExpressivity
         case companionIdleStyle
+        case autoCheckUpdates
     }
 
     public init(from decoder: Decoder) throws {
@@ -197,6 +201,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.companionVesselFinish = try container.decodeIfPresent(LivingOrbVesselFinish.self, forKey: .companionVesselFinish) ?? .obsidian
         self.companionExpressivity = try container.decodeIfPresent(LivingOrbExpressivity.self, forKey: .companionExpressivity) ?? .balanced
         self.companionIdleStyle = try container.decodeIfPresent(LivingOrbIdleStyle.self, forKey: .companionIdleStyle) ?? .eyes
+        self.autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
     }
 
     public static var defaultFileURL: URL {
@@ -1477,6 +1482,13 @@ public enum HitAction: Equatable {
     case insertReviewPinsToDraft
     case clearReviewPins
     case swiftuiCycleAppearanceOverride
+
+    // Native macOS Self-Updater actions
+    case checkForUpdates
+    case downloadAvailableUpdate
+    case installReadyUpdate
+    case openUpdateReleaseNotes
+    case toggleAutoCheckUpdates
 }
 
 public enum SwiftUIPreviewAppearanceMode: String, Codable, Equatable, CaseIterable, Sendable {
@@ -2990,6 +3002,13 @@ public final class WorkspaceState: @unchecked Sendable {
     /// When true, global 5-finger trackpad Exposé pinch-in / spread-out swaps smoothly into and out of OS Space.
     public var fiveFingerSpaceGesture: Bool = true
     public var onGesturePreferencesChanged: (() -> Void)?
+    /// Native macOS self-updater state (background checks/downloads stay calm; installing ALWAYS requires user click).
+    public var autoCheckUpdates: Bool = true
+    public var updateStatus: UpdateStatus = .idle
+    public var appVersionString: String = "0.2.0"
+    public var appBuildNumber: Int = 0
+    /// Transient flag toggled during live macOS window resize (never persisted) so chat virtualizer uses lean 80pt overscan while dragging and pre-materializes 420pt once resize settles.
+    public var isLiveResizing: Bool = false
     /// Live pointer hover signal over the Ambient Floating Sky Orb/Capsule.
     public var ambientPointerHovering: Bool = false
     /// Normalized `[0...1]` desktop anchor center for the draggable Ambient Floating Orb / Capsule (`nil` = default bottom-center).
@@ -4224,7 +4243,8 @@ public final class WorkspaceState: @unchecked Sendable {
             companionEyeColor: companionEyeColor,
             companionVesselFinish: companionVesselFinish,
             companionExpressivity: companionExpressivity,
-            companionIdleStyle: companionIdleStyle
+            companionIdleStyle: companionIdleStyle,
+            autoCheckUpdates: autoCheckUpdates
         )
     }
 

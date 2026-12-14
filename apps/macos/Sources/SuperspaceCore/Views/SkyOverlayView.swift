@@ -452,6 +452,57 @@ public enum SkyOverlayView {
                     }
                 }
 
+                // 3B. Optional understated monochrome whisper pill when a verified update is available or staged
+                let updatePillSpec: (label: String, action: HitAction, axLabel: String, key: String, ready: Bool)? = {
+                    switch state.updateStatus {
+                    case .available(let manifest):
+                        let safeVer = atlas.truncateSingleLine(text: manifest.version, role: .medium, sizePt: 11.2, maxWidthPt: 64)
+                        return ("Update v\(safeVer)", .downloadAvailableUpdate, "Download Update v\(manifest.version)", "topbar:update-available", false)
+                    case .readyToInstall(let manifest, _):
+                        return ("Restart to update", .installReadyUpdate, "Restart to Update to v\(manifest.version)", "topbar:update-ready", true)
+                    default:
+                        return nil
+                    }
+                }()
+                if let spec = updatePillSpec {
+                    rx -= 16
+                    let pillPadX: Float = 9.5
+                    let pillH: Float = 21.0
+                    let pillTextW = Float(atlas.measureWidth(text: spec.label, role: .medium, sizePt: 11.2))
+                    let pillW = pillTextW + pillPadX * 2
+                    if rx - pillW > notchMaxX {
+                        rx -= pillW
+                        let pillY = rowMidY - pillH * 0.5
+                        let pillFill = spec.ready
+                            ? mixColor(SIMD4<Float>(1, 1, 1, 0.90), SIMD4<Float>(0.08, 0.08, 0.09, 0.90), light)
+                            : mixColor(SIMD4<Float>(1, 1, 1, 0.11), SIMD4<Float>(0.07, 0.07, 0.08, 0.085), light)
+                        let pillInk = spec.ready
+                            ? mixColor(SIMD4<Float>(0.05, 0.05, 0.06, 1.0), SIMD4<Float>(0.98, 0.98, 0.99, 1.0), light)
+                            : activeTextCol
+                        ctx.addSolidRect(
+                            x: rx, y: pillY, w: pillW, h: pillH,
+                            radius: pillH * 0.5, fill: pillFill,
+                            border: .zero, borderWidth: 0,
+                            opacity: easeAlpha
+                        )
+                        ctx.drawLine(
+                            spec.label,
+                            x: rx + pillPadX, y: pillY + 3.8,
+                            role: .medium, sizePt: 11.2,
+                            color: pillInk, opacity: easeAlpha * 0.96
+                        )
+                        if canHit {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(rx - 4), y: 0, width: CGFloat(pillW + 8), height: CGFloat(hitH)),
+                                action: spec.action,
+                                accessibilityLabel: spec.axLabel,
+                                controlKey: spec.key,
+                                region: .topBar
+                            ))
+                        }
+                    }
+                }
+
                 // 4. Optional quiet amber `Pair` action (zero stroked box — only when pairing is needed)
                 let showPairAction = state.needsPairing || (!state.connected && !state.demoMode)
                 if showPairAction {

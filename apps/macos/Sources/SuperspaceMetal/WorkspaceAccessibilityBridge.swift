@@ -1288,6 +1288,16 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "review-pins-clear", title: explicit ?? "Clear pinned review lines", approvalSnapshot: nil)
         case .swiftuiCycleAppearanceOverride:
             return ButtonDescriptor(key: "swiftui-appearance-cycle", title: explicit ?? "Cycle preview appearance", approvalSnapshot: nil)
+        case .checkForUpdates:
+            return ButtonDescriptor(key: "update-check", title: explicit ?? "Check for Updates", approvalSnapshot: nil)
+        case .downloadAvailableUpdate:
+            return ButtonDescriptor(key: "update-download", title: explicit ?? "Download Update", approvalSnapshot: nil)
+        case .installReadyUpdate:
+            return ButtonDescriptor(key: "update-install", title: explicit ?? "Restart to Update", approvalSnapshot: nil)
+        case .openUpdateReleaseNotes:
+            return ButtonDescriptor(key: "update-notes", title: explicit ?? "Release Notes", approvalSnapshot: nil)
+        case .toggleAutoCheckUpdates:
+            return ButtonDescriptor(key: "update-auto-check", title: explicit ?? "Check for Updates Automatically", approvalSnapshot: nil)
         }
     }
 
@@ -1372,6 +1382,7 @@ final class WorkspaceAccessibilityBridge {
         case .undoArtifactChange(_, let rev, _): return "Undo Artifact Change (Rev \(rev))"
         case .openWorkspaceFile(let path): return "Open File \(path)"
         case .launchCouncil: return "Launch cross-model council"
+        case .checkForUpdates: return "Check for Updates"
         }
     }
 
@@ -1409,6 +1420,11 @@ final class WorkspaceAccessibilityBridge {
         case .loadStressTest: return "Load Stress Test (200t)"
         case .shutdownOSR: return "Sleep Chromium OSR"
         case .closeSettingsSlot: return "Close Settings"
+        case .checkForUpdates: return "Check for Updates"
+        case .downloadAvailableUpdate: return "Download Update"
+        case .installReadyUpdate: return "Restart to Update"
+        case .openUpdateReleaseNotes: return "Release Notes"
+        case .toggleAutoCheckUpdates: return "Check for Updates Automatically"
         }
     }
 }

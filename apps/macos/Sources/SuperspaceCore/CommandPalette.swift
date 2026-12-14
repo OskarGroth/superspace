@@ -39,6 +39,7 @@ public enum PaletteAction: Equatable {
     case undoArtifactChange(artifactId: String, targetRevision: Int, expectedRevision: Int)
     case openWorkspaceFile(String)
     case launchCouncil(sessionId: String)
+    case checkForUpdates
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -865,6 +866,15 @@ public final class CommandPaletteController {
                 .openSettings,
                 "settings preferences config host theme osr voice",
                 82
+            ),
+            (
+                "cmd:check-for-updates",
+                "Check for Updates",
+                "Check for signed Superspace macOS releases",
+                nil,
+                .checkForUpdates,
+                "update updates upgrade version release sparkle self update",
+                70
             ),
             (
                 "cmd:toggle-voice-mode",

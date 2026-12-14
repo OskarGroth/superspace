@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 EXPECTED_TEAM_ID="${SUPERSPACE_EXPECTED_TEAM_ID:-ZQK6SX26CE}"
 EXPECTED_BUNDLE_ID="sh.superspace.app"
 SKIP_NOTARIZATION_CHECK="${SUPERSPACE_SKIP_NOTARIZATION_CHECK:-0}"
+UPDATER_PUBKEY_FILE="$REPO_ROOT/tools/updater-public-ed25519-key.txt"
+EXPECTED_UPDATER_PUBKEY="${SUPERSPACE_EXPECTED_UPDATER_PUBKEY:-}"
+if [[ -z "$EXPECTED_UPDATER_PUBKEY" && -f "$UPDATER_PUBKEY_FILE" ]]; then
+    EXPECTED_UPDATER_PUBKEY="$(tr -d '[:space:]' < "$UPDATER_PUBKEY_FILE")"
+fi
 
 usage() {
     echo "Usage: $(basename "$0") /path/to/Superspace.app-or-.dmg" >&2
@@ -125,8 +132,16 @@ if [[ -n "$APP_BUNDLE" ]]; then
         bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO_PLIST" 2>/dev/null || true)"
         version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST" 2>/dev/null || true)"
         build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST" 2>/dev/null || true)"
+        updater_pubkey="$(/usr/libexec/PlistBuddy -c 'Print :SuperspaceUpdaterPublicEDKey' "$INFO_PLIST" 2>/dev/null || true)"
         [[ "$bundle_id" == "$EXPECTED_BUNDLE_ID" ]] || fail "Expected CFBundleIdentifier=$EXPECTED_BUNDLE_ID, got ${bundle_id:-missing}"
         [[ -n "$version" && -n "$build" ]] || fail "Missing CFBundleShortVersionString or CFBundleVersion"
+        if [[ -z "$EXPECTED_UPDATER_PUBKEY" ]]; then
+            fail "Missing expected updater public key file ($UPDATER_PUBKEY_FILE)"
+        elif [[ "$updater_pubkey" != "$EXPECTED_UPDATER_PUBKEY" ]]; then
+            fail "Expected SuperspaceUpdaterPublicEDKey=$EXPECTED_UPDATER_PUBKEY, got ${updater_pubkey:-missing}"
+        else
+            pass "Info.plist SuperspaceUpdaterPublicEDKey matches pinned Ed25519 key"
+        fi
         pass "Info.plist valid ($bundle_id v$version build $build)"
     fi
 fi
@@ -233,6 +248,26 @@ if [[ -n "$APP_BUNDLE" ]]; then
             pass "Superspace.app passes Gatekeeper exec assessment"
         else
             fail "Superspace.app fails Gatekeeper exec assessment"
+        fi
+    fi
+
+    if [[ -n "${SUPERSPACE_VERIFY_MANIFEST:-}" ]]; then
+        if [[ ! -f "$SUPERSPACE_VERIFY_MANIFEST" ]]; then
+            fail "Missing update manifest to verify: $SUPERSPACE_VERIFY_MANIFEST"
+        else
+            VERIFY_MANIFEST_ARGS=(
+                "$REPO_ROOT/tools/sign-update-manifest.swift" verify
+                --manifest "$SUPERSPACE_VERIFY_MANIFEST"
+                --pubkey-file "$UPDATER_PUBKEY_FILE"
+            )
+            if [[ -n "${SUPERSPACE_VERIFY_ARCHIVE:-}" ]]; then
+                VERIFY_MANIFEST_ARGS+=(--archive "$SUPERSPACE_VERIFY_ARCHIVE")
+            fi
+            if swift "${VERIFY_MANIFEST_ARGS[@]}" >/dev/null 2>&1; then
+                pass "Signed updates.json verified against pinned Ed25519 public key"
+            else
+                fail "Signed updates.json failed Ed25519/archive verification"
+            fi
         fi
     fi
 fi

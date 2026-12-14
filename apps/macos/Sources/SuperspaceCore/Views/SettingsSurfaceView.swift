@@ -61,6 +61,11 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case loadStressTest
     case shutdownOSR
     case closeSettingsSlot
+    case checkForUpdates
+    case downloadAvailableUpdate
+    case installReadyUpdate
+    case openUpdateReleaseNotes
+    case toggleAutoCheckUpdates
 }
 
 /// Hit-testable interactive region emitted by `SettingsSurfaceView.render(...)`.
@@ -90,6 +95,8 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case ambientAutoTuck
     case fiveFingerExpose
     case activeSessionMode
+    case softwareUpdate
+    case autoCheckUpdates
     case theme
     case backdropAtmosphere
     case backdropPalette
@@ -182,6 +189,22 @@ public enum SettingsSurfaceView {
             title: "Active session mode",
             subtitle: "Applies to the current session only",
             keywords: ["permission", "approval", "super", "auto", "ask", "plan", "mode", "safety"]
+        ),
+        SettingsRowDescriptor(
+            id: .softwareUpdate,
+            category: .general,
+            group: "Software update",
+            title: "Software update",
+            subtitle: "Signed macOS releases verified with Ed25519 and Developer ID",
+            keywords: ["update", "updates", "upgrade", "version", "release", "restart", "download", "build"]
+        ),
+        SettingsRowDescriptor(
+            id: .autoCheckUpdates,
+            category: .general,
+            group: "Software update",
+            title: "Check for updates automatically",
+            subtitle: "Stages verified updates quietly; restarting always requires your click",
+            keywords: ["update", "updates", "automatic", "auto", "check", "background", "release"]
         ),
 
         // Appearance
@@ -917,7 +940,7 @@ public enum SettingsSurfaceView {
 
                 // Pre-measure every row in this group for exact tonal card height
                 let rowSpecs: [(desc: SettingsRowDescriptor, trailingW: Float, trailingH: Float, rowH: Float)] = group.rows.map { desc in
-                    let dims = trailingDimensions(for: desc.id, contentW: contentW)
+                    let dims = trailingDimensions(for: desc.id, contentW: contentW, state: state)
                     let measured = UIPrimitives.measureSettingRow(
                         hasSubtitle: true,
                         w: contentW,
@@ -1056,12 +1079,20 @@ public enum SettingsSurfaceView {
 
     // MARK: - Trailing Control Sizing & Rendering
 
-    private static func trailingDimensions(for id: SettingsRowID, contentW: Float) -> (w: Float, h: Float) {
+    private static func trailingDimensions(for id: SettingsRowID, contentW: Float, state: WorkspaceState) -> (w: Float, h: Float) {
         let innerW = max(140, contentW - 28)
         let isNarrowCard = (contentW < 340)
         switch id {
-        case .ambientAutoTuck, .fiveFingerExpose, .voiceHoldToTalk, .voiceAutoSend, .advancedHud:
+        case .ambientAutoTuck, .fiveFingerExpose, .autoCheckUpdates, .voiceHoldToTalk, .voiceAutoSend, .advancedHud:
             return (36, 20)
+        case .softwareUpdate:
+            let hasNotes = (state.updateStatus.manifest != nil)
+            if hasNotes {
+                let w = min(252, innerW)
+                let twoRows = isNarrowCard || (w < 236)
+                return (w, twoRows ? 60 : 28)
+            }
+            return (min(136, innerW), 28)
         case .presentationMode, .theme:
             return (min(176, innerW), 28)
         case .backdropAtmosphere:
@@ -1120,6 +1151,31 @@ public enum SettingsSurfaceView {
             return desc.subtitle
         case .activeSessionMode:
             return "Applies to the current session only"
+        case .softwareUpdate:
+            let versionLabel = state.appBuildNumber > 0
+                ? "Superspace v\(state.appVersionString) · build \(state.appBuildNumber)"
+                : "Superspace v\(state.appVersionString)"
+            switch state.updateStatus {
+            case .idle:
+                return versionLabel
+            case .checking:
+                return "\(versionLabel) · Checking…"
+            case .upToDate:
+                return "\(versionLabel) · Up to date"
+            case .available(let manifest):
+                return "\(versionLabel) · v\(manifest.version) available"
+            case .downloading(let manifest, let progress):
+                let pct = Int((max(0.0, min(1.0, progress)) * 100.0).rounded())
+                return "\(versionLabel) · Downloading v\(manifest.version) \(pct)%"
+            case .verifying(let manifest):
+                return "\(versionLabel) · Verifying v\(manifest.version)…"
+            case .readyToInstall(let manifest, _):
+                return "v\(manifest.version) ready — your running agents stay active while Superspace restarts"
+            case .installing(let manifest):
+                return "Installing v\(manifest.version)…"
+            case .error(let message):
+                return "\(versionLabel) · \(message)"
+            }
         case .backdropPalette:
             return "Active palette: \(backdrop.environment.label)"
         case .backdropCustomActions:
@@ -1197,6 +1253,173 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             appendHit(rect.insetBy(dx: -4, dy: -4), .toggleAmbientAutoTuck, clipBounds, .switchToggle(isOn: state.ambientAutoTuck), "Auto-tuck Floating Orb")
+
+        case .softwareUpdate:
+            let twoRows = (ch >= 52)
+            switch state.updateStatus {
+            case .idle, .upToDate, .error:
+                let candidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch))
+                let btnRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Check for Updates",
+                    x: cx, y: cy, w: cw, h: ch,
+                    tone: .neutral,
+                    hovered: isHovered(candidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(btnRect, .checkForUpdates, clipBounds, .button, "Check for Updates")
+
+            case .checking:
+                let lbl = "Checking…"
+                let lw = Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.5))
+                ctx.drawLine(
+                    lbl,
+                    x: cx + max(0, cw - lw),
+                    y: cy + (ch - 14.0) * 0.5,
+                    role: .medium,
+                    sizePt: 11.5,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.82,
+                    clipPx: clipPx
+                )
+
+            case .available(let manifest):
+                let notesW: Float = twoRows ? cw : 98
+                let gap: Float = 6
+                let primaryW: Float = twoRows ? cw : max(112, cw - notesW - gap)
+                let primaryRect = UIPrimitives.drawPrimaryButton(
+                    ctx: ctx,
+                    label: "Download Update",
+                    x: cx,
+                    y: cy,
+                    w: primaryW,
+                    h: twoRows ? 28 : ch,
+                    clipPx: clipPx
+                )
+                appendHit(primaryRect, .downloadAvailableUpdate, clipBounds, .button, "Download Update v\(manifest.version)")
+                let notesX = twoRows ? cx : (cx + primaryW + gap)
+                let notesY = twoRows ? (cy + 34) : cy
+                let notesH: Float = twoRows ? 26 : ch
+                let notesCandidate = CGRect(x: CGFloat(notesX), y: CGFloat(notesY), width: CGFloat(notesW), height: CGFloat(notesH))
+                let notesRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Release Notes",
+                    x: notesX, y: notesY, w: notesW, h: notesH,
+                    tone: .neutral,
+                    hovered: isHovered(notesCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(notesRect, .openUpdateReleaseNotes, clipBounds, .button, "Release Notes for v\(manifest.version)")
+
+            case .downloading(let manifest, let progress):
+                let pct = Int((max(0.0, min(1.0, progress)) * 100.0).rounded())
+                let statusLbl = "Downloading \(pct)%"
+                let notesW: Float = twoRows ? cw : 98
+                let gap: Float = 6
+                let statusMaxW = twoRows ? cw : max(80, cw - notesW - gap)
+                let fitted = atlas.truncateSingleLine(text: statusLbl, role: .medium, sizePt: 11.5, maxWidthPt: CGFloat(statusMaxW))
+                let sw = Float(atlas.measureWidth(text: fitted, role: .medium, sizePt: 11.5))
+                ctx.drawLine(
+                    fitted,
+                    x: twoRows ? cx : (cx + max(0, statusMaxW - sw)),
+                    y: cy + ((twoRows ? 26 : ch) - 14.0) * 0.5,
+                    role: .medium,
+                    sizePt: 11.5,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.88,
+                    clipPx: clipPx
+                )
+                let notesX = twoRows ? cx : (cx + statusMaxW + gap)
+                let notesY = twoRows ? (cy + 34) : cy
+                let notesH: Float = twoRows ? 26 : ch
+                let notesCandidate = CGRect(x: CGFloat(notesX), y: CGFloat(notesY), width: CGFloat(notesW), height: CGFloat(notesH))
+                let notesRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Release Notes",
+                    x: notesX, y: notesY, w: notesW, h: notesH,
+                    tone: .neutral,
+                    hovered: isHovered(notesCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(notesRect, .openUpdateReleaseNotes, clipBounds, .button, "Release Notes for v\(manifest.version)")
+
+            case .verifying(let manifest), .installing(let manifest):
+                let statusLbl: String = {
+                    if case .installing = state.updateStatus { return "Restarting…" }
+                    return "Verifying…"
+                }()
+                let notesW: Float = twoRows ? cw : 98
+                let gap: Float = 6
+                let statusMaxW = twoRows ? cw : max(80, cw - notesW - gap)
+                let sw = Float(atlas.measureWidth(text: statusLbl, role: .medium, sizePt: 11.5))
+                ctx.drawLine(
+                    statusLbl,
+                    x: twoRows ? cx : (cx + max(0, statusMaxW - sw)),
+                    y: cy + ((twoRows ? 26 : ch) - 14.0) * 0.5,
+                    role: .medium,
+                    sizePt: 11.5,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.88,
+                    clipPx: clipPx
+                )
+                let notesX = twoRows ? cx : (cx + statusMaxW + gap)
+                let notesY = twoRows ? (cy + 34) : cy
+                let notesH: Float = twoRows ? 26 : ch
+                let notesCandidate = CGRect(x: CGFloat(notesX), y: CGFloat(notesY), width: CGFloat(notesW), height: CGFloat(notesH))
+                let notesRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Release Notes",
+                    x: notesX, y: notesY, w: notesW, h: notesH,
+                    tone: .neutral,
+                    hovered: isHovered(notesCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(notesRect, .openUpdateReleaseNotes, clipBounds, .button, "Release Notes for v\(manifest.version)")
+
+            case .readyToInstall(let manifest, _):
+                let notesW: Float = twoRows ? cw : 98
+                let gap: Float = 6
+                let primaryW: Float = twoRows ? cw : max(124, cw - notesW - gap)
+                let primaryRect = UIPrimitives.drawPrimaryButton(
+                    ctx: ctx,
+                    label: "Restart to Update",
+                    x: cx,
+                    y: cy,
+                    w: primaryW,
+                    h: twoRows ? 28 : ch,
+                    clipPx: clipPx
+                )
+                appendHit(primaryRect, .installReadyUpdate, clipBounds, .button, "Restart to Update to v\(manifest.version)")
+                let notesX = twoRows ? cx : (cx + primaryW + gap)
+                let notesY = twoRows ? (cy + 34) : cy
+                let notesH: Float = twoRows ? 26 : ch
+                let notesCandidate = CGRect(x: CGFloat(notesX), y: CGFloat(notesY), width: CGFloat(notesW), height: CGFloat(notesH))
+                let notesRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Release Notes",
+                    x: notesX, y: notesY, w: notesW, h: notesH,
+                    tone: .neutral,
+                    hovered: isHovered(notesCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(notesRect, .openUpdateReleaseNotes, clipBounds, .button, "Release Notes for v\(manifest.version)")
+            }
+
+        case .autoCheckUpdates:
+            let rect = UIPrimitives.drawToggleSwitch(
+                ctx: ctx,
+                isOn: state.autoCheckUpdates,
+                x: cx, y: cy, w: 36, h: 20,
+                hovered: isHovered(rowRect),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleAutoCheckUpdates, clipBounds, .switchToggle(isOn: state.autoCheckUpdates), "Check for Updates Automatically")
 
         case .fiveFingerExpose:
             let rect = UIPrimitives.drawToggleSwitch(

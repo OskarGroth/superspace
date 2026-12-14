@@ -79,8 +79,10 @@ BUILD_NUM="${SUPERSPACE_BUILD_NUMBER:-$(git -C "$REPO_ROOT" rev-list --count HEA
 TAG="v${VERSION}"
 ZIP_NAME="Superspace-${VERSION}-arm64.zip"
 DMG_NAME="Superspace-${VERSION}-arm64.dmg"
+MANIFEST_NAME="updates.json"
 ZIP_PATH="$RELEASE_DIR/$ZIP_NAME"
 DMG_PATH="$RELEASE_DIR/$DMG_NAME"
+MANIFEST_PATH="$RELEASE_DIR/$MANIFEST_NAME"
 CHECKSUM_PATH="$RELEASE_DIR/SHA256SUMS.txt"
 
 echo "=== Superspace macOS Release Pipeline: ${TAG} (build ${BUILD_NUM}) ==="
@@ -139,8 +141,31 @@ else
 fi
 
 echo ""
-echo "[4/7] Packaging $ZIP_NAME (ditto --sequesterRsrc) and $DMG_NAME (LZFSE / ULFO)..."
+echo "[4/7] Packaging $ZIP_NAME (ditto --sequesterRsrc) and creating $DMG_NAME (LZFSE / ULFO)..."
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+
+UPDATER_PUBKEY_FILE="$REPO_ROOT/tools/updater-public-ed25519-key.txt"
+if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
+    MANIFEST_NOTES="Superspace ${TAG}"
+    if [[ -n "$NOTES_FILE" && -f "$NOTES_FILE" ]]; then
+        FIRST_NOTE_LINE="$(awk 'NF && $0 !~ /^#/ { print; exit }' "$NOTES_FILE" | cut -c1-500)"
+        if [[ -n "$FIRST_NOTE_LINE" ]]; then
+            MANIFEST_NOTES="$FIRST_NOTE_LINE"
+        fi
+    fi
+    swift "$REPO_ROOT/tools/sign-update-manifest.swift" sign \
+        --version "$VERSION" \
+        --build "$BUILD_NUM" \
+        --min-macos 14.0 \
+        --url "https://github.com/${GITHUB_REPO}/releases/download/${TAG}/${ZIP_NAME}" \
+        --notes-url "https://github.com/${GITHUB_REPO}/releases/tag/${TAG}" \
+        --archive "$ZIP_PATH" \
+        --expected-pubkey-file "$UPDATER_PUBKEY_FILE" \
+        --notes "$MANIFEST_NOTES" \
+        --out "$MANIFEST_PATH"
+else
+    echo "Skipping signed $MANIFEST_NAME generation (--skip-notarize: unnotarized builds must not publish updater feeds)."
+fi
 
 DMG_STAGE="$TMP_STAGE/dmg-root"
 mkdir -p "$DMG_STAGE"
@@ -173,12 +198,12 @@ echo "[6/7] Running strict release artifact verification (Gatekeeper, stapler, c
 if [[ "$SKIP_NOTARIZE" -eq 1 ]]; then
     SUPERSPACE_SKIP_NOTARIZATION_CHECK=1 "$VERIFY_SCRIPT" "$APP_BUNDLE"
     SUPERSPACE_SKIP_NOTARIZATION_CHECK=1 "$VERIFY_SCRIPT" "$DMG_PATH"
+    (cd "$RELEASE_DIR" && shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > "$CHECKSUM_PATH")
 else
-    "$VERIFY_SCRIPT" "$APP_BUNDLE"
+    SUPERSPACE_VERIFY_MANIFEST="$MANIFEST_PATH" SUPERSPACE_VERIFY_ARCHIVE="$ZIP_PATH" "$VERIFY_SCRIPT" "$APP_BUNDLE"
     "$VERIFY_SCRIPT" "$DMG_PATH"
+    (cd "$RELEASE_DIR" && shasum -a 256 "$DMG_NAME" "$ZIP_NAME" "$MANIFEST_NAME" > "$CHECKSUM_PATH")
 fi
-
-(cd "$RELEASE_DIR" && shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > "$CHECKSUM_PATH")
 echo ""
 echo "Checksums ($CHECKSUM_PATH):"
 cat "$CHECKSUM_PATH"
@@ -194,7 +219,7 @@ if [[ "$PUBLISH" -eq 1 ]]; then
         git -C "$REPO_ROOT" tag -a "$TAG" -m "Superspace ${TAG}"
     fi
     git -C "$REPO_ROOT" push origin "$TAG"
-    GH_ARGS=(release create "$TAG" -R "$GITHUB_REPO" --title "Superspace ${TAG}" "$DMG_PATH" "$ZIP_PATH" "$CHECKSUM_PATH")
+    GH_ARGS=(release create "$TAG" -R "$GITHUB_REPO" --title "Superspace ${TAG}" "$DMG_PATH" "$ZIP_PATH" "$MANIFEST_PATH" "$CHECKSUM_PATH")
     if [[ -n "$NOTES_FILE" && -f "$NOTES_FILE" ]]; then
         GH_ARGS+=(--notes-file "$NOTES_FILE")
     else

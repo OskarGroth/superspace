@@ -47,6 +47,10 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func buildAndRunMacApp(packageDir: String, targetName: String)
     func stopMacApp()
     func sendSwiftUIDiagnosticsToAgent()
+    func checkForUpdates()
+    func downloadAvailableUpdate()
+    func installReadyUpdate()
+    func syncAutoCheckUpdatesPreference()
 }
 
 public extension WorkspaceHostDelegate {
@@ -78,6 +82,10 @@ public extension WorkspaceHostDelegate {
     func buildAndRunMacApp(packageDir: String, targetName: String) {}
     func stopMacApp() {}
     func sendSwiftUIDiagnosticsToAgent() {}
+    func checkForUpdates() {}
+    func downloadAvailableUpdate() {}
+    func installReadyUpdate() {}
+    func syncAutoCheckUpdatesPreference() {}
 }
 
 /// Keyboard navigation commands routed to the Adaptive Flow Surface when open and no text input is focused.
@@ -2936,6 +2944,28 @@ public final class WorkspaceController {
             state.composerStatusExpiry = state.elapsedTime + 2.2
             state.markDirty()
 
+        case .checkForUpdates:
+            hostDelegate?.checkForUpdates()
+
+        case .downloadAvailableUpdate:
+            hostDelegate?.downloadAvailableUpdate()
+
+        case .installReadyUpdate:
+            hostDelegate?.installReadyUpdate()
+
+        case .openUpdateReleaseNotes:
+            if let manifest = state.updateStatus.manifest,
+               let url = URL(string: manifest.notesURL),
+               AppUpdater.isAllowedDownloadURL(url) {
+                hostDelegate?.openExternalURL(url)
+            }
+
+        case .toggleAutoCheckUpdates:
+            state.autoCheckUpdates.toggle()
+            state.currentPreferences.save(to: preferencesURL)
+            hostDelegate?.syncAutoCheckUpdatesPreference()
+            state.markDirty()
+
         case .artifactArea:
             break
         }
@@ -3124,6 +3154,21 @@ public final class WorkspaceController {
 
         case .closeSettingsSlot:
             closeSettingsSlot()
+
+        case .checkForUpdates:
+            handle(action: .checkForUpdates)
+
+        case .downloadAvailableUpdate:
+            handle(action: .downloadAvailableUpdate)
+
+        case .installReadyUpdate:
+            handle(action: .installReadyUpdate)
+
+        case .openUpdateReleaseNotes:
+            handle(action: .openUpdateReleaseNotes)
+
+        case .toggleAutoCheckUpdates:
+            handle(action: .toggleAutoCheckUpdates)
         }
     }
 
@@ -3371,6 +3416,10 @@ public final class WorkspaceController {
 
         case .launchCouncil(let sessionId):
             handle(action: .launchCouncil(sessionId: sessionId))
+
+        case .checkForUpdates:
+            executePaletteCommand(.openSettingsCategory(.general))
+            handle(action: .checkForUpdates)
         }
     }
 

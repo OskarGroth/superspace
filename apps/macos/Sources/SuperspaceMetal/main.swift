@@ -137,6 +137,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.ambientAnchorNormY = savedPrefs.ambientAnchorNormY
             wsState.ambientOrbPositionsByDisplay = savedPrefs.ambientOrbPositionsByDisplay ?? [:]
             wsState.fiveFingerSpaceGesture = savedPrefs.fiveFingerSpaceGesture
+            wsState.autoCheckUpdates = savedPrefs.autoCheckUpdates
             wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
             wsState.wakePhrase = savedPrefs.wakePhrase
             wsState.voiceAutoSend = savedPrefs.voiceAutoSend
@@ -272,6 +273,14 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
+        let checkUpdatesItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(checkForUpdatesMenuAction(_:)),
+            keyEquivalent: ""
+        )
+        checkUpdatesItem.target = self
+        appMenu.addItem(checkUpdatesItem)
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Hide Superspace", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         let hideOthersItem = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthersItem.keyEquivalentModifierMask = [.command, .option]
@@ -306,6 +315,10 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.windowsMenu = windowMenu
 
         NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func checkForUpdatesMenuAction(_ sender: Any?) {
+        metalView?.controller.executePaletteCommand(.checkForUpdates)
     }
 
     // MARK: - Automated 120Hz Stress Benchmark (Phase 1 OSR-Asleep + 0Hz Idle + Phase 2 On-Demand OSR Wake)
@@ -1202,6 +1215,9 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Process Entry
 
 signal(SIGPIPE, SIG_IGN)
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--apply-staged-update" {
+    exit(NativeAppUpdater.runStagedSwapHelper(arguments: Array(CommandLine.arguments.dropFirst(2))))
+}
 let launchStart = CFAbsoluteTimeGetCurrent()
 let config = LaunchConfig.parse(CommandLine.arguments)
 let app = NSApplication.shared

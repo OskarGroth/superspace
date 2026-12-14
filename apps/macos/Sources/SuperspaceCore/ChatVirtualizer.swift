@@ -1739,6 +1739,22 @@ public final class ChatVirtualizer {
         )
     }
 
+    /// Pre-materializes entry blocks within `overscan` points above and below the current viewport
+    /// once live window resize settles so initial scrolling starts smoothly without late height shifts.
+    @discardableResult
+    public func prewarmAroundViewport(
+        viewportHeight: Float,
+        scrollYFromBottom: Float,
+        overscan: Float = 640
+    ) -> ResolvedVisibleLayout {
+        resolveVisibleBlocks(
+            viewportHeight: viewportHeight,
+            scrollYFromBottom: scrollYFromBottom,
+            driftY: 0,
+            overscan: overscan
+        )
+    }
+
     /// Returns the slice of `MeasuredBlock` intersecting `[viewportTopContentY - overscan, viewportBottomContentY + overscan]`,
     /// lazily materializing only slots overlapping that range.
     public func visibleBlocks(

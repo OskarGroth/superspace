@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -13712,5 +13713,499 @@ final class SuperspaceCoreTests: XCTestCase {
         stalePartial.focusedField = .hostURL
         stalePartial.insertHostURLText(":4317")
         XCTAssertEqual(stalePartial.hostURLText, "https://c.tailnet.ts.net:4317", "Leaving .hostURL must clear pendingPairFragmentActive so returning does not eat port/hex edits")
+    }
+
+    // MARK: - Native Self-Updater (AppUpdater)
+
+    private func assertUpdateSuccess(
+        _ result: Result<Void, UpdateValidationError>,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        if case .failure(let err) = result {
+            XCTFail("Expected .success, got .failure(\(err))", file: file, line: line)
+        }
+    }
+
+    private func assertUpdateFailure(
+        _ result: Result<Void, UpdateValidationError>,
+        expected: UpdateValidationError,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        switch result {
+        case .success:
+            XCTFail("Expected .failure(\(expected)), got .success", file: file, line: line)
+        case .failure(let actual):
+            XCTAssertEqual(actual, expected, file: file, line: line)
+        }
+    }
+
+    private func makeSignedManifest(
+        key: Curve25519.Signing.PrivateKey,
+        schemaVersion: Int = 1,
+        channel: String = "stable",
+        version: String = "0.2.1",
+        build: Int = 240,
+        minMacOS: String = "14.0",
+        downloadURL: String = "https://github.com/OskarGroth/superspace/releases/download/v0.2.1/Superspace-0.2.1-arm64.zip",
+        sha256: String = String(repeating: "a", count: 64),
+        sizeBytes: Int64 = 12_345_678,
+        publishedAt: String = "2026-12-14T21:00:00Z",
+        notesURL: String = "https://github.com/OskarGroth/superspace/releases/tag/v0.2.1",
+        notesSummary: String = "Faster rendering and native self-updater."
+    ) throws -> UpdateManifest {
+        let payload = UpdateManifest.canonicalPayload(
+            schemaVersion: schemaVersion,
+            channel: channel,
+            version: version,
+            build: build,
+            minMacOS: minMacOS,
+            downloadURL: downloadURL,
+            sha256: sha256,
+            sizeBytes: sizeBytes,
+            publishedAt: publishedAt,
+            notesURL: notesURL,
+            notesSummary: notesSummary
+        )
+        let sig = try key.signature(for: payload)
+        return UpdateManifest(
+            schemaVersion: schemaVersion,
+            channel: channel,
+            version: version,
+            build: build,
+            minMacOS: minMacOS,
+            downloadURL: downloadURL,
+            sha256: sha256,
+            sizeBytes: sizeBytes,
+            publishedAt: publishedAt,
+            notesURL: notesURL,
+            notesSummary: notesSummary,
+            signature: sig.base64EncodedString()
+        )
+    }
+
+    func testAppUpdaterEd25519ManifestVerificationAndTamperRejection() throws {
+        // Pinned production public key must decode to a valid 32-byte Curve25519 public key
+        let pinnedData = try XCTUnwrap(Data(base64Encoded: AppUpdater.pinnedPublicKeyBase64))
+        XCTAssertEqual(pinnedData.count, 32)
+        _ = try Curve25519.Signing.PublicKey(rawRepresentation: pinnedData)
+
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+        let valid = try makeSignedManifest(key: priv)
+
+        // Valid manifest passes
+        assertUpdateSuccess(AppUpdater.verifyManifest(valid, publicKeyBase64: pubB64))
+
+        // Tampered version
+        let badVersion = UpdateManifest(
+            schemaVersion: valid.schemaVersion, channel: valid.channel, version: "0.2.2",
+            build: valid.build, minMacOS: valid.minMacOS, downloadURL: valid.downloadURL,
+            sha256: valid.sha256, sizeBytes: valid.sizeBytes, publishedAt: valid.publishedAt,
+            notesURL: valid.notesURL, notesSummary: valid.notesSummary, signature: valid.signature
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(badVersion, publicKeyBase64: pubB64), expected: .signatureVerificationFailed)
+
+        // Tampered build
+        let badBuild = UpdateManifest(
+            schemaVersion: valid.schemaVersion, channel: valid.channel, version: valid.version,
+            build: valid.build + 1, minMacOS: valid.minMacOS, downloadURL: valid.downloadURL,
+            sha256: valid.sha256, sizeBytes: valid.sizeBytes, publishedAt: valid.publishedAt,
+            notesURL: valid.notesURL, notesSummary: valid.notesSummary, signature: valid.signature
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(badBuild, publicKeyBase64: pubB64), expected: .signatureVerificationFailed)
+
+        // Tampered sha256
+        let badSha = UpdateManifest(
+            schemaVersion: valid.schemaVersion, channel: valid.channel, version: valid.version,
+            build: valid.build, minMacOS: valid.minMacOS, downloadURL: valid.downloadURL,
+            sha256: String(repeating: "b", count: 64), sizeBytes: valid.sizeBytes, publishedAt: valid.publishedAt,
+            notesURL: valid.notesURL, notesSummary: valid.notesSummary, signature: valid.signature
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(badSha, publicKeyBase64: pubB64), expected: .signatureVerificationFailed)
+
+        // Tampered downloadURL
+        let badDownload = UpdateManifest(
+            schemaVersion: valid.schemaVersion, channel: valid.channel, version: valid.version,
+            build: valid.build, minMacOS: valid.minMacOS,
+            downloadURL: "https://github.com/OskarGroth/superspace/releases/download/v0.2.1/other.zip",
+            sha256: valid.sha256, sizeBytes: valid.sizeBytes, publishedAt: valid.publishedAt,
+            notesURL: valid.notesURL, notesSummary: valid.notesSummary, signature: valid.signature
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(badDownload, publicKeyBase64: pubB64), expected: .signatureVerificationFailed)
+
+        // Tampered notesSummary
+        let badNotes = UpdateManifest(
+            schemaVersion: valid.schemaVersion, channel: valid.channel, version: valid.version,
+            build: valid.build, minMacOS: valid.minMacOS, downloadURL: valid.downloadURL,
+            sha256: valid.sha256, sizeBytes: valid.sizeBytes, publishedAt: valid.publishedAt,
+            notesURL: valid.notesURL, notesSummary: "Tampered release notes", signature: valid.signature
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(badNotes, publicKeyBase64: pubB64), expected: .signatureVerificationFailed)
+
+        // Wrong public key
+        let otherPubB64 = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        assertUpdateFailure(AppUpdater.verifyManifest(valid, publicKeyBase64: otherPubB64), expected: .signatureVerificationFailed)
+
+        // Truncated signature
+        let truncSig = UpdateManifest(
+            schemaVersion: valid.schemaVersion, channel: valid.channel, version: valid.version,
+            build: valid.build, minMacOS: valid.minMacOS, downloadURL: valid.downloadURL,
+            sha256: valid.sha256, sizeBytes: valid.sizeBytes, publishedAt: valid.publishedAt,
+            notesURL: valid.notesURL, notesSummary: valid.notesSummary,
+            signature: Data(repeating: 0x42, count: 16).base64EncodedString()
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(truncSig, publicKeyBase64: pubB64), expected: .invalidSignatureEncoding)
+    }
+
+    func testAppUpdaterCanonicalPayloadInjectionAndBoundsRejected() throws {
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+
+        let injectedVersion = try makeSignedManifest(key: priv, version: "0.2.1\nbuild=999")
+        assertUpdateFailure(AppUpdater.verifyManifest(injectedVersion, publicKeyBase64: pubB64), expected: .controlCharacterInField("version"))
+
+        let injectedDownload = try makeSignedManifest(
+            key: priv,
+            downloadURL: "https://github.com/OskarGroth/superspace/releases/download/v0.2.1/a.zip\r\nsha256=deadbeef"
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(injectedDownload, publicKeyBase64: pubB64), expected: .controlCharacterInField("downloadURL"))
+
+        let injectedSha = try makeSignedManifest(key: priv, sha256: String(repeating: "a", count: 63) + "\n")
+        assertUpdateFailure(AppUpdater.verifyManifest(injectedSha, publicKeyBase64: pubB64), expected: .controlCharacterInField("sha256"))
+
+        let injectedNotesURL = try makeSignedManifest(
+            key: priv,
+            notesURL: "https://github.com/OskarGroth/superspace/releases/tag/v0.2.1\0"
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(injectedNotesURL, publicKeyBase64: pubB64), expected: .controlCharacterInField("notesURL"))
+
+        let oversizedNotes = try makeSignedManifest(key: priv, notesSummary: String(repeating: "x", count: 601))
+        assertUpdateFailure(AppUpdater.verifyManifest(oversizedNotes, publicKeyBase64: pubB64), expected: .notesTooLong(601))
+    }
+
+    func testAppUpdaterAntiDowngradeAndMinMacOS() throws {
+        let priv = Curve25519.Signing.PrivateKey()
+        let m14 = try makeSignedManifest(key: priv, version: "0.2.1", build: 240, minMacOS: "14.0")
+        let m152 = try makeSignedManifest(key: priv, version: "0.2.1", build: 240, minMacOS: "15.2")
+        let m27 = try makeSignedManifest(key: priv, version: "0.2.1", build: 240, minMacOS: "27.0")
+
+        // Strictly monotonic build check
+        XCTAssertFalse(AppUpdater.isNewer(m14, currentBuild: 240, currentOSVersion: "15.2"))
+        XCTAssertFalse(AppUpdater.isNewer(m14, currentBuild: 241, currentOSVersion: "15.2"))
+        XCTAssertTrue(AppUpdater.isNewer(m14, currentBuild: 239, currentOSVersion: "14.0"))
+        XCTAssertTrue(AppUpdater.isNewer(m14, currentBuild: 239, currentOSVersion: "15.2"))
+
+        // minMacOS boundary checks
+        XCTAssertFalse(AppUpdater.isNewer(m152, currentBuild: 239, currentOSVersion: "14.0"))
+        XCTAssertTrue(AppUpdater.isNewer(m152, currentBuild: 239, currentOSVersion: "15.2"))
+        XCTAssertTrue(AppUpdater.isNewer(m152, currentBuild: 239, currentOSVersion: "15.2.1"))
+        XCTAssertFalse(AppUpdater.isNewer(m27, currentBuild: 239, currentOSVersion: "15.2"))
+        XCTAssertTrue(AppUpdater.isNewer(m27, currentBuild: 239, currentOSVersion: "27.0"))
+    }
+
+    func testAppUpdaterURLAllowlistStrictness() {
+        let allowed = [
+            "https://github.com/OskarGroth/superspace/releases/latest/download/updates.json",
+            "https://objects.githubusercontent.com/github-production-release-asset-123/Superspace.zip",
+            "https://release-assets.githubusercontent.com/github-production-release-asset-123/Superspace.zip",
+            "https://superspace.sh/updates.json",
+            "https://www.superspace.sh/releases/v0.2.1"
+        ]
+        for raw in allowed {
+            let url = URL(string: raw)!
+            XCTAssertTrue(AppUpdater.isAllowedDownloadURL(url), "Expected allowed URL: \(raw)")
+        }
+
+        let rejected = [
+            "http://github.com/OskarGroth/superspace/releases/latest/download/updates.json",
+            "https://evil.com/Superspace.zip",
+            "https://github.com.evil.com/Superspace.zip",
+            "https://user@github.com/OskarGroth/superspace/releases/download/v0.2.1/Superspace.zip",
+            "https://user:pass@github.com/OskarGroth/superspace/releases/download/v0.2.1/Superspace.zip",
+            "https://github.com:8443/OskarGroth/superspace/releases/latest/download/updates.json",
+            "file:///Applications/Superspace.app"
+        ]
+        for raw in rejected {
+            let url = URL(string: raw)!
+            XCTAssertFalse(AppUpdater.isAllowedDownloadURL(url), "Expected rejected URL: \(raw)")
+        }
+    }
+
+    func testAppUpdaterStreamingSHA256Verification() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-updater-sha-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fileURL = tmpDir.appendingPathComponent("payload.zip")
+        // Span > 1 MB so streaming chunk loop iterates multiple times
+        let payload = Data(repeating: 0x5A, count: 1_500_000)
+        try payload.write(to: fileURL)
+
+        let expectedHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+
+        assertUpdateSuccess(
+            AppUpdater.verifySHA256(fileURL: fileURL, expectedHex: expectedHex, expectedSizeBytes: Int64(payload.count))
+        )
+
+        // Wrong digest
+        let wrongHex = String(repeating: "0", count: 64)
+        assertUpdateFailure(
+            AppUpdater.verifySHA256(fileURL: fileURL, expectedHex: wrongHex, expectedSizeBytes: Int64(payload.count)),
+            expected: .sha256Mismatch
+        )
+
+        // Wrong expected size (shorter and longer)
+        assertUpdateFailure(
+            AppUpdater.verifySHA256(fileURL: fileURL, expectedHex: expectedHex, expectedSizeBytes: Int64(payload.count - 1)),
+            expected: .sizeMismatch(expected: Int64(payload.count - 1), actual: Int64(payload.count))
+        )
+        assertUpdateFailure(
+            AppUpdater.verifySHA256(fileURL: fileURL, expectedHex: expectedHex, expectedSizeBytes: Int64(payload.count + 1)),
+            expected: .sizeMismatch(expected: Int64(payload.count + 1), actual: Int64(payload.count))
+        )
+    }
+
+    func testAppUpdaterInstallEligibility() {
+        XCTAssertEqual(
+            AppUpdater.evaluateInstallEligibility(bundlePath: "/Applications/Superspace.app"),
+            .eligible
+        )
+        XCTAssertEqual(
+            AppUpdater.evaluateInstallEligibility(bundlePath: "/Users/oskar/Applications/Superspace.app"),
+            .eligible
+        )
+
+        let ineligiblePaths = [
+            "/Volumes/Superspace 0.2.0/Superspace.app",
+            "/private/var/folders/xx/abc/T/AppTranslocation/1234/d/Superspace.app",
+            "/Users/oskar/superspace/apps/macos/.build/release/superspace-metal",
+            "/Users/oskar/superspace/apps/macos/.build/debug/Superspace.app",
+            "/usr/local/bin/superspace-metal"
+        ]
+        for path in ineligiblePaths {
+            if case .ineligible(let reason) = AppUpdater.evaluateInstallEligibility(bundlePath: path) {
+                XCTAssertFalse(reason.isEmpty)
+            } else {
+                XCTFail("Expected path to be ineligible for in-place self-update: \(path)")
+            }
+        }
+    }
+
+    func testAppPreferencesAutoCheckUpdatesBackwardsCompatibilityAnd0HzSafety() throws {
+        // Legacy JSON missing `autoCheckUpdates` must decode cleanly with default `true`
+        let legacyJSON = #"{"presentationMode":"window","lightMode":false}"#
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decoded.autoCheckUpdates)
+
+        // Explicit `false` round-trips cleanly
+        let disabled = AppPreferences(autoCheckUpdates: false)
+        let encoded = try JSONEncoder().encode(disabled)
+        let decodedDisabled = try JSONDecoder().decode(AppPreferences.self, from: encoded)
+        XCTAssertFalse(decodedDisabled.autoCheckUpdates)
+
+        // 0Hz idle safety: UpdateStatus.available and .readyToInstall MUST keep `canSuspendTo0Hz == true`
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.backdropConfig.style = .void
+        state.livePhase = "idle"
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+
+        let priv = Curve25519.Signing.PrivateKey()
+        let manifest = try makeSignedManifest(key: priv)
+        state.updateStatus = .available(manifest)
+        XCTAssertTrue(state.canSuspendTo0Hz, "UpdateStatus.available must NEVER prevent 0Hz idle suspension")
+
+        state.updateStatus = .readyToInstall(manifest, stagedAppPath: "/tmp/Superspace.app")
+        XCTAssertTrue(state.canSuspendTo0Hz, "UpdateStatus.readyToInstall must NEVER prevent 0Hz idle suspension")
+    }
+
+    func testAppUpdaterAuditFixesBijectiveEscapingZeroBuildZipBoundsAndReceipt() throws {
+        // 1. P2-5: Bijective canonical notesSummary escaping — literal `\n` vs actual newline MUST NOT collide!
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+        let mLiteralBackslashN = try makeSignedManifest(key: priv, notesSummary: "a\\nb")
+        let mActualNewline = try makeSignedManifest(key: priv, notesSummary: "a\nb")
+        XCTAssertNotEqual(
+            mLiteralBackslashN.canonicalPayload(),
+            mActualNewline.canonicalPayload(),
+            "Literal \\n and actual newline must produce distinct canonical signing payloads"
+        )
+        assertUpdateSuccess(AppUpdater.verifyManifest(mLiteralBackslashN, publicKeyBase64: pubB64))
+        assertUpdateSuccess(AppUpdater.verifyManifest(mActualNewline, publicKeyBase64: pubB64))
+        // Cross-swapping signature between the two MUST fail!
+        let swapped = UpdateManifest(
+            schemaVersion: mActualNewline.schemaVersion, channel: mActualNewline.channel,
+            version: mActualNewline.version, build: mActualNewline.build,
+            minMacOS: mActualNewline.minMacOS, downloadURL: mActualNewline.downloadURL,
+            sha256: mActualNewline.sha256, sizeBytes: mActualNewline.sizeBytes,
+            publishedAt: mActualNewline.publishedAt, notesURL: mActualNewline.notesURL,
+            notesSummary: mActualNewline.notesSummary, signature: mLiteralBackslashN.signature
+        )
+        assertUpdateFailure(AppUpdater.verifyManifest(swapped, publicKeyBase64: pubB64), expected: .signatureVerificationFailed)
+
+        // 2. P1-6: Fail closed when running build is zero or negative
+        XCTAssertFalse(AppUpdater.isNewer(mActualNewline, currentBuild: 0, currentOSVersion: "15.2"))
+        XCTAssertFalse(AppUpdater.isNewer(mActualNewline, currentBuild: -5, currentOSVersion: "15.2"))
+        XCTAssertTrue(AppUpdater.isNewer(mActualNewline, currentBuild: 1, currentOSVersion: "15.2"))
+
+        // 3. P1-4: TN3127 Developer ID Application OIDs & Team ID present in designated requirement
+        XCTAssertTrue(AppUpdater.developerIDDesignatedRequirement.contains("1.2.840.113635.100.6.2.6"))
+        XCTAssertTrue(AppUpdater.developerIDDesignatedRequirement.contains("1.2.840.113635.100.6.1.13"))
+        XCTAssertTrue(AppUpdater.developerIDDesignatedRequirement.contains(AppUpdater.expectedTeamIdentifier))
+
+        // 4. P1-1: UpdateInstallReceipt Codable round-trip
+        let receipt = UpdateInstallReceipt(
+            backupPath: "/Applications/Superspace.app.previous",
+            targetAppPath: "/Applications/Superspace.app",
+            installedBuild: 240,
+            previousBuild: 232,
+            bundleIdentifier: AppUpdater.expectedBundleIdentifier,
+            createdAtEpoch: 1_765_748_000.0
+        )
+        let rData = try JSONEncoder().encode(receipt)
+        let rDecoded = try JSONDecoder().decode(UpdateInstallReceipt.self, from: rData)
+        XCTAssertEqual(rDecoded, receipt)
+
+        // 5. P2-2: Pure-Swift ZIP central-directory expansion bounds & anti-zip-bomb validator
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-zip-bounds-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        func appendU16(_ buf: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+        }
+        func appendU32(_ buf: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+        }
+        func writeSyntheticZip(to url: URL, entries: [(name: String, uncompressedSize: UInt32)]) throws {
+            var data = Data()
+            var cd = Data()
+            for entry in entries {
+                let localOffset = UInt32(data.count)
+                let nameBytes = Data(entry.name.utf8)
+                // Minimal local file header (30 bytes + name)
+                appendU32(&data, 0x0403_4b50)
+                appendU16(&data, 20); appendU16(&data, 0); appendU16(&data, 0)
+                appendU16(&data, 0); appendU16(&data, 0)
+                appendU32(&data, 0); appendU32(&data, 0); appendU32(&data, entry.uncompressedSize)
+                appendU16(&data, UInt16(nameBytes.count)); appendU16(&data, 0)
+                data.append(nameBytes)
+
+                // Central directory file header (46 bytes + name)
+                appendU32(&cd, 0x0201_4b50)
+                appendU16(&cd, 20); appendU16(&cd, 20); appendU16(&cd, 0); appendU16(&cd, 0)
+                appendU16(&cd, 0); appendU16(&cd, 0)
+                appendU32(&cd, 0); appendU32(&cd, 0); appendU32(&cd, entry.uncompressedSize)
+                appendU16(&cd, UInt16(nameBytes.count)); appendU16(&cd, 0); appendU16(&cd, 0)
+                appendU16(&cd, 0); appendU16(&cd, 0)
+                appendU32(&cd, 0); appendU32(&cd, localOffset)
+                cd.append(nameBytes)
+            }
+            let cdOffset = UInt32(data.count)
+            let cdSize = UInt32(cd.count)
+            data.append(cd)
+            // End of Central Directory (22 bytes)
+            appendU32(&data, 0x0605_4b50)
+            appendU16(&data, 0); appendU16(&data, 0)
+            appendU16(&data, UInt16(entries.count)); appendU16(&data, UInt16(entries.count))
+            appendU32(&data, cdSize); appendU32(&data, cdOffset)
+            appendU16(&data, 0)
+            try data.write(to: url)
+        }
+
+        let goodZip = tmpDir.appendingPathComponent("good.zip")
+        try writeSyntheticZip(to: goodZip, entries: [("a.txt", 1024), ("b.txt", 2048)])
+        switch AppUpdater.inspectZipBounds(fileURL: goodZip, maxUncompressedBytes: 10_000, maxEntries: 10) {
+        case .success(let info):
+            XCTAssertEqual(info.entryCount, 2)
+            XCTAssertEqual(info.totalUncompressedBytes, 3072)
+        case .failure(let err):
+            XCTFail("Expected valid zip to pass bounds check, got \(err)")
+        }
+
+        let bombZip = tmpDir.appendingPathComponent("bomb.zip")
+        try writeSyntheticZip(to: bombZip, entries: [("huge.bin", 400_000_000), ("huge2.bin", 400_000_000)])
+        switch AppUpdater.inspectZipBounds(fileURL: bombZip, maxUncompressedBytes: AppUpdater.maxUncompressedArchiveBytes, maxEntries: 10) {
+        case .failure(.uncompressedSizeLimitExceeded):
+            break
+        default:
+            XCTFail("Expected zip bomb to fail with .uncompressedSizeLimitExceeded")
+        }
+
+        let manyZip = tmpDir.appendingPathComponent("many.zip")
+        try writeSyntheticZip(to: manyZip, entries: (0..<12).map { ("f\($0).txt", 16) })
+        switch AppUpdater.inspectZipBounds(fileURL: manyZip, maxUncompressedBytes: 10_000, maxEntries: 10) {
+        case .failure(.archiveEntryCountLimitExceeded):
+            break
+        default:
+            XCTFail("Expected excess entry count to fail with .archiveEntryCountLimitExceeded")
+        }
+
+        let corruptZip = tmpDir.appendingPathComponent("corrupt.zip")
+        try Data("not a zip archive at all!".utf8).write(to: corruptZip)
+        switch AppUpdater.inspectZipBounds(fileURL: corruptZip) {
+        case .failure(.invalidArchiveStructure):
+            break
+        default:
+            XCTFail("Expected non-ZIP file to fail with .invalidArchiveStructure")
+        }
+    }
+
+    func testChatVirtualizerPostResizePrewarmAndInlineMarkdownVoiceCaptionCleanup() throws {
+        // 1. Voice Mode caption inline markdown stripping
+        XCTAssertEqual(MarkdownParser.cleanInlineMarkdown("*p99 2.44ms*"), "p99 2.44ms")
+        XCTAssertEqual(MarkdownParser.cleanInlineMarkdown("Frame time is *p99 2.44ms* at **120Hz** with _zero_ ~~jank~~ `stutter`"), "Frame time is p99 2.44ms at 120Hz with zero jank stutter")
+        XCTAssertEqual(MarkdownParser.cleanInlineMarkdown("2 * 3 = 6 and snake_case_name stays intact"), "2 * 3 = 6 and snake_case_name stays intact")
+
+        // 2. ChatVirtualizer post-resize prewarm materializes entries above the fold so initial scroll incurs zero height shift
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let virtualizer = ChatVirtualizer()
+
+        let entries: [ChatEntry] = (0..<40).map { i in
+            ChatEntry(
+                id: "prewarm-e-\(i)",
+                kind: i % 2 == 0 ? "user" : "assistant",
+                text: "Message \(i): " + String(repeating: "Measured multi-line paragraph content to ensure wrapping height changes across widths. ", count: 4),
+                toolName: nil,
+                isError: false
+            )
+        }
+
+        // Initial layout at width 760
+        virtualizer.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 760,
+            atlas: atlas,
+            sessionId: "prewarm-session"
+        )
+        _ = virtualizer.resolveVisibleBlocks(viewportHeight: 500, scrollYFromBottom: 0, driftY: 0, overscan: 80)
+
+        // Simulate live resize to narrower width 460 with lean 80pt overscan
+        virtualizer.update(
+            entries: entries,
+            livePartialText: nil,
+            maxWidthPt: 460,
+            atlas: atlas,
+            sessionId: "prewarm-session"
+        )
+        _ = virtualizer.resolveVisibleBlocks(viewportHeight: 500, scrollYFromBottom: 0, driftY: 0, overscan: 80)
+
+        // Resize settles -> prewarmAroundViewport materializes 640pt above viewport BEFORE user scrolls
+        let prewarmed = virtualizer.prewarmAroundViewport(viewportHeight: 500, scrollYFromBottom: 0, overscan: 640)
+        let heightAfterPrewarm = prewarmed.totalContentHeight
+
+        // Initial scroll up by 120pt with steady-state 380pt overscan stays inside the pre-warmed zone with ZERO totalContentHeight jump!
+        let firstScroll = virtualizer.resolveVisibleBlocks(viewportHeight: 500, scrollYFromBottom: 120, driftY: 0, overscan: 380)
+        XCTAssertEqual(
+            firstScroll.totalContentHeight,
+            heightAfterPrewarm,
+            accuracy: 0.5,
+            "Initial scroll after resize prewarm must not incur a sudden height jump from unmaterialized blocks above the fold"
+        )
     }
 }

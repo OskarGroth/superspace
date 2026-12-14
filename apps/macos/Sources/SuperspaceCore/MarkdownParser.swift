@@ -634,16 +634,33 @@ public enum MarkdownParser {
         return runs
     }
 
-    /// Strips raw Markdown inline delimiters (`**`, `__`, `` ` ``, `[label](url)`) cleanly for crisp typography.
+    private static let markdownLinkRegex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\(([^\\)]+)\\)")
+    private static let markdownStrikeRegex = try? NSRegularExpression(pattern: "~~([^~]+)~~")
+    private static let markdownAsteriskItalicRegex = try? NSRegularExpression(pattern: "(?<!\\w)\\*([^\\s*](?:[^*]*?[^\\s*])?)\\*(?!\\w)")
+    private static let markdownUnderscoreItalicRegex = try? NSRegularExpression(pattern: "(?<!\\w)_([^\\s_](?:[^_]*?[^\\s_])?)_(?!\\w)")
+
+    /// Strips raw Markdown inline delimiters (`**`, `__`, `*italic*`, `_italic_`, `~~strike~~`, `` ` ``, `[label](url)`) cleanly for crisp typography.
     public static func cleanInlineMarkdown(_ text: String) -> String {
         var s = text
-        if let regex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\(([^\\)]+)\\)") {
+        if let regex = markdownLinkRegex {
             let range = NSRange(s.startIndex..<s.endIndex, in: s)
             s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "$1")
         }
         s = s.replacingOccurrences(of: "**", with: "")
         s = s.replacingOccurrences(of: "__", with: "")
         s = s.replacingOccurrences(of: "`", with: "")
+        if let regex = markdownStrikeRegex {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "$1")
+        }
+        if let regex = markdownAsteriskItalicRegex {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "$1")
+        }
+        if let regex = markdownUnderscoreItalicRegex {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "$1")
+        }
         return s
     }
 
