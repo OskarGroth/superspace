@@ -656,6 +656,18 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "flow-close", title: explicit ?? "Close Flow", approvalSnapshot: nil)
         case .toggleFlowShowSnoozed:
             return ButtonDescriptor(key: "flow-toggle-snoozed", title: explicit ?? "Toggle Snoozed Items", approvalSnapshot: nil)
+        case .toggleFlowCatchUp:
+            return ButtonDescriptor(key: "flow-toggle-catchup", title: explicit ?? "Catch-Up Brief", approvalSnapshot: nil)
+        case .speakFlowCatchUp:
+            return ButtonDescriptor(key: "flow-speak-catchup", title: explicit ?? "Speak brief", approvalSnapshot: nil)
+        case .selectFlowProjectFilter(let proj):
+            return ButtonDescriptor(key: "flow-project-filter:\(proj ?? "all")", title: explicit ?? (proj ?? "All"), approvalSnapshot: nil)
+        case .launchFlowBlindAudit(let sid, _):
+            return ButtonDescriptor(key: "flow-blind-audit:\(sid)", title: explicit ?? "Blind audit", approvalSnapshot: nil)
+        case .voiceModeOpenFlowItem(let sid, let itemId):
+            return ButtonDescriptor(key: "voice-flow-open:\(sid):\(itemId)", title: explicit ?? "Open", approvalSnapshot: nil)
+        case .voiceModeNextFlowItem:
+            return ButtonDescriptor(key: "voice-flow-next", title: explicit ?? "Next", approvalSnapshot: nil)
         case .toggleFollowProof:
             return ButtonDescriptor(key: "follow-proof-toggle", title: explicit ?? (state.followProofEnabled ? "Follow Living Proof On" : "Follow Living Proof"), approvalSnapshot: nil)
         case .toggleOrbQuickMenu:
@@ -948,6 +960,12 @@ final class WorkspaceAccessibilityBridge {
         case (.dismissPendingPeekOffer, .dismissPendingPeekOffer): return true
         case (.closeFlowSlot, .closeFlowSlot): return true
         case (.toggleFlowShowSnoozed, .toggleFlowShowSnoozed): return true
+        case (.toggleFlowCatchUp, .toggleFlowCatchUp): return true
+        case (.speakFlowCatchUp, .speakFlowCatchUp): return true
+        case (.selectFlowProjectFilter(let a), .selectFlowProjectFilter(let b)): return a == b
+        case (.launchFlowBlindAudit(let s1, let b1), .launchFlowBlindAudit(let s2, let b2)): return s1 == s2 && b1 == b2
+        case (.voiceModeOpenFlowItem(let s1, let i1), .voiceModeOpenFlowItem(let s2, let i2)): return s1 == s2 && i1 == i2
+        case (.voiceModeNextFlowItem, .voiceModeNextFlowItem): return true
         case (.toggleFollowProof, .toggleFollowProof): return true
         case (.toggleOrbQuickMenu, .toggleOrbQuickMenu): return true
         case (.dismissOrbQuickMenu, .dismissOrbQuickMenu): return true

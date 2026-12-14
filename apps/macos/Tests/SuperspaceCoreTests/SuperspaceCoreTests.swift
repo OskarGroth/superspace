@@ -9266,6 +9266,169 @@ final class SuperspaceCoreTests: XCTestCase {
             let path = "\(outDir)/10-doc-review-bar-\(t.suffix).png"
             XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
         }
+
+        // 11. Milestone 11 — Flow Overview with multi-project filter chips, expanded Catch-Up Brief & Blind audit (Dark & Light)
+        for t in themes {
+            let s = makeDemoState(light: t.light)
+            s.companionSlots = [.flow]
+            s.flowDisplayMode = .overview
+            s.flowCatchUpExpanded = true
+            s.flowSelectedProjectFilter = nil
+            let multiProjectSnapshot = FlowSnapshotModel(
+                generatedAt: 1_760_000_240_000,
+                focus: SuperspaceClient.demoFlowSnapshot.focus,
+                decisions: SuperspaceClient.demoFlowSnapshot.decisions,
+                snoozed: [],
+                streams: [
+                    FlowStreamModel(
+                        sessionId: "demo-flow-sync",
+                        title: "Sync worker cache invalidation",
+                        projectName: "superspace",
+                        backend: "claude",
+                        state: .needsYou,
+                        summary: "Waiting on your strategy choice between WAL feed and Hybrid.",
+                        workerCount: 3,
+                        activeWorkers: 1,
+                        needsYouCount: 1,
+                        openDecisionCount: 1,
+                        proof: FlowProofRefModel(kind: .artifact, label: "Benchmark", sessionId: "demo-flow-sync", artifactId: SuperspaceClient.demoComparisonArtifactId, artifactKind: "surface"),
+                        lastActivity: 1_760_000_240_000,
+                        canBlindAudit: false
+                    ),
+                    FlowStreamModel(
+                        sessionId: "demo-flow-metal",
+                        title: "Native Voice Companion glass card",
+                        projectName: "ios-app",
+                        backend: "antigravity",
+                        state: .working,
+                        summary: "Verifying Dark Obsidian and Light Opal parity.",
+                        ephemeralStep: "Running Swift unit tests",
+                        workerCount: 2,
+                        activeWorkers: 2,
+                        proof: FlowProofRefModel(kind: .constellation, label: "Constellation", sessionId: "demo-flow-metal"),
+                        lastActivity: 1_760_000_230_000,
+                        canBlindAudit: false
+                    ),
+                    FlowStreamModel(
+                        sessionId: "demo-flow-ios",
+                        title: "Metal shader precision audit",
+                        projectName: "superspace",
+                        backend: "claude",
+                        state: .ready,
+                        summary: "Ready to review — 2 files changed, all 120Hz frame budgets green.",
+                        workerCount: 1,
+                        proof: FlowProofRefModel(kind: .diffs, label: "Shader diff", sessionId: "demo-flow-ios"),
+                        lastActivity: 1_760_000_200_000,
+                        canBlindAudit: true
+                    ),
+                    FlowStreamModel(
+                        sessionId: "demo-flow-web",
+                        title: "Tailwind token cleanup",
+                        projectName: "web-kit",
+                        backend: "codex",
+                        state: .ready,
+                        summary: "Ready to review — zero visual diff across 14 stories.",
+                        workerCount: 1,
+                        proof: nil,
+                        lastActivity: 1_760_000_180_000,
+                        canBlindAudit: true
+                    )
+                ],
+                outcomes: [],
+                workingCount: 2,
+                needsYouCount: 1,
+                openDecisionCount: 1,
+                digest: FlowDigestModel(
+                    readyCount: 2,
+                    distinctProjects: ["ios-app", "superspace", "web-kit"],
+                    highlights: [
+                        FlowDigestHighlightModel(
+                            id: "dec:cache",
+                            kind: "decision",
+                            sessionId: "demo-flow-sync",
+                            projectName: "superspace",
+                            title: "Choose cache invalidation strategy",
+                            summary: "SQLite WAL change-feed vs. Hybrid WAL + reconnect ETag."
+                        ),
+                        FlowDigestHighlightModel(
+                            id: "stream:demo-flow-ios",
+                            kind: "ready",
+                            sessionId: "demo-flow-ios",
+                            projectName: "superspace",
+                            title: "Metal shader precision audit",
+                            summary: "Ready to review — 2 files changed, all 120Hz budgets green."
+                        ),
+                        FlowDigestHighlightModel(
+                            id: "stream:demo-flow-web",
+                            kind: "ready",
+                            sessionId: "demo-flow-web",
+                            projectName: "web-kit",
+                            title: "Tailwind token cleanup",
+                            summary: "Zero visual diff across 14 stories."
+                        )
+                    ],
+                    spokenBrief: "1 open decision and 2 streams ready to review. Top item: Choose cache invalidation strategy."
+                )
+            )
+            s.flowSnapshot = multiProjectSnapshot
+            s.snapSpaceSlotTransitions()
+            let path = "\(outDir)/11-flow-catchup-\(t.suffix).png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+        }
+
+        // 12. Milestone 12 — Monumental Voice Mode Living Companion Orb + Floating Apple Liquid Glass Decision Card (Dark & Light)
+        for t in themes {
+            let s = makeDemoState(light: t.light)
+            s.companionSlots = []
+            s.voiceModeActive = true
+            s.voiceModeMuted = false
+            s.voiceModeShowCaptions = false
+            s.voiceModePeekVisible = false
+            s.voiceModeSpring.snap(to: 1.0)
+            s.voiceModePeekSpring.snap(to: 0.0)
+            s.setCompanionVesselFinish(t.light ? .quartz : .obsidian)
+            let dec1 = FlowItemModel(
+                id: "decision:cache-strategy",
+                kind: .decision,
+                sessionId: "sess-sync",
+                sessionTitle: "Sync worker cache invalidation",
+                projectName: "superspace",
+                backend: "claude",
+                revision: "3",
+                title: "Choose cache invalidation strategy",
+                summary: "Two parallel workers benchmarked WAL change-feed vs. versioned ETag polling across 1,400 local sessions.",
+                createdAt: 1_760_000_240_000,
+                artifactId: SuperspaceClient.demoDecisionArtifactId
+            )
+            let dec2 = FlowItemModel(
+                id: "decision:voice-cadence",
+                kind: .decision,
+                sessionId: "sess-orb",
+                sessionTitle: "Living Glass Companion Orb",
+                projectName: "superspace",
+                backend: "codex",
+                revision: "1",
+                title: "Confirm default Voice Mode caption fade timing",
+                summary: "Compare 2.4s calm fade vs. persistent spoken turn caption on desktop.",
+                createdAt: 1_760_000_220_000
+            )
+            s.flowSnapshot = FlowSnapshotModel(
+                generatedAt: 1_760_000_240_000,
+                focus: dec1,
+                decisions: [dec1, dec2],
+                snoozed: [],
+                streams: SuperspaceClient.demoFlowSnapshot.streams,
+                outcomes: [],
+                workingCount: 2,
+                needsYouCount: 0,
+                openDecisionCount: 2,
+                digest: SuperspaceClient.demoFlowSnapshot.digest
+            )
+            s.selectedFlowItemId = dec1.id
+            s.snapSpaceSlotTransitions()
+            let path = "\(outDir)/12-voice-mode-companion-\(t.suffix).png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+        }
     }
 
     // MARK: - Wave-3 Milestone 9: Zero-Tab-Out Code & Plan Craft
@@ -9825,5 +9988,351 @@ final class SuperspaceCoreTests: XCTestCase {
         )
         controller.handle(action: .retryDocumentReviewDelivery(artifactId: doc.id, revision: 1))
         XCTAssertNil(state.documentReviewRetryBanner, "Stale revision retry banner must be cleared")
+    }
+
+    // MARK: - Milestone 11: Native Flow Catch-Up Brief, Project-Scoped Overview & 1-Click Blind Audit
+
+    func testMilestone11FlowDigestCatchUpProjectFilterAndBlindAudit() throws {
+        // 1. Decode FlowSnapshot with FlowDigest & canBlindAudit + safe fallback for older hosts
+        let fullJSON = Data("""
+        {
+          "generatedAt": 1760000240000,
+          "decisions": [],
+          "snoozed": [],
+          "streams": [
+            {
+              "sessionId": "s-ready",
+              "title": "Metal shader audit",
+              "projectName": "superspace",
+              "backend": "claude",
+              "state": "ready",
+              "summary": "2 files changed, green",
+              "workerCount": 1,
+              "activeWorkers": 0,
+              "needsYouCount": 0,
+              "openDecisionCount": 0,
+              "lastActivity": 1760000240000,
+              "canBlindAudit": true
+            },
+            {
+              "sessionId": "s-work",
+              "title": "iOS simulator focus",
+              "projectName": "ios-app",
+              "backend": "codex",
+              "state": "working",
+              "summary": "Running UI tests",
+              "workerCount": 2,
+              "activeWorkers": 2,
+              "needsYouCount": 0,
+              "openDecisionCount": 0,
+              "lastActivity": 1760000230000
+            }
+          ],
+          "outcomes": [],
+          "workingCount": 2,
+          "needsYouCount": 0,
+          "openDecisionCount": 0,
+          "digest": {
+            "readyCount": 1,
+            "distinctProjects": ["ios-app", "superspace"],
+            "highlights": [
+              {
+                "id": "stream:s-ready",
+                "kind": "ready",
+                "sessionId": "s-ready",
+                "projectName": "superspace",
+                "title": "Metal shader audit",
+                "summary": "2 files changed, green"
+              }
+            ],
+            "spokenBrief": "1 stream ready to review: Metal shader audit."
+          }
+        }
+        """.utf8)
+        let decoded = try XCTUnwrap(SuperspaceClient.parseFlowSnapshot(fullJSON))
+        XCTAssertEqual(decoded.streams.count, 2)
+        XCTAssertTrue(decoded.streams[0].canBlindAudit)
+        XCTAssertFalse(decoded.streams[1].canBlindAudit)
+        let digest = try XCTUnwrap(decoded.digest)
+        XCTAssertEqual(digest.readyCount, 1)
+        XCTAssertEqual(digest.distinctProjects, ["ios-app", "superspace"])
+        XCTAssertEqual(digest.highlights.count, 1)
+        XCTAssertEqual(digest.spokenBrief, "1 stream ready to review: Metal shader audit.")
+
+        let legacyJSON = Data("""
+        {
+          "generatedAt": 1760000000000,
+          "decisions": [],
+          "snoozed": [],
+          "streams": [
+            {
+              "sessionId": "s-legacy",
+              "title": "Legacy stream",
+              "projectName": "superspace",
+              "state": "ready",
+              "summary": "Done"
+            }
+          ],
+          "outcomes": [],
+          "workingCount": 0,
+          "needsYouCount": 0,
+          "openDecisionCount": 0
+        }
+        """.utf8)
+        let legacyDecoded = try XCTUnwrap(SuperspaceClient.parseFlowSnapshot(legacyJSON))
+        XCTAssertNil(legacyDecoded.digest)
+        XCTAssertEqual(legacyDecoded.streams.first?.canBlindAudit, false)
+
+        // 2. Contrasting audit backend selection & unique clientId generation
+        XCTAssertEqual(SuperspaceClient.contrastingAuditBackend(for: "claude"), "codex")
+        XCTAssertEqual(SuperspaceClient.contrastingAuditBackend(for: "codex"), "claude")
+        XCTAssertEqual(SuperspaceClient.contrastingAuditBackend(for: "antigravity"), "codex")
+        XCTAssertEqual(SuperspaceClient.contrastingAuditBackend(for: nil), "codex")
+        XCTAssertEqual(SuperspaceClient.contrastingAuditBackend(for: "other"), "codex")
+
+        let cid1 = SuperspaceClient.makeBlindAuditClientId()
+        let cid2 = SuperspaceClient.makeBlindAuditClientId()
+        XCTAssertNotEqual(cid1, cid2)
+        XCTAssertTrue(cid1.hasPrefix("native-audit-"))
+        XCTAssertEqual(cid1.count, "native-audit-".count + 16)
+
+        // 3. Project filter auto-reset on snapshot refresh & Brief toggle + Speak brief read-only callback
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.flowDisplayMode = .overview
+        state.applyFlowSnapshot(decoded)
+        controller.handle(action: .selectFlowProjectFilter("ios-app"))
+        XCTAssertEqual(state.flowSelectedProjectFilter, "ios-app")
+        XCTAssertEqual(state.resolvedFlowProjectFilter(in: decoded), "ios-app")
+
+        // When project disappears from distinctProjects, filter auto-resets to nil ("All")
+        let singleProjectSnap = FlowSnapshotModel(
+            generatedAt: 1_760_000_250_000,
+            streams: [decoded.streams[0]],
+            digest: FlowDigestModel(
+                readyCount: 1,
+                distinctProjects: ["superspace"],
+                highlights: digest.highlights,
+                spokenBrief: digest.spokenBrief
+            )
+        )
+        state.applyFlowSnapshot(singleProjectSnap)
+        XCTAssertNil(state.flowSelectedProjectFilter, "Project filter must auto-reset when <= 1 project remains")
+
+        // Brief expand/collapse + read-only Speak brief callback
+        XCTAssertFalse(state.flowCatchUpExpanded)
+        controller.handle(action: .toggleFlowCatchUp)
+        XCTAssertTrue(state.flowCatchUpExpanded)
+        var spokenText: String? = nil
+        state.onSpeakVoicePulse = { brief in spokenText = brief }
+        controller.handle(action: .speakFlowCatchUp)
+        XCTAssertEqual(spokenText, digest.spokenBrief)
+
+        // 4. Render checks: multi-project chips + expanded Brief + Blind audit + clipped hit regions
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+        let slotRect = CGRect(x: 40, y: 20, width: 640, height: 420)
+        let bodyViewportRect = CGRect(x: slotRect.minX, y: slotRect.minY + 12 + 36 + 8, width: slotRect.width, height: max(60, slotRect.height - (12 + 36 + 8)))
+
+        // 4a. Multi-project Overview renders filter chips, Catch-Up Brief card, Speak brief, and Blind audit
+        state.applyFlowSnapshot(decoded)
+        state.flowCatchUpExpanded = true
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+
+        XCTAssertTrue(ctx.hitRegions.contains(where: { if case .toggleFlowCatchUp = $0.action { return true }; return false }))
+        XCTAssertTrue(ctx.hitRegions.contains(where: { if case .speakFlowCatchUp = $0.action { return true }; return false }))
+        XCTAssertTrue(ctx.hitRegions.contains(where: { if case .selectFlowProjectFilter(nil) = $0.action { return true }; return false }))
+        XCTAssertTrue(ctx.hitRegions.contains(where: { if case .selectFlowProjectFilter("ios-app") = $0.action { return true }; return false }))
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .launchFlowBlindAudit(let sid, let backend) = $0.action { return sid == "s-ready" && backend == "claude" }
+            return false
+        }))
+        // Every body hit region must stay clipped inside bodyViewportRect
+        for hit in ctx.hitRegions {
+            switch hit.action {
+            case .closeFlowSlot, .setFlowDisplayMode, .toggleFollowProof, .toggleFlowCatchUp:
+                continue // header controls live above bodyViewportRect
+            default:
+                XCTAssertTrue(bodyViewportRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt), "Body hit \(hit.action) escaped viewport clip")
+            }
+        }
+
+        // 4b. When in-flight (`blindAuditLaunchingSessionIds`), Blind audit renders "Auditing…" without duplicate hit
+        state.blindAuditLaunchingSessionIds.insert("s-ready")
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 1.0)
+        FlowSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .launchFlowBlindAudit(let sid, _) = $0.action { return sid == "s-ready" }
+            return false
+        }))
+
+        // 4c. Single-project Overview renders ZERO project filter chips
+        state.blindAuditLaunchingSessionIds.removeAll()
+        state.applyFlowSnapshot(singleProjectSnap)
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .selectFlowProjectFilter = $0.action { return true }
+            return false
+        }), "Single-project Overview must render ZERO project filter chips")
+    }
+
+    // MARK: - Milestone 12: Voice Mode Live Companion Focus Card
+
+    func testMilestone12VoiceModeCompanionFocusCardAndInvariants() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.voiceModeActive = true
+        state.voiceModeSpring.snap(to: 1.0)
+
+        let dec1 = FlowItemModel(
+            id: "decision:d1",
+            kind: .decision,
+            sessionId: "sess-1",
+            sessionTitle: "Cache worker",
+            projectName: "superspace",
+            backend: "claude",
+            revision: "3",
+            title: "Choose cache invalidation strategy",
+            summary: "SQLite WAL feed vs. ETag polling.",
+            createdAt: 1_760_000_240_000
+        )
+        let dec2 = FlowItemModel(
+            id: "decision:d2",
+            kind: .decision,
+            sessionId: "sess-2",
+            sessionTitle: "Voice cadence",
+            projectName: "superspace",
+            backend: "codex",
+            revision: "1",
+            title: "Pick caption timeout",
+            summary: "2.4s calm fade vs. persistent.",
+            createdAt: 1_760_000_200_000
+        )
+        let readyHighlight = FlowDigestHighlightModel(
+            id: "stream:sess-ready",
+            kind: "ready",
+            sessionId: "sess-ready",
+            projectName: "ios-app",
+            title: "Metal shader pass complete",
+            summary: "All 120Hz frame budgets green."
+        )
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1_760_000_240_000,
+            focus: dec1,
+            decisions: [dec1, dec2],
+            digest: FlowDigestModel(readyCount: 1, distinctProjects: ["ios-app", "superspace"], highlights: [readyHighlight], spokenBrief: "Brief")
+        )
+        state.selectedFlowItemId = dec1.id
+
+        // 1. Dark Obsidian & Light Opal render Open + Snooze 15m + Next, NEVER Allow
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            VoiceModeView.render(
+                ctx: ctx, state: state,
+                windowW: 1280, windowH: 820,
+                safeTopPt: 0, safeBottomPt: 0,
+                voiceT: 1.0, hasApprovalCard: false, peekT: 0.0
+            )
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .voiceModeOpenFlowItem(let sid, let iid) = $0.action { return sid == "sess-1" && iid == "decision:d1" }
+                return false
+            }))
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .snoozeFlowItem(let iid, let rev, _) = $0.action { return iid == "decision:d1" && rev == "3" }
+                return false
+            }))
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .voiceModeNextFlowItem = $0.action { return true }
+                return false
+            }))
+            XCTAssertFalse(ctx.hitRegions.contains(where: {
+                if case .approveRequest = $0.action { return true }
+                return false
+            }), "Voice Mode Companion Card must NEVER render an Allow button")
+        }
+
+        // 2. Cycling via .voiceModeNextFlowItem advances cleanly to decision:d2
+        controller.handle(action: .voiceModeNextFlowItem)
+        XCTAssertEqual(state.selectedFlowItemId, "decision:d2")
+
+        // 3. Priority 2: Ready highlight surfaces when no decision is focused (omits Snooze & Next)
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1_760_000_250_000,
+            focus: nil,
+            decisions: [],
+            digest: FlowDigestModel(readyCount: 1, distinctProjects: ["ios-app"], highlights: [readyHighlight], spokenBrief: "Brief")
+        )
+        state.selectedFlowItemId = nil
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        VoiceModeView.render(
+            ctx: ctx, state: state,
+            windowW: 1280, windowH: 820,
+            safeTopPt: 0, safeBottomPt: 0,
+            voiceT: 1.0, hasApprovalCard: false, peekT: 0.0
+        )
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .voiceModeOpenFlowItem(let sid, let iid) = $0.action { return sid == "sess-ready" && iid == "stream:sess-ready" }
+            return false
+        }))
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .snoozeFlowItem = $0.action { return true }; return false }))
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .voiceModeNextFlowItem = $0.action { return true }; return false }))
+
+        // 4. Suppresses cleanly when hasApprovalCard == true OR hasLiveDictation == true
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        VoiceModeView.render(
+            ctx: ctx, state: state,
+            windowW: 1280, windowH: 820,
+            safeTopPt: 0, safeBottomPt: 0,
+            voiceT: 1.0, hasApprovalCard: true, peekT: 0.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .voiceModeOpenFlowItem = $0.action { return true }; return false }),
+                       "Companion card must hide when hasApprovalCard is true")
+
+        state.voiceRecording = true
+        state.voiceLiveVolatileText = "Show me the benchmark"
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        VoiceModeView.render(
+            ctx: ctx, state: state,
+            windowW: 1280, windowH: 820,
+            safeTopPt: 0, safeBottomPt: 0,
+            voiceT: 1.0, hasApprovalCard: false, peekT: 0.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .voiceModeOpenFlowItem = $0.action { return true }; return false }),
+                       "Companion card must hide immediately while live dictation is active")
+        state.voiceRecording = false
+        state.voiceLiveVolatileText = ""
+
+        // 5. Clicking Open (.voiceModeOpenFlowItem) exits Voice Mode and selects session + item cleanly
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1_760_000_260_000,
+            focus: dec1,
+            decisions: [dec1],
+            digest: FlowDigestModel(readyCount: 0, distinctProjects: ["superspace"], highlights: [], spokenBrief: "")
+        )
+        controller.handle(action: .voiceModeOpenFlowItem(sessionId: "sess-1", itemId: "decision:d1"))
+        XCTAssertFalse(state.voiceModeActive)
+        XCTAssertEqual(state.activeSessionId, "sess-1")
+        XCTAssertEqual(state.selectedFlowItemId, "decision:d1")
+        XCTAssertTrue(state.companionSlots.contains(.flow))
     }
 }

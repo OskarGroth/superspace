@@ -1601,6 +1601,84 @@ public final class WorkspaceController {
             state.flowShowSnoozed.toggle()
             state.markDirty()
 
+        case .toggleFlowCatchUp:
+            state.flowCatchUpExpanded.toggle()
+            state.markDirty()
+
+        case .speakFlowCatchUp:
+            let digestBrief = state.effectiveFlowSnapshot?.digest?.spokenBrief.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let brief = digestBrief.isEmpty ? state.composeVoicePulseBrief() : digestBrief
+            state.voiceModeLastSpokenText = brief
+            state.composerStatusNote = "Speaking brief"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            if let speak = state.onSpeakVoicePulse {
+                speak(brief)
+            } else {
+                state.onTriggerVoicePulse?(brief)
+            }
+            state.markDirty()
+
+        case .selectFlowProjectFilter(let project):
+            state.flowSelectedProjectFilter = project
+            state.flowScrollSpring.snap(to: 0)
+            state.flowScrollY = 0
+            if let snap = state.effectiveFlowSnapshot, state.flowDisplayMode == .overview {
+                let ids = state.navigableFlowIds(in: snap)
+                if let cur = state.selectedFlowItemId, ids.contains(cur) {
+                    // Keep stable ID within filtered view
+                } else {
+                    state.selectedFlowItemId = ids.first
+                }
+            }
+            state.markDirty()
+
+        case .launchFlowBlindAudit(let sessionId, let sourceBackend):
+            guard !sessionId.isEmpty,
+                  !state.blindAuditLaunchingSessionIds.contains(sessionId) else {
+                return
+            }
+            if let client {
+                state.blindAuditLaunchingSessionIds.insert(sessionId)
+                state.markDirty()
+                Task { _ = await client.launchBlindAudit(sessionId: sessionId, sourceBackend: sourceBackend) }
+            } else {
+                let targetLabel = SuperspaceClient.displayAuditBackendLabel(
+                    SuperspaceClient.contrastingAuditBackend(for: sourceBackend)
+                )
+                state.composerStatusNote = "Blind audit with \(targetLabel) requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
+        case .voiceModeOpenFlowItem(let sessionId, let itemId):
+            handle(action: .exitVoiceMode)
+            if !sessionId.isEmpty {
+                handle(action: .selectSession(sessionId))
+            }
+            if !itemId.isEmpty {
+                state.selectedFlowItemId = itemId
+                if let snap = state.effectiveFlowSnapshot,
+                   snap.decisions.contains(where: { $0.id == itemId }) {
+                    state.flowDisplayMode = .focus
+                    if !state.companionSlots.contains(.flow) {
+                        state.toggleCompanionSlot(.flow)
+                        hostDelegate?.syncOSRLifecycle()
+                        hostDelegate?.syncTerminalLifecycle()
+                    }
+                }
+            }
+            state.markDirty()
+
+        case .voiceModeNextFlowItem:
+            guard let snap = state.effectiveFlowSnapshot else { return }
+            let eligible = snap.decisions.filter { $0.kind == .decision || $0.kind == .outcome }
+            guard eligible.count > 1 else { return }
+            let currentId = state.currentFocusedFlowItem?.id ?? state.selectedFlowItemId
+            let curIdx = currentId.flatMap { id in eligible.firstIndex(where: { $0.id == id }) } ?? 0
+            let nextIdx = (curIdx + 1) % eligible.count
+            state.selectedFlowItemId = eligible[nextIdx].id
+            state.markDirty()
+
         case .toggleFollowProof:
             state.followProofEnabled.toggle()
             state.lastFollowedProofKey = nil
