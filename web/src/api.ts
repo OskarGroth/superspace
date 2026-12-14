@@ -58,20 +58,26 @@ export async function unsnoozeFlowItem(itemId: string): Promise<{ ok: true }> {
   return del<{ ok: true }>(`/api/flow/snooze/${encodeURIComponent(itemId)}`);
 }
 
-/** Searches workspace text files for a session (`GET /api/sessions/:id/search?q=...`, read-only). */
+/** Searches workspace text files for a session (`GET /api/sessions/:id/search?q=...`, read-only).
+ * Intentionally avoids global auth side effects so stale 401 responses cannot invalidate a newer pairing;
+ * callers check request/pairing generations before acting on `ApiError(401)`. */
 export async function searchWorkspaceCodeApi(
   sessionId: string,
   query: string,
   opts?: { limit?: number; signal?: AbortSignal },
 ): Promise<WorkspaceSearchResult> {
   const limit = Math.max(1, Math.min(50, Math.floor(opts?.limit ?? 30)));
-  const url = `${sessionPath(sessionId, 'search')}?q=${encodeURIComponent(query)}&limit=${limit}`;
+  const safeQuery = Array.from(
+    query.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD'),
+  )
+    .slice(0, 120)
+    .join('');
+  const url = `${sessionPath(sessionId, 'search')}?q=${encodeURIComponent(safeQuery)}&limit=${limit}`;
   const res = await fetch(url, { cache: 'no-store', ...(opts?.signal ? { signal: opts.signal } : {}) });
-  if (res.status === 401) unpaired.set(true);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(data?.error ?? `Could not search workspace (${res.status})`, res.status);
   return {
-    query: typeof data?.query === 'string' ? data.query : query,
+    query: typeof data?.query === 'string' ? data.query : safeQuery,
     matches: Array.isArray(data?.matches) ? data.matches : [],
     truncated: Boolean(data?.truncated),
   };

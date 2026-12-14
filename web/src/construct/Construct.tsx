@@ -87,6 +87,9 @@ export function Construct(props: ConstructProps) {
   const [summonMode, setSummonMode] = createSignal<SummonMode>('closed');
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [stageSessionId, setStageSessionId] = createSignal<string | undefined>(undefined);
+  const [codeMatchTrigger, setCodeMatchTrigger] = createSignal<
+    { seq: number; sessionId: string; path: string; startLine?: number; endLine?: number } | undefined
+  >(undefined);
 
   let lastSnapshotSeq = 0;
 
@@ -498,10 +501,23 @@ export function Construct(props: ConstructProps) {
         setChangesToggleSeq((n) => n + 1);
         return;
       }
-      if (mod && e.altKey && (e.code === 'KeyF' || e.key.toLowerCase() === 'f') && !inInput && !settingsOpen()) {
-        if (stageSessionId() ?? intentTargetSession()?.id) {
+      if (
+        mod &&
+        e.altKey &&
+        !e.shiftKey &&
+        !e.defaultPrevented &&
+        (e.code === 'KeyF' || e.key.toLowerCase() === 'f') &&
+        !settingsOpen() &&
+        !props.importOpen
+      ) {
+        if (summonMode() === 'code') {
           e.preventDefault();
-          setSummonMode((m) => (m === 'code' ? 'closed' : 'code'));
+          setSummonMode('closed');
+          return;
+        }
+        if (!inInput && (stageSessionId() ?? intentTargetSession()?.id)) {
+          e.preventDefault();
+          setSummonMode('code');
         }
         return;
       }
@@ -610,6 +626,7 @@ export function Construct(props: ConstructProps) {
             targetSessionId={intentTargetSession()?.id}
             targetSessionTitle={intentTargetSession() ? plainTitle(intentTargetSession()!.title) : undefined}
             onPrimarySessionChange={setStageSessionId}
+            codeMatchTrigger={codeMatchTrigger()}
           />
         </main>
       </div>
@@ -621,6 +638,15 @@ export function Construct(props: ConstructProps) {
         placements={spaceState().placements}
         sessions={sessions()}
         activeSessionId={stageSessionId() ?? intentTargetSession()?.id}
+        onOpenCodeMatch={(sessionId, path, line) =>
+          setCodeMatchTrigger((prev) => ({
+            seq: (prev?.seq ?? 0) + 1,
+            sessionId,
+            path,
+            startLine: line,
+            endLine: line,
+          }))
+        }
         onOpen={setSummonMode}
         onClose={() => setSummonMode('closed')}
         onJumpToPlacement={(id) => focusPlacement(id)}

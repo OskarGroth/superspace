@@ -53,6 +53,12 @@ import {
 } from '../state/immersive.ts';
 import { closeFlow, flowStore, openFlow } from '../state/flow.ts';
 import { closeTriage, triageStore } from '../state/triage.ts';
+import {
+  insertQuickFileSlot,
+  mergeEphemeralPrimarySlot,
+  resolvePrimarySlotSessionId,
+  validatePreviewLineNumber,
+} from '../state/codeSearch.ts';
 import { FlowSurface } from './FlowSurface.tsx';
 import { ImmersiveLayer } from './ImmersiveLayer.tsx';
 import { TriageQueue } from './TriageQueue.tsx';
@@ -154,6 +160,7 @@ export interface OrbitalStageProps {
   targetSessionId?: string;
   targetSessionTitle?: string;
   onPrimarySessionChange?: (sessionId: string | undefined) => void;
+  codeMatchTrigger?: { seq: number; sessionId: string; path: string; startLine?: number; endLine?: number };
 }
 
 interface QuickFileState {
@@ -161,6 +168,7 @@ interface QuickFileState {
   path: string;
   startLine?: number;
   endLine?: number;
+  viewSource?: boolean;
   seq: number;
 }
 
@@ -173,7 +181,9 @@ function quickFileBasename(relPath: string): string {
 }
 
 export function OrbitalStage(props: OrbitalStageProps) {
+  let rootEl: HTMLDivElement | undefined;
   let quickFileSeq = 0;
+  let lastCodeMatchSeq = 0;
   let preserveQuickFileOnNextRev = false;
   const [masterRatio, setMasterRatio] = createSignal(DEFAULT_MASTER_RATIO);
   const [ephemeralSessionId, setEphemeralSessionId] = createSignal<string | undefined>(undefined);
@@ -186,6 +196,50 @@ export function OrbitalStage(props: OrbitalStageProps) {
   const triageOpen = createMemo(() => triageState().open);
   const flowOpen = createMemo(() => flowState().open);
   const flowNeedsYouCount = createMemo(() => flowState().snapshot?.needsYouCount ?? 0);
+
+  const openQuickFile = (req: {
+    sessionId?: unknown;
+    path?: unknown;
+    startLine?: unknown;
+    endLine?: unknown;
+    viewSource?: boolean;
+  }): boolean => {
+    const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+    const relPath = typeof req.path === 'string' ? req.path.trim() : '';
+    if (!sid || !relPath || !props.sessions.has(sid)) return false;
+    const startLine = validatePreviewLineNumber(req.startLine);
+    const rawEnd = validatePreviewLineNumber(req.endLine);
+    const endLine = startLine && rawEnd && rawEnd >= startLine ? rawEnd : startLine;
+
+    const activeSid = primarySessionId();
+    if (activeSid !== sid) {
+      setEphemeralSessionId(sid);
+    }
+    closeFlow();
+    closeTriage();
+    closePhoneRailIfOpen();
+    exitImmersive(true);
+    const seq = ++quickFileSeq;
+    const next: QuickFileState = {
+      sessionId: sid,
+      path: relPath,
+      ...(startLine ? { startLine } : {}),
+      ...(endLine ? { endLine } : {}),
+      ...(req.viewSource ? { viewSource: true } : {}),
+      seq,
+    };
+    setQuickFile(next);
+    if (solved().capacity === 1) {
+      setTransientSlot({
+        id: QUICK_FILE_SLOT_ID,
+        kind: 'artifact',
+        artifactId: QUICK_FILE_ARTIFACT_ID,
+        title: quickFileBasename(next.path),
+        sessionId: next.sessionId,
+      });
+    }
+    return true;
+  };
 
   onSettled(() => {
     const onDocKeyDown = (e: KeyboardEvent) => {
@@ -200,47 +254,40 @@ export function OrbitalStage(props: OrbitalStageProps) {
     const onOpenFilePreview = (ev: Event) => {
       const detail = (
         ev as CustomEvent<{
-          sessionId?: string;
-          path?: string;
-          startLine?: number;
-          endLine?: number;
+          sessionId?: unknown;
+          path?: unknown;
+          startLine?: unknown;
+          endLine?: unknown;
         }>
       ).detail;
-      if (!detail?.sessionId || !detail?.path) return;
-      const activeSid = primarySessionId();
-      if (activeSid && detail.sessionId !== activeSid) {
-        if (!props.sessions.has(detail.sessionId)) return;
-        setEphemeralSessionId(detail.sessionId);
-      }
-      ev.preventDefault();
-      closeFlow();
-      closeTriage();
-      const seq = ++quickFileSeq;
-      const next: QuickFileState = {
-        sessionId: detail.sessionId,
-        path: detail.path,
-        ...(detail.startLine ? { startLine: detail.startLine } : {}),
-        ...(detail.endLine ? { endLine: detail.endLine } : {}),
-        seq,
-      };
-      setQuickFile(next);
-      if (solved().capacity === 1) {
-        setTransientSlot({
-          id: QUICK_FILE_SLOT_ID,
-          kind: 'artifact',
-          artifactId: QUICK_FILE_ARTIFACT_ID,
-          title: quickFileBasename(next.path),
-          sessionId: next.sessionId,
-        });
+      if (!detail || typeof detail !== 'object') return;
+      if (openQuickFile(detail)) {
+        ev.preventDefault();
       }
     };
+    const stageRoot = rootEl;
     document.addEventListener('keydown', onDocKeyDown);
-    document.addEventListener('superspace:open-file-preview', onOpenFilePreview);
+    stageRoot?.addEventListener('superspace:open-file-preview', onOpenFilePreview);
     return () => {
       document.removeEventListener('keydown', onDocKeyDown);
-      document.removeEventListener('superspace:open-file-preview', onOpenFilePreview);
+      stageRoot?.removeEventListener('superspace:open-file-preview', onOpenFilePreview);
     };
   });
+
+  createEffect(
+    () => props.codeMatchTrigger,
+    (trigger) => {
+      if (!trigger || trigger.seq <= lastCodeMatchSeq) return;
+      lastCodeMatchSeq = trigger.seq;
+      openQuickFile({
+        sessionId: trigger.sessionId,
+        path: trigger.path,
+        startLine: trigger.startLine,
+        endLine: trigger.endLine,
+        viewSource: true,
+      });
+    },
+  );
 
   // Load persisted split ratio & expanded sidebar groups whenever the active workspace changes.
   createEffect(
@@ -412,13 +459,13 @@ export function OrbitalStage(props: OrbitalStageProps) {
    * - Otherwise synthesize a clean single `[primary]` focus slot from the active item.
    */
   const effectiveSlots = createMemo<WorkspaceSlot[]>(() => {
-    const eid = ephemeralSessionId();
     const specSlots = activeSpec().slots;
-    if (eid && props.sessions.has(eid)) {
-      const eph: WorkspaceSlot = { id: 'ephemeral-thread', kind: 'thread', sessionId: eid };
-      if (specSlots.length <= 1) return [eph];
-      return [eph, ...specSlots.slice(1)];
-    }
+    const mergedEphemeral = mergeEphemeralPrimarySlot(
+      specSlots,
+      ephemeralSessionId(),
+      (id) => props.sessions.has(id),
+    );
+    if (mergedEphemeral) return mergedEphemeral;
     if (specSlots.length > 0) return specSlots;
     const p = primarySlot();
     return p ? [p] : [];
@@ -441,15 +488,9 @@ export function OrbitalStage(props: OrbitalStageProps) {
     };
   });
 
-  const primarySessionId = createMemo<string | undefined>(() => {
-    const slot0 = effectiveSlots()[0];
-    if (slot0?.kind === 'thread' && slot0.sessionId) return slot0.sessionId;
-    if (slot0?.artifactId) {
-      const a = props.artifacts.get(slot0.artifactId);
-      if (a?.sessionId) return a.sessionId;
-    }
-    return activeItem()?.artifact.sessionId;
-  });
+  const primarySessionId = createMemo<string | undefined>(() =>
+    resolvePrimarySlotSessionId(effectiveSlots()[0], props.artifacts, activeItem()?.artifact.sessionId),
+  );
 
   createEffect(
     () => primarySessionId(),
@@ -492,6 +533,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
         path: qf.path,
         ...(qf.startLine ? { startLine: qf.startLine } : {}),
         ...(qf.endLine ? { endLine: qf.endLine } : {}),
+        ...(qf.viewSource ? { viewSource: true } : {}),
       }),
       createdAt: qf.seq,
       updatedAt: qf.seq,
@@ -501,11 +543,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
   });
 
   /** Slots rendered on the stage (persisted workspace slots + ephemeral Quick File Viewer split if open). */
-  const stageSlots = createMemo<WorkspaceSlot[]>(() => {
-    const base = effectiveSlots();
-    const qfSlot = quickFileSlot();
-    return qfSlot ? [...base, qfSlot] : base;
-  });
+  const stageSlots = createMemo<WorkspaceSlot[]>(() => insertQuickFileSlot(effectiveSlots(), quickFileSlot()));
 
   // Deterministic Master-Stack layout solver (respects pinned slots, readable min-width budget,
   // and local-only capacity-1 transient inspection without mutating WorkspaceSpec or Undo).
@@ -1102,6 +1140,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
 
   return (
     <div
+      ref={(el) => (rootEl = el)}
       class={[
         'orbital-root',
         'orbital-with-rail',

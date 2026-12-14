@@ -435,6 +435,23 @@ export function FilePreviewPane(props: { artifact: Artifact; mode: 'pane' | 'til
                   </div>
                 </Match>
 
+                <Match when={target()?.viewSource && typeof m().text === 'string'}>
+                  <div class="fprev-code-stage">
+                    <Show when={m().truncated}>
+                      <div class="fprev-truncation-banner">
+                        Showing first 512 KB of {formatBytes(m().size)} file.
+                      </div>
+                    </Show>
+                    <HighlightedCodeIsland
+                      text={m().text ?? ''}
+                      path={m().path}
+                      startLine={target()?.startLine}
+                      endLine={target()?.endLine}
+                      jumpSeq={props.artifact.updatedAt}
+                    />
+                  </div>
+                </Match>
+
                 <Match when={m().kind === 'html'}>
                   <div class="fprev-sandbox-stage">
                     <SandboxFrame html={m().text ?? ''} interactive fillPane title={m().name} />
