@@ -1,0 +1,13 @@
+# Only package.json, package-lock.json, vercel.json, and site/ are needed to build superspace.sh
+apps/
+data/
+desktop/
+docs/
+node_modules/
+server/
+site/dist/
+tests/
+tools/
+web/
+.env*
+.vercel/
