@@ -5167,8 +5167,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             case "love": emote = .love
             case "dizzy": emote = .dizzy
             case "confused": emote = .confused
-            case "joyful": emote = .joyful
-            case "proud": emote = .proud
+            case "joyful", "proud": emote = .joyful
             case "surprised": emote = .surprised
             default:
                 return nil

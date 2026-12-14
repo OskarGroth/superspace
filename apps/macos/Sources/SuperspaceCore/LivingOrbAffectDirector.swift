@@ -181,18 +181,10 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
             projection: .eyes,
             phrases: [
                 "awesome, nailed it, shipped and merged, great job",
-                "haha that is hilarious, fun, playful"
+                "haha that is hilarious, fun, playful",
+                "proud of this result, clean architecture, smooth victory"
             ],
             lookX: -0.06, lookY: 0.15
-        ),
-        SemanticPrototype(
-            emote: .proud,
-            projection: .eyes,
-            phrases: [
-                "proud of this result, nailed it cleanly, rock solid engineering craft",
-                "shipped without a hitch, clean architecture, smooth victory"
-            ],
-            lookX: -0.06, lookY: 0.14
         ),
         SemanticPrototype(
             emote: .surprised,
@@ -683,7 +675,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
         if let reflex = LivingOrbReflex.reaction(forUserPrompt: snippet) {
             let pool: [(LivingOrbProjection, LivingOrbEmote)]
             switch reflex {
-            case .userThanks:    pool = [(.eyes, .love), (.eyes, .happy), (.eyes, .joyful), (.eyes, .proud)]
+            case .userThanks:    pool = [(.eyes, .love), (.eyes, .happy), (.eyes, .joyful)]
             case .userAmazed:    pool = [(.eyes, .amazed), (.eureka, .curious), (.eyes, .surprised), (.eyes, .joyful), (.lunarEclipse, .curious)]
             case .userSkeptical: pool = [(.eyes, .skeptical), (.eyes, .confused)]
             case .userGreeting:  pool = [(.eyes, .wink), (.eyes, .happy), (.eyes, .curious)]
@@ -774,8 +766,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
         case "love", "hearts": return .love
         case "dizzy": return .dizzy
         case "confused": return .confused
-        case "joyful": return .joyful
-        case "proud", "smug": return .proud
+        case "joyful", "proud", "smug": return .joyful
         case "surprised", "whoa", "shocked": return .surprised
         default: return nil
         }
@@ -794,7 +785,6 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
         case .dizzy: return "dizzy"
         case .confused: return "confused"
         case .joyful: return "joyful"
-        case .proud: return "proud"
         case .surprised: return "surprised"
         }
     }

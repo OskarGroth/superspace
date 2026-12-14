@@ -44,7 +44,6 @@ public enum LivingOrbEmote: Int, CaseIterable, Sendable {
     case dizzy = 8
     case confused = 9
     case joyful = 10
-    case proud = 11
     case surprised = 12
 }
 
@@ -426,11 +425,10 @@ public enum LivingOrbReaction: Equatable, Sendable {
                 LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Raindrop Ripples"),
                 LivingOrbBeat(projection: .helix, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Resonance Helix"),
                 LivingOrbBeat(projection: .eureka, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.06, label: "Mode · Eureka Lightbulb"),
-                // Act 2: All 13 Companion Luminous Face Emotes (first `.eyes` entry gets 0.76s for 0.72s projection morph; remaining 12 get 0.40s for 0.34s emote morph)
+                // Act 2: All 12 Companion Luminous Face Emotes (first `.eyes` entry gets 0.76s for 0.72s projection morph; remaining 11 get 0.40s for 0.34s emote morph)
                 LivingOrbBeat(projection: .eyes, emote: .curious, duration: 0.76, lookX: 0.14, lookY: 0.08, label: "Emote · Curious"),
                 LivingOrbBeat(projection: .eyes, emote: .happy, duration: 0.40, lookX: 0.0, lookY: 0.12, label: "Emote · Happy"),
                 LivingOrbBeat(projection: .eyes, emote: .wink, duration: 0.40, lookX: -0.16, lookY: 0.08, label: "Emote · Wink"),
-                LivingOrbBeat(projection: .eyes, emote: .proud, duration: 0.40, lookX: 0.08, lookY: 0.14, label: "Emote · Proud"),
                 LivingOrbBeat(projection: .eyes, emote: .surprised, duration: 0.40, lookX: 0.0, lookY: 0.14, label: "Emote · Surprised"),
                 LivingOrbBeat(projection: .eyes, emote: .amazed, duration: 0.40, lookX: 0.0, lookY: 0.18, label: "Emote · Amazed"),
                 LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 0.40, lookX: 0.0, lookY: 0.16, label: "Emote · Joyful"),
@@ -772,11 +770,6 @@ public enum LivingOrbSpeechCueParser {
             cue: LivingOrbSpeechCue(key: "joyful", projection: .eyes, emote: .joyful, label: "Emote · Joyful", lookX: 0.0, lookY: 0.16),
             tagKeys: ["joyful"],
             phrases: ["joyful", "overjoyed"]
-        ),
-        CueRule(
-            cue: LivingOrbSpeechCue(key: "proud", projection: .eyes, emote: .proud, label: "Emote · Proud", lookX: 0.08, lookY: 0.14),
-            tagKeys: ["proud", "smug"],
-            phrases: ["proud emote", "proud face", "proud eyes", "proud", "smug"]
         ),
         CueRule(
             cue: LivingOrbSpeechCue(key: "surprised", projection: .eyes, emote: .surprised, label: "Emote · Surprised", lookX: 0.0, lookY: 0.14),
@@ -1750,10 +1743,6 @@ public final class LivingOrbAnimator {
             case .surprised:
                 pitchVel = max(-3.5, min(3.5, pitchVel + 1.05))
                 squashVel = max(-5.0, min(5.0, squashVel + 2.25))
-            case .proud:
-                pitchVel = max(-3.5, min(3.5, pitchVel + 0.90))
-                rollVel = max(-3.5, min(3.5, rollVel - 0.70))
-                squashVel = max(-5.0, min(5.0, squashVel + 0.85))
             case .happy, .wink:
                 pitchVel = max(-3.5, min(3.5, pitchVel + 0.75))
                 rollVel = max(-3.5, min(3.5, rollVel + (beat.emote == .wink ? 0.95 : -0.55)))
@@ -1793,7 +1782,6 @@ public final class LivingOrbAnimator {
         case .thinking: return 0.10
         case .confused: return 0.19
         case .wink: return -0.08
-        case .proud: return -0.10
         case .curious: return 0.03
         case .love: return -0.05
         default: return 0.0

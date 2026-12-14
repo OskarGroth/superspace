@@ -4764,8 +4764,8 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         let emoteLabels = [
             "Curious", "Happy", "Wink", "Skeptical", "Thinking", "Amazed",
-            "Sleepy", "Love", "Dizzy", "Confused", "Joyful", "Proud",
-            "Surprised", "Eureka (Bulb)", "50% SDF Morph"
+            "Sleepy", "Love", "Dizzy", "Confused", "Joyful", "Surprised",
+            "Eureka (Bulb)", "50% SDF Morph"
         ]
         for (i, label) in emoteLabels.enumerated() {
             let row = i / 6
@@ -4814,7 +4814,6 @@ final class SuperspaceCoreTests: XCTestCase {
             (.dizzy,     0.00,  0.02,  0.00),
             (.confused,  0.22,  0.10,  0.20),
             (.joyful,    0.00,  0.10,  0.00),
-            (.proud,    -0.06,  0.14, -0.10),
             (.surprised, 0.00,  0.16,  0.00)
         ]
         for (i, (emote, yaw, pitch, roll)) in emotePoses.enumerated() {
@@ -4825,9 +4824,9 @@ final class SuperspaceCoreTests: XCTestCase {
             let p = LivingOrbParams.steady(.eyes, emote: emote, headYaw: yaw, headPitch: pitch, headRoll: roll, blink: 0)
             orbCtx.addLivingOrb(x: x, y: y, size: orbSize, time: t, params: p)
         }
-        // Row 5 col 1: Eureka Lightbulb Projection (12)
+        // Row 5 col 0: Eureka Lightbulb Projection (12)
         orbCtx.addLivingOrb(
-            x: 36 + 1 * colStep, y: 784, size: orbSize, time: t,
+            x: 36 + 0 * colStep, y: 784, size: orbSize, time: t,
             params: .steady(.eureka, headYaw: 0.0, headPitch: 0.06, audioLevel: 0.2)
         )
         let morphParams = LivingOrbParams(
@@ -4840,7 +4839,7 @@ final class SuperspaceCoreTests: XCTestCase {
             blink: 0,
             audioLevel: 0.2
         )
-        orbCtx.addLivingOrb(x: 36 + 2 * colStep, y: 784, size: orbSize, time: t, params: morphParams)
+        orbCtx.addLivingOrb(x: 36 + 1 * colStep, y: 784, size: orbSize, time: t, params: morphParams)
 
         // Row 6: All 7 Customizable Companion Eye Colors (`Glacier`..`Frost`)
         for (i, eyeColor) in LivingOrbEyeColor.allCases.enumerated() {
@@ -4939,7 +4938,7 @@ final class SuperspaceCoreTests: XCTestCase {
             let luma = avgCenterLuma(xPt: 36 + Float(col) * colStep, yPt: (row == 0) ? 72 : 244, sizePt: orbSize)
             XCTAssertGreaterThan(luma, 0.035, "Projection \(i) rendered empty/black in Metal")
         }
-        for i in 0..<15 {
+        for i in 0..<14 {
             let row = i / 6
             let col = i % 6
             let luma = avgCenterLuma(xPt: 36 + Float(col) * colStep, yPt: 440 + Float(row) * 172, sizePt: orbSize)
@@ -5457,10 +5456,10 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.skyOrbAnimator.emoteB, .wink)
         state.skyOrbAnimator.clearSyncedSpeechCue()
 
-        // 9. Wave 7 emotes (`proud`, `surprised`) + `eureka` lightbulb projection end-to-end across packing, parser, affect director, and cues
+        // 9. Wave 7 emote (`surprised`) + `eureka` lightbulb projection end-to-end across packing, parser, affect director, and cues (`proud` retired -> maps cleanly to `.joyful`)
         XCTAssertEqual(LivingOrbProjection.allCases.count, 13)
-        XCTAssertEqual(LivingOrbEmote.allCases.count, 13)
-        for emote in [LivingOrbEmote.proud, .surprised] {
+        XCTAssertEqual(LivingOrbEmote.allCases.count, 12)
+        for emote in [LivingOrbEmote.joyful, .surprised] {
             let packedHigh = LivingOrbParams(
                 projA: .eyes, projB: .eyes, morph: 1.0,
                 emoteA: emote, emoteB: .surprised, emoteMorph: 0.5,
@@ -5476,7 +5475,8 @@ final class SuperspaceCoreTests: XCTestCase {
             let parsed = SuperspaceClient.parsePresenceEvent(#"{"projection":"eyes","emote":"\#(name)"}"#.data(using: .utf8)!)
             XCTAssertEqual(parsed?.emote, emote)
         }
-        XCTAssertEqual(LivingOrbAffectDirector.parseSafeEmote("smug"), .proud)
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeEmote("proud"), .joyful)
+        XCTAssertEqual(LivingOrbAffectDirector.parseSafeEmote("smug"), .joyful)
         XCTAssertEqual(LivingOrbAffectDirector.parseSafeEmote("whoa"), .surprised)
         XCTAssertEqual(LivingOrbAffectDirector.parseSafeProjection("eureka"), .eureka)
         XCTAssertEqual(LivingOrbAffectDirector.parseSafeProjection("lightbulb"), .eureka)
@@ -5484,12 +5484,12 @@ final class SuperspaceCoreTests: XCTestCase {
         let parsedEureka = SuperspaceClient.parsePresenceEvent(#"{"projection":"eureka"}"#.data(using: .utf8)!)
         XCTAssertEqual(parsedEureka?.projection, .eureka)
         let wave7Tagged = LivingOrbSpeechCueParser.parse(
-            from: "[orb:proud] Cleanly shipped! [orb:surprised] Whoa, plot twist! [orb:eureka] Aha, found the root cause!",
+            from: "[orb:joyful] Cleanly shipped! [orb:surprised] Whoa, plot twist! [orb:eureka] Aha, found the root cause!",
             preferShowcasing: false
         )
         XCTAssertTrue(wave7Tagged.shouldUseSyncedPlayback)
         XCTAssertEqual(wave7Tagged.segments.compactMap { $0.cue?.projection }, [.eyes, .eyes, .eureka])
-        XCTAssertEqual(wave7Tagged.segments.compactMap { $0.cue?.emote }, [.proud, .surprised, .curious])
+        XCTAssertEqual(wave7Tagged.segments.compactMap { $0.cue?.emote }, [.joyful, .surprised, .curious])
 
         // 9b. Customizable Companion Eye Colors: 7 presets, zero-cost GPU bit-packing (with bit 8 explicit payload marker), AppPreferences Codable round-trip
         XCTAssertEqual(LivingOrbEyeColor.allCases.count, 7)

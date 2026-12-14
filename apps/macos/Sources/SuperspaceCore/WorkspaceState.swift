@@ -3619,7 +3619,7 @@ public final class WorkspaceState: @unchecked Sendable {
         let delta: Float
         switch emote {
         case .love, .amazed, .joyful:          delta = 0.55
-        case .happy, .wink, .proud:            delta = 0.35
+        case .happy, .wink:                    delta = 0.35
         case .skeptical, .confused:            delta = -0.40
         case .thinking:                        delta = -0.05
         case .curious, .sleepy, .dizzy, .surprised: delta = 0.0
