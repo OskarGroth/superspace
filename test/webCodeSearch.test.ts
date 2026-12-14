@@ -230,10 +230,13 @@ describe('Web & iPhone Workspace Code Search state & routing (M19)', () => {
       { id: 't-a', sid: 'sess-a', pinned: undefined },
     ]);
 
-    // Shorthand artifact-referenced pinned thread [A, pinned {artifactId: "thread:sess-b"}] preserves slot id, pin, and companion A!
+    // Shorthand artifact-referenced pinned thread [A, pinned {artifactId: "thread:sess-b"}] preserves slot id, pin,
+    // companion A, AND attaches explicit sessionId so Displayed Thread, Code Search, and Changes/Terminal all route to B
+    // even when B's artifact is not yet loaded!
     const shorthandPinnedB: WorkspaceSlot = { id: 'art-b', kind: 'thread', artifactId: 'thread:sess-b', pinned: true };
     const promotedShorthandB = mergeEphemeralPrimarySlot([slotA, shorthandPinnedB], 'sess-b', hasKnown)!;
-    expect(promotedShorthandB).toEqual([shorthandPinnedB, slotA]);
+    expect(promotedShorthandB).toEqual([{ ...shorthandPinnedB, sessionId: 'sess-b' }, slotA]);
+    expect(resolvePrimarySlotSessionId(promotedShorthandB[0], new Map(), 'sess-a')).toBe('sess-b');
 
     // Opening Changes after promoting an external session C then promoting D never produces duplicate slot IDs
     const promotedC = mergeEphemeralPrimarySlot([slotA], 'sess-c', hasKnown)!;

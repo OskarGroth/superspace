@@ -42,19 +42,20 @@ public enum CommandPaletteView {
             : Array(palette.results.prefix(10))
         let activeQuery = isActionPanel ? palette.subActionQuery : palette.query
 
-        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - 36)
-        let maxFitRows = max(1, Int(floor((maxListH - 16) / rowH)))
-        let potentialVisibleCount = min(items.count, maxFitRows)
-        let showCodeTruncFooter = !isActionPanel
-            && palette.isCodeSearchMode
-            && !items.isEmpty
-            && (state.codeSearchTruncated || state.codeSearchMatches.count > potentialVisibleCount)
+        palette.lastWindowHeightPt = windowH
+        let rootLayout = CommandPaletteController.computeVisibleRootLayout(
+            windowH: windowH,
+            isActionPanel: isActionPanel,
+            isCodeSearchMode: palette.isCodeSearchMode,
+            itemCount: items.count,
+            totalCodeMatches: state.codeSearchMatches.count,
+            codeSearchTruncated: state.codeSearchTruncated
+        )
+        let showCodeTruncFooter = rootLayout.showCodeTruncFooter
         let footerH: Float = showCodeTruncFooter ? 28 : 0
-
-        let adjustedMaxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - footerH - 36)
-        let visibleRowCap = max(1, Int(floor((adjustedMaxListH - 16 + 2) / rowH)))
+        let adjustedMaxListH = rootLayout.adjustedMaxListH
         if !isActionPanel {
-            palette.maxVisibleRootResults = min(10, visibleRowCap)
+            palette.maxVisibleRootResults = rootLayout.maxVisibleRows
             if !items.isEmpty && palette.selectedIndex >= min(items.count, palette.maxVisibleRootResults) {
                 palette.selectedIndex = max(0, min(items.count, palette.maxVisibleRootResults) - 1)
             }

@@ -111,7 +111,10 @@ export function mergeEphemeralPrimarySlot(
   const existingIdx = specSlots.findIndex((s) => sameSlotTarget(s, target));
   if (existingIdx >= 0) {
     const existing = specSlots[existingIdx]!;
-    return [existing, ...specSlots.filter((_, idx) => idx !== existingIdx)];
+    // Preserve real slot id, pinned flag, and artifactId while ensuring explicit sessionId is set
+    // so Displayed Thread, Code Search, and Changes/Terminal all route consistently even before artifacts load.
+    const promoted: WorkspaceSlot = existing.sessionId ? existing : { ...existing, sessionId: ephemeralSessionId };
+    return [promoted, ...specSlots.filter((_, idx) => idx !== existingIdx)];
   }
   const existingIds = new Set(specSlots.map((s) => s.id));
   const eph: WorkspaceSlot = {

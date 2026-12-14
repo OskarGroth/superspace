@@ -75,8 +75,36 @@ public final class CommandPaletteController {
     public var query: String = ""
     public var selectedIndex: Int = 0
     public var results: [PaletteItem] = []
-    /// Maximum visible root rows fitted by the latest `CommandPaletteView` layout pass (clamps keyboard navigation).
+    /// Maximum visible root rows fitted by the latest palette layout/query update (clamps keyboard navigation).
     public var maxVisibleRootResults: Int = 10
+    /// Last rendered window height in points so async result updates recompute `maxVisibleRootResults` immediately.
+    public var lastWindowHeightPt: Float = 800
+
+    /// Pure geometry formula shared between `CommandPaletteView` and `CommandPaletteController.updateQuery`.
+    public static func computeVisibleRootLayout(
+        windowH: Float,
+        isActionPanel: Bool,
+        isCodeSearchMode: Bool,
+        itemCount: Int,
+        totalCodeMatches: Int,
+        codeSearchTruncated: Bool
+    ) -> (showCodeTruncFooter: Bool, maxVisibleRows: Int, adjustedMaxListH: Float) {
+        let palY: Float = 92
+        let breadcrumbH: Float = isActionPanel ? 36 : 0
+        let searchBarH: Float = 48
+        let rowH: Float = 42
+        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - 36)
+        let maxFitRows = max(1, Int(floor((maxListH - 16) / rowH)))
+        let potentialVisibleCount = min(itemCount, maxFitRows)
+        let showCodeTruncFooter = !isActionPanel
+            && isCodeSearchMode
+            && itemCount > 0
+            && (codeSearchTruncated || totalCodeMatches > potentialVisibleCount)
+        let footerH: Float = showCodeTruncFooter ? 28 : 0
+        let adjustedMaxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - footerH - 36)
+        let visibleRowCap = max(1, Int(floor((adjustedMaxListH - 16 + 2) / rowH)))
+        return (showCodeTruncFooter, min(10, visibleRowCap), adjustedMaxListH)
+    }
 
     /// Raycast-style Stage-2 contextual Action Panel state (`⌘K` or `→` while open).
     public var subActionContext: (parentItem: PaletteItem, actions: [PaletteItem])? = nil
@@ -408,15 +436,26 @@ public final class CommandPaletteController {
                     )
                 }
             }
+            let layout = Self.computeVisibleRootLayout(
+                windowH: lastWindowHeightPt,
+                isActionPanel: false,
+                isCodeSearchMode: true,
+                itemCount: min(10, results.count),
+                totalCodeMatches: state.codeSearchMatches.count,
+                codeSearchTruncated: state.codeSearchTruncated
+            )
+            maxVisibleRootResults = layout.maxVisibleRows
+            let visibleCap = min(results.count, max(1, maxVisibleRootResults))
             if results.isEmpty {
                 selectedIndex = 0
             } else if queryChanged {
                 selectedIndex = 0
             } else if let prevId = previousSelectedId,
-                      let preservedIdx = results.firstIndex(where: { $0.id == prevId }) {
+                      let preservedIdx = results.firstIndex(where: { $0.id == prevId }),
+                      preservedIdx < visibleCap {
                 selectedIndex = preservedIdx
             } else {
-                selectedIndex = max(0, min(selectedIndex, results.count - 1))
+                selectedIndex = max(0, min(selectedIndex, visibleCap - 1))
             }
             return
         }
@@ -462,15 +501,26 @@ public final class CommandPaletteController {
             results = Array(scored.prefix(Self.maxResults).map(\.item))
         }
 
+        let layout = Self.computeVisibleRootLayout(
+            windowH: lastWindowHeightPt,
+            isActionPanel: false,
+            isCodeSearchMode: false,
+            itemCount: min(10, results.count),
+            totalCodeMatches: 0,
+            codeSearchTruncated: false
+        )
+        maxVisibleRootResults = layout.maxVisibleRows
+        let visibleCap = min(results.count, max(1, maxVisibleRootResults))
         if results.isEmpty {
             selectedIndex = 0
         } else if queryChanged {
             selectedIndex = 0
         } else if let prevId = previousSelectedId,
-                  let preservedIdx = results.firstIndex(where: { $0.id == prevId }) {
+                  let preservedIdx = results.firstIndex(where: { $0.id == prevId }),
+                  preservedIdx < visibleCap {
             selectedIndex = preservedIdx
         } else {
-            selectedIndex = max(0, min(selectedIndex, results.count - 1))
+            selectedIndex = max(0, min(selectedIndex, visibleCap - 1))
         }
     }
 
