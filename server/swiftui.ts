@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { SimulatorDeviceItem, SwiftUIPlatform, SwiftUIProjectPreviewItem } from '../shared/types.ts';
+import type { SimulatorLifecycleTracker } from './simHost.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -536,11 +537,27 @@ function simulatorOpenArgs(udid: string): string[] {
   return ['-a', 'Simulator', '--args', '-CurrentDeviceUDID', udid];
 }
 
+/** Shuts down a booted Apple Simulator via `xcrun simctl shutdown <udid>`. */
+export async function shutdownSimulator(udid: string): Promise<void> {
+  if (!SIM_UDID_RE.test(udid)) {
+    throw new Error('Invalid Simulator UDID.');
+  }
+  try {
+    await execFileAsync('xcrun', ['simctl', 'shutdown', udid], { timeout: 15_000 });
+  } catch (err: any) {
+    const msg = String(err?.stderr ?? err?.message ?? '');
+    if (!/Unable to shutdown device in current state: Shutdown/i.test(msg)) {
+      throw new Error(msg.trim() || 'Could not shut down Simulator.');
+    }
+  }
+}
+
 /** Explicit human-only Apple Simulator actions (`boot`, `open`, `appearance`, `screenshot`). */
 export async function performSimulatorAction(opts: {
   udid: string;
   action: 'boot' | 'open' | 'appearance' | 'screenshot';
   appearance?: 'dark' | 'light';
+  lifecycle?: SimulatorLifecycleTracker;
 }): Promise<SimulatorActionResult> {
   if (!SIM_UDID_RE.test(opts.udid)) {
     throw new Error('Invalid Simulator UDID.');
@@ -548,26 +565,43 @@ export async function performSimulatorAction(opts: {
 
   switch (opts.action) {
     case 'boot': {
+      // Detect whether the simulator was already booted externally BEFORE Superspace attempts boot,
+      // so we never claim ownership of (or later auto-shutdown) user-booted simulators.
+      let alreadyBooted = false;
+      if (opts.lifecycle) {
+        const current = await listSimulators();
+        const match = current.find((d) => d.udid.toUpperCase() === opts.udid.toUpperCase());
+        alreadyBooted = match?.state === 'Booted';
+        await opts.lifecycle.prepareBoot(opts.udid, { alreadyBooted });
+      }
+      let bootedNow = false;
       try {
         await execFileAsync('xcrun', ['simctl', 'boot', opts.udid], { timeout: 20_000 });
+        bootedNow = !alreadyBooted;
       } catch (err: any) {
         const msg = String(err?.stderr ?? err?.message ?? '');
         if (!/Unable to boot device in current state: Booted/i.test(msg)) {
           throw new Error(msg.trim() || 'Could not boot Simulator.');
         }
       }
+      if (opts.lifecycle && bootedNow) {
+        opts.lifecycle.markBootedBySuperspace(opts.udid);
+      }
       return { ok: true, udid: opts.udid, action: 'boot' };
     }
     case 'open': {
+      opts.lifecycle?.touchActivity(opts.udid);
       await execFileAsync('open', simulatorOpenArgs(opts.udid), { timeout: 10_000 });
       return { ok: true, udid: opts.udid, action: 'open' };
     }
     case 'appearance': {
+      opts.lifecycle?.touchActivity(opts.udid);
       const mode = opts.appearance === 'light' ? 'light' : 'dark';
       await execFileAsync('xcrun', ['simctl', 'ui', opts.udid, 'appearance', mode], { timeout: 8000 });
       return { ok: true, udid: opts.udid, action: 'appearance' };
     }
     case 'screenshot': {
+      opts.lifecycle?.touchActivity(opts.udid);
       const shotPath = join(tmpdir(), `superspace-sim-${randomUUID()}.png`);
       try {
         await execFileAsync('xcrun', ['simctl', 'io', opts.udid, 'screenshot', '--type=png', shotPath], { timeout: 10_000 });

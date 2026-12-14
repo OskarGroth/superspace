@@ -27,6 +27,10 @@ export const SUPERSPACE_TOOLS = [
   'set_presence',
   'withdraw_decision',
   'get_system_status',
+  'ios_simulator_list',
+  'ios_simulator_snapshot',
+  'ios_simulator_screenshot',
+  'ios_simulator_act',
 ] as const;
 export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
 

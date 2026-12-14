@@ -13,6 +13,7 @@ import {
   SURFACE_STEP_STATUSES,
   SURFACE_TONES,
   VISUAL_APPEARANCES,
+  VISUAL_ASPECT_RATIOS,
   detectVisualAppearance,
   type Artifact,
   type ArtifactKind,
@@ -35,7 +36,10 @@ import {
   type SurfaceStepStatus,
   type SurfaceTone,
   type VisualAppearance,
+  type VisualAspectRatio,
+  type VisualLintWarning,
 } from '../shared/types.ts';
+import { extractVisualMetaHints, lintVisualHtml } from '../shared/visualSandbox.ts';
 import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 import { validateFilePreviewTarget } from './filePreview.ts';
@@ -554,7 +558,19 @@ export class Spaces {
 
   constructor(db: Db) {
     this.db = db;
+    this.ensureVisualColumns();
     this.ensureDefault();
+  }
+
+  private ensureVisualColumns(): void {
+    const cols = this.db.sql.prepare('PRAGMA table_info(artifacts)').all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has('aspect_ratio')) {
+      this.db.sql.exec('ALTER TABLE artifacts ADD COLUMN aspect_ratio TEXT');
+    }
+    if (!names.has('lint_warnings')) {
+      this.db.sql.exec('ALTER TABLE artifacts ADD COLUMN lint_warnings TEXT');
+    }
   }
 
   private ensureDefault(): void {
@@ -782,6 +798,7 @@ export class Spaces {
       content?: string;
       interactive?: boolean;
       appearance?: VisualAppearance;
+      aspectRatio?: VisualAspectRatio;
       decision?: unknown;
       surface?: unknown;
       preview?: unknown;
@@ -803,15 +820,28 @@ export class Spaces {
     let content = typeof opts.content === 'string' ? opts.content : undefined;
     const interactive = opts.kind === 'visual' && opts.interactive === true;
     let appearance: VisualAppearance | null = null;
+    let aspectRatio: VisualAspectRatio | null = null;
+    let lintWarningsJson: string | null = null;
     if (opts.kind === 'visual') {
+      const metaHints = content ? extractVisualMetaHints(content) : {};
       if (opts.appearance !== undefined) {
         if (!(VISUAL_APPEARANCES as readonly string[]).includes(opts.appearance)) {
           throw new DriveError(400, 'appearance must be "system" or "custom".');
         }
         appearance = opts.appearance;
       } else {
-        appearance = detectVisualAppearance(content);
+        appearance = metaHints.appearance ?? detectVisualAppearance(content);
       }
+      if (opts.aspectRatio !== undefined) {
+        if (!(VISUAL_ASPECT_RATIOS as readonly string[]).includes(opts.aspectRatio)) {
+          throw new DriveError(400, `aspectRatio must be one of: ${VISUAL_ASPECT_RATIOS.join(', ')}.`);
+        }
+        aspectRatio = opts.aspectRatio;
+      } else if (metaHints.aspectRatio) {
+        aspectRatio = metaHints.aspectRatio;
+      }
+      const warnings = content ? lintVisualHtml(content) : [];
+      if (warnings.length > 0) lintWarningsJson = JSON.stringify(warnings);
     }
     let requestFeedback = opts.requestFeedback === true;
     let reviewState: ArtifactReviewState | undefined =
@@ -910,11 +940,26 @@ export class Spaces {
     try {
       this.db.sql
         .prepare(
-          `INSERT INTO artifacts (id, kind, title, session_id, content, interactive, appearance, review_state, request_feedback, review_note, revision, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET title = excluded.title, content = COALESCE(excluded.content, artifacts.content), interactive = CASE WHEN excluded.interactive != 0 THEN excluded.interactive ELSE artifacts.interactive END, appearance = COALESCE(excluded.appearance, artifacts.appearance), review_state = COALESCE(excluded.review_state, artifacts.review_state), request_feedback = CASE WHEN excluded.request_feedback != 0 THEN excluded.request_feedback ELSE artifacts.request_feedback END, review_note = COALESCE(excluded.review_note, artifacts.review_note), revision = artifacts.revision + 1, updated_at = excluded.updated_at`,
+          `INSERT INTO artifacts (id, kind, title, session_id, content, interactive, appearance, aspect_ratio, lint_warnings, review_state, request_feedback, review_note, revision, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET title = excluded.title, content = COALESCE(excluded.content, artifacts.content), interactive = CASE WHEN excluded.interactive != 0 THEN excluded.interactive ELSE artifacts.interactive END, appearance = COALESCE(excluded.appearance, artifacts.appearance), aspect_ratio = COALESCE(excluded.aspect_ratio, artifacts.aspect_ratio), lint_warnings = excluded.lint_warnings, review_state = COALESCE(excluded.review_state, artifacts.review_state), request_feedback = CASE WHEN excluded.request_feedback != 0 THEN excluded.request_feedback ELSE artifacts.request_feedback END, review_note = COALESCE(excluded.review_note, artifacts.review_note), revision = artifacts.revision + 1, updated_at = excluded.updated_at`,
         )
-        .run(artId, opts.kind, title, opts.sessionId ?? null, content ?? null, interactive ? 1 : 0, appearance, reviewState ?? null, requestFeedback ? 1 : 0, reviewNote ?? null, now, now);
+        .run(
+          artId,
+          opts.kind,
+          title,
+          opts.sessionId ?? null,
+          content ?? null,
+          interactive ? 1 : 0,
+          appearance,
+          aspectRatio,
+          lintWarningsJson,
+          reviewState ?? null,
+          requestFeedback ? 1 : 0,
+          reviewNote ?? null,
+          now,
+          now,
+        );
       this.db.sql.prepare('DELETE FROM space_dismissed WHERE space_id = ? AND artifact_id = ?').run(space.id, artId);
       this.db.sql
         .prepare(
@@ -957,6 +1002,7 @@ export class Spaces {
       content?: string;
       interactive?: boolean;
       appearance?: VisualAppearance;
+      aspectRatio?: VisualAspectRatio;
       space?: string;
       requestFeedback?: boolean;
       decision?: unknown;
@@ -964,7 +1010,16 @@ export class Spaces {
       file?: unknown;
       surface?: unknown;
     },
-  ): { id: string; title: string; space: string; revision: number; updated: boolean; replayed: boolean } {
+  ): {
+    id: string;
+    title: string;
+    space: string;
+    revision: number;
+    updated: boolean;
+    replayed: boolean;
+    aspectRatio?: VisualAspectRatio;
+    lintWarnings?: VisualLintWarning[];
+  } {
     const space = this.needSpace(opts.space ?? DEFAULT_SPACE_ID);
     if (
       opts.kind !== 'surface' &&
@@ -992,6 +1047,9 @@ export class Spaces {
     let serializedContent: string;
     let interactive = false;
     let appearance: VisualAppearance | null = null;
+    let aspectRatio: VisualAspectRatio | null = null;
+    let lintWarnings: VisualLintWarning[] = [];
+    let lintWarningsJson: string | null = null;
     let requestFeedback = false;
     let reviewState: ArtifactReviewState | null = null;
     let boundSessionId: string | null = null;
@@ -1028,14 +1086,25 @@ export class Spaces {
     } else {
       serializedContent = typeof opts.content === 'string' ? opts.content : '';
       interactive = opts.interactive === true;
+      const metaHints = extractVisualMetaHints(serializedContent);
       if (opts.appearance !== undefined) {
         if (!(VISUAL_APPEARANCES as readonly string[]).includes(opts.appearance)) {
           throw new DriveError(400, 'appearance must be "system" or "custom".');
         }
         appearance = opts.appearance;
       } else {
-        appearance = detectVisualAppearance(serializedContent);
+        appearance = metaHints.appearance ?? detectVisualAppearance(serializedContent);
       }
+      if (opts.aspectRatio !== undefined) {
+        if (!(VISUAL_ASPECT_RATIOS as readonly string[]).includes(opts.aspectRatio)) {
+          throw new DriveError(400, `aspectRatio must be one of: ${VISUAL_ASPECT_RATIOS.join(', ')}.`);
+        }
+        aspectRatio = opts.aspectRatio;
+      } else if (metaHints.aspectRatio) {
+        aspectRatio = metaHints.aspectRatio;
+      }
+      lintWarnings = lintVisualHtml(serializedContent);
+      lintWarningsJson = lintWarnings.length > 0 ? JSON.stringify(lintWarnings) : null;
     }
 
     const bytes = assertArtifactBytes(serializedContent);
@@ -1056,6 +1125,8 @@ export class Spaces {
           revision: existingArt?.revision ?? 1,
           updated: false,
           replayed: true,
+          ...(existingArt?.aspectRatio ? { aspectRatio: existingArt.aspectRatio } : {}),
+          ...(existingArt?.lintWarnings && existingArt.lintWarnings.length > 0 ? { lintWarnings: existingArt.lintWarnings } : {}),
         };
       }
 
@@ -1093,11 +1164,18 @@ export class Spaces {
               ? opts.interactive === true
               : Boolean(existing.interactive)
             : false;
+        const metaHints = opts.kind === 'visual' ? extractVisualMetaHints(serializedContent) : {};
         const nextAppearance: VisualAppearance | null =
           opts.kind === 'visual'
             ? opts.appearance !== undefined
               ? opts.appearance
-              : existing.appearance ?? detectVisualAppearance(serializedContent)
+              : metaHints.appearance ?? existing.appearance ?? detectVisualAppearance(serializedContent)
+            : null;
+        const nextAspectRatio: VisualAspectRatio | null =
+          opts.kind === 'visual'
+            ? opts.aspectRatio !== undefined
+              ? opts.aspectRatio
+              : metaHints.aspectRatio ?? existing.aspectRatio ?? null
             : null;
         const nextRevision = existing.revision + 1;
         this.snapshotRevision(existing, caller, now);
@@ -1113,13 +1191,13 @@ export class Spaces {
           const resetState: ArtifactReviewState = nextReqFeedback ? 'review' : 'draft';
           this.db.sql
             .prepare(
-              'UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, review_state = ?, request_feedback = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
+              'UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, aspect_ratio = ?, lint_warnings = ?, review_state = ?, request_feedback = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
             )
-            .run(title, serializedContent, nextInteractive ? 1 : 0, nextAppearance, resetState, nextReqFeedback ? 1 : 0, now, existing.id);
+            .run(title, serializedContent, nextInteractive ? 1 : 0, nextAppearance, nextAspectRatio, lintWarningsJson, resetState, nextReqFeedback ? 1 : 0, now, existing.id);
         } else {
           this.db.sql
-            .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-            .run(title, serializedContent, nextInteractive ? 1 : 0, nextAppearance, now, existing.id);
+            .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, aspect_ratio = ?, lint_warnings = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+            .run(title, serializedContent, nextInteractive ? 1 : 0, nextAppearance, nextAspectRatio, lintWarningsJson, now, existing.id);
         }
 
         const existingPlacements = this.readPlacements(space.id);
@@ -1152,7 +1230,16 @@ export class Spaces {
           .run(callKey, caller, space.id, existing.id, bytes, now);
 
         this.db.sql.exec('COMMIT');
-        return { id: existing.id, title, space: space.id, revision: nextRevision, updated: true, replayed: false };
+        return {
+          id: existing.id,
+          title,
+          space: space.id,
+          revision: nextRevision,
+          updated: true,
+          replayed: false,
+          ...(nextAspectRatio ? { aspectRatio: nextAspectRatio } : {}),
+          ...(lintWarnings.length > 0 ? { lintWarnings } : {}),
+        };
       }
 
       if (opts.kind === 'decision' && decisionPayload) {
@@ -1251,9 +1338,23 @@ export class Spaces {
 
       this.db.sql
         .prepare(
-          'INSERT INTO artifacts (id, kind, title, session_id, content, interactive, appearance, review_state, request_feedback, review_note, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+          'INSERT INTO artifacts (id, kind, title, session_id, content, interactive, appearance, aspect_ratio, lint_warnings, review_state, request_feedback, review_note, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)',
         )
-        .run(artId, opts.kind, title, boundSessionId, serializedContent, interactive ? 1 : 0, appearance, reviewState, requestFeedback ? 1 : 0, now, now);
+        .run(
+          artId,
+          opts.kind,
+          title,
+          boundSessionId,
+          serializedContent,
+          interactive ? 1 : 0,
+          appearance,
+          aspectRatio,
+          lintWarningsJson,
+          reviewState,
+          requestFeedback ? 1 : 0,
+          now,
+          now,
+        );
       this.db.sql
         .prepare(
           'INSERT INTO placements (id, space_id, artifact_id, x, y, w, h, z, pinned, collapsed, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)',
@@ -1270,7 +1371,16 @@ export class Spaces {
         .run(callKey, caller, space.id, artId, bytes, now);
 
       this.db.sql.exec('COMMIT');
-      return { id: artId, title, space: space.id, revision: 1, updated: false, replayed: false };
+      return {
+        id: artId,
+        title,
+        space: space.id,
+        revision: 1,
+        updated: false,
+        replayed: false,
+        ...(aspectRatio ? { aspectRatio } : {}),
+        ...(lintWarnings.length > 0 ? { lintWarnings } : {}),
+      };
     } catch (err) {
       try {
         this.db.sql.exec('ROLLBACK');
@@ -1601,6 +1711,8 @@ export class Spaces {
     revision: number;
     interactive?: boolean;
     appearance?: VisualAppearance;
+    aspectRatio?: VisualAspectRatio;
+    lintWarnings?: VisualLintWarning[];
     sessionId?: string;
     bytes: number;
     updatedAt: number;
@@ -1635,6 +1747,8 @@ export class Spaces {
     revision: number;
     interactive?: boolean;
     appearance?: VisualAppearance;
+    aspectRatio?: VisualAspectRatio;
+    lintWarnings?: VisualLintWarning[];
     sessionId?: string;
     content: string;
     truncated: boolean;
@@ -1659,6 +1773,8 @@ export class Spaces {
       revision: existing.revision,
       ...(existing.interactive ? { interactive: true } : {}),
       ...(existing.appearance ? { appearance: existing.appearance } : {}),
+      ...(existing.aspectRatio ? { aspectRatio: existing.aspectRatio } : {}),
+      ...(existing.lintWarnings && existing.lintWarnings.length > 0 ? { lintWarnings: existing.lintWarnings } : {}),
       ...(existing.sessionId ? { sessionId: existing.sessionId } : {}),
       content: truncated ? full.slice(0, cap) : full,
       truncated,
@@ -1681,9 +1797,20 @@ export class Spaces {
       title?: string;
       interactive?: boolean;
       appearance?: VisualAppearance;
+      aspectRatio?: VisualAspectRatio;
       space?: string;
     },
-  ): { id: string; title: string; kind: ArtifactKind; spaceIds: string[]; revision: number; applied: number; replayed: boolean } {
+  ): {
+    id: string;
+    title: string;
+    kind: ArtifactKind;
+    spaceIds: string[];
+    revision: number;
+    applied: number;
+    replayed: boolean;
+    aspectRatio?: VisualAspectRatio;
+    lintWarnings?: VisualLintWarning[];
+  } {
     const cleanId = (opts.id || '').trim();
     if (!cleanId) throw new DriveError(400, 'Provide an artifact id to patch.');
     if (!Array.isArray(opts.edits) || opts.edits.length === 0) {
@@ -1709,6 +1836,8 @@ export class Spaces {
           revision: art?.revision ?? 1,
           applied: 0,
           replayed: true,
+          ...(art?.aspectRatio ? { aspectRatio: art.aspectRatio } : {}),
+          ...(art?.lintWarnings && art.lintWarnings.length > 0 ? { lintWarnings: art.lintWarnings } : {}),
         };
       }
 
@@ -1782,15 +1911,29 @@ export class Spaces {
             : Boolean(existing.interactive)
           : false;
       let nextAppearance: VisualAppearance | null = null;
+      let nextAspectRatio: VisualAspectRatio | null = null;
+      let nextLintWarnings: VisualLintWarning[] = [];
+      let nextLintWarningsJson: string | null = null;
       if (existing.kind === 'visual') {
+        const metaHints = extractVisualMetaHints(nextContent);
         if (opts.appearance !== undefined) {
           if (!(VISUAL_APPEARANCES as readonly string[]).includes(opts.appearance)) {
             throw new DriveError(400, 'appearance must be "system" or "custom".');
           }
           nextAppearance = opts.appearance;
         } else {
-          nextAppearance = existing.appearance ?? detectVisualAppearance(nextContent);
+          nextAppearance = metaHints.appearance ?? existing.appearance ?? detectVisualAppearance(nextContent);
         }
+        if (opts.aspectRatio !== undefined) {
+          if (!(VISUAL_ASPECT_RATIOS as readonly string[]).includes(opts.aspectRatio)) {
+            throw new DriveError(400, `aspectRatio must be one of: ${VISUAL_ASPECT_RATIOS.join(', ')}.`);
+          }
+          nextAspectRatio = opts.aspectRatio;
+        } else {
+          nextAspectRatio = metaHints.aspectRatio ?? existing.aspectRatio ?? null;
+        }
+        nextLintWarnings = lintVisualHtml(nextContent);
+        nextLintWarningsJson = nextLintWarnings.length > 0 ? JSON.stringify(nextLintWarnings) : null;
       }
 
       this.snapshotRevision(existing, caller, now);
@@ -1804,13 +1947,13 @@ export class Spaces {
         const resetState: ArtifactReviewState = existing.requestFeedback ? 'review' : 'draft';
         this.db.sql
           .prepare(
-            'UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, review_state = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
+            'UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, aspect_ratio = ?, lint_warnings = ?, review_state = ?, review_note = NULL, review_client_id = NULL, review_delivered = 0, review_message = NULL, revision = revision + 1, updated_at = ? WHERE id = ?',
           )
-          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, nextAppearance, resetState, now, existing.id);
+          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, nextAppearance, nextAspectRatio, nextLintWarningsJson, resetState, now, existing.id);
       } else {
         this.db.sql
-          .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, nextAppearance, now, existing.id);
+          .prepare('UPDATE artifacts SET title = ?, content = ?, interactive = ?, appearance = ?, aspect_ratio = ?, lint_warnings = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+          .run(nextTitle, nextContent, nextInteractive ? 1 : 0, nextAppearance, nextAspectRatio, nextLintWarningsJson, now, existing.id);
       }
 
       const spaceRows = this.db.sql
@@ -1831,6 +1974,8 @@ export class Spaces {
         revision: existing.revision + 1,
         applied: opts.edits.length,
         replayed: false,
+        ...(nextAspectRatio ? { aspectRatio: nextAspectRatio } : {}),
+        ...(nextLintWarnings.length > 0 ? { lintWarnings: nextLintWarnings } : {}),
       };
     } catch (err) {
       this.db.sql.exec('ROLLBACK');
@@ -2133,7 +2278,7 @@ export class Spaces {
     const placeholders = ids.map(() => '?').join(',');
     const rows = this.db.sql
       .prepare(
-        `SELECT id, kind, title, session_id, content, interactive, appearance, review_state, request_feedback, review_note, review_client_id, review_delivered, revision, created_at, updated_at FROM artifacts WHERE id IN (${placeholders})`,
+        `SELECT id, kind, title, session_id, content, interactive, appearance, aspect_ratio, lint_warnings, review_state, request_feedback, review_note, review_client_id, review_delivered, revision, created_at, updated_at FROM artifacts WHERE id IN (${placeholders})`,
       )
       .all(...ids) as {
       id: string;
@@ -2143,6 +2288,8 @@ export class Spaces {
       content: string | null;
       interactive: number | null;
       appearance: string | null;
+      aspect_ratio: string | null;
+      lint_warnings: string | null;
       review_state: string | null;
       request_feedback: number | null;
       review_note: string | null;
@@ -2178,6 +2325,19 @@ export class Spaces {
             ? r.appearance
             : detectVisualAppearance(r.content ?? undefined)
           : undefined;
+      const aspectRatio: VisualAspectRatio | undefined =
+        r.aspect_ratio && (VISUAL_ASPECT_RATIOS as readonly string[]).includes(r.aspect_ratio)
+          ? (r.aspect_ratio as VisualAspectRatio)
+          : undefined;
+      let lintWarnings: VisualLintWarning[] | undefined;
+      if (r.lint_warnings) {
+        try {
+          const parsed = JSON.parse(r.lint_warnings);
+          if (Array.isArray(parsed) && parsed.length > 0) lintWarnings = parsed as VisualLintWarning[];
+        } catch {
+          // ignore malformed stored warnings
+        }
+      }
       const previousRevision = prevRevById.get(r.id);
       return {
         id: r.id,
@@ -2187,6 +2347,8 @@ export class Spaces {
         ...(r.content !== null ? { content: r.content } : {}),
         ...(r.interactive ? { interactive: true } : {}),
         ...(appearance ? { appearance } : {}),
+        ...(aspectRatio ? { aspectRatio } : {}),
+        ...(lintWarnings ? { lintWarnings } : {}),
         ...(reviewState ? { reviewState } : {}),
         ...(r.request_feedback ? { requestFeedback: true } : {}),
         ...(r.review_note !== null ? { reviewNote: r.review_note } : {}),

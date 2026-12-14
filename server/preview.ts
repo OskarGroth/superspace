@@ -19,6 +19,7 @@ import { Agent, createServer, request as httpRequest, type IncomingHttpHeaders, 
 import { connect as netConnect, type AddressInfo, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { DetectedPort, PreviewStatus, PreviewTarget } from '../shared/types.ts';
+import { SANDBOX_PERMISSIONS_POLICY } from '../shared/visualSandbox.ts';
 import { DriveError } from './driver.ts';
 import { errorCode, oplog, oplogThrottled } from './oplog.ts';
 import { forwardedClient, tailscaleBin, type Tailnet } from './tailnet.ts';
@@ -660,7 +661,7 @@ function buildClientResponseHeaders(
       existingCsp = value;
       continue;
     }
-    if (key === 'referrer-policy' || key === 'x-superspace-preview-port') continue;
+    if (key === 'referrer-policy' || key === 'x-superspace-preview-port' || key === 'permissions-policy') continue;
     if (key === 'connection' || key === 'keep-alive' || key === 'proxy-connection') continue;
     if (key === 'location' && typeof value === 'string') {
       out.location = rewriteLocationHeader(value, targetPort);
@@ -671,6 +672,7 @@ function buildClientResponseHeaders(
 
   out['content-security-policy'] = rewriteCspFrameAncestors(existingCsp, frameAncestors);
   out['referrer-policy'] = 'no-referrer';
+  out['permissions-policy'] = SANDBOX_PERMISSIONS_POLICY;
   out['x-superspace-preview-port'] = String(targetPort);
   return out;
 }
@@ -687,6 +689,7 @@ function refuseHttp(res: ServerResponse, status: number, message: string): void 
   res.writeHead(status, {
     'content-type': 'text/plain; charset=utf-8',
     'referrer-policy': 'no-referrer',
+    'permissions-policy': SANDBOX_PERMISSIONS_POLICY,
     'cache-control': 'no-store',
   });
   res.end(message);
