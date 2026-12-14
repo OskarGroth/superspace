@@ -65,6 +65,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var lastAXComposerSelection: NSRange = NSRange(location: 0, length: 0)
     private var activeResizeDivider: String? = nil
     private var isWindowLiveResizing: Bool = false
+    private var needsSynchronousResizeDraw: Bool = false
+    private var lastSynchronousResizeSizePx: (Int, Int) = (0, 0)
+    private var lastSynchronousRenderTime: CFTimeInterval = 0
     private var lastCommittedExpansionTarget: Double = 0
     private var lastSyncedArtifactId: String? = nil
     private var lastSyncedVisualKey: (id: String, interactive: Bool, appearance: String, contentHash: String)? = nil
@@ -124,6 +127,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var voiceModeDecisionTargetAtSpeechStart: VoiceModeCompanionTarget? = nil
     private var voiceModeStreamTurnGen: UInt64 = 0
     private var prevLivePhaseForVoiceMode: String = "idle"
+    private var prevLivePhaseForAccessibility: String = "idle"
+    private var lastAnnouncedAssistantEntryId: String? = nil
     private var announcedPendingRequestIds: Set<String> = []
     private var pendingBaselineSeenSessions: Set<String> = []
     private let attentionNotifier = AttentionNotifier()
@@ -187,6 +192,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.presentationMode == .osPlane && state.spaceSummonSpring.position < 0.15
     }
 
+    private enum ActiveIMETarget: Equatable {
+        case documentReviewNote(artifactId: String, revision: Int)
+        case newSessionFolderSearch
+        case newSessionPrompt
+        case pairHostURL
+        case pairHostCode
+        case commandPaletteSubAction
+        case commandPaletteQuery
+        case settingsSearch
+        case appWindowFilter
+        case findInThread
+        case composer
+    }
+    private var secondaryIME = SingleLineIMEState()
+    private var secondaryIMETarget: ActiveIMETarget? = nil
+
     // Harness & lifecycle flags
     var inHarnessMode: Bool = false {
         didSet {
@@ -241,14 +262,26 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         super.init(frame: frame)
         self.controller.hostDelegate = self
 
-        wantsLayer = true
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.maximumDrawableCount = 3
         metalLayer.displaySyncEnabled = true
         metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        layer = metalLayer
+        // Disable implicit Core Animation property animations so resize frames snap atomically with zero wobble.
+        metalLayer.actions = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "frame": NSNull(),
+            "contents": NSNull(),
+            "contentsScale": NSNull(),
+            "contentsGravity": NSNull(),
+            "drawableSize": NSNull(),
+            "isOpaque": NSNull()
+        ]
+        wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
+        layerContentsPlacement = .topLeft
 
         // Continuous trackpad pinch gesture (1:1 tracking with preserved spring momentum)
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
@@ -1077,6 +1110,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func makeBackingLayer() -> CALayer {
+        metalLayer
+    }
 
     // MARK: - Pure-Metal Caret Blink & WorkspaceHostDelegate Platform Hooks
 
@@ -2563,6 +2601,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             windowDidEndLiveResizeObserver = nil
         }
         isWindowLiveResizing = false
+        needsSynchronousResizeDraw = false
+        metalLayer.presentsWithTransaction = false
 
         guard let win = window else {
             spaceSurfaceController.detachWindow()
@@ -2588,7 +2628,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        metalLayer.contentsScale = win.backingScaleFactor
+        syncMetalLayerGeometry()
         win.makeFirstResponder(self)
         isWindowOccluded = !win.occlusionState.contains(.visible)
         metalLayer.isOpaque = (state.presentationMode == .window)
@@ -2666,7 +2706,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             object: win,
             queue: .main
         ) { [weak self] _ in
-            self?.isWindowLiveResizing = true
+            self?.beginLiveResize()
         }
 
         windowDidEndLiveResizeObserver = NotificationCenter.default.addObserver(
@@ -2674,12 +2714,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             object: win,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            self.isWindowLiveResizing = false
-            self.preSizeOSRForTargetLayout(immediate: true)
-            self.syncAppWindowTargetSize()
-            self.state.markDirty()
-            self.requestRender()
+            self?.endLiveResize()
         }
 
         lastCommittedExpansionTarget = state.expansionSpring.target
@@ -2724,21 +2759,106 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         menuBarClockTimer = timer
     }
 
+    @discardableResult
+    private func syncMetalLayerGeometry() -> (sizePt: CGSize, scale: CGFloat, pxW: Int, pxH: Int) {
+        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+        let sizePt = bounds.size
+        let pxW = max(4, Int((sizePt.width * scale).rounded()))
+        let pxH = max(4, Int((sizePt.height * scale).rounded()))
+        let needsScale = abs(metalLayer.contentsScale - scale) > 0.0001
+        let needsSize = Int(metalLayer.drawableSize.width) != pxW || Int(metalLayer.drawableSize.height) != pxH
+        if needsScale || needsSize {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if needsScale {
+                metalLayer.contentsScale = scale
+            }
+            if needsSize {
+                metalLayer.drawableSize = CGSize(width: pxW, height: pxH)
+            }
+            CATransaction.commit()
+        }
+        return (sizePt, scale, pxW, pxH)
+    }
+
+    private func beginLiveResize() {
+        guard !isWindowLiveResizing else { return }
+        isWindowLiveResizing = true
+        if !inHarnessMode {
+            metalLayer.presentsWithTransaction = true
+        }
+    }
+
+    private func endLiveResize() {
+        let wasResizing = isWindowLiveResizing || metalLayer.presentsWithTransaction
+        isWindowLiveResizing = false
+        metalLayer.presentsWithTransaction = false
+        guard wasResizing else { return }
+        syncMetalLayerGeometry()
+        preSizeOSRForTargetLayout(immediate: true)
+        syncAppWindowTargetSize()
+        state.markDirty()
+        requestRender()
+    }
+
+    override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        beginLiveResize()
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        endLiveResize()
+    }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        if let scale = window?.backingScaleFactor {
-            metalLayer.contentsScale = scale
+        if window != nil {
+            syncMetalLayerGeometry()
+            if !inHarnessMode && bounds.width >= 1 && bounds.height >= 1 {
+                needsSynchronousResizeDraw = true
+                needsDisplay = true
+            }
             preSizeOSRForTargetLayout(immediate: true)
             syncAppWindowTargetSize()
             state.markDirty()
+            requestRender()
         }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
+        let oldSize = frame.size
         super.setFrameSize(newSize)
-        preSizeOSRForTargetLayout(immediate: !isWindowLiveResizing)
+        syncMetalLayerGeometry()
+        let sizeChanged = abs(newSize.width - oldSize.width) > 0.01 || abs(newSize.height - oldSize.height) > 0.01
+        if sizeChanged && !inHarnessMode && window != nil && newSize.width >= 1 && newSize.height >= 1 {
+            needsSynchronousResizeDraw = true
+            needsDisplay = true
+        }
+        let resizingLive = isWindowLiveResizing || inLiveResize
+        preSizeOSRForTargetLayout(immediate: !resizingLive)
         syncAppWindowTargetSize()
         state.markDirty()
+    }
+
+    override func layout() {
+        super.layout()
+        syncMetalLayerGeometry()
+    }
+
+    override func updateLayer() {
+        guard !inHarnessMode, window != nil, bounds.width >= 1, bounds.height >= 1 else { return }
+        let resizingLive = isWindowLiveResizing || inLiveResize
+        guard resizingLive || needsSynchronousResizeDraw else { return }
+        needsSynchronousResizeDraw = false
+        let prevTransaction = metalLayer.presentsWithTransaction
+        if !prevTransaction {
+            metalLayer.presentsWithTransaction = true
+        }
+        renderSingleFrame(now: CACurrentMediaTime(), synchronousTransaction: true)
+        if !resizingLive && !prevTransaction {
+            metalLayer.presentsWithTransaction = false
+        }
     }
 
     override func updateTrackingAreas() {
@@ -2780,6 +2900,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             windowDidEndLiveResizeObserver = nil
         }
         isWindowLiveResizing = false
+        needsSynchronousResizeDraw = false
+        metalLayer.presentsWithTransaction = false
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
         menuBarHideTimer?.invalidate()
@@ -3167,18 +3289,33 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     /// Zero-lag two-phase 120Hz frame loop:
-    /// 1. `renderer.prepareScene(...)` builds the immutable `RenderScene` (pure CPU, 0 state writes).
-    /// 2. Sync floating `NSTextView` composer overlay frame from `scene.composerRectPt` BEFORE GPU encode.
-    /// 3. Fire debounced OSR / PTY resize notifications cleanly outside GPU encoding.
-    /// 4. `renderer.encode(scene: ...)` submits read-only Metal commands.
+    /// 1. Synchronize `CAMetalLayer` geometry + safe-area insets BEFORE scene layout.
+    /// 2. `renderer.prepareScene(...)` builds the immutable `RenderScene` (pure CPU, 0 state writes).
+    /// 3. Apply scroll metrics, AX notifications, and debounced OSR / PTY resize notifications outside GPU encoding.
+    /// 4. `renderer.encode(scene: ...)` submits read-only Metal commands (transaction-synchronized during resize).
     func drawFrame(_ link: CADisplayLink) {
-        let now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime()
-        let dt = lastFrameTimestamp > 0 ? (now - lastFrameTimestamp) : (1.0 / 120.0)
-        lastFrameTimestamp = now
+        let now = CACurrentMediaTime()
+        let geom = syncMetalLayerGeometry()
+        // If `updateLayer()` just presented an exact synchronous resize frame inside AppKit's resize
+        // `CATransaction` for this exact pixel size, skip a redundant duplicate encode on the same tick
+        // without perturbing `lastFrameTimestamp`.
+        if !inHarnessMode && onTick == nil && (inLiveResize || isWindowLiveResizing)
+            && lastSynchronousResizeSizePx == (geom.pxW, geom.pxH)
+            && (now - lastSynchronousRenderTime) < 0.006 {
+            return
+        }
+        renderSingleFrame(now: now, synchronousTransaction: metalLayer.presentsWithTransaction)
+    }
 
-        let clampedDt = isRecordingDemo ? (1.0 / 60.0) : max(0.001, min(0.05, dt))
-        if frameIndex > 2 && !justWokeFromIdle {
-            state.recordTelemetry(frameIntervalMs: dt * 1000.0, gpuMs: state.lastGpuTimeMs)
+    private func renderSingleFrame(now: CFTimeInterval, synchronousTransaction: Bool) {
+        let rawDt = lastFrameTimestamp > 0 ? max(0.0, now - lastFrameTimestamp) : (1.0 / 120.0)
+        if now > lastFrameTimestamp {
+            lastFrameTimestamp = now
+        }
+
+        let clampedDt = isRecordingDemo ? (1.0 / 60.0) : max(0.001, min(0.05, rawDt))
+        if frameIndex > 2 && !justWokeFromIdle && !synchronousTransaction && rawDt > 0.0005 {
+            state.recordTelemetry(frameIntervalMs: rawDt * 1000.0, gpuMs: state.lastGpuTimeMs)
         }
         justWokeFromIdle = false
 
@@ -3199,24 +3336,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         let capturePath = onTick?(self, frameIndex)
-        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
 
-        // Update web provider status snapshot on state BEFORE pure `prepareScene`
+        // Update web provider status snapshot & hardware safe area BEFORE pure `prepareScene`
+        // so window resizes/moves across a MacBook Pro notch never lag by a frame.
         state.osrAvailable = osrBridge.isAvailable
         state.osrFramesReceived = osrBridge.frameCount
         state.osrStatusNote = osrBridge.statusNote
+        spaceSurfaceController.syncSafeAreaIfNeeded(state: state, inHarnessMode: inHarnessMode)
 
-        let sizePt = bounds.size
-        let pxW = max(4, Int((sizePt.width * scale).rounded()))
-        let pxH = max(4, Int((sizePt.height * scale).rounded()))
-        if Int(metalLayer.drawableSize.width) != pxW || Int(metalLayer.drawableSize.height) != pxH {
-            metalLayer.drawableSize = CGSize(width: pxW, height: pxH)
-        }
+        let geom = syncMetalLayerGeometry()
+        let sizePt = geom.sizePt
+        let scale = geom.scale
 
         // Phase 1: Pure CPU scene preparation (100% pure-Metal composer — zero AppKit overlay!)
         // Pass `selectionDragUpdatePt` as a pure read-only highlight preview while keeping `SceneBuilder`
         // strictly non-mutating, then commit the persistent selection focus cleanly after `prepareScene`.
-        let scene = renderer.prepareScene(
+        var scene = renderer.prepareScene(
             state: state,
             windowW: Float(sizePt.width),
             windowH: Float(sizePt.height),
@@ -3225,6 +3360,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             appWindowProvider: appWindowBridge,
             selectionDragUpdatePt: didAutoScrollSelection ? lastTextSelectionDragPt : nil
         )
+        // Bounded 1-pass reflow convergence when resizing or wrapping changes multi-line composer height,
+        // so the capsule & chat viewport never present a 1-frame stale height.
+        if abs(state.composerHeightPt - scene.composerDesiredHeightPt) > 0.5 {
+            state.composerHeightPt = scene.composerDesiredHeightPt
+            scene = renderer.prepareScene(
+                state: state,
+                windowW: Float(sizePt.width),
+                windowH: Float(sizePt.height),
+                scale: Float(scale),
+                useNativeOverlayComposer: false,
+                appWindowProvider: appWindowBridge,
+                selectionDragUpdatePt: didAutoScrollSelection ? lastTextSelectionDragPt : nil
+            )
+        }
         if state.companionSlots.contains(.swiftui) {
             syncSwiftUISizeAndAppearance()
         }
@@ -3257,7 +3406,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         let wantOpaque = (state.presentationMode == .window) || (state.spaceSummonSpring.position >= 0.995)
         if metalLayer.isOpaque != wantOpaque {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             metalLayer.isOpaque = wantOpaque
+            CATransaction.commit()
         }
         spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
         if !inHarnessMode && state.presentationMode == .osPlane && !fiveFingerScrubActive {
@@ -3279,8 +3431,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 state: state,
                 drawable: drawable,
                 captureToPNGPath: capturePath,
-                appWindowProvider: appWindowBridge
+                appWindowProvider: appWindowBridge,
+                presentsWithTransaction: synchronousTransaction
             )
+        }
+
+        if presented && synchronousTransaction {
+            lastSynchronousResizeSizePx = (geom.pxW, geom.pxH)
+            lastSynchronousRenderTime = CACurrentMediaTime()
         }
 
         if presented && !firstFrameReported {
@@ -3291,8 +3449,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         frameIndex += 1
 
         // True damage-driven 0Hz idle suspension when settled and calm
-        // Keep displayLink awake only while edge auto-scroll is actively moving, not for stationary held drags.
-        if !inHarnessMode && !pinchActive && !didAutoScrollSelection && !renderer.hasPendingTargetResize && state.canSuspendTo0Hz {
+        // Keep displayLink awake during active live resize, pinch, or moving edge auto-scroll.
+        if !inHarnessMode && !pinchActive && !isWindowLiveResizing && !inLiveResize && !didAutoScrollSelection && state.canSuspendTo0Hz {
             displayLink?.isPaused = true
             state.isDisplaySuspended = true
             state.idleSuspensionCount += 1
@@ -5036,6 +5194,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if isBaseline || !pendingBaselineSeenSessions.contains(sessionId) {
             pendingBaselineSeenSessions.insert(sessionId)
             announcedPendingRequestIds.formUnion(currentIds)
+            prevLivePhaseForAccessibility = state.livePhase
+            lastAnnouncedAssistantEntryId = state.entries.last(where: { $0.kind == "assistant" })?.id
             if state.livePhase != "working" && state.pendingRequests.isEmpty && activeVoiceTurnSessionId == sessionId {
                 activeVoiceTurnSessionId = nil
             }
@@ -5046,6 +5206,32 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         announcedPendingRequestIds.formUnion(currentIds)
         if announcedPendingRequestIds.count > 512 {
             announcedPendingRequestIds = currentIds
+        }
+
+        // Subtle VoiceOver announcements using strictly bounded, trusted static templates
+        // (never reads untrusted tool/request text aloud; strictly zero-cost when VoiceOver is off).
+        let prevAXPhase = prevLivePhaseForAccessibility
+        prevLivePhaseForAccessibility = state.livePhase
+        if let firstReq = newlyArrived.first {
+            let promptMsg: String
+            switch firstReq.kind {
+            case "question": promptMsg = "Agent has a question"
+            case "plan": promptMsg = "Plan ready for review"
+            default: promptMsg = "Approval required"
+            }
+            accessibilityBridge.postAnnouncement(promptMsg, priority: .high)
+        } else if (prevAXPhase == "working" || prevAXPhase == "starting")
+                    && state.livePhase == "idle"
+                    && state.pendingRequests.isEmpty {
+            let latestAssistant = state.entries.last(where: {
+                $0.kind == "assistant" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            })
+            if let latestAssistant, latestAssistant.id != lastAnnouncedAssistantEntryId {
+                lastAnnouncedAssistantEntryId = latestAssistant.id
+                accessibilityBridge.postAnnouncement("Response ready", priority: .medium)
+            } else if let lastEntry = state.entries.last, lastEntry.kind == "notice" && lastEntry.isError {
+                accessibilityBridge.postAnnouncement("Agent turn failed", priority: .medium)
+            }
         }
 
         if state.livePhase != "working" && state.pendingRequests.isEmpty && activeVoiceTurnSessionId == sessionId {
@@ -5760,7 +5946,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         // so ⌘Return submits feedback (never toggles fullscreen), ⌘V pastes into the note (never composer),
         // and global ⌘K / ⌘P / etc. never steal keystrokes while editing review feedback.
         if let reviewTarget = activeDocumentReviewNoteTarget() {
-            if event.keyCode == 53 { // Escape cancels feedback editor
+            let target: ActiveIMETarget = .documentReviewNote(artifactId: reviewTarget.artifactId, revision: reviewTarget.revision)
+            syncSecondaryIMETarget(target)
+            let composing = state.documentReviewNoteEditor.hasMarkedText
+            if !composing && event.keyCode == 53 { // Escape cancels feedback editor
                 controller.handle(action: .cancelDocumentReviewFeedback)
                 return
             }
@@ -5811,7 +6000,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 // Consume all other Cmd shortcuts while focused inside the feedback editor
                 return
             }
-            if event.keyCode == 36 || event.keyCode == 76 { // Return submits unless Shift/Option held (newline)
+            if !composing && (event.keyCode == 36 || event.keyCode == 76) { // Return submits unless Shift/Option held (newline)
                 if !flags.contains(.shift) && !flags.contains(.option) {
                     controller.handle(action: .submitDocumentReview(
                         artifactId: reviewTarget.artifactId,
@@ -5824,33 +6013,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 state.markDirty()
                 return
             }
-            if event.keyCode == 51 { // Backspace
-                state.documentReviewNoteEditor.apply(.deleteBackward)
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 117 { // Forward delete
-                state.documentReviewNoteEditor.apply(.deleteForward)
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 123 { // Left arrow
-                state.documentReviewNoteEditor.apply(flags.contains(.shift) ? .moveLeftAndModifySelection : .moveLeft)
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 124 { // Right arrow
-                state.documentReviewNoteEditor.apply(flags.contains(.shift) ? .moveRightAndModifySelection : .moveRight)
-                state.markDirty()
-                return
-            }
-            if !flags.contains(.control),
-               let typed = event.characters, !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                state.documentReviewNoteEditor.insertText(typed)
-                state.markDirty()
-                return
-            }
+            // Route through macOS Text Input System (`NSTextInputClient`) for full IME, dead keys, accents & editing!
+            interpretKeyEvents([event])
+            state.markDirty()
             return
         }
 
@@ -5915,171 +6080,151 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // 0A. Active Floating Liquid Glass "New Session" sheet (`⌘N`)
         if state.newSessionSheet.isOpen {
+            let target: ActiveIMETarget = state.newSessionSheet.folderBrowserOpen ? .newSessionFolderSearch : .newSessionPrompt
+            syncSecondaryIMETarget(target)
+            let composing = secondaryIME.hasMarkedText(in: activeSecondaryText(for: target))
             if state.newSessionSheet.folderBrowserOpen {
-                if event.keyCode == 53 { // Escape closes just the folder browser
-                    state.newSessionSheet.folderBrowserOpen = false
-                    state.markDirty()
-                    return
-                }
-                if event.keyCode == 125 { // Down arrow
-                    state.newSessionSheet.stepFolderHighlight(delta: 1)
-                    state.markDirty()
-                    return
-                }
-                if event.keyCode == 126 { // Up arrow
-                    state.newSessionSheet.stepFolderHighlight(delta: -1)
-                    state.markDirty()
-                    return
-                }
-                if event.keyCode == 36 || event.keyCode == 76 { // Enter commits highlighted folder
-                    state.newSessionSheet.commitHighlightedFolder()
-                    state.markDirty()
-                    return
-                }
-                if event.keyCode == 51 { // Backspace edits folder search
-                    var q = state.newSessionSheet.folderSearchQuery
-                    if !q.isEmpty {
-                        q.removeLast()
-                        state.newSessionSheet.updateFolderSearch(q)
+                if !composing {
+                    if event.keyCode == 53 { // Escape closes just the folder browser
+                        state.newSessionSheet.folderBrowserOpen = false
                         state.markDirty()
+                        return
                     }
+                    if event.keyCode == 125 { // Down arrow
+                        state.newSessionSheet.stepFolderHighlight(delta: 1)
+                        state.markDirty()
+                        return
+                    }
+                    if event.keyCode == 126 { // Up arrow
+                        state.newSessionSheet.stepFolderHighlight(delta: -1)
+                        state.markDirty()
+                        return
+                    }
+                    if event.keyCode == 36 || event.keyCode == 76 { // Enter commits highlighted folder
+                        state.newSessionSheet.commitHighlightedFolder()
+                        state.markDirty()
+                        return
+                    }
+                }
+                if !flags.contains(.command) && !flags.contains(.control) {
+                    interpretKeyEvents([event])
+                    state.markDirty()
+                }
+                return
+            }
+            if !composing {
+                if event.keyCode == 53 { // Escape
+                    controller.setFocus(.none)
                     return
                 }
-                if !flags.contains(.command) && !flags.contains(.control),
-                   let typed = event.characters, !typed.isEmpty,
-                   typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                    state.newSessionSheet.updateFolderSearch(state.newSessionSheet.folderSearchQuery + typed)
+                if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+                    submitNewSessionSheet()
+                    return
+                }
+                if event.keyCode == 48 { // Tab cycles folders
+                    state.newSessionSheet.cycleFolder(delta: flags.contains(.shift) ? -1 : 1)
                     state.markDirty()
                     return
                 }
-                return
             }
-            if event.keyCode == 53 { // Escape
-                controller.setFocus(.none)
-                return
-            }
-            if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
-                submitNewSessionSheet()
-                return
-            }
-            if event.keyCode == 51 { // Backspace
-                state.newSessionSheet.backspacePrompt()
+            if !flags.contains(.command) && !flags.contains(.control) {
+                interpretKeyEvents([event])
                 state.markDirty()
-                return
-            }
-            if event.keyCode == 48 { // Tab cycles folders
-                state.newSessionSheet.cycleFolder(delta: flags.contains(.shift) ? -1 : 1)
-                state.markDirty()
-                return
-            }
-            if !flags.contains(.command) && !flags.contains(.control),
-               let typed = event.characters, !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                state.newSessionSheet.appendPromptText(typed)
-                state.markDirty()
-                return
             }
             return
         }
 
         // 0B. Active Floating Liquid Glass "Pair Host" sheet (`⌘P`: Host URL + 6-digit code / #pair-code link / 64-hex key)
         if state.pairHostSheet.isOpen {
-            if event.keyCode == 53 { // Escape
-                controller.setFocus(.none)
-                return
+            let isHostURLField = (state.pairHostSheet.focusedField == .hostURL)
+            let target: ActiveIMETarget = isHostURLField ? .pairHostURL : .pairHostCode
+            syncSecondaryIMETarget(target)
+            let composing = isHostURLField && secondaryIME.hasMarkedText(in: state.pairHostSheet.hostURLText)
+            if !composing {
+                if event.keyCode == 53 { // Escape
+                    controller.setFocus(.none)
+                    return
+                }
+                if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+                    submitPairHostSheet()
+                    return
+                }
+                if event.keyCode == 48 { // Tab toggles Host URL <-> Code field
+                    state.pairHostSheet.toggleFocusedField()
+                    state.markDirty()
+                    return
+                }
             }
-            if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
-                submitPairHostSheet()
-                return
-            }
-            if event.keyCode == 48 { // Tab toggles Host URL <-> Code field
-                state.pairHostSheet.toggleFocusedField()
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 51 { // Backspace
-                state.pairHostSheet.handleBackspace()
-                state.markDirty()
-                return
-            }
-            if !flags.contains(.command) && !flags.contains(.control),
-               let typed = event.characters, !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                state.pairHostSheet.handleInput(typed)
-                state.markDirty()
-                return
+            if isHostURLField {
+                if !flags.contains(.command) && !flags.contains(.control) && !state.pairHostSheet.isSubmitting {
+                    interpretKeyEvents([event])
+                    state.markDirty()
+                }
+            } else {
+                // Pairing code/token field is treated as a secure credential input: handle directly without
+                // routing plaintext credentials through `NSTextInputClient` surrounding-text or glyph caches.
+                if event.keyCode == 51 {
+                    state.pairHostSheet.handleBackspace()
+                    state.markDirty()
+                } else if !flags.contains(.command) && !flags.contains(.control),
+                          let typed = event.characters, !typed.isEmpty,
+                          typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                    state.pairHostSheet.handleInput(typed)
+                    state.markDirty()
+                }
             }
             return
         }
 
         // 0. Active Liquid Glass `⌘K` Command Palette (2-stage Raycast Action Panel) typing & navigation
         if renderer.commandPalette.isOpen {
-            if event.keyCode == 53 { // Escape pops Stage-2 Action Panel before closing palette
-                if renderer.commandPalette.exitActionPanel() {
-                    state.markDirty()
-                } else {
-                    controller.setFocus(.none)
+            let target: ActiveIMETarget = renderer.commandPalette.isInActionPanel ? .commandPaletteSubAction : .commandPaletteQuery
+            syncSecondaryIMETarget(target)
+            let composing = secondaryIME.hasMarkedText(in: activeSecondaryText(for: target))
+            if !composing {
+                if event.keyCode == 53 { // Escape pops Stage-2 Action Panel before closing palette
+                    if renderer.commandPalette.exitActionPanel() {
+                        state.markDirty()
+                    } else {
+                        controller.setFocus(.none)
+                    }
+                    return
                 }
-                return
-            }
-            if event.keyCode == 124 { // Right Arrow enters Stage-2 Action Panel (cursor is always at end of query)
-                if !renderer.commandPalette.isInActionPanel && renderer.commandPalette.enterActionPanel() {
-                    state.markDirty()
-                }
-                return
-            }
-            if event.keyCode == 123 { // Left Arrow exits Stage-2 Action Panel back to root results
-                if renderer.commandPalette.exitActionPanel() {
-                    state.markDirty()
-                }
-                return
-            }
-            if event.keyCode == 126 { // Up Arrow
-                renderer.commandPalette.moveSelection(delta: -1)
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 125 { // Down Arrow
-                renderer.commandPalette.moveSelection(delta: 1)
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
-                if let item = renderer.commandPalette.selectedItem() {
-                    updatePreviewIntent(forPaletteCommand: item.action)
-                    controller.executePaletteCommand(item.action)
-                } else {
-                    controller.setFocus(.none)
-                }
-                return
-            }
-            if event.keyCode == 51 { // Backspace
-                if renderer.commandPalette.isInActionPanel {
-                    var sq = renderer.commandPalette.subActionQuery
-                    if !sq.isEmpty {
-                        sq.removeLast()
-                        renderer.commandPalette.updateSubActionQuery(sq)
+                if event.keyCode == 124 { // Right Arrow enters Stage-2 Action Panel (cursor is always at end of query)
+                    if !renderer.commandPalette.isInActionPanel && renderer.commandPalette.enterActionPanel() {
                         state.markDirty()
                     }
-                } else {
-                    var q = renderer.commandPalette.query
-                    if !q.isEmpty {
-                        q.removeLast()
-                        controller.updateCommandPaletteQuery(q)
+                    return
+                }
+                if event.keyCode == 123 { // Left Arrow exits Stage-2 Action Panel back to root results
+                    if renderer.commandPalette.exitActionPanel() {
+                        state.markDirty()
                     }
+                    return
                 }
-                return
-            }
-            if !flags.contains(.command) && !flags.contains(.control),
-               let typed = event.characters, !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                if renderer.commandPalette.isInActionPanel {
-                    renderer.commandPalette.updateSubActionQuery(renderer.commandPalette.subActionQuery + typed)
+                if event.keyCode == 126 { // Up Arrow
+                    renderer.commandPalette.moveSelection(delta: -1)
                     state.markDirty()
-                } else {
-                    controller.updateCommandPaletteQuery(renderer.commandPalette.query + typed)
+                    return
                 }
-                return
+                if event.keyCode == 125 { // Down Arrow
+                    renderer.commandPalette.moveSelection(delta: 1)
+                    state.markDirty()
+                    return
+                }
+                if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+                    if let item = renderer.commandPalette.selectedItem() {
+                        updatePreviewIntent(forPaletteCommand: item.action)
+                        controller.executePaletteCommand(item.action)
+                    } else {
+                        controller.setFocus(.none)
+                    }
+                    return
+                }
+            }
+            if !flags.contains(.command) && !flags.contains(.control) {
+                interpretKeyEvents([event])
+                state.markDirty()
             }
             return
         }
@@ -6088,105 +6233,81 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // 0C. Active Settings instant `⌘F` search bar typing
         if state.companionSlots.contains(.settings) && state.settingsSearchFocused {
-            if event.keyCode == 53 { // Escape clears query or exits search focus
-                if !state.settingsSearchQuery.isEmpty {
-                    state.settingsSearchQuery = ""
-                    state.settingsScrollSpring.snap(to: 0)
-                    state.settingsScrollY = 0
-                } else {
-                    state.settingsSearchFocused = false
-                    if state.focusTarget == .settings {
-                        controller.setFocus(.none)
+            syncSecondaryIMETarget(.settingsSearch)
+            let composing = secondaryIME.hasMarkedText(in: state.settingsSearchQuery)
+            if !composing {
+                if event.keyCode == 53 { // Escape clears query or exits search focus
+                    if !state.settingsSearchQuery.isEmpty {
+                        state.settingsSearchQuery = ""
+                        state.settingsScrollSpring.snap(to: 0)
+                        state.settingsScrollY = 0
+                    } else {
+                        state.settingsSearchFocused = false
+                        if state.focusTarget == .settings {
+                            controller.setFocus(.none)
+                        }
                     }
-                }
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 36 || event.keyCode == 76 { // Return finishes typing while keeping filtered rows visible
-                state.settingsSearchFocused = false
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 51 { // Backspace
-                if !state.settingsSearchQuery.isEmpty {
-                    state.settingsSearchQuery.removeLast()
-                    state.settingsScrollSpring.snap(to: 0)
-                    state.settingsScrollY = 0
                     state.markDirty()
+                    return
                 }
-                return
+                if event.keyCode == 36 || event.keyCode == 76 { // Return finishes typing while keeping filtered rows visible
+                    state.settingsSearchFocused = false
+                    state.markDirty()
+                    return
+                }
             }
-            if !flags.contains(.command) && !flags.contains(.control),
-               let typed = event.characters, !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                state.settingsSearchQuery.append(typed)
-                state.settingsScrollSpring.snap(to: 0)
-                state.settingsScrollY = 0
+            if !flags.contains(.command) && !flags.contains(.control) {
+                interpretKeyEvents([event])
                 state.markDirty()
-                return
             }
             return
         }
 
         // 0D. Active AppWindow picker search filter typing
         if state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil && state.appWindowFilterFocused {
-            if event.keyCode == 53 { // Escape clears query or exits filter focus
-                if !state.appWindowFilterQuery.isEmpty {
-                    state.appWindowFilterQuery = ""
-                    state.appWindowScrollY = 0
-                } else {
-                    state.appWindowFilterFocused = false
-                }
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 36 || event.keyCode == 76 { // Return finishes typing while keeping filtered rows visible
-                state.appWindowFilterFocused = false
-                state.markDirty()
-                return
-            }
-            if event.keyCode == 51 { // Backspace
-                if !state.appWindowFilterQuery.isEmpty {
-                    state.appWindowFilterQuery.removeLast()
-                    state.appWindowScrollY = 0
+            syncSecondaryIMETarget(.appWindowFilter)
+            let composing = secondaryIME.hasMarkedText(in: state.appWindowFilterQuery)
+            if !composing {
+                if event.keyCode == 53 { // Escape clears query or exits filter focus
+                    if !state.appWindowFilterQuery.isEmpty {
+                        state.appWindowFilterQuery = ""
+                        state.appWindowScrollY = 0
+                    } else {
+                        state.appWindowFilterFocused = false
+                    }
                     state.markDirty()
+                    return
                 }
-                return
+                if event.keyCode == 36 || event.keyCode == 76 { // Return finishes typing while keeping filtered rows visible
+                    state.appWindowFilterFocused = false
+                    state.markDirty()
+                    return
+                }
             }
-            if !flags.contains(.command) && !flags.contains(.control),
-               let typed = event.characters, !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                state.appWindowFilterQuery = String((state.appWindowFilterQuery + typed).prefix(80))
-                state.appWindowScrollY = 0
+            if !flags.contains(.command) && !flags.contains(.control) {
+                interpretKeyEvents([event])
                 state.markDirty()
-                return
             }
             return
         }
 
         // 1. Active `⌘F` Find-in-Thread search bar typing (full-document + visible match sync!)
         if renderer.selection.searchOpen && !state.composerFocused {
-            if event.keyCode == 53 { // Escape closes search
-                handleEscapeAction()
-                return
-            }
-            if event.keyCode == 36 || event.keyCode == 76 { // Enter / Shift+Enter cycles matches
-                controller.stepFindMatch(delta: flags.contains(.shift) ? -1 : 1)
-                return
-            }
-            if event.keyCode == 51 { // Backspace
-                var q = renderer.selection.searchQuery
-                if !q.isEmpty {
-                    q.removeLast()
-                    controller.updateFindQuery(q)
+            syncSecondaryIMETarget(.findInThread)
+            let composing = secondaryIME.hasMarkedText(in: renderer.selection.searchQuery)
+            if !composing {
+                if event.keyCode == 53 { // Escape closes search
+                    handleEscapeAction()
+                    return
                 }
-                return
+                if event.keyCode == 36 || event.keyCode == 76 { // Enter / Shift+Enter cycles matches
+                    controller.stepFindMatch(delta: flags.contains(.shift) ? -1 : 1)
+                    return
+                }
             }
-            if !flags.contains(.command) && !flags.contains(.control),
-               let typed = event.characters, !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                controller.updateFindQuery(renderer.selection.searchQuery + typed)
-                return
+            if !flags.contains(.command) && !flags.contains(.control) {
+                interpretKeyEvents([event])
+                state.markDirty()
             }
             return
         }
@@ -6282,6 +6403,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // 4. Pure-Metal Composer active or printable typing auto-focuses composer via `NSTextInputClient`
         if !flags.contains(.command) {
+            syncSecondaryIMETarget(.composer)
             if !state.composerFocused {
                 if event.keyCode == 53 {
                     handleEscapeAction()
@@ -6505,7 +6627,170 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.markDirty()
     }
 
-    // MARK: - NSTextInputClient (Native macOS IME, Dead Keys, Accents, Emoji Picker & Dictation in Pure Metal)
+    // MARK: - NSTextInputClient (Native macOS IME, Dead Keys, Accents, Emoji Picker & Dictation Across All Pure-Metal Inputs)
+
+    private func activeIMETarget() -> ActiveIMETarget {
+        if let review = activeDocumentReviewNoteTarget() {
+            return .documentReviewNote(artifactId: review.artifactId, revision: review.revision)
+        }
+        if state.newSessionSheet.isOpen {
+            return state.newSessionSheet.folderBrowserOpen ? .newSessionFolderSearch : .newSessionPrompt
+        }
+        if state.pairHostSheet.isOpen {
+            return (state.pairHostSheet.focusedField == .hostURL) ? .pairHostURL : .pairHostCode
+        }
+        if renderer.commandPalette.isOpen {
+            return renderer.commandPalette.isInActionPanel ? .commandPaletteSubAction : .commandPaletteQuery
+        }
+        if state.companionSlots.contains(.settings) && state.settingsSearchFocused {
+            return .settingsSearch
+        }
+        if state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil && state.appWindowFilterFocused {
+            return .appWindowFilter
+        }
+        if renderer.selection.searchOpen && !state.composerFocused {
+            return .findInThread
+        }
+        return .composer
+    }
+
+    private func syncSecondaryIMETarget(_ target: ActiveIMETarget) {
+        if secondaryIMETarget != target {
+            if secondaryIME.hasMarkedText {
+                secondaryIME.clear()
+                inputContext?.discardMarkedText()
+            }
+            secondaryIMETarget = target
+        }
+    }
+
+    private func activeSecondaryText(for target: ActiveIMETarget) -> String {
+        switch target {
+        case .newSessionFolderSearch: return state.newSessionSheet.folderSearchQuery
+        case .newSessionPrompt: return state.newSessionSheet.promptText
+        case .pairHostURL: return state.pairHostSheet.hostURLText
+        case .pairHostCode: return "" // Secure credential field — never expose plaintext via NSTextInputClient!
+        case .commandPaletteSubAction: return renderer.commandPalette.subActionQuery
+        case .commandPaletteQuery: return renderer.commandPalette.query
+        case .settingsSearch: return state.settingsSearchQuery
+        case .appWindowFilter: return state.appWindowFilterQuery
+        case .findInThread: return renderer.selection.searchQuery
+        case .documentReviewNote, .composer: return ""
+        }
+    }
+
+    private func applySecondaryText(_ nextText: String, for target: ActiveIMETarget) {
+        switch target {
+        case .newSessionFolderSearch:
+            state.newSessionSheet.updateFolderSearch(nextText)
+        case .newSessionPrompt:
+            state.newSessionSheet.promptText = nextText
+            state.newSessionSheet.errorMessage = nil
+        case .pairHostURL:
+            guard !state.pairHostSheet.isSubmitting else { return }
+            state.pairHostSheet.hostURLText = nextText
+            if state.pairHostSheet.isError {
+                state.pairHostSheet.isError = false
+                state.pairHostSheet.statusMessage = nil
+            }
+        case .pairHostCode:
+            // Secure credential field — mutated exclusively via `PairHostSheetState.handleInput/handleBackspace`.
+            break
+        case .commandPaletteSubAction:
+            renderer.commandPalette.updateSubActionQuery(nextText)
+        case .commandPaletteQuery:
+            controller.updateCommandPaletteQuery(nextText)
+        case .settingsSearch:
+            state.settingsSearchQuery = nextText
+            state.settingsScrollSpring.snap(to: 0)
+            state.settingsScrollY = 0
+        case .appWindowFilter:
+            state.appWindowFilterQuery = String(nextText.prefix(80))
+            state.appWindowScrollY = 0
+        case .findInThread:
+            controller.updateFindQuery(nextText)
+        case .documentReviewNote, .composer:
+            break
+        }
+    }
+
+    /// Returns a guaranteed up-to-date `TextEditorLayout` for the main composer, validating BOTH exact
+    /// source text and layout width so equal-length replacements never return stale geometry.
+    func resolvedComposerLayout() -> TextEditorLayout {
+        let maxW = Float(max(32, renderer.lastScene?.composerRectPt.width ?? 320))
+        if let layout = renderer.lastScene?.composerLayout,
+           layout.sourceText == state.composerEditor.text,
+           abs(layout.maxWidthPt - maxW) < 0.5 {
+            return layout
+        }
+        return TextEditorLayout.compute(
+            text: state.composerEditor.text,
+            atlas: renderer.atlas,
+            role: .regular,
+            fontSizePt: 13.5,
+            lineHeightPt: 18.5,
+            maxWidthPt: maxW
+        )
+    }
+
+    private func secondaryInputAnchorPt(
+        for target: ActiveIMETarget,
+        scene: RenderScene
+    ) -> (fieldRectPt: CGRect, textOriginPt: CGPoint, fontSizePt: CGFloat, role: FontRole, horizontalScrollOffsetPt: CGFloat)? {
+        switch target {
+        case .commandPaletteQuery, .commandPaletteSubAction:
+            let pal = scene.commandPaletteRectPt
+            guard !pal.isEmpty else { return nil }
+            let breadcrumbH: CGFloat = (target == .commandPaletteSubAction) ? 36 : 0
+            let field = CGRect(x: pal.minX + 20, y: pal.minY + breadcrumbH + 15, width: max(80, pal.width - 40), height: 19)
+            return (field, CGPoint(x: field.minX, y: field.minY), 14.5, .regular, 0)
+        case .settingsSearch:
+            if let hit = scene.hitRegions.first(where: {
+                if case .settingsSurfaceAction(.focusSettingsSearch) = $0.action { return true }
+                return false
+            }) {
+                let r = hit.rectPt
+                let field = CGRect(x: r.minX + 28, y: r.minY + 6, width: max(40, r.width - 48), height: max(16, r.height - 12))
+                return (field, CGPoint(x: field.minX, y: field.minY), 12.2, .regular, 0)
+            }
+            return nil
+        case .appWindowFilter:
+            if let hit = scene.hitRegions.first(where: {
+                if case .focusAppWindowFilter = $0.action { return true }
+                return false
+            }) {
+                let r = hit.rectPt
+                // Matches AppWindowSlotView (`searchTextX = leftX + 12`, `y = searchY + 8.5`, `12.2pt`)
+                let field = CGRect(x: r.minX + 12, y: r.minY + 8, width: max(40, r.width - 24), height: max(16, r.height - 16))
+                return (field, CGPoint(x: field.minX, y: field.minY), 12.2, .regular, 0)
+            }
+            return nil
+        case .findInThread:
+            guard let r = scene.findBarRectPt, !r.isEmpty else { return nil }
+            // Matches SkyOverlayView (`"⌕  "` prefix drawn at `bx + 10`, `12.0pt`)
+            let prefixW = renderer.atlas.measureWidth(text: "⌕  ", role: .regular, sizePt: 12.0)
+            let field = CGRect(x: r.minX + 10 + prefixW, y: r.minY + 7, width: max(40, r.width - 54 - prefixW), height: max(16, r.height - 14))
+            return (field, CGPoint(x: field.minX, y: field.minY), 12.0, .regular, 0)
+        case .newSessionFolderSearch:
+            let r = scene.hitRegions.first(where: {
+                if case .modalSheetAction(.toggleNewSessionFolderBrowser) = $0.action { return true }
+                return false
+            })?.rectPt ?? scene.modalPromptRectPt ?? .zero
+            guard !r.isEmpty else { return nil }
+            let field = CGRect(x: r.minX + 11, y: r.minY + 7, width: max(40, r.width - 22), height: max(16, r.height - 14))
+            return (field, CGPoint(x: field.minX, y: field.minY), 12.2, .regular, 0)
+        case .pairHostURL:
+            guard let r = scene.modalPromptRectPt, !r.isEmpty else { return nil }
+            // Matches ModalSheetsView (`role: .mono`, `sizePt: 11.8`, right-aligned horizontal scroll when overflowing)
+            let availW = max(40, r.width - 24)
+            let fullW = renderer.atlas.measureWidth(text: state.pairHostSheet.hostURLText, role: .mono, sizePt: 11.8)
+            let scrollOff = max(0, fullW - (availW - 4))
+            let field = CGRect(x: r.minX + 12, y: r.minY + 9, width: availW, height: max(16, min(20, r.height - 18)))
+            return (field, CGPoint(x: field.minX, y: field.minY), 11.8, .mono, scrollOff)
+        case .newSessionPrompt, .pairHostCode, .documentReviewNote, .composer:
+            return nil
+        }
+    }
 
     func insertText(_ string: Any, replacementRange: NSRange) {
         let plain: String
@@ -6516,14 +6801,54 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         } else {
             return
         }
-        guard !plain.isEmpty else { return }
-        if !state.composerFocused {
-            controller.setFocus(.composer)
-        }
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
         let rr: NSRange? = (replacementRange.location == NSNotFound) ? nil : replacementRange
-        state.composerEditor.insertText(plain, replacementRangeUTF16: rr)
-        resetCaretBlinkTimer()
-        state.markDirty()
+
+        switch target {
+        case .documentReviewNote:
+            guard !plain.isEmpty || state.documentReviewNoteEditor.hasMarkedText || (rr.map { $0.length > 0 } ?? false) else { return }
+            state.documentReviewNoteEditor.insertText(plain, replacementRangeUTF16: rr)
+            state.markDirty()
+        case .composer:
+            guard !plain.isEmpty || state.composerEditor.hasMarkedText || (rr.map { $0.length > 0 } ?? false) else { return }
+            if !state.composerFocused {
+                controller.setFocus(.composer)
+            }
+            state.composerEditor.insertText(plain, replacementRangeUTF16: rr)
+            resetCaretBlinkTimer()
+            state.markDirty()
+        case .pairHostCode:
+            // Secure credential field: accept committed input atomically via PairHostSheetState only.
+            guard !plain.isEmpty, !state.pairHostSheet.isSubmitting else { return }
+            state.pairHostSheet.handleInput(plain)
+            state.markDirty()
+        case .pairHostURL:
+            guard !state.pairHostSheet.isSubmitting else { return }
+            let trimmed = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains("pair-code=") || trimmed.contains("#pair=") {
+                var host = state.pairHostSheet.hostURLText
+                if secondaryIME.hasMarkedText(in: host) {
+                    secondaryIME.insertText("", replacementRangeUTF16: nil, in: &host)
+                    applySecondaryText(host, for: .pairHostURL)
+                }
+                state.pairHostSheet.handleInput(plain)
+                state.markDirty()
+                return
+            }
+            var host = state.pairHostSheet.hostURLText
+            guard !plain.isEmpty || secondaryIME.hasMarkedText(in: host) || (rr.map { $0.length > 0 } ?? false) else { return }
+            secondaryIME.insertText(plain, replacementRangeUTF16: rr, in: &host)
+            applySecondaryText(host, for: .pairHostURL)
+            state.markDirty()
+        default:
+            var text = activeSecondaryText(for: target)
+            guard !plain.isEmpty || secondaryIME.hasMarkedText(in: text) || (rr.map { $0.length > 0 } ?? false) else { return }
+            let maxLen: Int? = (target == .appWindowFilter) ? 80 : nil
+            secondaryIME.insertText(plain, replacementRangeUTF16: rr, in: &text, maxLength: maxLen)
+            applySecondaryText(text, for: target)
+            state.markDirty()
+        }
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
@@ -6535,42 +6860,134 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         } else {
             plain = ""
         }
-        if !state.composerFocused {
-            controller.setFocus(.composer)
-        }
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
         let rr: NSRange? = (replacementRange.location == NSNotFound) ? nil : replacementRange
-        state.composerEditor.setMarkedText(plain, selectedRangeUTF16: selectedRange, replacementRangeUTF16: rr)
-        resetCaretBlinkTimer()
-        state.markDirty()
+
+        switch target {
+        case .documentReviewNote:
+            state.documentReviewNoteEditor.setMarkedText(plain, selectedRangeUTF16: selectedRange, replacementRangeUTF16: rr)
+            state.markDirty()
+        case .composer:
+            if !state.composerFocused {
+                controller.setFocus(.composer)
+            }
+            state.composerEditor.setMarkedText(plain, selectedRangeUTF16: selectedRange, replacementRangeUTF16: rr)
+            resetCaretBlinkTimer()
+            state.markDirty()
+        case .pairHostCode:
+            // Never write unvalidated marked text into secure pairing credentials.
+            break
+        case .pairHostURL:
+            guard !state.pairHostSheet.isSubmitting else { return }
+            var host = state.pairHostSheet.hostURLText
+            secondaryIME.setMarkedText(plain, selectedRangeUTF16: selectedRange, replacementRangeUTF16: rr, in: &host)
+            applySecondaryText(host, for: .pairHostURL)
+            state.markDirty()
+        default:
+            var text = activeSecondaryText(for: target)
+            let maxLen: Int? = (target == .appWindowFilter) ? 80 : nil
+            secondaryIME.setMarkedText(plain, selectedRangeUTF16: selectedRange, replacementRangeUTF16: rr, in: &text, maxLength: maxLen)
+            applySecondaryText(text, for: target)
+            state.markDirty()
+        }
     }
 
     func unmarkText() {
-        state.composerEditor.unmarkText()
-        resetCaretBlinkTimer()
-        state.markDirty()
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
+        switch target {
+        case .documentReviewNote:
+            state.documentReviewNoteEditor.unmarkText()
+            state.markDirty()
+        case .composer:
+            state.composerEditor.unmarkText()
+            resetCaretBlinkTimer()
+            state.markDirty()
+        case .pairHostCode:
+            break
+        default:
+            secondaryIME.unmarkText()
+            state.markDirty()
+        }
     }
 
     func selectedRange() -> NSRange {
-        state.composerEditor.selectedNSRange
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
+        switch target {
+        case .documentReviewNote:
+            return state.documentReviewNoteEditor.selectedNSRange
+        case .composer:
+            return state.composerEditor.selectedNSRange
+        case .pairHostCode:
+            return NSRange(location: 0, length: 0)
+        default:
+            return secondaryIME.selectedNSRange(in: activeSecondaryText(for: target))
+        }
     }
 
     func markedRange() -> NSRange {
-        state.composerEditor.markedNSRange
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
+        switch target {
+        case .documentReviewNote:
+            return state.documentReviewNoteEditor.markedNSRange
+        case .composer:
+            return state.composerEditor.markedNSRange
+        case .pairHostCode:
+            return NSRange(location: NSNotFound, length: 0)
+        default:
+            return secondaryIME.markedNSRange(in: activeSecondaryText(for: target))
+        }
     }
 
     func hasMarkedText() -> Bool {
-        state.composerEditor.hasMarkedText
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
+        switch target {
+        case .documentReviewNote:
+            return state.documentReviewNoteEditor.hasMarkedText
+        case .composer:
+            return state.composerEditor.hasMarkedText
+        case .pairHostCode:
+            return false
+        default:
+            return secondaryIME.hasMarkedText(in: activeSecondaryText(for: target))
+        }
     }
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
         guard range.location != NSNotFound else { return nil }
-        let len = state.composerEditor.utf16Length
-        let lo = max(0, min(len, range.location))
-        let hi = max(lo, min(len, range.location + max(0, range.length)))
-        let clamped = NSRange(location: lo, length: hi - lo)
-        actualRange?.pointee = clamped
-        guard let sub = state.composerEditor.substring(forUTF16Range: clamped) else { return nil }
-        return NSAttributedString(string: sub)
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
+        switch target {
+        case .documentReviewNote:
+            guard let clampedRange = TextEditorState.clampedUTF16Range(range, utf16Length: state.documentReviewNoteEditor.utf16Length) else {
+                return nil
+            }
+            let clamped = NSRange(location: clampedRange.lowerBound, length: clampedRange.count)
+            actualRange?.pointee = clamped
+            guard let sub = state.documentReviewNoteEditor.substring(forUTF16Range: clamped) else { return nil }
+            return NSAttributedString(string: sub)
+        case .composer:
+            guard let clampedRange = TextEditorState.clampedUTF16Range(range, utf16Length: state.composerEditor.utf16Length) else {
+                return nil
+            }
+            let clamped = NSRange(location: clampedRange.lowerBound, length: clampedRange.count)
+            actualRange?.pointee = clamped
+            guard let sub = state.composerEditor.substring(forUTF16Range: clamped) else { return nil }
+            return NSAttributedString(string: sub)
+        case .pairHostCode:
+            // Secure credential field: never expose pairing tokens/keys to surrounding-text queries.
+            actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+            return nil
+        default:
+            let text = activeSecondaryText(for: target)
+            guard let res = secondaryIME.substring(forProposedRange: range, in: text) else { return nil }
+            actualRange?.pointee = res.clamped
+            return NSAttributedString(string: res.string)
+        }
     }
 
     func validAttributesForMarkedText() -> [NSAttributedString.Key] {
@@ -6578,38 +6995,222 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
-        actualRange?.pointee = range
-        guard let win = window, let scene = renderer.lastScene else { return .zero }
-        let caretRectPt: CGRect
-        if let layout = scene.composerLayout, range.location != NSNotFound {
-            caretRectPt = layout.caretRectPt(
-                forUTF16: range.location,
+        guard let win = window, let scene = renderer.lastScene else {
+            actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+            return .zero
+        }
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
+
+        switch target {
+        case .composer:
+            guard !scene.composerRectPt.isEmpty else {
+                actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+                return .zero
+            }
+            let layout = resolvedComposerLayout()
+            let res = layout.firstLineRectAndRangePt(
+                forUTF16Range: range,
+                in: scene.composerRectPt,
+                scrollY: state.composerEditor.scrollY,
+                totalUTF16Length: state.composerEditor.utf16Length,
+                atlas: renderer.atlas
+            )
+            actualRange?.pointee = res.actualRange
+            let inWindow = convert(res.rectPt, to: nil)
+            return win.convertToScreen(inWindow)
+
+        case .documentReviewNote:
+            let wellRect = scene.hitRegions.first(where: {
+                if case .focusDocumentReviewNote = $0.action { return true }
+                return false
+            })?.rectPt ?? scene.surfaceSlotRectPt ?? .zero
+            guard !wellRect.isEmpty else {
+                actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+                return .zero
+            }
+            // Matches NativeSurfaceView (`12.2pt`, `lineHeightPt: 17.5`, padding `x + 12`, `y + 10`)
+            let innerRect = CGRect(
+                x: wellRect.minX + 12,
+                y: wellRect.minY + 10,
+                width: max(32, wellRect.width - 24),
+                height: max(18, wellRect.height - 20)
+            )
+            let layout = TextEditorLayout.compute(
+                text: state.documentReviewNoteEditor.text,
+                atlas: renderer.atlas,
+                role: .regular,
+                fontSizePt: 12.2,
+                lineHeightPt: 17.5,
+                maxWidthPt: Float(innerRect.width)
+            )
+            let res = layout.firstLineRectAndRangePt(
+                forUTF16Range: range,
+                in: innerRect,
+                scrollY: state.documentReviewNoteEditor.scrollY,
+                totalUTF16Length: state.documentReviewNoteEditor.utf16Length,
+                atlas: renderer.atlas
+            )
+            actualRange?.pointee = res.actualRange
+            let inWindow = convert(res.rectPt, to: nil)
+            return win.convertToScreen(inWindow)
+
+        case .newSessionPrompt:
+            guard let r = scene.modalPromptRectPt, !r.isEmpty else {
+                actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+                return .zero
+            }
+            // Matches ModalSheetsView (`13.5pt`, `lineH: 18`, 3 visible wrapped lines scrolled to tail)
+            let innerRect = CGRect(
+                x: r.minX + 12,
+                y: r.minY + 10,
+                width: max(40, r.width - 24),
+                height: max(18, r.height - 20)
+            )
+            let layout = TextEditorLayout.compute(
+                text: state.newSessionSheet.promptText,
+                atlas: renderer.atlas,
+                role: .regular,
+                fontSizePt: 13.5,
+                lineHeightPt: 18.0,
+                maxWidthPt: Float(innerRect.width)
+            )
+            let tailScrollY = Float(max(0, layout.lines.count - 3)) * 18.0
+            let res = layout.firstLineRectAndRangePt(
+                forUTF16Range: range,
+                in: innerRect,
+                scrollY: tailScrollY,
+                totalUTF16Length: state.newSessionSheet.promptText.utf16.count,
+                atlas: renderer.atlas
+            )
+            actualRange?.pointee = res.actualRange
+            let inWindow = convert(res.rectPt, to: nil)
+            return win.convertToScreen(inWindow)
+
+        case .pairHostCode:
+            // Anchor geometrically to the active digit cell without ever passing plaintext credentials to CoreTextAtlas.
+            guard let r = scene.modalPromptRectPt, !r.isEmpty else {
+                actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+                return .zero
+            }
+            actualRange?.pointee = NSRange(location: 0, length: 0)
+            let cellIdx = min(PairHostSheetState.maxCodeLength - 1, state.pairHostSheet.codeDigits.count)
+            let cellW = r.width / CGFloat(PairHostSheetState.maxCodeLength)
+            let rectPt = CGRect(x: r.minX + CGFloat(cellIdx) * cellW + cellW * 0.5, y: r.minY + 8, width: 1.6, height: max(16, r.height - 16))
+            let inWindow = convert(rectPt, to: nil)
+            return win.convertToScreen(inWindow)
+
+        default:
+            guard let anchor = secondaryInputAnchorPt(for: target, scene: scene) else {
+                actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+                return .zero
+            }
+            let text = activeSecondaryText(for: target)
+            let utf16Len = text.utf16.count
+            let clamped = TextEditorState.clampedUTF16Range(range, utf16Length: utf16Len) ?? (utf16Len..<utf16Len)
+            actualRange?.pointee = NSRange(location: clamped.lowerBound, length: clamped.count)
+
+            let rawX0 = renderer.atlas.xOffset(in: text, atUTF16Index: clamped.lowerBound, role: anchor.role, sizePt: anchor.fontSizePt)
+            let rawX1 = renderer.atlas.xOffset(in: text, atUTF16Index: clamped.upperBound, role: anchor.role, sizePt: anchor.fontSizePt)
+            let x0 = max(0, min(anchor.fieldRectPt.width - 2, rawX0 - anchor.horizontalScrollOffsetPt))
+            let x1 = max(x0, min(anchor.fieldRectPt.width, rawX1 - anchor.horizontalScrollOffsetPt))
+            let segW = max(1.6, x1 - x0)
+            let rectPt = CGRect(
+                x: anchor.textOriginPt.x + x0,
+                y: anchor.textOriginPt.y,
+                width: segW,
+                height: anchor.fieldRectPt.height
+            )
+            let inWindow = convert(rectPt, to: nil)
+            return win.convertToScreen(inWindow)
+        }
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        guard let win = window, let scene = renderer.lastScene else { return NSNotFound }
+        let inWindow = win.convertPoint(fromScreen: point)
+        let inView = convert(inWindow, from: nil)
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
+
+        switch target {
+        case .composer:
+            guard !scene.composerRectPt.isEmpty, scene.composerRectPt.insetBy(dx: -4, dy: -4).contains(inView) else {
+                return NSNotFound
+            }
+            let layout = resolvedComposerLayout()
+            return layout.utf16Offset(
+                at: inView,
                 in: scene.composerRectPt,
                 scrollY: state.composerEditor.scrollY,
                 atlas: renderer.atlas
             )
-        } else {
-            caretRectPt = scene.composerCaretRectPt
+        case .documentReviewNote:
+            let wellRect = scene.hitRegions.first(where: {
+                if case .focusDocumentReviewNote = $0.action { return true }
+                return false
+            })?.rectPt ?? .zero
+            guard !wellRect.isEmpty, wellRect.contains(inView) else { return NSNotFound }
+            let innerRect = CGRect(
+                x: wellRect.minX + 12,
+                y: wellRect.minY + 10,
+                width: max(32, wellRect.width - 24),
+                height: max(18, wellRect.height - 20)
+            )
+            let layout = TextEditorLayout.compute(
+                text: state.documentReviewNoteEditor.text,
+                atlas: renderer.atlas,
+                role: .regular,
+                fontSizePt: 12.2,
+                lineHeightPt: 17.5,
+                maxWidthPt: Float(innerRect.width)
+            )
+            return layout.utf16Offset(
+                at: inView,
+                in: innerRect,
+                scrollY: state.documentReviewNoteEditor.scrollY,
+                atlas: renderer.atlas
+            )
+        case .newSessionPrompt:
+            guard let r = scene.modalPromptRectPt, !r.isEmpty, r.contains(inView) else { return NSNotFound }
+            let innerRect = CGRect(
+                x: r.minX + 12,
+                y: r.minY + 10,
+                width: max(40, r.width - 24),
+                height: max(18, r.height - 20)
+            )
+            let layout = TextEditorLayout.compute(
+                text: state.newSessionSheet.promptText,
+                atlas: renderer.atlas,
+                role: .regular,
+                fontSizePt: 13.5,
+                lineHeightPt: 18.0,
+                maxWidthPt: Float(innerRect.width)
+            )
+            let tailScrollY = Float(max(0, layout.lines.count - 3)) * 18.0
+            return layout.utf16Offset(
+                at: inView,
+                in: innerRect,
+                scrollY: tailScrollY,
+                atlas: renderer.atlas
+            )
+        case .pairHostCode:
+            return NSNotFound
+        default:
+            guard let anchor = secondaryInputAnchorPt(for: target, scene: scene),
+                  anchor.fieldRectPt.insetBy(dx: -8, dy: -6).contains(inView) else {
+                return NSNotFound
+            }
+            let text = activeSecondaryText(for: target)
+            let localX = (inView.x - anchor.textOriginPt.x) + anchor.horizontalScrollOffsetPt
+            return renderer.atlas.characterIndex(in: text, atXPt: localX, role: anchor.role, sizePt: anchor.fontSizePt)
         }
-        let inWindow = convert(caretRectPt, to: nil)
-        return win.convertToScreen(inWindow)
-    }
-
-    func characterIndex(for point: NSPoint) -> Int {
-        guard let win = window, let scene = renderer.lastScene, let layout = scene.composerLayout else { return NSNotFound }
-        let inWindow = win.convertPoint(fromScreen: point)
-        let inView = convert(inWindow, from: nil)
-        return layout.utf16Offset(
-            at: inView,
-            in: scene.composerRectPt,
-            scrollY: state.composerEditor.scrollY,
-            atlas: renderer.atlas
-        )
     }
 
     override func doCommand(by selector: Selector) {
-        let layout = renderer.lastScene?.composerLayout
-        let atlas = renderer.atlas
+        let target = activeIMETarget()
+        syncSecondaryIMETarget(target)
+
         let cmd: TextEditorCommand?
         switch selector {
         case #selector(NSResponder.moveLeft(_:)): cmd = .moveLeft
@@ -6645,15 +7246,53 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         case #selector(NSResponder.selectAll(_:)): cmd = .selectAll
         case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)): cmd = .insertNewline
         case #selector(NSResponder.cancelOperation(_:)):
-            handleEscapeAction()
+            if case .composer = target {
+                handleEscapeAction()
+            } else {
+                secondaryIME.unmarkText()
+                state.markDirty()
+            }
             return
         default:
             cmd = nil
         }
-        if let cmd {
-            state.composerEditor.apply(cmd, layout: layout, atlas: atlas)
-            resetCaretBlinkTimer()
-            state.markDirty()
+
+        switch target {
+        case .composer:
+            if let cmd {
+                let layout = renderer.lastScene?.composerLayout
+                state.composerEditor.apply(cmd, layout: layout, atlas: renderer.atlas)
+                resetCaretBlinkTimer()
+                state.markDirty()
+            }
+        case .documentReviewNote:
+            if let cmd {
+                state.documentReviewNoteEditor.apply(cmd)
+                state.markDirty()
+            }
+        case .pairHostCode:
+            if cmd == .deleteBackward {
+                secondaryIME.clear()
+                state.pairHostSheet.handleBackspace()
+                state.markDirty()
+            }
+        default:
+            if cmd == .deleteBackward || cmd == .deleteWordBackward || cmd == .deleteToBeginningOfLine {
+                secondaryIME.clear()
+                var text = activeSecondaryText(for: target)
+                if !text.isEmpty {
+                    if cmd == .deleteToBeginningOfLine {
+                        text = ""
+                    } else if cmd == .deleteWordBackward {
+                        while text.last?.isWhitespace == true { text.removeLast() }
+                        while let last = text.last, !last.isWhitespace { text.removeLast() }
+                    } else {
+                        text.removeLast()
+                    }
+                    applySecondaryText(text, for: target)
+                    state.markDirty()
+                }
+            }
         }
     }
 
@@ -6696,6 +7335,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     // MARK: - Thin Lazy `NSAccessibility` Bridge (VoiceOver, Raycast, TextExpander, Homerow, Dictation)
 
     override func resignFirstResponder() -> Bool {
+        if secondaryIME.hasMarkedText {
+            secondaryIME.clear()
+            inputContext?.discardMarkedText()
+        }
         if textSelectionDragging {
             renderer.selection.endSelection()
             textSelectionDragging = false

@@ -257,6 +257,23 @@ public enum SkyOverlayView {
         public let desiredHeightPt: CGFloat
         public let clampedScrollY: Float
         public let layout: TextEditorLayout?
+        public let findBarRectPt: CGRect?
+
+        public init(
+            inputRectPt: CGRect,
+            caretRectPt: CGRect,
+            desiredHeightPt: CGFloat,
+            clampedScrollY: Float,
+            layout: TextEditorLayout?,
+            findBarRectPt: CGRect? = nil
+        ) {
+            self.inputRectPt = inputRectPt
+            self.caretRectPt = caretRectPt
+            self.desiredHeightPt = desiredHeightPt
+            self.clampedScrollY = clampedScrollY
+            self.layout = layout
+            self.findBarRectPt = findBarRectPt
+        }
     }
 
     @discardableResult
@@ -790,6 +807,7 @@ public enum SkyOverlayView {
         }
 
         // 5E. Sleek Sky Glass `⌘F` Search Bar at top-right of Chat column
+        var computedFindBarRectPt: CGRect? = nil
         if selection.searchOpen && splitChatAlpha > 0.3 {
             let chatX = Float(chatRect.minX)
             let chatW = Float(chatRect.width)
@@ -797,6 +815,7 @@ public enum SkyOverlayView {
             let barH: Float = 30
             let bx = chatX + chatW - barW - 18
             let by: Float = 52 + topInset
+            computedFindBarRectPt = CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(barW), height: CGFloat(barH))
             ctx.addShadowRect(x: bx, y: by + 6, w: barW, h: barH, radius: 14, spread: 18, opacity: mixFloat(0.26, 0.14, light) * splitChatAlpha)
             ctx.addSkyGlassRect(
                 x: bx, y: by, w: barW, h: barH, radius: 14,
@@ -1686,7 +1705,8 @@ public enum SkyOverlayView {
             caretRectPt: computedCaretRectPt,
             desiredHeightPt: computedDesiredHeightPt,
             clampedScrollY: computedClampedScrollY,
-            layout: computedComposerLayout
+            layout: computedComposerLayout,
+            findBarRectPt: computedFindBarRectPt
         )
     }
 

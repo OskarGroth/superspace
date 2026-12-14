@@ -53,7 +53,7 @@ public final class MetalRenderer {
     private let initialMaxTextVertices = 98304 // 16384 * 6 (exact multiple of 6)
     private let hardMaxTextVertices = 524280   // 87380 * 6 (exact multiple of 6 for per-glyph quads)
 
-    // Offscreen render targets (Full-res scissored sceneTex for optical Liquid Glass + Contours + Dual-Kawase Pyramid)
+    // Offscreen render targets (Exact-size full-res scissored sceneTex for optical Liquid Glass + Contours + Dual-Kawase Pyramid)
     private let fallbackGlassTex: MTLTexture
     private var sceneTex: MTLTexture?
     private var contoursHalfTex: MTLTexture?
@@ -65,15 +65,20 @@ public final class MetalRenderer {
     private var blur32nd: MTLTexture?
     private var captureTex: MTLTexture?
     private var cachedTexSize: (Int, Int) = (0, 0)
-    private var lastTargetReallocTime: CFAbsoluteTime = 0
-    private var pendingExactTargetSize: (Int, Int)? = nil
 
-    public var hasPendingTargetResize: Bool {
-        pendingExactTargetSize != nil
+    /// Current pixel dimensions of the active offscreen render targets (`(0, 0)` before first frame).
+    public var currentTargetSizePx: (width: Int, height: Int) {
+        (cachedTexSize.0, cachedTexSize.1)
     }
 
-    public var needsTargetSettleRealloc: Bool {
-        pendingExactTargetSize != nil && (CFAbsoluteTimeGetCurrent() - lastTargetReallocTime) >= 0.10
+    /// Exact pixel dimensions of the current full-resolution Liquid Glass `sceneTex`, if allocated.
+    public var sceneTextureSizePx: (width: Int, height: Int)? {
+        sceneTex.map { ($0.width, $0.height) }
+    }
+
+    /// Exact pixel dimensions of the current quarter-resolution Kawase `blurQuarter` texture, if allocated.
+    public var blurQuarterTextureSizePx: (width: Int, height: Int)? {
+        blurQuarter.map { ($0.width, $0.height) }
     }
 
     private struct BlurUniformsGPU {
@@ -189,7 +194,8 @@ public final class MetalRenderer {
         }
     }
 
-    private func ensureTargets(width: Int, height: Int, needCapture: Bool) {
+    @discardableResult
+    private func ensureTargets(width: Int, height: Int, needCapture: Bool) -> Bool {
         let w = max(width, 4)
         let h = max(height, 4)
         let hasCoreTargets = sceneTex != nil &&
@@ -200,26 +206,7 @@ public final class MetalRenderer {
             blurSixteenth != nil &&
             blur32nd != nil
 
-        if cachedTexSize.0 == w && cachedTexSize.1 == h && hasCoreTargets && (!needCapture || captureTex != nil) {
-            pendingExactTargetSize = nil
-            return
-        }
-
-        let now = CFAbsoluteTimeGetCurrent()
-        if hasCoreTargets && !needCapture {
-            let largeDelta = abs(w - cachedTexSize.0) > max(128, cachedTexSize.0 / 4) ||
-                abs(h - cachedTexSize.1) > max(128, cachedTexSize.1 / 4)
-            if !largeDelta && (now - lastTargetReallocTime) < 0.10 {
-                pendingExactTargetSize = (w, h)
-                return
-            }
-        }
-
-        cachedTexSize = (w, h)
-        lastTargetReallocTime = now
-        pendingExactTargetSize = nil
-
-        func makeTex(_ tw: Int, _ th: Int, shared: Bool = false) -> MTLTexture {
+        func makeTex(_ tw: Int, _ th: Int, shared: Bool = false) -> MTLTexture? {
             let d = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm,
                 width: max(tw, 2),
@@ -228,19 +215,49 @@ public final class MetalRenderer {
             )
             d.usage = [.renderTarget, .shaderRead]
             d.storageMode = shared ? .shared : .private
-            return device.makeTexture(descriptor: d)!
+            return device.makeTexture(descriptor: d)
         }
 
-        sceneTex = makeTex(w, h)
-        contoursHalfTex = makeTex(w / 4, h / 4)
+        if cachedTexSize.0 == w && cachedTexSize.1 == h && hasCoreTargets {
+            if needCapture && (captureTex == nil || captureTex!.width != w || captureTex!.height != h) {
+                guard let nextCap = makeTex(w, h, shared: true) else { return false }
+                captureTex = nextCap
+            }
+            return true
+        }
+
+        // Always allocate a complete exact-size `(w, h)` target set atomically so offscreen
+        // scene/blur/backdrop textures NEVER stretch or lag behind `drawable.texture` during
+        // rapid live window resizing, and never crash if Metal allocation fails under pressure.
+        guard let nextScene = makeTex(w, h),
+              let nextContoursHalf = makeTex(w / 4, h / 4),
+              let nextContoursBlur = makeTex(w / 4, h / 4),
+              let nextBlurQuarter = makeTex(w / 4, h / 4),
+              let nextBlurEighth = makeTex(w / 8, h / 8),
+              let nextBlurSixteenth = makeTex(w / 16, h / 16),
+              let nextBlur32nd = makeTex(max(1, w / 32), max(1, h / 32)) else {
+            return false
+        }
+        let nextCapture: MTLTexture?
+        if needCapture {
+            guard let cap = makeTex(w, h, shared: true) else { return false }
+            nextCapture = cap
+        } else {
+            nextCapture = nil
+        }
+
+        cachedTexSize = (w, h)
+        sceneTex = nextScene
+        contoursHalfTex = nextContoursHalf
         contoursSharpTex = nil
-        contoursBlurTex = makeTex(w / 4, h / 4)
-        blurQuarter = makeTex(w / 4, h / 4)
-        blurEighth = makeTex(w / 8, h / 8)
-        blurSixteenth = makeTex(w / 16, h / 16)
-        blur32nd = makeTex(max(1, w / 32), max(1, h / 32))
-        captureTex = needCapture ? makeTex(w, h, shared: true) : nil
+        contoursBlurTex = nextContoursBlur
+        blurQuarter = nextBlurQuarter
+        blurEighth = nextBlurEighth
+        blurSixteenth = nextBlurSixteenth
+        blur32nd = nextBlur32nd
+        captureTex = nextCapture
         lastContoursSize = (0, 0)
+        return true
     }
 
     // MARK: - Phase 1: Pure CPU Scene Preparation (`Store -> SceneBuilder -> RenderScene`)
@@ -317,13 +334,18 @@ public final class MetalRenderer {
 
     /// Encodes the prepared `RenderScene` into `drawable`.
     /// Strictly read-only: ZERO writes back to `state`, ZERO resize callbacks fired mid-encode.
+    /// When `presentsWithTransaction` is `true` (matching `CAMetalLayer.presentsWithTransaction`),
+    /// commits and waits until scheduled before calling `drawable.present()` synchronously inside
+    /// the active `CATransaction` so WindowServer composites the exact new frame atomically with
+    /// the resized window geometry.
     @discardableResult
     public func encode(
         scene: RenderScene,
         state: WorkspaceState,
         drawable: CAMetalDrawable,
         captureToPNGPath: String? = nil,
-        appWindowProvider: AppWindowTextureProvider? = nil
+        appWindowProvider: AppWindowTextureProvider? = nil,
+        presentsWithTransaction: Bool = false
     ) -> Bool {
         let pxW = max(4, drawable.texture.width)
         let pxH = max(4, drawable.texture.height)
@@ -333,9 +355,8 @@ public final class MetalRenderer {
             return false
         }
 
-        ensureTargets(width: pxW, height: pxH, needCapture: wantCapture)
-
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
+        guard ensureTargets(width: pxW, height: pxH, needCapture: wantCapture),
+              let cmdBuf = commandQueue.makeCommandBuffer(),
               let blurQuarter = blurQuarter else {
             inflightSemaphore.signal()
             return false
@@ -369,8 +390,6 @@ public final class MetalRenderer {
             }
         }
 
-        cmdBuf.present(drawable)
-
         let sem = inflightSemaphore
         let gpuCb = self.onGpuCompleted
         cmdBuf.addCompletedHandler { cb in
@@ -383,7 +402,14 @@ public final class MetalRenderer {
             sem.signal()
         }
 
-        cmdBuf.commit()
+        if presentsWithTransaction {
+            cmdBuf.commit()
+            cmdBuf.waitUntilScheduled()
+            drawable.present()
+        } else {
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
+        }
 
         if let outPath = captureToPNGPath, let cap = captureTex {
             cmdBuf.waitUntilCompleted()
@@ -411,9 +437,8 @@ public final class MetalRenderer {
             return nil
         }
 
-        ensureTargets(width: pxW, height: pxH, needCapture: true)
-
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
+        guard ensureTargets(width: pxW, height: pxH, needCapture: true),
+              let cmdBuf = commandQueue.makeCommandBuffer(),
               let blurQuarter = blurQuarter,
               let dstTex = captureTex else {
             inflightSemaphore.signal()
@@ -501,7 +526,8 @@ public final class MetalRenderer {
             state: state,
             drawable: drawable,
             captureToPNGPath: captureToPNGPath,
-            appWindowProvider: appWindowProvider
+            appWindowProvider: appWindowProvider,
+            presentsWithTransaction: layer.presentsWithTransaction
         )
     }
 

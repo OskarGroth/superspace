@@ -1886,6 +1886,7 @@ public struct RenderScene {
     public let capsuleRectPt: CGRect
     public let approvalCardRectPt: CGRect?
     public let modalPromptRectPt: CGRect?
+    public let findBarRectPt: CGRect?
     public let commandPaletteRectPt: CGRect
     public let settingsSheetRectPt: CGRect
     public let orbQuickMenuRectPt: CGRect?
@@ -1950,6 +1951,7 @@ public struct RenderScene {
         capsuleRectPt: CGRect,
         approvalCardRectPt: CGRect? = nil,
         modalPromptRectPt: CGRect?,
+        findBarRectPt: CGRect? = nil,
         commandPaletteRectPt: CGRect = .zero,
         settingsSheetRectPt: CGRect = .zero,
         orbQuickMenuRectPt: CGRect? = nil,
@@ -2013,6 +2015,7 @@ public struct RenderScene {
         self.capsuleRectPt = capsuleRectPt
         self.approvalCardRectPt = approvalCardRectPt
         self.modalPromptRectPt = modalPromptRectPt
+        self.findBarRectPt = findBarRectPt
         self.commandPaletteRectPt = commandPaletteRectPt
         self.settingsSheetRectPt = settingsSheetRectPt
         self.orbQuickMenuRectPt = orbQuickMenuRectPt
@@ -3156,7 +3159,12 @@ public final class WorkspaceState: @unchecked Sendable {
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll
         }
-        composerHeightPt = scene.composerDesiredHeightPt
+        if abs(composerHeightPt - scene.composerDesiredHeightPt) > 0.5 {
+            composerHeightPt = scene.composerDesiredHeightPt
+            markDirty()
+        } else {
+            composerHeightPt = scene.composerDesiredHeightPt
+        }
         composerEditor.scrollY = scene.composerClampedScrollY
     }
 

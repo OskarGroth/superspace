@@ -11997,4 +11997,277 @@ final class SuperspaceCoreTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Live-Resize Zero-Wobble Exact Backing Targets, IME & AX Line Navigation Regressions
+
+    func testMetalRendererRapidResizeMatchesExactBackingTargetSizeEveryFrame() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.presentationMode = .window
+        state.spaceSummonSpring.snap(to: 1.0)
+        state.companionSlots = [.surface]
+        state.snapSpaceSlotTransitions()
+
+        // Simulate rapid back-to-back live window resize steps through BOTH the real `!needCapture`
+        // `CAMetalLayer` presentation path (with `presentsWithTransaction = true`, matching live resize)
+        // AND the offscreen capture path. Small 3–15pt increments specifically exercise the path that
+        // previously triggered the 100ms stale-target stretch throttle.
+        let metalLayer = CAMetalLayer()
+        metalLayer.device = device
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.framebufferOnly = true
+        metalLayer.presentsWithTransaction = true
+
+        let resizeSequence: [(CGSize, CGFloat)] = [
+            (CGSize(width: 900, height: 600), 2.0),
+            (CGSize(width: 903, height: 602), 2.0),
+            (CGSize(width: 911, height: 607), 2.0),
+            (CGSize(width: 925, height: 615), 2.0),
+            (CGSize(width: 940, height: 620), 2.0),
+            (CGSize(width: 918, height: 612), 2.0),
+            (CGSize(width: 890, height: 590), 2.0),
+            (CGSize(width: 1120, height: 740), 2.0),
+            (CGSize(width: 1126, height: 744), 1.0),
+            (CGSize(width: 1280, height: 820), 2.0)
+        ]
+
+        for (sizePt, scale) in resizeSequence {
+            let expectedW = max(4, Int((sizePt.width * scale).rounded()))
+            let expectedH = max(4, Int((sizePt.height * scale).rounded()))
+
+            // 1. Live non-capture `CAMetalLayer` path (`captureToPNGPath: nil`, `presentsWithTransaction: true`)
+            metalLayer.contentsScale = scale
+            metalLayer.bounds = CGRect(origin: .zero, size: sizePt)
+            let presented = renderer.renderFrame(
+                to: metalLayer,
+                state: state,
+                sizePt: sizePt,
+                backingScale: scale
+            )
+            XCTAssertTrue(presented)
+            XCTAssertEqual(Int(metalLayer.drawableSize.width), expectedW)
+            XCTAssertEqual(Int(metalLayer.drawableSize.height), expectedH)
+            XCTAssertEqual(renderer.currentTargetSizePx.width, expectedW)
+            XCTAssertEqual(renderer.currentTargetSizePx.height, expectedH)
+            XCTAssertEqual(renderer.sceneTextureSizePx?.width, expectedW)
+            XCTAssertEqual(renderer.sceneTextureSizePx?.height, expectedH)
+            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.width, max(2, expectedW / 4))
+            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.height, max(2, expectedH / 4))
+
+            // 2. Offscreen capture path at the exact same pixel dimensions
+            let outTex = renderer.renderToTexture(
+                state: state,
+                sizePt: sizePt,
+                backingScale: scale
+            )
+            XCTAssertEqual(outTex?.width, expectedW)
+            XCTAssertEqual(outTex?.height, expectedH)
+        }
+    }
+
+    func testTextEditorLayoutFirstLineIMERectAndAccessibilityLineNavigation() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let text = "Hello world\nSecond line 日本語\nThird"
+        let viewport = CGRect(x: 40, y: 100, width: 260, height: 60)
+        let layout = TextEditorLayout.compute(
+            text: text,
+            atlas: atlas,
+            role: .regular,
+            fontSizePt: 13.5,
+            lineHeightPt: 18.5,
+            maxWidthPt: Float(viewport.width)
+        )
+        XCTAssertEqual(layout.sourceText, text)
+        XCTAssertEqual(layout.lines.count, 3)
+
+        // Accessibility line ranges partition UTF-16 length cleanly including trailing newlines
+        let r0 = layout.utf16Range(forLine: 0)
+        let r1 = layout.utf16Range(forLine: 1)
+        let r2 = layout.utf16Range(forLine: 2)
+        XCTAssertEqual(r0, NSRange(location: 0, length: 12)) // "Hello world\n"
+        XCTAssertEqual(r1.location, 12)
+        XCTAssertEqual(r1.location + r1.length, r2.location)
+        XCTAssertEqual(r2.location + r2.length, text.utf16.count)
+        XCTAssertEqual(layout.utf16Range(forLine: -1).location, NSNotFound)
+        XCTAssertEqual(layout.utf16Range(forLine: 3).location, NSNotFound)
+
+        // Accessibility line index lookup across line interiors, newline boundaries, end, and OOB
+        for lineIdx in 0..<layout.lines.count {
+            let lr = layout.utf16Range(forLine: lineIdx)
+            XCTAssertEqual(layout.accessibilityLineIndex(forUTF16: lr.location, totalUTF16Length: text.utf16.count), lineIdx)
+        }
+        XCTAssertEqual(layout.accessibilityLineIndex(forUTF16: 11, totalUTF16Length: text.utf16.count), 0)
+        XCTAssertEqual(layout.accessibilityLineIndex(forUTF16: text.utf16.count, totalUTF16Length: text.utf16.count), 2)
+        XCTAssertEqual(layout.accessibilityLineIndex(forUTF16: -1, totalUTF16Length: text.utf16.count), NSNotFound)
+        XCTAssertEqual(layout.accessibilityLineIndex(forUTF16: text.utf16.count + 1, totalUTF16Length: text.utf16.count), NSNotFound)
+
+        // Soft-wrap boundary round-trip: every visual line's start offset MUST map to its own line index!
+        let softWrappedText = "abcdefghij klmnopqrst uvwxyz0123456789"
+        let narrowLayout = TextEditorLayout.compute(
+            text: softWrappedText,
+            atlas: atlas,
+            role: .mono,
+            fontSizePt: 13.5,
+            lineHeightPt: 18.5,
+            maxWidthPt: 72
+        )
+        XCTAssertGreaterThan(narrowLayout.lines.count, 2)
+        for lineIdx in 0..<narrowLayout.lines.count {
+            let lr = narrowLayout.utf16Range(forLine: lineIdx)
+            XCTAssertEqual(
+                narrowLayout.accessibilityLineIndex(forUTF16: lr.location, totalUTF16Length: softWrappedText.utf16.count),
+                lineIdx,
+                "Soft-wrapped line \(lineIdx) start offset \(lr.location) must map to line \(lineIdx)"
+            )
+        }
+
+        // Equal-length replacements must be distinguishable via `sourceText`
+        let layoutThin = TextEditorLayout.compute(text: "iiii", atlas: atlas, role: .regular, fontSizePt: 13.5, lineHeightPt: 18.5, maxWidthPt: 200)
+        let layoutWide = TextEditorLayout.compute(text: "WWWW", atlas: atlas, role: .regular, fontSizePt: 13.5, lineHeightPt: 18.5, maxWidthPt: 200)
+        XCTAssertNotEqual(layoutThin.sourceText, layoutWide.sourceText)
+
+        // IME firstRect spanning lines 0..1 must clamp actualRange strictly to line 0 and measure > caret width
+        let spanningRange = NSRange(location: 6, length: 12) // "world\nSecond"
+        let firstLineRes = layout.firstLineRectAndRangePt(
+            forUTF16Range: spanningRange,
+            in: viewport,
+            scrollY: 0,
+            totalUTF16Length: text.utf16.count,
+            atlas: atlas
+        )
+        XCTAssertEqual(firstLineRes.actualRange, NSRange(location: 6, length: 6)) // "world\n"
+        XCTAssertGreaterThan(firstLineRes.rectPt.width, 15.0)
+        XCTAssertGreaterThan(firstLineRes.rectPt.minX, viewport.minX)
+
+        // Overflow-safe NSRange clamping (nonzero location + Int.max length must never trap!)
+        let overflowRes = layout.firstLineRectAndRangePt(
+            forUTF16Range: NSRange(location: 6, length: Int.max),
+            in: viewport,
+            scrollY: 0,
+            totalUTF16Length: text.utf16.count,
+            atlas: atlas
+        )
+        XCTAssertEqual(overflowRes.actualRange, NSRange(location: 6, length: 6))
+        XCTAssertEqual(TextEditorState.clampedUTF16Range(NSRange(location: 5, length: Int.max), utf16Length: 10), 5..<10)
+        XCTAssertNil(TextEditorState.clampedUTF16Range(NSRange(location: NSNotFound, length: 4), utf16Length: 10))
+
+        // Zero-length caret query on line 1 returns caret rect on line 1
+        let caretRes = layout.firstLineRectAndRangePt(
+            forUTF16Range: NSRange(location: r1.location, length: 0),
+            in: viewport,
+            scrollY: 0,
+            totalUTF16Length: text.utf16.count,
+            atlas: atlas
+        )
+        XCTAssertEqual(caretRes.actualRange, NSRange(location: r1.location, length: 0))
+        XCTAssertEqual(caretRes.rectPt.minX, viewport.minX, accuracy: 0.5)
+        XCTAssertGreaterThan(caretRes.rectPt.minY, viewport.minY + 15.0)
+    }
+
+    func testSingleLineIMEStateCompositionCommitCancelAndGraphemeSafety() {
+        var ime = SingleLineIMEState()
+        var query = "find "
+
+        XCTAssertFalse(ime.hasMarkedText(in: query))
+        XCTAssertEqual(ime.markedNSRange(in: query).location, NSNotFound)
+        XCTAssertEqual(ime.selectedNSRange(in: query), NSRange(location: 5, length: 0))
+
+        // Dead-key / CJK preedit updates text in-place and tracks marked range
+        ime.setMarkedText("にほん", selectedRangeUTF16: NSRange(location: 3, length: 0), in: &query)
+        XCTAssertTrue(ime.hasMarkedText(in: query))
+        XCTAssertEqual(query, "find にほん")
+        XCTAssertEqual(ime.markedNSRange(in: query), NSRange(location: 5, length: 3))
+        XCTAssertEqual(ime.selectedNSRange(in: query), NSRange(location: 8, length: 0))
+
+        // Updating preedit replaces previous marked text cleanly without duplicating
+        ime.setMarkedText("日本", selectedRangeUTF16: NSRange(location: 0, length: 2), in: &query)
+        XCTAssertEqual(query, "find 日本")
+        XCTAssertEqual(ime.markedNSRange(in: query), NSRange(location: 5, length: 2))
+        XCTAssertEqual(ime.selectedNSRange(in: query), NSRange(location: 5, length: 2))
+
+        // Committing replaces marked range and clears marked state
+        ime.insertText("日本語", in: &query)
+        XCTAssertFalse(ime.hasMarkedText(in: query))
+        XCTAssertEqual(query, "find 日本語")
+        XCTAssertEqual(ime.markedNSRange(in: query).location, NSNotFound)
+
+        // Cancelling a combining acute accent (U+0301) after committed "a" MUST preserve "a" (zero data loss!)
+        var combining = "a"
+        ime.setMarkedText("\u{0301}", selectedRangeUTF16: NSRange(location: 1, length: 0), in: &combining)
+        XCTAssertEqual(combining, "a\u{0301}")
+        XCTAssertEqual(ime.markedNSRange(in: combining), NSRange(location: 1, length: 1))
+        ime.insertText("", in: &combining)
+        XCTAssertFalse(ime.hasMarkedText(in: combining))
+        XCTAssertEqual(combining, "a")
+
+        // External clear + refill MUST invalidate stale composition ranges (never overwrite last char!)
+        var externalField = "hello"
+        ime.setMarkedText("x", selectedRangeUTF16: NSRange(location: 1, length: 0), in: &externalField)
+        XCTAssertTrue(ime.hasMarkedText(in: externalField))
+        externalField = "" // external clear button
+        XCTAssertFalse(ime.hasMarkedText(in: externalField))
+        XCTAssertEqual(ime.markedNSRange(in: externalField).location, NSNotFound)
+        externalField = "abcdef" // external paste / refill
+        XCTAssertFalse(ime.hasMarkedText(in: externalField))
+        ime.insertText("!", in: &externalField)
+        XCTAssertEqual(externalField, "abcdef!")
+
+        // Surrogate-pair emoji + overflow-safe substring + maxLength clamping
+        var filter = "a😀"
+        let sub = ime.substring(forProposedRange: NSRange(location: 1, length: Int.max), in: filter)
+        XCTAssertEqual(sub?.string, "😀")
+        ime.setMarkedText("bcdef", selectedRangeUTF16: NSRange(location: 5, length: 0), in: &filter, maxLength: 4)
+        XCTAssertEqual(filter.count, 4)
+    }
+
+    func testSceneBuilderExposesFindBarRectAndMarksDirtyWhenComposerHeightChanges() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.presentationMode = .window
+        state.spaceSummonSpring.snap(to: 1.0)
+        state.companionSlots = []
+        state.snapSpaceSlotTransitions()
+
+        // Closed find bar -> nil rect
+        renderer.selection.searchOpen = false
+        let sceneClosed = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        XCTAssertNil(sceneClosed.findBarRectPt)
+
+        // Open find bar -> valid non-empty screen rect inside chat column
+        renderer.selection.searchOpen = true
+        renderer.selection.searchQuery = "test"
+        let sceneOpen = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let findRect = try XCTUnwrap(sceneOpen.findBarRectPt)
+        XCTAssertGreaterThan(findRect.width, 100)
+        XCTAssertGreaterThan(findRect.height, 20)
+
+        // applyScrollMetrics marks dirty when composerHeightPt changes (prevents 1-frame stale capsule after resize)
+        var displayRequests = 0
+        state.onNeedsDisplay = { displayRequests += 1 }
+        state.composerHeightPt = 44
+        state.composerEditor.setText("Line 1\nLine 2\nLine 3", selectEnd: true)
+        let sceneTall = renderer.prepareScene(state: state, windowW: 900, windowH: 700, scale: 2.0)
+        XCTAssertGreaterThan(sceneTall.composerDesiredHeightPt, 60)
+        displayRequests = 0
+        state.applyScrollMetrics(from: sceneTall)
+        XCTAssertEqual(state.composerHeightPt, sceneTall.composerDesiredHeightPt)
+        XCTAssertGreaterThan(displayRequests, 0)
+    }
 }

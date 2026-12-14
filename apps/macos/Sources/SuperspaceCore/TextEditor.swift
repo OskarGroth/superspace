@@ -147,13 +147,19 @@ public struct TextEditorState {
         return utf16Offset(for: stringIndex(forUTF16: offset, in: s), in: s)
     }
 
+    /// Overflow-safe clamping of an `NSRange` into `0...utf16Length`. Returns `nil` for `NSNotFound` or negative ranges.
+    public static func clampedUTF16Range(_ range: NSRange, utf16Length: Int) -> Range<Int>? {
+        guard range.location != NSNotFound, range.location >= 0, range.length >= 0 else { return nil }
+        let safeLen = max(0, utf16Length)
+        let lo = min(safeLen, range.location)
+        let len = min(safeLen - lo, range.length)
+        return lo..<(lo + len)
+    }
+
     public func substring(forUTF16Range range: NSRange) -> String? {
-        guard range.location != NSNotFound, range.length >= 0 else { return nil }
-        let len = utf16Length
-        let startOff = max(0, min(len, range.location))
-        let endOff = max(startOff, min(len, range.location + range.length))
-        let sIdx = stringIndex(forUTF16: startOff)
-        let eIdx = stringIndex(forUTF16: endOff)
+        guard let clamped = Self.clampedUTF16Range(range, utf16Length: utf16Length) else { return nil }
+        let sIdx = stringIndex(forUTF16: clamped.lowerBound)
+        let eIdx = stringIndex(forUTF16: clamped.upperBound)
         guard sIdx <= eIdx else { return "" }
         return String(text[sIdx..<eIdx])
     }
@@ -700,6 +706,7 @@ public struct TextEditorLayout {
         public let widthPt: Float
     }
 
+    public let sourceText: String
     public let lines: [VisualLine]
     public let role: FontRole
     public let fontSizePt: CGFloat
@@ -722,6 +729,7 @@ public struct TextEditorLayout {
         if text.isEmpty {
             visualLines.append(VisualLine(text: "", utf16Start: 0, utf16End: 0, hasTrailingNewline: false, yPt: 0, widthPt: 0))
             return TextEditorLayout(
+                sourceText: text,
                 lines: visualLines,
                 role: role,
                 fontSizePt: fontSizePt,
@@ -843,6 +851,7 @@ public struct TextEditorLayout {
         emitParagraph(startIdx: paraStartIdx, endIdx: text.endIndex, startUTF16: paraStartUTF16, hasNewline: false)
 
         return TextEditorLayout(
+            sourceText: text,
             lines: visualLines,
             role: role,
             fontSizePt: fontSizePt,
@@ -999,6 +1008,296 @@ public struct TextEditorLayout {
             s = caretBottom - viewportHeightPt
         }
         return max(0, min(maxScroll, s))
+    }
+
+    /// Returns the 0-based visual line index containing UTF-16 offset `offset` (or `NSNotFound` if out of bounds).
+    /// Non-final visual lines own half-open ranges `[start, end)` so soft-wrap starts round-trip cleanly;
+    /// the final line includes the end-of-document insertion offset.
+    public func accessibilityLineIndex(forUTF16 offset: Int, totalUTF16Length: Int) -> Int {
+        let safeLen = max(0, totalUTF16Length)
+        guard offset >= 0, offset <= safeLen else { return NSNotFound }
+        guard !lines.isEmpty else { return 0 }
+        for (i, line) in lines.enumerated() {
+            let lineEndInclNewline = line.utf16End + (line.hasTrailingNewline ? 1 : 0)
+            if i + 1 < lines.count {
+                if offset < lineEndInclNewline {
+                    return i
+                }
+            } else {
+                return i
+            }
+        }
+        return lines.count - 1
+    }
+
+    /// Returns the UTF-16 range (including trailing newline when present) for visual line `lineIndex`,
+    /// or `NSRange(location: NSNotFound, length: 0)` if `lineIndex` is out of bounds.
+    public func utf16Range(forLine lineIndex: Int) -> NSRange {
+        guard lineIndex >= 0, lineIndex < lines.count else {
+            return NSRange(location: NSNotFound, length: 0)
+        }
+        let line = lines[lineIndex]
+        let end = line.utf16End + (line.hasTrailingNewline ? 1 : 0)
+        return NSRange(location: line.utf16Start, length: max(0, end - line.utf16Start))
+    }
+
+    /// Computes the view-space rect (in points, top-left origin) and exact clamped first-line UTF-16 range
+    /// for `NSTextInputClient.firstRect(forCharacterRange:actualRange:)`.
+    public func firstLineRectAndRangePt(
+        forUTF16Range range: NSRange,
+        in viewportRectPt: CGRect,
+        scrollY: Float,
+        totalUTF16Length: Int,
+        atlas: CoreTextAtlas
+    ) -> (rectPt: CGRect, actualRange: NSRange) {
+        let safeLen = max(0, totalUTF16Length)
+        let clampedRange = TextEditorState.clampedUTF16Range(range, utf16Length: safeLen) ?? (safeLen..<safeLen)
+        let lo = clampedRange.lowerBound
+        let hi = clampedRange.upperBound
+        let rectH = max(13.0, lineHeightPt - 2.5)
+        let vpMinY = Float(viewportRectPt.minY)
+        let vpMaxY = max(vpMinY, Float(viewportRectPt.maxY) - rectH)
+
+        guard !lines.isEmpty else {
+            let r = CGRect(x: viewportRectPt.minX, y: CGFloat(vpMinY + 1.0), width: 1.6, height: CGFloat(rectH))
+            return (r, NSRange(location: lo, length: 0))
+        }
+
+        if lo == hi {
+            let caret = caretRectPt(forUTF16: lo, in: viewportRectPt, scrollY: scrollY, atlas: atlas)
+            let clampedY = max(vpMinY, min(vpMaxY, Float(caret.minY)))
+            let clamped = CGRect(x: caret.minX, y: CGFloat(clampedY), width: caret.width, height: caret.height)
+            return (clamped, NSRange(location: lo, length: 0))
+        }
+
+        var lineIdx = lineIndexContaining(utf16Offset: lo)
+        if lineIdx + 1 < lines.count {
+            let cur = lines[lineIdx]
+            if lo >= cur.utf16End && !cur.hasTrailingNewline {
+                lineIdx += 1
+            }
+        }
+        let line = lines[lineIdx]
+        let lineEndInclNewline = line.utf16End + (line.hasTrailingNewline ? 1 : 0)
+        let segHi = max(lo, min(hi, lineEndInclNewline))
+        let x0 = xOffset(forUTF16: lo, in: line, atlas: atlas)
+        let x1 = xOffset(forUTF16: min(segHi, line.utf16End), in: line, atlas: atlas)
+        let w = max(1.6, x1 - x0)
+        let rawY = vpMinY + line.yPt - scrollY + 1.0
+        let clampedY = max(vpMinY, min(vpMaxY, rawY))
+        let rect = CGRect(
+            x: CGFloat(Float(viewportRectPt.minX) + x0),
+            y: CGFloat(clampedY),
+            width: CGFloat(w),
+            height: CGFloat(rectH)
+        )
+        return (rect, NSRange(location: lo, length: max(0, segHi - lo)))
+    }
+}
+
+// MARK: - Single-Line IME Composition Helper (Secondary Search, Filter & Modal Inputs)
+
+/// Pure AppKit-free UTF-16/grapheme-safe IME composition tracker for single-line String-backed fields
+/// (Command Palette, Settings search, Find-in-Thread, App Window filter, New Session & Pair Host URL).
+/// Preserves the pre-composition snapshot so cancelling a combining accent never deletes committed base text,
+/// and automatically invalidates composition if the backing string is mutated out-of-band.
+public struct SingleLineIMEState: Equatable, Sendable {
+    /// Active IME / dead-key preedit range inside the backing string (UTF-16 code units), or `nil` when idle.
+    public private(set) var markedRangeUTF16: Range<Int>? = nil
+    /// Selection range relative to `markedRangeUTF16.lowerBound` while composing.
+    public private(set) var markedSelectedRangeUTF16: Range<Int> = 0..<0
+    /// Snapshot of the committed text before the current IME composition began.
+    private var preCompositionText: String? = nil
+    /// Exact UTF-16 range inside `preCompositionText` replaced by the active composition.
+    private var preCompositionRangeUTF16: Range<Int>? = nil
+    /// Exact string last produced by this composition state, used to detect out-of-band edits/clears.
+    private var expectedTextSnapshot: String? = nil
+
+    public init() {}
+
+    public var hasMarkedText: Bool {
+        markedRangeUTF16 != nil
+    }
+
+    /// True iff composition is active AND matches the current backing `text` (returns `false` after external edits/clears).
+    public func hasMarkedText(in text: String) -> Bool {
+        guard markedRangeUTF16 != nil else { return false }
+        if let expected = expectedTextSnapshot, expected != text {
+            return false
+        }
+        return true
+    }
+
+    public mutating func clear() {
+        markedRangeUTF16 = nil
+        markedSelectedRangeUTF16 = 0..<0
+        preCompositionText = nil
+        preCompositionRangeUTF16 = nil
+        expectedTextSnapshot = nil
+    }
+
+    private mutating func invalidateIfStale(for text: String) {
+        if let expected = expectedTextSnapshot, expected != text {
+            clear()
+        }
+    }
+
+    private static func stringIndex(forUTF16 offset: Int, in text: String) -> String.Index {
+        let len = text.utf16.count
+        let clamped = max(0, min(len, offset))
+        let utf16Idx = text.utf16.index(text.utf16.startIndex, offsetBy: clamped)
+        if let exact = utf16Idx.samePosition(in: text) {
+            return exact
+        }
+        return text.rangeOfComposedCharacterSequence(at: utf16Idx).lowerBound
+    }
+
+    private static func snappedUTF16(_ offset: Int, in text: String) -> Int {
+        let idx = stringIndex(forUTF16: offset, in: text)
+        return text.utf16.distance(from: text.utf16.startIndex, to: idx)
+    }
+
+    private static func sanitizeSingleLine(_ s: String) -> String {
+        s.replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private static func replaceUTF16Range(_ range: Range<Int>, in source: String, with replacement: String) -> (text: String, insertedStartUTF16: Int) {
+        let sIdx = stringIndex(forUTF16: range.lowerBound, in: source)
+        let eIdx = stringIndex(forUTF16: range.upperBound, in: source)
+        let startOff = source.utf16.distance(from: source.utf16.startIndex, to: sIdx)
+        var out = source
+        out.replaceSubrange(sIdx..<eIdx, with: replacement)
+        return (out, startOff)
+    }
+
+    private func validMarkedRange(in text: String) -> Range<Int>? {
+        guard let mr = markedRangeUTF16 else { return nil }
+        if let expected = expectedTextSnapshot, expected != text { return nil }
+        let len = text.utf16.count
+        let lo = max(0, min(len, mr.lowerBound))
+        let hi = max(lo, min(len, mr.upperBound))
+        guard lo < hi else { return nil }
+        return lo..<hi
+    }
+
+    public func markedNSRange(in text: String) -> NSRange {
+        guard let mr = validMarkedRange(in: text) else {
+            return NSRange(location: NSNotFound, length: 0)
+        }
+        return NSRange(location: mr.lowerBound, length: mr.count)
+    }
+
+    public func selectedNSRange(in text: String) -> NSRange {
+        if let mr = validMarkedRange(in: text) {
+            let mLen = mr.count
+            let relLo = max(0, min(mLen, markedSelectedRangeUTF16.lowerBound))
+            let relHi = max(relLo, min(mLen, markedSelectedRangeUTF16.upperBound))
+            return NSRange(location: mr.lowerBound + relLo, length: max(0, relHi - relLo))
+        }
+        return NSRange(location: text.utf16.count, length: 0)
+    }
+
+    public func substring(forProposedRange range: NSRange, in text: String) -> (clamped: NSRange, string: String)? {
+        guard let clamped = TextEditorState.clampedUTF16Range(range, utf16Length: text.utf16.count) else { return nil }
+        let sIdx = Self.stringIndex(forUTF16: clamped.lowerBound, in: text)
+        let eIdx = Self.stringIndex(forUTF16: clamped.upperBound, in: text)
+        let clampedLo = text.utf16.distance(from: text.utf16.startIndex, to: sIdx)
+        let clampedHi = text.utf16.distance(from: text.utf16.startIndex, to: eIdx)
+        guard sIdx <= eIdx else {
+            return (NSRange(location: clampedLo, length: 0), "")
+        }
+        return (NSRange(location: clampedLo, length: max(0, clampedHi - clampedLo)), String(text[sIdx..<eIdx]))
+    }
+
+    public mutating func setMarkedText(
+        _ marked: String,
+        selectedRangeUTF16: NSRange,
+        replacementRangeUTF16: NSRange? = nil,
+        in text: inout String,
+        maxLength: Int? = nil
+    ) {
+        invalidateIfStale(for: text)
+        let sanitized = Self.sanitizeSingleLine(marked)
+
+        let baseText: String
+        let baseRange: Range<Int>
+        if let rr = replacementRangeUTF16, let clamped = TextEditorState.clampedUTF16Range(rr, utf16Length: text.utf16.count) {
+            baseText = text
+            let lo = Self.snappedUTF16(clamped.lowerBound, in: text)
+            let hi = Self.snappedUTF16(clamped.upperBound, in: text)
+            baseRange = lo..<max(lo, hi)
+            preCompositionText = baseText
+            preCompositionRangeUTF16 = baseRange
+        } else if let snap = preCompositionText, let snapRange = preCompositionRangeUTF16 {
+            baseText = snap
+            baseRange = snapRange
+        } else {
+            let end = text.utf16.count
+            baseText = text
+            baseRange = end..<end
+            preCompositionText = baseText
+            preCompositionRangeUTF16 = baseRange
+        }
+
+        let replaced = Self.replaceUTF16Range(baseRange, in: baseText, with: sanitized)
+        var nextText = replaced.text
+        if let maxLength, nextText.count > maxLength {
+            nextText = String(nextText.prefix(maxLength))
+        }
+        text = nextText
+
+        let newLen = nextText.utf16.count
+        let mStart = max(0, min(newLen, replaced.insertedStartUTF16))
+        let mEnd = max(mStart, min(newLen, mStart + sanitized.utf16.count))
+        if mEnd <= mStart {
+            clear()
+        } else {
+            markedRangeUTF16 = mStart..<mEnd
+            let mLen = mEnd - mStart
+            let relLoc = (selectedRangeUTF16.location == NSNotFound) ? mLen : max(0, min(mLen, selectedRangeUTF16.location))
+            let relLen = max(0, min(mLen - relLoc, selectedRangeUTF16.length))
+            markedSelectedRangeUTF16 = relLoc..<(relLoc + relLen)
+            expectedTextSnapshot = nextText
+        }
+    }
+
+    public mutating func insertText(
+        _ inserted: String,
+        replacementRangeUTF16: NSRange? = nil,
+        in text: inout String,
+        maxLength: Int? = nil
+    ) {
+        invalidateIfStale(for: text)
+        let sanitized = Self.sanitizeSingleLine(inserted)
+
+        let baseText: String
+        let baseRange: Range<Int>
+        if let rr = replacementRangeUTF16, let clamped = TextEditorState.clampedUTF16Range(rr, utf16Length: text.utf16.count) {
+            baseText = text
+            let lo = Self.snappedUTF16(clamped.lowerBound, in: text)
+            let hi = Self.snappedUTF16(clamped.upperBound, in: text)
+            baseRange = lo..<max(lo, hi)
+        } else if let snap = preCompositionText, let snapRange = preCompositionRangeUTF16 {
+            baseText = snap
+            baseRange = snapRange
+        } else {
+            let end = text.utf16.count
+            baseText = text
+            baseRange = end..<end
+        }
+
+        var nextText = Self.replaceUTF16Range(baseRange, in: baseText, with: sanitized).text
+        if let maxLength, nextText.count > maxLength {
+            nextText = String(nextText.prefix(maxLength))
+        }
+        text = nextText
+        clear()
+    }
+
+    public mutating func unmarkText() {
+        clear()
     }
 }
 

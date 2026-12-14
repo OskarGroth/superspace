@@ -90,7 +90,7 @@ public enum SceneBuilder {
         let remainingW = max(360, W - sidebarW)
         let ratio = max(0.26, min(0.62, state.chatSplitRatio))
         let chatTargetW = max(290, min(remainingW - effectiveSlotReserve, remainingW * ratio))
-        let composerH = Float(max(44, min(116, state.composerHeightPt)))
+        let composerH = Float(max(44, min(124, state.composerHeightPt)))
         let isSettingsSolePosture = (slots == [.settings] && expClamped < 0.05 && ambientBlend < 0.25 && state.slotPresence(.settings) > 0.35)
         let standaloneBottomClearance = isSettingsSolePosture ? (18 + safeBottomPt) : (composerH + 34 + safeBottomPt)
 
@@ -1039,6 +1039,7 @@ public enum SceneBuilder {
             capsuleRectPt: capsuleRect,
             approvalCardRectPt: approvalCardRectPt,
             modalPromptRectPt: modalPromptRectPt,
+            findBarRectPt: composerOut.findBarRectPt,
             commandPaletteRectPt: commandPaletteRectPt,
             settingsSheetRectPt: settingsSheetRectPt,
             orbQuickMenuRectPt: orbQuickMenuRectPt,

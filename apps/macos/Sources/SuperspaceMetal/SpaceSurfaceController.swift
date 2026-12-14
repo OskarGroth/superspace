@@ -428,6 +428,13 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
         shutdown()
     }
 
+    /// Synchronizes hardware safe-area insets synchronously BEFORE `prepareScene` so window moves or
+    /// resizes across a MacBook Pro notch never lag by a frame.
+    func syncSafeAreaIfNeeded(state: WorkspaceState, inHarnessMode: Bool) {
+        guard !inHarnessMode, let win = window else { return }
+        syncSafeArea(for: win, state: state)
+    }
+
     /// Synchronizes macOS window chrome, `SLSSpace` level, screen frame, and click-through monitors
     /// with the latest `WorkspaceState` + `RenderScene`. Safe to call every frame (no-ops when unchanged).
     func sync(state: WorkspaceState, scene: RenderScene?, inHarnessMode: Bool) {

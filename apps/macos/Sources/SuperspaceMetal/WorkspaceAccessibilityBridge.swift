@@ -71,12 +71,26 @@ final class WorkspaceAccessibilityBridge {
         NSAccessibility.post(element: composerElement, notification: .selectedTextChanged)
     }
 
+    /// Posts a polite VoiceOver announcement when macOS VoiceOver is active (strictly zero-cost when off).
+    func postAnnouncement(_ text: String, priority: NSAccessibilityPriorityLevel = .medium) {
+        guard NSWorkspace.shared.isVoiceOverEnabled,
+              let host = hostView else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let userInfo: [NSAccessibility.NotificationUserInfoKey: Any] = [
+            .announcement: trimmed,
+            .priority: priority.rawValue
+        ]
+        NSAccessibility.post(element: host, notification: .announcementRequested, userInfo: userInfo)
+    }
+
     // MARK: - Accessibility Tree Queries (Lazy On-Demand)
 
     func focusedUIElement() -> Any? {
         guard let host = hostView else { return nil }
         let scope = currentModalScope(for: host)
         if scope == .none,
+           !host.state.voiceModeActive,
            host.state.composerFocused,
            let scene = host.renderer.lastScene,
            !scene.composerRectPt.isEmpty {
@@ -152,8 +166,8 @@ final class WorkspaceAccessibilityBridge {
         var activeButtonKeys: Set<String> = []
         var keyCollisions: [String: Int] = [:]
 
-        // 1. Active composer (`AXTextArea`) — exposed ONLY when no modal/palette/settings sheet occludes it
-        if scope == .none, !scene.composerRectPt.isEmpty {
+        // 1. Active composer (`AXTextArea`) — exposed ONLY when no modal/palette/settings/voice sheet occludes it
+        if scope == .none, !host.state.voiceModeActive, !scene.composerRectPt.isEmpty {
             result.append(composerElement)
         }
 
@@ -231,7 +245,7 @@ final class WorkspaceAccessibilityBridge {
 
         // 5. Visible chat blocks (`AXStaticText`) — only when chat is visible and no modal occludes it
         var activeBlockKeys: Set<String> = []
-        if scope == .none && host.state.expansionSpring.position < 0.5 {
+        if scope == .none && host.state.expansionSpring.position < 0.5 && host.state.isChatVisible {
             var blockOrder: [String] = []
             var blockSlices: [String: [(text: String, blockId: String, trailingJoin: LineJoinSeparator)]] = [:]
             var blockRects: [String: CGRect] = [:]
@@ -294,6 +308,7 @@ final class WorkspaceAccessibilityBridge {
         }
 
         if scope == .none,
+           !host.state.voiceModeActive,
            let scene = host.renderer.lastScene,
            !scene.composerRectPt.isEmpty,
            screenRect(forViewRectPt: scene.composerRectPt).contains(screenPoint) {
@@ -901,6 +916,13 @@ final class WorkspaceAccessibilityBridge {
             return r1 == r2 && v1 == v2 && e1 == e2
         case (.selectDiffFile(let a), .selectDiffFile(let b)): return a == b
         case (.refreshDiffs, .refreshDiffs): return true
+        case (.toggleDiffFilesExpanded, .toggleDiffFilesExpanded): return true
+        case (.toggleDiffFileReviewed(let a), .toggleDiffFileReviewed(let b)): return a == b
+        case (.stepDiffHunk(let a), .stepDiffHunk(let b)): return a == b
+        case (.jumpToNextUnreviewedDiffFile, .jumpToNextUnreviewedDiffFile): return true
+        case (.askAgentDiffHunk(let p1, let h1), .askAgentDiffHunk(let p2, let h2)): return p1 == p2 && h1 == h2
+        case (.stageClipboardContext, .stageClipboardContext): return true
+        case (.snapFrontmostExternalApp, .snapFrontmostExternalApp): return true
         case (.cyclePermissionMode, .cyclePermissionMode): return true
         case (.interruptTurn, .interruptTurn): return true
         case (.promptNewSession, .promptNewSession): return true
@@ -1035,8 +1057,8 @@ final class WorkspaceAccessibilityBridge {
         case (.confirmReviewForward(let s1, let t1, let d1, let r1), .confirmReviewForward(let s2, let t2, let d2, let r2)):
             return s1 == s2 && t1 == t2 && d1 == d2 && r1 == r2
         case (.launchCouncil(let s1), .launchCouncil(let s2)): return s1 == s2
-        case (.toggleReviewLinePin(let sid1, let src1, let p1, let side1, let ln1, _), .toggleReviewLinePin(let sid2, let src2, let p2, let side2, let ln2, _)):
-            return sid1 == sid2 && src1 == src2 && p1 == p2 && side1 == side2 && ln1 == ln2
+        case (.toggleReviewLinePin(let sid1, let src1, let p1, let side1, let ln1, let sn1), .toggleReviewLinePin(let sid2, let src2, let p2, let side2, let ln2, let sn2)):
+            return sid1 == sid2 && src1 == src2 && p1 == p2 && side1 == side2 && ln1 == ln2 && sn1 == sn2
         case (.insertReviewPinsToDraft, .insertReviewPinsToDraft): return true
         case (.clearReviewPins, .clearReviewPins): return true
         case (.swiftuiCycleAppearanceOverride, .swiftuiCycleAppearanceOverride): return true
@@ -1066,7 +1088,7 @@ private final class ComposerAccessibilityElement: NSAccessibilityElement {
 
     override func isAccessibilityEnabled() -> Bool {
         guard let bridge, let host = bridge.hostView else { return false }
-        return bridge.currentModalScope(for: host) == .none
+        return bridge.currentModalScope(for: host) == .none && !host.state.voiceModeActive
     }
 
     override func accessibilityFrame() -> NSRect {
@@ -1178,6 +1200,24 @@ private final class ComposerAccessibilityElement: NSAccessibilityElement {
         return host.state.composerEditor.substring(forUTF16Range: nsRange)
     }
 
+    override func accessibilityLine(for index: Int) -> Int {
+        guard let host = bridge?.hostView else {
+            return NSNotFound
+        }
+        let layout = host.resolvedComposerLayout()
+        return layout.accessibilityLineIndex(
+            forUTF16: index,
+            totalUTF16Length: host.state.composerEditor.utf16Length
+        )
+    }
+
+    override func accessibilityRange(forLine line: Int) -> NSRange {
+        guard let host = bridge?.hostView else {
+            return NSRange(location: NSNotFound, length: 0)
+        }
+        return host.resolvedComposerLayout().utf16Range(forLine: line)
+    }
+
     override func accessibilityFrame(for range: NSRange) -> NSRect {
         guard let bridge,
               let host = bridge.hostView,
@@ -1187,7 +1227,8 @@ private final class ComposerAccessibilityElement: NSAccessibilityElement {
         guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: host.state.composerEditor.utf16Length) else {
             return .zero
         }
-        if let layout = scene.composerLayout {
+        let layout = host.resolvedComposerLayout()
+        if !scene.composerRectPt.isEmpty {
             if clamped.lowerBound < clamped.upperBound {
                 let rects = layout.selectionRectsPt(
                     for: clamped,
