@@ -5,12 +5,17 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   verify:
-    runs-on: macos-latest
+    name: Host, Web & Site
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -23,3 +28,21 @@ jobs:
       - run: npm run build
       - run: npm run site:build
       - run: npx vitest run test/pairing.test.ts test/fileViewerAutocomplete.test.ts test/stateDir.test.ts test/sessionTree.test.ts
+
+  macos:
+    name: Native macOS (Swift + Metal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enforce zero AppKit/SwiftUI imports in SuperspaceCore
+        run: |
+          if grep -rn "import AppKit\|import SwiftUI" apps/macos/Sources/SuperspaceCore/; then
+            echo "ERROR: SuperspaceCore must remain strictly AppKit/SwiftUI-free."
+            exit 1
+          fi
+      - name: Build macOS targets (warnings as errors)
+        working-directory: apps/macos
+        run: swift build -Xswiftc -warnings-as-errors
+      - name: Run SuperspaceCoreTests (warnings as errors)
+        working-directory: apps/macos
+        run: swift test -Xswiftc -warnings-as-errors
