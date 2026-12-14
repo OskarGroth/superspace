@@ -9429,6 +9429,25 @@ final class SuperspaceCoreTests: XCTestCase {
             let path = "\(outDir)/12-voice-mode-companion-\(t.suffix).png"
             XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
         }
+
+        // 13. Milestone 13A — 4 Curated Companion Orb Presets + Sky Capsule Orb Hover Micro-Whisper (Dark & Light)
+        for t in themes {
+            let s = makeDemoState(light: t.light)
+            s.companionSlots = [.settings]
+            s.selectedSettingsCategory = .companion
+            let preset: LivingOrbPreset = t.light ? .mercuryPlayful : .bronzeStudio
+            s.setCompanionVesselFinish(preset.vesselFinish)
+            s.companionIdleStyle = preset.idleStyle
+            s.companionExpressivity = preset.expressivity
+            s.setCompanionEyeColor(preset.eyeColor, triggerFeedback: false)
+            s.showOrbQuickMenu = false
+            s.snapSpaceSlotTransitions()
+            // Warm one pass so Sky Capsule orb center is computed, then hover directly over the orb
+            _ = renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0)
+            s.hoverPointPt = s.lastSkyOrbCenterPt
+            let path = "\(outDir)/13-companion-presets-whisper-\(t.suffix).png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+        }
     }
 
     // MARK: - Wave-3 Milestone 9: Zero-Tab-Out Code & Plan Craft
@@ -10350,5 +10369,267 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.activeSessionId, "sess-1")
         XCTAssertEqual(state.selectedFlowItemId, "decision:d1")
         XCTAssertTrue(state.companionSlots.contains(.flow))
+    }
+
+    // MARK: - Milestone 13A: Curated Companion Orb Presets, Hover Micro-Whisper & SwiftUI #Previews Snap to Chat
+
+    func testMilestone13CompanionPresetsOrbHoverWhisperAndSwiftUISnapNeverAutoSends() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        // 1. LivingOrbPreset definitions & exact 4-attribute matching
+        XCTAssertEqual(LivingOrbPreset.allCases, [.obsidianCalm, .mercuryPlayful, .quartzMinimal, .bronzeStudio])
+        XCTAssertEqual(
+            LivingOrbPreset.matching(vessel: .obsidian, idleStyle: .horizon, expressivity: .quiet, eyeColor: .glacier),
+            .obsidianCalm
+        )
+        XCTAssertEqual(
+            LivingOrbPreset.matching(vessel: .mercury, idleStyle: .eyes, expressivity: .playful, eyeColor: .cobalt),
+            .mercuryPlayful
+        )
+        XCTAssertEqual(
+            LivingOrbPreset.matching(vessel: .quartz, idleStyle: .eclipse, expressivity: .quiet, eyeColor: .frost),
+            .quartzMinimal
+        )
+        XCTAssertEqual(
+            LivingOrbPreset.matching(vessel: .bronze, idleStyle: .eyes, expressivity: .balanced, eyeColor: .amber),
+            .bronzeStudio
+        )
+        XCTAssertNil(
+            LivingOrbPreset.matching(vessel: .bronze, idleStyle: .horizon, expressivity: .balanced, eyeColor: .amber),
+            "Custom attribute blends must not falsely match a curated preset"
+        )
+
+        // 2. Settings Companion category ordering + Cmd+F keyword search + Dark/Light & narrow render hits
+        let companionRows = SettingsSurfaceView.filteredRows(category: .companion, query: "")
+        XCTAssertEqual(companionRows.first?.id, .companionPresets, "Curated presets row must appear at top of Companion category")
+        for kw in ["preset", "style", "theme", "calm", "playful", "minimal", "studio"] {
+            let matches = SettingsSurfaceView.filteredRows(category: .general, query: kw)
+            XCTAssertTrue(matches.contains(where: { $0.id == .companionPresets }), "Search for '\(kw)' must match .companionPresets")
+        }
+
+        let tmpPrefs = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ss-m13a-prefs-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpPrefs) }
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.selectedSettingsCategory = .companion
+        let spy = TerminalBlockSpyDelegate()
+        let controller = WorkspaceController(state: state, selection: selection, hostDelegate: spy)
+        controller.preferencesURL = tmpPrefs
+
+        for (lightVal, width): (Float, CGFloat) in [(0.0, 820), (1.0, 820), (0.0, 320)] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            let res = SettingsSurfaceView.render(
+                ctx: ctx,
+                state: state,
+                backdrop: state.backdropConfig,
+                slotRect: CGRect(x: 0, y: 0, width: width, height: 760),
+                scrollY: 0,
+                alpha: 1.0,
+                osrRunning: false,
+                osrStatusNote: ""
+            )
+            for preset in LivingOrbPreset.allCases {
+                XCTAssertTrue(
+                    res.hitRegions.contains(where: { $0.action == .selectCompanionPreset(preset) }),
+                    "Settings Companion must render hit region for preset \(preset.label) at width \(width)"
+                )
+            }
+        }
+
+        // 3. Atomic preset application, persistence, orb delight settle to 0Hz, and status note
+        controller.handle(action: .settingsSurfaceAction(.selectCompanionPreset(.bronzeStudio)))
+        XCTAssertEqual(state.companionVesselFinish, .bronze)
+        XCTAssertEqual(state.companionIdleStyle, .eyes)
+        XCTAssertEqual(state.companionExpressivity, .balanced)
+        XCTAssertEqual(state.companionEyeColor, .amber)
+        XCTAssertEqual(state.composerStatusNote, "Preset · Bronze Studio")
+        XCTAssertTrue(state.skyOrbAnimator.isAnimating, "Selecting a preset should trigger a brief orb delight reaction")
+        let loaded = AppPreferences.load(from: tmpPrefs)
+        XCTAssertEqual(loaded.companionVesselFinish, .bronze)
+        XCTAssertEqual(loaded.companionIdleStyle, .eyes)
+        XCTAssertEqual(loaded.companionExpressivity, .balanced)
+        XCTAssertEqual(loaded.companionEyeColor, .amber)
+
+        // Advance animator cleanly to verify 0Hz settle
+        for _ in 0..<180 {
+            state.skyOrbAnimator.step(dt: 1.0 / 60.0)
+        }
+        XCTAssertTrue(state.skyOrbAnimator.isSettled, "Preset delight must settle cleanly to 0Hz idle")
+
+        // 4. Pure SkyOverlayView.orbHoverWhisper(state:) priority & strict host-owned counts (zero untrusted agent text)
+        let whisperState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        whisperState.sessions = [
+            SessionItem(
+                id: "s-1",
+                title: "UNTRUSTED_INJECTION_TITLE",
+                projectName: "superspace",
+                cwd: "/tmp",
+                backend: "claude",
+                status: "idle",
+                attention: nil,
+                outcome: nil,
+                glance: "UNTRUSTED_GLANCE",
+                lastActivity: 0,
+                pendingCount: 0
+            )
+        ]
+        let clearWhisper = SkyOverlayView.orbHoverWhisper(state: whisperState)
+        XCTAssertEqual(clearWhisper.text, "All clear · Quick actions")
+        XCTAssertFalse(clearWhisper.isNeedsYou)
+        XCTAssertFalse(clearWhisper.text.contains("UNTRUSTED"))
+
+        whisperState.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1, streams: [], outcomes: [],
+            workingCount: 1, needsYouCount: 0, openDecisionCount: 0
+        )
+        XCTAssertEqual(SkyOverlayView.orbHoverWhisper(state: whisperState).text, "1 agent working · Quick actions")
+        XCTAssertFalse(SkyOverlayView.orbHoverWhisper(state: whisperState).isNeedsYou)
+
+        whisperState.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1, streams: [], outcomes: [],
+            workingCount: 3, needsYouCount: 0, openDecisionCount: 0
+        )
+        XCTAssertEqual(SkyOverlayView.orbHoverWhisper(state: whisperState).text, "3 agents working · Quick actions")
+
+        whisperState.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1, streams: [], outcomes: [],
+            workingCount: 3, needsYouCount: 0, openDecisionCount: 1
+        )
+        XCTAssertEqual(SkyOverlayView.orbHoverWhisper(state: whisperState).text, "1 open decision · Quick actions")
+        XCTAssertFalse(SkyOverlayView.orbHoverWhisper(state: whisperState).isNeedsYou)
+
+        whisperState.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1, streams: [], outcomes: [],
+            workingCount: 3, needsYouCount: 0, openDecisionCount: 2
+        )
+        XCTAssertEqual(SkyOverlayView.orbHoverWhisper(state: whisperState).text, "2 open decisions · Quick actions")
+
+        whisperState.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1, streams: [], outcomes: [],
+            workingCount: 3, needsYouCount: 2, openDecisionCount: 2
+        )
+        let needsWhisper = SkyOverlayView.orbHoverWhisper(state: whisperState)
+        XCTAssertEqual(needsWhisper.text, "2 needs you · Quick actions")
+        XCTAssertTrue(needsWhisper.isNeedsYou)
+
+        // 5. SkyOverlayView renders hover micro-whisper ONLY when hovering orb hit rect and no modal/menu blocks it
+        let webProvider = StubWebProvider()
+        let capsuleRect = CGRect(x: 420, y: 820, width: 600, height: 44)
+        let chatRect = CGRect(x: 240, y: 0, width: 960, height: 900)
+        whisperState.spaceSummonSpring.snap(to: 1.0)
+        whisperState.ambientPillSpring.snap(to: 1.0)
+        whisperState.voiceModeSpring.snap(to: 0.0)
+        whisperState.hoverPointPt = nil
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SkyOverlayView.renderTopChromeAndCapsule(
+            ctx: ctx, state: whisperState, slots: [], fsIdx: -1,
+            webSlotRectPt: nil, webSlotOpacity: 0, shaderSlotRectPt: nil, shaderSlotOpacity: 0,
+            webProvider: webProvider, chatRect: chatRect, capsuleRect: capsuleRect,
+            windowW: 1440, expClamped: 0, splitChatAlpha: 1.0,
+            useNativeOverlayComposer: false
+        )
+        let unhoveredUI = ctx.layerUI[RenderLayer.skyTop.rawValue].count
+        let unhoveredText = ctx.layerText[RenderLayer.skyTop.rawValue].count
+        let orbCenter = try XCTUnwrap(whisperState.lastSkyOrbCenterPt)
+        XCTAssertGreaterThan(orbCenter.x, 0)
+
+        whisperState.hoverPointPt = orbCenter
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SkyOverlayView.renderTopChromeAndCapsule(
+            ctx: ctx, state: whisperState, slots: [], fsIdx: -1,
+            webSlotRectPt: nil, webSlotOpacity: 0, shaderSlotRectPt: nil, shaderSlotOpacity: 0,
+            webProvider: webProvider, chatRect: chatRect, capsuleRect: capsuleRect,
+            windowW: 1440, expClamped: 0, splitChatAlpha: 1.0,
+            useNativeOverlayComposer: false
+        )
+        XCTAssertGreaterThan(ctx.layerUI[RenderLayer.skyTop.rawValue].count, unhoveredUI, "Hovering Sky Capsule orb must draw floating glass whisper pill")
+        XCTAssertGreaterThan(ctx.layerText[RenderLayer.skyTop.rawValue].count, unhoveredText, "Hovering Sky Capsule orb must draw whisper caption text")
+
+        // Suppressed when quick menu is open
+        whisperState.showOrbQuickMenu = true
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SkyOverlayView.renderTopChromeAndCapsule(
+            ctx: ctx, state: whisperState, slots: [], fsIdx: -1,
+            webSlotRectPt: nil, webSlotOpacity: 0, shaderSlotRectPt: nil, shaderSlotOpacity: 0,
+            webProvider: webProvider, chatRect: chatRect, capsuleRect: capsuleRect,
+            windowW: 1440, expClamped: 0, splitChatAlpha: 1.0,
+            useNativeOverlayComposer: false
+        )
+        XCTAssertEqual(ctx.layerText[RenderLayer.skyTop.rawValue].count, unhoveredText, "Whisper pill must hide when Orb Quick Menu is open")
+        whisperState.showOrbQuickMenu = false
+
+        // 6. SwiftUI #Previews 1-click Snap to Chat button visibility & non-auto-send safety
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 64, height: 64, mipmapped: false)
+        texDesc.usage = [.shaderRead]
+        let mockTex = try XCTUnwrap(device.makeTexture(descriptor: texDesc))
+
+        let swProvider = MockSwiftUIPreviewProvider()
+        let previewItem = SwiftUIProjectPreviewItem(
+            id: "prev-card",
+            title: "CardPreview",
+            filePath: "/tmp/Card.swift",
+            relativePath: "Card.swift",
+            line: 12,
+            previewIndex: 0,
+            kind: "macro",
+            declarationName: nil,
+            packageRoot: nil,
+            moduleName: nil,
+            platformHint: .macos
+        )
+        state.activeSessionId = "sess-swiftui"
+        state.swiftuiPreviewMode = .projectPreview
+        state.swiftuiProjectPreviews = [previewItem]
+        state.selectedSwiftUIProjectPreviewId = previewItem.id
+        let expectedKey = try XCTUnwrap(state.expectedSwiftUIRunKey)
+
+        // Without live texture: no Snap button
+        swProvider.activeRunKey = expectedKey
+        swProvider.textureRunKey = expectedKey
+        swProvider.latestTexture = nil
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SwiftUIPreviewSlotView.render(
+            ctx: ctx, state: state, provider: swProvider,
+            rectPt: CGRect(x: 0, y: 0, width: 640, height: 760),
+            isFullscreenSlot: false, expClamped: 0, safeTopInset: 0, alpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .snapSwiftUIPreviewToChat = $0.action { return true }
+            return false
+        }), "Snap button must not appear when no live SwiftUI texture is rendered")
+
+        // With live texture: quiet Snap button appears in Dark & Light
+        swProvider.latestTexture = mockTex
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = SwiftUIPreviewSlotView.render(
+                ctx: ctx, state: state, provider: swProvider,
+                rectPt: CGRect(x: 0, y: 0, width: 640, height: 760),
+                isFullscreenSlot: false, expClamped: 0, safeTopInset: 0, alpha: 1.0
+            )
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .snapSwiftUIPreviewToChat = $0.action { return true }
+                return false
+            }), "Live SwiftUI #Preview must render Snap button in header")
+        }
+
+        // Clicking .snapSwiftUIPreviewToChat invokes callback and NEVER auto-sends!
+        var swiftuiSnapCount = 0
+        state.onSnapSwiftUIPreviewToChat = { swiftuiSnapCount += 1 }
+        controller.handle(action: .snapSwiftUIPreviewToChat)
+        XCTAssertEqual(swiftuiSnapCount, 1)
+        XCTAssertEqual(spy.submitComposerCalls, 0, "SwiftUI Snap to Chat must NEVER auto-send")
     }
 }

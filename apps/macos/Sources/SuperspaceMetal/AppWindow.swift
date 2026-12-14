@@ -215,7 +215,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         self.osrBridge = osr
         let appBridge = ScreenCaptureWindowBridge(device: device)
         self.appWindowBridge = appBridge
-        let swBridge = SwiftUIPreviewBridge(device: device)
+        let swBridge = SwiftUIPreviewBridge(device: device, commandQueue: queue)
         self.swiftuiBridge = swBridge
         let metalRenderer = try MetalRenderer(
             device: device,
@@ -575,6 +575,59 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                             self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
                         }
                         self.state.composerStatusNote = "Snapped Web Preview"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                        self.controller.setFocus(.composer)
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                    }
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
+        }
+        state.onSnapSwiftUIPreviewToChat = { [weak self] in
+            guard let self else { return }
+            let initiatingSessionId = self.state.activeSessionId
+            let initiatingHostOrigin = self.client.originString
+            let previewMode = self.state.swiftuiPreviewMode
+            let bridge = self.swiftuiBridge
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let png = bridge.captureCurrentPreviewPNG()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    // Session & host guard: never stage a snapshot into a switched session or different host.
+                    guard self.state.activeSessionId == initiatingSessionId,
+                          self.client.originString == initiatingHostOrigin else {
+                        return
+                    }
+                    guard let png, !png.isEmpty else {
+                        self.state.composerStatusNote = "No live SwiftUI preview frame available"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                        self.state.markDirty()
+                        self.requestRender()
+                        return
+                    }
+                    let fileName: String = {
+                        switch previewMode {
+                        case .projectPreview: return "swiftui-preview.png"
+                        case .artifact: return "swiftui-artifact.png"
+                        case .macApp: return "mac-app-preview.png"
+                        case .simulator: return "simulator-preview.png"
+                        }
+                    }()
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: png,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.state.pendingAttachments.append(att)
+                        if att.isImage {
+                            self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                        }
+                        self.state.composerStatusNote = "Snapped SwiftUI Preview"
                         self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
                         self.controller.setFocus(.composer)
                     case .failure(let err):

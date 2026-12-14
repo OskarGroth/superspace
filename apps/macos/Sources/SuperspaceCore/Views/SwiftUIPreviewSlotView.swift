@@ -58,11 +58,11 @@ public enum SwiftUIPreviewSlotView {
         let visibleRectPt = CGRect(x: CGFloat(sx), y: CGFloat(sy), width: CGFloat(sw), height: CGFloat(sh))
         let slotClip = SIMD4<Float>(sx * scale, sy * scale, sw * scale, sh * scale)
 
-        func appendHit(_ rect: CGRect, action: HitAction, bounds: CGRect = visibleRectPt) {
+        func appendHit(_ rect: CGRect, action: HitAction, bounds: CGRect = visibleRectPt, accessibilityLabel: String? = nil) {
             guard interactive, alpha > 0.45 else { return }
             let clipped = rect.intersection(bounds).intersection(visibleRectPt)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: accessibilityLabel))
         }
 
         let padX: Float = 16
@@ -116,7 +116,7 @@ public enum SwiftUIPreviewSlotView {
 
         // Right-side contextual pills (laid out right-to-left)
         var rx = sx + sw - padX
-        func drawRightPill(_ label: String, primary: Bool = false, active: Bool = false, action: HitAction) {
+        func drawRightPill(_ label: String, primary: Bool = false, active: Bool = false, action: HitAction, accessibilityLabel: String? = nil) {
             let role: FontRole = primary ? .semibold : .medium
             let fontSize: CGFloat = primary ? 11.5 : 11.0
             let tw = Float(atlas.measureWidth(text: label, role: role, sizePt: fontSize))
@@ -127,7 +127,7 @@ public enum SwiftUIPreviewSlotView {
             guard px >= lx + 8 else { return }
             if primary {
                 let r = UIPrimitives.drawPrimaryButton(ctx: ctx, label: label, x: px, y: py, w: pw, h: ph, enabled: true, clipPx: slotClip)
-                appendHit(r, action: action)
+                appendHit(r, action: action, accessibilityLabel: accessibilityLabel)
             } else {
                 ctx.addSolidRect(
                     x: px, y: py, w: pw, h: ph,
@@ -144,7 +144,7 @@ public enum SwiftUIPreviewSlotView {
                     opacity: alpha * 0.92,
                     clipPx: slotClip
                 )
-                appendHit(CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pw), height: CGFloat(ph)), action: action)
+                appendHit(CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pw), height: CGFloat(ph)), action: action, accessibilityLabel: accessibilityLabel)
             }
             rx = px - 6
         }
@@ -170,6 +170,9 @@ public enum SwiftUIPreviewSlotView {
                     : .swiftuiApproveAndRun(artifactId: art.id, revision: art.revision, contentDigest: digest)
                 drawRightPill(runLabel, primary: !isApproved || !hasLiveTex, action: runAction)
                 drawRightPill(state.swiftuiShowSource ? "Preview" : "Code", active: state.swiftuiShowSource, action: .swiftuiToggleShowSource)
+                if isApproved && !state.swiftuiShowSource && hasLiveTex {
+                    drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap SwiftUI preview to chat")
+                }
                 if let undo = state.undoableArtifactEdit, undo.artifactId == art.id {
                     drawRightPill("Undo", active: false, action: .undoArtifactRevision(artifactId: undo.artifactId, targetRevision: undo.previousRevision, expectedRevision: undo.currentRevision))
                 }
@@ -180,6 +183,9 @@ public enum SwiftUIPreviewSlotView {
                 drawRightPill("List", active: false, action: .swiftuiClearSelectedProjectPreview)
                 if let expKey = expectedKey {
                     drawRightPill(phase == .compiling ? "Building…" : "Rebuild", active: false, action: .swiftuiRetryBuild(runKey: expKey))
+                }
+                if hasLiveTex {
+                    drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap SwiftUI preview to chat")
                 }
             } else {
                 drawRightPill("Scan", active: false, action: .swiftuiRefreshProjectPreviews)
@@ -196,6 +202,9 @@ public enum SwiftUIPreviewSlotView {
                     drawRightPill("Stop", active: false, action: .stopMacApp)
                     if state.macAppBuildPhase == .running {
                         drawRightPill("Rebuild", active: false, action: .buildAndRunMacApp(packageDir: target.packageDir, targetName: target.name))
+                    }
+                    if state.macAppBuildPhase == .running && hasLiveTex {
+                        drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap Mac App preview to chat")
                     }
                 } else {
                     drawRightPill("Scan", active: false, action: .swiftuiRefreshMacAppTargets)

@@ -252,6 +252,75 @@ public enum LivingOrbIdleStyle: String, CaseIterable, Codable, Equatable, Sendab
     }
 }
 
+/// Curated 1-click Superspace Companion Orb studio presets combining vessel finish,
+/// resting idle projection, expressivity, and studio cabochon eye tint.
+public enum LivingOrbPreset: String, CaseIterable, Equatable, Sendable {
+    case obsidianCalm
+    case mercuryPlayful
+    case quartzMinimal
+    case bronzeStudio
+
+    public var label: String {
+        switch self {
+        case .obsidianCalm: return "Obsidian Calm"
+        case .mercuryPlayful: return "Mercury Playful"
+        case .quartzMinimal: return "Quartz Minimal"
+        case .bronzeStudio: return "Bronze Studio"
+        }
+    }
+
+    public var vesselFinish: LivingOrbVesselFinish {
+        switch self {
+        case .obsidianCalm: return .obsidian
+        case .mercuryPlayful: return .mercury
+        case .quartzMinimal: return .quartz
+        case .bronzeStudio: return .bronze
+        }
+    }
+
+    public var idleStyle: LivingOrbIdleStyle {
+        switch self {
+        case .obsidianCalm: return .horizon
+        case .mercuryPlayful: return .eyes
+        case .quartzMinimal: return .eclipse
+        case .bronzeStudio: return .eyes
+        }
+    }
+
+    public var expressivity: LivingOrbExpressivity {
+        switch self {
+        case .obsidianCalm: return .quiet
+        case .mercuryPlayful: return .playful
+        case .quartzMinimal: return .quiet
+        case .bronzeStudio: return .balanced
+        }
+    }
+
+    public var eyeColor: LivingOrbEyeColor {
+        switch self {
+        case .obsidianCalm: return .glacier
+        case .mercuryPlayful: return .cobalt
+        case .quartzMinimal: return .frost
+        case .bronzeStudio: return .amber
+        }
+    }
+
+    /// Returns the curated preset matching all four Companion attributes, or `nil` for custom blends.
+    public static func matching(
+        vessel: LivingOrbVesselFinish,
+        idleStyle: LivingOrbIdleStyle,
+        expressivity: LivingOrbExpressivity,
+        eyeColor: LivingOrbEyeColor
+    ) -> LivingOrbPreset? {
+        allCases.first {
+            $0.vesselFinish == vessel
+                && $0.idleStyle == idleStyle
+                && $0.expressivity == expressivity
+                && $0.eyeColor == eyeColor
+        }
+    }
+}
+
 /// A single timed beat inside a multi-beat Superspace Companion reaction choreography.
 public struct LivingOrbBeat: Equatable, Sendable {
     public var projection: LivingOrbProjection

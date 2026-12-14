@@ -1317,6 +1317,7 @@ public enum HitAction {
     case retryDocumentReviewDelivery(artifactId: String, revision: Int)
     case setWebPreviewViewportMode(WebPreviewViewportMode)
     case snapWebPreviewToChat
+    case snapSwiftUIPreviewToChat
 }
 
 // MARK: - Multi-Agent Constellation Models
@@ -1939,6 +1940,7 @@ public final class WorkspaceState: @unchecked Sendable {
     // Responsive Web Preview (`Desktop` / `iPhone` 390pt) + Snap to Chat
     public var webPreviewViewportMode: WebPreviewViewportMode = .desktop
     public var onSnapWebPreviewToChat: (() -> Void)?
+    public var onSnapSwiftUIPreviewToChat: (() -> Void)?
 
     public var diffsSlotFocused: Bool {
         get { focusTarget == .diffs }
@@ -2428,6 +2430,23 @@ public final class WorkspaceState: @unchecked Sendable {
     public func setCompanionVesselFinish(_ finish: LivingOrbVesselFinish) {
         companionVesselFinish = finish
         skyOrbAnimator.vesselFinish = finish
+        markDirty()
+    }
+
+    public func applyCompanionPreset(_ preset: LivingOrbPreset, triggerFeedback: Bool = true) {
+        companionVesselFinish = preset.vesselFinish
+        skyOrbAnimator.vesselFinish = preset.vesselFinish
+        companionIdleStyle = preset.idleStyle
+        companionExpressivity = preset.expressivity
+        companionEyeColor = preset.eyeColor
+        skyOrbAnimator.eyeColor = preset.eyeColor
+        if triggerFeedback && !isCompanionOrbProtected {
+            skyOrbAnimator.triggerDecisionZeroPulse(expressivity: preset.expressivity)
+            if preset.idleStyle == .eyes || skyOrbAnimator.projB == .eyes {
+                skyOrbAnimator.applyHoverPerk(normX: 0.35)
+                skyOrbAnimator.triggerAnticipationBlink()
+            }
+        }
         markDirty()
     }
     /// On-device non-deterministic affect director (`FoundationModels` on macOS 26+ with `< 1 ms` `NLEmbedding` fallback).

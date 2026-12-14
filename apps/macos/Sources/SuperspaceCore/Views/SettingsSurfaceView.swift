@@ -33,6 +33,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case focusSettingsSearch
     case clearSettingsSearch
     case setLightMode(Bool)
+    case selectCompanionPreset(LivingOrbPreset)
     case setCompanionEyeColor(LivingOrbEyeColor)
     case setCompanionVesselFinish(LivingOrbVesselFinish)
     case setCompanionExpressivity(LivingOrbExpressivity)
@@ -84,6 +85,7 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case backdropAtmosphere
     case backdropPalette
     case backdropCustomActions
+    case companionPresets
     case companionEyeColor
     case companionVesselFinish
     case companionExpressivity
@@ -210,6 +212,14 @@ public enum SettingsSurfaceView {
         ),
 
         // Companion
+        SettingsRowDescriptor(
+            id: .companionPresets,
+            category: .companion,
+            group: "Living Glass Orb",
+            title: "Curated presets",
+            subtitle: "One-click vessel finish, idle style, expressivity, and eye tint",
+            keywords: ["preset", "style", "theme", "calm", "playful", "minimal", "studio", "obsidian", "mercury", "quartz", "bronze", "orb"]
+        ),
         SettingsRowDescriptor(
             id: .companionEyeColor,
             category: .companion,
@@ -991,6 +1001,15 @@ public enum SettingsSurfaceView {
             let w = min(264, innerW)
             let twoRows = (w < 248)
             return (w, twoRows ? 60 : 28)
+        case .companionPresets:
+            let w = innerW
+            if w >= 516 {
+                return (w, 28)
+            } else if w >= 248 {
+                return (w, 58)
+            } else {
+                return (w, 119)
+            }
         case .companionEyeColor:
             return (min(206, innerW), 26)
         case .companionVesselFinish:
@@ -1034,6 +1053,16 @@ public enum SettingsSurfaceView {
             return backdrop.sourceArtifactId != nil
                 ? "Live-synced via your Backdrop Space artifact"
                 : desc.subtitle
+        case .companionPresets:
+            if let active = LivingOrbPreset.matching(
+                vessel: state.companionVesselFinish,
+                idleStyle: state.companionIdleStyle,
+                expressivity: state.companionExpressivity,
+                eyeColor: state.companionEyeColor
+            ) {
+                return "Active: \(active.label) · Vessel, idle style, expressivity & eyes"
+            }
+            return "Custom blend · One-click curated studio look"
         case .companionEyeColor:
             return "Selected: \(state.companionEyeColor.label) · Never alters amber alerts"
         case .companionVesselFinish:
@@ -1252,6 +1281,40 @@ public enum SettingsSurfaceView {
             }
 
         // MARK: Companion
+        case .companionPresets:
+            let presets = LivingOrbPreset.allCases
+            let activePreset = LivingOrbPreset.matching(
+                vessel: state.companionVesselFinish,
+                idleStyle: state.companionIdleStyle,
+                expressivity: state.companionExpressivity,
+                eyeColor: state.companionEyeColor
+            )
+            let cols: Int = (ch >= 100) ? 1 : ((ch >= 48) ? 2 : presets.count)
+            let gapX: Float = 6
+            let gapY: Float = 6
+            let pillW = max(60, (cw - gapX * Float(max(0, cols - 1))) / Float(max(1, cols)))
+            let pillH: Float = (cols == presets.count) ? ch : 26
+
+            for (idx, preset) in presets.enumerated() {
+                let col = idx % cols
+                let row = idx / cols
+                let px = cx + Float(col) * (pillW + gapX)
+                let py = cy + Float(row) * (pillH + gapY)
+                let pRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pillW), height: CGFloat(pillH))
+                drawVisualSwatchPill(
+                    ctx: ctx,
+                    label: preset.label,
+                    swatchColor: preset.vesselFinish.swatchColor,
+                    secondaryDot: preset.eyeColor.swatchColor,
+                    x: px, y: py, w: pillW, h: pillH,
+                    selected: activePreset == preset,
+                    hovered: isHovered(pRect),
+                    alpha: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(pRect, .selectCompanionPreset(preset), clipBounds)
+            }
+
         case .companionEyeColor:
             let colors = LivingOrbEyeColor.allCases
             let count = Float(colors.count)

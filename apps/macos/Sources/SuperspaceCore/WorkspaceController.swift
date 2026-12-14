@@ -1945,6 +1945,9 @@ public final class WorkspaceController {
         case .snapWebPreviewToChat:
             state.onSnapWebPreviewToChat?()
 
+        case .snapSwiftUIPreviewToChat:
+            state.onSnapSwiftUIPreviewToChat?()
+
         case .artifactArea:
             break
         }
@@ -1975,6 +1978,13 @@ public final class WorkspaceController {
             if state.hasWebSlotOpen {
                 hostDelegate?.syncWebContent()
             }
+
+        case .selectCompanionPreset(let preset):
+            state.applyCompanionPreset(preset, triggerFeedback: true)
+            state.currentPreferences.save(to: preferencesURL)
+            state.composerStatusNote = "Preset · \(preset.label)"
+            state.composerStatusExpiry = state.elapsedTime + 2.4
+            state.markDirty()
 
         case .setCompanionEyeColor(let color):
             state.setCompanionEyeColor(color, triggerFeedback: true)

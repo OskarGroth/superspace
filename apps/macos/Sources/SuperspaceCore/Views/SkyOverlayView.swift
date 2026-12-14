@@ -42,6 +42,33 @@ public enum SkyOverlayView {
         }
         return ("\(state.voiceReplyPersona.displayName) ready", false)
     }
+
+    /// Pure hover micro-whisper for the Sky Capsule Companion Orb derived strictly from trusted
+    /// host-owned runtime counts (never untrusted agent titles or arbitrary prompt text).
+    public static func orbHoverWhisper(state: WorkspaceState) -> (text: String, isNeedsYou: Bool) {
+        let needsYouCount = state.flowNeedsYouCount
+        if needsYouCount > 0 {
+            return ("\(needsYouCount) needs you · Quick actions", true)
+        }
+        let openDecisionCount = state.effectiveFlowSnapshot?.openDecisionCount ?? 0
+        if openDecisionCount > 0 {
+            return ("\(openDecisionCount) open \(openDecisionCount == 1 ? "decision" : "decisions") · Quick actions", false)
+        }
+        let workingCount: Int = {
+            if let snap = state.effectiveFlowSnapshot {
+                return snap.workingCount
+            }
+            let sessionWorking = state.sessions.filter { $0.status == "working" }.count
+            if state.livePhase == "working" || state.livePhase == "starting" {
+                return max(1, sessionWorking)
+            }
+            return sessionWorking
+        }()
+        if workingCount > 0 {
+            return ("\(workingCount) \(workingCount == 1 ? "agent" : "agents") working · Quick actions", false)
+        }
+        return ("All clear · Quick actions", false)
+    }
     /// Tail-fits `text` to `maxWidthPt` so the newest spoken words remain visible inside the composer capsule.
     private static func tailFitText(
         _ text: String,
@@ -1043,21 +1070,84 @@ public enum SkyOverlayView {
                     opacity: voiceHandoffAlpha
                 )
             }
+            var orbHitRect: CGRect? = nil
             if ownsOrb {
                 if ambientBlend > 0.5 {
                     let summonHitRect = (ambientPillExpand < 0.4)
                         ? capsuleRect.insetBy(dx: -4, dy: -4)
                         : orbRect.insetBy(dx: -6, dy: -6)
+                    orbHitRect = summonHitRect
                     ctx.hitRegions.append(HitRegion(
                         rectPt: summonHitRect,
                         action: state.voiceModeActive ? .voiceModeOrbTap : .toggleSpaceSummon
                     ))
                 } else if expClamped > 0.5 {
-                    ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
+                    let fsHitRect = orbRect.insetBy(dx: -4, dy: -4)
+                    orbHitRect = fsHitRect
+                    ctx.hitRegions.append(HitRegion(rectPt: fsHitRect, action: .toggleSkyCards))
                 } else if !hasApprovalCard {
                     let pokePad: CGFloat = (flightT > 0.4) ? 6 : 4
-                    ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -pokePad, dy: -pokePad), action: .tapCompanionOrb))
+                    let pokeHitRect = orbRect.insetBy(dx: -pokePad, dy: -pokePad)
+                    orbHitRect = pokeHitRect
+                    ctx.hitRegions.append(HitRegion(rectPt: pokeHitRect, action: .tapCompanionOrb))
                 }
+            }
+
+            // Functional Hover Micro-Whisper directly above the Sky Capsule Companion Orb
+            // (zero permanent badge, zero continuous animation — 0Hz idle preserved!).
+            if ownsOrb,
+               voiceHandoffAlpha > 0.5,
+               let hoverPt = state.hoverPointPt,
+               let activeOrbHitRect = orbHitRect,
+               activeOrbHitRect.contains(hoverPt),
+               !state.showOrbQuickMenu,
+               !state.voiceModeActive,
+               !state.newSessionSheet.isOpen,
+               !state.pairHostSheet.isOpen {
+                let whisper = Self.orbHoverWhisper(state: state)
+                let padX: Float = 10.0
+                let dotSize: Float = 5.5
+                let dotGap: Float = 6.0
+                let dotReserve: Float = whisper.isNeedsYou ? (dotSize + dotGap) : 0.0
+                let maxPillW = min(max(60, windowW - 24), 320)
+                let maxTextW = max(24, maxPillW - padX * 2 - dotReserve)
+                let fitted = atlas.truncateSingleLine(
+                    text: whisper.text,
+                    role: .medium,
+                    sizePt: 11.0,
+                    maxWidthPt: CGFloat(maxTextW)
+                )
+                let textW = Float(atlas.measureWidth(text: fitted, role: .medium, sizePt: 11.0))
+                let pillW = min(maxPillW, textW + padX * 2 + dotReserve)
+                let pillH: Float = 24
+                let pillX = max(12, min(max(12, windowW - pillW - 12), Float(orbRect.midX) - pillW * 0.5))
+                let pillY = max(12, Float(orbRect.minY) - 32)
+                let whisperAlpha = 0.96 * voiceHandoffAlpha
+
+                ctx.addShadowRect(
+                    x: pillX, y: pillY + 3, w: pillW, h: pillH,
+                    radius: 12, spread: 12,
+                    opacity: mixFloat(0.24, 0.12, light) * voiceHandoffAlpha
+                )
+                ctx.addSkyGlassRect(
+                    x: pillX, y: pillY, w: pillW, h: pillH,
+                    radius: 12, fill: pal.glassFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: whisperAlpha, glassStrength: 1.0
+                )
+                if whisper.isNeedsYou {
+                    ctx.addSolidRect(
+                        x: pillX + padX, y: pillY + (pillH - dotSize) * 0.5,
+                        w: dotSize, h: dotSize, radius: dotSize * 0.5,
+                        fill: pal.warnAmber, opacity: 0.95 * voiceHandoffAlpha
+                    )
+                }
+                ctx.drawLine(
+                    fitted,
+                    x: pillX + padX + dotReserve, y: pillY + 5.0,
+                    role: .medium, sizePt: 11.0,
+                    color: pal.skyTextPrimary, opacity: 0.94 * voiceHandoffAlpha
+                )
             }
 
             let pillContentReveal = (ambientBlend > 0.05) ? smoothstep(0.32, 0.88, ambientPillExpand) : 1.0
