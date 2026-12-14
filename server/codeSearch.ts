@@ -116,49 +116,60 @@ export async function searchWorkspaceCode(
   }
 
   activeSearches += 1;
+  let pendingBackgroundWork: Promise<unknown> | null = null;
+  let released = false;
+  const releaseSlot = () => {
+    if (released) return;
+    released = true;
+    activeSearches = Math.max(0, activeSearches - 1);
+  };
   try {
     const limit = Math.max(1, Math.min(MAX_LIMIT, Math.floor(opts?.limit ?? DEFAULT_LIMIT)));
     const maxFiles = Math.max(1, Math.min(MAX_FILES_SCANNED, Math.floor(opts?.maxFilesScanned ?? MAX_FILES_SCANNED)));
     const deadline = Date.now() + Math.max(50, Math.min(3_000, Math.floor(opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS)));
     const lowerQuery = query.toLowerCase();
 
-    // Upfront root symlink & canonical identity check BEFORE discovery
-    let rootLstat;
-    try {
-      rootLstat = await lstat(cwd);
-    } catch {
-      return { query, matches: [], truncated: false };
-    }
-    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-      return { query, matches: [], truncated: false };
-    }
-    let rootReal: string;
-    try {
-      rootReal = await realpath(cwd);
-    } catch {
-      return { query, matches: [], truncated: false };
-    }
-    if (opts?.expectedCanonicalRoot) {
-      const expected = opts.expectedCanonicalRoot.replace(/\/+$/, '');
-      const actual = rootReal.replace(/\/+$/, '');
-      const ci = process.platform === 'darwin' || process.platform === 'win32';
-      if ((ci ? actual.toLowerCase() : actual) !== (ci ? expected.toLowerCase() : expected)) {
-        return { query, matches: [], truncated: false };
+    // Upfront root symlink & canonical identity check inside deadline + abort race BEFORE discovery
+    const rootCheckPromise = (async () => {
+      const rootLstat = await lstat(cwd);
+      if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) return null;
+      const rootReal = await realpath(cwd);
+      if (opts?.expectedCanonicalRoot) {
+        const expected = opts.expectedCanonicalRoot.replace(/\/+$/, '');
+        const actual = rootReal.replace(/\/+$/, '');
+        const ci = process.platform === 'darwin' || process.platform === 'win32';
+        if ((ci ? actual.toLowerCase() : actual) !== (ci ? expected.toLowerCase() : expected)) {
+          return null;
+        }
       }
+      return rootReal;
+    })().catch(() => null);
+    pendingBackgroundWork = rootCheckPromise;
+
+    const rootRace = await raceWithDeadline(rootCheckPromise, deadline, opts?.signal);
+    if (rootRace.timedOut) {
+      return { query, matches: [], truncated: true };
+    }
+    pendingBackgroundWork = null;
+    const rootReal = rootRace.value;
+    if (!rootReal || opts?.signal?.aborted || Date.now() >= deadline) {
+      return { query, matches: [], truncated: Boolean(opts?.signal?.aborted || Date.now() >= deadline) };
     }
 
     // Pre-canonicalize guardedDirs ONCE per search request
     const preCanonicalizedGuarded = prepareGuardedDirs(guardedDirs);
+    if (opts?.signal?.aborted || Date.now() >= deadline) {
+      return { query, matches: [], truncated: true };
+    }
 
-    // Enforce deadline + abort signal across discovery itself
-    const discoveryRace = await raceWithDeadline(
-      findFiles(cwd, '', maxFiles + 1).catch(() => []),
-      deadline,
-      opts?.signal,
-    );
+    // Enforce deadline + abort signal across discovery itself; retain slot until discovery settles if timed out!
+    const discoveryPromise = findFiles(cwd, '', maxFiles + 1).catch(() => [] as string[]);
+    pendingBackgroundWork = discoveryPromise;
+    const discoveryRace = await raceWithDeadline(discoveryPromise, deadline, opts?.signal);
     if (discoveryRace.timedOut) {
       return { query, matches: [], truncated: true };
     }
+    pendingBackgroundWork = null;
 
     const candidatePaths = discoveryRace.value.slice(0, maxFiles + 1);
     const candidatesTruncated = candidatePaths.length > maxFiles;
@@ -172,72 +183,71 @@ export async function searchWorkspaceCode(
         break;
       }
       const batch = filesToScan.slice(i, i + BATCH_SIZE);
-      const batchRace = await raceWithDeadline(
-        Promise.all(
-          batch.map(async (relPath): Promise<WorkspaceSearchMatch[]> => {
+      const batchPromise = Promise.all(
+        batch.map(async (relPath): Promise<WorkspaceSearchMatch[]> => {
+          if (opts?.signal?.aborted || Date.now() >= deadline) return [];
+          let resolved;
+          try {
+            resolved = await resolveWorkspaceFile(cwd, relPath, guardedDirs, {
+              expectedCanonicalRoot: rootReal,
+              preCanonicalizedGuarded,
+            });
+          } catch {
+            return [];
+          }
+          try {
+            if (resolved.size <= 0 || resolved.size > MAX_FILE_BYTES) return [];
             if (opts?.signal?.aborted || Date.now() >= deadline) return [];
-            let resolved;
-            try {
-              resolved = await resolveWorkspaceFile(cwd, relPath, guardedDirs, {
-                expectedCanonicalRoot: rootReal,
-                preCanonicalizedGuarded,
-              });
-            } catch {
-              return [];
-            }
-            try {
-              if (resolved.size <= 0 || resolved.size > MAX_FILE_BYTES) return [];
+            const buf = Buffer.allocUnsafe(resolved.size);
+            let totalRead = 0;
+            while (totalRead < resolved.size) {
               if (opts?.signal?.aborted || Date.now() >= deadline) return [];
-              const buf = Buffer.allocUnsafe(resolved.size);
-              let totalRead = 0;
-              while (totalRead < resolved.size) {
-                if (opts?.signal?.aborted || Date.now() >= deadline) return [];
-                const { bytesRead } = await resolved.fh.read(buf, totalRead, resolved.size - totalRead, totalRead);
-                if (bytesRead <= 0) break;
-                totalRead += bytesRead;
-              }
-              if (totalRead <= 0) return [];
-              const slice = totalRead === buf.length ? buf : buf.subarray(0, totalRead);
-              // Inspect the ENTIRE bounded buffer for NUL bytes (catches late binary NULs past 4 KiB)
-              if (slice.includes(0)) return [];
-              let text: string;
-              try {
-                text = fatalUtf8Decoder.decode(slice);
-              } catch {
-                return [];
-              }
-              if (!text.toLowerCase().includes(lowerQuery)) return [];
-
-              const fileMatches: WorkspaceSearchMatch[] = [];
-              const lines = text.split(/\r\n|\n|\r/);
-              for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-                const rawLine = lines[lineIdx]!;
-                const colIdx = rawLine.toLowerCase().indexOf(lowerQuery);
-                if (colIdx < 0) continue;
-                fileMatches.push({
-                  path: resolved.relPath,
-                  line: lineIdx + 1,
-                  column: colIdx + 1,
-                  preview: sanitizePreview(rawLine, colIdx, query.length),
-                });
-                if (fileMatches.length >= MAX_MATCHES_PER_FILE) break;
-              }
-              return fileMatches;
+              const { bytesRead } = await resolved.fh.read(buf, totalRead, resolved.size - totalRead, totalRead);
+              if (bytesRead <= 0) break;
+              totalRead += bytesRead;
+            }
+            if (totalRead <= 0) return [];
+            const slice = totalRead === buf.length ? buf : buf.subarray(0, totalRead);
+            // Inspect the ENTIRE bounded buffer for NUL bytes (catches late binary NULs past 4 KiB)
+            if (slice.includes(0)) return [];
+            let text: string;
+            try {
+              text = fatalUtf8Decoder.decode(slice);
             } catch {
               return [];
-            } finally {
-              await resolved.fh.close().catch(() => {});
             }
-          }),
-        ),
-        deadline,
-        opts?.signal,
+            if (!text.toLowerCase().includes(lowerQuery)) return [];
+
+            const fileMatches: WorkspaceSearchMatch[] = [];
+            const lines = text.split(/\r\n|\n|\r/);
+            for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+              const rawLine = lines[lineIdx]!;
+              const colIdx = rawLine.toLowerCase().indexOf(lowerQuery);
+              if (colIdx < 0) continue;
+              fileMatches.push({
+                path: resolved.relPath,
+                line: lineIdx + 1,
+                column: colIdx + 1,
+                preview: sanitizePreview(rawLine, colIdx, query.length),
+              });
+              if (fileMatches.length >= MAX_MATCHES_PER_FILE) break;
+            }
+            return fileMatches;
+          } catch {
+            return [];
+          } finally {
+            await resolved.fh.close().catch(() => {});
+          }
+        }),
       );
+      pendingBackgroundWork = batchPromise;
+      const batchRace = await raceWithDeadline(batchPromise, deadline, opts?.signal);
 
       if (batchRace.timedOut) {
         limitOrDeadlineTruncated = true;
         break;
       }
+      pendingBackgroundWork = null;
 
       for (const fileHits of batchRace.value) {
         if (fileHits.length === 0) continue;
@@ -259,6 +269,11 @@ export async function searchWorkspaceCode(
       truncated: candidatesTruncated || limitOrDeadlineTruncated,
     };
   } finally {
-    activeSearches = Math.max(0, activeSearches - 1);
+    if (pendingBackgroundWork) {
+      // Retain concurrency slot until underlying timed-out discovery/batch promise settles!
+      void pendingBackgroundWork.finally(releaseSlot);
+    } else {
+      releaseSlot();
+    }
   }
 }

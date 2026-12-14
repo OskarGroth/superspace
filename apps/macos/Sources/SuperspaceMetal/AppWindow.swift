@@ -683,11 +683,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.onSnapCapturedAppWindow = { [weak self] in
             guard let self else { return }
             let rawApp = self.state.capturedAppWindow?.appName ?? "window"
+            let initSessionId = self.state.activeSessionId
+            let initOrigin = self.client.originString
             let bridge = self.appWindowBridge
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let png = bridge.captureCurrentFramePNG()
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    // Never stage a delayed capture into a different session or host!
+                    guard self.state.activeSessionId == initSessionId,
+                          self.client.originString == initOrigin else {
+                        return
+                    }
                     guard let png, !png.isEmpty else {
                         self.state.composerStatusNote = "No live window frame available"
                         self.state.composerStatusExpiry = self.state.elapsedTime + 2.6

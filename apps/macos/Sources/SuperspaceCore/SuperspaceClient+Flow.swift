@@ -801,11 +801,18 @@ public extension SuperspaceClient {
     }
 
     @discardableResult
-    func snoozeFlowItem(itemId: String, revision: String, durationMs: Int = 900_000) async -> Bool {
-        let captured = snapshotRequestContextWithHostGen()
-        let ctx = captured.context
-        let myHostGen = captured.hostGen
-        guard !itemId.isEmpty,
+    internal func snoozeFlowItem(
+        itemId: String,
+        revision: String,
+        durationMs: Int = 900_000,
+        capturedContext: AtomicRequestContext? = nil,
+        capturedHostGen: UInt64? = nil
+    ) async -> Bool {
+        let fallback = snapshotRequestContextWithHostGen()
+        let ctx = capturedContext ?? fallback.context
+        let myHostGen = capturedHostGen ?? fallback.hostGen
+        guard stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+              !itemId.isEmpty,
               let url = URL(string: "/api/flow/snooze", relativeTo: ctx.baseURL) else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -838,11 +845,16 @@ public extension SuperspaceClient {
     }
 
     @discardableResult
-    func unsnoozeFlowItem(itemId: String) async -> Bool {
-        let captured = snapshotRequestContextWithHostGen()
-        let ctx = captured.context
-        let myHostGen = captured.hostGen
-        guard let encoded = Self.encodePathSegment(itemId),
+    internal func unsnoozeFlowItem(
+        itemId: String,
+        capturedContext: AtomicRequestContext? = nil,
+        capturedHostGen: UInt64? = nil
+    ) async -> Bool {
+        let fallback = snapshotRequestContextWithHostGen()
+        let ctx = capturedContext ?? fallback.context
+        let myHostGen = capturedHostGen ?? fallback.hostGen
+        guard stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+              let encoded = Self.encodePathSegment(itemId),
               let url = URL(string: "/api/flow/snooze/\(encoded)", relativeTo: ctx.baseURL) else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
@@ -869,11 +881,18 @@ public extension SuperspaceClient {
     }
 
     @discardableResult
-    func submitDecisionChoice(artifactId: String, optionId: String, expectedRevision: Int) async -> Bool {
-        let captured = snapshotRequestContextWithHostGen()
-        let ctx = captured.context
-        let myHostGen = captured.hostGen
-        guard let encoded = Self.encodePathSegment(artifactId),
+    internal func submitDecisionChoice(
+        artifactId: String,
+        optionId: String,
+        expectedRevision: Int,
+        capturedContext: AtomicRequestContext? = nil,
+        capturedHostGen: UInt64? = nil
+    ) async -> Bool {
+        let fallback = snapshotRequestContextWithHostGen()
+        let ctx = capturedContext ?? fallback.context
+        let myHostGen = capturedHostGen ?? fallback.hostGen
+        guard stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+              let encoded = Self.encodePathSegment(artifactId),
               !optionId.isEmpty,
               let url = URL(string: "/api/artifacts/\(encoded)/review", relativeTo: ctx.baseURL) else { return false }
         let stableClientId = "native-dec-\(artifactId)-\(expectedRevision)-\(optionId)"

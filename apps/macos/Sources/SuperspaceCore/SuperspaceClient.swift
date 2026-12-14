@@ -1462,9 +1462,14 @@ public final class SuperspaceClient: @unchecked Sendable {
             DispatchQueue.main.async(execute: applyOptimisticUI)
         }
 
-        // 3. Deliver asynchronously with stable `clientId`.
+        // 3. Deliver asynchronously with stable `clientId`, bound to the initiating host snapshot.
+        let captured = snapshotRequestContextWithHostGen()
         Task { [weak self] in
-            await self?.deliverOutboxMessage(outboxMessage)
+            await self?.deliverOutboxMessage(
+                outboxMessage,
+                capturedContext: captured.context,
+                capturedHostGen: captured.hostGen
+            )
         }
         return true
     }
@@ -1517,19 +1522,36 @@ public final class SuperspaceClient: @unchecked Sendable {
             DispatchQueue.main.async(execute: updateUI)
         }
 
+        let captured = snapshotRequestContextWithHostGen()
         for msg in toRetry {
             Task { [weak self] in
-                await self?.deliverOutboxMessage(msg)
+                await self?.deliverOutboxMessage(
+                    msg,
+                    capturedContext: captured.context,
+                    capturedHostGen: captured.hostGen
+                )
             }
         }
     }
 
-    private func deliverOutboxMessage(_ message: OutboxMessage) async {
-        if self.verifiedSecret == nil {
+    private func deliverOutboxMessage(
+        _ message: OutboxMessage,
+        capturedContext: AtomicRequestContext? = nil,
+        capturedHostGen: UInt64? = nil
+    ) async {
+        let fallback = snapshotRequestContextWithHostGen()
+        let myHostGen = capturedHostGen ?? fallback.hostGen
+        var ctx = capturedContext ?? fallback.context
+        if ctx.verifiedSecret == nil {
+            guard stateLock.withLock({ self.hostSwitchGen == myHostGen }) else { return }
             await self.verifyPairingSecret()
+            let refreshed = snapshotRequestContextWithHostGen()
+            guard refreshed.hostGen == myHostGen else { return }
+            ctx = refreshed.context
         }
+        guard stateLock.withLock({ self.hostSwitchGen == myHostGen }) else { return }
         guard let encodedId = Self.encodePathSegment(message.sessionId),
-              let url = URL(string: "/api/sessions/\(encodedId)/messages", relativeTo: self.baseURL) else {
+              let url = URL(string: "/api/sessions/\(encodedId)/messages", relativeTo: ctx.baseURL) else {
             self.markOutboxMessageFailed(
                 sessionId: message.sessionId,
                 clientId: message.clientId,
@@ -1556,10 +1578,21 @@ public final class SuperspaceClient: @unchecked Sendable {
         if !message.attachments.isEmpty {
             body["attachments"] = message.attachments.map { $0.apiPayload }
         }
-        let req = self.makeAuthenticatedPost(url: url, body: body)
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(ctx.origin, forHTTPHeaderField: "Origin")
+        if let devId = clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
+        guard stateLock.withLock({ self.hostSwitchGen == myHostGen }) else { return }
         do {
-            let (data, resp) = try await self.session.data(for: req)
+            let (data, resp) = try await ctx.session.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200..<300).contains(status) {
                 // Mark POST-confirmed and keep in outbox as `.sending` until SSE echo reconciles it cleanly.

@@ -3456,10 +3456,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     try {
       if (url.searchParams.get('meta') === '1') {
         if (req.method !== 'GET') return json(res, { error: 'Method not allowed' }, 405);
-        return json(res, await readFilePreviewMeta(cwd, relPath, fileGuarded));
+        return json(res, await readFilePreviewMeta(cwd, relPath, fileGuarded, { expectedCanonicalRoot: cwd }));
       }
       res.setHeader('Permissions-Policy', SANDBOX_PERMISSIONS_POLICY);
-      await streamFilePreview(req, res, cwd, relPath, fileGuarded);
+      await streamFilePreview(req, res, cwd, relPath, fileGuarded, { expectedCanonicalRoot: cwd });
       return;
     } catch (err) {
       if (err instanceof FilePreviewError) {

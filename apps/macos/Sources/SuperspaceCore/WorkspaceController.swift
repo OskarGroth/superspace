@@ -1443,7 +1443,15 @@ public final class WorkspaceController {
                 return
             }
             if let client {
-                Task { _ = await client.grantSimAccess(sessionId: sessionId, udid: udid) }
+                let captured = client.snapshotRequestContextWithHostGen()
+                Task {
+                    _ = await client.grantSimAccess(
+                        sessionId: sessionId,
+                        udid: udid,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
             } else {
                 let nowMs = Date().timeIntervalSince1970 * 1000.0
                 let devName = state.swiftuiSimulators.first(where: { $0.udid.caseInsensitiveCompare(udid) == .orderedSame })?.name
@@ -1469,7 +1477,14 @@ public final class WorkspaceController {
                 // Keep grant visible until host confirms DELETE 2xx (never falsely display revoked on network failure!)
                 state.composerStatusNote = "Revoking Simulator access…"
                 state.composerStatusExpiry = state.elapsedTime + 2.5
-                Task { _ = await client.revokeSimGrant(grantId: grantId) }
+                let captured = client.snapshotRequestContextWithHostGen()
+                Task {
+                    _ = await client.revokeSimGrant(
+                        grantId: grantId,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
             } else {
                 state.simGrants.removeAll { $0.id == grantId }
                 state.composerStatusNote = "Simulator access revoked"
@@ -1559,14 +1574,30 @@ public final class WorkspaceController {
             state.composerStatusExpiry = state.elapsedTime + 2.2
             state.markDirty()
             if let client {
-                Task { _ = await client.snoozeFlowItem(itemId: itemId, revision: revision, durationMs: durationMs) }
+                let captured = client.snapshotRequestContextWithHostGen()
+                Task {
+                    _ = await client.snoozeFlowItem(
+                        itemId: itemId,
+                        revision: revision,
+                        durationMs: durationMs,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
             }
 
         case .unsnoozeFlowItem(let itemId):
             optimisticallyUnsnoozeFlowItem(itemId: itemId)
             state.markDirty()
             if let client {
-                Task { _ = await client.unsnoozeFlowItem(itemId: itemId) }
+                let captured = client.snapshotRequestContextWithHostGen()
+                Task {
+                    _ = await client.unsnoozeFlowItem(
+                        itemId: itemId,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
             }
 
         case .peekFlowProof(let proof):
@@ -1586,12 +1617,15 @@ public final class WorkspaceController {
                 state.composerStatusExpiry = state.elapsedTime + 2.2
                 state.markDirty()
             } else if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
                 let targetState = state
                 Task { [weak targetState] in
                     let ok = await client.submitDecisionChoice(
                         artifactId: artifactId,
                         optionId: optionId,
-                        expectedRevision: expectedRevision
+                        expectedRevision: expectedRevision,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
                     )
                     if ok {
                         DispatchQueue.main.async {

@@ -667,8 +667,9 @@ export async function readFilePreviewMeta(
   rootDir: string,
   relPath: string,
   guardedDirs?: readonly string[],
+  opts?: ResolveWorkspaceFileOptions,
 ): Promise<FilePreviewMeta> {
-  const resolved = await resolveWorkspaceFile(rootDir, relPath, guardedDirs);
+  const resolved = await resolveWorkspaceFile(rootDir, relPath, guardedDirs, opts);
   try {
     const head = await readHead(resolved.fh, resolved.size);
     const { kind, mime } = classifyFromHandleHead(head, resolved.name);
@@ -760,8 +761,9 @@ export async function streamFilePreview(
   rootDir: string,
   relPath: string,
   guardedDirs?: readonly string[],
+  opts?: ResolveWorkspaceFileOptions,
 ): Promise<void> {
-  const resolved = await resolveWorkspaceFile(rootDir, relPath, guardedDirs);
+  const resolved = await resolveWorkspaceFile(rootDir, relPath, guardedDirs, opts);
   try {
     const head = await readHead(resolved.fh, resolved.size);
     const { kind, mime } = classifyFromHandleHead(head, resolved.name);

@@ -127,13 +127,20 @@ public extension SuperspaceClient {
     /// Explicitly grants an active session time-bounded access to a Simulator UDID
     /// (`POST /api/swiftui/simulators/grants` via an atomic host/auth request snapshot).
     @discardableResult
-    func grantSimAccess(sessionId: String, udid: String, ttlMs: Int = 900_000) async -> SimGrantModel? {
+    internal func grantSimAccess(
+        sessionId: String,
+        udid: String,
+        ttlMs: Int = 900_000,
+        capturedContext: AtomicRequestContext? = nil,
+        capturedHostGen: UInt64? = nil
+    ) async -> SimGrantModel? {
         let cleanSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUdid = udid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let captured = snapshotRequestContextWithHostGen()
-        let ctx = captured.context
-        let myHostGen = captured.hostGen
-        guard !cleanSid.isEmpty,
+        let fallback = snapshotRequestContextWithHostGen()
+        let ctx = capturedContext ?? fallback.context
+        let myHostGen = capturedHostGen ?? fallback.hostGen
+        guard stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+              !cleanSid.isEmpty,
               !cleanUdid.isEmpty,
               let url = URL(string: "/api/swiftui/simulators/grants", relativeTo: ctx.baseURL) else {
             return nil
@@ -197,12 +204,17 @@ public extension SuperspaceClient {
 
     /// Immediately revokes an active human Simulator grant (`DELETE /api/swiftui/simulators/grants/<id>`).
     @discardableResult
-    func revokeSimGrant(grantId: String) async -> Bool {
+    internal func revokeSimGrant(
+        grantId: String,
+        capturedContext: AtomicRequestContext? = nil,
+        capturedHostGen: UInt64? = nil
+    ) async -> Bool {
         let cleanId = grantId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let captured = snapshotRequestContextWithHostGen()
-        let ctx = captured.context
-        let myHostGen = captured.hostGen
-        guard !cleanId.isEmpty,
+        let fallback = snapshotRequestContextWithHostGen()
+        let ctx = capturedContext ?? fallback.context
+        let myHostGen = capturedHostGen ?? fallback.hostGen
+        guard stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+              !cleanId.isEmpty,
               let encoded = Self.encodePathSegment(cleanId),
               let url = URL(string: "/api/swiftui/simulators/grants/\(encoded)", relativeTo: ctx.baseURL) else {
             return false
