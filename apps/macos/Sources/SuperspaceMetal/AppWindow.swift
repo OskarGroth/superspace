@@ -633,6 +633,19 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 using: self.client
             )
         }
+        state.onTriggerVoicePulse = { [weak self] brief in
+            guard let self, !self.inHarnessMode else { return }
+            let trimmed = brief.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            self.voiceOutput.speak(
+                text: trimmed,
+                entryId: "voice-pulse-\(Int(Date().timeIntervalSince1970 * 1000))",
+                voice: self.state.voiceReplyPersona,
+                sanitize: false,
+                summaryMode: false,
+                using: self.client
+            )
+        }
         voiceOutput.onSpeakingStateChanged = { [weak self] isSpeaking, entryId, spokenText in
             guard let self else { return }
             self.state.isSpeakingReply = isSpeaking
@@ -2557,7 +2570,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         switch cmd {
         case .activatePreviewPort:
             userRequestedPreviewPort = true
-        case .selectArtifact(let aid):
+        case .selectArtifact(let aid), .openArtifactFullscreen(let aid):
             if let art = state.spaceArtifacts.first(where: { $0.id == aid }),
                (art.kind == "visual" || art.kind == "preview") {
                 userRequestedPreviewPort = false
@@ -3310,11 +3323,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         if let region = topHitRegion(at: pt) {
-            // While `⌘K` Command Palette is open, only allow executing a palette item or clicking inside the card
+            // While `⌘K` Command Palette is open, allow executing palette items, breadcrumb back, or dismissing outside
             if renderer.commandPalette.isOpen {
                 if case .executePaletteItem(let cmd) = region.action {
                     updatePreviewIntent(forPaletteCommand: cmd)
                     controller.executePaletteCommand(cmd)
+                    return
+                }
+                if case .exitPaletteActionPanel = region.action {
+                    controller.handle(action: .exitPaletteActionPanel)
                     return
                 }
                 if !paletteRect.contains(pt) {
@@ -3986,7 +4003,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.handle(action: .toggleVoice)
             return true
         case "k":
-            controller.toggleCommandPalette()
+            if controller.commandPalette.isOpen {
+                if controller.commandPalette.isInActionPanel {
+                    _ = controller.commandPalette.exitActionPanel()
+                    state.markDirty()
+                } else if controller.commandPalette.enterActionPanel() {
+                    state.markDirty()
+                } else {
+                    controller.toggleCommandPalette()
+                }
+            } else {
+                controller.toggleCommandPalette()
+            }
             return true
         case "f":
             if state.companionSlots.contains(.settings) && !state.composerFocused && !state.terminalFocused {
@@ -4652,107 +4680,36 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         // Safe hands-free voice approval / multiple-choice selection when a host-owned request is pending in Voice Mode.
         // Security invariants:
         // 1. Validate exact session AND exact `(requestId, revision)` captured when the user started speaking.
-        // 2. Refuse `.allowOnce` / `.selectOption` during TTS playback or within its 650ms acoustic tail (zero self-approval!).
-        // 3. NEVER grant `.allowAlways` or bypass `defaultToNo` by voice.
-        if state.voiceModeActive, let pendingReq = state.pendingRequests.first {
-            let capturedSid = voiceModeUtteranceSessionId ?? state.activeSessionId
-            let boundTarget = voiceModeApprovalTarget
+        // Safe Voice Pulse hands-free navigation/triage commands ("brief me", "show proof", "snooze", "open thread").
+        // HARD SECURITY INVARIANT: Voice Pulse commands NEVER approve, deny, or resolve runtime approvals or decisions.
+        if state.voiceModeActive, let pulseCmd = VoicePulseCommand.parse(trimmed) {
+            voiceOutput.stop(fadeMs: 20)
+            _ = controller.handleVoicePulseCommand(pulseCmd)
+            requestRender()
+            return
+        }
+
+        // HARD SECURITY INVARIANT: While a runtime approval/question/plan request is pending in Voice Mode,
+        // NEVER execute approval automatically by voice — keep the visual approval card visible and require an explicit human tap!
+        if state.voiceModeActive, state.pendingRequests.first != nil {
             voiceModeApprovalTarget = nil
+            state.composerStatusNote = "Tap Allow or Deny on screen to confirm"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+            state.markDirty()
+            requestRender()
+            return
+        }
 
-            guard let activeSid = state.activeSessionId, capturedSid == activeSid else {
-                state.composerStatusNote = "Session changed — confirm on screen"
-                state.composerStatusExpiry = state.elapsedTime + 2.4
-                state.markDirty()
-                requestRender()
-                return
+        if state.voiceModeActive && VoicePulseCommand.isDisallowedApprovalUtterance(trimmed) && state.flowNeedsYouCount > 0 {
+            if !state.companionSlots.contains(.flow) {
+                controller.handle(action: .toggleSlot(.flow))
             }
-            guard let target = boundTarget,
-                  target.sessionId == activeSid,
-                  target.requestId == pendingReq.requestId,
-                  target.revision == pendingReq.revision else {
-                state.composerStatusNote = "New request arrived — please confirm again"
-                state.composerStatusExpiry = state.elapsedTime + 2.5
-                state.markDirty()
-                requestRender()
-                return
+            if state.hasPeekableCompanionSlot {
+                state.voiceModePeekVisible = true
+                state.syncVoiceModePeekSpring()
             }
-
-            let firstQ = pendingReq.questions.first
-            let optLabels = firstQ?.options.map(\.label) ?? []
-            if let decision = VoiceApprovalCommandMatcher.match(
-                transcript: trimmed,
-                requestKind: pendingReq.kind,
-                defaultToNo: pendingReq.defaultToNo,
-                questionOptions: optLabels
-            ) {
-                let inTTSGuardWindow = voiceOutput.isSpeaking || (CFAbsoluteTimeGetCurrent() < voiceModeLastTTSEndedAt + 0.65)
-                switch decision {
-                case .allowOnce:
-                    guard !inTTSGuardWindow else {
-                        state.composerStatusNote = "Wait for speech to finish, then say allow once"
-                        state.composerStatusExpiry = state.elapsedTime + 2.5
-                        state.markDirty()
-                        requestRender()
-                        return
-                    }
-                    // Strictly single-action allow (`remember: nil`) — NEVER `.allowAlways` by voice!
-                    controller.handle(action: .approveRequest(
-                        requestId: pendingReq.requestId,
-                        remember: nil,
-                        mode: nil,
-                        revision: pendingReq.revision,
-                        ended: pendingReq.ended
-                    ))
-                    state.composerStatusNote = "Allowed once by voice"
-                    state.composerStatusExpiry = state.elapsedTime + 2.4
-                case .deny:
-                    voiceOutput.stop(fadeMs: 20)
-                    controller.handle(action: .denyRequest(
-                        requestId: pendingReq.requestId,
-                        cancel: false,
-                        revision: pendingReq.revision,
-                        ended: pendingReq.ended
-                    ))
-                    state.composerStatusNote = "Denied by voice"
-                    state.composerStatusExpiry = state.elapsedTime + 2.4
-                case .selectOption(_, let label):
-                    guard !inTTSGuardWindow else {
-                        state.composerStatusNote = "Wait for speech to finish, then choose an option"
-                        state.composerStatusExpiry = state.elapsedTime + 2.5
-                        state.markDirty()
-                        requestRender()
-                        return
-                    }
-                    if let q = firstQ {
-                        controller.handle(action: .selectQuestionOption(
-                            requestId: pendingReq.requestId,
-                            question: q.question,
-                            option: label,
-                            revision: pendingReq.revision,
-                            ended: pendingReq.ended
-                        ))
-                        if pendingReq.questions.count == 1 {
-                            controller.handle(action: .submitQuestionAnswers(
-                                requestId: pendingReq.requestId,
-                                revision: pendingReq.revision,
-                                ended: pendingReq.ended
-                            ))
-                        }
-                        state.composerStatusNote = "Selected “\(label)” by voice"
-                        state.composerStatusExpiry = state.elapsedTime + 2.4
-                    }
-                case .requiresClickToApprove:
-                    state.composerStatusNote = "Sensitive action — click Allow to confirm, or say deny"
-                    state.composerStatusExpiry = state.elapsedTime + 3.0
-                }
-                state.markDirty()
-                requestRender()
-                return
-            }
-            state.composerStatusNote = pendingReq.defaultToNo
-                ? "Click Allow to confirm, or say deny"
-                : "Say “allow once” or “deny”"
-            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.composerStatusNote = "Tap Allow on screen to confirm"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
             state.markDirty()
             requestRender()
             return
@@ -5336,10 +5293,26 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // 0. Active Liquid Glass `⌘K` Command Palette typing & navigation
+        // 0. Active Liquid Glass `⌘K` Command Palette (2-stage Raycast Action Panel) typing & navigation
         if renderer.commandPalette.isOpen {
-            if event.keyCode == 53 { // Escape
-                controller.setFocus(.none)
+            if event.keyCode == 53 { // Escape pops Stage-2 Action Panel before closing palette
+                if renderer.commandPalette.exitActionPanel() {
+                    state.markDirty()
+                } else {
+                    controller.setFocus(.none)
+                }
+                return
+            }
+            if event.keyCode == 124 { // Right Arrow enters Stage-2 Action Panel (cursor is always at end of query)
+                if !renderer.commandPalette.isInActionPanel && renderer.commandPalette.enterActionPanel() {
+                    state.markDirty()
+                }
+                return
+            }
+            if event.keyCode == 123 { // Left Arrow exits Stage-2 Action Panel back to root results
+                if renderer.commandPalette.exitActionPanel() {
+                    state.markDirty()
+                }
                 return
             }
             if event.keyCode == 126 { // Up Arrow
@@ -5362,18 +5335,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
             if event.keyCode == 51 { // Backspace
-                var q = renderer.commandPalette.query
-                if !q.isEmpty {
-                    q.removeLast()
-                    renderer.commandPalette.updateQuery(q, state: state)
-                    state.markDirty()
+                if renderer.commandPalette.isInActionPanel {
+                    var sq = renderer.commandPalette.subActionQuery
+                    if !sq.isEmpty {
+                        sq.removeLast()
+                        renderer.commandPalette.updateSubActionQuery(sq)
+                        state.markDirty()
+                    }
+                } else {
+                    var q = renderer.commandPalette.query
+                    if !q.isEmpty {
+                        q.removeLast()
+                        renderer.commandPalette.updateQuery(q, state: state)
+                        state.markDirty()
+                    }
                 }
                 return
             }
             if !flags.contains(.command) && !flags.contains(.control),
                let typed = event.characters, !typed.isEmpty,
                typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                renderer.commandPalette.updateQuery(renderer.commandPalette.query + typed, state: state)
+                if renderer.commandPalette.isInActionPanel {
+                    renderer.commandPalette.updateSubActionQuery(renderer.commandPalette.subActionQuery + typed)
+                } else {
+                    renderer.commandPalette.updateQuery(renderer.commandPalette.query + typed, state: state)
+                }
                 state.markDirty()
                 return
             }
@@ -5602,7 +5588,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if renderer.commandPalette.isOpen {
             if !pasteStr.isEmpty {
                 let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
-                renderer.commandPalette.updateQuery(renderer.commandPalette.query + singleLine, state: state)
+                if renderer.commandPalette.isInActionPanel {
+                    renderer.commandPalette.updateSubActionQuery(renderer.commandPalette.subActionQuery + singleLine)
+                } else {
+                    renderer.commandPalette.updateQuery(renderer.commandPalette.query + singleLine, state: state)
+                }
                 state.markDirty()
             }
             return

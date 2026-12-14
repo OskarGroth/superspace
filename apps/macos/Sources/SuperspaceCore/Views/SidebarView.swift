@@ -8,6 +8,9 @@ public struct SidebarSessionRow: Equatable, Sendable {
     public let session: SessionItem
     public let depth: Int // 0 = root, 1 = child / blind review
     public let runningChildCount: Int
+    public let totalChildCount: Int
+    public let isCollapsed: Bool
+    public let hasAttentionInSubtree: Bool
     public let isReview: Bool
     public let isLastChild: Bool
     public let needsAttention: Bool
@@ -16,6 +19,9 @@ public struct SidebarSessionRow: Equatable, Sendable {
         session: SessionItem,
         depth: Int,
         runningChildCount: Int,
+        totalChildCount: Int = 0,
+        isCollapsed: Bool = false,
+        hasAttentionInSubtree: Bool = false,
         isReview: Bool,
         isLastChild: Bool,
         needsAttention: Bool
@@ -23,6 +29,9 @@ public struct SidebarSessionRow: Equatable, Sendable {
         self.session = session
         self.depth = depth
         self.runningChildCount = runningChildCount
+        self.totalChildCount = totalChildCount
+        self.isCollapsed = isCollapsed
+        self.hasAttentionInSubtree = hasAttentionInSubtree
         self.isReview = isReview
         self.isLastChild = isLastChild
         self.needsAttention = needsAttention
@@ -31,11 +40,30 @@ public struct SidebarSessionRow: Equatable, Sendable {
 
 /// Stateless frameless open-canvas Lineage Sidebar view (`Sessions`, `+ New`, and `Artifacts`).
 public enum SidebarView {
+    /// Default collapsed visible cap for the Artifacts list before the `Show more` toggle expands all artifacts.
+    public static let collapsedArtifactsLimit: Int = 6
+
+    /// Extracts a concise 1-line active status whisper for a working child session (never empty/whitespace).
+    public static func activeChildWhisper(for session: SessionItem) -> String? {
+        guard session.status == "working" else { return nil }
+        if let g = session.glance?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            return g
+        }
+        if let n = session.agentNote?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+            return n
+        }
+        return nil
+    }
+
     /// Builds deterministic lineage-ordered session rows:
     /// - Recursively traverses grandchildren and deeper worker trees (with cycle protection)
-    /// - Aggregates `needsAttention` and `runningChildCount` upward across the entire subtree
+    /// - Aggregates `needsAttention`, `runningChildCount`, and `totalChildCount` upward across the entire subtree
+    /// - Supports collapsible root subtrees (`collapsedRootIds`), rolling up child attention to the collapsed root
     /// - Pins root sessions that need attention (or have any descendant needing attention) at the top
-    public static func orderedLineageRows(from sessions: [SessionItem]) -> [SidebarSessionRow] {
+    public static func orderedLineageRows(
+        from sessions: [SessionItem],
+        collapsedRootIds: Set<String> = []
+    ) -> [SidebarSessionRow] {
         guard !sessions.isEmpty else { return [] }
         let byId = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
         var childrenByParent: [String: [SessionItem]] = [:]
@@ -63,29 +91,32 @@ public enum SidebarView {
             markReachable(s.id)
         }
 
-        func subtreeStats(_ id: String, seen: inout Set<String>) -> (anyAttention: Bool, runningDescendants: Int) {
-            guard seen.insert(id).inserted else { return (false, 0) }
+        func subtreeStats(_ id: String, seen: inout Set<String>) -> (anyAttention: Bool, runningDescendants: Int, totalDescendants: Int) {
+            guard seen.insert(id).inserted else { return (false, 0, 0) }
             let node = byId[id]
             var anyAttn = node?.needsAttention ?? false
             var running = 0
+            var total = 0
             for child in childrenByParent[id] ?? [] {
+                total += 1
                 if child.status == "working" { running += 1 }
                 let sub = subtreeStats(child.id, seen: &seen)
                 if sub.anyAttention { anyAttn = true }
                 running += sub.runningDescendants
+                total += sub.totalDescendants
             }
-            return (anyAttn, running)
+            return (anyAttn, running, total)
         }
 
-        var urgentRoots: [(SessionItem, Int)] = []
-        var normalRoots: [(SessionItem, Int)] = []
+        var urgentRoots: [(SessionItem, Int, Int, Bool)] = []
+        var normalRoots: [(SessionItem, Int, Int, Bool)] = []
         for root in roots {
             var seen = Set<String>()
             let stats = subtreeStats(root.id, seen: &seen)
             if stats.anyAttention {
-                urgentRoots.append((root, stats.runningDescendants))
+                urgentRoots.append((root, stats.runningDescendants, stats.totalDescendants, stats.anyAttention))
             } else {
-                normalRoots.append((root, stats.runningDescendants))
+                normalRoots.append((root, stats.runningDescendants, stats.totalDescendants, stats.anyAttention))
             }
         }
 
@@ -103,6 +134,9 @@ public enum SidebarView {
                     session: child,
                     depth: depth,
                     runningChildCount: childStats.runningDescendants,
+                    totalChildCount: childStats.totalDescendants,
+                    isCollapsed: false,
+                    hasAttentionInSubtree: childStats.anyAttention,
                     isReview: child.reviewOf != nil,
                     isLastChild: idx == kids.count - 1 && (childrenByParent[child.id]?.isEmpty != false),
                     needsAttention: child.needsAttention
@@ -111,17 +145,23 @@ public enum SidebarView {
             }
         }
 
-        for (root, runningCount) in urgentRoots + normalRoots {
+        for (root, runningCount, totalCount, anyAttn) in urgentRoots + normalRoots {
             guard emitted.insert(root.id).inserted else { continue }
+            let isCollapsed = (totalCount > 0 && collapsedRootIds.contains(root.id))
             rows.append(SidebarSessionRow(
                 session: root,
                 depth: 0,
                 runningChildCount: runningCount,
+                totalChildCount: totalCount,
+                isCollapsed: isCollapsed,
+                hasAttentionInSubtree: anyAttn,
                 isReview: root.reviewOf != nil,
                 isLastChild: false,
-                needsAttention: root.needsAttention
+                needsAttention: root.needsAttention || (isCollapsed && anyAttn)
             ))
-            appendDescendants(of: root.id, depth: 1)
+            if !isCollapsed {
+                appendDescendants(of: root.id, depth: 1)
+            }
         }
         return rows
     }
@@ -151,32 +191,65 @@ public enum SidebarView {
         let headerBaseY: Float = (state.presentationMode == .osPlane) ? (14 + topInset) : (46 + topInset)
         let listTopY: Float = headerBaseY + 26
 
-        let lineageRows = orderedLineageRows(from: state.sessions)
+        let lineageRows = orderedLineageRows(from: state.sessions, collapsedRootIds: state.collapsedSidebarRootIds)
         let hasArtifacts = !state.spaceArtifacts.isEmpty
-        let artifactSectionH: Float = hasArtifacts ? min(228, Float(min(6, state.spaceArtifacts.count)) * 33 + 38) : 0
-        let sessionsBottomY: Float = hasArtifacts
-            ? max(listTopY + 96, windowH - artifactSectionH - 12)
-            : (windowH - 16)
-        let sessionsViewportH = max(48, sessionsBottomY - listTopY)
+        let visibleArtifacts: [SpaceArtifact] = state.sidebarArtifactsExpanded
+            ? state.spaceArtifacts
+            : Array(state.spaceArtifacts.prefix(collapsedArtifactsLimit))
+        let hiddenArtifactCount = max(0, state.spaceArtifacts.count - collapsedArtifactsLimit)
 
-        // Compute total scrollable height across ALL lineage rows (zero flat 8-row cap!)
+        let viewportBottomY: Float = windowH - 12
+        let viewportH = max(48, viewportBottomY - listTopY)
+        let sidebarViewportRect = CGRect(
+            x: CGFloat(max(0, sideShift)),
+            y: CGFloat(listTopY),
+            width: CGFloat(max(40, sW)),
+            height: CGFloat(viewportH)
+        )
+
+        func appendClippedHit(_ rect: CGRect, clipTo clipRect: CGRect, action: HitAction, label: String? = nil) {
+            guard splitChromeAlpha > 0.5 else { return }
+            let clipped = rect.intersection(clipRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
+
+        // Compute exact scrollable height across ALL lineage rows + expandable Artifacts section (zero silent caps!)
         let rootRowH: Float = 44
         let rootRowStep: Float = 48
         let childRowH: Float = 38
         let childRowStep: Float = 40
-        var totalSessionsH: Float = 0
-        for row in lineageRows {
-            totalSessionsH += (row.depth > 0 ? childRowStep : rootRowStep)
+        let childWhisperRowH: Float = 52
+        let childWhisperRowStep: Float = 54
+
+        func rowMetrics(for row: SidebarSessionRow) -> (height: Float, step: Float, whisper: String?) {
+            if row.depth == 0 {
+                return (rootRowH, rootRowStep, nil)
+            }
+            if let whisper = activeChildWhisper(for: row.session) {
+                return (childWhisperRowH, childWhisperRowStep, whisper)
+            }
+            return (childRowH, childRowStep, nil)
         }
-        let maxScrollY = Double(max(0, totalSessionsH - sessionsViewportH + 6))
+
+        var totalContentH: Float = 0
+        for row in lineageRows {
+            totalContentH += rowMetrics(for: row).step
+        }
+        if hasArtifacts {
+            if !lineageRows.isEmpty { totalContentH += 14 }
+            totalContentH += 22 // "Artifacts" header
+            totalContentH += Float(visibleArtifacts.count) * 33
+            if hiddenArtifactCount > 0 {
+                totalContentH += 26 // Show more / Show less toggle
+            }
+        }
+        let maxScrollY = Double(max(0, totalContentH - viewportH + 8))
         let scrollY = Float(max(0, min(maxScrollY, state.sidebarScrollY)))
 
-        // ContentBlurLayer hugging ONLY the actual drawn Sidebar content (empty bottom stays 100% sharp Contours!)
-        let visibleSessionsBottom = min(sessionsBottomY, listTopY + totalSessionsH)
-        var contentBottomY = lineageRows.isEmpty ? (headerBaseY + 22) : visibleSessionsBottom
-        if hasArtifacts && sessionsBottomY + 48 < windowH {
-            contentBottomY = max(contentBottomY, min(windowH - 10, sessionsBottomY + artifactSectionH))
-        }
+        // ContentBlurLayer hugging ONLY the actual drawn Sidebar content (empty bottom stays 100% sharp!)
+        let visibleContentBottom = min(viewportBottomY, listTopY + totalContentH)
+        let contentBottomY = (lineageRows.isEmpty && !hasArtifacts) ? (headerBaseY + 22) : visibleContentBottom
         let blurTopY = max(4, headerBaseY - 8)
         ctx.addContentBlur(
             x: 6 + sideShift, y: blurTopY, w: max(48, sW - 12), h: max(48, (contentBottomY + 6) - blurTopY),
@@ -184,6 +257,7 @@ public enum SidebarView {
         )
 
         let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), pal.light)
+        let childWhisperColor = mixColor(SIMD4<Float>(1, 1, 1, 0.62), SIMD4<Float>(0.10, 0.11, 0.14, 0.62), pal.light)
 
         // Sessions header row with quiet borderless `+ New` button on the right
         ctx.drawLine(
@@ -208,22 +282,27 @@ public enum SidebarView {
                 tone: .neutral,
                 clipPx: sideClip
             )
-            if splitChromeAlpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: newPillRect, action: .promptNewSession))
-            }
+            appendClippedHit(
+                newPillRect,
+                clipTo: CGRect(x: 0, y: 0, width: CGFloat(sW), height: CGFloat(windowH)),
+                action: .promptNewSession,
+                label: "New Session"
+            )
         }
 
-        // Scrollable, cleanly clipped lineage session list
-        let listClipPx = SIMD4<Float>(0, listTopY * scale, sW * scale, sessionsViewportH * scale)
+        // Scrollable, cleanly clipped lineage session list + Artifacts
+        let listClipPx = SIMD4<Float>(0, listTopY * scale, sW * scale, viewportH * scale)
         var cursorY: Float = listTopY - scrollY
 
         for row in lineageRows {
             let session = row.session
             let isChild = row.depth > 0
-            let rowH = isChild ? childRowH : rootRowH
-            let rowStep = isChild ? childRowStep : rootRowStep
+            let metrics = rowMetrics(for: row)
+            let rowH = metrics.height
+            let rowStep = metrics.step
+            let hasToggleChevron = (!isChild && row.totalChildCount > 0)
 
-            if cursorY + rowH >= listTopY - 8 && cursorY <= sessionsBottomY + 8 {
+            if cursorY + rowH >= listTopY - 8 && cursorY <= viewportBottomY + 8 {
                 let isActive = session.id == state.activeSession?.id
                 let visualDepth = min(row.depth, 2)
                 let leftInset: Float = isChild ? (10 + Float(visualDepth) * 11) : 10
@@ -254,15 +333,42 @@ public enum SidebarView {
                     )
                 }
 
+                // Subtle collapsible chevron (`▾` / `▸`) for root sessions with child workers
+                var chevronHitMaxX: CGFloat = rowRectPt.minX
+                if hasToggleChevron {
+                    let chevGlyph = row.isCollapsed ? "▸" : "▾"
+                    let chevX = leftInset + 4 + sideShift
+                    let chevY = cursorY + 8.5
+                    ctx.drawLine(
+                        chevGlyph,
+                        x: chevX, y: chevY,
+                        role: .medium, sizePt: 11.5,
+                        color: pal.textMuted, opacity: splitChromeAlpha * 0.86, clipPx: listClipPx
+                    )
+                    let chevRect = CGRect(
+                        x: CGFloat(leftInset + sideShift),
+                        y: CGFloat(cursorY + 2),
+                        width: 18,
+                        height: CGFloat(rowH - 4)
+                    )
+                    chevronHitMaxX = chevRect.maxX
+                    appendClippedHit(
+                        chevRect,
+                        clipTo: sidebarViewportRect,
+                        action: .toggleSidebarSubtree(session.id),
+                        label: row.isCollapsed ? "Expand \(session.title) workers" : "Collapse \(session.title) workers"
+                    )
+                }
+
                 let sDot: SIMD4<Float>
-                if row.needsAttention {
-                    sDot = pal.warnAmber // Semantic amber strictly for Needs You / pending approval
+                if row.needsAttention || (row.isCollapsed && row.hasAttentionInSubtree) {
+                    sDot = pal.warnAmber // Semantic amber strictly for Needs You / pending approval (including rolled-up collapsed children)
                 } else if session.status == "working" {
                     sDot = pal.accentBlue
                 } else {
                     sDot = pal.textMuted
                 }
-                let dotX = (leftInset + (isChild ? 6 : 10)) + sideShift
+                let dotX = (leftInset + (isChild ? 6 : (hasToggleChevron ? 20 : 10))) + sideShift
                 let dotSize: Float = isChild ? 5.5 : 6.5
                 ctx.addSolidRect(
                     x: dotX, y: cursorY + (isChild ? 10.5 : 12), w: dotSize, h: dotSize,
@@ -284,8 +390,24 @@ public enum SidebarView {
                     opacity: splitChromeAlpha, clipPx: listClipPx
                 )
 
+                if let whisper = metrics.whisper {
+                    ctx.drawLine(
+                        atlas.truncateSingleLine(text: whisper, role: .regular, sizePt: 10.2, maxWidthPt: textMaxW),
+                        x: textX, y: cursorY + 20.5,
+                        role: .regular, sizePt: 10.2,
+                        color: childWhisperColor, opacity: splitChromeAlpha * 0.94, clipPx: listClipPx
+                    )
+                }
+
                 let subStr: String
-                if row.isReview {
+                if row.isCollapsed {
+                    let countText = "\(row.totalChildCount) \(row.totalChildCount == 1 ? "worker" : "workers")"
+                    if row.runningChildCount > 0 {
+                        subStr = "\(countText) · \(row.runningChildCount) running"
+                    } else {
+                        subStr = "\(session.projectName) · \(countText)"
+                    }
+                } else if row.isReview {
                     subStr = "Blind review · \(session.backendBadge)"
                 } else if row.runningChildCount > 0 {
                     subStr = "\(session.backendBadge) · \(row.runningChildCount) running"
@@ -294,28 +416,103 @@ public enum SidebarView {
                 } else {
                     subStr = "\(session.projectName) · \(session.backendBadge)"
                 }
+                let subY: Float = (metrics.whisper != nil) ? (cursorY + 35.0) : (cursorY + (isChild ? 21 : 24))
                 ctx.drawLine(
                     atlas.truncateSingleLine(text: subStr, role: .regular, sizePt: 10.2, maxWidthPt: textMaxW),
-                    x: textX, y: cursorY + (isChild ? 21 : 24),
+                    x: textX, y: subY,
                     role: .regular, sizePt: 10.2,
                     color: pal.textMuted, opacity: splitChromeAlpha * 0.94, clipPx: listClipPx
                 )
 
-                if splitChromeAlpha > 0.5 && cursorY + rowH > listTopY && cursorY < sessionsBottomY {
-                    let clippedTop = max(CGFloat(listTopY), rowRectPt.minY)
-                    let clippedBottom = min(CGFloat(sessionsBottomY), rowRectPt.maxY)
-                    if clippedBottom > clippedTop + 4 {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: CGRect(x: rowRectPt.minX, y: clippedTop, width: rowRectPt.width, height: clippedBottom - clippedTop),
-                            action: .selectSession(session.id)
-                        ))
-                    }
-                }
+                let selectRect = CGRect(
+                    x: chevronHitMaxX,
+                    y: rowRectPt.minY,
+                    width: max(0, rowRectPt.maxX - chevronHitMaxX),
+                    height: rowRectPt.height
+                )
+                appendClippedHit(
+                    selectRect,
+                    clipTo: sidebarViewportRect,
+                    action: .selectSession(session.id),
+                    label: session.title
+                )
             }
             cursorY += rowStep
         }
 
-        // Auto-fading macOS-style overlay scrollbar for scrollable Lineage Sidebar
+        // Expandable Artifacts section cleanly inside the unified Sidebar scroll region (zero silent 6-item loss!)
+        if hasArtifacts {
+            if !lineageRows.isEmpty { cursorY += 14 }
+            if cursorY + 20 >= listTopY - 6 && cursorY <= viewportBottomY + 6 {
+                ctx.drawLine(
+                    "Artifacts",
+                    x: 16 + sideShift, y: cursorY,
+                    role: .medium, sizePt: 11.5,
+                    color: pal.textMuted, opacity: splitChromeAlpha * 0.88, clipPx: listClipPx
+                )
+            }
+            cursorY += 22
+
+            for art in visibleArtifacts {
+                if cursorY + 30 >= listTopY - 6 && cursorY <= viewportBottomY + 6 {
+                    let isSel = art.id == state.selectedArtifact?.id
+                    let aRect = CGRect(x: CGFloat(10 + sideShift), y: CGFloat(cursorY), width: CGFloat(max(40, sW - 20)), height: 30)
+                    if isSel {
+                        ctx.addSolidRect(
+                            x: Float(aRect.minX), y: Float(aRect.minY),
+                            w: Float(aRect.width), h: Float(aRect.height),
+                            radius: 8, fill: softFrostedRowFill, border: .zero, borderWidth: 0,
+                            opacity: splitChromeAlpha, clipPx: listClipPx
+                        )
+                    }
+                    let icon = art.kind == "visual" || art.kind == "preview" ? "◈" : (art.kind == "surface" ? "▤" : "≡")
+                    ctx.drawLine(
+                        icon, x: 19 + sideShift, y: cursorY + 7,
+                        role: .medium, sizePt: 11.5, color: pal.textMuted, opacity: splitChromeAlpha, clipPx: listClipPx
+                    )
+                    ctx.drawLine(
+                        atlas.truncateSingleLine(text: art.title, role: isSel ? .semibold : .regular, sizePt: 12, maxWidthPt: CGFloat(max(40, sW - 48))),
+                        x: 34 + sideShift, y: cursorY + 7,
+                        role: isSel ? .semibold : .regular, sizePt: 12,
+                        color: isSel ? pal.textPrimary : pal.textSecondary,
+                        opacity: splitChromeAlpha, clipPx: listClipPx
+                    )
+                    appendClippedHit(
+                        aRect,
+                        clipTo: sidebarViewportRect,
+                        action: .selectArtifact(art.id),
+                        label: art.title
+                    )
+                }
+                cursorY += 33
+            }
+
+            if hiddenArtifactCount > 0 {
+                if cursorY + 20 >= listTopY - 6 && cursorY <= viewportBottomY + 6 {
+                    let toggleRect = UIPrimitives.drawOverflowToggle(
+                        ctx: ctx,
+                        hiddenLineCount: hiddenArtifactCount,
+                        isExpanded: state.sidebarArtifactsExpanded,
+                        x: 14 + sideShift,
+                        y: cursorY + 2,
+                        maxW: max(80, sW - 28),
+                        opacity: splitChromeAlpha,
+                        clipPx: listClipPx,
+                        singularUnit: "artifact",
+                        pluralUnit: "artifacts"
+                    )
+                    appendClippedHit(
+                        toggleRect,
+                        clipTo: sidebarViewportRect,
+                        action: .toggleSidebarArtifactsExpanded,
+                        label: state.sidebarArtifactsExpanded ? "Show fewer artifacts" : "Show more · \(hiddenArtifactCount) artifacts"
+                    )
+                }
+                cursorY += 26
+            }
+        }
+
+        // Auto-fading macOS-style overlay scrollbar for unified scrollable Lineage Sidebar
         if maxScrollY > 2 {
             let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.sidebarScrollActivityTime) * splitChromeAlpha
             let frac = Float(scrollY) / Float(max(1.0, maxScrollY))
@@ -324,53 +521,12 @@ public enum SidebarView {
                 viewportX: sideShift,
                 viewportY: listTopY,
                 viewportW: sW,
-                viewportH: sessionsViewportH,
+                viewportH: viewportH,
                 maxScroll: Float(maxScrollY),
                 scrollFraction: frac,
                 activityAlpha: sbAlpha,
                 clipPx: listClipPx
             )
-        }
-
-        // Artifacts section pinned cleanly below the scrollable Sessions list
-        if hasArtifacts && sessionsBottomY + 48 < windowH {
-            var artY = sessionsBottomY + 8
-            ctx.drawLine(
-                "Artifacts",
-                x: 16 + sideShift, y: artY,
-                role: .medium, sizePt: 11.5,
-                color: pal.textMuted, opacity: splitChromeAlpha * 0.88, clipPx: sideClip
-            )
-            artY += 20
-            for art in state.spaceArtifacts.prefix(6) {
-                if artY + 32 > windowH - 12 { break }
-                let isSel = art.id == state.selectedArtifact?.id
-                let aRect = CGRect(x: CGFloat(10 + sideShift), y: CGFloat(artY), width: CGFloat(sW - 20), height: 30)
-                if isSel {
-                    ctx.addSolidRect(
-                        x: Float(aRect.minX), y: Float(aRect.minY),
-                        w: Float(aRect.width), h: Float(aRect.height),
-                        radius: 8, fill: softFrostedRowFill, border: .zero, borderWidth: 0,
-                        opacity: splitChromeAlpha
-                    )
-                }
-                let icon = art.kind == "visual" || art.kind == "preview" ? "◈" : (art.kind == "surface" ? "▤" : "≡")
-                ctx.drawLine(
-                    icon, x: 19 + sideShift, y: artY + 7,
-                    role: .medium, sizePt: 11.5, color: pal.textMuted, opacity: splitChromeAlpha, clipPx: sideClip
-                )
-                ctx.drawLine(
-                    atlas.truncateSingleLine(text: art.title, role: isSel ? .semibold : .regular, sizePt: 12, maxWidthPt: CGFloat(max(40, sW - 48))),
-                    x: 34 + sideShift, y: artY + 7,
-                    role: isSel ? .semibold : .regular, sizePt: 12,
-                    color: isSel ? pal.textPrimary : pal.textSecondary,
-                    opacity: splitChromeAlpha, clipPx: sideClip
-                )
-                if splitChromeAlpha > 0.5 {
-                    ctx.hitRegions.append(HitRegion(rectPt: aRect, action: .selectArtifact(art.id)))
-                }
-                artY += 33
-            }
         }
 
         return maxScrollY

@@ -6726,4 +6726,538 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(ambientState.companionSlots.contains(.flow), "Clicking needs-you whisper must open .flow")
         XCTAssertTrue(ambientState.isSummonedTarget, "Clicking needs-you whisper from collapsed Ambient Sky must summon OS Space")
     }
+
+    // MARK: - Milestone 3: Observation, 2-Stage Command Palette & Ari Voice Pulse
+
+    func testMilestone3ConstellationTelemetryEventInspectorInlineChildApprovalAndClippedHits() throws {
+        let nowMs: Double = 1_760_000_250_000
+        let snap = OrchestrationSnapshotModel(
+            rootSessionId: "orch-1",
+            nodes: [
+                OrchestrationNodeModel(
+                    id: "orch-1", title: "Orchestrator", backend: "claude", model: "Opus",
+                    role: "orchestrator", status: "working", statusNote: "Coordinating workers",
+                    createdAt: nowMs - 75_000, lastActivity: nowMs - 2_000
+                ),
+                OrchestrationNodeModel(
+                    id: "child-active", title: "Metal Builder", backend: "claude", model: "Sonnet",
+                    role: "worker", parentId: "orch-1", status: "needs_you", statusNote: "Needs shell permission",
+                    createdAt: nowMs - 40_000, lastActivity: nowMs - 5_000
+                ),
+                OrchestrationNodeModel(
+                    id: "aud-1", title: "Codex Astra", backend: "codex", model: "GPT-5.4",
+                    role: "auditor", reviewOf: "orch-1", status: "needs_you", statusNote: "Audit review waiting",
+                    createdAt: nowMs - 20_000, lastActivity: nowMs - 1_000
+                )
+            ],
+            edges: [
+                OrchestrationEdgeModel(from: "orch-1", to: "child-active", kind: "spawn", count: 1, lastAt: nowMs - 40_000),
+                OrchestrationEdgeModel(from: "child-active", to: "aud-1", kind: "audit", count: 2, lastAt: nowMs - 10_000)
+            ],
+            events: [
+                OrchestrationEventModel(
+                    id: "ev-1", rootSessionId: "orch-1", at: nowMs - 40_000, kind: "spawn",
+                    fromSession: "orch-1", toSession: "child-active",
+                    label: "Spawned Metal Builder", summary: "Implement Constellation inspector & inline approvals."
+                ),
+                OrchestrationEventModel(
+                    id: "ev-2", rootSessionId: "orch-1", at: nowMs - 10_000, kind: "needs_you",
+                    fromSession: "child-active", toSession: "aud-1",
+                    label: "Handoff to Astra", summary: "<b>Plain text only</b> — verify expectedRevision & clipped rects.",
+                    stateHint: "needs_you"
+                )
+            ],
+            goal: nil,
+            activeCount: 1,
+            needsYouCount: 2
+        )
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.orchestrationSnapshot = snap
+        state.activeSessionId = "child-active"
+        state.selectedOrchestrationNodeId = "child-active"
+        state.pendingRequests = [
+            PendingRequestModel(
+                requestId: "req-m3-1",
+                kind: "permission",
+                toolName: "Bash",
+                description: "run Swift unit tests",
+                defaultToNo: true,
+                suppressAlwaysAllowRule: true,
+                canCancelTurn: true,
+                ended: false,
+                revision: "rev-42",
+                sessionRule: "Bash(swift test)",
+                alwaysRule: "Bash(swift test)",
+                inputSummary: "swift test --filter SuperspaceCoreTests"
+            )
+        ]
+
+        // 1. Live node telemetry whisper shows ONLY for working nodes (nil for idle/needs_you)
+        let workingWhisper = OrchestrationView.liveNodeTelemetryWhisper(
+            node: snap.nodes[0], status: "working", note: snap.nodes[0].statusNote, state: state, nowMs: nowMs
+        )
+        XCTAssertNotNil(workingWhisper)
+        XCTAssertTrue(workingWhisper?.contains("Coordinating workers") == true)
+        XCTAssertTrue(workingWhisper?.contains("1m 15s") == true)
+        XCTAssertNil(OrchestrationView.liveNodeTelemetryWhisper(
+            node: snap.nodes[2], status: "needs_you", note: snap.nodes[2].statusNote, state: state, nowMs: nowMs
+        ))
+        XCTAssertNil(OrchestrationView.liveNodeTelemetryWhisper(
+            node: snap.nodes[0], status: "idle", note: "Done", state: state, nowMs: nowMs
+        ))
+
+        // 2. Plain-text event inspector readout preserves lineage and literal plain text
+        let readout = OrchestrationView.plainTextInspectorReadout(for: snap.events[1], nodes: snap.nodes)
+        XCTAssertEqual(readout.kindLabel, "Needs you")
+        XCTAssertEqual(readout.lineage, "Metal Builder → Codex Astra")
+        XCTAssertEqual(readout.label, "Handoff to Astra")
+        XCTAssertTrue(readout.summary.contains("Plain text only"))
+
+        // 3. Render Constellation (Dark Obsidian + Light Opal) with focused active node + live PendingRequest + selected event inspector
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        let slotRect = CGRect(x: 40, y: 20, width: 520, height: 560)
+        let controller = WorkspaceController(state: state)
+
+        // Select event via controller action
+        controller.handle(action: .selectOrchestrationEvent("ev-2"))
+        XCTAssertEqual(state.selectedOrchestrationEventId, "ev-2")
+        // Re-focus active child with live pending request so inline approval renders alongside inspector
+        state.selectedOrchestrationNodeId = "child-active"
+
+        for lightVal: Float in [0.0, 1.0] {
+            state.setLightMode(lightVal > 0.5, immediate: true)
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            let maxScroll = OrchestrationView.render(
+                ctx: ctx,
+                state: state,
+                rectPt: slotRect,
+                isFullscreenSlot: false,
+                expClamped: 0.0,
+                safeTopInset: 0.0,
+                alpha: 1.0
+            )
+            XCTAssertGreaterThan(maxScroll, 0, "Inline approval + event inspector + stream should scroll cleanly")
+
+            // Verify inline ApprovalCardView rendered with exact revision, defaultToNo, and suppressAlwaysAllowRule!
+            let allowHit = ctx.hitRegions.first(where: {
+                if case .approveRequest(let rid, let remember, _, let rev, let ended) = $0.action {
+                    return rid == "req-m3-1" && remember == nil && rev == "rev-42" && !ended
+                }
+                return false
+            })
+            let denyHit = ctx.hitRegions.first(where: {
+                if case .denyRequest(let rid, false, let rev, let ended) = $0.action {
+                    return rid == "req-m3-1" && rev == "rev-42" && !ended
+                }
+                return false
+            })
+            let alwaysHit = ctx.hitRegions.first(where: {
+                if case .approveRequest(let rid, let remember, _, _, _) = $0.action {
+                    return rid == "req-m3-1" && remember == "always"
+                }
+                return false
+            })
+            XCTAssertNotNil(allowHit, "Inline approval Allow button must render for focused active session")
+            XCTAssertNotNil(denyHit, "Inline approval Deny button must render for focused active session")
+            XCTAssertNil(alwaysHit, "suppressAlwaysAllowRule must suppress Always button inside Constellation inline approval")
+
+            // Verify clickable edge midpoint pill + event inspector dismiss button exist
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .selectOrchestrationEvent("ev-2") = $0.action { return true }
+                return false
+            }), "Edge midpoint pill / stream row must emit .selectOrchestrationEvent")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .selectOrchestrationEvent(nil) = $0.action { return true }
+                return false
+            }), "Open Event Inspector card must emit close hit region")
+
+            // Every single registered hit region must lie strictly inside slotRect!
+            for hit in ctx.hitRegions {
+                XCTAssertTrue(slotRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt),
+                              "Constellation hit \(hit.action) escaped visible viewport \(slotRect)")
+                XCTAssertGreaterThanOrEqual(hit.rectPt.width, 4)
+                XCTAssertGreaterThanOrEqual(hit.rectPt.height, 4)
+            }
+        }
+
+        // 4. Focusing a DIFFERENT node (`aud-1`) MUST NOT fall back to active session's pendingRequest;
+        //    instead it renders a clean `"Review in thread"` CTA targeting `aud-1`!
+        state.selectedOrchestrationNodeId = "aud-1"
+        state.selectedOrchestrationEventId = nil
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = OrchestrationView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+
+        let leakedApproval = ctx.hitRegions.contains(where: {
+            if case .approveRequest = $0.action { return true }
+            return false
+        })
+        XCTAssertFalse(leakedApproval, "Must NEVER blindly render active session's pending approval on a different focused node")
+        let reviewInThreadHit = ctx.hitRegions.first(where: {
+            if case .openOrchestrationThread("aud-1") = $0.action {
+                return $0.accessibilityLabel?.contains("Review in thread") == true
+            }
+            return false
+        })
+        XCTAssertNotNil(reviewInThreadHit, "Non-active child needing attention must show 'Review in thread' primary CTA")
+
+        // 5. Settled Constellation with open inspector + activeCount == 0 suspends cleanly to 0Hz once orb morphs settle!
+        let settledSnap = OrchestrationSnapshotModel(
+            rootSessionId: "orch-1",
+            nodes: snap.nodes,
+            edges: snap.edges,
+            events: snap.events,
+            goal: nil,
+            activeCount: 0,
+            needsYouCount: 1
+        )
+        state.orchestrationSnapshot = settledSnap
+        state.selectedOrchestrationEventId = "ev-2"
+        state.companionSlots = [.orchestration]
+        state.snapSpaceSlotTransitions()
+        for _ in 0..<180 {
+            state.stepSprings(dt: 1.0 / 60.0)
+        }
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        XCTAssertTrue(state.canSuspendTo0Hz, "Settled Constellation with activeCount == 0 must suspend cleanly to 0Hz")
+    }
+
+    func testMilestone3SidebarCollapsibleSubtreesChildWhisperAndExpandableArtifacts() throws {
+        let root = SessionItem(
+            id: "root-m3", title: "Ship Milestone 3", projectName: "superspace", cwd: "/repo",
+            backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 1000, pendingCount: 0
+        )
+        let workingChild = SessionItem(
+            id: "child-m3-1", title: "Palette Builder", projectName: "superspace", cwd: "/repo",
+            backend: "antigravity", status: "working", attention: nil, outcome: nil,
+            glance: "Wiring Raycast 2-stage actions", lastActivity: 1100, pendingCount: 0, parent: "root-m3"
+        )
+        let attentionChild = SessionItem(
+            id: "child-m3-2", title: "Security Auditor", projectName: "superspace", cwd: "/repo",
+            backend: "codex", status: "waiting", attention: "approval", outcome: nil,
+            glance: nil, lastActivity: 1200, pendingCount: 1, parent: "root-m3"
+        )
+
+        // 1. Expanded lineage rows show root + 2 children; activeChildWhisper returns working glance
+        let expandedRows = SidebarView.orderedLineageRows(from: [root, workingChild, attentionChild], collapsedRootIds: [])
+        XCTAssertEqual(expandedRows.map(\.session.id), ["root-m3", "child-m3-1", "child-m3-2"])
+        XCTAssertEqual(expandedRows[0].totalChildCount, 2)
+        XCTAssertEqual(expandedRows[0].runningChildCount, 1)
+        XCTAssertFalse(expandedRows[0].isCollapsed)
+        XCTAssertTrue(expandedRows[0].hasAttentionInSubtree)
+        XCTAssertEqual(SidebarView.activeChildWhisper(for: workingChild), "Wiring Raycast 2-stage actions")
+        XCTAssertNil(SidebarView.activeChildWhisper(for: attentionChild))
+
+        // 2. Collapsed root hides children while retaining child count & rolled-up warm amber attention!
+        let collapsedRows = SidebarView.orderedLineageRows(from: [root, workingChild, attentionChild], collapsedRootIds: ["root-m3"])
+        XCTAssertEqual(collapsedRows.map(\.session.id), ["root-m3"])
+        XCTAssertTrue(collapsedRows[0].isCollapsed)
+        XCTAssertEqual(collapsedRows[0].totalChildCount, 2)
+        XCTAssertTrue(collapsedRows[0].needsAttention, "Collapsed root must retain rolled-up amber attention when a descendant needs attention")
+        XCTAssertTrue(collapsedRows[0].hasAttentionInSubtree)
+
+        // 3. Render Sidebar with >6 artifacts (9 total): collapsed shows 6 + overflow toggle; expanded shows all 9 with clipped hit rects!
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.sessions = [root, workingChild, attentionChild]
+        state.activeSessionId = root.id
+        state.spaceArtifacts = (1...9).map { idx in
+            SpaceArtifact(
+                id: "art-\(idx)",
+                kind: idx % 2 == 0 ? "surface" : "document",
+                title: "Artifact \(idx)",
+                content: "Body \(idx)",
+                sessionId: root.id,
+                updatedAt: Double(idx * 100),
+                surfacePayload: nil
+            )
+        }
+
+        let controller = WorkspaceController(state: state)
+        let sidebarRect = CGRect(x: 0, y: 0, width: 228, height: 760)
+
+        // Toggle collapse via controller HitAction
+        controller.handle(action: .toggleSidebarSubtree("root-m3"))
+        XCTAssertTrue(state.collapsedSidebarRootIds.contains("root-m3"))
+        controller.handle(action: .toggleSidebarSubtree("root-m3"))
+        XCTAssertFalse(state.collapsedSidebarRootIds.contains("root-m3"))
+
+        // Render collapsed artifacts (6 shown + Show more toggle) in both Dark Obsidian and Light Opal
+        for lightVal: Float in [0.0, 1.0] {
+            state.setLightMode(lightVal > 0.5, immediate: true)
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = SidebarView.render(
+                ctx: ctx, state: state, sidebarRect: sidebarRect,
+                windowH: 760, topInset: 0, expClamped: 0, splitChromeAlpha: 1.0
+            )
+            let artHits = ctx.hitRegions.compactMap { hit -> String? in
+                if case .selectArtifact(let aid) = hit.action { return aid }
+                return nil
+            }
+            XCTAssertEqual(artHits.count, 6, "Collapsed artifacts should show 6 items before expanding")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .toggleSidebarArtifactsExpanded = $0.action { return true }
+                return false
+            }), "More than 6 artifacts must emit expandable overflow toggle")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .toggleSidebarSubtree("root-m3") = $0.action { return true }
+                return false
+            }), "Root with children must emit collapsible chevron toggle")
+
+            for hit in ctx.hitRegions {
+                XCTAssertTrue(sidebarRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt),
+                              "Sidebar hit \(hit.action) must be clipped strictly to sidebar viewport")
+            }
+        }
+
+        // Expand artifacts -> all 9 become reachable (with zero silent 6-item cap!)
+        controller.handle(action: .toggleSidebarArtifactsExpanded)
+        XCTAssertTrue(state.sidebarArtifactsExpanded)
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SidebarView.render(
+            ctx: ctx, state: state, sidebarRect: CGRect(x: 0, y: 0, width: 228, height: 1000),
+            windowH: 1000, topInset: 0, expClamped: 0, splitChromeAlpha: 1.0
+        )
+        let expandedArtHits = ctx.hitRegions.compactMap { hit -> String? in
+            if case .selectArtifact(let aid) = hit.action { return aid }
+            return nil
+        }
+        XCTAssertEqual(expandedArtHits.count, 9, "Expanded artifacts section must expose all 9 artifacts without silent truncation")
+    }
+
+    func testMilestone3TwoStageCommandPaletteActionPanelFuzzyFilterAndSettingsDeepLinks() throws {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.sessions = [
+            SessionItem(
+                id: "sess-alpha", title: "Alpha Refactor", projectName: "superspace", cwd: "/repo",
+                backend: "claude", status: "working", attention: nil, outcome: nil, glance: nil,
+                lastActivity: 2000, pendingCount: 0
+            ),
+            SessionItem(
+                id: "sess-beta", title: "Beta Audit", projectName: "superspace", cwd: "/repo",
+                backend: "codex", status: "idle", attention: nil, outcome: nil, glance: nil,
+                lastActivity: 1500, pendingCount: 0
+            )
+        ]
+        state.activeSessionId = "sess-alpha"
+        state.spaceArtifacts = [
+            SpaceArtifact(
+                id: "art-bench", kind: "surface", title: "Latency Benchmark",
+                content: "", sessionId: "sess-alpha", updatedAt: 1000, surfacePayload: nil
+            )
+        ]
+
+        let palette = CommandPaletteController()
+        let controller = WorkspaceController(state: state, commandPalette: palette)
+        palette.open(state: state)
+
+        // 1. Settings Deep Links: all 6 categories discoverable and navigate directly to exact SettingsCategory
+        for cat in SettingsCategory.allCases {
+            palette.updateQuery("Settings \(cat.label)", state: state)
+            guard let match = palette.results.first(where: { $0.action == .openSettingsCategory(cat) }) else {
+                XCTFail("Expected Settings deep link for \(cat.label)")
+                continue
+            }
+            controller.executePaletteCommand(match.action)
+            XCTAssertTrue(state.companionSlots.contains(.settings))
+            XCTAssertEqual(state.selectedSettingsCategory, cat, "Settings deep link must navigate directly to \(cat.label)")
+            palette.open(state: state)
+        }
+
+        // 2. Stage-2 Action Panel on Session item + live fuzzy filter + exact root restoration on exit
+        palette.updateQuery("Beta Audit", state: state)
+        guard let betaIdx = palette.results.firstIndex(where: { $0.action == .selectSession("sess-beta") }) else {
+            return XCTFail("Expected sess-beta in palette results")
+        }
+        palette.selectedIndex = betaIdx
+        let savedRootResults = palette.results
+        let savedRootQuery = palette.query
+
+        XCTAssertTrue(palette.enterActionPanel(), "Session item must enter Stage-2 Action Panel")
+        XCTAssertTrue(palette.isInActionPanel)
+        XCTAssertEqual(palette.subActionContext?.parentItem.action, .selectSession("sess-beta"))
+        XCTAssertEqual(palette.filteredSubActions.count, 5)
+        XCTAssertEqual(palette.filteredSubActions.map(\.title), [
+            "Open thread",
+            "Ask Codex blind review",
+            "Peek Changes / Diffs",
+            "Open Constellation",
+            "Archive session"
+        ])
+
+        // Fuzzy filter sub-actions live
+        palette.updateSubActionQuery("const")
+        XCTAssertEqual(palette.filteredSubActions.first?.action, .openSessionConstellation("sess-beta"))
+        XCTAssertEqual(palette.selectedItem()?.action, .openSessionConstellation("sess-beta"))
+
+        // Exit Action Panel restores exact root query, results, and selectedIndex!
+        XCTAssertTrue(palette.exitActionPanel())
+        XCTAssertFalse(palette.isInActionPanel)
+        XCTAssertEqual(palette.query, savedRootQuery)
+        XCTAssertEqual(palette.results, savedRootResults)
+        XCTAssertEqual(palette.selectedIndex, betaIdx)
+
+        // 3. Stage-2 Action Panel on Artifact item -> Peek on stage + Open in Fullscreen
+        palette.updateQuery("Latency Benchmark", state: state)
+        guard let artIdx = palette.results.firstIndex(where: { $0.action == .selectArtifact("art-bench") }) else {
+            return XCTFail("Expected art-bench in palette results")
+        }
+        palette.selectedIndex = artIdx
+        XCTAssertTrue(palette.enterActionPanel())
+        XCTAssertEqual(palette.filteredSubActions.map(\.title), ["Peek on stage", "Open in Fullscreen"])
+        palette.updateSubActionQuery("full")
+        XCTAssertEqual(palette.selectedItem()?.action, .openArtifactFullscreen("art-bench"))
+
+        // Render Stage-2 Action Panel in Dark Obsidian & Light Opal (verify breadcrumb back hit region)
+        if let device = MTLCreateSystemDefaultDevice() {
+            let atlas = CoreTextAtlas(device: device)
+            let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+            for lightVal: Float in [0.0, 1.0] {
+                ctx.clearFrameLists()
+                ctx.beginFrame(scale: 2.0, light: lightVal)
+                _ = CommandPaletteView.renderPalette(ctx: ctx, palette: palette, state: state, windowW: 1100, windowH: 760)
+                XCTAssertTrue(ctx.hitRegions.contains(where: {
+                    if case .exitPaletteActionPanel = $0.action { return true }
+                    return false
+                }), "Stage-2 palette breadcrumb must emit clickable back action")
+            }
+        }
+
+        // Execute sub-action closes palette & enters fullscreen on artifact
+        if let act = palette.selectedItem()?.action {
+            controller.executePaletteCommand(act)
+        }
+        XCTAssertFalse(palette.isOpen)
+        XCTAssertEqual(state.selectedArtifactId, "art-bench")
+        XCTAssertTrue(state.isFullscreenTarget)
+
+        // 4. Root item without secondary actions returns false cleanly
+        palette.open(state: state)
+        palette.updateQuery("Settings Voice", state: state)
+        if let voiceSettingsIdx = palette.results.firstIndex(where: { $0.action == .openSettingsCategory(.voice) }) {
+            palette.selectedIndex = voiceSettingsIdx
+            XCTAssertFalse(palette.enterActionPanel(), "Item without secondary actions must return false cleanly")
+            XCTAssertFalse(palette.isInActionPanel)
+        }
+    }
+
+    func testMilestone3AriVoicePulseBriefComposerParserSecurityInvariantAndVoiceModeUI() throws {
+        // 1. composeVoicePulseBrief() across empty, working, needs-you, decision, and mixed states
+        let emptySnap = FlowSnapshotModel(generatedAt: 1000)
+        let emptyBrief = emptySnap.composeVoicePulseBrief()
+        XCTAssertTrue(emptyBrief.contains("All clear"))
+        XCTAssertLessThanOrEqual(emptyBrief.split(whereSeparator: { $0.isWhitespace }).count, 55)
+
+        let workingSnap = FlowSnapshotModel(
+            generatedAt: 1000,
+            streams: [
+                FlowStreamModel(
+                    sessionId: "s1", title: "Constellation polish", projectName: "superspace",
+                    backend: "claude", state: .working, summary: "Building tests", ephemeralStep: "Running Swift tests"
+                )
+            ],
+            workingCount: 2,
+            needsYouCount: 0,
+            openDecisionCount: 0
+        )
+        let workingBrief = workingSnap.composeVoicePulseBrief()
+        XCTAssertTrue(workingBrief.contains("All clear"))
+        XCTAssertTrue(workingBrief.contains("Two agents are working quietly on Superspace"))
+        XCTAssertLessThanOrEqual(workingBrief.split(whereSeparator: { $0.isWhitespace }).count, 55)
+
+        let decisionOnlySnap = FlowSnapshotModel(
+            generatedAt: 1000,
+            focus: SuperspaceClient.demoFlowSnapshot.decisions.first,
+            decisions: Array(SuperspaceClient.demoFlowSnapshot.decisions.prefix(1)),
+            workingCount: 0,
+            needsYouCount: 0,
+            openDecisionCount: 1
+        )
+        let decisionBrief = decisionOnlySnap.composeVoicePulseBrief()
+        XCTAssertTrue(decisionBrief.contains("One decision is waiting"))
+        XCTAssertTrue(decisionBrief.contains("show proof"))
+        XCTAssertFalse(decisionBrief.lowercased().contains("approve"), "Pulse brief must never prompt voice auto-approval")
+
+        let mixedSnap = SuperspaceClient.demoFlowSnapshot
+        let mixedBrief = mixedSnap.composeVoicePulseBrief()
+        XCTAssertTrue(mixedBrief.contains("One approval and one decision are waiting"))
+        XCTAssertTrue(mixedBrief.contains("First up:"))
+        XCTAssertTrue(mixedBrief.contains("Say show proof, snooze, or open thread."))
+        let mixedWords = mixedBrief.split(whereSeparator: { $0.isWhitespace }).count
+        XCTAssertGreaterThanOrEqual(mixedWords, 20)
+        XCTAssertLessThanOrEqual(mixedWords, 55)
+
+        // 2. VoicePulseCommand safe navigation/triage parsing
+        XCTAssertEqual(VoicePulseCommand.parse("brief me"), .briefMe)
+        XCTAssertEqual(VoicePulseCommand.parse("What's happening?"), .briefMe)
+        XCTAssertEqual(VoicePulseCommand.parse("give me a pulse"), .briefMe)
+        XCTAssertEqual(VoicePulseCommand.parse("status update"), .briefMe)
+        XCTAssertEqual(VoicePulseCommand.parse("show proof"), .peekProof)
+        XCTAssertEqual(VoicePulseCommand.parse("show that proof"), .peekProof)
+        XCTAssertEqual(VoicePulseCommand.parse("peek proof"), .peekProof)
+        XCTAssertEqual(VoicePulseCommand.parse("show the diff"), .peekProof)
+        XCTAssertEqual(VoicePulseCommand.parse("snooze"), .snoozeCurrent)
+        XCTAssertEqual(VoicePulseCommand.parse("snooze it"), .snoozeCurrent)
+        XCTAssertEqual(VoicePulseCommand.parse("snooze this"), .snoozeCurrent)
+        XCTAssertEqual(VoicePulseCommand.parse("remind me later"), .snoozeCurrent)
+        XCTAssertEqual(VoicePulseCommand.parse("open thread"), .openCurrentThread)
+        XCTAssertEqual(VoicePulseCommand.parse("open that thread"), .openCurrentThread)
+
+        // 3. HARD SECURITY INVARIANT: approval/allow/confirm utterances NEVER parse as VoicePulseCommand!
+        for forbidden in ["approve", "allow", "allow once", "approve it", "yes approve", "confirm", "grant", "deny", "approve and open thread"] {
+            XCTAssertNil(VoicePulseCommand.parse(forbidden), "'\(forbidden)' MUST NEVER parse as a VoicePulseCommand")
+            XCTAssertTrue(VoicePulseCommand.isDisallowedApprovalUtterance(forbidden), "'\(forbidden)' must be flagged as disallowed approval utterance")
+        }
+
+        // 4. VoiceModeView renders Pulse chip + Stage · Peek cue when pendingPeekOffer != nil, and controller speaks Pulse brief!
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        state.voiceModeActive = true
+        state.flowSnapshot = mixedSnap
+        state.pendingPeekOffer = (artifactId: SuperspaceClient.demoComparisonArtifactId, title: "Benchmark", kind: "surface")
+
+        var spokenPulseBrief: String? = nil
+        state.onTriggerVoicePulse = { brief in
+            spokenPulseBrief = brief
+        }
+        let controller = WorkspaceController(state: state)
+        controller.handle(action: .triggerVoicePulse)
+        XCTAssertEqual(spokenPulseBrief, mixedBrief)
+        XCTAssertEqual(state.voiceModeLastSpokenText, mixedBrief)
+
+        if let device = MTLCreateSystemDefaultDevice() {
+            let atlas = CoreTextAtlas(device: device)
+            let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+            for lightVal: Float in [0.0, 1.0] {
+                ctx.clearFrameLists()
+                ctx.beginFrame(scale: 2.0, light: lightVal)
+                VoiceModeView.render(
+                    ctx: ctx, state: state,
+                    windowW: 1100, windowH: 760,
+                    safeTopPt: 20, safeBottomPt: 16,
+                    voiceT: 1.0, hasApprovalCard: false
+                )
+                XCTAssertTrue(ctx.hitRegions.contains(where: {
+                    if case .triggerVoicePulse = $0.action { return true }
+                    return false
+                }), "VoiceModeView must render clickable Pulse chip")
+                XCTAssertTrue(ctx.hitRegions.contains(where: {
+                    if case .voiceModeTogglePeek = $0.action {
+                        return $0.accessibilityLabel == "Stage · Peek"
+                    }
+                    return false
+                }), "VoiceModeView must show 'Stage · Peek' cue when pendingPeekOffer is present")
+            }
+        }
+    }
 }

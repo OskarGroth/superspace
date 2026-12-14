@@ -32,14 +32,21 @@ public enum CommandPaletteView {
         let palW: Float = min(560, max(320, windowW - 80))
         let palX: Float = (windowW - palW) * 0.5
         let palY: Float = 92
-        let searchBarH: Float = 50
+        let isActionPanel = palette.isInActionPanel
+        let breadcrumbH: Float = isActionPanel ? 36 : 0
+        let searchBarH: Float = 48
         let rowH: Float = 42
 
-        let items = Array(palette.results.prefix(10))
-        let maxListH = max(rowH + 16, windowH - palY - searchBarH - 36)
+        let items = isActionPanel
+            ? Array(palette.filteredSubActions.prefix(10))
+            : Array(palette.results.prefix(10))
+        let activeSelectedIndex = isActionPanel ? palette.subActionSelectedIndex : palette.selectedIndex
+        let activeQuery = isActionPanel ? palette.subActionQuery : palette.query
+
+        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - 36)
         let rawListH: Float = items.isEmpty ? 52 : Float(items.count) * rowH + 16
         let listH = min(rawListH, maxListH)
-        let palH = searchBarH + listH
+        let palH = breadcrumbH + searchBarH + listH
         let palClip = SIMD4<Float>(palX * scale, palY * scale, palW * scale, palH * scale)
 
         let boundsRect = CGRect(x: CGFloat(palX), y: CGFloat(palY), width: CGFloat(palW), height: CGFloat(palH))
@@ -55,44 +62,99 @@ public enum CommandPaletteView {
             opacity: 1.0, glassStrength: 1.0
         )
 
+        // Stage-2 Contextual Action Panel calm breadcrumb header (`← <parentItem.title>`)
+        let searchBarTopY = palY + breadcrumbH
+        if let sub = palette.subActionContext {
+            let catLabel = sub.parentItem.category
+            let catW = Float(atlas.measureWidth(text: catLabel, role: .medium, sizePt: 10.5))
+            let catX = palX + palW - 18 - catW
+            ctx.drawLine(
+                catLabel,
+                x: catX, y: palY + 12,
+                role: .medium, sizePt: 10.5,
+                color: pal.skyTextMuted, opacity: 0.72,
+                clipPx: palClip
+            )
+
+            let backMaxW = CGFloat(max(80, catX - (palX + 16) - 12))
+            let backText = atlas.truncateSingleLine(
+                text: "← \(sub.parentItem.title)",
+                role: .semibold, sizePt: 12.2,
+                maxWidthPt: backMaxW
+            )
+            let backTextW = Float(atlas.measureWidth(text: backText, role: .semibold, sizePt: 12.2))
+            let backPillW = min(Float(backMaxW) + 14, backTextW + 16)
+            let backPillRect = CGRect(x: CGFloat(palX + 12), y: CGFloat(palY + 7), width: CGFloat(backPillW), height: 22)
+            let backFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.065),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.055),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: Float(backPillRect.minX), y: Float(backPillRect.minY),
+                w: Float(backPillRect.width), h: Float(backPillRect.height),
+                radius: 8, fill: backFill, border: .zero, borderWidth: 0,
+                opacity: 1.0, clipPx: palClip
+            )
+            ctx.drawLine(
+                backText,
+                x: Float(backPillRect.minX) + 8, y: palY + 11,
+                role: .semibold, sizePt: 12.2,
+                color: pal.skyTextPrimary, opacity: 0.94,
+                clipPx: palClip
+            )
+            ctx.hitRegions.append(HitRegion(
+                rectPt: backPillRect,
+                action: .exitPaletteActionPanel,
+                accessibilityLabel: "Back to root results from \(sub.parentItem.title)"
+            ))
+
+            ctx.addSolidRect(
+                x: palX + 16, y: searchBarTopY, w: palW - 32, h: 0.5,
+                radius: 0, fill: pal.hairlineColor, opacity: 0.72, clipPx: palClip
+            )
+        }
+
         // Clean search bar (zero decorative [⌘K] keycap badge)
         let queryX = palX + 20
         let queryMaxW = CGFloat(max(80, palW - 40))
         let caretAlpha: Float = sin(state.elapsedTime * 5.2) > -0.25 ? 0.90 : 0.22
-        if palette.query.isEmpty {
+        let queryY = searchBarTopY + 15
+        if activeQuery.isEmpty {
+            let placeholder = isActionPanel ? "Filter actions…" : "Search sessions, surfaces, commands…"
             ctx.drawLine(
-                "Search sessions, surfaces, commands…",
-                x: queryX + 2, y: palY + 16,
+                placeholder,
+                x: queryX + 2, y: queryY,
                 role: .regular, sizePt: 14.5,
                 color: pal.skyTextMuted, opacity: 0.68,
                 clipPx: palClip
             )
             ctx.addSolidRect(
-                x: queryX, y: palY + 16, w: 1.5, h: 17, radius: 0.75,
+                x: queryX, y: queryY, w: 1.5, h: 17, radius: 0.75,
                 fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: palClip
             )
         } else {
-            let dispQuery = atlas.truncateSingleLine(text: palette.query, role: .regular, sizePt: 14.5, maxWidthPt: queryMaxW)
+            let dispQuery = atlas.truncateSingleLine(text: activeQuery, role: .regular, sizePt: 14.5, maxWidthPt: queryMaxW)
             ctx.drawLine(
                 dispQuery,
-                x: queryX, y: palY + 16,
+                x: queryX, y: queryY,
                 role: .regular, sizePt: 14.5,
                 color: pal.skyTextPrimary, opacity: 1.0,
                 clipPx: palClip
             )
             let qW = Float(atlas.measureWidth(text: dispQuery, role: .regular, sizePt: 14.5))
             ctx.addSolidRect(
-                x: queryX + qW + 1.5, y: palY + 16, w: 1.5, h: 17, radius: 0.75,
+                x: queryX + qW + 1.5, y: queryY, w: 1.5, h: 17, radius: 0.75,
                 fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: palClip
             )
         }
 
         ctx.addSolidRect(
-            x: palX + 16, y: palY + searchBarH, w: palW - 32, h: 0.75,
+            x: palX + 16, y: searchBarTopY + searchBarH, w: palW - 32, h: 0.75,
             radius: 0, fill: pal.hairlineColor, opacity: 1.0, clipPx: palClip
         )
 
-        let listTop = palY + searchBarH + 8
+        let listTop = searchBarTopY + searchBarH + 8
         let listBottom = palY + palH - 8
         let selectedRowFill = mixColor(
             SIMD4<Float>(1, 1, 1, 0.10),
@@ -106,8 +168,9 @@ public enum CommandPaletteView {
         )
 
         if items.isEmpty {
+            let emptyMsg = isActionPanel ? "No matching actions" : "No matching sessions, surfaces, or commands"
             ctx.drawLine(
-                "No matching sessions, surfaces, or commands",
+                emptyMsg,
                 x: palX + 20, y: listTop + 12,
                 role: .regular, sizePt: 12.5,
                 color: pal.skyTextMuted, opacity: 0.78,
@@ -118,7 +181,7 @@ public enum CommandPaletteView {
                 let ry = listTop + Float(idx) * rowH
                 if ry + rowH > listBottom + 2 { break }
 
-                let isSelected = (idx == palette.selectedIndex)
+                let isSelected = (idx == activeSelectedIndex)
                 let rowRect = CGRect(x: CGFloat(palX + 8), y: CGFloat(ry), width: CGFloat(palW - 16), height: CGFloat(rowH - 2))
 
                 if isSelected {
@@ -131,37 +194,37 @@ public enum CommandPaletteView {
                 }
 
                 var rightEdge = palX + palW - 18
-                if let sc = item.shortcut, !sc.isEmpty {
-                    let scW = Float(atlas.measureWidth(text: sc, role: .monoMedium, sizePt: 10.2)) + 12
-                    let scX = rightEdge - scW
+
+                // Subtle right-aligned quiet `›` chevron indicator for root items that support Stage-2 actions (zero keycap badges!)
+                if !isActionPanel && palette.supportsActionPanel(for: item) {
+                    let chev = "›"
+                    let chevW = Float(atlas.measureWidth(text: chev, role: .medium, sizePt: 13.5))
+                    let chevX = rightEdge - chevW
+                    ctx.drawLine(
+                        chev,
+                        x: chevX, y: ry + 11.5,
+                        role: .medium, sizePt: 13.5,
+                        color: pal.skyTextMuted, opacity: isSelected ? 0.90 : 0.48, clipPx: palClip
+                    )
+                    rightEdge = chevX - 8
+                }
+
+                if !isActionPanel {
+                    let catW = Float(atlas.measureWidth(text: item.category, role: .medium, sizePt: 9.8)) + 12
+                    let catX = rightEdge - catW
                     ctx.addSolidRect(
-                        x: scX, y: ry + 11, w: scW, h: 18, radius: 6,
+                        x: catX, y: ry + 11, w: catW, h: 18, radius: 9,
                         fill: microTagFill, border: .zero, borderWidth: 0,
                         opacity: 1.0, clipPx: palClip
                     )
                     ctx.drawLine(
-                        sc,
-                        x: scX + 6, y: ry + 13.5,
-                        role: .monoMedium, sizePt: 10.2,
-                        color: pal.skyTextMuted, opacity: 0.86, clipPx: palClip
+                        item.category,
+                        x: catX + 6, y: ry + 13.5,
+                        role: .medium, sizePt: 9.8,
+                        color: pal.skyTextMuted, opacity: 0.80, clipPx: palClip
                     )
-                    rightEdge = scX - 6
+                    rightEdge = catX - 10
                 }
-
-                let catW = Float(atlas.measureWidth(text: item.category, role: .medium, sizePt: 9.8)) + 12
-                let catX = rightEdge - catW
-                ctx.addSolidRect(
-                    x: catX, y: ry + 11, w: catW, h: 18, radius: 9,
-                    fill: microTagFill, border: .zero, borderWidth: 0,
-                    opacity: 1.0, clipPx: palClip
-                )
-                ctx.drawLine(
-                    item.category,
-                    x: catX + 6, y: ry + 13.5,
-                    role: .medium, sizePt: 9.8,
-                    color: pal.skyTextMuted, opacity: 0.80, clipPx: palClip
-                )
-                rightEdge = catX - 10
 
                 let textAvailW = CGFloat(max(80, rightEdge - (palX + 20)))
                 let titleStr = atlas.truncateSingleLine(
@@ -191,7 +254,11 @@ public enum CommandPaletteView {
                     clipPx: palClip
                 )
 
-                ctx.hitRegions.append(HitRegion(rectPt: rowRect, action: .executePaletteItem(item.action)))
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: rowRect,
+                    action: .executePaletteItem(item.action),
+                    accessibilityLabel: item.title
+                ))
             }
         }
 

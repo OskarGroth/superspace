@@ -351,6 +351,133 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
     }
 }
 
+// MARK: - Ari Voice Pulse Briefing Composer
+
+public extension FlowSnapshotModel {
+    /// Synthesizes a concise, natural-English spoken Ari Voice Pulse briefing (targeting 20–55 words)
+    /// from host-owned counts, top focused approval/decision, active streams, and recent outcomes.
+    /// Never instructs or implies voice auto-approval for runtime approvals.
+    func composeVoicePulseBrief() -> String {
+        func spokenNumber(_ n: Int, capitalized: Bool = false) -> String {
+            let word: String
+            switch n {
+            case 0: word = "zero"
+            case 1: word = "one"
+            case 2: word = "two"
+            case 3: word = "three"
+            case 4: word = "four"
+            case 5: word = "five"
+            case 6: word = "six"
+            case 7: word = "seven"
+            case 8: word = "eight"
+            case 9: word = "nine"
+            case 10: word = "ten"
+            default: word = "\(n)"
+            }
+            if capitalized, let first = word.first {
+                return first.uppercased() + word.dropFirst()
+            }
+            return word
+        }
+
+        func cleanPhrase(_ raw: String, maxWords: Int) -> String {
+            let collapsed = raw
+                .replacingOccurrences(of: "\n", with: " ")
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+            let sliced = Array(collapsed.prefix(maxWords)).joined(separator: " ")
+            return sliced.trimmingCharacters(in: CharacterSet(charactersIn: " .,:;!?-–—"))
+        }
+
+        func formatProjectName(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "your workspace" }
+            if trimmed == trimmed.lowercased(), let first = trimmed.first {
+                return first.uppercased() + trimmed.dropFirst()
+            }
+            return trimmed
+        }
+
+        let approvals = max(0, needsYouCount)
+        let openDecisions = max(0, openDecisionCount)
+        let working = max(0, workingCount)
+        let topItem = focus ?? decisions.first
+
+        var parts: [String] = []
+
+        if approvals > 0 || openDecisions > 0 {
+            if approvals > 0 && openDecisions > 0 {
+                let appNoun = approvals == 1 ? "approval" : "approvals"
+                let decNoun = openDecisions == 1 ? "decision" : "decisions"
+                parts.append("\(spokenNumber(approvals, capitalized: true)) \(appNoun) and \(spokenNumber(openDecisions)) \(decNoun) are waiting.")
+            } else if approvals > 0 {
+                let appPhrase = approvals == 1 ? "approval is" : "approvals are"
+                parts.append("\(spokenNumber(approvals, capitalized: true)) \(appPhrase) waiting for your review.")
+            } else {
+                let decPhrase = openDecisions == 1 ? "decision is" : "decisions are"
+                parts.append("\(spokenNumber(openDecisions, capitalized: true)) \(decPhrase) waiting for your call.")
+            }
+
+            if let top = topItem {
+                let topTitle = cleanPhrase(top.title.isEmpty ? top.sessionTitle : top.title, maxWords: 10)
+                if !topTitle.isEmpty {
+                    parts.append("First up: \(topTitle).")
+                }
+            }
+
+            if working > 0 {
+                let agentPhrase = working == 1 ? "agent is" : "agents are"
+                parts.append("\(spokenNumber(working, capitalized: true)) \(agentPhrase) still working in the background.")
+            }
+
+            if topItem?.proof != nil {
+                parts.append("Say show proof, snooze, or open thread.")
+            } else {
+                parts.append("Say snooze or open thread.")
+            }
+        } else if working > 0 {
+            let activeStreams = streams.filter { $0.state == .working }
+            let projectSource = activeStreams.first?.projectName ?? streams.first?.projectName ?? "Superspace"
+            let projectName = formatProjectName(projectSource)
+            let agentPhrase = working == 1 ? "agent is" : "agents are"
+            parts.append("All clear. \(spokenNumber(working, capitalized: true)) \(agentPhrase) working quietly on \(projectName).")
+
+            if let step = activeStreams.first?.ephemeralStep.map({ cleanPhrase($0, maxWords: 8) }), !step.isEmpty {
+                parts.append("Current focus: \(step).")
+            } else if let streamTitle = activeStreams.first.map({ cleanPhrase($0.title, maxWords: 8) }), !streamTitle.isEmpty {
+                parts.append("Active thread: \(streamTitle).")
+            }
+
+            if let outcome = outcomes.first {
+                let outTitle = cleanPhrase(outcome.title, maxWords: 8)
+                if !outTitle.isEmpty {
+                    parts.append("Latest finished: \(outTitle).")
+                }
+            } else {
+                parts.append("No approvals or decisions are waiting right now.")
+            }
+        } else if let outcome = outcomes.first {
+            let outTitle = cleanPhrase(outcome.title, maxWords: 10)
+            if !outTitle.isEmpty {
+                parts.append("All clear and quiet right now. Most recent outcome: \(outTitle). Say open thread to inspect or tell me what to tackle next.")
+            } else {
+                parts.append("All clear and quiet right now. No approvals or decisions are waiting, and no agents are running. Tell me what you want to work on next.")
+            }
+        } else {
+            parts.append("All clear. No approvals or decisions are waiting, and no agents are running right now. Whenever you are ready, just tell me what to work on.")
+        }
+
+        // Enforce concise <= 55 word ceiling cleanly at word boundaries
+        let joined = parts.joined(separator: " ")
+        let words = joined.split(whereSeparator: { $0.isWhitespace })
+        if words.count <= 55 {
+            return joined
+        }
+        let capped = words.prefix(54).joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-–—"))
+        return capped.hasSuffix(".") || capped.hasSuffix("?") || capped.hasSuffix("!") ? capped : "\(capped)."
+    }
+}
+
 // MARK: - Demo Fixtures & Client Flow API Extension
 
 public extension SuperspaceClient {

@@ -115,34 +115,71 @@ public enum VoiceModeView {
             opacity: 0.88 * alpha
         )
         if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: personaRect, action: .voiceModeCyclePersona))
+            ctx.hitRegions.append(HitRegion(rectPt: personaRect, action: .voiceModeCyclePersona, accessibilityLabel: "Voice persona: \(personaLabel)"))
         }
         rightX -= (personaW + 8)
 
-        // Quiet borderless "Stage" / "Hide stage" visual peek toggle when a companion artifact/preview/diff is open
-        if state.hasPeekableCompanionSlot {
-            let peekLabel = state.voiceModePeekVisible ? "Hide stage" : "Stage"
+        // Quiet borderless "Pulse" chip beside the persona cycler (triggers spoken Ari Voice Pulse brief)
+        let pulseLabel = "Pulse"
+        let pulseTextW = Float(atlas.measureWidth(text: pulseLabel, role: .medium, sizePt: 11.5))
+        let pulseW = pulseTextW + 20
+        let pulseRect = CGRect(x: CGFloat(rightX - pulseW), y: CGFloat(topY), width: CGFloat(pulseW), height: 26)
+        ctx.addSolidRect(
+            x: Float(pulseRect.minX), y: Float(pulseRect.minY), w: pulseW, h: 26,
+            radius: 13, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+            opacity: 0.76 * alpha
+        )
+        ctx.drawLine(
+            pulseLabel,
+            x: Float(pulseRect.minX) + 10,
+            y: Float(pulseRect.minY) + 6,
+            role: .medium,
+            sizePt: 11.5,
+            color: pal.textPrimary,
+            opacity: 0.90 * alpha
+        )
+        if interactive {
+            ctx.hitRegions.append(HitRegion(rectPt: pulseRect, action: .triggerVoicePulse, accessibilityLabel: "Voice Pulse brief"))
+        }
+        rightX -= (pulseW + 8)
+
+        // Quiet borderless "Stage" / "Stage · Peek" / "Hide stage" visual peek toggle
+        let hasPendingOffer = (state.pendingPeekOffer != nil)
+        if state.hasPeekableCompanionSlot || hasPendingOffer {
+            let showPeekCue = hasPendingOffer && !state.voiceModePeekVisible
+            let peekLabel = state.voiceModePeekVisible ? "Hide stage" : (showPeekCue ? "Stage · Peek" : "Stage")
             let peekTextW = Float(atlas.measureWidth(text: peekLabel, role: .medium, sizePt: 11.5))
-            let peekW = peekTextW + 20
+            let dotPad: Float = showPeekCue ? 11 : 0
+            let peekW = peekTextW + 20 + dotPad
             let peekRect = CGRect(x: CGFloat(rightX - peekW), y: CGFloat(topY), width: CGFloat(peekW), height: 26)
-            if state.voiceModePeekVisible {
+            if state.voiceModePeekVisible || showPeekCue {
                 ctx.addSolidRect(
                     x: Float(peekRect.minX), y: Float(peekRect.minY), w: peekW, h: 26,
                     radius: 13, fill: pal.activePillFill, border: .zero, borderWidth: 0,
-                    opacity: 0.85 * alpha
+                    opacity: (state.voiceModePeekVisible ? 0.85 : 0.78) * alpha
+                )
+            }
+            if showPeekCue {
+                let pulse = 0.45 + 0.55 * (0.5 + 0.5 * sin(Float(state.elapsedTime) * 4.5))
+                ctx.addSolidRect(
+                    x: Float(peekRect.minX) + 10,
+                    y: Float(peekRect.minY) + 10,
+                    w: 6, h: 6, radius: 3,
+                    fill: pal.textPrimary, border: .zero, borderWidth: 0,
+                    opacity: pulse * alpha
                 )
             }
             ctx.drawLine(
                 peekLabel,
-                x: Float(peekRect.minX) + 10,
+                x: Float(peekRect.minX) + 10 + dotPad,
                 y: Float(peekRect.minY) + 6,
                 role: .medium,
                 sizePt: 11.5,
-                color: state.voiceModePeekVisible ? pal.textPrimary : pal.textMuted,
-                opacity: (state.voiceModePeekVisible ? 0.90 : 0.78) * alpha
+                color: (state.voiceModePeekVisible || showPeekCue) ? pal.textPrimary : pal.textMuted,
+                opacity: ((state.voiceModePeekVisible || showPeekCue) ? 0.92 : 0.78) * alpha
             )
             if interactive {
-                ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .voiceModeTogglePeek))
+                ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .voiceModeTogglePeek, accessibilityLabel: peekLabel))
             }
         }
 

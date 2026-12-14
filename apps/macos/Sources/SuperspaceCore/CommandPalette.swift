@@ -19,6 +19,7 @@ public enum PaletteAction: Equatable {
     case refreshDiffs
     case activatePreviewPort(Int)
     case openSettings
+    case openSettingsCategory(SettingsCategory)
     case toggleVoice
     case toggleVoiceMode
     case retryOutbox
@@ -26,7 +27,13 @@ public enum PaletteAction: Equatable {
     case toggleOSPlane
     case toggleAppWindowSlot
     case captureAppWindow(UInt32)
+    case focusAppWindow(UInt32)
     case requestBlindReview(backend: String)
+    case requestSessionBlindReview(sessionId: String, backend: String)
+    case openSessionDiffs(String)
+    case openSessionConstellation(String)
+    case archiveSession(String)
+    case openArtifactFullscreen(String)
     case requestCrossModelHandoff(backend: String)
     case forkActiveSession
     case undoArtifactChange(artifactId: String, targetRevision: Int, expectedRevision: Int)
@@ -63,8 +70,17 @@ public final class CommandPaletteController {
     public var selectedIndex: Int = 0
     public var results: [PaletteItem] = []
 
+    /// Raycast-style Stage-2 contextual Action Panel state (`⌘K` or `→` while open).
+    public var subActionContext: (parentItem: PaletteItem, actions: [PaletteItem])? = nil
+    public var subActionQuery: String = ""
+    public var subActionSelectedIndex: Int = 0
+    public private(set) var filteredSubActions: [PaletteItem] = []
+
+    public var isInActionPanel: Bool { subActionContext != nil }
+
     /// Maximum visible items returned by `updateQuery(_:state:)`.
     private static let maxResults = 10
+    private var lastCapturedAppWindowID: UInt32 = 0
 
     private struct Candidate {
         let item: PaletteItem
@@ -80,6 +96,10 @@ public final class CommandPaletteController {
         isOpen = true
         query = ""
         selectedIndex = 0
+        subActionContext = nil
+        subActionQuery = ""
+        subActionSelectedIndex = 0
+        filteredSubActions = []
         updateQuery("", state: state)
     }
 
@@ -88,6 +108,10 @@ public final class CommandPaletteController {
         query = ""
         selectedIndex = 0
         results = []
+        subActionContext = nil
+        subActionQuery = ""
+        subActionSelectedIndex = 0
+        filteredSubActions = []
     }
 
     public func toggle(state: WorkspaceState) {
@@ -98,13 +122,219 @@ public final class CommandPaletteController {
         }
     }
 
+    // MARK: - Stage-2 Contextual Action Panel
+
+    /// Returns `true` if `item` exposes contextual secondary actions in the Stage-2 Action Panel.
+    public func supportsActionPanel(for item: PaletteItem) -> Bool {
+        switch item.action {
+        case .selectSession, .selectArtifact, .toggleSlot(.appWindow), .toggleAppWindowSlot, .captureAppWindow:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Enters the Stage-2 Contextual Action Panel for the currently highlighted root item.
+    /// Returns `false` cleanly if already in the Action Panel or if the highlighted item has no secondary actions.
+    @discardableResult
+    public func enterActionPanel() -> Bool {
+        guard subActionContext == nil else { return false }
+        guard selectedIndex >= 0 && selectedIndex < results.count else { return false }
+        let parent = results[selectedIndex]
+        let actions = buildSecondaryActions(for: parent)
+        guard !actions.isEmpty else { return false }
+        subActionContext = (parentItem: parent, actions: actions)
+        subActionQuery = ""
+        subActionSelectedIndex = 0
+        filteredSubActions = actions
+        return true
+    }
+
+    /// Exits the Stage-2 Contextual Action Panel, restoring the exact root results and selection.
+    @discardableResult
+    public func exitActionPanel() -> Bool {
+        guard subActionContext != nil else { return false }
+        subActionContext = nil
+        subActionQuery = ""
+        subActionSelectedIndex = 0
+        filteredSubActions = []
+        return true
+    }
+
+    /// Fuzzy-filters the active Stage-2 Action Panel actions live while preserving root query & selection.
+    public func updateSubActionQuery(_ q: String) {
+        guard let ctx = subActionContext else { return }
+        let changed = (q != subActionQuery)
+        let prevSelectedId = (subActionSelectedIndex >= 0 && subActionSelectedIndex < filteredSubActions.count)
+            ? filteredSubActions[subActionSelectedIndex].id
+            : nil
+        subActionQuery = q
+
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            filteredSubActions = ctx.actions
+        } else {
+            let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            var scored: [(item: PaletteItem, score: Int, order: Int)] = []
+            scored.reserveCapacity(ctx.actions.count)
+            for (idx, item) in ctx.actions.enumerated() {
+                var total = 0
+                var matchedAll = true
+                for token in tokens {
+                    let tScore = Self.fuzzyScore(query: token, target: item.title).map { $0 * 3 + 120 }
+                    let sScore = Self.fuzzyScore(query: token, target: item.subtitle).map { $0 * 2 + 40 }
+                    let cScore = Self.fuzzyScore(query: token, target: item.category).map { $0 * 2 + 20 }
+                    if let best = [tScore, sScore, cScore].compactMap({ $0 }).max() {
+                        total += best
+                    } else {
+                        matchedAll = false
+                        break
+                    }
+                }
+                guard matchedAll else { continue }
+                if let direct = Self.fuzzyScore(query: trimmed, target: item.title) {
+                    total += direct * 2 + 160
+                }
+                scored.append((item, total, idx))
+            }
+            scored.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.order < rhs.order
+            }
+            filteredSubActions = scored.map(\.item)
+        }
+
+        if filteredSubActions.isEmpty {
+            subActionSelectedIndex = 0
+        } else if changed {
+            subActionSelectedIndex = 0
+        } else if let prevId = prevSelectedId,
+                  let preservedIdx = filteredSubActions.firstIndex(where: { $0.id == prevId }) {
+            subActionSelectedIndex = preservedIdx
+        } else {
+            subActionSelectedIndex = max(0, min(subActionSelectedIndex, filteredSubActions.count - 1))
+        }
+    }
+
+    private func buildSecondaryActions(for parent: PaletteItem) -> [PaletteItem] {
+        switch parent.action {
+        case .selectSession(let sid):
+            return [
+                PaletteItem(
+                    id: "sub:session:\(sid):open",
+                    title: "Open thread",
+                    subtitle: "Switch active workspace to \(parent.title)",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .selectSession(sid)
+                ),
+                PaletteItem(
+                    id: "sub:session:\(sid):codex-review",
+                    title: "Ask Codex blind review",
+                    subtitle: "Launch read-only second opinion on this thread",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .requestSessionBlindReview(sessionId: sid, backend: "codex")
+                ),
+                PaletteItem(
+                    id: "sub:session:\(sid):diffs",
+                    title: "Peek Changes / Diffs",
+                    subtitle: "Open uncommitted git diffs for this thread",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .openSessionDiffs(sid)
+                ),
+                PaletteItem(
+                    id: "sub:session:\(sid):constellation",
+                    title: "Open Constellation",
+                    subtitle: "Inspect live agent orbs and handoff stream",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .openSessionConstellation(sid)
+                ),
+                PaletteItem(
+                    id: "sub:session:\(sid):archive",
+                    title: "Archive session",
+                    subtitle: "Archive and hide this thread from the sidebar",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .archiveSession(sid)
+                ),
+            ]
+
+        case .selectArtifact(let aid):
+            return [
+                PaletteItem(
+                    id: "sub:artifact:\(aid):peek",
+                    title: "Peek on stage",
+                    subtitle: "Open \(parent.title) beside chat",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .selectArtifact(aid)
+                ),
+                PaletteItem(
+                    id: "sub:artifact:\(aid):fullscreen",
+                    title: "Open in Fullscreen",
+                    subtitle: "Expand \(parent.title) into Fullscreen Sky",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .openArtifactFullscreen(aid)
+                ),
+            ]
+
+        case .captureAppWindow(let wid):
+            return [
+                PaletteItem(
+                    id: "sub:app:\(wid):embed",
+                    title: "Embed in Space",
+                    subtitle: "Stream \(parent.title) live inside Superspace",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .captureAppWindow(wid)
+                ),
+                PaletteItem(
+                    id: "sub:app:\(wid):focus",
+                    title: "Focus app",
+                    subtitle: "Bring \(parent.title) to the foreground on macOS",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .focusAppWindow(wid)
+                ),
+            ]
+
+        case .toggleSlot(.appWindow), .toggleAppWindowSlot:
+            return [
+                PaletteItem(
+                    id: "sub:app-slot:embed",
+                    title: "Embed in Space",
+                    subtitle: "Open the live macOS App Window surface in Space",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .toggleAppWindowSlot
+                ),
+                PaletteItem(
+                    id: "sub:app-slot:focus",
+                    title: "Focus app",
+                    subtitle: "Bring the captured macOS app to the foreground",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .focusAppWindow(lastCapturedAppWindowID)
+                ),
+            ]
+
+        default:
+            return []
+        }
+    }
+
     // MARK: - Query & Selection
 
     /// Rebuilds the live candidate list from `WorkspaceState` and ranks matches using
     /// prefix- and word-boundary-boosted fuzzy subsequence scoring, capped to the top 10 results.
     public func updateQuery(_ q: String, state: WorkspaceState) {
+        lastCapturedAppWindowID = state.capturedAppWindow?.windowID ?? state.selectedAppWindowID ?? 0
         let queryChanged = (q != query)
-        let previousSelectedId = selectedItem()?.id
+        let previousSelectedId = (selectedIndex >= 0 && selectedIndex < results.count) ? results[selectedIndex].id : nil
         query = q
 
         let candidates = buildCandidates(state: state)
@@ -157,8 +387,17 @@ public final class CommandPaletteController {
         }
     }
 
-    /// Moves `selectedIndex` by `delta`, wrapping cleanly around `results.count`.
+    /// Moves selection by `delta`, wrapping cleanly around the active stage (`filteredSubActions` or `results`).
     public func moveSelection(delta: Int) {
+        if isInActionPanel {
+            guard !filteredSubActions.isEmpty else {
+                subActionSelectedIndex = 0
+                return
+            }
+            let count = filteredSubActions.count
+            subActionSelectedIndex = ((subActionSelectedIndex + delta) % count + count) % count
+            return
+        }
         guard !results.isEmpty else {
             selectedIndex = 0
             return
@@ -168,6 +407,10 @@ public final class CommandPaletteController {
     }
 
     public func selectedItem() -> PaletteItem? {
+        if isInActionPanel {
+            guard subActionSelectedIndex >= 0 && subActionSelectedIndex < filteredSubActions.count else { return nil }
+            return filteredSubActions[subActionSelectedIndex]
+        }
         guard selectedIndex >= 0 && selectedIndex < results.count else { return nil }
         return results[selectedIndex]
     }
@@ -369,6 +612,27 @@ public final class CommandPaletteController {
                 "undo revert restore artifact revision history previous",
                 80
             ))
+        }
+
+        // 5B. Settings Deep Links (`Settings · <Category>`)
+        let settingsDeepLinks: [(category: SettingsCategory, subtitle: String, keywords: String, priority: Int)] = [
+            (.general, "Space presentation mode, gestures, and active session policy", "settings general space window presentation mode gesture session permission", 74),
+            (.appearance, "Dark Obsidian / Light Opal theme, backdrop atmosphere, and palettes", "settings appearance theme dark light obsidian opal backdrop aurora void palette", 73),
+            (.companion, "Living Glass Orb eyes, vessel finish, expressivity, and idle style", "settings companion orb eyes vessel bronze mercury quartz expressivity idle style", 72),
+            (.voice, "Hold-to-talk, wake phrase, auto-send, spoken replies, and persona", "settings voice ari jarvis alba marius wake phrase hold to talk dictation persona", 71),
+            (.host, "Tailscale host pairing, connection status, and local-first privacy", "settings safety host tailscale pair connection privacy local", 70),
+            (.advanced, "120Hz telemetry HUD, Chromium OSR lifecycle, and stress test", "settings advanced hud 120hz fps chromium osr stress test diagnostics", 69),
+        ]
+        for entry in settingsDeepLinks {
+            let item = PaletteItem(
+                id: "settings:\(entry.category.rawValue)",
+                title: "Settings · \(entry.category.label)",
+                subtitle: entry.subtitle,
+                category: "Settings",
+                shortcut: nil,
+                action: .openSettingsCategory(entry.category)
+            )
+            list.append(Candidate(item: item, keywords: entry.keywords, basePriority: entry.priority))
         }
 
         // 6. Core Workspace Commands

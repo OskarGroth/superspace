@@ -97,6 +97,7 @@ final class WorkspaceAccessibilityBridge {
         case .commandPalette:
             if case .executePaletteItem = action { return true }
             if case .toggleCommandPalette = action { return true }
+            if case .exitPaletteActionPanel = action { return true }
             return false
         case .settings:
             if case .settingsSurfaceAction = action { return true }
@@ -489,6 +490,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "voice-mode-peek", title: explicit ?? (state.voiceModePeekVisible ? "Hide Stage" : "Show Stage"), approvalSnapshot: nil)
         case .voiceModeCyclePersona:
             return ButtonDescriptor(key: "voice-mode-persona", title: explicit ?? "Voice: \(state.voiceReplyPersona.displayName)", approvalSnapshot: nil)
+        case .triggerVoicePulse:
+            return ButtonDescriptor(key: "voice-pulse", title: explicit ?? "Voice Pulse", approvalSnapshot: nil)
         case .toggleSettings:
             return ButtonDescriptor(key: "toggle-settings", title: explicit ?? "Settings", approvalSnapshot: nil)
         case .closeSettings:
@@ -513,6 +516,12 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "toggle-autotuck", title: explicit ?? "Toggle Auto-Tuck", approvalSnapshot: nil)
         case .toggleCommandPalette:
             return ButtonDescriptor(key: "toggle-palette", title: explicit ?? "Command Palette", approvalSnapshot: nil)
+        case .exitPaletteActionPanel:
+            return ButtonDescriptor(key: "palette-back", title: explicit ?? "Back to Palette Results", approvalSnapshot: nil)
+        case .toggleSidebarSubtree(let rootId):
+            return ButtonDescriptor(key: "sidebar-subtree:\(rootId)", title: explicit ?? "Toggle Worker Subtree", approvalSnapshot: nil)
+        case .toggleSidebarArtifactsExpanded:
+            return ButtonDescriptor(key: "sidebar-artifacts-expand", title: explicit ?? (state.sidebarArtifactsExpanded ? "Show Fewer Artifacts" : "Show More Artifacts"), approvalSnapshot: nil)
         case .selectAppWindow(let wid):
             return ButtonDescriptor(key: "appwin:\(wid)", title: explicit ?? "Select App Window", approvalSnapshot: nil)
         case .refreshAppWindows:
@@ -527,6 +536,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "undo-artifact:\(aid):\(rev)", title: explicit ?? "Undo Artifact Change", approvalSnapshot: nil)
         case .selectOrchestrationNode(let nid):
             return ButtonDescriptor(key: "constellation-node:\(nid)", title: explicit ?? "Select Agent Node", approvalSnapshot: nil)
+        case .selectOrchestrationEvent(let eid):
+            return ButtonDescriptor(key: "constellation-event:\(eid ?? "close")", title: explicit ?? (eid == nil ? "Close Event Inspector" : "Inspect Handoff Event"), approvalSnapshot: nil)
         case .openOrchestrationThread(let sid):
             return ButtonDescriptor(key: "constellation-open:\(sid)", title: explicit ?? "Open Agent Thread", approvalSnapshot: nil)
         case .setOrchestrationReplayStep(let step):
@@ -657,6 +668,7 @@ final class WorkspaceAccessibilityBridge {
         case .refreshDiffs: return "Refresh Changes"
         case .activatePreviewPort(let port): return "Preview Port \(port)"
         case .openSettings: return "Open Settings"
+        case .openSettingsCategory(let cat): return "Settings · \(cat.label)"
         case .toggleVoice: return "Toggle Voice"
         case .toggleVoiceMode: return "Voice Mode"
         case .retryOutbox: return "Retry Outbox"
@@ -664,7 +676,13 @@ final class WorkspaceAccessibilityBridge {
         case .toggleOSPlane: return "Toggle OS Space Mode"
         case .toggleAppWindowSlot: return "Toggle Live App Window"
         case .captureAppWindow(let wid): return "Capture App Window \(wid)"
+        case .focusAppWindow(let wid): return "Focus App Window \(wid)"
         case .requestBlindReview(let backend): return "Request Blind Review (\(backend))"
+        case .requestSessionBlindReview(_, let backend): return "Ask \(backend.capitalized) Blind Review"
+        case .openSessionDiffs: return "Peek Changes / Diffs"
+        case .openSessionConstellation: return "Open Constellation"
+        case .archiveSession: return "Archive Session"
+        case .openArtifactFullscreen: return "Open Artifact in Fullscreen"
         case .requestCrossModelHandoff(let backend): return "Handoff to \(backend)"
         case .forkActiveSession: return "Fork Active Session"
         case .undoArtifactChange(_, let rev, _): return "Undo Artifact Change (Rev \(rev))"
@@ -776,6 +794,7 @@ final class WorkspaceAccessibilityBridge {
         case (.voiceModeToggleCaptions, .voiceModeToggleCaptions): return true
         case (.voiceModeTogglePeek, .voiceModeTogglePeek): return true
         case (.voiceModeCyclePersona, .voiceModeCyclePersona): return true
+        case (.triggerVoicePulse, .triggerVoicePulse): return true
         case (.toggleSettings, .toggleSettings): return true
         case (.closeSettings, .closeSettings): return true
         case (.shutdownOSR, .shutdownOSR): return true
@@ -788,6 +807,17 @@ final class WorkspaceAccessibilityBridge {
         case (.toggleSpaceSummon, .toggleSpaceSummon): return true
         case (.toggleAmbientAutoTuck, .toggleAmbientAutoTuck): return true
         case (.toggleCommandPalette, .toggleCommandPalette): return true
+        case (.exitPaletteActionPanel, .exitPaletteActionPanel): return true
+        case (.toggleSidebarSubtree(let a), .toggleSidebarSubtree(let b)): return a == b
+        case (.toggleSidebarArtifactsExpanded, .toggleSidebarArtifactsExpanded): return true
+        case (.selectOrchestrationNode(let a), .selectOrchestrationNode(let b)): return a == b
+        case (.selectOrchestrationEvent(let a), .selectOrchestrationEvent(let b)): return a == b
+        case (.openOrchestrationThread(let a), .openOrchestrationThread(let b)): return a == b
+        case (.setOrchestrationReplayStep(let a), .setOrchestrationReplayStep(let b)): return a == b
+        case (.toggleOrchestrationReplayPlay, .toggleOrchestrationReplayPlay): return true
+        case (.orchestrationGoalAction(let g1, let a1, let r1), .orchestrationGoalAction(let g2, let a2, let r2)):
+            return g1 == g2 && a1 == a2 && r1 == r2
+        case (.closeOrchestrationSlot, .closeOrchestrationSlot): return true
         case (.selectAppWindow(let a), .selectAppWindow(let b)): return a == b
         case (.refreshAppWindows, .refreshAppWindows): return true
         case (.requestScreenCapturePermission, .requestScreenCapturePermission): return true
