@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Artifact, WorkspaceSlot } from '../shared/types.ts';
 import { parseFilePreviewPayload } from '../web/src/construct/filePreviewPayload.ts';
-import { solveStageSlots } from '../web/src/construct/layoutEngine.ts';
+import { solveStageSlots, toggleStackSlot } from '../web/src/construct/layoutEngine.ts';
 import {
   codeSearchStore,
+  ephemeralSlotIdForSession,
   insertQuickFileSlot,
   mergeEphemeralPrimarySlot,
   normalizeCodeSearchQuery,
@@ -186,17 +187,40 @@ describe('Web & iPhone Workspace Code Search state & routing (M19)', () => {
   it('resolves primary session for Changes/Terminal slots, deduplicates ephemeral companions, and keeps Quick File visible on desktop & iPhone', () => {
     const artifacts = new Map<string, Artifact>();
 
-    // Primary Changes slot with explicit sessionId B resolves to B (not thread A)
+    // Primary Changes/Terminal slots with explicit sessionId B resolve to B, and unbound utility falls back to diffSessionId
     const changesB: WorkspaceSlot = { id: 'changes-b', kind: 'changes', sessionId: 'sess-b' };
     const terminalB: WorkspaceSlot = { id: 'term-b', kind: 'terminal', sessionId: 'sess-b' };
+    const unboundChanges: WorkspaceSlot = { id: 'changes-unbound', kind: 'changes' };
     expect(resolvePrimarySlotSessionId(changesB, artifacts, 'sess-a')).toBe('sess-b');
     expect(resolvePrimarySlotSessionId(terminalB, artifacts, 'sess-a')).toBe('sess-b');
+    expect(resolvePrimarySlotSessionId(unboundChanges, artifacts, 'sess-a')).toBe('sess-a');
 
-    // Opening companion B while [A, B] is active swaps to [B, A] without duplicating B
+    // iPhone capacity-1 transient inspection of B's Changes while A is primary resolves displayed session to B
     const slotA: WorkspaceSlot = { id: 't-a', kind: 'thread', sessionId: 'sess-a' };
     const slotB: WorkspaceSlot = { id: 't-b', kind: 'thread', sessionId: 'sess-b', pinned: true };
-    const merged = mergeEphemeralPrimarySlot([slotA, slotB], 'sess-b', (id) => id === 'sess-a' || id === 'sess-b');
-    expect(merged?.map((s) => s.sessionId)).toEqual(['sess-b', 'sess-a']);
+    const phoneInspectingChangesB = solveStageSlots([slotA, changesB], 390, 760, 'split', changesB);
+    expect(resolvePrimarySlotSessionId(phoneInspectingChangesB.visible[0], artifacts, 'sess-a')).toBe('sess-b');
+
+    // Opening companion B while [A, pinned B] is active preserves B's real slot id AND pinned flag (zero duplicate IDs!)
+    const hasKnown = (id: string) => id === 'sess-a' || id === 'sess-b' || id === 'sess-c' || id === 'sess-d';
+    const promotedB = mergeEphemeralPrimarySlot([slotA, slotB], 'sess-b', hasKnown)!;
+    expect(promotedB.map((s) => ({ id: s.id, sid: s.sessionId, pinned: s.pinned }))).toEqual([
+      { id: 't-b', sid: 'sess-b', pinned: true },
+      { id: 't-a', sid: 'sess-a', pinned: undefined },
+    ]);
+
+    // Opening Changes after promoting an external session C then promoting D never produces duplicate slot IDs
+    const promotedC = mergeEphemeralPrimarySlot([slotA], 'sess-c', hasKnown)!;
+    const withChanges = toggleStackSlot(
+      promotedC,
+      { id: 'changes', kind: 'changes', title: 'Changes', sessionId: 'sess-c' },
+      promotedC[0],
+      'split',
+    ).slots;
+    const promotedD = mergeEphemeralPrimarySlot(withChanges, 'sess-d', hasKnown)!;
+    const ids = promotedD.map((s) => s.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ephemeralSlotIdForSession('sess-c', new Set(['eph-sess-c']))).toBe('eph-sess-c-2');
 
     // Desktop capacity-2 with a pinned companion B: explicit Quick File stays visible beside primary A
     const qfSlot: WorkspaceSlot = {

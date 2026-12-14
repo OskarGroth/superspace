@@ -54,25 +54,44 @@ export function validatePreviewLineNumber(v: unknown): number | undefined {
 }
 
 /**
- * Resolves the owning session ID for the primary visible stage slot using the same rules
- * as `DeclarativeStage` (honoring `sessionId` on thread, changes, terminal, and artifact slots).
+ * Resolves the owning session ID for any displayed stage slot using the exact same rules
+ * as `DeclarativeStage` (honoring explicit `sessionId` on thread/changes/terminal/artifact slots
+ * and falling back to `fallbackSessionId` for unbound utilities or threads).
  */
 export function resolvePrimarySlotSessionId(
-  slot0: WorkspaceSlot | undefined,
+  slot: WorkspaceSlot | undefined,
   artifacts: Map<string, Artifact>,
   fallbackSessionId?: string,
 ): string | undefined {
-  if (slot0?.sessionId) return slot0.sessionId;
-  if (slot0?.artifactId) {
-    const a = artifacts.get(slot0.artifactId);
-    if (a?.sessionId) return a.sessionId;
+  if (!slot) return fallbackSessionId;
+  const art = slot.artifactId ? artifacts.get(slot.artifactId) : undefined;
+  if (slot.kind === 'thread') {
+    return art?.sessionId ?? slot.sessionId ?? fallbackSessionId;
   }
-  return fallbackSessionId;
+  if (slot.kind === 'changes' || slot.kind === 'terminal') {
+    return slot.sessionId ?? fallbackSessionId;
+  }
+  return art?.sessionId ?? slot.sessionId ?? fallbackSessionId;
+}
+
+/** Generates a deterministic, collision-free slot ID for a transient ephemeral thread slot. */
+export function ephemeralSlotIdForSession(sessionId: string, existingIds: ReadonlySet<string>): string {
+  const slug = sessionId.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'session';
+  let candidate = `eph-${slug}`;
+  let suffix = 2;
+  while (existingIds.has(candidate)) {
+    candidate = `eph-${slug}-${suffix}`;
+    suffix += 1;
+  }
+  return candidate;
 }
 
 /**
- * Builds the effective slot list when a local-only ephemeral session is focused at index 0,
- * deduplicating any existing slot that already targets that session so companions never duplicate.
+ * Builds the effective slot list when a local-only ephemeral session is focused at index 0:
+ * - If that session already exists as a thread slot in `specSlots`, reuses that exact slot object
+ *   (preserving its real `id` and `pinned` flag) and moves it to index 0 without duplicating companions.
+ * - Otherwise mints a unique collision-free per-session slot ID so subsequent workspace mutations
+ *   never produce duplicate slot IDs (`server/workspace.ts` uniqueness invariant).
  */
 export function mergeEphemeralPrimarySlot(
   specSlots: WorkspaceSlot[],
@@ -80,13 +99,19 @@ export function mergeEphemeralPrimarySlot(
   hasSession: (id: string) => boolean,
 ): WorkspaceSlot[] | undefined {
   if (!ephemeralSessionId || !hasSession(ephemeralSessionId)) return undefined;
-  const eph: WorkspaceSlot = { id: 'ephemeral-thread', kind: 'thread', sessionId: ephemeralSessionId };
+  const existingIdx = specSlots.findIndex((s) => s.kind === 'thread' && s.sessionId === ephemeralSessionId);
+  if (existingIdx >= 0) {
+    const existing = specSlots[existingIdx]!;
+    return [existing, ...specSlots.filter((_, idx) => idx !== existingIdx)];
+  }
+  const existingIds = new Set(specSlots.map((s) => s.id));
+  const eph: WorkspaceSlot = {
+    id: ephemeralSlotIdForSession(ephemeralSessionId, existingIds),
+    kind: 'thread',
+    sessionId: ephemeralSessionId,
+  };
   if (specSlots.length <= 1) return [eph];
   const rest = specSlots.filter((s, idx) => idx > 0 && !sameSlotTarget(s, eph));
-  // If the promoted ephemeral session came from a companion slot, keep slot 0 as a companion when distinct.
-  if (specSlots[0] && !sameSlotTarget(specSlots[0], eph) && specSlots.slice(1).some((s) => sameSlotTarget(s, eph))) {
-    return [eph, specSlots[0], ...rest];
-  }
   return [eph, ...rest];
 }
 

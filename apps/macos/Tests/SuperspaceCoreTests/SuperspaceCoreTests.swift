@@ -11650,7 +11650,7 @@ final class SuperspaceCoreTests: XCTestCase {
         ctx.reset()
         ctx.beginFrame(scale: 2.0, light: 0.0)
         let normalBounds = CommandPaletteView.renderPalette(ctx: ctx, palette: ctrl.commandPalette, state: state, windowW: 1280, windowH: 800)
-        XCTAssertTrue(ctx.hitRegions.contains(where: { $0.accessibilityLabel == "server/codeSearch.ts line 42" }))
+        XCTAssertTrue(ctx.hitRegions.contains(where: { $0.accessibilityLabel == "codeSearch.ts line 42, server" }))
 
         state.codeSearchTruncated = true
         ctx.reset()

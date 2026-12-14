@@ -43,15 +43,18 @@ public enum CommandPaletteView {
         let activeSelectedIndex = isActionPanel ? palette.subActionSelectedIndex : palette.selectedIndex
         let activeQuery = isActionPanel ? palette.subActionQuery : palette.query
 
+        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - 36)
+        let maxFitRows = max(1, Int(floor((maxListH - 16) / rowH)))
+        let potentialVisibleCount = min(items.count, maxFitRows)
         let showCodeTruncFooter = !isActionPanel
             && palette.isCodeSearchMode
             && !items.isEmpty
-            && (state.codeSearchTruncated || state.codeSearchMatches.count > items.count)
+            && (state.codeSearchTruncated || state.codeSearchMatches.count > potentialVisibleCount)
         let footerH: Float = showCodeTruncFooter ? 28 : 0
 
-        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - footerH - 36)
+        let adjustedMaxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - footerH - 36)
         let rawListH: Float = items.isEmpty ? 52 : Float(items.count) * rowH + 16
-        let listH = min(rawListH, maxListH)
+        let listH = min(rawListH, adjustedMaxListH)
         let palH = breadcrumbH + searchBarH + listH + footerH
         let palClip = SIMD4<Float>(palX * scale, palY * scale, palW * scale, palH * scale)
 
@@ -182,6 +185,7 @@ public enum CommandPaletteView {
             pal.light
         )
 
+        var renderedRowCount = 0
         if items.isEmpty {
             let emptyMsg: String
             if isActionPanel {
@@ -212,6 +216,7 @@ public enum CommandPaletteView {
             for (idx, item) in items.enumerated() {
                 let ry = listTop + Float(idx) * rowH
                 if ry + rowH > listBottom + 2 { break }
+                renderedRowCount += 1
 
                 let isSelected = (idx == activeSelectedIndex)
                 let rowRect = CGRect(x: CGFloat(palX + 8), y: CGFloat(ry), width: CGFloat(palW - 16), height: CGFloat(rowH - 2))
@@ -288,7 +293,14 @@ public enum CommandPaletteView {
 
                 let axLabel: String = {
                     if case let .openWorkspaceFileAtLine(path, line) = item.action {
-                        return "\(ReviewPinModel.sanitizeInline(path, maxChars: 160)) line \(line)"
+                        let base = (path as NSString).lastPathComponent
+                        let dir = (path as NSString).deletingLastPathComponent
+                        let safeBase = ReviewPinModel.sanitizeInline(base.isEmpty ? path : base, maxChars: 80)
+                        if dir.isEmpty {
+                            return "\(safeBase) line \(line)"
+                        }
+                        let safeDir = ReviewPinModel.sanitizeInline(dir, maxChars: 120)
+                        return "\(safeBase) line \(line), \(safeDir)"
                     }
                     return item.title
                 }()
@@ -306,9 +318,10 @@ public enum CommandPaletteView {
                 x: palX + 16, y: footerY, w: palW - 32, h: 0.5,
                 radius: 0, fill: pal.hairlineColor, opacity: 0.70, clipPx: palClip
             )
+            let visibleCount = max(1, renderedRowCount)
             let truncMsg = state.codeSearchTruncated
                 ? "Search reached limit — type more to narrow"
-                : "Showing top \(items.count) of \(state.codeSearchMatches.count) — type more to narrow"
+                : "Showing top \(visibleCount) of \(state.codeSearchMatches.count) — type more to narrow"
             ctx.drawLine(
                 atlas.truncateSingleLine(text: truncMsg, role: .regular, sizePt: 10.8, maxWidthPt: CGFloat(max(80, palW - 40))),
                 x: palX + 20, y: footerY + 7.5,

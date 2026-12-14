@@ -531,7 +531,7 @@ export function Construct(props: ConstructProps) {
         jumpNextWaiting();
         return;
       }
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing) {
         if (props.importOpen) props.onCloseImport?.();
         else if (settingsOpen()) setSettingsOpen(false);
         else if (summonMode() !== 'closed') setSummonMode('closed');

@@ -102,4 +102,15 @@ describe('searchWorkspaceCode (M18 hardened literal workspace search)', () => {
     expect(capped.matches).toHaveLength(1);
     expect(capped.truncated).toBe(true);
   });
+
+  it('bounds queries at complete Unicode code points so surrogate pairs are never split into false matches', async () => {
+    const root = makeTempDir('superspace-search-unicode-');
+    const prefix = 'a'.repeat(119);
+    writeFileSync(join(root, 'rocket.txt'), `${prefix}🚀\n`);
+    writeFileSync(join(root, 'heli.txt'), `${prefix}🚁\n`);
+
+    const res = await searchWorkspaceCode(root, `${prefix}🚀extra`);
+    expect(res.query).toBe(`${prefix}🚀`);
+    expect(res.matches.map((m) => m.path)).toEqual(['rocket.txt']);
+  });
 });

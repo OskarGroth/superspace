@@ -33,6 +33,8 @@ let activeSearches = 0;
 // Strip C0, DEL, C1 (including U+009B CSI), and Unicode Bidi override/isolate controls.
 // eslint-disable-next-line no-control-regex
 const UNSAFE_CONTROLS_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// Replace lone UTF-16 surrogates so code-point slicing never produces unpaired surrogates.
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 const fatalUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -106,7 +108,8 @@ export async function searchWorkspaceCode(
   guardedDirs?: readonly string[],
   opts?: WorkspaceSearchOptions,
 ): Promise<WorkspaceSearchResult> {
-  const query = rawQuery.replace(UNSAFE_CONTROLS_RE, '').trim().slice(0, MAX_QUERY_LEN);
+  const cleanedQuery = rawQuery.replace(UNSAFE_CONTROLS_RE, '').replace(LONE_SURROGATE_RE, '\uFFFD').trim();
+  const query = Array.from(cleanedQuery).slice(0, MAX_QUERY_LEN).join('');
   if (query.length < MIN_QUERY_LEN || opts?.signal?.aborted) {
     return { query, matches: [], truncated: false };
   }

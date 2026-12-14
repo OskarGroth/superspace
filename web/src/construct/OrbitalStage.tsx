@@ -54,6 +54,7 @@ import {
 import { closeFlow, flowStore, openFlow } from '../state/flow.ts';
 import { closeTriage, triageStore } from '../state/triage.ts';
 import {
+  ephemeralSlotIdForSession,
   insertQuickFileSlot,
   mergeEphemeralPrimarySlot,
   resolvePrimarySlotSessionId,
@@ -447,7 +448,10 @@ export function OrbitalStage(props: OrbitalStageProps) {
   const primarySlot = createMemo<WorkspaceSlot | undefined>(() => {
     const eid = ephemeralSessionId();
     if (eid && props.sessions.has(eid)) {
-      return { id: 'ephemeral-thread', kind: 'thread', sessionId: eid };
+      const existing = activeSpec().slots.find((s) => s.kind === 'thread' && s.sessionId === eid);
+      if (existing) return existing;
+      const existingIds = new Set(activeSpec().slots.map((s) => s.id));
+      return { id: ephemeralSlotIdForSession(eid, existingIds), kind: 'thread', sessionId: eid };
     }
     const item = activeItem();
     return item ? buildSlotForItem(item, 'primary') : undefined;
@@ -488,15 +492,18 @@ export function OrbitalStage(props: OrbitalStageProps) {
     };
   });
 
-  const primarySessionId = createMemo<string | undefined>(() =>
-    resolvePrimarySlotSessionId(effectiveSlots()[0], props.artifacts, activeItem()?.artifact.sessionId),
-  );
+  const diffSessionId = createMemo(() => {
+    const slots = effectiveSlots();
+    for (const s of slots) {
+      if (s.kind === 'thread' && s.sessionId) return s.sessionId;
+    }
+    const cur = activeItem()?.artifact;
+    if (cur?.sessionId) return cur.sessionId;
+    return orbitalItems().find((item) => item.artifact.sessionId)?.artifact.sessionId;
+  });
 
-  createEffect(
-    () => primarySessionId(),
-    (sid) => {
-      props.onPrimarySessionChange?.(sid);
-    },
+  const primarySessionId = createMemo<string | undefined>(() =>
+    resolvePrimarySlotSessionId(effectiveSlots()[0], props.artifacts, diffSessionId()),
   );
 
   const activeQuickFile = createMemo<QuickFileState | undefined>(() => {
@@ -559,6 +566,20 @@ export function OrbitalStage(props: OrbitalStageProps) {
 
   const activeTransient = createMemo(() => (solved().capacity === 1 ? focusState().transientSlot : undefined));
 
+  // Aligns SummonBar code search with the exact displayed slot — including capacity-1 iPhone
+  // transient inspection of another session's Changes/Terminal/Artifact!
+  const displayedSessionId = createMemo<string | undefined>(() => {
+    const displayedSlot = activeTransient() ?? effectiveSlots()[0];
+    return resolvePrimarySlotSessionId(displayedSlot, stageArtifacts(), diffSessionId());
+  });
+
+  createEffect(
+    () => displayedSessionId(),
+    (sid) => {
+      props.onPrimarySessionChange?.(sid);
+    },
+  );
+
   // Clear stale transient inspection whenever the stage widens past capacity 1 or Triage/Flow opens.
   createEffect(
     () => ({ cap: solved().capacity, triage: triageOpen(), flow: flowOpen() }),
@@ -566,16 +587,6 @@ export function OrbitalStage(props: OrbitalStageProps) {
       if (cap > 1 || triage || flow) clearTransientSlot();
     },
   );
-
-  const diffSessionId = createMemo(() => {
-    const slots = effectiveSlots();
-    for (const s of slots) {
-      if (s.kind === 'thread' && s.sessionId) return s.sessionId;
-    }
-    const cur = activeItem()?.artifact;
-    if (cur?.sessionId) return cur.sessionId;
-    return orbitalItems().find((item) => item.artifact.sessionId)?.artifact.sessionId;
-  });
 
   const changesOpen = createMemo(() =>
     solved().capacity === 1
