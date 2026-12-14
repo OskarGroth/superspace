@@ -1218,10 +1218,13 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .swiftuiRevokeSimGrant(let grantId):
-            state.simGrants.removeAll { $0.id == grantId }
             if let client {
+                // Keep grant visible until host confirms DELETE 2xx (never falsely display revoked on network failure!)
+                state.composerStatusNote = "Revoking Simulator access…"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
                 Task { _ = await client.revokeSimGrant(grantId: grantId) }
             } else {
+                state.simGrants.removeAll { $0.id == grantId }
                 state.composerStatusNote = "Simulator access revoked"
                 state.composerStatusExpiry = state.elapsedTime + 2.6
             }
@@ -1250,9 +1253,17 @@ public final class WorkspaceController {
                 state.markDirty()
                 return
             }
-            if let match = state.swiftpmExecutableTargets.first(where: { $0.packageDir == packageDir && $0.name == targetName }) {
-                state.selectedMacAppTargetId = match.id
+            // Fail closed: require exact membership in currently discovered local targets AND local loopback host.
+            let host = state.hostURL.host?.lowercased() ?? ""
+            let isLocalHost = (host == "localhost" || host == "127.0.0.1" || host == "::1")
+            guard isLocalHost,
+                  let match = state.swiftpmExecutableTargets.first(where: { $0.packageDir == packageDir && $0.name == targetName }) else {
+                state.macAppBuildPhase = .error
+                state.macAppStatusNote = isLocalHost ? "Target not found in active local workspace" : "Mac App runner is local-host only"
+                state.markDirty()
+                return
             }
+            state.selectedMacAppTargetId = match.id
             state.swiftuiPreviewMode = .macApp
             state.macAppBuildPhase = .compiling
             state.macAppRunningPID = nil
