@@ -847,7 +847,7 @@ export interface Space {
   updatedAt: number;
 }
 
-export const ARTIFACT_REVIEW_STATES = ['draft', 'review', 'approved', 'changes_requested'] as const;
+export const ARTIFACT_REVIEW_STATES = ['draft', 'review', 'approved', 'changes_requested', 'withdrawn'] as const;
 export type ArtifactReviewState = (typeof ARTIFACT_REVIEW_STATES)[number];
 
 export interface DecisionOption {
@@ -861,10 +861,25 @@ export interface DecisionPayload {
   question: string;
   reason?: string;
   options: DecisionOption[];
+  /** Optional same-space comparison visual/surface/document artifact id shown alongside the decision. */
+  artifactId?: string;
+  /** Optional worker session ids affected by this decision. */
+  sessionIds?: string[];
   selectedOptionId?: string;
   customNote?: string;
   resolvedAt?: number;
   resolvedBy?: string;
+  withdrawnAt?: number;
+  withdrawnReason?: string;
+  withdrawnBy?: string;
+}
+
+export const VISUAL_ASPECT_RATIOS = ['1:1', '4:3', '16:9', '2:1'] as const;
+export type VisualAspectRatio = (typeof VISUAL_ASPECT_RATIOS)[number];
+
+export interface VisualLintWarning {
+  code: 'external_script' | 'external_stylesheet' | 'external_url' | 'stripped_tag' | 'stripped_attr' | 'network_api' | 'size_large';
+  message: string;
 }
 
 export const VISUAL_APPEARANCES = ['system', 'custom'] as const;
@@ -895,6 +910,10 @@ export interface Artifact {
   interactive?: boolean;
   /** Visual styling mode for `visual` artifacts: `'system'` (Quiet Obsidian/Nordic kit) or `'custom'` (authored blank canvas). */
   appearance?: VisualAppearance;
+  /** Optional declarative embed aspect ratio hint for visual/preview artifacts. */
+  aspectRatio?: VisualAspectRatio;
+  /** Optional advisory lint warnings emitted when sanitizing visual artifacts at publish time. */
+  lintWarnings?: VisualLintWarning[];
   /** Optional review workflow state for reviewable `document`/plan and `decision` artifacts. */
   reviewState?: ArtifactReviewState;
   /** True when the artifact requests Oskar's explicit Proceed / Request changes feedback. */
@@ -1364,4 +1383,146 @@ export interface OrchestrationSnapshot {
   goal?: GoalRecord | null;
   activeCount: number;
   needsYouCount: number;
+}
+
+// ---- Adaptive Surface Flow Projection (Host-Derived, Disposable) -----------------------
+
+export type FlowItemKind = 'approval' | 'plan' | 'question' | 'decision' | 'hold' | 'outcome';
+
+export type FlowProofKind = 'diffs' | 'artifact' | 'swiftui' | 'simulator' | 'preview' | 'constellation';
+
+export interface FlowProofRef {
+  kind: FlowProofKind;
+  label: string;
+  sessionId: string;
+  artifactId?: string;
+  artifactKind?: ArtifactKind;
+  port?: number;
+}
+
+/** One stable-ID actionable item or completed outcome projected into the Calm Adaptive Surface. */
+export interface FlowItem {
+  /** Stable identity (never list index) so withdrawals/advances never shift selection. */
+  id: string;
+  kind: FlowItemKind;
+  sessionId: string;
+  sessionTitle: string;
+  projectName: string;
+  backend?: BackendId;
+  /** Source revision used for optimistic snooze / stale-click protection. */
+  revision: string;
+  title: string;
+  /** Concise plain-text context or executive summary (strictly untrusted data, never elevates attention). */
+  summary: string;
+  createdAt: number;
+  /** True when the item is a high-risk runtime approval (`defaultToNo`). */
+  defaultToNo?: boolean;
+  /** Set for runtime `PendingRequest` items (`approval` / `plan` / `question`). */
+  requestId?: string;
+  /** Set for structured `decision` artifacts. */
+  artifactId?: string;
+  /** Optional linked live proof (diff, comparison artifact, SwiftUI preview, Simulator). */
+  proof?: FlowProofRef;
+  /** Non-nil when snoozed by Oskar until `snoozedUntil` (ms epoch). */
+  snoozedUntil?: number;
+}
+
+export type FlowStreamState = 'needs_you' | 'working' | 'ready' | 'idle';
+
+/** One logical workstream (root session + rolled-up workers/cohorts/goal) in Overview mode. */
+export interface FlowStream {
+  sessionId: string;
+  title: string;
+  projectName: string;
+  backend?: BackendId;
+  state: FlowStreamState;
+  /** Concise single-line live glance or committed TurnBrief excerpt. */
+  summary: string;
+  /** Active tool or step whisper while working (ephemeral). */
+  ephemeralStep?: string;
+  workerCount: number;
+  activeWorkers: number;
+  needsYouCount: number;
+  openDecisionCount: number;
+  goalObjective?: string;
+  goalProgress?: string;
+  proof?: FlowProofRef;
+  lastActivity: number;
+}
+
+export interface FlowSnoozeEntry {
+  itemId: string;
+  revision: string;
+  snoozedUntil: number;
+  createdAt: number;
+}
+
+export interface FlowSnapshot {
+  generatedAt: number;
+  /** Recommended top focus item (first unsnoozed actionable item, if any). */
+  focus?: FlowItem;
+  /** Ordered unsnoozed actionable items (approvals, plans, questions, holds, open decisions). */
+  decisions: FlowItem[];
+  /** Currently snoozed actionable items (resurface automatically when `snoozedUntil` passes or revision changes). */
+  snoozed: FlowItem[];
+  /** Active logical workstreams grouped for Linear-grade Overview clarity. */
+  streams: FlowStream[];
+  /** Recent completed outcomes / committed briefs ready for calm review. */
+  outcomes: FlowItem[];
+  /** Plain counts for quiet status text ("All clear — 3 agents working quietly"). */
+  workingCount: number;
+  needsYouCount: number;
+  openDecisionCount: number;
+}
+
+// ---- Read-Only Local Host System Status (for Safe Parallel Orchestration) --------------
+
+export interface SystemStatusSnapshot {
+  capturedAt: number;
+  cpuCount: number;
+  loadAvg1m: number;
+  loadPerCore: number;
+  memoryTotalBytes: number;
+  memoryFreeBytes: number;
+  memoryPressure: 'nominal' | 'elevated' | 'high';
+  diskFreeBytes?: number;
+  activeSessions: number;
+  workingSessions: number;
+  activeWorktrees: number;
+}
+
+// ---- Embodied iOS Simulator AX Snapshot & Explicit Human Grants ------------------------
+
+export interface SimSnapshotElement {
+  /** Snapshot-bound short ref (e.g. `e1`, `e2`), valid only for the snapshotId it came from. */
+  ref: string;
+  role: string;
+  label?: string;
+  /** Redacted to `"[redacted]"` for `AXSecureTextField` or password fields. */
+  value?: string;
+  enabled: boolean;
+  secure?: boolean;
+  frame: { x: number; y: number; w: number; h: number };
+}
+
+export interface SimSnapshotResult {
+  snapshotId: string;
+  udid: string;
+  deviceName?: string;
+  capturedAt: number;
+  widthPt: number;
+  heightPt: number;
+  elements: SimSnapshotElement[];
+  truncated?: boolean;
+}
+
+export interface SimGrantRecord {
+  id: string;
+  sessionId: string;
+  udid: string;
+  deviceName?: string;
+  grantedBy: 'human';
+  createdAt: number;
+  expiresAt: number;
+  revokedAt?: number;
 }

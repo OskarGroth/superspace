@@ -14,7 +14,8 @@ Verify every element sits in the right tier and earns its border:
 - **Open flow surfaces (100% borderless Gestalt flat tonal stepping, zero full-height dividers, clean empty default stage):** By default the Space starts with **zero companion slots open** (centered calm chat on the open obsidian canvas — never a forced empty Scratchpad/Artifacts pane), and every slot (including the last) can be dismissed back to empty. Sidebar, Chat, Changes/Diffs, Settings (`⌘,`), and Native Surfaces/Docs float directly on the living backdrop separated by whitespace, pure achromatic flat tonal surfaces (`borderWidth: 0` on panels, buttons, chips, code blocks, inline code pills, and unfocused input wells — zero GTK/Linux strokes or navy-blue casts), and optical `ContentBlurLayer` blur. Every surface entering, leaving, or morphing on the space animates with 120Hz Apple-tuned springs (`Spring1D.apple`), column resize handles stay invisible until hover/drag, and active rows use a borderless flat neutral fill.
 - **Elevated Apple Liquid Glass UI (`mode == 1`, crystalline edge lensing + directional specular rim):** Sky Capsule composer, Approval/Decision cards, Turn Deck, Telemetry popover, `⌘K` Command Palette, New Session (`⌘N`), and Pair Host float cleanly above the canvas with airy curved optical edge lensing, gossamer diagonal luminous-white specular catchlights (never a uniform flat grey wireframe stroke), and soft wide ambient lift shadow underneath. All interior controls inside glass cards remain 100% borderless flat tonal surfaces.
 - **Bounded foreign viewports (crisp 1px inner viewport frame only):** Terminal PTY, Live Web Preview (`IOSurface`), Live App Window (`ScreenCaptureKit`), Headless iOS Simulator (`CoreSimulator` `IOSurface`), SwiftUI `#Previews`, and sandboxed Widgets. Never flash developer-jargon loading copy (e.g. `"Booting Chromium…"`) during brief frame swaps, and keep pinch-to-fullscreen transitions 120Hz smooth without mid-gesture OSR reflow judder.
-- **Styled synthetic UI vs. standalone user creations:** Agent-generated synthetic UI artifacts inherit Superspace's obsidian/light-opal CSS tokens by default, while standalone mockups or user-built pages can opt out cleanly (`<meta name="superspace-theme" content="none">`) so custom visual designs are never forced into host styles.
+- **Styled synthetic UI vs. standalone user creations:** Agent-generated synthetic UI fragments default to `appearance: "system"` (inheriting Superspace's obsidian/light-opal CSS kit), while full HTML documents (`<!doctype`/`<html>`) or explicit `appearance: "custom"` / `<meta name="superspace-theme" content="none">` opt out cleanly onto a blank canvas with optional `--ss-*` tokens so custom visual designs are never forced into host styles.
+- **Adaptive surface & focus ownership:** Never clobber the user's occupied companion slots when background agent artifacts arrive — offer a quiet non-destructive peek pill (`Peek`) instead. Keep transient Focus Flow / Decision triage separate from durable `WorkspaceSpec` Undo history, advance via stable item IDs (never list index) on `Spring1D.apple`, show `"Resolved by worker"` when a decision is withdrawn, and settle to serene **Decision Zero** (*"All clear — N agents working quietly"*) with zero celebration confetti or noisy red badge counters.
 
 ### Living Backdrop & Unified Two-Regime Blur Rule
 
@@ -37,24 +38,39 @@ Reject any change that violates any of these bans:
 4. **No stroked borders around every inactive button or chip:** Use soft borderless Apple segmented tracks where inactive segments have zero fill, zero border, and neutral muted text, and only the active segment lifts cleanly. Keep segmented labels concise and single-line (`Dark | Light`, `Void | Aurora`, `Super | Auto | Ask | Plan`) — never wrap segment labels across two lines. Keep quiet buttons and chips borderless (`borderWidth: 0`).
 5. **Amber is strictly semantic:** Warm amber/apricot is reserved **only** for needs-you beacons, an *active* `Super` mode selection/badge, and active pins — never tint inactive labels or decorative chrome amber.
 
-## 3. Monochrome Palette & Full Light-Theme Parity
+## 3. Structured Settings, Inspector & Adaptive Flow Surface Standard
+
+Whenever building Settings (`⌘,`), Inspectors, or multi-control surfaces (> 5 controls):
+
+- **2-tier navigation + instant filter:** Use a borderless left category rail (`~148pt`) beside a constrained `≤ 640pt` content column on wide slots, automatically falling back to compact horizontal category tabs when slot width `< 520pt`. Support `⌘F` instant search across setting titles, consequence descriptions, and keywords.
+- **Grouped flat tonal cards (`radius: 12`, `borderWidth: 0`):** Group related rows inside quiet borderless tonal surfaces (`UIPrimitives.drawSettingsGroup`) separated internally by inset `0.5pt` hairlines (`UIPrimitives.drawSettingsRowDivider`) rather than floating bare full-width controls separated by full-bleed lines.
+- **Two-column row anatomy with responsive narrow fallback (`UIPrimitives.drawSettingRow`):** Left side carries a sentence-case `12.6pt .medium` label plus an optional 1-line `11.1pt` muted consequence description; right side carries the compact control (`ToggleSwitch`, compact inline segmented control, swatch row, or quiet button). Never stack unlabeled controls under a single section header, and automatically stack the control below the label when width `< 340pt` so narrow split slots never clip.
+- **Right control for the right type:** Simple boolean on/off settings MUST use a native `ToggleSwitch` (`UIPrimitives.drawToggleSwitch`) — never giant full-width 2-option segmented bars or ad-hoc text chips. Keep labels honest about scope (e.g. distinguish *"Active session mode"* from a future-session default).
+- **Audience & progressive disclosure:** Never mix internal developer/engine diagnostics (`120Hz HUD`, `Stress Test`, `Chromium OSR` telemetry) into top-level consumer preferences — isolate them cleanly inside an `Advanced` category.
+- **Hover, keyboard focus & 0Hz discipline:** Every interactive row, switch, chip, and rail item provides subtle pointer-hover tonal feedback, respects reduced motion, and suspends cleanly to 0Hz once springs settle (never hold 120Hz for static badges or idle counters).
+
+## 4. Monochrome Palette & Full Light-Theme Parity
 
 - Derive all colors through `RenderContext.pal` (`ThemePalette`) and `mixColor(..., ..., pal.light)` so both **Dark Obsidian** (`light == 0`) and **Light Opal** (`light == 1`) remain crisp, high-contrast, and smoothly animatable.
 - Never hardcode dark-only alpha values or white text without a matching light-mode pair.
 
-## 4. Shared `UIPrimitives` Component Layer
+## 5. Shared `UIPrimitives` Component Layer
 
 - Build native controls and modal sheets in `apps/macos/Sources/SuperspaceCore/` on top of `UIPrimitives` (`apps/macos/Sources/SuperspaceCore/UIPrimitives.swift`), which is strictly AppKit-free (`Foundation`, `CoreGraphics`, `simd` only):
   - `UIPrimitives.drawFieldLabel(...)` — sentence-case `11.5pt .medium` field/section labels.
   - `UIPrimitives.drawPrimaryButton(...)` — inverted monochrome primary CTA (`radius: 8`, `borderWidth: 0`).
   - `UIPrimitives.drawQuietButton(...)` — borderless secondary/ghost/danger/amber action (`radius: 8`, `borderWidth: 0`).
-  - `UIPrimitives.drawTextWell(...)` — recessed input well with subtle neutral hairline (never blue).
+  - `UIPrimitives.drawTextWell(...)` — borderless recessed input well (`borderWidth: 0` unfocused; whisper `0.65pt` neutral hairline only when actively focused — never colored).
   - `UIPrimitives.drawSegmentedControl(...)` — borderless Apple segmented track with single lifted active pill (optional `amberIndex` strictly for `Super`).
+  - `UIPrimitives.drawToggleSwitch(...)` — monochrome Apple pill switch (`36×20pt`, `borderWidth: 0`) for boolean preferences.
+  - `UIPrimitives.drawSettingsGroup(...)` & `UIPrimitives.drawSettingsRowDivider(...)` — borderless flat tonal card (`radius: 12`) with quiet inset `0.5pt` row hairlines.
+  - `UIPrimitives.drawSettingRow(...)` — responsive two-column (`Title + 1-line consequence | Right control`) row with narrow-width stacked fallback.
+  - `UIPrimitives.drawCategoryRailItem(...)` — borderless left-rail / lane navigation item with optional quiet/amber count badge.
   - `UIPrimitives.drawQuietChip(...)` — borderless compact chip (`h: 24`, `radius: 12`).
   - `UIPrimitives.drawModalChrome(...)` — dimming scrim, shadow, 4-pass Dual-Kawase Liquid Glass card, top specular line, clean `15pt .semibold` title (no keycap badge), optional subtitle, and borderless `24×24` circular `×` close button.
-- Do not duplicate raw modal chrome, button rects, or segmented tracks inline in view files.
+- Do not duplicate raw modal chrome, button rects, setting rows, or segmented tracks inline in view files.
 
-## 5. Domain Contract Completeness
+## 6. Domain Contract Completeness
 
 Cross-check every control and card against `shared/types.ts` and `server/`:
 
@@ -70,10 +86,10 @@ Cross-check every control and card against `shared/types.ts` and `server/`:
   - **Question (`kind == "question"`):** Selectable option chips + primary monochrome `Submit` and quiet `Dismiss`.
   - **Ended (`ended == true`):** Rose beacon dot + `Ended — can only dismiss` pill, disabled options, and a single quiet **`Dismiss`** button only.
 
-## 6. Mandatory Visual Verification Before Shipping
+## 7. Mandatory Visual Verification Before Shipping
 
 Before declaring any UI change complete:
 
-1. Verify `swift build --package-path apps/macos` succeeds with 0 errors and 0 warnings, and confirm zero `import AppKit` inside `SuperspaceCore`.
-2. Capture and visually inspect **both** **Dark Obsidian** and **Light Opal** screenshots of every affected surface, modal, and interactive state.
+1. Verify `swift build --package-path apps/macos` succeeds with 0 errors and 0 warnings, and confirm zero `import AppKit` / `import SwiftUI` inside `SuperspaceCore`.
+2. Capture and visually inspect **both** **Dark Obsidian** and **Light Opal** screenshots of every affected surface, modal, narrow-width companion slot, and interactive state.
 3. Audit the captures line-by-line against the 5 anti-slop bans: check typography alignment, contrast, truncation, zero stray strokes/keycaps/ALL-CAPS labels, and clean negative space.
