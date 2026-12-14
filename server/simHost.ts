@@ -597,6 +597,18 @@ export class SimGrantStore {
     return grant;
   }
 
+  /** Revalidates a specific previously-issued grant ID (blocks TOCTOU after mid-operation revocation or expiry). */
+  assertGrantById(grantId: string, sessionId: string, udid: string, now = Date.now()): SimGrantRecord {
+    const g = this.grants.get(grantId);
+    if (!g || g.revokedAt !== undefined || now >= g.expiresAt || g.sessionId !== sessionId.trim() || normalizeUdid(g.udid) !== normalizeUdid(udid)) {
+      throw new SimHostError(
+        403,
+        'iOS Simulator grant expired or was revoked during operation.',
+      );
+    }
+    return g;
+  }
+
   revoke(grantId: string, now = Date.now()): boolean {
     const cleanId = typeof grantId === 'string' ? grantId.trim() : '';
     if (!cleanId) return false;
@@ -649,7 +661,7 @@ export function redactSimSnapshotElement(el: SimSnapshotElement): SimSnapshotEle
   return {
     ref: el.ref,
     role: el.role,
-    ...(el.label !== undefined ? { label: el.label } : {}),
+    ...(el.label !== undefined ? { label: '[redacted]' } : {}),
     value: '[redacted]',
     enabled: Boolean(el.enabled),
     secure: true,
@@ -1028,7 +1040,27 @@ export class SimulatorLifecycleTracker {
    * Enforces `MAX_BOOTED_SIMULATORS` before Superspace boots a shutdown device.
    * Never adds or evicts externally booted simulators.
    */
+  private bootQueue: Promise<void> = Promise.resolve();
+
+  /** Serialized boot reservation + eviction so concurrent boots never exceed `maxBooted`. */
   async prepareBoot(
+    udid: string,
+    opts: { alreadyBooted: boolean; now?: number },
+  ): Promise<{ evictedUdids: string[] }> {
+    let release!: () => void;
+    const prev = this.bootQueue;
+    this.bootQueue = new Promise<void>((r) => {
+      release = r;
+    });
+    await prev;
+    try {
+      return await this.prepareBootUnlocked(udid, opts);
+    } finally {
+      release();
+    }
+  }
+
+  private async prepareBootUnlocked(
     udid: string,
     opts: { alreadyBooted: boolean; now?: number },
   ): Promise<{ evictedUdids: string[] }> {
@@ -1043,9 +1075,9 @@ export class SimulatorLifecycleTracker {
       return { evictedUdids: [] };
     }
 
+    // Device is currently Shutdown — clear any stale ownership from a prior boot cycle before reserving anew!
     if (this.superspaceBootedUdids.has(norm)) {
-      this.superspaceBootedUdids.get(norm)!.lastActivityAt = now;
-      return { evictedUdids: [] };
+      this.superspaceBootedUdids.delete(norm);
     }
 
     const evictedUdids: string[] = [];
@@ -1169,7 +1201,7 @@ async function runControlHelper(
   if (!helperBin) {
     throw new SimHostError(503, 'superspace-sim-host helper not found on host Mac.');
   }
-  const proc = spawn(helperBin, ['--udid', udid, '--control-only'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const proc = spawn(helperBin, ['--udid', udid, '--control-only', '--no-boot'], { stdio: ['pipe', 'pipe', 'pipe'] });
   let stdoutBuf = '';
   let closed = false;
   const waiters: Array<{
@@ -1257,12 +1289,15 @@ async function runControlHelper(
 async function emitValidatedActions(
   actions: ValidatedSimAction[],
   sendEvent: (ev: SimulatorStreamInputEvent) => void,
+  assertStillGranted?: () => void,
 ): Promise<void> {
   for (const act of actions) {
+    assertStillGranted?.();
     switch (act.type) {
       case 'tap':
         sendEvent({ type: 'mouseDown', nx: act.nx, ny: act.ny });
         await sleepMs(35);
+        assertStillGranted?.();
         sendEvent({ type: 'mouseUp', nx: act.nx, ny: act.ny });
         await sleepMs(45);
         break;
@@ -1273,6 +1308,7 @@ async function emitValidatedActions(
         for (let s = 1; s <= steps; s++) {
           const t = s / steps;
           await sleepMs(stepDelay);
+          assertStillGranted?.();
           sendEvent({
             type: 'mouseDragged',
             nx: act.fromNx + (act.toNx - act.fromNx) * t,
@@ -1280,6 +1316,7 @@ async function emitValidatedActions(
           });
         }
         await sleepMs(20);
+        assertStillGranted?.();
         sendEvent({ type: 'mouseUp', nx: act.toNx, ny: act.toNy });
         await sleepMs(50);
         break;
@@ -1287,6 +1324,7 @@ async function emitValidatedActions(
       case 'type': {
         // Pure IndigoHID keyboard events — NEVER touches macOS host pasteboard!
         for (const ch of act.text) {
+          assertStillGranted?.();
           sendEvent({ type: 'keyDown', chars: ch, keyCode: 0, modifiers: 0 });
           await sleepMs(18);
         }
@@ -1383,16 +1421,21 @@ export class SimAgentController {
     if (!SIM_UDID_RE.test(cleanUdid)) {
       throw new SimHostError(400, 'Invalid Simulator UDID.');
     }
-    this.grants.assertGranted(sessionId, cleanUdid, now);
+    const grant = this.grants.assertGranted(sessionId, cleanUdid, now);
     this.lifecycle?.touchActivity(cleanUdid, now);
 
     let rawSnap: SimSnapshotResult;
     if (this.captureSnapshotFn) {
       rawSnap = await this.captureSnapshotFn(cleanUdid);
     } else {
-      rawSnap = await this.defaultCaptureSnapshot(cleanUdid, now);
+      rawSnap = await this.defaultCaptureSnapshot(cleanUdid);
     }
-    return this.snapshots.put(rawSnap, now);
+    // Fail closed if grant was revoked/expired during capture OR if returned snapshot UDID disagrees!
+    this.grants.assertGrantById(grant.id, sessionId, cleanUdid, this.nowFn());
+    if (normalizeUdid(rawSnap.udid || '') !== normalizeUdid(cleanUdid)) {
+      throw new SimHostError(502, 'Simulator snapshot UDID mismatch; refusing cross-device disclosure.');
+    }
+    return this.snapshots.put(rawSnap, this.nowFn());
   }
 
   async screenshot(sessionId: string, udid: string): Promise<SimAgentScreenshotResult> {
@@ -1401,10 +1444,12 @@ export class SimAgentController {
     if (!SIM_UDID_RE.test(cleanUdid)) {
       throw new SimHostError(400, 'Invalid Simulator UDID.');
     }
-    this.grants.assertGranted(sessionId, cleanUdid, now);
+    const grant = this.grants.assertGranted(sessionId, cleanUdid, now);
     this.lifecycle?.touchActivity(cleanUdid, now);
 
     const shot = await this.captureScreenshotFn(cleanUdid);
+    // Revalidate grant right before returning sensitive screenshot bytes
+    this.grants.assertGrantById(grant.id, sessionId, cleanUdid, this.nowFn());
     const b64 = shot.screenshotBase64 ?? '';
     const bytes = Math.floor((b64.length * 3) / 4);
     if (b64.length > MAX_SIM_SCREENSHOT_BASE64_CHARS) {
@@ -1434,7 +1479,7 @@ export class SimAgentController {
     if (!SIM_UDID_RE.test(cleanUdid)) {
       throw new SimHostError(400, 'Invalid Simulator UDID.');
     }
-    this.grants.assertGranted(sessionId, cleanUdid, now);
+    const grant = this.grants.assertGranted(sessionId, cleanUdid, now);
 
     const validated = validateSimActions(
       { udid: cleanUdid, snapshotId: input.snapshotId, actions: input.actions },
@@ -1442,11 +1487,17 @@ export class SimAgentController {
       now,
     );
     this.lifecycle?.touchActivity(cleanUdid, now);
+    const assertStillGranted = () => {
+      this.grants.assertGrantById(grant.id, sessionId, cleanUdid, this.nowFn());
+    };
 
     if (this.executeActionsFn) {
-      await this.executeActionsFn(cleanUdid, validated);
+      for (const step of validated) {
+        assertStillGranted();
+        await this.executeActionsFn(cleanUdid, [step]);
+      }
     } else {
-      await this.defaultExecuteActions(cleanUdid, validated);
+      await this.defaultExecuteActions(cleanUdid, validated, assertStillGranted);
     }
 
     return {
@@ -1457,53 +1508,48 @@ export class SimAgentController {
     };
   }
 
-  private async defaultCaptureSnapshot(udid: string, now: number): Promise<SimSnapshotResult> {
+  private async defaultCaptureSnapshot(udid: string): Promise<SimSnapshotResult> {
     if (this.streams?.hasActiveRunForUdid(udid)) {
       const fromStream = await this.streams.requestSnapshotForUdid(udid);
       if (fromStream) return fromStream;
     }
     let captured: SimSnapshotResult | null = null;
-    try {
-      await runControlHelper(udid, async (send, waitForType) => {
-        const requestId = `req-${randomUUID().slice(0, 10)}`;
-        send({ type: 'snapshot', requestId });
-        const msg = await waitForType('snapshot', 8000);
-        captured = parseRawSnapshotMessage(msg, udid);
-      });
-    } catch {
-      // Graceful fallback when helper isn't built or AX tree isn't populated.
-      return {
-        snapshotId: `snap-${randomUUID().slice(0, 12)}`,
-        udid,
-        capturedAt: now,
-        widthPt: 393,
-        heightPt: 852,
-        elements: [],
-      };
+    await runControlHelper(udid, async (send, waitForType) => {
+      const requestId = `req-${randomUUID().slice(0, 10)}`;
+      send({ type: 'snapshot', requestId });
+      const msg = await waitForType('snapshot', 8000);
+      captured = parseRawSnapshotMessage(msg, udid);
+    });
+    if (!captured) {
+      throw new SimHostError(502, 'Simulator helper returned no snapshot response.');
     }
-    return (
-      captured ?? {
-        snapshotId: `snap-${randomUUID().slice(0, 12)}`,
-        udid,
-        capturedAt: now,
-        widthPt: 393,
-        heightPt: 852,
-        elements: [],
-      }
-    );
+    return captured;
   }
 
-  private async defaultExecuteActions(udid: string, actions: ValidatedSimAction[]): Promise<void> {
+  private async defaultExecuteActions(
+    udid: string,
+    actions: ValidatedSimAction[],
+    assertStillGranted?: () => void,
+  ): Promise<void> {
     if (this.streams?.hasActiveRunForUdid(udid)) {
-      await emitValidatedActions(actions, (ev) => {
-        this.streams!.sendInputForUdid(udid, ev);
-      });
+      await emitValidatedActions(
+        actions,
+        (ev) => {
+          const ok = this.streams!.sendInputForUdid(udid, ev);
+          if (!ok) throw new SimHostError(502, 'Failed to deliver HID input to active simulator stream.');
+        },
+        assertStillGranted,
+      );
       return;
     }
     await runControlHelper(udid, async (send) => {
-      await emitValidatedActions(actions, (ev) => {
-        send(ev as unknown as Record<string, unknown>);
-      });
+      await emitValidatedActions(
+        actions,
+        (ev) => {
+          send(ev as unknown as Record<string, unknown>);
+        },
+        assertStillGranted,
+      );
     });
   }
 }

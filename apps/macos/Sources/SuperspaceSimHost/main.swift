@@ -26,6 +26,7 @@ final class HeadlessSimulatorRunner {
     private let authToken: [UInt8]
     private let frameStreamMode: Bool
     private let controlOnlyMode: Bool
+    private let noBootMode: Bool
     private var appearanceMode: String
 
     private var simHandle: OpaquePointer?
@@ -51,6 +52,7 @@ final class HeadlessSimulatorRunner {
         authToken: [UInt8],
         frameStreamMode: Bool,
         controlOnlyMode: Bool,
+        noBootMode: Bool = false,
         appearanceMode: String
     ) {
         self.udid = udid
@@ -59,6 +61,7 @@ final class HeadlessSimulatorRunner {
         self.authToken = authToken
         self.frameStreamMode = frameStreamMode
         self.controlOnlyMode = controlOnlyMode
+        self.noBootMode = noBootMode
         self.appearanceMode = appearanceMode
     }
 
@@ -87,7 +90,8 @@ final class HeadlessSimulatorRunner {
             let runner = Unmanaged<HeadlessSimulatorRunner>.fromOpaque(ctx).takeUnretainedValue()
             runner.markDirty()
         }
-        guard let h = ss_sim_open(udid, developerDir, dirtyCb, selfPtr, &errBuf, errBuf.count, &shouldFallback) else {
+        let allowBoot = !(noBootMode || controlOnlyMode)
+        guard let h = ss_sim_open_with_options(udid, developerDir, allowBoot, dirtyCb, selfPtr, &errBuf, errBuf.count, &shouldFallback) else {
             let msg = String(cString: errBuf)
             var payload: [String: Any] = ["type": "error", "message": msg.isEmpty ? "Failed to attach headless Simulator" : msg]
             if shouldFallback {
@@ -442,17 +446,19 @@ final class HeadlessSimulatorRunner {
             return ([], false)
         }
 
-        // Prefer a Simulator window matching this device name or UDID; otherwise fail safe to empty.
-        let targetWindow: AXUIElement? = windows.first { win in
-            let title = axStringAttr(win, kAXTitleAttribute) ?? ""
-            if let deviceName, !deviceName.isEmpty, title.localizedCaseInsensitiveContains(deviceName) {
-                return true
+        // Match ONLY a Simulator window verified to belong to this exact device (UDID match, or unique deviceName match).
+        // Fail closed when ambiguous — NEVER blindly fall back to `windows.count == 1`!
+        let targetWindow: AXUIElement? = {
+            if let exactUdid = windows.first(where: { (axStringAttr($0, kAXTitleAttribute) ?? "").localizedCaseInsensitiveContains(udid) }) {
+                return exactUdid
             }
-            if title.localizedCaseInsensitiveContains(udid) {
-                return true
+            guard let deviceName, !deviceName.isEmpty else { return nil }
+            let nameMatches = windows.filter { win in
+                let title = axStringAttr(win, kAXTitleAttribute) ?? ""
+                return title.localizedCaseInsensitiveContains(deviceName)
             }
-            return windows.count == 1
-        }
+            return nameMatches.count == 1 ? nameMatches[0] : nil
+        }()
         guard let rootWin = targetWindow,
               let winFrame = axFrame(rootWin),
               winFrame.width > 10, winFrame.height > 10 else {
@@ -502,17 +508,24 @@ final class HeadlessSimulatorRunner {
                                 "h": (relH * 10.0).rounded() / 10.0
                             ]
                         ]
-                        if let label {
-                            item["label"] = String(label.prefix(120))
-                        }
                         if isSecure {
                             item["secure"] = true
+                            item["label"] = "[redacted]"
                             item["value"] = "[redacted]"
-                        } else if let rawValue, !rawValue.isEmpty {
-                            item["value"] = String(rawValue.prefix(200))
+                        } else {
+                            if let label {
+                                item["label"] = String(label.prefix(120))
+                            }
+                            if let rawValue, !rawValue.isEmpty {
+                                item["value"] = String(rawValue.prefix(200))
+                            }
                         }
                         out.append(item)
                     }
+                }
+                // Never walk descendants of a secure field so nested password glyphs/labels cannot leak.
+                if isSecure {
+                    continue
                 }
             }
 
@@ -641,6 +654,7 @@ var serviceName = ""
 var tokenHex = ""
 var frameStreamMode = false
 var controlOnlyMode = false
+var noBootMode = false
 var appearanceMode = "dark"
 
 let args = CommandLine.arguments
@@ -653,6 +667,7 @@ while i < args.count {
     else if a == "--token", i + 1 < args.count { tokenHex = args[i + 1]; i += 2 }
     else if a == "--frame-stream" { frameStreamMode = true; i += 1 }
     else if a == "--control-only" { controlOnlyMode = true; i += 1 }
+    else if a == "--no-boot" { noBootMode = true; i += 1 }
     else if a == "--appearance", i + 1 < args.count { appearanceMode = args[i + 1]; i += 2 }
     else { i += 1 }
 }
@@ -685,6 +700,7 @@ let runner = HeadlessSimulatorRunner(
     authToken: token,
     frameStreamMode: frameStreamMode,
     controlOnlyMode: controlOnlyMode,
+    noBootMode: noBootMode,
     appearanceMode: appearanceMode
 )
 

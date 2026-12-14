@@ -205,7 +205,16 @@ export async function resolveVerifiedRepo(cwd: string, opts?: { requireRepoRoot?
   if (!rootReal || !rootSt?.isDirectory()) {
     throw new CheckpointError(400, 'Could not resolve repository working tree root');
   }
-  if (opts?.requireRepoRoot !== false && realCwd !== rootReal) {
+  // Ancestor-repo safety guard: refuse if the resolved repo root is `$HOME` or `/` (a giant ancestor repo),
+  // while preserving checkpoints/Undo for legitimate nested project subdirectories inside a repo or Superspace worktree.
+  const homeReal = await realpath(homedir()).catch(() => homedir());
+  if (rootReal === '/' || rootReal === homeReal) {
+    throw new CheckpointError(
+      400,
+      'Refusing git operation: working folder resolves to an ancestor home/root repository.',
+    );
+  }
+  if (opts?.requireRepoRoot === true && realCwd !== rootReal) {
     throw new CheckpointError(
       400,
       'Refusing git operation: working folder is a subdirectory of an ancestor git repository rather than the repository top level.',

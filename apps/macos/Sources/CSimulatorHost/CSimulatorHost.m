@@ -83,6 +83,28 @@ SSSimHandle *ss_sim_open(
     size_t errBufSize,
     bool *shouldFallbackScreenCapture
 ) {
+    return ss_sim_open_with_options(
+        udidCStr,
+        developerDirCStr,
+        true,
+        dirtyCallback,
+        dirtyContext,
+        errBuf,
+        errBufSize,
+        shouldFallbackScreenCapture
+    );
+}
+
+SSSimHandle *ss_sim_open_with_options(
+    const char *udidCStr,
+    const char *developerDirCStr,
+    bool allowBoot,
+    SSSimFrameDirtyCallback dirtyCallback,
+    void *dirtyContext,
+    char *errBuf,
+    size_t errBufSize,
+    bool *shouldFallbackScreenCapture
+) {
     @autoreleasepool {
         if (shouldFallbackScreenCapture) *shouldFallbackScreenCapture = false;
         if (!udidCStr || !developerDirCStr) {
@@ -143,9 +165,13 @@ SSSimHandle *ss_sim_open(
             return NULL;
         }
 
-        // Boot headlessly via CoreSimulator if shutdown (never launches Simulator.app / DeviceHub.app!)
+        // Boot headlessly via CoreSimulator if shutdown ONLY when allowBoot is true (agent control helpers are strictly attach-only!)
         NSUInteger state = ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("state"));
         if (state != 3) { // 3 = Booted
+            if (!allowBoot) {
+                writeErr(errBuf, errBufSize, @"Simulator is not booted (attach-only mode refuses implicit boot)");
+                return NULL;
+            }
             err = nil;
             BOOL booted = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(
                 dev, sel_registerName("bootWithOptions:error:"), nil, &err

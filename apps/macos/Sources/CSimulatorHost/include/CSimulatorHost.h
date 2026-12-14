@@ -27,6 +27,18 @@ SSSimHandle * _Nullable ss_sim_open(
     bool * _Nonnull shouldFallbackScreenCapture
 );
 
+/// Extended open supporting attach-only mode (`allowBoot == false` fails closed if the simulator is not already booted).
+SSSimHandle * _Nullable ss_sim_open_with_options(
+    const char * _Nonnull udid,
+    const char * _Nonnull developerDir,
+    bool allowBoot,
+    SSSimFrameDirtyCallback _Nullable dirtyCallback,
+    void * _Nullable dirtyContext,
+    char * _Nonnull errBuf,
+    size_t errBufSize,
+    bool * _Nonnull shouldFallbackScreenCapture
+);
+
 /// Returns a retained `IOSurfaceRef` for the simulator's current primary display framebuffer
 /// (preferring `maskedFramebufferSurface` for native iPhone corners & Dynamic Island, falling back
 /// to `framebufferSurface`). Caller must release with `CFRelease`.

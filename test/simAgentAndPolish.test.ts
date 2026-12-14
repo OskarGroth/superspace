@@ -263,7 +263,7 @@ describe('Embodied iOS Simulator tools, host human grants, AX redaction, and idl
     expect(listedAfter.simulators[0]!.granted).toBe(true);
     expect((await controller.list('sess-other')).simulators[0]!.granted).toBe(false);
 
-    // 10 actions allowed; 11 actions rejected.
+    // 10 actions allowed (revalidating grant before each step); 11 actions rejected.
     const tenActions = Array.from({ length: 10 }, (_, i) => ({
       type: 'button',
       button: 'volumeUp',
@@ -271,7 +271,7 @@ describe('Embodied iOS Simulator tools, host human grants, AX redaction, and idl
     }));
     const okRes = await controller.act('sess-1', { udid: UDID_A, actions: tenActions });
     expect(okRes.executedCount).toBe(10);
-    expect(executed).toHaveLength(1);
+    expect(executed).toHaveLength(10);
 
     await expect(
       controller.act('sess-1', {
@@ -673,21 +673,22 @@ describe('Surgical Git & Worktree safety polish', () => {
     rmSync(join(repo, '.git', 'rebase-merge'), { recursive: true, force: true });
   });
 
-  it('checkpoints.ts refuses ancestor git repos when cwd is merely a subdirectory (realCwd !== realTopLevel)', async () => {
-    const ancestorRepo = mkTmp('ss-ancestor-repo-');
-    initGitRepo(ancestorRepo);
-    const subFolder = join(ancestorRepo, 'projects', 'unrelated-app');
+  it('checkpoints.ts preserves nested repo/worktree subdirectories while refusing explicit requireRepoRoot mismatch', async () => {
+    const { resolveVerifiedRepo } = await import('../server/checkpoints.ts');
+    const repo = mkTmp('ss-nested-repo-');
+    initGitRepo(repo);
+    const subFolder = join(repo, 'apps', 'macos');
     mkdirSync(subFolder, { recursive: true });
     writeFileSync(join(subFolder, 'notes.txt'), 'hello\n');
 
-    // Snapshot calls cleanly refuse (return undefined rather than snapshotting the ancestor repo).
-    expect(await captureCheckpoint(subFolder, 'sess-sub', 'manual')).toBeUndefined();
-    expect(await captureBaselineIfEmpty(subFolder, 'sess-sub')).toBeUndefined();
+    // Legitimate nested project subdirectories preserve checkpoints & Undo (worktree subdirectory parity).
+    const cp = await captureCheckpoint(subFolder, 'sess-sub', 'manual');
+    expect(cp).toBeDefined();
+    expect(cp?.turn).toBe(1);
 
-    // Restore and commit explicitly refuse with CheckpointError(400).
-    await expect(restoreCheckpoint(subFolder, 'sess-sub', 1)).rejects.toBeInstanceOf(CheckpointError);
-    await expect(restoreCheckpoint(subFolder, 'sess-sub', 1)).rejects.toMatchObject({ status: 400 });
-    await expect(commitChanges(subFolder, { message: 'nope' })).rejects.toMatchObject({ status: 400 });
+    // Explicit top-level-only callers still refuse subdirectory paths.
+    await expect(resolveVerifiedRepo(subFolder, { requireRepoRoot: true })).rejects.toBeInstanceOf(CheckpointError);
+    await expect(resolveVerifiedRepo(subFolder, { requireRepoRoot: true })).rejects.toMatchObject({ status: 400 });
   });
 
   it('allocateWorktreePortBlock is deterministic, uses 10-port blocks in 14000..29999, and never collides with 4317/4318', () => {

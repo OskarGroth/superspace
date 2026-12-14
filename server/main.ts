@@ -1867,10 +1867,19 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
     const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
     const ttlMs = typeof body?.ttlMs === 'number' && Number.isFinite(body.ttlMs) ? body.ttlMs : undefined;
-    if (!sessionId || !SESSION_ID.test(sessionId) || !driver.has(sessionId)) {
-      throw new DriveError(404, 'Session not found.');
+    const isSessionEligible = (sid: string): boolean => {
+      if (!sid || !SESSION_ID.test(sid) || !driver.has(sid) || archive.has(sid)) return false;
+      const live = driver.live(sid);
+      return live?.phase !== 'exited';
+    };
+    if (!isSessionEligible(sessionId)) {
+      throw new DriveError(409, 'Session is not active or has been archived/exited.');
     }
     const sims = await listSimulators();
+    // Re-check session eligibility right before issuance so grant creation cannot race session exit/archival.
+    if (!isSessionEligible(sessionId)) {
+      throw new DriveError(409, 'Session ended or was archived before Simulator grant could be issued.');
+    }
     const deviceName = sims.find((d) => d.udid.toUpperCase() === udid.toUpperCase())?.name;
     const grant = simGrants.grant({ sessionId, udid, deviceName, ttlMs });
     oplog('swiftui-sim-grant-create', { id: grant.id, sessionId, udid, expiresAt: grant.expiresAt, by });
