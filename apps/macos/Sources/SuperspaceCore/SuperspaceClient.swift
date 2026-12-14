@@ -373,6 +373,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var orchestrationFetchGen: UInt64 = 0
     internal var flowFetchGen: UInt64 = 0
     internal var hostSwitchGen: UInt64 = 0
+    internal var reviewForwardInfoGen: UInt64 = 0
+    internal var reviewForwardSendGen: UInt64 = 0
     internal var flowDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
@@ -700,6 +702,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         _endedRequestIds.removeAll()
         flowFetchGen &+= 1
         hostSwitchGen &+= 1
+        reviewForwardInfoGen &+= 1
+        reviewForwardSendGen &+= 1
         sessionFilesFetchGen &+= 1
         filePreviewFetchGen &+= 1
         let prevFlowTask = flowDebounceTask
@@ -753,6 +757,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.flowSnapshot = nil
             s.selectedFlowItemId = nil
             s.blindAuditLaunchingSessionIds.removeAll()
+            s.councilLaunchingSessionIds.removeAll()
+            s.resetReviewForwardPanelState()
+            s.reviewForwardSentDigestBySession.removeAll()
             s.pendingPeekOffer = nil
             s.lastAnnouncedPulseItem = nil
             s.withdrawnBannerItem = nil
@@ -1074,6 +1081,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         sessionSelectionGen &+= 1
         sessionFilesFetchGen &+= 1
         filePreviewFetchGen &+= 1
+        reviewForwardInfoGen &+= 1
+        reviewForwardSendGen &+= 1
         let myGen = sessionSelectionGen
         _streamedSessionId = sessionId
         _activeSessionId = sessionId
@@ -1172,6 +1181,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.liveMcpServers = []
         s.liveThoughtExpanded = false
         s.checklistExpanded = false
+        s.resetReviewForwardPanelState()
         s.turnCheckpoints = []
         s.pendingRequests = []
         s.questionDraftAnswers = [:]
@@ -2208,6 +2218,13 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     internal var currentHostSwitchGen: UInt64 {
         stateLock.withLock { hostSwitchGen }
+    }
+
+    internal func invalidateReviewForwardGenerations() {
+        stateLock.withLock {
+            reviewForwardInfoGen &+= 1
+            reviewForwardSendGen &+= 1
+        }
     }
 
     internal func snapshotRequestContext() -> AtomicRequestContext {
@@ -5499,6 +5516,10 @@ public final class SuperspaceClient: @unchecked Sendable {
             stateLock.lock()
             if _activeSessionId == sessionId {
                 _endedRequestIds = Set(pendingModels.filter(\.ended).map(\.requestId))
+                if phase == "working" || phase == "starting" {
+                    reviewForwardInfoGen &+= 1
+                    reviewForwardSendGen &+= 1
+                }
                 if _needsLiveBaselineForSession == sessionId {
                     isBaseline = true
                     _needsLiveBaselineForSession = nil

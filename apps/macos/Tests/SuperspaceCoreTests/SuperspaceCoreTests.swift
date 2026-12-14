@@ -9448,6 +9448,66 @@ final class SuperspaceCoreTests: XCTestCase {
             let path = "\(outDir)/13-companion-presets-whisper-\(t.suffix).png"
             XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
         }
+
+        // 14. Milestone 14 — Native Two-Step Digest-Bound Forward Review Confirmation Card (Dark & Light)
+        for t in themes {
+            let s = makeDemoState(light: t.light)
+            let auditSession = SessionItem(
+                id: "sess-audit-codex",
+                title: "Council · Sync worker cache invalidation",
+                projectName: "superspace",
+                cwd: "/Users/oskar/superspace",
+                backend: "codex",
+                status: "idle",
+                attention: nil,
+                outcome: "2 findings ready to forward",
+                glance: nil,
+                lastActivity: Date().timeIntervalSince1970 * 1000,
+                pendingCount: 0,
+                reviewOf: "sess-sync"
+            )
+            s.sessions.insert(auditSession, at: 1)
+            s.activeSessionId = auditSession.id
+            s.livePhase = "idle"
+            s.liveModel = "gpt-5.4"
+            s.entries = [
+                ChatEntry(
+                    id: "m14-u1",
+                    kind: "user",
+                    text: "Audit the SQLite WAL invalidation patch for races, stale host generations, and sleep wakeups.",
+                    toolName: nil,
+                    isError: false
+                ),
+                ChatEntry(
+                    id: "m14-a1",
+                    kind: "assistant",
+                    text: "Independent blind audit complete. Two findings worth fixing before merge:\n1. `walWatcher` drops invalidation events if a Tailscale sleep occurs mid-transaction — trigger a fallback ETag delta sync on resume.\n2. `applySnapshot` must compare `hostSwitchGen` atomically before updating cache state.",
+                    toolName: nil,
+                    isError: false
+                )
+            ]
+            s.reviewForwardOpen = true
+            s.reviewForwardLoading = false
+            s.reviewForwardSending = false
+            s.reviewForwardError = nil
+            s.reviewForwardInfo = ReviewForwardInfoModel(
+                sessionId: auditSession.id,
+                reviewOf: "sess-sync",
+                replyDigest: "a91f4c82d70e1b33",
+                replyPreview: "1. walWatcher drops invalidation events if a Tailscale sleep occurs mid-transaction — trigger a fallback ETag delta sync on resume.\n2. applySnapshot must compare hostSwitchGen atomically before updating cache state.",
+                replyChars: 248,
+                auditorPhase: "idle",
+                targetExists: true,
+                targetArchived: false,
+                targetTitle: "Sync worker cache invalidation",
+                targetPhase: "idle",
+                targetPendingCount: 0
+            )
+            s.companionSlots = []
+            s.snapSpaceSlotTransitions()
+            let path = "\(outDir)/14-review-forward-bar-\(t.suffix).png"
+            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
+        }
     }
 
     // MARK: - Wave-3 Milestone 9: Zero-Tab-Out Code & Plan Craft
@@ -10646,5 +10706,427 @@ final class SuperspaceCoreTests: XCTestCase {
         controller.handle(action: .snapSwiftUIPreviewToChat)
         XCTAssertEqual(swiftuiSnapCount, 1)
         XCTAssertEqual(spy.submitComposerCalls, 0, "SwiftUI Snap to Chat must NEVER auto-send")
+    }
+
+    // MARK: - Milestone 14: Native Cross-Model Council Launcher & Two-Step Digest-Bound Forward Review Bar
+
+    func testMilestone14NativeReviewForwardTwoStepAndCrossModelCouncil() throws {
+        // 1. ReviewForwardInfoModel JSON decoding matching GET /api/sessions/:id/review-info
+        let readyJSON = Data("""
+        {
+          "reviewOf": "sess-builder-1",
+          "replyDigest": "sha256-deadbeef12345678",
+          "replyPreview": "1. Fix atomic hostSwitchGen check.\\n2. Handle Tailscale wake delta sync.",
+          "replyChars": 71,
+          "auditorPhase": "idle",
+          "targetExists": true,
+          "targetArchived": false,
+          "targetTitle": "Sync worker cache invalidation",
+          "targetPhase": "idle",
+          "targetPendingCount": 0
+        }
+        """.utf8)
+        let readyInfo = try XCTUnwrap(ReviewForwardInfoModel.decode(from: readyJSON, sessionId: "sess-audit-1"))
+        XCTAssertEqual(readyInfo.sessionId, "sess-audit-1")
+        XCTAssertEqual(readyInfo.reviewOf, "sess-builder-1")
+        XCTAssertEqual(readyInfo.replyDigest, "sha256-deadbeef12345678")
+        XCTAssertEqual(readyInfo.replyChars, 71)
+        XCTAssertEqual(readyInfo.targetTitle, "Sync worker cache invalidation")
+        XCTAssertNil(readyInfo.blockedReason)
+        XCTAssertFalse(readyInfo.needsResume)
+
+        // 2. ALL 5 blockedReason cases + needsResume (targetPhase == "exited")
+        let noReplyInfo = ReviewForwardInfoModel(
+            sessionId: "sess-audit-1",
+            reviewOf: "sess-builder-1",
+            replyDigest: nil,
+            replyPreview: nil,
+            replyChars: 0,
+            targetExists: true,
+            targetArchived: false,
+            targetTitle: "Builder",
+            targetPhase: "idle",
+            targetPendingCount: 0
+        )
+        XCTAssertEqual(noReplyInfo.blockedReason, "No completed findings to forward yet.")
+
+        let missingTargetInfo = ReviewForwardInfoModel(
+            sessionId: "sess-audit-1",
+            reviewOf: "sess-builder-1",
+            replyDigest: "d1",
+            replyPreview: "Findings",
+            replyChars: 8,
+            targetExists: false,
+            targetArchived: false,
+            targetTitle: "Builder",
+            targetPhase: "idle",
+            targetPendingCount: 0
+        )
+        XCTAssertEqual(missingTargetInfo.blockedReason, "The original session no longer exists.")
+
+        let archivedTargetInfo = ReviewForwardInfoModel(
+            sessionId: "sess-audit-1",
+            reviewOf: "sess-builder-1",
+            replyDigest: "d1",
+            replyPreview: "Findings",
+            replyChars: 8,
+            targetExists: true,
+            targetArchived: true,
+            targetTitle: "Builder",
+            targetPhase: "idle",
+            targetPendingCount: 0
+        )
+        XCTAssertEqual(archivedTargetInfo.blockedReason, "The original session is archived — unarchive it before sending.")
+
+        let workingTargetInfo = ReviewForwardInfoModel(
+            sessionId: "sess-audit-1",
+            reviewOf: "sess-builder-1",
+            replyDigest: "d1",
+            replyPreview: "Findings",
+            replyChars: 8,
+            targetExists: true,
+            targetArchived: false,
+            targetTitle: "Builder",
+            targetPhase: "working",
+            targetPendingCount: 0
+        )
+        XCTAssertEqual(workingTargetInfo.blockedReason, "Wait for the original session to finish its current turn first.")
+
+        let startingTargetInfo = ReviewForwardInfoModel(
+            sessionId: "sess-audit-1",
+            reviewOf: "sess-builder-1",
+            replyDigest: "d1",
+            replyPreview: "Findings",
+            replyChars: 8,
+            targetExists: true,
+            targetArchived: false,
+            targetTitle: "Builder",
+            targetPhase: "starting",
+            targetPendingCount: 0
+        )
+        XCTAssertEqual(startingTargetInfo.blockedReason, "Wait for the original session to finish its current turn first.")
+
+        let pendingTargetInfo = ReviewForwardInfoModel(
+            sessionId: "sess-audit-1",
+            reviewOf: "sess-builder-1",
+            replyDigest: "d1",
+            replyPreview: "Findings",
+            replyChars: 8,
+            targetExists: true,
+            targetArchived: false,
+            targetTitle: "Builder",
+            targetPhase: "idle",
+            targetPendingCount: 2
+        )
+        XCTAssertEqual(pendingTargetInfo.blockedReason, "Answer open prompts in the original session before sending findings.")
+
+        let exitedTargetInfo = ReviewForwardInfoModel(
+            sessionId: "sess-audit-1",
+            reviewOf: "sess-builder-1",
+            replyDigest: "d-exited",
+            replyPreview: "Findings for exited builder",
+            replyChars: 27,
+            targetExists: true,
+            targetArchived: false,
+            targetTitle: "Sync worker cache invalidation",
+            targetPhase: "exited",
+            targetPendingCount: 0
+        )
+        XCTAssertNil(exitedTargetInfo.blockedReason)
+        XCTAssertTrue(exitedTargetInfo.needsResume)
+
+        // 3. Exact POST /api/sessions/:id/forward-review & POST /api/sessions/:id/council payload contracts
+        let fwdPayload1 = try XCTUnwrap(SuperspaceClient.buildForwardReviewPayload(info: readyInfo))
+        let fwdPayload2 = try XCTUnwrap(SuperspaceClient.buildForwardReviewPayload(info: exitedTargetInfo))
+        XCTAssertEqual(fwdPayload1["expectedTargetId"] as? String, "sess-builder-1")
+        XCTAssertEqual(fwdPayload1["expectedReplyDigest"] as? String, "sha256-deadbeef12345678")
+        XCTAssertEqual(fwdPayload1["allowResume"] as? Bool, false)
+        let fwdCid1 = try XCTUnwrap(fwdPayload1["clientId"] as? String)
+        let fwdCid2 = try XCTUnwrap(fwdPayload2["clientId"] as? String)
+        XCTAssertTrue(fwdCid1.hasPrefix("native-fwd-"))
+        XCTAssertEqual(fwdCid1.count, "native-fwd-".count + 16)
+        XCTAssertNotEqual(fwdCid1, fwdCid2)
+        XCTAssertEqual(fwdPayload2["allowResume"] as? Bool, true)
+        XCTAssertNil(SuperspaceClient.buildForwardReviewPayload(info: noReplyInfo))
+
+        let councilPayload1 = SuperspaceClient.buildCouncilLaunchPayload()
+        let councilPayload2 = SuperspaceClient.buildCouncilLaunchPayload()
+        let cCid1 = try XCTUnwrap(councilPayload1["clientId"] as? String)
+        let cCid2 = try XCTUnwrap(councilPayload2["clientId"] as? String)
+        XCTAssertTrue(cCid1.hasPrefix("native-council-"))
+        XCTAssertEqual(cCid1.count, "native-council-".count + 16)
+        XCTAssertNotEqual(cCid1, cCid2)
+
+        // Primary CTA labels (never silently resumes!)
+        XCTAssertEqual(
+            ChatView.reviewForwardPrimaryLabel(sending: false, info: readyInfo, builderTitle: "Builder", sentDigest: nil),
+            "Send to Builder"
+        )
+        XCTAssertEqual(
+            ChatView.reviewForwardPrimaryLabel(sending: false, info: exitedTargetInfo, builderTitle: "Builder", sentDigest: nil),
+            "Resume Builder & send"
+        )
+        XCTAssertEqual(
+            ChatView.reviewForwardPrimaryLabel(sending: false, info: readyInfo, builderTitle: "Builder", sentDigest: readyInfo.replyDigest),
+            "Send to Builder again"
+        )
+        XCTAssertEqual(
+            ChatView.reviewForwardPrimaryLabel(sending: false, info: exitedTargetInfo, builderTitle: "Builder", sentDigest: exitedTargetInfo.replyDigest),
+            "Resume Builder & send again"
+        )
+        XCTAssertEqual(
+            ChatView.reviewForwardPrimaryLabel(sending: true, info: readyInfo, builderTitle: "Builder", sentDigest: nil),
+            "Sending…"
+        )
+
+        // 4. ChatView rendering in BOTH Dark Obsidian (0.0) & Light Opal (1.0)
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+        let virtualizer = ChatVirtualizer()
+        let chatRect = CGRect(x: 240, y: 0, width: 680, height: 780)
+
+        let builderSession = SessionItem(
+            id: "sess-builder-1",
+            title: "Sync worker cache invalidation",
+            projectName: "superspace",
+            cwd: "/Users/oskar/superspace",
+            backend: "claude",
+            status: "idle",
+            attention: nil,
+            outcome: nil,
+            glance: nil,
+            lastActivity: 1_760_000_100_000,
+            pendingCount: 0
+        )
+        let auditSession = SessionItem(
+            id: "sess-audit-1",
+            title: "Council · Sync worker cache invalidation",
+            projectName: "superspace",
+            cwd: "/Users/oskar/superspace",
+            backend: "codex",
+            status: "idle",
+            attention: nil,
+            outcome: nil,
+            glance: nil,
+            lastActivity: 1_760_000_200_000,
+            pendingCount: 0,
+            reviewOf: "sess-builder-1"
+        )
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.sessions = [builderSession, auditSession]
+        state.entries = [
+            ChatEntry(id: "u1", kind: "user", text: "Audit this diff", toolName: nil, isError: false),
+            ChatEntry(id: "a1", kind: "assistant", text: "Found 2 race conditions.", toolName: nil, isError: false)
+        ]
+
+        // 4a. Hidden on non-review builder session
+        state.activeSessionId = builderSession.id
+        XCTAssertFalse(ChatView.canOfferReviewForward(state: state))
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = ChatView.render(
+            ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
+            windowW: 1280, windowH: 780, composerH: 48, expClamped: 0, splitChatAlpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .openReviewForwardPanel = $0.action { return true }
+            return false
+        }), "Non-review session must never render Forward Review bar")
+
+        // 4b. Collapsed Step-1 trigger on completed review session (Dark & Light)
+        state.activeSessionId = auditSession.id
+        state.livePhase = "idle"
+        XCTAssertTrue(ChatView.canOfferReviewForward(state: state))
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = ChatView.render(
+                ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
+                windowW: 1280, windowH: 780, composerH: 48, expClamped: 0, splitChatAlpha: 1.0
+            )
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .openReviewForwardPanel = $0.action { return true }
+                return false
+            }), "Collapsed review bar must expose .openReviewForwardPanel in light=\(lightVal)")
+            XCTAssertFalse(ctx.hitRegions.contains(where: {
+                if case .confirmReviewForward = $0.action { return true }
+                return false
+            }), "Collapsed review bar must NEVER expose direct confirm send")
+        }
+
+        // 4c. Already-sent collapsed state exposes Open <builder> + Send again
+        state.reviewForwardSentDigestBySession[auditSession.id] = readyInfo.replyDigest
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = ChatView.render(
+            ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
+            windowW: 1280, windowH: 780, composerH: 48, expClamped: 0, splitChatAlpha: 1.0
+        )
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .selectSession("sess-builder-1") = $0.action { return true }
+            return false
+        }), "Already-sent strip must expose clickable Open <builder>")
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .openReviewForwardPanel = $0.action { return true }
+            return false
+        }), "Already-sent strip must expose Send again")
+        state.reviewForwardSentDigestBySession.removeAll()
+
+        // 4d. Expanded Step-2 confirmation panel (ready + exited resume + blocked disabled CTA + splitChatAlpha guard)
+        state.reviewForwardOpen = true
+        state.reviewForwardInfo = readyInfo
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = ChatView.render(
+                ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
+                windowW: 1280, windowH: 780, composerH: 48, expClamped: 0, splitChatAlpha: 1.0
+            )
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .refreshReviewForwardInfo = $0.action { return true }
+                return false
+            }))
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .closeReviewForwardPanel = $0.action { return true }
+                return false
+            }))
+            let confirmHit = ctx.hitRegions.first(where: {
+                if case .confirmReviewForward = $0.action { return true }
+                return false
+            })
+            XCTAssertEqual(confirmHit?.accessibilityLabel, "Send to Sync worker cache invalidation")
+        }
+
+        // Exited builder must explicitly label CTA "Resume <builder> & send"
+        state.reviewForwardInfo = exitedTargetInfo
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = ChatView.render(
+            ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
+            windowW: 1280, windowH: 780, composerH: 48, expClamped: 0, splitChatAlpha: 1.0
+        )
+        let resumeHit = ctx.hitRegions.first(where: {
+            if case .confirmReviewForward = $0.action { return true }
+            return false
+        })
+        XCTAssertEqual(resumeHit?.accessibilityLabel, "Resume Sync worker cache invalidation & send")
+
+        // Blocked info MUST disable primary CTA (zero .confirmReviewForward hit region)
+        state.reviewForwardInfo = workingTargetInfo
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = ChatView.render(
+            ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
+            windowW: 1280, windowH: 780, composerH: 48, expClamped: 0, splitChatAlpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .confirmReviewForward = $0.action { return true }
+            return false
+        }), "Primary confirm CTA must be disabled when blockedReason != nil")
+
+        // splitChatAlpha <= 0.5 MUST suppress all review-forward hit regions
+        state.reviewForwardInfo = readyInfo
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = ChatView.render(
+            ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
+            windowW: 1280, windowH: 780, composerH: 48, expClamped: 0.8, splitChatAlpha: 0.4
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            switch $0.action {
+            case .openReviewForwardPanel, .closeReviewForwardPanel, .refreshReviewForwardInfo, .confirmReviewForward:
+                return true
+            default:
+                return false
+            }
+        }))
+
+        // 4e. Auto-reset when auditor starts working OR when active session changes
+        state.reviewForwardOpen = true
+        state.reviewForwardLoading = true
+        state.reviewForwardSending = true
+        state.reviewForwardInfo = readyInfo
+        state.reviewForwardError = "Transient error"
+        state.livePhase = "working"
+        XCTAssertFalse(state.reviewForwardOpen)
+        XCTAssertFalse(state.reviewForwardLoading)
+        XCTAssertFalse(state.reviewForwardSending)
+        XCTAssertNil(state.reviewForwardInfo)
+        XCTAssertNil(state.reviewForwardError)
+        XCTAssertFalse(ChatView.canOfferReviewForward(state: state))
+
+        state.livePhase = "idle"
+        state.reviewForwardOpen = true
+        state.reviewForwardInfo = readyInfo
+        state.reviewForwardError = "Stale error"
+        state.activeSessionId = builderSession.id
+        XCTAssertFalse(state.reviewForwardOpen)
+        XCTAssertNil(state.reviewForwardInfo)
+        XCTAssertNil(state.reviewForwardError)
+
+        // 5. OrchestrationView & CommandPalette show Council ONLY on non-review sessions, NEVER on reviewOf sessions
+        let orchRect = CGRect(x: 40, y: 20, width: 580, height: 620)
+        state.activeSessionId = builderSession.id
+        state.orchestrationSnapshot = WorkspaceState.demoOrchestrationSnapshot
+
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = OrchestrationView.render(
+                ctx: ctx, state: state, rectPt: orchRect,
+                isFullscreenSlot: false, expClamped: 0, alpha: 1.0
+            )
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .launchCouncil(sessionId: builderSession.id) = $0.action { return true }
+                return false
+            }), "OrchestrationView must render Council pill on non-review builder session (light=\(lightVal))")
+        }
+
+        // In-flight dedupe removes clickable Council hit region while "Launching…"
+        state.councilLaunchingSessionIds.insert(builderSession.id)
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = OrchestrationView.render(
+            ctx: ctx, state: state, rectPt: orchRect,
+            isFullscreenSlot: false, expClamped: 0, alpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .launchCouncil = $0.action { return true }
+            return false
+        }), "Council pill must not emit duplicate hit while launching")
+        state.councilLaunchingSessionIds.removeAll()
+
+        // CommandPalette shows "Launch cross-model council" (category "Agents") on non-review session
+        let palette = CommandPaletteController()
+        palette.open(state: state)
+        palette.updateQuery("council", state: state)
+        let councilCmd = palette.results.first(where: { $0.action == .launchCouncil(sessionId: builderSession.id) })
+        XCTAssertNotNil(councilCmd, "CommandPalette must offer Launch cross-model council on non-review session")
+        XCTAssertEqual(councilCmd?.title, "Launch cross-model council")
+        XCTAssertEqual(councilCmd?.category, "Agents")
+
+        // Switch to reviewOf auditor session -> BOTH OrchestrationView & CommandPalette MUST hide Council!
+        state.activeSessionId = auditSession.id
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = OrchestrationView.render(
+            ctx: ctx, state: state, rectPt: orchRect,
+            isFullscreenSlot: false, expClamped: 0, alpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .launchCouncil = $0.action { return true }
+            return false
+        }), "OrchestrationView must NEVER render Council pill on a reviewOf auditor session")
+
+        palette.updateQuery("council", state: state)
+        XCTAssertFalse(palette.results.contains(where: {
+            if case .launchCouncil = $0.action { return true }
+            return false
+        }), "CommandPalette must NEVER offer Launch cross-model council on a reviewOf auditor session")
     }
 }

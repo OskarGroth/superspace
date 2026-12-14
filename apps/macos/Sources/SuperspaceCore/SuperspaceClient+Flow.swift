@@ -1228,6 +1228,372 @@ public extension SuperspaceClient {
         }
     }
 
+    // MARK: - Native Two-Step Forward Review & 1-Click Cross-Model Council
+
+    /// Generates a unique per-submission idempotency client id for `POST /api/sessions/:id/forward-review`
+    /// matching server `clientIdOf` (`/^[\w-]{8,64}$/`).
+    static func makeForwardReviewClientId() -> String {
+        "native-fwd-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+    }
+
+    /// Generates a unique per-click idempotency client id for `POST /api/sessions/:id/council`
+    /// matching server `clientIdOf` (`/^[\w-]{8,64}$/`).
+    static func makeCouncilClientId() -> String {
+        "native-council-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+    }
+
+    /// Builds the canonical digest-bound payload for `POST /api/sessions/:id/forward-review`.
+    /// Never omits `expectedTargetId`, `expectedReplyDigest`, `allowResume`, or `clientId`.
+    static func buildForwardReviewPayload(
+        info: ReviewForwardInfoModel,
+        clientId: String? = nil
+    ) -> [String: Any]? {
+        guard !info.reviewOf.isEmpty,
+              let digest = info.replyDigest, !digest.isEmpty else {
+            return nil
+        }
+        let resolvedClientId: String = {
+            if let existing = clientId?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                return existing
+            }
+            return makeForwardReviewClientId()
+        }()
+        return [
+            "expectedTargetId": info.reviewOf,
+            "expectedReplyDigest": digest,
+            "allowResume": info.needsResume,
+            "clientId": resolvedClientId
+        ]
+    }
+
+    /// Builds the canonical payload for `POST /api/sessions/:id/council`.
+    static func buildCouncilLaunchPayload(clientId: String? = nil) -> [String: Any] {
+        let resolvedClientId: String = {
+            if let existing = clientId?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                return existing
+            }
+            return makeCouncilClientId()
+        }()
+        return ["clientId": resolvedClientId]
+    }
+
+    /// Fetches authoritative blind-review forwarding metadata from `GET /api/sessions/:id/review-info`.
+    @discardableResult
+    func fetchReviewForwardInfo(sessionId: String, preserveError: Bool = false) async -> ReviewForwardInfoModel? {
+        let snap = snapshotRequestContextWithHostGen()
+        return await fetchReviewForwardInfo(
+            sessionId: sessionId,
+            capturedContext: snap.context,
+            capturedHostGen: snap.hostGen,
+            preserveError: preserveError
+        )
+    }
+
+    /// Fetches `GET /api/sessions/:id/review-info` with an atomic host/auth snapshot, monotonic
+    /// `reviewForwardInfoGen`, and strict `currentHostSwitchGen == hostGen && state.activeSessionId == sessionId` guard.
+    @discardableResult
+    internal func fetchReviewForwardInfo(
+        sessionId: String,
+        capturedContext: AtomicRequestContext,
+        capturedHostGen: UInt64,
+        preserveError: Bool = false
+    ) async -> ReviewForwardInfoModel? {
+        let ctx = capturedContext
+        let hostGen = capturedHostGen
+        let myGen: UInt64 = stateLock.withLock {
+            reviewForwardInfoGen &+= 1
+            return reviewForwardInfoGen
+        }
+        let isStillCurrent: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.currentHostSwitchGen == hostGen &&
+                self.stateLock.withLock { self.reviewForwardInfoGen == myGen }
+        }
+        guard !sessionId.isEmpty,
+              let encoded = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encoded)/review-info", relativeTo: ctx.baseURL) else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardLoading = false
+                s.markDirty()
+            }
+            return nil
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+            s.reviewForwardLoading = true
+            if !preserveError {
+                s.reviewForwardError = nil
+            }
+            s.markDirty()
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.setValue(ctx.origin, forHTTPHeaderField: "Origin")
+        if let devId = ctx.clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(code),
+               let decoded = ReviewForwardInfoModel.decode(from: data, sessionId: sessionId) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                    guard s.livePhase != "working" && s.livePhase != "starting" else {
+                        s.resetReviewForwardPanelState()
+                        s.markDirty()
+                        return
+                    }
+                    s.reviewForwardInfo = decoded
+                    s.reviewForwardLoading = false
+                    s.markDirty()
+                }
+                return decoded
+            }
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let serverErr = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = (serverErr?.isEmpty == false) ? serverErr! : "Couldn’t load review details (\(code))"
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardLoading = false
+                if !preserveError {
+                    s.reviewForwardError = msg
+                }
+                s.markDirty()
+            }
+            return nil
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardLoading = false
+                if !preserveError {
+                    s.reviewForwardError = "Couldn’t reach host to load review details"
+                }
+                s.markDirty()
+            }
+            return nil
+        }
+    }
+
+    /// Confirms and sends digest-bound blind audit findings back to the original builder session via
+    /// `POST /api/sessions/:id/forward-review`. Never auto-invoked without explicit human confirmation.
+    @discardableResult
+    func submitForwardReview(sessionId: String, info: ReviewForwardInfoModel) async -> Bool {
+        let snap = snapshotRequestContextWithHostGen()
+        return await submitForwardReview(
+            sessionId: sessionId,
+            info: info,
+            capturedContext: snap.context,
+            capturedHostGen: snap.hostGen
+        )
+    }
+
+    /// Submits `POST /api/sessions/:id/forward-review` with `(expectedTargetId, expectedReplyDigest, allowResume, clientId)`
+    /// using an atomic host/auth snapshot, hostGen guard, and monotonic `reviewForwardSendGen`.
+    @discardableResult
+    internal func submitForwardReview(
+        sessionId: String,
+        info: ReviewForwardInfoModel,
+        capturedContext: AtomicRequestContext,
+        capturedHostGen: UInt64
+    ) async -> Bool {
+        let ctx = capturedContext
+        let hostGen = capturedHostGen
+        let myGen: UInt64 = stateLock.withLock {
+            reviewForwardSendGen &+= 1
+            return reviewForwardSendGen
+        }
+        let isStillCurrent: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.currentHostSwitchGen == hostGen &&
+                self.stateLock.withLock { self.reviewForwardSendGen == myGen }
+        }
+
+        guard !sessionId.isEmpty,
+              info.blockedReason == nil,
+              let digest = info.replyDigest, !digest.isEmpty,
+              let payload = Self.buildForwardReviewPayload(info: info),
+              let encoded = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encoded)/forward-review", relativeTo: ctx.baseURL) else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardSending = false
+                s.markDirty()
+            }
+            return false
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+            s.reviewForwardSending = true
+            s.reviewForwardError = nil
+            s.markDirty()
+        }
+
+        let req = Self.makeAuthenticatedPost(url: url, body: payload, context: ctx)
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(code) {
+                let targetTitle = info.cleanTargetTitle
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                    s.reviewForwardSending = false
+                    s.reviewForwardSentDigestBySession[sessionId] = digest
+                    s.reviewForwardOpen = false
+                    s.reviewForwardError = nil
+                    s.composerStatusNote = "Sent findings to \(targetTitle)"
+                    s.composerStatusExpiry = s.elapsedTime + 3.0
+                    s.markDirty()
+                }
+                if currentHostSwitchGen == hostGen {
+                    fetchOrchestration(sessionId: sessionId)
+                    _ = await fetchFlowSnapshot()
+                }
+                return true
+            }
+
+            let serverErr = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let errMsg = (serverErr?.isEmpty == false) ? serverErr! : "Couldn’t send findings (HTTP \(code))"
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardSending = false
+                s.reviewForwardError = errMsg
+                s.markDirty()
+            }
+            if isStillCurrent() {
+                _ = await fetchReviewForwardInfo(
+                    sessionId: sessionId,
+                    capturedContext: ctx,
+                    capturedHostGen: hostGen,
+                    preserveError: true
+                )
+            }
+            return false
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardSending = false
+                s.reviewForwardError = "Couldn’t reach host to send findings"
+                s.markDirty()
+            }
+            if isStillCurrent() {
+                _ = await fetchReviewForwardInfo(
+                    sessionId: sessionId,
+                    capturedContext: ctx,
+                    capturedHostGen: hostGen,
+                    preserveError: true
+                )
+            }
+            return false
+        }
+    }
+
+    /// Launches a 1-click cross-model council via `POST /api/sessions/:id/council`.
+    @discardableResult
+    func launchCouncil(sessionId: String) async -> Bool {
+        let snap = snapshotRequestContextWithHostGen()
+        return await launchCouncil(
+            sessionId: sessionId,
+            capturedContext: snap.context,
+            capturedHostGen: snap.hostGen
+        )
+    }
+
+    /// Launches a 1-click cross-model council via `POST /api/sessions/:id/council` using a synchronously
+    /// captured host/auth snapshot + hostGen guard, deduped via `councilLaunchingSessionIds` with
+    /// guaranteed cleanup on every exit and across host switches.
+    @discardableResult
+    internal func launchCouncil(
+        sessionId: String,
+        capturedContext: AtomicRequestContext,
+        capturedHostGen: UInt64
+    ) async -> Bool {
+        let ctx = capturedContext
+        let hostGen = capturedHostGen
+        let releaseReservationOnMain: (@MainActor () -> Void) = { [weak self] in
+            guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
+            s.councilLaunchingSessionIds.remove(sessionId)
+            s.markDirty()
+        }
+        guard !sessionId.isEmpty,
+              let encoded = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encoded)/council", relativeTo: ctx.baseURL) else {
+            await releaseReservationOnMain()
+            return false
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
+            s.councilLaunchingSessionIds.insert(sessionId)
+            s.markDirty()
+        }
+
+        let payload = Self.buildCouncilLaunchPayload()
+        let req = Self.makeAuthenticatedPost(url: url, body: payload, context: ctx)
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(code) {
+                let auditorsCount = (obj?["auditors"] as? [[String: Any]])?.count ?? 0
+                let statusMsg: String = {
+                    if auditorsCount == 1 {
+                        return "Council started (1 auditor)"
+                    } else if auditorsCount > 1 {
+                        return "Council started (\(auditorsCount) auditors)"
+                    } else {
+                        return "Council started"
+                    }
+                }()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
+                    s.councilLaunchingSessionIds.remove(sessionId)
+                    s.composerStatusNote = statusMsg
+                    s.composerStatusExpiry = s.elapsedTime + 3.2
+                    s.markDirty()
+                }
+                if currentHostSwitchGen == hostGen {
+                    fetchOrchestration(sessionId: sessionId)
+                    _ = await fetchFlowSnapshot()
+                }
+                return true
+            }
+            let errMsg = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
+                s.councilLaunchingSessionIds.remove(sessionId)
+                s.composerStatusNote = (errMsg?.isEmpty == false)
+                    ? errMsg!
+                    : "Could not start council (HTTP \(code))"
+                s.composerStatusExpiry = s.elapsedTime + 3.2
+                s.markDirty()
+            }
+            if currentHostSwitchGen == hostGen {
+                _ = await fetchFlowSnapshot()
+            }
+            return false
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
+                s.councilLaunchingSessionIds.remove(sessionId)
+                s.composerStatusNote = "Could not reach host to start council"
+                s.composerStatusExpiry = s.elapsedTime + 3.0
+                s.markDirty()
+            }
+            return false
+        }
+    }
+
     internal func scheduleDebouncedFlowRefresh() {
         let prevTask: Task<Void, Never>? = stateLock.withLock {
             let old = flowDebounceTask

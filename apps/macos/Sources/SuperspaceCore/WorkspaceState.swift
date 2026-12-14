@@ -409,6 +409,147 @@ public struct FilePreviewModel: Equatable, Sendable {
     }
 }
 
+/// Authoritative host snapshot returned by `GET /api/sessions/:id/review-info` for
+/// two-step human confirmation before forwarding blind second-opinion findings to the builder session.
+public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
+    public let sessionId: String
+    public let reviewOf: String
+    public let replyDigest: String?
+    public let replyPreview: String?
+    public let replyChars: Int
+    public let auditorPhase: String
+    public let targetExists: Bool
+    public let targetArchived: Bool
+    public let targetTitle: String
+    public let targetPhase: String
+    public let targetPendingCount: Int
+
+    public init(
+        sessionId: String,
+        reviewOf: String,
+        replyDigest: String? = nil,
+        replyPreview: String? = nil,
+        replyChars: Int = 0,
+        auditorPhase: String = "idle",
+        targetExists: Bool = true,
+        targetArchived: Bool = false,
+        targetTitle: String = "Original session",
+        targetPhase: String = "idle",
+        targetPendingCount: Int = 0
+    ) {
+        self.sessionId = sessionId
+        self.reviewOf = reviewOf
+        let trimmedDigest = replyDigest?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.replyDigest = (trimmedDigest?.isEmpty == false) ? trimmedDigest : nil
+        let trimmedPreview = replyPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.replyPreview = (trimmedPreview?.isEmpty == false) ? replyPreview : nil
+        self.replyChars = max(0, replyChars)
+        self.auditorPhase = auditorPhase
+        self.targetExists = targetExists
+        self.targetArchived = targetArchived
+        self.targetTitle = targetTitle
+        self.targetPhase = targetPhase
+        self.targetPendingCount = max(0, targetPendingCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId
+        case reviewOf
+        case replyDigest
+        case replyPreview
+        case replyChars
+        case auditorPhase
+        case targetExists
+        case targetArchived
+        case targetTitle
+        case targetPhase
+        case targetPendingCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let sid = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        let reviewOf = try c.decode(String.self, forKey: .reviewOf)
+        let replyDigest = try c.decodeIfPresent(String.self, forKey: .replyDigest)
+        let replyPreview = try c.decodeIfPresent(String.self, forKey: .replyPreview)
+        let replyChars = try c.decodeIfPresent(Int.self, forKey: .replyChars) ?? 0
+        let auditorPhase = try c.decodeIfPresent(String.self, forKey: .auditorPhase) ?? "exited"
+        let targetExists = try c.decodeIfPresent(Bool.self, forKey: .targetExists) ?? false
+        let targetArchived = try c.decodeIfPresent(Bool.self, forKey: .targetArchived) ?? false
+        let targetTitle = try c.decodeIfPresent(String.self, forKey: .targetTitle) ?? "Original session"
+        let targetPhase = try c.decodeIfPresent(String.self, forKey: .targetPhase) ?? "exited"
+        let targetPendingCount = try c.decodeIfPresent(Int.self, forKey: .targetPendingCount) ?? 0
+        self.init(
+            sessionId: sid,
+            reviewOf: reviewOf,
+            replyDigest: replyDigest,
+            replyPreview: replyPreview,
+            replyChars: replyChars,
+            auditorPhase: auditorPhase,
+            targetExists: targetExists,
+            targetArchived: targetArchived,
+            targetTitle: targetTitle,
+            targetPhase: targetPhase,
+            targetPendingCount: targetPendingCount
+        )
+    }
+
+    /// Decodes a host `GET /api/sessions/:id/review-info` JSON payload and binds it to `sessionId`.
+    public static func decode(from data: Data, sessionId: String) -> ReviewForwardInfoModel? {
+        guard let raw = try? JSONDecoder().decode(ReviewForwardInfoModel.self, from: data) else {
+            return nil
+        }
+        let resolvedSessionId = sessionId.isEmpty ? raw.sessionId : sessionId
+        return ReviewForwardInfoModel(
+            sessionId: resolvedSessionId,
+            reviewOf: raw.reviewOf,
+            replyDigest: raw.replyDigest,
+            replyPreview: raw.replyPreview,
+            replyChars: raw.replyChars,
+            auditorPhase: raw.auditorPhase,
+            targetExists: raw.targetExists,
+            targetArchived: raw.targetArchived,
+            targetTitle: raw.targetTitle,
+            targetPhase: raw.targetPhase,
+            targetPendingCount: raw.targetPendingCount
+        )
+    }
+
+    /// Exact parity with `web/src/ReviewForwardBar.tsx:122-135`.
+    public var blockedReason: String? {
+        if (replyDigest?.isEmpty != false) || (replyPreview?.isEmpty != false) {
+            return "No completed findings to forward yet."
+        }
+        if !targetExists {
+            return "The original session no longer exists."
+        }
+        if targetArchived {
+            return "The original session is archived — unarchive it before sending."
+        }
+        if targetPhase == "working" || targetPhase == "starting" {
+            return "Wait for the original session to finish its current turn first."
+        }
+        if targetPendingCount > 0 {
+            return "Answer open prompts in the original session before sending findings."
+        }
+        return nil
+    }
+
+    /// True when the builder session has exited and requires explicit `"Resume <builder> & send"` consent.
+    public var needsResume: Bool {
+        targetPhase == "exited"
+    }
+
+    /// Single-line cleaned target session title for UI labels.
+    public var cleanTargetTitle: String {
+        let collapsed = targetTitle
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return collapsed.isEmpty ? "original session" : collapsed
+    }
+}
+
 /// Scoped retry state when a document/plan review persisted on the host (`200`) but
 /// session delivery returned `delivered == false`. Strictly scoped to `(artifactId, revision)`.
 public struct DocumentReviewPendingRetry: Equatable, Sendable {
@@ -1318,6 +1459,13 @@ public enum HitAction {
     case setWebPreviewViewportMode(WebPreviewViewportMode)
     case snapWebPreviewToChat
     case snapSwiftUIPreviewToChat
+
+    // Native Two-Step Forward Review Bar & 1-Click Cross-Model Council
+    case openReviewForwardPanel
+    case closeReviewForwardPanel
+    case refreshReviewForwardInfo
+    case confirmReviewForward
+    case launchCouncil(sessionId: String)
 }
 
 // MARK: - Multi-Agent Constellation Models
@@ -1809,6 +1957,7 @@ public final class WorkspaceState: @unchecked Sendable {
                 recentMoodArc.removeAll(keepingCapacity: true)
                 lastAffectSource = nil
                 lastAffectLatencyMs = 0
+                resetReviewForwardPanelState()
                 onSwiftUISessionChanged?()
             }
         }
@@ -1820,7 +1969,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var loadingEarlier: Bool = false
     public var entries: [ChatEntry] = []
     public var livePartialText: String? = nil
-    public var livePhase: String = "idle"
+    public var livePhase: String = "idle" {
+        didSet {
+            if livePhase == "working" || livePhase == "starting" {
+                resetReviewForwardPanelState()
+            }
+        }
+    }
     public var livePendingCount: Int = 0
     public var activeToolNames: [String] = []
     public var liveFocus: String? = nil
@@ -2010,6 +2165,23 @@ public final class WorkspaceState: @unchecked Sendable {
     public var flowCatchUpExpanded: Bool = false
     public var flowSelectedProjectFilter: String? = nil
     public var blindAuditLaunchingSessionIds: Set<String> = []
+    public var councilLaunchingSessionIds: Set<String> = []
+
+    // Native Two-Step Digest-Bound Forward Review Confirmation Bar state
+    public var reviewForwardOpen: Bool = false
+    public var reviewForwardLoading: Bool = false
+    public var reviewForwardSending: Bool = false
+    public var reviewForwardInfo: ReviewForwardInfoModel? = nil
+    public var reviewForwardError: String? = nil
+    public var reviewForwardSentDigestBySession: [String: String] = [:]
+
+    public func resetReviewForwardPanelState() {
+        reviewForwardOpen = false
+        reviewForwardLoading = false
+        reviewForwardSending = false
+        reviewForwardInfo = nil
+        reviewForwardError = nil
+    }
     public var flowScrollY: Double = 0
     public var flowMaxScrollY: Double = 0
     public var flowScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
