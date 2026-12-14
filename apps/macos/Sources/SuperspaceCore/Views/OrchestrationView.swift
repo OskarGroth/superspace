@@ -387,7 +387,7 @@ public enum OrchestrationView {
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
-        let contentW = min(max(220, aw - 32), 780)
+        let contentW = min(max(120, aw - 32), min(max(120, aw), 780))
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : 10
         var curY = ay + topOffset
@@ -833,8 +833,14 @@ public enum OrchestrationView {
         let bodyTop = curY
         let bodyBottom = ay + ah - 10
         let bodyH = max(48, bodyBottom - bodyTop)
-        let bodyViewportRect = CGRect(x: CGFloat(leftX), y: CGFloat(bodyTop), width: CGFloat(contentW), height: CGFloat(bodyH))
-        let bodyClipPx = SIMD4<Float>(leftX * scale, bodyTop * scale, contentW * scale, bodyH * scale)
+        let rawBodyRect = CGRect(x: CGFloat(leftX), y: CGFloat(bodyTop), width: CGFloat(contentW), height: CGFloat(bodyH))
+        let bodyViewportRect = rawBodyRect.intersection(rectPt)
+        let bodyClipPx = SIMD4<Float>(
+            Float(bodyViewportRect.minX) * scale,
+            Float(bodyViewportRect.minY) * scale,
+            Float(max(0, bodyViewportRect.width)) * scale,
+            Float(max(0, bodyViewportRect.height)) * scale
+        )
         let prevMaxScroll = max(0.0, state.orchestrationMaxScrollY)
         let scrollY = Float(max(0.0, prevMaxScroll > 0 ? min(prevMaxScroll, state.orchestrationScrollY) : state.orchestrationScrollY))
         var bodyY = bodyTop - scrollY

@@ -686,12 +686,16 @@ public final class SuperspaceClient: @unchecked Sendable {
         _activeSessionId = nil
         _firstSessionId = nil
         _endedRequestIds.removeAll()
+        flowFetchGen &+= 1
+        let prevFlowTask = flowDebounceTask
+        flowDebounceTask = nil
         allowDemo = _allowDemoFallback
         stateLock.unlock()
 
         prevEvents?.cancel()
         prevSession?.cancel()
         prevSpaces?.cancel()
+        prevFlowTask?.cancel()
         oldSession.invalidateAndCancel()
 
         if !allowDemo {
@@ -728,6 +732,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.earlierCursor = nil
             s.loadingEarlier = false
             s.entries = []
+            s.flowSnapshot = nil
+            s.selectedFlowItemId = nil
+            s.pendingPeekOffer = nil
+            s.lastAnnouncedPulseItem = nil
+            s.withdrawnBannerItem = nil
             s.toolOutputsById = [:]
             s.toolInputsById = [:]
             s.toolDiffHunksById = [:]

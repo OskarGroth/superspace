@@ -143,6 +143,13 @@ public enum ApprovalCardView {
             borderWidth: 1.0,
             opacity: 1.0, glassStrength: 1.0
         )
+        // Consume clicks across the entire foreground approval card footprint BEFORE registering its buttons
+        // so clicking card whitespace can NEVER pass through to occluded inline Constellation/Flow buttons!
+        ctx.hitRegions.append(HitRegion(
+            rectPt: CGRect(x: CGFloat(cardX), y: CGFloat(cardY), width: CGFloat(cardW), height: CGFloat(bodyH)),
+            action: .artifactArea,
+            accessibilityLabel: "Approval card"
+        ))
 
         // Header: warm-amber dot + "Allow Bash to list localization languages..."
         let beaconCol = req.ended ? pal.badRose : pal.warnAmber

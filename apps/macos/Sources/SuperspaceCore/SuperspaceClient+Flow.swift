@@ -684,6 +684,7 @@ public extension SuperspaceClient {
 
     @discardableResult
     func fetchFlowSnapshot() async -> FlowSnapshotModel? {
+        let reqOrigin = originString
         guard let url = URL(string: "/api/flow", relativeTo: baseURL) else { return nil }
         let myGen: UInt64 = stateLock.withLock {
             flowFetchGen &+= 1
@@ -699,6 +700,7 @@ public extension SuperspaceClient {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state else { return }
+                guard self.originString == reqOrigin else { return }
                 let isLatest = self.stateLock.withLock { self.flowFetchGen == myGen }
                 guard isLatest else { return }
                 s.applyFlowSnapshot(snap)

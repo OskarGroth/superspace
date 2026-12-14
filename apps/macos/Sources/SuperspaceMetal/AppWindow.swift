@@ -442,6 +442,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        state.onFocusAppWindowOnly = { [weak self] windowID in
+            guard let self else { return }
+            if let info = self.state.availableAppWindows.first(where: { $0.windowID == windowID }),
+               let app = NSRunningApplication(processIdentifier: info.pid) {
+                app.activate(options: [])
+            }
+        }
         state.onRequestScreenCapturePermission = { [weak self] in
             guard let self else { return }
             self.appWindowBridge.requestPermission()
@@ -1312,12 +1319,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             voiceOutput.stop(fadeMs: 20)
         }
         state.voiceModeLastSpokenText = nil
-        // Never cancel an actionable approval/question card when the user speaks aloud while reading it!
-        if state.pendingRequests.isEmpty && state.livePendingCount == 0,
-           (state.livePhase == "working" || state.livePhase == "starting"),
-           let sid = state.activeSessionId, !sid.isEmpty {
-            interruptOngoingVoiceModeTurn(sessionId: sid)
-        }
+        // Defer server-side session interruption until speech is classified as a replacement prompt
+        // (so Voice Pulse read-only commands like "brief me" or "show proof" NEVER kill a working agent!).
         state.markDirty()
         requestRender()
     }

@@ -829,12 +829,21 @@ public enum VoicePulseCommand: Equatable, Sendable {
             .filter { !$0.isEmpty }
     }
 
-    /// True if the utterance attempts to approve/allow/confirm an action by voice
-    /// (strictly forbidden for auto-execution in Voice Pulse).
+    /// True if the utterance is a short imperative attempt to approve/allow/confirm/deny an action by voice
+    /// (strictly forbidden for auto-execution in Voice Pulse, while allowing normal coding prompts like
+    /// "confirm the tests pass" or "explain why we deny access" to pass through untouched).
     public static func isDisallowedApprovalUtterance(_ transcript: String) -> Bool {
         let tokens = normalizeTokens(transcript)
-        guard !tokens.isEmpty else { return false }
-        return tokens.contains(where: { disallowedApprovalTokens.contains($0) })
+        guard !tokens.isEmpty, tokens.count <= 4 else { return false }
+        guard let first = tokens.first else { return false }
+        let affirmativeLead: Set<String> = ["yes", "yeah", "yep", "ok", "okay", "please", "go", "sure", "no", "nope"]
+        if disallowedApprovalTokens.contains(first) {
+            return true
+        }
+        if affirmativeLead.contains(first), tokens.dropFirst().contains(where: { disallowedApprovalTokens.contains($0) }) {
+            return true
+        }
+        return false
     }
 
     /// Parses a live human speech transcript into a strictly safe Voice Pulse navigation/triage command.

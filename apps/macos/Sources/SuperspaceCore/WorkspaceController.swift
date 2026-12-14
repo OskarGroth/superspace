@@ -1510,6 +1510,9 @@ public final class WorkspaceController {
             if !state.companionSlots.contains(.settings) {
                 openSettingsSlot()
             } else {
+                if let idx = state.companionSlots.firstIndex(of: .settings) {
+                    state.activeFullscreenSlotIndex = idx
+                }
                 setFocus(.settings)
                 state.settingsScrollSpring.snap(to: 0)
                 state.settingsScrollY = 0
@@ -1529,10 +1532,16 @@ public final class WorkspaceController {
         case .captureAppWindow(let windowID):
             handle(action: .selectAppWindow(windowID))
         case .focusAppWindow(let windowID):
+            // Dedicated focus-only path: NEVER silently start screen capture or clobber companion slots!
             if windowID > 0 {
-                handle(action: .selectAppWindow(windowID))
+                if let focusOnly = state.onFocusAppWindowOnly {
+                    focusOnly(windowID)
+                } else {
+                    handle(action: .focusCapturedApp)
+                }
+            } else {
+                handle(action: .focusCapturedApp)
             }
-            handle(action: .focusCapturedApp)
         case .requestSessionBlindReview(let sid, let backend):
             if state.activeSessionId != sid {
                 handle(action: .selectSession(sid))
@@ -1551,6 +1560,9 @@ public final class WorkspaceController {
             if !state.companionSlots.contains(.diffs) {
                 handle(action: .toggleSlot(.diffs))
             } else {
+                if let idx = state.companionSlots.firstIndex(of: .diffs) {
+                    state.activeFullscreenSlotIndex = idx
+                }
                 client?.fetchChanges(sessionId: sid)
                 state.markDirty()
             }
@@ -1561,6 +1573,9 @@ public final class WorkspaceController {
             if !state.companionSlots.contains(.orchestration) {
                 handle(action: .toggleSlot(.orchestration))
             } else {
+                if let idx = state.companionSlots.firstIndex(of: .orchestration) {
+                    state.activeFullscreenSlotIndex = idx
+                }
                 client?.fetchOrchestration(sessionId: sid)
                 state.markDirty()
             }
@@ -1679,16 +1694,46 @@ public final class WorkspaceController {
 
     /// Dispatches a strictly safe Ari Voice Pulse navigation/triage command.
     /// HARD SECURITY INVARIANT: Never approves, denies, or resolves runtime approvals or decisions.
+    /// Follow-ups bind strictly to `lastAnnouncedPulseItem` (revalidated against current snapshot) so
+    /// background updates never silently retarget snooze/peek/open onto the wrong item!
     @discardableResult
     public func handleVoicePulseCommand(_ command: VoicePulseCommand) -> Bool {
+        func resolvePulseTarget(in snap: FlowSnapshotModel, includeOutcomes: Bool) -> FlowItemModel? {
+            if let announced = state.lastAnnouncedPulseItem {
+                if let exact = snap.decisions.first(where: { $0.id == announced.id && $0.revision == announced.revision }) {
+                    return exact
+                }
+                if includeOutcomes,
+                   let exactOut = snap.outcomes.first(where: { $0.id == announced.id && $0.revision == announced.revision }) {
+                    return exactOut
+                }
+                // Announced target disappeared/changed — fail safe rather than silently acting on a different item!
+                return nil
+            }
+            if let focused = state.resolvedFocusedFlowItem(in: snap) ?? snap.focus ?? snap.decisions.first {
+                return focused
+            }
+            return includeOutcomes ? snap.outcomes.first : nil
+        }
+
         switch command {
         case .briefMe:
+            if let snap = state.effectiveFlowSnapshot {
+                let announcedItem = snap.focus ?? snap.decisions.first ?? snap.outcomes.first
+                state.lastAnnouncedPulseItem = announcedItem.map {
+                    (id: $0.id, sessionId: $0.sessionId, revision: $0.revision, proof: $0.proof)
+                }
+            } else {
+                state.lastAnnouncedPulseItem = nil
+            }
             handle(action: .triggerVoicePulse)
             return true
 
         case .peekProof:
-            if state.pendingPeekOffer != nil {
-                handle(action: .acceptPendingPeekOffer)
+            if let snap = state.effectiveFlowSnapshot,
+               let item = resolvePulseTarget(in: snap, includeOutcomes: true),
+               let proof = item.proof {
+                handle(action: .peekFlowProof(proof))
                 if state.voiceModeActive && state.hasPeekableCompanionSlot {
                     state.voiceModePeekVisible = true
                     state.syncVoiceModePeekSpring()
@@ -1696,10 +1741,8 @@ public final class WorkspaceController {
                 state.markDirty()
                 return true
             }
-            if let snap = state.effectiveFlowSnapshot,
-               let item = state.resolvedFocusedFlowItem(in: snap) ?? snap.focus ?? snap.decisions.first,
-               let proof = item.proof {
-                handle(action: .peekFlowProof(proof))
+            if state.lastAnnouncedPulseItem == nil, state.pendingPeekOffer != nil {
+                handle(action: .acceptPendingPeekOffer)
                 if state.voiceModeActive && state.hasPeekableCompanionSlot {
                     state.voiceModePeekVisible = true
                     state.syncVoiceModePeekSpring()
@@ -1715,18 +1758,13 @@ public final class WorkspaceController {
                 state.markDirty()
                 return true
             }
-            handle(action: .toggleSlot(.diffs))
-            if state.voiceModeActive && state.hasPeekableCompanionSlot {
-                state.voiceModePeekVisible = true
-                state.syncVoiceModePeekSpring()
-            }
-            state.markDirty()
-            return true
+            return false
 
         case .snoozeCurrent:
             if let snap = state.effectiveFlowSnapshot,
-               let item = state.resolvedFocusedFlowItem(in: snap) ?? snap.focus ?? snap.decisions.first,
+               let item = resolvePulseTarget(in: snap, includeOutcomes: false),
                item.snoozedUntil == nil {
+                state.lastAnnouncedPulseItem = nil
                 handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
                 return true
             }
@@ -1734,15 +1772,17 @@ public final class WorkspaceController {
 
         case .openCurrentThread:
             if let snap = state.effectiveFlowSnapshot,
-               let item = state.resolvedFocusedFlowItem(in: snap) ?? snap.focus ?? snap.decisions.first,
+               let item = resolvePulseTarget(in: snap, includeOutcomes: true),
                !item.sessionId.isEmpty {
+                state.lastAnnouncedPulseItem = nil
                 handle(action: .selectSession(item.sessionId))
+                if state.voiceModeActive {
+                    handle(action: .exitVoiceMode)
+                }
+                state.markDirty()
+                return true
             }
-            if state.voiceModeActive {
-                handle(action: .exitVoiceMode)
-            }
-            state.markDirty()
-            return true
+            return false
         }
     }
 

@@ -4326,6 +4326,13 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Companion slot kind opened specifically as a Flow proof peek so Escape only closes Flow-owned proof slots.
     public var flowPeekedSlotKind: CompanionSlotKind? = nil
 
+    /// Exact item announced by the most recent Ari Voice Pulse briefing so follow-up commands
+    /// (`show proof`, `snooze`, `open thread`) bind strictly to what Ari announced and never silently retarget!
+    public var lastAnnouncedPulseItem: (id: String, sessionId: String, revision: String, proof: FlowProofRefModel?)? = nil
+
+    /// Dedicated focus-only callback for focusing a running macOS app window WITHOUT starting screen capture.
+    public var onFocusAppWindowOnly: ((UInt32) -> Void)?
+
     public func resolvedSpaceArtifact(id: String) -> SpaceArtifact? {
         if let found = spaceArtifacts.first(where: { $0.id == id }) {
             return found
