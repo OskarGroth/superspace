@@ -4486,7 +4486,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                   !state.voiceModeActive,
                   !state.terminalFocused,
                   !state.webSlotFocused,
-                  state.focusTarget != .swiftuiPreview else {
+                  state.focusTarget != .swiftuiPreview,
+                  state.focusTarget != .findBar,
+                  state.focusTarget != .documentReviewNote,
+                  !state.settingsSearchFocused else {
                 return false
             }
             controller.openCodeSearch()

@@ -125,34 +125,44 @@ public extension SuperspaceClient {
     }
 
     /// Explicitly grants an active session time-bounded access to a Simulator UDID
-    /// (`POST /api/swiftui/simulators/grants` via `makeAuthenticatedPost`).
+    /// (`POST /api/swiftui/simulators/grants` via an atomic host/auth request snapshot).
     @discardableResult
     func grantSimAccess(sessionId: String, udid: String, ttlMs: Int = 900_000) async -> SimGrantModel? {
         let cleanSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUdid = udid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
         guard !cleanSid.isEmpty,
               !cleanUdid.isEmpty,
-              let url = URL(string: "/api/swiftui/simulators/grants", relativeTo: baseURL) else {
+              let url = URL(string: "/api/swiftui/simulators/grants", relativeTo: ctx.baseURL) else {
             return nil
         }
-        let reqOrigin = originString
         let clampedTTL = max(60_000, ttlMs)
-        let req = makeAuthenticatedPost(
-            url: url,
-            body: [
-                "sessionId": cleanSid,
-                "udid": cleanUdid,
-                "ttlMs": clampedTTL
-            ]
-        )
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(ctx.origin, forHTTPHeaderField: "Origin")
+        if let devId = clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "sessionId": cleanSid,
+            "udid": cleanUdid,
+            "ttlMs": clampedTTL
+        ])
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await ctx.session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code >= 200 && code < 300, let grant = Self.parseSimGrantResponse(data) else {
                 let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                 let errMsg = (errObj?["error"] as? String) ?? "Could not grant Simulator access (HTTP \(code))"
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.originString == reqOrigin, let s = self.state else { return }
+                    guard let self, self.stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+                          self.originString == ctx.origin, let s = self.state else { return }
                     s.composerStatusNote = errMsg
                     s.composerStatusExpiry = s.elapsedTime + 3.0
                     s.markDirty()
@@ -160,7 +170,8 @@ public extension SuperspaceClient {
                 return nil
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.originString == reqOrigin, let s = self.state else { return }
+                guard let self, self.stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+                      self.originString == ctx.origin, let s = self.state else { return }
                 s.simGrants.removeAll { $0.id == grant.id || ($0.sessionId == grant.sessionId && $0.udid.caseInsensitiveCompare(grant.udid) == .orderedSame) }
                 s.simGrants.append(grant)
                 let mins = max(1, grant.remainingMinutes())
@@ -168,11 +179,14 @@ public extension SuperspaceClient {
                 s.composerStatusExpiry = s.elapsedTime + 2.8
                 s.markDirty()
             }
-            _ = await fetchSimGrants()
+            if stateLock.withLock({ self.hostSwitchGen == myHostGen }) {
+                _ = await fetchSimGrants()
+            }
             return grant
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state else { return }
+                guard let self, self.stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+                      self.originString == ctx.origin, let s = self.state else { return }
                 s.composerStatusNote = "Could not grant Simulator access"
                 s.composerStatusExpiry = s.elapsedTime + 3.0
                 s.markDirty()
@@ -185,25 +199,30 @@ public extension SuperspaceClient {
     @discardableResult
     func revokeSimGrant(grantId: String) async -> Bool {
         let cleanId = grantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
         guard !cleanId.isEmpty,
               let encoded = Self.encodePathSegment(cleanId),
-              let url = URL(string: "/api/swiftui/simulators/grants/\(encoded)", relativeTo: baseURL) else {
+              let url = URL(string: "/api/swiftui/simulators/grants/\(encoded)", relativeTo: ctx.baseURL) else {
             return false
         }
-        let reqOrigin = originString
         var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
-        req.setValue(reqOrigin, forHTTPHeaderField: "Origin")
+        req.setValue(ctx.origin, forHTTPHeaderField: "Origin")
         if let devId = clientDeviceId, !devId.isEmpty {
             req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
         }
-        applyAuthHeaders(to: &req)
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (_, resp) = try await ctx.session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let ok = (code >= 200 && code < 300)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.originString == reqOrigin, let s = self.state else { return }
+                guard let self, self.stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+                      self.originString == ctx.origin, let s = self.state else { return }
                 if ok {
                     s.simGrants.removeAll { $0.id == cleanId }
                     s.composerStatusNote = "Simulator access revoked"
@@ -214,16 +233,21 @@ public extension SuperspaceClient {
                 }
                 s.markDirty()
             }
-            _ = await fetchSimGrants()
+            if stateLock.withLock({ self.hostSwitchGen == myHostGen }) {
+                _ = await fetchSimGrants()
+            }
             return ok
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.originString == reqOrigin, let s = self.state else { return }
+                guard let self, self.stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+                      self.originString == ctx.origin, let s = self.state else { return }
                 s.composerStatusNote = "Revocation failed — access may still be active"
                 s.composerStatusExpiry = s.elapsedTime + 4.0
                 s.markDirty()
             }
-            _ = await fetchSimGrants()
+            if stateLock.withLock({ self.hostSwitchGen == myHostGen }) {
+                _ = await fetchSimGrants()
+            }
             return false
         }
     }

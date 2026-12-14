@@ -496,51 +496,31 @@ public extension FlowSnapshotModel {
                 parts.append("\(spokenNumber(openDecisions, capitalized: true)) \(decPhrase) waiting for your call.")
             }
 
-            if let top = topItem {
-                let topTitle = cleanPhrase(top.title.isEmpty ? top.sessionTitle : top.title, maxWords: 10)
-                if !topTitle.isEmpty {
-                    parts.append("First up: \(topTitle).")
-                }
-            }
-
             if working > 0 {
                 let agentPhrase = working == 1 ? "agent is" : "agents are"
                 parts.append("\(spokenNumber(working, capitalized: true)) \(agentPhrase) still working in the background.")
             }
 
             if topItem?.proof != nil {
-                parts.append("Say show proof, snooze, or open thread.")
+                parts.append("Review details on screen, or say show proof, snooze, or open thread.")
             } else {
-                parts.append("Say snooze or open thread.")
+                parts.append("Review details on screen, or say snooze or open thread.")
             }
         } else if working > 0 {
-            let activeStreams = streams.filter { $0.state == .working }
-            let projectSource = activeStreams.first?.projectName ?? streams.first?.projectName ?? "Superspace"
-            let projectName = formatProjectName(projectSource)
+            let readyCount = streams.filter { $0.state == .ready }.count
             let agentPhrase = working == 1 ? "agent is" : "agents are"
-            parts.append("All clear. \(spokenNumber(working, capitalized: true)) \(agentPhrase) working quietly on \(projectName).")
+            parts.append("All clear. \(spokenNumber(working, capitalized: true)) \(agentPhrase) working quietly in the background.")
 
-            if let step = activeStreams.first?.ephemeralStep.map({ cleanPhrase($0, maxWords: 8) }), !step.isEmpty {
-                parts.append("Current focus: \(step).")
-            } else if let streamTitle = activeStreams.first.map({ cleanPhrase($0.title, maxWords: 8) }), !streamTitle.isEmpty {
-                parts.append("Active thread: \(streamTitle).")
-            }
-
-            if let outcome = outcomes.first {
-                let outTitle = cleanPhrase(outcome.title, maxWords: 8)
-                if !outTitle.isEmpty {
-                    parts.append("Latest finished: \(outTitle).")
-                }
+            if readyCount > 0 {
+                let streamPhrase = readyCount == 1 ? "workstream is" : "workstreams are"
+                parts.append("\(spokenNumber(readyCount, capitalized: true)) \(streamPhrase) ready to review on screen.")
             } else {
                 parts.append("No approvals or decisions are waiting right now.")
             }
-        } else if let outcome = outcomes.first {
-            let outTitle = cleanPhrase(outcome.title, maxWords: 10)
-            if !outTitle.isEmpty {
-                parts.append("All clear and quiet right now. Most recent outcome: \(outTitle). Say open thread to inspect or tell me what to tackle next.")
-            } else {
-                parts.append("All clear and quiet right now. No approvals or decisions are waiting, and no agents are running. Tell me what you want to work on next.")
-            }
+        } else if !outcomes.isEmpty || streams.contains(where: { $0.state == .ready }) {
+            let count = max(outcomes.count, streams.filter { $0.state == .ready }.count)
+            let outcomePhrase = count == 1 ? "recent outcome is" : "recent outcomes are"
+            parts.append("All clear and quiet right now. \(spokenNumber(count, capitalized: true)) \(outcomePhrase) ready on screen. Say open thread to inspect or tell me what to tackle next.")
         } else {
             parts.append("All clear. No approvals or decisions are waiting, and no agents are running right now. Whenever you are ready, just tell me what to work on.")
         }
@@ -788,25 +768,30 @@ public extension SuperspaceClient {
 
     @discardableResult
     func fetchFlowSnapshot() async -> FlowSnapshotModel? {
-        let reqOrigin = originString
-        guard let url = URL(string: "/api/flow", relativeTo: baseURL) else { return nil }
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
+        guard let url = URL(string: "/api/flow", relativeTo: ctx.baseURL) else { return nil }
         let myGen: UInt64 = stateLock.withLock {
             flowFetchGen &+= 1
             return flowFetchGen
         }
         var req = URLRequest(url: url)
-        applyAuthHeaders(to: &req)
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await ctx.session.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let snap = Self.parseFlowSnapshot(data) else {
                 return nil
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state else { return }
-                guard self.originString == reqOrigin else { return }
-                let isLatest = self.stateLock.withLock { self.flowFetchGen == myGen }
-                guard isLatest else { return }
+                let stillValid = self.stateLock.withLock {
+                    self.hostSwitchGen == myHostGen && self.flowFetchGen == myGen
+                }
+                guard stillValid, self.originString == ctx.origin else { return }
                 s.applyFlowSnapshot(snap)
             }
             return snap
@@ -817,66 +802,99 @@ public extension SuperspaceClient {
 
     @discardableResult
     func snoozeFlowItem(itemId: String, revision: String, durationMs: Int = 900_000) async -> Bool {
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
         guard !itemId.isEmpty,
-              let url = URL(string: "/api/flow/snooze", relativeTo: baseURL) else { return false }
-        let req = makeAuthenticatedPost(
-            url: url,
-            body: [
-                "itemId": itemId,
-                "revision": revision,
-                "durationMs": max(60_000, durationMs)
-            ]
-        )
+              let url = URL(string: "/api/flow/snooze", relativeTo: ctx.baseURL) else { return false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(ctx.origin, forHTTPHeaderField: "Origin")
+        if let devId = clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "itemId": itemId,
+            "revision": revision,
+            "durationMs": max(60_000, durationMs)
+        ])
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (_, resp) = try await ctx.session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            _ = await fetchFlowSnapshot()
+            if stateLock.withLock({ self.hostSwitchGen == myHostGen }) {
+                _ = await fetchFlowSnapshot()
+            }
             return code >= 200 && code < 300
         } catch {
-            _ = await fetchFlowSnapshot()
+            if stateLock.withLock({ self.hostSwitchGen == myHostGen }) {
+                _ = await fetchFlowSnapshot()
+            }
             return false
         }
     }
 
     @discardableResult
     func unsnoozeFlowItem(itemId: String) async -> Bool {
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
         guard let encoded = Self.encodePathSegment(itemId),
-              let url = URL(string: "/api/flow/snooze/\(encoded)", relativeTo: baseURL) else { return false }
+              let url = URL(string: "/api/flow/snooze/\(encoded)", relativeTo: ctx.baseURL) else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
-        req.setValue(originString, forHTTPHeaderField: "Origin")
+        req.setValue(ctx.origin, forHTTPHeaderField: "Origin")
         if let devId = clientDeviceId, !devId.isEmpty {
             req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
         }
-        applyAuthHeaders(to: &req)
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (_, resp) = try await ctx.session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            _ = await fetchFlowSnapshot()
+            if stateLock.withLock({ self.hostSwitchGen == myHostGen }) {
+                _ = await fetchFlowSnapshot()
+            }
             return code >= 200 && code < 300
         } catch {
-            _ = await fetchFlowSnapshot()
+            if stateLock.withLock({ self.hostSwitchGen == myHostGen }) {
+                _ = await fetchFlowSnapshot()
+            }
             return false
         }
     }
 
     @discardableResult
     func submitDecisionChoice(artifactId: String, optionId: String, expectedRevision: Int) async -> Bool {
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
         guard let encoded = Self.encodePathSegment(artifactId),
               !optionId.isEmpty,
-              let url = URL(string: "/api/artifacts/\(encoded)/review", relativeTo: baseURL) else { return false }
+              let url = URL(string: "/api/artifacts/\(encoded)/review", relativeTo: ctx.baseURL) else { return false }
         let stableClientId = "native-dec-\(artifactId)-\(expectedRevision)-\(optionId)"
-        let req = makeAuthenticatedPost(
-            url: url,
-            body: [
-                "action": "decide",
-                "optionId": optionId,
-                "expectedRevision": expectedRevision,
-                "clientId": stableClientId
-            ]
-        )
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(ctx.origin, forHTTPHeaderField: "Origin")
+        if let devId = clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
+        if let key = ctx.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "action": "decide",
+            "optionId": optionId,
+            "expectedRevision": expectedRevision,
+            "clientId": stableClientId
+        ])
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await ctx.session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code >= 200 && code < 300 {
                 let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -884,15 +902,18 @@ public extension SuperspaceClient {
                 let artObj = obj?["artifact"] as? [String: Any]
                 let pendingDelivery = (artObj?["reviewPendingDelivery"] as? Bool) ?? !delivered
                 DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state else { return }
+                    guard let self, self.stateLock.withLock({ self.hostSwitchGen == myHostGen }),
+                          self.originString == ctx.origin, let s = self.state else { return }
                     s.composerStatusNote = pendingDelivery
                         ? "Choice saved — waiting for session delivery"
                         : "Choice confirmed"
                     s.composerStatusExpiry = s.elapsedTime + 3.0
                     s.markDirty()
                 }
-                await fetchSpaceSnapshot()
-                _ = await fetchFlowSnapshot()
+                if stateLock.withLock({ self.hostSwitchGen == myHostGen }) {
+                    await fetchSpaceSnapshot()
+                    _ = await fetchFlowSnapshot()
+                }
                 return !pendingDelivery
             }
             DispatchQueue.main.async { [weak self] in

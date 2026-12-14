@@ -649,20 +649,24 @@ public final class SuperspaceClient: @unchecked Sendable {
         let prevSpaces: Task<Void, Never>?
         let prevFlowDebounce: Task<Void, Never>?
         let prevSessionFilesDebounce: Task<Void, Never>?
+        let prevCodeSearchDebounce: Task<Void, Never>?
         stateLock.lock()
         sessionSelectionGen &+= 1
         sessionFilesFetchGen &+= 1
+        codeSearchFetchGen &+= 1
         filePreviewFetchGen &+= 1
         prevEvents = eventsTask
         prevSession = sessionStreamTask
         prevSpaces = spacesTask
         prevFlowDebounce = flowDebounceTask
         prevSessionFilesDebounce = sessionFilesDebounceTask
+        prevCodeSearchDebounce = codeSearchDebounceTask
         eventsTask = nil
         sessionStreamTask = nil
         spacesTask = nil
         flowDebounceTask = nil
         sessionFilesDebounceTask = nil
+        codeSearchDebounceTask = nil
         oldSession = _session
         _sessionInvalidated = true
         stateLock.unlock()
@@ -670,6 +674,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevSession?.cancel()
         prevSpaces?.cancel()
         prevFlowDebounce?.cancel()
+        prevSessionFilesDebounce?.cancel()
+        prevCodeSearchDebounce?.cancel()
         prevSessionFilesDebounce?.cancel()
         oldSession.invalidateAndCancel()
     }
@@ -816,6 +822,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.composerDraftContainsRepoCodeBySession = [:]
             s.composerContainsRepoCode = false
             s.composerEditor.reset(text: "")
+            s.pendingAttachments = []
+            s.pendingAttachmentsBySession = [:]
             s.sessionFiles = []
             s.sessionFilesSessionId = nil
             s.codeSearchMatches = []
@@ -1101,6 +1109,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
         sessionSelectionGen &+= 1
         sessionFilesFetchGen &+= 1
+        codeSearchFetchGen &+= 1
         filePreviewFetchGen &+= 1
         reviewForwardInfoGen &+= 1
         reviewForwardSendGen &+= 1
@@ -1111,12 +1120,15 @@ public final class SuperspaceClient: @unchecked Sendable {
         _endedRequestIds.removeAll()
         let prevStream = sessionStreamTask
         let prevFilesDebounce = sessionFilesDebounceTask
+        let prevCodeSearchDebounce = codeSearchDebounceTask
         sessionStreamTask = nil
         sessionFilesDebounceTask = nil
+        codeSearchDebounceTask = nil
         stateLock.unlock()
 
         prevStream?.cancel()
         prevFilesDebounce?.cancel()
+        prevCodeSearchDebounce?.cancel()
 
         // Synchronously apply on main thread so calling `sendMessage` in the same runloop turn
         // always observes the newly selected `state.activeSessionId`.
@@ -2349,13 +2361,16 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Debounces live literal code search fetches while typing in `⌘⌥F` Workspace Code Search.
+    /// Captures the immutable host context & generation synchronously at user-action time so a
+    /// host switch during the debounce delay can NEVER transmit the query to a different host.
     public func scheduleCodeSearchFetch(sessionId: String, query: String) {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = ReviewPinModel.sanitizeInline(query, maxChars: 120)
         guard trimmed.count >= 2 else {
             cancelCodeSearchFetch()
             return
         }
+        let captured = snapshotRequestContextWithHostGen()
         let gen: UInt64 = stateLock.withLock {
             codeSearchFetchGen &+= 1
             return codeSearchFetchGen
@@ -2365,7 +2380,13 @@ public final class SuperspaceClient: @unchecked Sendable {
             codeSearchDebounceTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 guard !Task.isCancelled, let self else { return }
-                _ = await self.fetchCodeSearch(sessionId: sessionId, query: trimmed, generation: gen)
+                _ = await self.fetchCodeSearch(
+                    sessionId: sessionId,
+                    query: trimmed,
+                    generation: gen,
+                    capturedContext: captured.context,
+                    capturedHostGen: captured.hostGen
+                )
             }
             return old
         }
@@ -2392,24 +2413,33 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Executes a generation- and host-guarded literal workspace code search (`GET /api/sessions/:id/search?q=...`).
+    /// Validates `hostSwitchGen` BOTH before transmitting over the network and before committing results.
     @discardableResult
-    public func fetchCodeSearch(
+    internal func fetchCodeSearch(
         sessionId: String,
         query: String,
-        generation: UInt64? = nil
+        generation: UInt64? = nil,
+        capturedContext: AtomicRequestContext? = nil,
+        capturedHostGen: UInt64? = nil
     ) async -> [WorkspaceSearchMatchModel]? {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = ReviewPinModel.sanitizeInline(query, maxChars: 120)
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), trimmed.count >= 2,
               let encodedSid = Self.encodePathSegment(sessionId) else {
             return nil
         }
-        let captured = snapshotRequestContextWithHostGen()
-        let ctx = captured.context
-        let myHostGen = captured.hostGen
+        let fallback = snapshotRequestContextWithHostGen()
+        let ctx = capturedContext ?? fallback.context
+        let myHostGen = capturedHostGen ?? fallback.hostGen
         let myGen = generation ?? stateLock.withLock {
             codeSearchFetchGen &+= 1
             return codeSearchFetchGen
         }
+        // Fail closed BEFORE transmission if host switched or a newer search superseded us.
+        let stillCurrentBeforeSend = stateLock.withLock {
+            self.hostSwitchGen == myHostGen && self.codeSearchFetchGen == myGen
+        }
+        guard stillCurrentBeforeSend else { return nil }
+
         guard var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
@@ -2539,18 +2569,26 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Captures an immutable host/auth context and commits strictly on main thread iff origin, `state.activeSessionId`,
     /// requested path, and latest request sequence match.
     @discardableResult
-    public func fetchFilePreview(
+    internal func fetchFilePreview(
         sessionId: String,
         path: String,
         generation: UInt64? = nil,
-        jumpToLine: Int? = nil
+        jumpToLine: Int? = nil,
+        capturedContext: AtomicRequestContext? = nil,
+        capturedHostGen: UInt64? = nil
     ) async -> FilePreviewModel? {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), !path.isEmpty,
               let encodedSid = Self.encodePathSegment(sessionId) else {
             return nil
         }
-        let ctx = snapshotRequestContext()
+        let fallback = snapshotRequestContextWithHostGen()
+        let ctx = capturedContext ?? fallback.context
+        let myHostGen = capturedHostGen ?? fallback.hostGen
         let myGen = generation ?? beginFilePreviewFetch()
+        let stillValidBeforeSend = stateLock.withLock {
+            self.hostSwitchGen == myHostGen && self.filePreviewFetchGen == myGen
+        }
+        guard stillValidBeforeSend else { return nil }
         guard var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else {
             return nil
         }

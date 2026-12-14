@@ -2164,14 +2164,21 @@ public final class WorkspaceState: @unchecked Sendable {
                         composerDraftBySession[prevSid] = prevText
                         composerDraftContainsRepoCodeBySession[prevSid] = composerContainsRepoCode
                     }
+                    if pendingAttachments.isEmpty {
+                        pendingAttachmentsBySession.removeValue(forKey: prevSid)
+                    } else {
+                        pendingAttachmentsBySession[prevSid] = pendingAttachments
+                    }
                 }
                 if let nextSid = activeSessionId, !nextSid.isEmpty {
                     let restored = composerDraftBySession[nextSid] ?? ""
                     composerEditor.reset(text: restored)
                     composerContainsRepoCode = restored.isEmpty ? false : (composerDraftContainsRepoCodeBySession[nextSid] ?? false)
+                    pendingAttachments = pendingAttachmentsBySession[nextSid] ?? []
                 } else {
                     composerEditor.reset(text: "")
                     composerContainsRepoCode = false
+                    pendingAttachments = []
                 }
                 resetReviewForwardPanelState()
                 codeSearchMatches = []
@@ -2265,6 +2272,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var newSessionSheet = NewSessionSheetState()
     public var pairHostSheet = PairHostSheetState()
     public var pendingAttachments: [PendingAttachment] = []
+    /// Per-session staged attachment isolation so screenshots never leak across sessions or hosts.
+    public var pendingAttachmentsBySession: [String: [PendingAttachment]] = [:]
     public var activeResizeDivider: String? = nil
     public var hoverResizeDivider: String? = nil
     public var modalPromptRectPt: CGRect? = nil
@@ -2534,9 +2543,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var swiftuiAppearanceOverride: SwiftUIPreviewAppearanceMode = .match
 
     /// Effective Dark/Light appearance sent to `SwiftUIPreviewBridge` without clobbering user overrides.
+    /// Simulator uses its own independent `simulatorAppearanceLight ?? lightModeTarget` so toolbar and device always agree.
     public var effectiveSwiftUIPreviewLightMode: Bool {
-        if swiftuiPreviewMode == .simulator, let simLight = simulatorAppearanceLight {
-            return simLight
+        if swiftuiPreviewMode == .simulator {
+            return simulatorAppearanceLight ?? lightModeTarget
         }
         switch swiftuiAppearanceOverride {
         case .match: return lightModeTarget

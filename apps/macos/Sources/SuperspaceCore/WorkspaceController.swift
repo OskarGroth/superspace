@@ -427,25 +427,34 @@ public final class WorkspaceController {
 
     /// Updates the root Command Palette query and triggers debounced server file/code search when applicable.
     public func updateCommandPaletteQuery(_ query: String) {
-        commandPalette.updateQuery(query, state: state)
         if commandPalette.isCodeSearchMode {
-            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.count < 2 {
+            let normalized = ReviewPinModel.sanitizeInline(query, maxChars: 120)
+            if normalized != state.codeSearchQuery {
+                // Immediately clear stale rows so previous query matches are never clickable while loading
+                state.codeSearchMatches = []
+                state.codeSearchTruncated = false
+            }
+            commandPalette.updateQuery(normalized, state: state)
+            if normalized.count < 2 {
                 client?.cancelCodeSearchFetch()
                 state.codeSearchMatches = []
                 state.codeSearchQuery = ""
                 state.codeSearchLoading = false
                 state.codeSearchTruncated = false
-                commandPalette.updateQuery(query, state: state)
+                commandPalette.updateQuery(normalized, state: state)
             } else if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
                 state.codeSearchLoading = true
-                client.scheduleCodeSearchFetch(sessionId: sid, query: trimmed)
+                client.scheduleCodeSearchFetch(sessionId: sid, query: normalized)
             }
-        } else if commandPalette.isFileMode,
-                  let client,
-                  let sid = activeSessionId,
-                  !sid.isEmpty,
-                  !sid.hasPrefix("offline-") {
+            state.markDirty()
+            return
+        }
+        commandPalette.updateQuery(query, state: state)
+        if commandPalette.isFileMode,
+           let client,
+           let sid = activeSessionId,
+           !sid.isEmpty,
+           !sid.hasPrefix("offline-") {
             client.scheduleSessionFilesFetch(sessionId: sid, query: query)
         }
         state.markDirty()
@@ -2665,8 +2674,18 @@ public final class WorkspaceController {
             state.fileViewerScrollY = 0
         }
         if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
+            let captured = client.snapshotRequestContextWithHostGen()
             let gen = client.beginFilePreviewFetch()
-            Task { _ = await client.fetchFilePreview(sessionId: sid, path: path, generation: gen, jumpToLine: jumpToLine) }
+            Task {
+                _ = await client.fetchFilePreview(
+                    sessionId: sid,
+                    path: path,
+                    generation: gen,
+                    jumpToLine: jumpToLine,
+                    capturedContext: captured.context,
+                    capturedHostGen: captured.hostGen
+                )
+            }
         }
         if hadWeb != state.hasWebSlotOpen {
             state.onWebContentChanged?()

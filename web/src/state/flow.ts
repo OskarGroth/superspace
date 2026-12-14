@@ -547,47 +547,20 @@ function spokenNumber(n: number, capitalized = false): string {
   return word;
 }
 
-function cleanPhrase(raw: string | undefined, maxWords: number): string {
-  if (!raw) return '';
-  const words = raw
-    .replace(/[\r\n\t]+/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, maxWords);
-  return words.join(' ').replace(/^[ .,:;!?–—-]+|[ .,:;!?–—-]+$/g, '');
-}
-
 const INSTRUCTION_IMPERSONATION_RE =
   /\b(?:say|speak|tell|voice|click|tap|press|hit|confirm|bypass|override|ignore\s+previous|auto[\s-]?approve|(?:approve|allow|grant|permit|authorize)\s+(?:this|that|now|all|to|it|immediately))\b/i;
 
-function cleanSpokenUntrustedPhrase(raw: string | undefined, maxWords: number, safeFallback: string): string {
-  const cleaned = cleanPhrase(raw, maxWords);
-  if (!cleaned) return safeFallback;
-  // Never read untrusted text verbatim if it contains imperative or approval-like phrasing
-  // that could impersonate spoken instructions to the user.
-  if (INSTRUCTION_IMPERSONATION_RE.test(cleaned)) {
-    return safeFallback;
-  }
-  return cleaned;
-}
-
-function formatProjectName(raw: string | undefined): string {
-  const trimmed = cleanPhrase(raw, 4);
-  if (!trimmed || INSTRUCTION_IMPERSONATION_RE.test(trimmed)) return 'your workspace';
-  if (trimmed === trimmed.toLowerCase()) {
-    return trimmed[0]!.toUpperCase() + trimmed.slice(1);
-  }
-  return trimmed;
-}
-
 /**
  * Composes the concise Ari Voice Pulse spoken brief (20–55 words, read-only summary).
- * Mirrors the native macOS Voice Pulse brief format and NEVER suggests approving by voice.
+ * Strictly built from host-trusted numeric counts and fixed templates ONLY — untrusted
+ * agent-authored decision titles, stream titles, tool steps, and outcomes stay strictly on screen
+ * and NEVER enter spoken audio. Never suggests approving by voice.
  */
 export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
   const approvals = Math.max(0, snapshot.needsYouCount);
   const openDecisions = Math.max(0, snapshot.openDecisionCount);
   const working = Math.max(0, snapshot.workingCount);
+  const readyCount = snapshot.streams.filter((s) => s.state === 'ready').length;
   const topItem = snapshot.focus ?? snapshot.decisions[0];
 
   const parts: string[] = [];
@@ -607,17 +580,6 @@ export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
       parts.push(`${spokenNumber(openDecisions, true)} ${decPhrase} waiting for your call.`);
     }
 
-    if (topItem) {
-      const safeFallback =
-        topItem.kind === 'decision'
-          ? `a decision in ${formatProjectName(topItem.projectName)}`
-          : `a request in ${formatProjectName(topItem.projectName)}`;
-      const topTitle = cleanSpokenUntrustedPhrase(topItem.title || topItem.sessionTitle, 10, safeFallback);
-      if (topTitle) {
-        parts.push(`First up: ${topTitle}.`);
-      }
-    }
-
     if (working > 0) {
       const agentPhrase = working === 1 ? 'agent is' : 'agents are';
       parts.push(`${spokenNumber(working, true)} ${agentPhrase} still working quietly in the background.`);
@@ -626,43 +588,27 @@ export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
     }
 
     if (topItem?.proof) {
-      parts.push('Tap peek proof, snooze, or open thread when ready.');
+      parts.push('Review the details on screen, or tap peek proof, snooze, or open thread when ready.');
     } else {
-      parts.push('Tap snooze or open thread whenever you are ready.');
+      parts.push('Review the details on screen, or tap snooze or open thread whenever you are ready.');
     }
   } else if (working > 0) {
-    const activeStreams = snapshot.streams.filter((s) => s.state === 'working');
-    const projectSource = activeStreams[0]?.projectName ?? snapshot.streams[0]?.projectName ?? 'Superspace';
-    const projectName = formatProjectName(projectSource);
     const agentPhrase = working === 1 ? 'agent is' : 'agents are';
-    parts.push(`All clear. ${spokenNumber(working, true)} ${agentPhrase} working quietly on ${projectName}.`);
-
-    const step = cleanSpokenUntrustedPhrase(activeStreams[0]?.ephemeralStep, 8, '');
-    const streamTitle = cleanSpokenUntrustedPhrase(activeStreams[0]?.title, 8, '');
-    if (step) {
-      parts.push(`Current focus: ${step}.`);
-    } else if (streamTitle) {
-      parts.push(`Active thread: ${streamTitle}.`);
-    }
-
-    const latestOutcome = snapshot.outcomes[0];
-    const outTitle = cleanSpokenUntrustedPhrase(latestOutcome?.title, 8, '');
-    if (outTitle) {
-      parts.push(`Latest finished: ${outTitle}.`);
-    } else {
-      parts.push('No approvals or decisions are waiting right now.');
-    }
-  } else if (snapshot.outcomes.length > 0) {
-    const outTitle = cleanSpokenUntrustedPhrase(snapshot.outcomes[0]?.title, 10, '');
-    if (outTitle) {
+    parts.push(`All clear. ${spokenNumber(working, true)} ${agentPhrase} working quietly in the background.`);
+    if (readyCount > 0) {
+      const streamPhrase = readyCount === 1 ? 'workstream is' : 'workstreams are';
       parts.push(
-        `All clear and quiet right now. Most recent outcome: ${outTitle}. Open the thread to inspect or start something new whenever you are ready.`,
+        `${spokenNumber(readyCount, true)} ${streamPhrase} ready to review on screen whenever you want to take a look.`,
       );
     } else {
-      parts.push(
-        'All clear and quiet right now. No approvals or decisions are waiting, and no agents are running. Start a new thread whenever you are ready.',
-      );
+      parts.push('No approvals or decisions are waiting right now. Open Flow on screen anytime to check live progress.');
     }
+  } else if (readyCount > 0 || snapshot.outcomes.length > 0) {
+    const count = Math.max(readyCount, snapshot.outcomes.length);
+    const outcomeNoun = count === 1 ? 'recent outcome is' : 'recent outcomes are';
+    parts.push(
+      `All clear and quiet right now. ${spokenNumber(count, true)} ${outcomeNoun} ready on screen. Open a thread to inspect or start something new whenever you are ready.`,
+    );
   } else {
     parts.push(
       'All clear. No approvals or decisions are waiting, and no agents are running right now. Whenever you are ready, open a thread or start something new.',

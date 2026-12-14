@@ -3418,7 +3418,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   }
   if (parts[3] === 'files' && parts.length === 4 && driver.has(id)) return json(res, await findFiles(driver.meta(id)!.cwd, url.searchParams.get('q') ?? ''));
 
-  // Hardened literal workspace code search (O_NOFOLLOW_ANY + credential/guarded-dir blocking; zero shell).
+  // Hardened literal workspace code search (O_NOFOLLOW_ANY + credential/guarded-dir blocking; bounded & cancellable).
   if (parts[3] === 'search' && parts.length === 4 && driver.has(id)) {
     if (req.method !== 'GET') return json(res, { error: 'Method not allowed' }, 405);
     const cwd = driver.meta(id)?.cwd;
@@ -3426,9 +3426,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const q = url.searchParams.get('q') ?? '';
     const rawLimit = Number(url.searchParams.get('limit') ?? '30');
     const limit = Number.isFinite(rawLimit) ? rawLimit : 30;
-    const fileGuarded = [...GUARDED, ...listProfiles().map((p) => p.dir)];
+    const fileGuarded = [...GUARDED, ...GUARDED_FILES, ...listProfiles().map((p) => p.dir)];
+    const ac = new AbortController();
+    req.on('close', () => ac.abort());
     res.setHeader('Cache-Control', 'no-store');
-    return json(res, await searchWorkspaceCode(cwd, q, fileGuarded, { limit }));
+    return json(
+      res,
+      await searchWorkspaceCode(cwd, q, fileGuarded, {
+        limit,
+        signal: ac.signal,
+        expectedCanonicalRoot: cwd,
+      }),
+    );
   }
 
   if (parts[3] === 'earlier' && parts.length === 4) {
@@ -3443,7 +3452,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const cwd = driver.meta(id)?.cwd;
     if (!cwd || !existsSync(cwd)) return notFound(res);
     const relPath = url.searchParams.get('path') ?? '';
-    const fileGuarded = [...GUARDED, ...listProfiles().map((p) => p.dir)];
+    const fileGuarded = [...GUARDED, ...GUARDED_FILES, ...listProfiles().map((p) => p.dir)];
     try {
       if (url.searchParams.get('meta') === '1') {
         if (req.method !== 'GET') return json(res, { error: 'Method not allowed' }, 405);

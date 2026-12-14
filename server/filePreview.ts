@@ -102,7 +102,7 @@ function isDeniedSegmentOrFilename(seg: string, isLast: boolean): boolean {
   if (DENIED_CREDENTIAL_FILENAMES.has(lower)) return true;
   if ((lower === '.env' || lower.startsWith('.env.')) && !ALLOWED_ENV_EXAMPLES.has(lower)) return true;
   const ext = extname(lower);
-  if (ext && DENIED_CREDENTIAL_EXTS.has(ext)) return true;
+  if (DENIED_CREDENTIAL_EXTS.has(lower) || (ext && DENIED_CREDENTIAL_EXTS.has(ext))) return true;
   return false;
 }
 
@@ -146,6 +146,7 @@ function defaultCredentialPaths(): string[] {
     join(home, 'Library', 'Application Support', 'Claude'),
     join(home, 'Library', 'Application Support', 'Superspace'),
     join(home, 'Library', 'Application Support', 'Superspace Dev'),
+    join(home, 'Library', 'Application Support', 'SuperspaceMetal'),
   ];
   const out: string[] = [];
   for (const p of candidates) {
@@ -267,6 +268,17 @@ export function validateFilePreviewTarget(raw: unknown): FilePreviewTarget {
   };
 }
 
+export interface ResolveWorkspaceFileOptions {
+  /** Recorded canonical root path; rejects if `rootDir` was redirected to a different directory. */
+  expectedCanonicalRoot?: string;
+  /** Pre-canonicalized guarded directories to avoid repeated sync `realpathSync` in bulk search. */
+  preCanonicalizedGuarded?: readonly string[];
+}
+
+export function prepareGuardedDirs(guardedDirs?: readonly string[]): string[] {
+  return canonicalizeGuardedDirs(guardedDirs);
+}
+
 /**
  * Resolves and opens a regular file strictly inside `rootDir` with zero symlink traversal,
  * `.git` denial, `guardedDirs` containment, and `O_NOFOLLOW_ANY` / `O_NOFOLLOW` + inode
@@ -276,6 +288,7 @@ export async function resolveWorkspaceFile(
   rootDir: string,
   relPath: string,
   guardedDirs?: readonly string[],
+  opts?: ResolveWorkspaceFileOptions,
 ): Promise<ResolvedWorkspaceFile> {
   const { segments, normalized } = parseRelPathSegments(relPath);
 
@@ -283,14 +296,31 @@ export async function resolveWorkspaceFile(
     throw new FilePreviewError(404, 'Workspace directory not found');
   }
 
-  let rootReal: string;
+  // Reject if the workspace root leaf itself was replaced with a symlink.
+  let rootLstat;
   try {
-    rootReal = normalizeNoTrailingSlash(realpathSync(rootDir));
+    rootLstat = await lstat(rootDir);
   } catch {
     throw new FilePreviewError(404, 'Workspace directory not accessible');
   }
+  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    throw new FilePreviewError(403, 'Workspace root must be a real directory');
+  }
 
-  const guarded = canonicalizeGuardedDirs(guardedDirs);
+  let rootReal: string;
+  try {
+    rootReal = normalizeNoTrailingSlash(await realpath(rootDir));
+  } catch {
+    throw new FilePreviewError(404, 'Workspace directory not accessible');
+  }
+  if (opts?.expectedCanonicalRoot) {
+    const expected = normalizeNoTrailingSlash(opts.expectedCanonicalRoot);
+    if (pathKey(rootReal) !== pathKey(expected)) {
+      throw new FilePreviewError(403, 'Workspace root path changed after session start');
+    }
+  }
+
+  const guarded = opts?.preCanonicalizedGuarded ?? canonicalizeGuardedDirs(guardedDirs);
   for (const g of guarded) {
     if (isInsideOrEqual(rootReal, g)) {
       throw new FilePreviewError(403, 'Workspace directory is inside a guarded location');
