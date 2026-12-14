@@ -571,6 +571,30 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "swiftui-sim-btn:\(name)", title: explicit ?? "Simulator \(name.capitalized) Button", approvalSnapshot: nil)
         case .swiftuiSendDiagnosticsToAgent:
             return ButtonDescriptor(key: "swiftui-send-error", title: explicit ?? "Send Build Error to Agent", approvalSnapshot: nil)
+        case .setFlowDisplayMode(let mode):
+            return ButtonDescriptor(key: "flow-mode:\(mode.rawValue)", title: explicit ?? "Flow \(mode.label)", approvalSnapshot: nil)
+        case .selectFlowItem(let itemId):
+            return ButtonDescriptor(key: "flow-item:\(itemId)", title: explicit ?? "Select Flow Item", approvalSnapshot: nil)
+        case .snoozeFlowItem(let itemId, _, _):
+            return ButtonDescriptor(key: "flow-snooze:\(itemId)", title: explicit ?? "Snooze 15m", approvalSnapshot: nil)
+        case .unsnoozeFlowItem(let itemId):
+            return ButtonDescriptor(key: "flow-unsnooze:\(itemId)", title: explicit ?? "Unsnooze", approvalSnapshot: nil)
+        case .peekFlowProof(let proof):
+            return ButtonDescriptor(key: "flow-peek:\(proof.kind.rawValue):\(proof.sessionId):\(proof.artifactId ?? "")", title: explicit ?? "Peek \(proof.label)", approvalSnapshot: nil)
+        case .selectDecisionOption(let aid, let oid):
+            return ButtonDescriptor(key: "decision-opt:\(aid):\(oid)", title: explicit ?? "Select Decision Option", approvalSnapshot: nil)
+        case .submitDecisionChoice(let aid, let oid, let rev):
+            return ButtonDescriptor(key: "decision-submit:\(aid):\(oid):\(rev)", title: explicit ?? "Confirm choice", approvalSnapshot: nil)
+        case .peekComparisonArtifact(let aid):
+            return ButtonDescriptor(key: "decision-peek:\(aid)", title: explicit ?? "Peek comparison", approvalSnapshot: nil)
+        case .acceptPendingPeekOffer:
+            return ButtonDescriptor(key: "peek-offer-accept", title: explicit ?? "Peek New Artifact", approvalSnapshot: nil)
+        case .dismissPendingPeekOffer:
+            return ButtonDescriptor(key: "peek-offer-dismiss", title: explicit ?? "Dismiss Peek Offer", approvalSnapshot: nil)
+        case .closeFlowSlot:
+            return ButtonDescriptor(key: "flow-close", title: explicit ?? "Close Flow", approvalSnapshot: nil)
+        case .toggleFlowShowSnoozed:
+            return ButtonDescriptor(key: "flow-toggle-snoozed", title: explicit ?? "Toggle Snoozed Items", approvalSnapshot: nil)
         }
     }
 
@@ -771,6 +795,21 @@ final class WorkspaceAccessibilityBridge {
         case (.swiftuiCaptureSimulatorScreenshot(let a), .swiftuiCaptureSimulatorScreenshot(let b)): return a == b
         case (.swiftuiSimulatorButton(let a), .swiftuiSimulatorButton(let b)): return a == b
         case (.swiftuiSendDiagnosticsToAgent, .swiftuiSendDiagnosticsToAgent): return true
+        case (.setFlowDisplayMode(let a), .setFlowDisplayMode(let b)): return a == b
+        case (.selectFlowItem(let a), .selectFlowItem(let b)): return a == b
+        case (.snoozeFlowItem(let a1, let r1, let d1), .snoozeFlowItem(let a2, let r2, let d2)):
+            return a1 == a2 && r1 == r2 && d1 == d2
+        case (.unsnoozeFlowItem(let a), .unsnoozeFlowItem(let b)): return a == b
+        case (.peekFlowProof(let a), .peekFlowProof(let b)): return a == b
+        case (.selectDecisionOption(let a1, let o1), .selectDecisionOption(let a2, let o2)):
+            return a1 == a2 && o1 == o2
+        case (.submitDecisionChoice(let a1, let o1, let r1), .submitDecisionChoice(let a2, let o2, let r2)):
+            return a1 == a2 && o1 == o2 && r1 == r2
+        case (.peekComparisonArtifact(let a), .peekComparisonArtifact(let b)): return a == b
+        case (.acceptPendingPeekOffer, .acceptPendingPeekOffer): return true
+        case (.dismissPendingPeekOffer, .dismissPendingPeekOffer): return true
+        case (.closeFlowSlot, .closeFlowSlot): return true
+        case (.toggleFlowShowSnoozed, .toggleFlowShowSnoozed): return true
         default:
             return false
         }

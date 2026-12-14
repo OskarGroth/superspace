@@ -201,6 +201,7 @@ public enum SceneBuilder {
         var appWindowSlotRectPt: CGRect? = nil
         var appWindowSlotOpacity: Float = 0
         var orchestrationSlotRectPt: CGRect? = nil
+        var flowSlotRectPt: CGRect? = nil
         var swiftuiSlotRectPt: CGRect? = nil
         var swiftuiTextureViewportRectPt: CGRect? = nil
         var swiftuiExpectedRunKey: String? = nil
@@ -211,6 +212,7 @@ public enum SceneBuilder {
         var settingsMaxScrollY: Double? = nil
         var appWindowMaxScrollY: Double? = nil
         var orchestrationMaxScrollY: Double? = nil
+        var flowMaxScrollY: Double? = nil
         var swiftuiMaxScrollY: Double? = nil
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
         var clampedTerminalScrollLines: Int? = nil
@@ -251,6 +253,17 @@ public enum SceneBuilder {
             }
 
             switch kind {
+            case .flow:
+                flowSlotRectPt = rectPt
+                flowMaxScrollY = FlowSurfaceView.render(
+                    ctx: ctx,
+                    state: state,
+                    rectPt: rectPt,
+                    isFullscreenSlot: isFS,
+                    expClamped: expClamped,
+                    safeTopInset: safeTopPt,
+                    alpha: slotAlpha
+                )
             case .diffs:
                 diffsSlotRectPt = rectPt
                 diffSlotClipPx = slotRectPx
@@ -708,6 +721,104 @@ public enum SceneBuilder {
             }
         }
 
+        // 5G3. Quiet dismissible Liquid Glass Peek Offer pill when a background agent presents an artifact
+        // while both companion slots are already occupied (focus ownership invariant: never clobber user's layout!).
+        if let offer = state.pendingPeekOffer,
+           !state.newSessionSheet.isOpen,
+           !state.pairHostSheet.isOpen,
+           !commandPalette.isOpen,
+           voiceT < 0.3,
+           workspaceAlpha > 0.25 {
+            let prevLayer = ctx.activeLayer
+            ctx.activeLayer = .skyTop
+            let pal = ctx.pal
+            let atlas = ctx.atlas
+
+            let prefix = "New · "
+            let peekLabel = "Peek"
+            let peekBtnW = Float(atlas.measureWidth(text: peekLabel, role: .semibold, sizePt: 11.5)) + 16
+            let closeSz: Float = 20
+            let maxPillW = min(380, max(200, W - 40))
+            let titleMaxW = CGFloat(max(60, maxPillW - 24 - peekBtnW - closeSz - 24 - Float(atlas.measureWidth(text: prefix, role: .medium, sizePt: 11.8))))
+            let fittedTitle = atlas.truncateSingleLine(text: offer.title, role: .medium, sizePt: 11.8, maxWidthPt: titleMaxW)
+            let labelText = "\(prefix)\(fittedTitle)"
+            let labelW = Float(atlas.measureWidth(text: labelText, role: .medium, sizePt: 11.8))
+            let pillH: Float = 34
+            let pillW = min(maxPillW, 14 + labelW + 10 + peekBtnW + 6 + closeSz + 10)
+            let pillX = max(16, W - pillW - 18)
+            let pillY = max(46, workspaceTopOffset + nonNotchMenuPush + 12)
+            let pillClip = SIMD4<Float>(pillX * scale, pillY * scale, pillW * scale, pillH * scale)
+
+            ctx.addShadowRect(
+                x: pillX, y: pillY + 6, w: pillW, h: pillH,
+                radius: 17, spread: 22, opacity: mixFloat(0.32, 0.14, light) * workspaceAlpha
+            )
+            ctx.addSkyGlassRect(
+                x: pillX, y: pillY, w: pillW, h: pillH,
+                radius: 17,
+                fill: pal.glassFill,
+                border: pal.glassBorder,
+                borderWidth: 1.0,
+                opacity: workspaceAlpha,
+                glassStrength: 1.0
+            )
+            ctx.drawLine(
+                labelText,
+                x: pillX + 14, y: pillY + 9.5,
+                role: .medium, sizePt: 11.8,
+                color: pal.skyTextPrimary, opacity: workspaceAlpha * 0.94, clipPx: pillClip
+            )
+            let peekX = pillX + 14 + labelW + 10
+            let peekFill = mixColor(
+                SIMD4<Float>(0.96, 0.96, 0.97, 0.96),
+                SIMD4<Float>(0.09, 0.09, 0.10, 0.94),
+                light
+            )
+            let peekInk = mixColor(
+                SIMD4<Float>(0.05, 0.05, 0.06, 0.98),
+                SIMD4<Float>(0.98, 0.98, 0.99, 0.98),
+                light
+            )
+            let peekRect = CGRect(x: CGFloat(peekX), y: CGFloat(pillY + 5), width: CGFloat(peekBtnW), height: 24)
+            ctx.addSolidRect(
+                x: peekX, y: pillY + 5, w: peekBtnW, h: 24,
+                radius: 12, fill: peekFill, border: .zero, borderWidth: 0,
+                opacity: workspaceAlpha, clipPx: pillClip
+            )
+            let peekTextW = Float(atlas.measureWidth(text: peekLabel, role: .semibold, sizePt: 11.5))
+            ctx.drawLine(
+                peekLabel,
+                x: peekX + (peekBtnW - peekTextW) * 0.5, y: pillY + 10,
+                role: .semibold, sizePt: 11.5,
+                color: peekInk, opacity: workspaceAlpha, clipPx: pillClip
+            )
+            let closeX = peekX + peekBtnW + 6
+            let closeY = pillY + 7
+            let closeFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.09),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.08),
+                light
+            )
+            let closeRect = CGRect(x: CGFloat(closeX), y: CGFloat(closeY), width: CGFloat(closeSz), height: CGFloat(closeSz))
+            ctx.addSolidRect(
+                x: closeX, y: closeY, w: closeSz, h: closeSz,
+                radius: closeSz * 0.5, fill: closeFill, border: .zero, borderWidth: 0,
+                opacity: workspaceAlpha, clipPx: pillClip
+            )
+            let xW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 12.5))
+            ctx.drawLine(
+                "×",
+                x: closeX + (closeSz - xW) * 0.5, y: closeY + 2,
+                role: .medium, sizePt: 12.5,
+                color: pal.skyTextMuted, opacity: workspaceAlpha * 0.92, clipPx: pillClip
+            )
+            if workspaceAlpha > 0.5 {
+                ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .acceptPendingPeekOffer, accessibilityLabel: "Peek \(offer.title)"))
+                ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .dismissPendingPeekOffer, accessibilityLabel: "Dismiss peek offer"))
+            }
+            ctx.activeLayer = prevLayer
+        }
+
         // 5H. Liquid Glass `⌘K` Command Palette or Modal Sheets (`⌘N` / `⌘P`)
         var modalPromptRectPt: CGRect? = nil
         var commandPaletteRectPt: CGRect = .zero
@@ -803,6 +914,7 @@ public enum SceneBuilder {
             appWindowSlotRectPt: appWindowSlotRectPt,
             appWindowSlotOpacity: appWindowSlotOpacity,
             orchestrationSlotRectPt: orchestrationSlotRectPt,
+            flowSlotRectPt: flowSlotRectPt,
             swiftuiSlotRectPt: swiftuiSlotRectPt,
             swiftuiTextureViewportRectPt: swiftuiTextureViewportRectPt,
             swiftuiExpectedRunKey: swiftuiExpectedRunKey,
@@ -828,6 +940,7 @@ public enum SceneBuilder {
             sidebarMaxScrollY: sidebarMaxScrollY,
             appWindowMaxScrollY: appWindowMaxScrollY,
             orchestrationMaxScrollY: orchestrationMaxScrollY,
+            flowMaxScrollY: flowMaxScrollY,
             swiftuiMaxScrollY: swiftuiMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
             backdropConfig: state.backdropConfig,

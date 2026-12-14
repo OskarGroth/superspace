@@ -231,6 +231,7 @@ public enum ArtifactSceneMode: Int, CaseIterable, Sendable {
 // MARK: - Multi-Slot Living Canvas
 
 public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
+    case flow
     case diffs
     case terminal
     case surface
@@ -243,6 +244,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
 
     public var label: String {
         switch self {
+        case .flow: return "Flow"
         case .diffs: return "Changes"
         case .terminal: return "Terminal"
         case .surface: return "Surface"
@@ -257,6 +259,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
 
     public var shortLabel: String {
         switch self {
+        case .flow: return "Flow"
         case .diffs: return "Changes"
         case .terminal: return "Terminal"
         case .surface: return "Surface"
@@ -272,7 +275,19 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     public var isBoundedViewport: Bool {
         switch self {
         case .terminal, .web, .shader, .appWindow, .swiftui: return true
-        case .diffs, .surface, .settings, .orchestration: return false
+        case .flow, .diffs, .surface, .settings, .orchestration: return false
+        }
+    }
+}
+
+public enum FlowDisplayMode: String, CaseIterable, Equatable, Sendable {
+    case focus
+    case overview
+
+    public var label: String {
+        switch self {
+        case .focus: return "Focus"
+        case .overview: return "Overview"
         }
     }
 }
@@ -607,6 +622,7 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
     public let appearance: String? // "system" | "custom"
     public let revision: Int
     public let previousRevision: Int?
+    public let reviewState: String? // "draft" | "review" | "approved" | "changes_requested" | "withdrawn"
 
     public init(
         id: String,
@@ -619,7 +635,8 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         interactive: Bool = false,
         appearance: String? = nil,
         revision: Int = 1,
-        previousRevision: Int? = nil
+        previousRevision: Int? = nil,
+        reviewState: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -632,6 +649,7 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         self.appearance = appearance
         self.revision = revision
         self.previousRevision = previousRevision
+        self.reviewState = reviewState
     }
 }
 
@@ -982,6 +1000,20 @@ public enum HitAction {
     case swiftuiCaptureSimulatorScreenshot(String)
     case swiftuiSimulatorButton(String)
     case swiftuiSendDiagnosticsToAgent
+
+    // Adaptive Flow Surface, Interactive Decision Cards & Non-Destructive Peek Offer actions
+    case setFlowDisplayMode(FlowDisplayMode)
+    case selectFlowItem(String)
+    case snoozeFlowItem(itemId: String, revision: String, durationMs: Int)
+    case unsnoozeFlowItem(String)
+    case peekFlowProof(FlowProofRefModel)
+    case selectDecisionOption(artifactId: String, optionId: String)
+    case submitDecisionChoice(artifactId: String, optionId: String, expectedRevision: Int)
+    case peekComparisonArtifact(String)
+    case acceptPendingPeekOffer
+    case dismissPendingPeekOffer
+    case closeFlowSlot
+    case toggleFlowShowSnoozed
 }
 
 // MARK: - Multi-Agent Constellation Models
@@ -1225,6 +1257,7 @@ public struct RenderScene {
     public let appWindowSlotRectPt: CGRect?
     public let appWindowSlotOpacity: Float
     public let orchestrationSlotRectPt: CGRect?
+    public let flowSlotRectPt: CGRect?
     public let swiftuiSlotRectPt: CGRect?
     public let swiftuiTextureViewportRectPt: CGRect?
     public let swiftuiExpectedRunKey: String?
@@ -1250,6 +1283,7 @@ public struct RenderScene {
     public let sidebarMaxScrollY: Double?
     public let appWindowMaxScrollY: Double?
     public let orchestrationMaxScrollY: Double?
+    public let flowMaxScrollY: Double?
     public let swiftuiMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
@@ -1284,6 +1318,7 @@ public struct RenderScene {
         appWindowSlotRectPt: CGRect? = nil,
         appWindowSlotOpacity: Float = 0,
         orchestrationSlotRectPt: CGRect? = nil,
+        flowSlotRectPt: CGRect? = nil,
         swiftuiSlotRectPt: CGRect? = nil,
         swiftuiTextureViewportRectPt: CGRect? = nil,
         swiftuiExpectedRunKey: String? = nil,
@@ -1309,6 +1344,7 @@ public struct RenderScene {
         sidebarMaxScrollY: Double? = nil,
         appWindowMaxScrollY: Double? = nil,
         orchestrationMaxScrollY: Double? = nil,
+        flowMaxScrollY: Double? = nil,
         swiftuiMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
@@ -1342,6 +1378,7 @@ public struct RenderScene {
         self.appWindowSlotRectPt = appWindowSlotRectPt
         self.appWindowSlotOpacity = appWindowSlotOpacity
         self.orchestrationSlotRectPt = orchestrationSlotRectPt
+        self.flowSlotRectPt = flowSlotRectPt
         self.swiftuiSlotRectPt = swiftuiSlotRectPt
         self.swiftuiTextureViewportRectPt = swiftuiTextureViewportRectPt
         self.swiftuiExpectedRunKey = swiftuiExpectedRunKey
@@ -1367,6 +1404,7 @@ public struct RenderScene {
         self.sidebarMaxScrollY = sidebarMaxScrollY
         self.appWindowMaxScrollY = appWindowMaxScrollY
         self.orchestrationMaxScrollY = orchestrationMaxScrollY
+        self.flowMaxScrollY = flowMaxScrollY
         self.swiftuiMaxScrollY = swiftuiMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
@@ -1564,6 +1602,22 @@ public final class WorkspaceState: @unchecked Sendable {
     public var orchestrationScrollY: Double = 0
     public var orchestrationMaxScrollY: Double = 0
     public var orchestrationScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+
+    // Adaptive Flow Surface & Interactive Decision Card state (stable-ID cursor, never list index!)
+    public var flowSnapshot: FlowSnapshotModel? = nil
+    public var flowDisplayMode: FlowDisplayMode = .focus
+    public var selectedFlowItemId: String? = nil
+    public var selectedDecisionOptions: [String: String] = [:] // artifactId -> optionId
+    public var withdrawnBannerItem: (id: String, title: String, shownAt: Double)? = nil
+    public var pendingPeekOffer: (artifactId: String, title: String, kind: String)? = nil
+    public var flowShowSnoozed: Bool = false
+    public var flowScrollY: Double = 0
+    public var flowMaxScrollY: Double = 0
+    public var flowScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+    public var flowScrollActivityTime: Double = -10
+    public var flowBannerSpring = Spring1D.apple(response: 0.30, dampingFraction: 0.88, initial: 0.0)
+    /// Stable Flow item IDs explicitly acted on locally so local snooze/submit advances cleanly without flashing "Resolved by worker".
+    public var recentlyActedFlowItemIds: Set<String> = []
 
     // Native SwiftUI Preview & Embedded iOS Simulator state
     public struct ApprovedSwiftUIRevision: Equatable, Sendable {
@@ -2073,6 +2127,10 @@ public final class WorkspaceState: @unchecked Sendable {
             orchestrationMaxScrollY = maxOrch
             orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollY))
         }
+        if let maxFlow = scene.flowMaxScrollY {
+            flowMaxScrollY = maxFlow
+            flowScrollY = max(0, min(flowMaxScrollY, flowScrollY))
+        }
         if let maxSwiftUI = scene.swiftuiMaxScrollY {
             swiftuiMaxScrollY = maxSwiftUI
             swiftuiScrollY = max(0, min(swiftuiMaxScrollY, swiftuiScrollY))
@@ -2204,7 +2262,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if !sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .vivid
             }
-        case .diffs, .terminal, .settings, .appWindow, .orchestration, .swiftui:
+        case .flow, .diffs, .terminal, .settings, .appWindow, .orchestration, .swiftui:
             if sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .nativeSurface
             }
@@ -2255,6 +2313,8 @@ public final class WorkspaceState: @unchecked Sendable {
         settingsScrollSpring.isSettled &&
         sidebarScrollSpring.isSettled &&
         orchestrationScrollSpring.isSettled &&
+        flowScrollSpring.isSettled &&
+        flowBannerSpring.isSettled &&
         sidebarHandleYSpring.isSettled &&
         chatHandleYSpring.isSettled &&
         sidebarHandleFocusSpring.isSettled &&
@@ -2879,6 +2939,9 @@ public final class WorkspaceState: @unchecked Sendable {
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
             return false
         }
+        if withdrawnBannerItem != nil {
+            return false
+        }
         if copiedBadgeId != nil && elapsedTime < copiedBadgeExpiry {
             return false
         }
@@ -3027,7 +3090,33 @@ public final class WorkspaceState: @unchecked Sendable {
            let targetId = autoPresentArtifactId, !targetId.isEmpty,
            let art = parsed.first(where: { $0.id == targetId }),
            BackdropConfig.parse(fromArtifact: art) == nil {
+            let isShowingScratchpad = (
+                prevSelected == nil ||
+                prevSelected?.id == Self.defaultNativeSurface.id ||
+                prevSelected?.title.lowercased().contains("scratchpad") == true
+            )
+            // Focus ownership invariant: when both companion slots are already occupied and the
+            // incoming artifact needs a different slot kind, NEVER clobber `companionSlots[0]`!
+            // Surface a quiet dismissible Peek pill (`pendingPeekOffer`) instead.
+            let targetSlotKind: CompanionSlotKind? = {
+                if art.kind == "swiftui" { return .swiftui }
+                if art.kind == "visual" || art.kind == "preview" { return .web }
+                if art.kind == "surface" || art.kind == "document" || art.kind == "decision" { return .surface }
+                return nil
+            }()
+            if let needed = targetSlotKind, !companionSlots.contains(needed) {
+                let canReplaceScratchpad = (needed == .web && companionSlots.contains(.surface) && isShowingScratchpad)
+                if companionSlots.count >= 2 && !canReplaceScratchpad {
+                    pendingPeekOffer = (artifactId: art.id, title: art.title, kind: art.kind)
+                    markDirty()
+                    return
+                }
+            }
+
             selectedArtifactId = art.id
+            if pendingPeekOffer?.artifactId == art.id {
+                pendingPeekOffer = nil
+            }
             // Glance subtly rightward toward the newly materialized artifact on the open stage
             triggerStageGlance(normX: 0.68, normY: 0.08, duration: 2.2)
             if undoableArtifactEdit?.artifactId != art.id {
@@ -3044,22 +3133,14 @@ public final class WorkspaceState: @unchecked Sendable {
                     if companionSlots.isEmpty {
                         companionSlots = [.swiftui]
                         activeFullscreenSlotIndex = 0
-                    } else if companionSlots.count < 2 {
+                    } else {
                         companionSlots.append(.swiftui)
                         activeFullscreenSlotIndex = companionSlots.count - 1
-                    } else {
-                        companionSlots[0] = .swiftui
-                        activeFullscreenSlotIndex = 0
                     }
                 } else if let idx = companionSlots.firstIndex(of: .swiftui) {
                     activeFullscreenSlotIndex = idx
                 }
             } else if art.kind == "visual" || art.kind == "preview" {
-                let isShowingScratchpad = (
-                    prevSelected == nil ||
-                    prevSelected?.id == Self.defaultNativeSurface.id ||
-                    prevSelected?.title.lowercased().contains("scratchpad") == true
-                )
                 if !companionSlots.contains(.web) {
                     if companionSlots.isEmpty || (companionSlots == [.surface] && isShowingScratchpad) {
                         companionSlots = [.web]
@@ -3067,12 +3148,9 @@ public final class WorkspaceState: @unchecked Sendable {
                     } else if let surfIdx = companionSlots.firstIndex(of: .surface), isShowingScratchpad {
                         companionSlots[surfIdx] = .web
                         activeFullscreenSlotIndex = surfIdx
-                    } else if companionSlots.count < 2 {
+                    } else {
                         companionSlots.append(.web)
                         activeFullscreenSlotIndex = companionSlots.count - 1
-                    } else {
-                        companionSlots[0] = .web
-                        activeFullscreenSlotIndex = 0
                     }
                 } else if let webIdx = companionSlots.firstIndex(of: .web) {
                     activeFullscreenSlotIndex = webIdx
@@ -3087,12 +3165,9 @@ public final class WorkspaceState: @unchecked Sendable {
                     if companionSlots.isEmpty {
                         companionSlots = [.surface]
                         activeFullscreenSlotIndex = 0
-                    } else if companionSlots.count < 2 {
+                    } else {
                         companionSlots.append(.surface)
                         activeFullscreenSlotIndex = companionSlots.count - 1
-                    } else {
-                        companionSlots[0] = .surface
-                        activeFullscreenSlotIndex = 0
                     }
                 } else if let surfIdx = companionSlots.firstIndex(of: .surface) {
                     activeFullscreenSlotIndex = surfIdx
@@ -3411,6 +3486,19 @@ public final class WorkspaceState: @unchecked Sendable {
         settingsScrollSpring.step(dt: dt)
         sidebarScrollSpring.step(dt: dt)
         orchestrationScrollSpring.step(dt: dt)
+        flowScrollSpring.step(dt: dt)
+        if let banner = withdrawnBannerItem {
+            if elapsedTime - banner.shownAt >= 2.4 && flowBannerSpring.target > 0.5 {
+                flowBannerSpring.animate(to: 0.0)
+            }
+            flowBannerSpring.step(dt: dt)
+            if flowBannerSpring.target < 0.1 && flowBannerSpring.position < 0.02 && flowBannerSpring.isSettled {
+                withdrawnBannerItem = nil
+                flowBannerSpring.snap(to: 0.0)
+            }
+        } else {
+            flowBannerSpring.step(dt: dt)
+        }
         if orchestrationReplayPlaying, let snap = orchestrationSnapshot, !snap.events.isEmpty {
             if elapsedTime >= orchestrationReplayAdvanceAt {
                 let current = orchestrationReplayStep ?? -1
@@ -3524,6 +3612,7 @@ public final class WorkspaceState: @unchecked Sendable {
         settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollSpring.position))
         sidebarScrollY = max(0, min(sidebarMaxScrollY, sidebarScrollSpring.position))
         orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollSpring.position))
+        flowScrollY = max(0, min(flowMaxScrollY, flowScrollSpring.position))
     }
 
     /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck.
@@ -4071,4 +4160,116 @@ public final class WorkspaceState: @unchecked Sendable {
             needsYouCount: 1
         )
     }()
+
+    // MARK: - Adaptive Flow Surface State Helpers
+
+    public var effectiveFlowSnapshot: FlowSnapshotModel? {
+        flowSnapshot ?? (demoMode ? SuperspaceClient.demoFlowSnapshot : nil)
+    }
+
+    public var flowNeedsYouCount: Int {
+        if let snap = effectiveFlowSnapshot {
+            return max(snap.needsYouCount, snap.decisions.count)
+        }
+        let sessionWaiting = sessions.filter { $0.needsAttention }.count
+        return max(sessionWaiting, pendingRequests.count)
+    }
+
+    public func resolvedSpaceArtifact(id: String) -> SpaceArtifact? {
+        if let found = spaceArtifacts.first(where: { $0.id == id }) {
+            return found
+        }
+        if demoMode {
+            if id == SuperspaceClient.demoDecisionArtifactId {
+                return SuperspaceClient.demoDecisionArtifact
+            }
+            if id == SuperspaceClient.demoComparisonArtifactId {
+                return SuperspaceClient.demoComparisonArtifact
+            }
+        }
+        return nil
+    }
+
+    /// Resolves the active Focus item strictly by stable item ID (`selectedFlowItemId`),
+    /// falling back to `snapshot.focus ?? snapshot.decisions.first`. Never indexes by list position!
+    public func resolvedFocusedFlowItem(in snapshot: FlowSnapshotModel) -> FlowItemModel? {
+        if let selId = selectedFlowItemId {
+            if let match = snapshot.decisions.first(where: { $0.id == selId }) {
+                return match
+            }
+            if flowShowSnoozed, let snoozedMatch = snapshot.snoozed.first(where: { $0.id == selId }) {
+                return snoozedMatch
+            }
+        }
+        if let focus = snapshot.focus, snapshot.decisions.contains(where: { $0.id == focus.id }) {
+            return focus
+        }
+        return snapshot.decisions.first
+    }
+
+    /// Ordered stable IDs currently navigable via `J`/`K` in the active Flow mode.
+    public func navigableFlowIds(in snapshot: FlowSnapshotModel) -> [String] {
+        switch flowDisplayMode {
+        case .focus:
+            if !snapshot.decisions.isEmpty {
+                return snapshot.decisions.map(\.id)
+            }
+            if flowShowSnoozed {
+                return snapshot.snoozed.map(\.id)
+            }
+            return []
+        case .overview:
+            let needsYou = snapshot.streams.filter { $0.state == .needsYou }
+            let working = snapshot.streams.filter { $0.state == .working }
+            let ready = snapshot.streams.filter { $0.state == .ready }
+            let ordered = needsYou + working + ready
+            if !ordered.isEmpty {
+                return ordered.map(\.sessionId)
+            }
+            return snapshot.streams.map(\.sessionId)
+        }
+    }
+
+    /// Applies a refreshed `FlowSnapshotModel` while preserving stable-ID selection across removals,
+    /// and surfacing a calm dissolving `"Resolved by worker"` whisper when the focused item is withdrawn.
+    public func applyFlowSnapshot(_ next: FlowSnapshotModel) {
+        let prevSnap = flowSnapshot
+        let prevFocusedItem: FlowItemModel? = {
+            guard let prev = prevSnap else { return nil }
+            return resolvedFocusedFlowItem(in: prev)
+        }()
+
+        flowSnapshot = next
+
+        let nextDecisionIds = Set(next.decisions.map(\.id))
+        let nextSnoozedIds = Set(next.snoozed.map(\.id))
+        let nextStreamIds = Set(next.streams.map(\.sessionId))
+
+        if flowDisplayMode == .overview {
+            if let sel = selectedFlowItemId, nextStreamIds.contains(sel) {
+                // Keep exact stable stream ID selected across reorders/removals.
+            } else {
+                selectedFlowItemId = navigableFlowIds(in: next).first
+            }
+        } else {
+            if let sel = selectedFlowItemId,
+               nextDecisionIds.contains(sel) || (flowShowSnoozed && nextSnoozedIds.contains(sel)) {
+                // Stable-ID survival: keep cursor pinned to the exact same item even when earlier items disappear.
+            } else {
+                if let prevItem = prevFocusedItem,
+                   !nextDecisionIds.contains(prevItem.id),
+                   !nextSnoozedIds.contains(prevItem.id),
+                   !recentlyActedFlowItemIds.contains(prevItem.id) {
+                    withdrawnBannerItem = (id: prevItem.id, title: prevItem.title, shownAt: elapsedTime)
+                    flowBannerSpring.snap(to: 0.05)
+                    flowBannerSpring.animate(to: 1.0)
+                }
+                selectedFlowItemId = next.focus?.id ?? next.decisions.first?.id
+            }
+        }
+
+        // Prune acted IDs that have settled out of the active decisions list.
+        recentlyActedFlowItemIds = recentlyActedFlowItemIds.filter { nextDecisionIds.contains($0) }
+        markDirty()
+    }
 }

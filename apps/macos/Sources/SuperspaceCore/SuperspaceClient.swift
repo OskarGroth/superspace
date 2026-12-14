@@ -307,7 +307,7 @@ public struct VoiceBriefEvent: Identifiable, Equatable, Sendable {
 ///   saved with `0600` permissions in `~/Library/Application Support/SuperspaceMetal/hosts.json`.
 public final class SuperspaceClient: @unchecked Sendable {
     public let stateDir: String?
-    private weak var state: WorkspaceState?
+    internal weak var state: WorkspaceState?
 
     /// Thread-safe accessor for the configured host URL (updatable at runtime via `switchHostAndPair`).
     public var baseURL: URL {
@@ -353,7 +353,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    private let stateLock = NSLock()
+    internal let stateLock = NSLock()
     private let outboxPersistQueue = DispatchQueue(label: "dev.superspace.outbox-persist", qos: .utility)
     private var _baseURL: URL
     private var _clientDeviceId: String?
@@ -369,6 +369,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var _needsLiveBaselineForSession: String? = nil
     private var sessionSelectionGen: UInt64 = 0
     private var orchestrationFetchGen: UInt64 = 0
+    internal var flowFetchGen: UInt64 = 0
+    internal var flowDebounceTask: Task<Void, Never>?
     private var outboxBySession: [String: [OutboxMessage]] = [:]
     private var confirmedServerEntryIdsBySession: [String: Set<String>] = [:]
 
@@ -425,7 +427,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var optimisticStartingToken: UInt64 = 0
 
     /// Thread-safe active `URLSession`, automatically recreated if previously invalidated by `stop()`.
-    private var session: URLSession {
+    internal var session: URLSession {
         ensureActiveSession()
     }
 
@@ -466,7 +468,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// and rejects empty or dot-segment traversal strings (`.` / `..`).
     private static let pathSegmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/:?#%&"))
 
-    private static func encodePathSegment(_ raw: String) -> String? {
+    internal static func encodePathSegment(_ raw: String) -> String? {
         guard !raw.isEmpty, raw != ".", raw != ".." else { return nil }
         return raw.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed)
     }
@@ -633,20 +635,24 @@ public final class SuperspaceClient: @unchecked Sendable {
         let prevEvents: Task<Void, Never>?
         let prevSession: Task<Void, Never>?
         let prevSpaces: Task<Void, Never>?
+        let prevFlowDebounce: Task<Void, Never>?
         stateLock.lock()
         sessionSelectionGen &+= 1
         prevEvents = eventsTask
         prevSession = sessionStreamTask
         prevSpaces = spacesTask
+        prevFlowDebounce = flowDebounceTask
         eventsTask = nil
         sessionStreamTask = nil
         spacesTask = nil
+        flowDebounceTask = nil
         oldSession = _session
         _sessionInvalidated = true
         stateLock.unlock()
         prevEvents?.cancel()
         prevSession?.cancel()
         prevSpaces?.cancel()
+        prevFlowDebounce?.cancel()
         oldSession.invalidateAndCancel()
     }
 
@@ -2749,7 +2755,7 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     // MARK: - Authenticated Request & Status Helpers
 
-    private func makeAuthenticatedPost(url: URL, body: [String: Any]) -> URLRequest {
+    internal func makeAuthenticatedPost(url: URL, body: [String: Any]) -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -3226,7 +3232,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         await proveSecretOutcome(candidateSecret) == .matched
     }
 
-    private func applyAuthHeaders(to req: inout URLRequest) {
+    internal func applyAuthHeaders(to req: inout URLRequest) {
         if let key = verifiedSecret {
             req.setValue(key, forHTTPHeaderField: "x-superspace-key")
         }
@@ -4063,6 +4069,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         let revision = max(1, (dict["revision"] as? Int) ?? Int((dict["revision"] as? Double) ?? 1))
         let rawPrevRev = (dict["previousRevision"] as? Int) ?? (dict["previousRevision"] as? Double).map { Int($0) }
         let previousRevision: Int? = (rawPrevRev ?? 0) >= 1 ? rawPrevRev : nil
+        let rawReviewState = (dict["reviewState"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reviewState: String? = (rawReviewState?.isEmpty == false) ? rawReviewState : nil
         var surfacePayload: NativeSurfacePayload? = nil
         if kind == "surface", let cData = content.data(using: .utf8) {
             surfacePayload = parseSurfacePayload(cData)
@@ -4078,7 +4086,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             interactive: interactive,
             appearance: appearance,
             revision: revision,
-            previousRevision: previousRevision
+            previousRevision: previousRevision,
+            reviewState: reviewState
         )
     }
 
@@ -4362,6 +4371,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 Task { [weak self] in
                     await self?.performFetchStartOptions()
                     await self?.performFetchPreviews()
+                    _ = await self?.fetchFlowSnapshot()
                 }
 
                 try await consumeSSE(bytes: bytes) { [weak self] eventName, payload in
@@ -4581,6 +4591,12 @@ public final class SuperspaceClient: @unchecked Sendable {
             if let sid = currentActiveSessionId, !sid.hasPrefix("offline-") {
                 fetchOrchestration(sessionId: sid)
             }
+            scheduleDebouncedFlowRefresh()
+        } else if name == "flow" {
+            scheduleDebouncedFlowRefresh()
+        } else if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["type"] as? String) == "flow" {
+            scheduleDebouncedFlowRefresh()
         }
     }
 

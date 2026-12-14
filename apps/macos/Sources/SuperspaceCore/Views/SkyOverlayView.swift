@@ -424,8 +424,8 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // 6. Calm surface toggles (`Changes` / `Terminal` / `App`) on the right — pure typography + micro-light underline
-                let rightSurfaces: [CompanionSlotKind] = [.appWindow, .terminal, .diffs]
+                // 6. Calm surface toggles (`Flow` / `Changes` / `Terminal` / `App`) on the right — pure typography + micro-light underline
+                let rightSurfaces: [CompanionSlotKind] = [.appWindow, .terminal, .diffs, .flow]
                 rx -= 4
                 for kind in rightSurfaces {
                     let isActive = slots.contains(kind)
@@ -436,12 +436,23 @@ public enum SkyOverlayView {
                         }
                         return kind.shortLabel
                     }()
+                    let showFlowDot = (kind == .flow && state.flowNeedsYouCount > 0)
+                    let dotExtraW: Float = showFlowDot ? 10.0 : 0.0
                     let w = Float(atlas.measureWidth(text: label, role: role, sizePt: 12.0))
-                    if rx - 20 - w <= notchMaxX { break }
-                    rx -= (20 + w)
+                    let totalW = w + dotExtraW
+                    if rx - 20 - totalW <= notchMaxX { break }
+                    rx -= (20 + totalW)
+                    var labelX = rx
+                    if showFlowDot {
+                        ctx.addSolidRect(
+                            x: rx, y: rowMidY - 2.5, w: 5.0, h: 5.0,
+                            radius: 2.5, fill: pal.warnAmber, opacity: easeAlpha * 0.94
+                        )
+                        labelX += dotExtraW
+                    }
                     ctx.drawLine(
                         label,
-                        x: rx, y: textY,
+                        x: labelX, y: textY,
                         role: role, sizePt: 12.0,
                         color: isActive ? activeTextCol : quietTextCol,
                         opacity: easeAlpha * (isActive ? 0.96 : 0.52)
@@ -449,13 +460,13 @@ public enum SkyOverlayView {
                     if isActive {
                         let barW: Float = 10
                         ctx.addSolidRect(
-                            x: rx + (w - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
+                            x: labelX + (w - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
                             radius: 0.75, fill: lightBarCol, opacity: easeAlpha
                         )
                     }
                     if canHit {
                         ctx.hitRegions.append(HitRegion(
-                            rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(w + 16), height: CGFloat(hitH)),
+                            rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(totalW + 16), height: CGFloat(hitH)),
                             action: .toggleSlot(kind)
                         ))
                     }

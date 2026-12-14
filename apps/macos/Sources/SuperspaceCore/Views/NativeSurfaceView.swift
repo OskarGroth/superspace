@@ -4,6 +4,355 @@ import simd
 
 /// Stateless open-canvas Declarative Tier-1 Native Surface & Markdown Document view (`Surface` companion slot).
 public enum NativeSurfaceView {
+    /// Clean lowercase/sentence-case code language label (never ALL-CAPS — enforces Anti-Slop Ban #1).
+    public static func formatCodeLanguageLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Plain text" }
+        return trimmed.lowercased()
+    }
+
+    /// Renders an Apple-quiet Interactive Decision Card directly on the open canvas (zero raw Markdown).
+    /// Shared by both `NativeSurfaceView` (`Surface` slot) and `FlowSurfaceView` (`Flow` Focus mode).
+    /// Returns the total height consumed in points.
+    @discardableResult
+    public static func renderDecisionCard(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        artifact: SpaceArtifact,
+        payload: DecisionPayloadModel,
+        x: Float,
+        y: Float,
+        width: Float,
+        alpha: Float,
+        clipPx: SIMD4<Float>,
+        interactive: Bool = true
+    ) -> Float {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        var cy = y
+
+        let isWithdrawn = (artifact.reviewState == "withdrawn") || (payload.withdrawnAt != nil)
+        let isResolved = !isWithdrawn && (artifact.reviewState == "approved" || (payload.selectedOptionId?.isEmpty == false))
+        let chosenOptionId: String? = isResolved
+            ? payload.selectedOptionId
+            : state.selectedDecisionOptions[artifact.id]
+
+        // 1. Status badge for withdrawn or decided state
+        if isWithdrawn {
+            let statusText = "Resolved by worker"
+            let pillPadX: Float = 10
+            let pillW = min(width, Float(atlas.measureWidth(text: statusText, role: .medium, sizePt: 11.2)) + pillPadX * 2)
+            let pillFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.068),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.062),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: x, y: cy, w: pillW, h: 22, radius: 11,
+                fill: pillFill, border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            ctx.drawLine(
+                statusText,
+                x: x + pillPadX, y: cy + 4.2,
+                role: .medium, sizePt: 11.2,
+                color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx
+            )
+            cy += 28
+
+            if let wReason = payload.withdrawnReason?.trimmingCharacters(in: .whitespacesAndNewlines), !wReason.isEmpty {
+                let wLines = atlas.wrapLines(text: wReason, role: .regular, sizePt: 12.0, maxWidthPt: CGFloat(width), maxLines: 3)
+                for ln in wLines {
+                    ctx.drawLine(ln, x: x, y: cy, role: .regular, sizePt: 12.0, color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx)
+                    cy += 17
+                }
+                cy += 6
+            }
+        } else if isResolved {
+            let resolvedLabel: String = {
+                if let pickedId = payload.selectedOptionId,
+                   let match = payload.options.first(where: { $0.id == pickedId }) {
+                    return "Decided · \(match.label)"
+                }
+                if let pickedId = payload.selectedOptionId, !pickedId.isEmpty {
+                    return "Decided · \(pickedId)"
+                }
+                return "Decided"
+            }()
+            let fittedBadge = atlas.truncateSingleLine(text: resolvedLabel, role: .medium, sizePt: 11.5, maxWidthPt: CGFloat(max(40, width - 30)))
+            let badgeTextW = Float(atlas.measureWidth(text: fittedBadge, role: .medium, sizePt: 11.5))
+            let badgeW = min(width, badgeTextW + 28)
+            let badgeFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.075),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.065),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: x, y: cy, w: badgeW, h: 24, radius: 12,
+                fill: badgeFill, border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            ctx.addSolidRect(
+                x: x + 9, y: cy + 8.5, w: 7, h: 7, radius: 3.5,
+                fill: pal.goodGreen, opacity: alpha * 0.94, clipPx: clipPx
+            )
+            ctx.drawLine(
+                fittedBadge,
+                x: x + 21, y: cy + 4.8,
+                role: .medium, sizePt: 11.5,
+                color: pal.textPrimary, opacity: alpha * 0.95, clipPx: clipPx
+            )
+            cy += 32
+        }
+
+        // 2. Question (`15pt .semibold`)
+        let qLines = atlas.wrapLines(
+            text: payload.question,
+            role: .semibold,
+            sizePt: 15.0,
+            maxWidthPt: CGFloat(max(80, width)),
+            maxLines: 4
+        )
+        for ln in qLines {
+            ctx.drawLine(
+                ln, x: x, y: cy,
+                role: .semibold, sizePt: 15.0,
+                color: pal.textPrimary,
+                opacity: alpha * (isWithdrawn ? 0.68 : 0.98),
+                clipPx: clipPx
+            )
+            cy += 21.5
+        }
+        cy += 4
+
+        // 3. Optional quiet reason (`12.4pt` secondary)
+        if let reason = payload.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            let rLines = atlas.wrapLines(
+                text: reason,
+                role: .regular,
+                sizePt: 12.4,
+                maxWidthPt: CGFloat(max(80, width)),
+                maxLines: 5
+            )
+            for ln in rLines {
+                ctx.drawLine(
+                    ln, x: x, y: cy,
+                    role: .regular, sizePt: 12.4,
+                    color: pal.textSecondary,
+                    opacity: alpha * (isWithdrawn ? 0.58 : 0.92),
+                    clipPx: clipPx
+                )
+                cy += 18.0
+            }
+            cy += 8
+        }
+
+        // 4. Optional borderless "Peek comparison" chip when `artifactId` is present
+        if let compId = payload.artifactId?.trimmingCharacters(in: .whitespacesAndNewlines), !compId.isEmpty {
+            let chipRect = UIPrimitives.drawQuietChip(
+                ctx: ctx,
+                label: "Peek comparison",
+                x: x,
+                y: cy,
+                maxW: min(width, 180),
+                selected: false,
+                amberAccent: false,
+                clipPx: clipPx
+            )
+            if interactive && alpha > 0.5 {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: chipRect,
+                    action: .peekComparisonArtifact(compId),
+                    accessibilityLabel: "Peek comparison"
+                ))
+            }
+            cy += 32
+        }
+
+        // 5. Selectable option rows inside `UIPrimitives.drawSettingsGroup` with inset `0.5pt` hairlines
+        let options = payload.options
+        if !options.isEmpty {
+            let rowPadX: Float = 14
+            let textInsetX: Float = 36
+            let textMaxW = max(60, width - textInsetX - rowPadX)
+            let recText = "Recommended"
+            let recW = Float(atlas.measureWidth(text: recText, role: .medium, sizePt: 10.8))
+
+            struct MeasuredOption {
+                let option: DecisionOptionModel
+                let labelLines: [String]
+                let descLines: [String]
+                let rowHeight: Float
+            }
+
+            var measured: [MeasuredOption] = []
+            measured.reserveCapacity(options.count)
+            var totalGroupH: Float = 0
+
+            for opt in options {
+                let lblAvail = opt.recommended ? max(40, textMaxW - recW - 12) : textMaxW
+                let lblLines = atlas.wrapLines(text: opt.label, role: .medium, sizePt: 13.0, maxWidthPt: CGFloat(lblAvail), maxLines: 2)
+                let dLines: [String] = {
+                    guard let desc = opt.description, !desc.isEmpty else { return [] }
+                    return atlas.wrapLines(text: desc, role: .regular, sizePt: 11.6, maxWidthPt: CGFloat(textMaxW), maxLines: 3)
+                }()
+                let h: Float = 12 + Float(max(1, lblLines.count)) * 18.0 + (dLines.isEmpty ? 0 : (3 + Float(dLines.count) * 16.0)) + 12
+                measured.append(MeasuredOption(option: opt, labelLines: lblLines, descLines: dLines, rowHeight: h))
+                totalGroupH += h
+            }
+
+            let rowAlpha = alpha * (isWithdrawn ? 0.50 : 1.0)
+            UIPrimitives.drawSettingsGroup(
+                ctx: ctx,
+                x: x, y: cy, w: width, h: totalGroupH,
+                radius: 12, opacity: rowAlpha, clipPx: clipPx
+            )
+
+            let selectedRowFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.068),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.058),
+                pal.light
+            )
+            let radioRingBorder = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.30),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.28),
+                pal.light
+            )
+            let radioSelectedOuter = mixColor(
+                SIMD4<Float>(0.96, 0.96, 0.97, 0.96),
+                SIMD4<Float>(0.09, 0.09, 0.10, 0.95),
+                pal.light
+            )
+            let radioSelectedInner = mixColor(
+                SIMD4<Float>(0.05, 0.05, 0.06, 0.98),
+                SIMD4<Float>(0.98, 0.98, 0.99, 0.98),
+                pal.light
+            )
+
+            var ry = cy
+            for (idx, item) in measured.enumerated() {
+                if idx > 0 {
+                    UIPrimitives.drawSettingsRowDivider(
+                        ctx: ctx, x: x, y: ry, w: width,
+                        insetX: 14, opacity: rowAlpha, clipPx: clipPx
+                    )
+                }
+
+                let isSelected = (chosenOptionId == item.option.id)
+                if isSelected {
+                    let rowRadius: Float = (measured.count == 1) ? 12 : 8
+                    ctx.addSolidRect(
+                        x: x + 3, y: ry + 3, w: max(4, width - 6), h: max(4, item.rowHeight - 6),
+                        radius: rowRadius, fill: selectedRowFill,
+                        border: .zero, borderWidth: 0,
+                        opacity: rowAlpha, clipPx: clipPx
+                    )
+                }
+
+                // Crisp monochrome selection indicator dot
+                let dotSize: Float = 14
+                let dotX = x + rowPadX
+                let dotY = ry + 14
+                if isSelected {
+                    ctx.addSolidRect(
+                        x: dotX, y: dotY, w: dotSize, h: dotSize,
+                        radius: dotSize * 0.5, fill: radioSelectedOuter,
+                        border: .zero, borderWidth: 0,
+                        opacity: rowAlpha, clipPx: clipPx
+                    )
+                    ctx.addSolidRect(
+                        x: dotX + 4.5, y: dotY + 4.5, w: 5, h: 5,
+                        radius: 2.5, fill: radioSelectedInner,
+                        border: .zero, borderWidth: 0,
+                        opacity: rowAlpha, clipPx: clipPx
+                    )
+                } else {
+                    ctx.addSolidRect(
+                        x: dotX, y: dotY, w: dotSize, h: dotSize,
+                        radius: dotSize * 0.5, fill: .zero,
+                        border: radioRingBorder, borderWidth: 1.0,
+                        opacity: rowAlpha, clipPx: clipPx
+                    )
+                }
+
+                // Option label + quiet muted "Recommended" tag (never ALL-CAPS, never amber!)
+                var ty = ry + 12
+                for (lIdx, ln) in item.labelLines.enumerated() {
+                    ctx.drawLine(
+                        ln, x: x + textInsetX, y: ty,
+                        role: isSelected ? .semibold : .medium, sizePt: 13.0,
+                        color: pal.textPrimary, opacity: rowAlpha * (isSelected ? 0.98 : 0.92), clipPx: clipPx
+                    )
+                    if lIdx == 0 && item.option.recommended {
+                        ctx.drawLine(
+                            recText,
+                            x: x + width - rowPadX - recW,
+                            y: ty + 1.5,
+                            role: .medium, sizePt: 10.8,
+                            color: pal.textMuted,
+                            opacity: rowAlpha * 0.86,
+                            clipPx: clipPx
+                        )
+                    }
+                    ty += 18.0
+                }
+                if !item.descLines.isEmpty {
+                    ty += 3
+                    for dln in item.descLines {
+                        ctx.drawLine(
+                            dln, x: x + textInsetX, y: ty,
+                            role: .regular, sizePt: 11.6,
+                            color: pal.textMuted, opacity: rowAlpha * 0.88, clipPx: clipPx
+                        )
+                        ty += 16.0
+                    }
+                }
+
+                if interactive && !isWithdrawn && !isResolved && alpha > 0.5 {
+                    let rowRect = CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(item.rowHeight))
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: rowRect,
+                        action: .selectDecisionOption(artifactId: artifact.id, optionId: item.option.id),
+                        accessibilityLabel: item.option.label
+                    ))
+                }
+
+                ry += item.rowHeight
+            }
+
+            cy += totalGroupH + 14
+        }
+
+        // 6. Primary monochrome CTA "Confirm choice" (strictly omitted when withdrawn or already resolved)
+        if !isWithdrawn && !isResolved {
+            let ctaLabel = "Confirm choice"
+            let ctaW = min(width, max(124, Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12.0)) + 32))
+            let ctaH: Float = 32
+            let canSubmit = (chosenOptionId?.isEmpty == false)
+            let ctaRect = UIPrimitives.drawPrimaryButton(
+                ctx: ctx,
+                label: ctaLabel,
+                x: x, y: cy, w: ctaW, h: ctaH,
+                enabled: canSubmit,
+                clipPx: clipPx
+            )
+            if interactive && canSubmit, let selectedId = chosenOptionId, alpha > 0.5 {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: ctaRect,
+                    action: .submitDecisionChoice(
+                        artifactId: artifact.id,
+                        optionId: selectedId,
+                        expectedRevision: artifact.revision
+                    ),
+                    accessibilityLabel: ctaLabel
+                ))
+            }
+            cy += ctaH + 10
+        }
+
+        return cy - y
+    }
+
     @discardableResult
     public static func render(
         ctx: RenderContext,
@@ -323,7 +672,7 @@ public enum NativeSurfaceView {
                         }
                         let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.54), SIMD4<Float>(0.07, 0.10, 0.18, 0.055), pal.light)
                         ctx.addSolidRect(x: leftX, y: cy, w: contentW, h: boxH, radius: 10, fill: codeBg, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
-                        ctx.drawLine(language.uppercased(), x: leftX + 12, y: cy + 5.5, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
+                        ctx.drawLine(Self.formatCodeLanguageLabel(language), x: leftX + 12, y: cy + 5.5, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
                         var ly = cy + 22
                         for ln in cappedLines {
                             let trunc = atlas.truncateSingleLine(text: ln, role: .mono, sizePt: 11.2, maxWidthPt: CGFloat(max(40, contentW - 24)))
@@ -362,8 +711,22 @@ public enum NativeSurfaceView {
                     cursorY += blockH
                 }
             }
+        } else if art.kind == "decision", let decisionPayload = DecisionPayloadModel.parse(from: art.content) {
+            let consumed = Self.renderDecisionCard(
+                ctx: ctx,
+                state: state,
+                artifact: art,
+                payload: decisionPayload,
+                x: leftX,
+                y: drawY(cursorY),
+                width: contentW,
+                alpha: alpha,
+                clipPx: artClip,
+                interactive: true
+            )
+            cursorY += consumed + 12
         } else {
-            // Markdown `document` / `decision` artifact
+            // Markdown `document` artifact (or fallback when decision JSON is absent)
             let mdBlocks = MarkdownParser.parse(art.content.isEmpty ? "Empty artifact." : art.content)
             for mb in mdBlocks {
                 switch mb {
@@ -410,7 +773,7 @@ public enum NativeSurfaceView {
                         let y = drawY(cursorY)
                         let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.54), SIMD4<Float>(0.07, 0.10, 0.18, 0.055), pal.light)
                         ctx.addSolidRect(x: leftX, y: y, w: contentW, h: boxH, radius: 10, fill: codeBg, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
-                        ctx.drawLine(lang.uppercased(), x: leftX + 12, y: y + 6, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
+                        ctx.drawLine(Self.formatCodeLanguageLabel(lang), x: leftX + 12, y: y + 6, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
                         var ly = y + 23
                         for ln in lines {
                             let trunc = atlas.truncateSingleLine(text: ln, role: .mono, sizePt: 11.5, maxWidthPt: CGFloat(max(40, contentW - 24)))

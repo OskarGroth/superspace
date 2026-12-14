@@ -5727,4 +5727,527 @@ final class SuperspaceCoreTests: XCTestCase {
         state.voiceLiveVolatileText = "Hello Ari"
         XCTAssertTrue(state.wantsAmbientPillExpanded)
     }
+
+    // MARK: - Milestone 1B: Adaptive Flow Surface, Interactive Decision Cards & Focus Ownership
+
+    func testFlowSnapshotDecodingAndStableIdCursorSurvival() throws {
+        let json = """
+        {
+          "generatedAt": 1760000120000,
+          "focus": {
+            "id": "decision:art-1",
+            "kind": "decision",
+            "sessionId": "sess-1",
+            "sessionTitle": "Sync cache audit",
+            "projectName": "superspace",
+            "backend": "claude",
+            "revision": "4",
+            "title": "Choose cache strategy",
+            "summary": "Compare WAL change-feed vs ETag polling.",
+            "createdAt": 1760000100000,
+            "artifactId": "art-1",
+            "proof": {
+              "kind": "artifact",
+              "label": "Benchmark",
+              "sessionId": "sess-1",
+              "artifactId": "art-comp",
+              "artifactKind": "surface"
+            }
+          },
+          "decisions": [
+            {
+              "id": "decision:art-1",
+              "kind": "decision",
+              "sessionId": "sess-1",
+              "sessionTitle": "Sync cache audit",
+              "projectName": "superspace",
+              "revision": 4,
+              "title": "Choose cache strategy",
+              "summary": "Compare WAL change-feed vs ETag polling.",
+              "createdAt": 1760000100000,
+              "artifactId": "art-1"
+            },
+            {
+              "id": "approval:req-2",
+              "kind": "approval",
+              "sessionId": "sess-2",
+              "sessionTitle": "Deploy migration",
+              "projectName": "api",
+              "revision": "rev-2",
+              "title": "Allow Bash to run migration",
+              "summary": "Pending high-risk shell approval.",
+              "createdAt": 1760000110000,
+              "defaultToNo": true,
+              "requestId": "req-2"
+            },
+            {
+              "id": "hold:sess-3",
+              "kind": "hold",
+              "sessionId": "sess-3",
+              "sessionTitle": "Shader polish",
+              "projectName": "superspace",
+              "revision": "1",
+              "title": "Review shader diff",
+              "summary": "Two files ready for review.",
+              "createdAt": 1760000115000,
+              "proof": {
+                "kind": "diffs",
+                "label": "Shader diff",
+                "sessionId": "sess-3"
+              }
+            }
+          ],
+          "snoozed": [],
+          "streams": [
+            {
+              "sessionId": "sess-1",
+              "title": "Sync cache audit",
+              "projectName": "superspace",
+              "backend": "claude",
+              "state": "needs_you",
+              "summary": "Waiting on strategy choice.",
+              "workerCount": 3,
+              "activeWorkers": 1,
+              "needsYouCount": 1,
+              "openDecisionCount": 1,
+              "lastActivity": 1760000120000
+            },
+            {
+              "sessionId": "sess-4",
+              "title": "Background test suite",
+              "projectName": "superspace",
+              "backend": "codex",
+              "state": "working",
+              "summary": "Running Metal parity tests.",
+              "ephemeralStep": "Running swift test",
+              "workerCount": 2,
+              "activeWorkers": 2,
+              "needsYouCount": 0,
+              "openDecisionCount": 0,
+              "lastActivity": 1760000118000
+            }
+          ],
+          "outcomes": [],
+          "workingCount": 2,
+          "needsYouCount": 2,
+          "openDecisionCount": 1
+        }
+        """
+        let data = try XCTUnwrap(json.data(using: .utf8))
+        let snap1 = try XCTUnwrap(SuperspaceClient.parseFlowSnapshot(data))
+        XCTAssertEqual(snap1.decisions.count, 3)
+        XCTAssertEqual(snap1.decisions[0].revision, "4")
+        XCTAssertEqual(snap1.decisions[1].defaultToNo, true)
+        XCTAssertEqual(snap1.decisions[1].requestId, "req-2")
+        XCTAssertEqual(snap1.streams.count, 2)
+        XCTAssertEqual(snap1.streams[1].ephemeralStep, "Running swift test")
+        XCTAssertEqual(snap1.workingCount, 2)
+
+        // Stable-ID cursor survival: select item B ("approval:req-2"), then remove earlier item A ("decision:art-1")
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.applyFlowSnapshot(snap1)
+        state.selectedFlowItemId = "approval:req-2"
+
+        let snap2 = FlowSnapshotModel(
+            generatedAt: snap1.generatedAt + 1000,
+            focus: snap1.decisions[1],
+            decisions: [snap1.decisions[1], snap1.decisions[2]],
+            snoozed: [],
+            streams: snap1.streams,
+            outcomes: [],
+            workingCount: 2,
+            needsYouCount: 2,
+            openDecisionCount: 0
+        )
+        state.applyFlowSnapshot(snap2)
+        XCTAssertEqual(state.selectedFlowItemId, "approval:req-2", "Cursor must survive by stable ID when an earlier item disappears")
+        XCTAssertNil(state.withdrawnBannerItem, "Non-focused removal must not flash withdrawn banner")
+
+        // Now withdraw currently focused item B ("approval:req-2") by worker: banner appears and selection advances to C
+        let snap3 = FlowSnapshotModel(
+            generatedAt: snap1.generatedAt + 2000,
+            focus: snap1.decisions[2],
+            decisions: [snap1.decisions[2]],
+            snoozed: [],
+            streams: snap1.streams,
+            outcomes: [],
+            workingCount: 2,
+            needsYouCount: 1,
+            openDecisionCount: 0
+        )
+        state.applyFlowSnapshot(snap3)
+        XCTAssertEqual(state.withdrawnBannerItem?.id, "approval:req-2")
+        XCTAssertEqual(state.selectedFlowItemId, "hold:sess-3")
+        XCTAssertFalse(state.canSuspendTo0Hz, "Active withdrawn banner must keep animation alive until settled")
+
+        // Advance time beyond banner hold + spring settle; banner clears cleanly
+        for _ in 0..<240 {
+            state.stepSprings(dt: 1.0 / 60.0)
+        }
+        XCTAssertNil(state.withdrawnBannerItem, "Withdrawn banner must fade out on Spring1D.apple and clear")
+    }
+
+    func testNativeDecisionCardRenderingWithdrawnDecidedAndBan1NoAllCaps() throws {
+        // Anti-Slop Ban #1: code language labels must NEVER be uppercased
+        XCTAssertEqual(NativeSurfaceView.formatCodeLanguageLabel("swift"), "swift")
+        XCTAssertEqual(NativeSurfaceView.formatCodeLanguageLabel("TypeScript"), "typescript")
+        XCTAssertEqual(NativeSurfaceView.formatCodeLanguageLabel("  JSON  "), "json")
+        XCTAssertEqual(NativeSurfaceView.formatCodeLanguageLabel(""), "Plain text")
+
+        let openJSON = """
+        {
+          "question": "Which persistence backend should we ship?",
+          "reason": "Benchmarks finished across 1,000 sessions.",
+          "artifactId": "comp-1",
+          "options": [
+            { "id": "opt-a", "label": "SQLite WAL", "description": "Zero polling wakeups.", "recommended": true },
+            { "id": "opt-b", "label": "JSON flatfile", "description": "Simpler diffing." }
+          ]
+        }
+        """
+        let parsedOpen = try XCTUnwrap(DecisionPayloadModel.parse(from: openJSON))
+        XCTAssertEqual(parsedOpen.options.count, 2)
+        XCTAssertTrue(parsedOpen.options[0].recommended)
+        XCTAssertEqual(parsedOpen.artifactId, "comp-1")
+
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let openArt = SpaceArtifact(
+            id: "dec-1",
+            kind: "decision",
+            title: "Persistence choice",
+            content: openJSON,
+            sessionId: "sess-1",
+            updatedAt: 100,
+            surfacePayload: nil,
+            revision: 5,
+            reviewState: "review"
+        )
+        state.spaceArtifacts = [openArt]
+        state.selectedArtifactId = openArt.id
+        state.companionSlots = [.surface]
+
+        // 1. Open state before choosing an option: option rows + Peek comparison hit regions exist, Submit disabled (no submit hit)
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = NativeSurfaceView.render(
+            ctx: ctx, state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 560, height: 700),
+            isFullscreenSlot: false, expClamped: 0, alpha: 1.0
+        )
+        let optionHits = ctx.hitRegions.filter {
+            if case .selectDecisionOption(let aid, _) = $0.action { return aid == "dec-1" }
+            return false
+        }
+        let peekHits = ctx.hitRegions.filter {
+            if case .peekComparisonArtifact(let cid) = $0.action { return cid == "comp-1" }
+            return false
+        }
+        let submitHitsBefore = ctx.hitRegions.filter {
+            if case .submitDecisionChoice = $0.action { return true }
+            return false
+        }
+        XCTAssertEqual(optionHits.count, 2)
+        XCTAssertEqual(peekHits.count, 1)
+        XCTAssertEqual(submitHitsBefore.count, 0, "Confirm choice must stay disabled until an option is selected")
+
+        // 2. After selecting an option: Confirm choice emits submitDecisionChoice with expectedRevision == 5
+        state.selectedDecisionOptions["dec-1"] = "opt-a"
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 1.0) // Light Opal parity!
+        _ = NativeSurfaceView.render(
+            ctx: ctx, state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 560, height: 700),
+            isFullscreenSlot: false, expClamped: 0, alpha: 1.0
+        )
+        let submitHitsAfter = ctx.hitRegions.compactMap { region -> (String, String, Int)? in
+            if case .submitDecisionChoice(let aid, let oid, let rev) = region.action {
+                return (aid, oid, rev)
+            }
+            return nil
+        }
+        XCTAssertEqual(submitHitsAfter.count, 1)
+        XCTAssertEqual(submitHitsAfter.first?.0, "dec-1")
+        XCTAssertEqual(submitHitsAfter.first?.1, "opt-a")
+        XCTAssertEqual(submitHitsAfter.first?.2, 5)
+
+        // 3. Withdrawn decision: options disabled (0 selectDecisionOption) and 0 submitDecisionChoice
+        let withdrawnJSON = """
+        {
+          "question": "Which persistence backend should we ship?",
+          "options": [
+            { "id": "opt-a", "label": "SQLite WAL" },
+            { "id": "opt-b", "label": "JSON flatfile" }
+          ],
+          "withdrawnAt": 1760000190000,
+          "withdrawnReason": "Worker resolved conflict automatically."
+        }
+        """
+        let withdrawnArt = SpaceArtifact(
+            id: "dec-w",
+            kind: "decision",
+            title: "Withdrawn decision",
+            content: withdrawnJSON,
+            sessionId: "sess-1",
+            updatedAt: 200,
+            surfacePayload: nil,
+            revision: 6,
+            reviewState: "withdrawn"
+        )
+        state.spaceArtifacts = [withdrawnArt]
+        state.selectedArtifactId = withdrawnArt.id
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = NativeSurfaceView.render(
+            ctx: ctx, state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 560, height: 700),
+            isFullscreenSlot: false, expClamped: 0, alpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains {
+            if case .selectDecisionOption = $0.action { return true }
+            if case .submitDecisionChoice = $0.action { return true }
+            return false
+        }, "Withdrawn decision card must disable options and omit Confirm choice")
+
+        // 4. Resolved/decided decision: shows confirmation badge, zero option/submit hits
+        let decidedJSON = """
+        {
+          "question": "Which persistence backend should we ship?",
+          "options": [
+            { "id": "opt-a", "label": "SQLite WAL" },
+            { "id": "opt-b", "label": "JSON flatfile" }
+          ],
+          "selectedOptionId": "opt-a",
+          "resolvedAt": 1760000195000
+        }
+        """
+        let decidedArt = SpaceArtifact(
+            id: "dec-r",
+            kind: "decision",
+            title: "Resolved decision",
+            content: decidedJSON,
+            sessionId: "sess-1",
+            updatedAt: 210,
+            surfacePayload: nil,
+            revision: 7,
+            reviewState: "approved"
+        )
+        state.spaceArtifacts = [decidedArt]
+        state.selectedArtifactId = decidedArt.id
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 1.0)
+        _ = NativeSurfaceView.render(
+            ctx: ctx, state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 560, height: 700),
+            isFullscreenSlot: false, expClamped: 0, alpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains {
+            if case .selectDecisionOption = $0.action { return true }
+            if case .submitDecisionChoice = $0.action { return true }
+            return false
+        }, "Approved decision card must be read-only with zero submit button")
+    }
+
+    func testFocusOwnershipNonClobberingPendingPeekOffer() throws {
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+
+        // Occupy both companion slots with Flow + Diffs
+        state.companionSlots = [.flow, .diffs]
+        let existingArt = SpaceArtifact(
+            id: "art-existing",
+            kind: "document",
+            title: "Existing Notes",
+            content: "Hello",
+            sessionId: nil,
+            updatedAt: 100,
+            surfacePayload: nil
+        )
+        let incomingArt = SpaceArtifact(
+            id: "art-new",
+            kind: "surface",
+            title: "Performance Report",
+            content: "{}",
+            sessionId: nil,
+            updatedAt: 200,
+            surfacePayload: NativeSurfacePayload(subtitle: "Fresh", blocks: [])
+        )
+        state.spaceArtifacts = [existingArt]
+        state.selectedArtifactId = existingArt.id
+
+        // Background agent attempts to auto-present `art-new` while 2 slots are occupied
+        state.applySpaceSnapshot([existingArt, incomingArt], autoPresentArtifactId: "art-new", sourceSessionId: nil)
+
+        XCTAssertEqual(state.companionSlots, [.flow, .diffs], "Must NEVER overwrite companionSlots[0] when 2 slots are occupied")
+        XCTAssertEqual(state.selectedArtifactId, "art-existing", "Must preserve active selected artifact until user peeks")
+        XCTAssertEqual(state.pendingPeekOffer?.artifactId, "art-new")
+        XCTAssertEqual(state.pendingPeekOffer?.title, "Performance Report")
+        XCTAssertEqual(state.pendingPeekOffer?.kind, "surface")
+
+        // Verify SceneBuilder renders the Liquid Glass Peek Offer pill with Accept + Dismiss hit regions
+        if let device = MTLCreateSystemDefaultDevice() {
+            let atlas = CoreTextAtlas(device: device)
+            let sel = NativeTextSelectionController()
+            let ctx = RenderContext(atlas: atlas, selection: sel)
+            let scene = SceneBuilder.build(
+                ctx: ctx,
+                state: state,
+                chatVirtualizer: ChatVirtualizer(),
+                commandPalette: CommandPaletteController(),
+                webProvider: StubWebProvider(),
+                terminalProvider: StubTerminalProvider(),
+                imageCache: ChatImageTextureCache(device: device),
+                isRemoteTerminalConnected: false,
+                remoteTerminalStatusLabel: nil,
+                windowW: 1440,
+                windowH: 900,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                onRequestSessionImage: nil
+            )
+            XCTAssertTrue(scene.hitRegions.contains { if case .acceptPendingPeekOffer = $0.action { return true }; return false })
+            XCTAssertTrue(scene.hitRegions.contains { if case .dismissPendingPeekOffer = $0.action { return true }; return false })
+        }
+
+        // Accepting the offer while Flow is open peeks it beside Flow without clobbering Flow!
+        controller.handle(action: .acceptPendingPeekOffer)
+        XCTAssertNil(state.pendingPeekOffer)
+        XCTAssertEqual(state.companionSlots, [.flow, .surface])
+        XCTAssertEqual(state.selectedArtifactId, "art-new")
+    }
+
+    func testFlowSurfaceMetalSceneDarkAndLightParityAndKeyboardVelocity() throws {
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: true)
+        let controller = WorkspaceController(state: state)
+
+        // Toggle Flow open (⌘1 path)
+        controller.handle(action: .toggleSlot(.flow))
+        XCTAssertTrue(state.companionSlots.contains(.flow))
+        for _ in 0..<60 { state.stepSprings(dt: 1.0 / 60.0) }
+        state.menuBarRevealSpring.snap(to: 1.0)
+
+        // Keyboard velocity: J/K navigates by stable ID, Space peeks proof beside Flow, Esc closes proof first then Flow
+        XCTAssertEqual(state.selectedFlowItemId, SuperspaceClient.demoFlowSnapshot.decisions[0].id)
+        XCTAssertTrue(controller.handleFlowKeyCommand(.nextItem))
+        XCTAssertEqual(state.selectedFlowItemId, SuperspaceClient.demoFlowSnapshot.decisions[1].id)
+        XCTAssertTrue(controller.handleFlowKeyCommand(.prevItem))
+        XCTAssertEqual(state.selectedFlowItemId, SuperspaceClient.demoFlowSnapshot.decisions[0].id)
+
+        XCTAssertTrue(controller.handleFlowKeyCommand(.peekProof))
+        XCTAssertEqual(state.companionSlots, [.flow, .surface], "Space peek must open proof beside Flow without clobbering Flow")
+        XCTAssertTrue(controller.handleFlowKeyCommand(.escape), "First Esc must close peeked proof while keeping Flow open")
+        XCTAssertEqual(state.companionSlots, [.flow])
+
+        // Keyboard snooze (H) moves first item to snoozed and advances selection
+        XCTAssertTrue(controller.handleFlowKeyCommand(.snooze))
+        XCTAssertEqual(state.flowSnapshot?.snoozed.count, 1)
+        XCTAssertEqual(state.selectedFlowItemId, "hold:demo-flow-ios")
+
+        // Composer focused blocks Flow single-key navigation so typing never gets hijacked
+        controller.setFocus(.composer)
+        XCTAssertFalse(controller.handleFlowKeyCommand(.nextItem))
+        controller.setFocus(.none)
+
+        // Full Metal scene build in BOTH Dark Obsidian (light = 0) and Light Opal (light = 1)
+        // across Focus Mode, Overview Mode, and Decision Zero!
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+
+        for lightVal in [0.0, 1.0] {
+            state.themeSpring.snap(to: lightVal)
+
+            // Focus mode (with interactive Decision Card)
+            state.flowSnapshot = SuperspaceClient.demoFlowSnapshot
+            state.flowDisplayMode = .focus
+            state.selectedFlowItemId = SuperspaceClient.demoFlowSnapshot.decisions[0].id
+            ctx.clearFrameLists()
+            let focusScene = SceneBuilder.build(
+                ctx: ctx,
+                state: state,
+                chatVirtualizer: ChatVirtualizer(),
+                commandPalette: CommandPaletteController(),
+                webProvider: StubWebProvider(),
+                terminalProvider: StubTerminalProvider(),
+                imageCache: ChatImageTextureCache(device: device),
+                isRemoteTerminalConnected: false,
+                remoteTerminalStatusLabel: nil,
+                windowW: 1440,
+                windowH: 900,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                onRequestSessionImage: nil
+            )
+            XCTAssertNotNil(focusScene.flowSlotRectPt)
+            XCTAssertGreaterThan(ctx.layerUI[RenderLayer.nativeArtifact.rawValue].count, 0)
+            XCTAssertGreaterThan(ctx.layerText[RenderLayer.nativeArtifact.rawValue].count, 0)
+            XCTAssertTrue(focusScene.hitRegions.contains { if case .toggleSlot(.flow) = $0.action { return true }; return false })
+            XCTAssertTrue(focusScene.hitRegions.contains { if case .setFlowDisplayMode(.overview) = $0.action { return true }; return false })
+            XCTAssertTrue(focusScene.hitRegions.contains { if case .closeFlowSlot = $0.action { return true }; return false })
+
+            // Overview mode (monochrome lanes)
+            state.flowDisplayMode = .overview
+            ctx.clearFrameLists()
+            let overviewScene = SceneBuilder.build(
+                ctx: ctx,
+                state: state,
+                chatVirtualizer: ChatVirtualizer(),
+                commandPalette: CommandPaletteController(),
+                webProvider: StubWebProvider(),
+                terminalProvider: StubTerminalProvider(),
+                imageCache: ChatImageTextureCache(device: device),
+                isRemoteTerminalConnected: false,
+                remoteTerminalStatusLabel: nil,
+                windowW: 1440,
+                windowH: 900,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                onRequestSessionImage: nil
+            )
+            XCTAssertNotNil(overviewScene.flowSlotRectPt)
+            XCTAssertTrue(overviewScene.hitRegions.contains { if case .peekFlowProof = $0.action { return true }; return false })
+
+            // Decision Zero (0 unsnoozed items, 3 agents working quietly, 1 snoozed)
+            state.flowDisplayMode = .focus
+            state.flowSnapshot = FlowSnapshotModel(
+                generatedAt: 1_760_000_200_000,
+                focus: nil,
+                decisions: [],
+                snoozed: [SuperspaceClient.demoFlowSnapshot.decisions[0]],
+                streams: SuperspaceClient.demoFlowSnapshot.streams,
+                outcomes: [],
+                workingCount: 3,
+                needsYouCount: 0,
+                openDecisionCount: 0
+            )
+            state.selectedFlowItemId = nil
+            ctx.clearFrameLists()
+            let zeroScene = SceneBuilder.build(
+                ctx: ctx,
+                state: state,
+                chatVirtualizer: ChatVirtualizer(),
+                commandPalette: CommandPaletteController(),
+                webProvider: StubWebProvider(),
+                terminalProvider: StubTerminalProvider(),
+                imageCache: ChatImageTextureCache(device: device),
+                isRemoteTerminalConnected: false,
+                remoteTerminalStatusLabel: nil,
+                windowW: 1440,
+                windowH: 900,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                onRequestSessionImage: nil
+            )
+            XCTAssertNotNil(zeroScene.flowSlotRectPt)
+            XCTAssertTrue(zeroScene.hitRegions.contains { if case .toggleFlowShowSnoozed = $0.action { return true }; return false })
+        }
+
+        // Second Esc closes Flow slot cleanly
+        XCTAssertTrue(controller.handleFlowKeyCommand(.escape))
+        XCTAssertFalse(state.companionSlots.contains(.flow))
+    }
 }

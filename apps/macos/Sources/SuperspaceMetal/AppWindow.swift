@@ -3848,6 +3848,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 )
                 return
 
+            case .flow:
+                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                applyScrollDelta(delta, precise: isPrecise, spring: &state.flowScrollSpring, currentValue: &state.flowScrollY, maxScroll: state.flowMaxScrollY)
+                state.flowScrollActivityTime = state.elapsedTime
+                return
+
             case .diffs:
                 let delta = -Double(event.scrollingDeltaY) * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.diffScrollSpring, currentValue: &state.diffScrollY, maxScroll: state.diffMaxScrollY)
@@ -3990,6 +3996,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if state.companionSlots.contains(.terminal) {
                 controller.setFocus(.terminal)
             }
+            return true
+        case "1":
+            controller.handle(action: .toggleSlot(.flow))
             return true
         case "d":
             controller.handle(action: .toggleSlot(.diffs))
@@ -5007,6 +5016,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         } else if renderer.selection.hasSelection {
             renderer.selection.clearSelection()
             state.markDirty()
+        } else if controller.handleFlowKeyCommand(.escape) {
+            return
         } else if state.presentationMode == .osPlane && state.isSummonedTarget {
             controller.handle(action: .toggleSpaceSummon)
         }
@@ -5415,6 +5426,28 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 modifiers: UInt(event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue)
             )
             return
+        }
+
+        // 3C. Adaptive Flow Surface keyboard velocity (`J`/`↓`, `K`/`↑`, `Space`, `H`, `Return`, `Esc`)
+        // Active ONLY when `.flow` is open and neither composer nor command palette nor modal text field is focused.
+        if state.companionSlots.contains(.flow)
+            && state.focusTarget == .none
+            && !flags.contains(.command)
+            && !flags.contains(.control)
+            && !flags.contains(.option) {
+            let lowerChar = chars.lowercased()
+            let flowCmd: FlowKeyCommand? = {
+                if event.keyCode == 53 { return .escape }
+                if event.keyCode == 125 || lowerChar == "j" { return .nextItem }
+                if event.keyCode == 126 || lowerChar == "k" { return .prevItem }
+                if event.keyCode == 49 { return .peekProof }
+                if lowerChar == "h" { return .snooze }
+                if event.keyCode == 36 || event.keyCode == 76 { return .openThread }
+                return nil
+            }()
+            if let cmd = flowCmd, controller.handleFlowKeyCommand(cmd) {
+                return
+            }
         }
 
         // 4. Pure-Metal Composer active or printable typing auto-focuses composer via `NSTextInputClient`

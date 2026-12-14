@@ -1,0 +1,677 @@
+import Foundation
+
+// MARK: - Structured Decision Card Payload (Matches shared/types.ts DecisionPayload)
+
+public struct DecisionOptionModel: Identifiable, Equatable, Sendable, Codable {
+    public let id: String
+    public let label: String
+    public let description: String?
+    public let recommended: Bool
+
+    public init(
+        id: String,
+        label: String,
+        description: String? = nil,
+        recommended: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.recommended = recommended
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, description, recommended
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.label = try c.decode(String.self, forKey: .label)
+        let rawDesc = try c.decodeIfPresent(String.self, forKey: .description)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.description = (rawDesc?.isEmpty == false) ? rawDesc : nil
+        self.recommended = try c.decodeIfPresent(Bool.self, forKey: .recommended) ?? false
+    }
+}
+
+public struct DecisionPayloadModel: Equatable, Sendable, Codable {
+    public let question: String
+    public let reason: String?
+    public let options: [DecisionOptionModel]
+    public let artifactId: String?
+    public let sessionIds: [String]?
+    public let selectedOptionId: String?
+    public let customNote: String?
+    public let resolvedAt: Double?
+    public let resolvedBy: String?
+    public let withdrawnAt: Double?
+    public let withdrawnReason: String?
+    public let withdrawnBy: String?
+
+    public init(
+        question: String,
+        reason: String? = nil,
+        options: [DecisionOptionModel],
+        artifactId: String? = nil,
+        sessionIds: [String]? = nil,
+        selectedOptionId: String? = nil,
+        customNote: String? = nil,
+        resolvedAt: Double? = nil,
+        resolvedBy: String? = nil,
+        withdrawnAt: Double? = nil,
+        withdrawnReason: String? = nil,
+        withdrawnBy: String? = nil
+    ) {
+        self.question = question
+        self.reason = reason
+        self.options = options
+        self.artifactId = artifactId
+        self.sessionIds = sessionIds
+        self.selectedOptionId = selectedOptionId
+        self.customNote = customNote
+        self.resolvedAt = resolvedAt
+        self.resolvedBy = resolvedBy
+        self.withdrawnAt = withdrawnAt
+        self.withdrawnReason = withdrawnReason
+        self.withdrawnBy = withdrawnBy
+    }
+
+    public static func parse(from content: String) -> DecisionPayloadModel? {
+        guard let data = content.data(using: .utf8), !data.isEmpty else { return nil }
+        guard let decoded = try? JSONDecoder().decode(DecisionPayloadModel.self, from: data) else {
+            return nil
+        }
+        let q = decoded.question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !decoded.options.isEmpty else { return nil }
+        return decoded
+    }
+}
+
+// MARK: - Adaptive Surface Flow Models (Matches shared/types.ts FlowSnapshot)
+
+public enum FlowItemKind: String, Equatable, Sendable, Codable {
+    case approval
+    case plan
+    case question
+    case decision
+    case hold
+    case outcome
+}
+
+public enum FlowProofKind: String, Equatable, Sendable, Codable {
+    case diffs
+    case artifact
+    case swiftui
+    case simulator
+    case preview
+    case constellation
+}
+
+public struct FlowProofRefModel: Equatable, Sendable, Codable {
+    public let kind: FlowProofKind
+    public let label: String
+    public let sessionId: String
+    public let artifactId: String?
+    public let artifactKind: String?
+    public let port: Int?
+
+    public init(
+        kind: FlowProofKind,
+        label: String,
+        sessionId: String,
+        artifactId: String? = nil,
+        artifactKind: String? = nil,
+        port: Int? = nil
+    ) {
+        self.kind = kind
+        self.label = label
+        self.sessionId = sessionId
+        self.artifactId = artifactId
+        self.artifactKind = artifactKind
+        self.port = port
+    }
+}
+
+public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
+    public let id: String
+    public let kind: FlowItemKind
+    public let sessionId: String
+    public let sessionTitle: String
+    public let projectName: String
+    public let backend: String?
+    public let revision: String
+    public let title: String
+    public let summary: String
+    public let createdAt: Double
+    public let defaultToNo: Bool?
+    public let requestId: String?
+    public let artifactId: String?
+    public let proof: FlowProofRefModel?
+    public let snoozedUntil: Double?
+
+    public init(
+        id: String,
+        kind: FlowItemKind,
+        sessionId: String,
+        sessionTitle: String,
+        projectName: String,
+        backend: String? = nil,
+        revision: String,
+        title: String,
+        summary: String,
+        createdAt: Double,
+        defaultToNo: Bool? = nil,
+        requestId: String? = nil,
+        artifactId: String? = nil,
+        proof: FlowProofRefModel? = nil,
+        snoozedUntil: Double? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.sessionId = sessionId
+        self.sessionTitle = sessionTitle
+        self.projectName = projectName
+        self.backend = backend
+        self.revision = revision
+        self.title = title
+        self.summary = summary
+        self.createdAt = createdAt
+        self.defaultToNo = defaultToNo
+        self.requestId = requestId
+        self.artifactId = artifactId
+        self.proof = proof
+        self.snoozedUntil = snoozedUntil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, sessionId, sessionTitle, projectName, backend, revision
+        case title, summary, createdAt, defaultToNo, requestId, artifactId, proof, snoozedUntil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.kind = try c.decode(FlowItemKind.self, forKey: .kind)
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.sessionTitle = try c.decodeIfPresent(String.self, forKey: .sessionTitle) ?? "Session"
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? "workspace"
+        self.backend = try c.decodeIfPresent(String.self, forKey: .backend)
+        if let strRev = try? c.decode(String.self, forKey: .revision) {
+            self.revision = strRev
+        } else if let intRev = try? c.decode(Int.self, forKey: .revision) {
+            self.revision = String(intRev)
+        } else {
+            self.revision = "1"
+        }
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        self.defaultToNo = try c.decodeIfPresent(Bool.self, forKey: .defaultToNo)
+        self.requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
+        self.artifactId = try c.decodeIfPresent(String.self, forKey: .artifactId)
+        self.proof = try c.decodeIfPresent(FlowProofRefModel.self, forKey: .proof)
+        self.snoozedUntil = try c.decodeIfPresent(Double.self, forKey: .snoozedUntil)
+    }
+}
+
+public enum FlowStreamState: String, Equatable, Sendable, Codable {
+    case needsYou = "needs_you"
+    case working
+    case ready
+    case idle
+}
+
+public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
+    public var id: String { sessionId }
+    public let sessionId: String
+    public let title: String
+    public let projectName: String
+    public let backend: String?
+    public let state: FlowStreamState
+    public let summary: String
+    public let ephemeralStep: String?
+    public let workerCount: Int
+    public let activeWorkers: Int
+    public let needsYouCount: Int
+    public let openDecisionCount: Int
+    public let goalObjective: String?
+    public let goalProgress: String?
+    public let proof: FlowProofRefModel?
+    public let lastActivity: Double
+
+    public init(
+        sessionId: String,
+        title: String,
+        projectName: String,
+        backend: String? = nil,
+        state: FlowStreamState,
+        summary: String,
+        ephemeralStep: String? = nil,
+        workerCount: Int = 1,
+        activeWorkers: Int = 0,
+        needsYouCount: Int = 0,
+        openDecisionCount: Int = 0,
+        goalObjective: String? = nil,
+        goalProgress: String? = nil,
+        proof: FlowProofRefModel? = nil,
+        lastActivity: Double = 0
+    ) {
+        self.sessionId = sessionId
+        self.title = title
+        self.projectName = projectName
+        self.backend = backend
+        self.state = state
+        self.summary = summary
+        self.ephemeralStep = ephemeralStep
+        self.workerCount = workerCount
+        self.activeWorkers = activeWorkers
+        self.needsYouCount = needsYouCount
+        self.openDecisionCount = openDecisionCount
+        self.goalObjective = goalObjective
+        self.goalProgress = goalProgress
+        self.proof = proof
+        self.lastActivity = lastActivity
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, title, projectName, backend, state, summary, ephemeralStep
+        case workerCount, activeWorkers, needsYouCount, openDecisionCount
+        case goalObjective, goalProgress, proof, lastActivity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Workstream"
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? "workspace"
+        self.backend = try c.decodeIfPresent(String.self, forKey: .backend)
+        self.state = try c.decodeIfPresent(FlowStreamState.self, forKey: .state) ?? .idle
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.ephemeralStep = try c.decodeIfPresent(String.self, forKey: .ephemeralStep)
+        self.workerCount = try c.decodeIfPresent(Int.self, forKey: .workerCount) ?? 1
+        self.activeWorkers = try c.decodeIfPresent(Int.self, forKey: .activeWorkers) ?? 0
+        self.needsYouCount = try c.decodeIfPresent(Int.self, forKey: .needsYouCount) ?? 0
+        self.openDecisionCount = try c.decodeIfPresent(Int.self, forKey: .openDecisionCount) ?? 0
+        self.goalObjective = try c.decodeIfPresent(String.self, forKey: .goalObjective)
+        self.goalProgress = try c.decodeIfPresent(String.self, forKey: .goalProgress)
+        self.proof = try c.decodeIfPresent(FlowProofRefModel.self, forKey: .proof)
+        self.lastActivity = try c.decodeIfPresent(Double.self, forKey: .lastActivity) ?? 0
+    }
+}
+
+public struct FlowSnapshotModel: Equatable, Sendable, Codable {
+    public let generatedAt: Double
+    public let focus: FlowItemModel?
+    public let decisions: [FlowItemModel]
+    public let snoozed: [FlowItemModel]
+    public let streams: [FlowStreamModel]
+    public let outcomes: [FlowItemModel]
+    public let workingCount: Int
+    public let needsYouCount: Int
+    public let openDecisionCount: Int
+
+    public init(
+        generatedAt: Double,
+        focus: FlowItemModel? = nil,
+        decisions: [FlowItemModel] = [],
+        snoozed: [FlowItemModel] = [],
+        streams: [FlowStreamModel] = [],
+        outcomes: [FlowItemModel] = [],
+        workingCount: Int = 0,
+        needsYouCount: Int = 0,
+        openDecisionCount: Int = 0
+    ) {
+        self.generatedAt = generatedAt
+        self.focus = focus
+        self.decisions = decisions
+        self.snoozed = snoozed
+        self.streams = streams
+        self.outcomes = outcomes
+        self.workingCount = workingCount
+        self.needsYouCount = needsYouCount
+        self.openDecisionCount = openDecisionCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case generatedAt, focus, decisions, snoozed, streams, outcomes
+        case workingCount, needsYouCount, openDecisionCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.generatedAt = try c.decodeIfPresent(Double.self, forKey: .generatedAt) ?? 0
+        self.focus = try c.decodeIfPresent(FlowItemModel.self, forKey: .focus)
+        self.decisions = try c.decodeIfPresent([FlowItemModel].self, forKey: .decisions) ?? []
+        self.snoozed = try c.decodeIfPresent([FlowItemModel].self, forKey: .snoozed) ?? []
+        self.streams = try c.decodeIfPresent([FlowStreamModel].self, forKey: .streams) ?? []
+        self.outcomes = try c.decodeIfPresent([FlowItemModel].self, forKey: .outcomes) ?? []
+        self.workingCount = try c.decodeIfPresent(Int.self, forKey: .workingCount) ?? 0
+        self.needsYouCount = try c.decodeIfPresent(Int.self, forKey: .needsYouCount) ?? 0
+        self.openDecisionCount = try c.decodeIfPresent(Int.self, forKey: .openDecisionCount) ?? 0
+    }
+}
+
+// MARK: - Demo Fixtures & Client Flow API Extension
+
+public extension SuperspaceClient {
+    static let demoDecisionArtifactId = "demo-decision-flow-caching"
+    static let demoComparisonArtifactId = "demo-surface-cache-comparison"
+
+    static var demoDecisionArtifact: SpaceArtifact {
+        let json = """
+        {
+          "question": "Which cache invalidation strategy should the sync worker ship?",
+          "reason": "Two parallel workers benchmarked WAL change-feed vs. versioned ETag polling across 1,400 local sessions.",
+          "artifactId": "\(demoComparisonArtifactId)",
+          "options": [
+            {
+              "id": "wal-stream",
+              "label": "SQLite WAL change-feed",
+              "description": "Sub-2ms invalidation with zero polling wakeups at 0Hz idle.",
+              "recommended": true
+            },
+            {
+              "id": "etag-poll",
+              "label": "Versioned ETag polling",
+              "description": "Simpler cross-process contract; adds a 4s background check."
+            },
+            {
+              "id": "hybrid-fallback",
+              "label": "Hybrid WAL + reconnect ETag",
+              "description": "Instant locally, automatic ETag reconciliation after Tailscale sleep."
+            }
+          ]
+        }
+        """
+        return SpaceArtifact(
+            id: demoDecisionArtifactId,
+            kind: "decision",
+            title: "Sync worker cache invalidation",
+            content: json,
+            sessionId: "demo-flow-sync",
+            updatedAt: 1_760_000_120_000,
+            surfacePayload: nil,
+            interactive: false,
+            appearance: nil,
+            revision: 3,
+            previousRevision: 2,
+            reviewState: "review"
+        )
+    }
+
+    static var demoComparisonArtifact: SpaceArtifact {
+        SpaceArtifact(
+            id: demoComparisonArtifactId,
+            kind: "surface",
+            title: "Cache invalidation benchmark",
+            content: "",
+            sessionId: "demo-flow-sync",
+            updatedAt: 1_760_000_110_000,
+            surfacePayload: NativeSurfacePayload(
+                subtitle: "Measured across 1,400 local sessions on M4 Max",
+                blocks: [
+                    .compare(
+                        title: "Latency and idle cost",
+                        columns: ["WAL feed", "ETag poll", "Hybrid"],
+                        rows: [
+                            NativeSurfaceCompareRow(label: "Invalidation p95", cells: ["1.4 ms", "2,100 ms", "1.6 ms"]),
+                            NativeSurfaceCompareRow(label: "Idle wakeups", cells: ["0 / min", "15 / min", "0 / min"]),
+                            NativeSurfaceCompareRow(label: "Sleep recovery", cells: ["Full rescan", "Delta ETag", "Delta ETag"])
+                        ]
+                    )
+                ]
+            ),
+            revision: 1
+        )
+    }
+
+    static var demoFlowSnapshot: FlowSnapshotModel {
+        let decisionItem = FlowItemModel(
+            id: "decision:\(demoDecisionArtifactId)",
+            kind: .decision,
+            sessionId: "demo-flow-sync",
+            sessionTitle: "Sync worker cache invalidation",
+            projectName: "superspace",
+            backend: "claude",
+            revision: "3",
+            title: "Choose cache invalidation strategy",
+            summary: "Two parallel workers benchmarked WAL change-feed vs. versioned ETag polling across 1,400 local sessions.",
+            createdAt: 1_760_000_120_000,
+            defaultToNo: false,
+            requestId: nil,
+            artifactId: demoDecisionArtifactId,
+            proof: FlowProofRefModel(
+                kind: .artifact,
+                label: "Cache invalidation benchmark",
+                sessionId: "demo-flow-sync",
+                artifactId: demoComparisonArtifactId,
+                artifactKind: "surface"
+            ),
+            snoozedUntil: nil
+        )
+
+        let holdItem = FlowItemModel(
+            id: "hold:demo-flow-ios",
+            kind: .hold,
+            sessionId: "demo-flow-ios",
+            sessionTitle: "Metal shader precision audit",
+            projectName: "superspace",
+            backend: "codex",
+            revision: "1",
+            title: "Review half-float banding fix on Light Opal",
+            summary: "Codex blind auditor confirmed zero regression across 8 shader passes and prepared a 2-file diff.",
+            createdAt: 1_760_000_060_000,
+            defaultToNo: false,
+            requestId: nil,
+            artifactId: nil,
+            proof: FlowProofRefModel(
+                kind: .diffs,
+                label: "Shader diff",
+                sessionId: "demo-flow-ios"
+            ),
+            snoozedUntil: nil
+        )
+
+        let streams: [FlowStreamModel] = [
+            FlowStreamModel(
+                sessionId: "demo-flow-sync",
+                title: "Sync worker cache invalidation",
+                projectName: "superspace",
+                backend: "claude",
+                state: .needsYou,
+                summary: "Waiting on your strategy choice between WAL feed and Hybrid.",
+                ephemeralStep: nil,
+                workerCount: 3,
+                activeWorkers: 1,
+                needsYouCount: 1,
+                openDecisionCount: 1,
+                goalObjective: "Cut idle wakeups to zero",
+                goalProgress: "2/3 steps",
+                proof: FlowProofRefModel(
+                    kind: .artifact,
+                    label: "Benchmark comparison",
+                    sessionId: "demo-flow-sync",
+                    artifactId: demoComparisonArtifactId,
+                    artifactKind: "surface"
+                ),
+                lastActivity: 1_760_000_120_000
+            ),
+            FlowStreamModel(
+                sessionId: "demo-flow-metal",
+                title: "Native Adaptive Flow surface",
+                projectName: "superspace",
+                backend: "antigravity",
+                state: .working,
+                summary: "Verifying Dark Obsidian and Light Opal parity across Focus and Overview lanes.",
+                ephemeralStep: "Running Swift unit tests",
+                workerCount: 2,
+                activeWorkers: 2,
+                needsYouCount: 0,
+                openDecisionCount: 0,
+                goalObjective: "Ship Milestone 1B",
+                goalProgress: "4/5 steps",
+                proof: FlowProofRefModel(
+                    kind: .constellation,
+                    label: "Agent constellation",
+                    sessionId: "demo-flow-metal"
+                ),
+                lastActivity: 1_760_000_115_000
+            ),
+            FlowStreamModel(
+                sessionId: "demo-flow-ios",
+                title: "Metal shader precision audit",
+                projectName: "superspace",
+                backend: "codex",
+                state: .ready,
+                summary: "Ready to review — 2 files changed, all 120Hz frame budgets green.",
+                ephemeralStep: nil,
+                workerCount: 1,
+                activeWorkers: 0,
+                needsYouCount: 0,
+                openDecisionCount: 0,
+                proof: FlowProofRefModel(
+                    kind: .diffs,
+                    label: "Shader diff",
+                    sessionId: "demo-flow-ios"
+                ),
+                lastActivity: 1_760_000_060_000
+            )
+        ]
+
+        return FlowSnapshotModel(
+            generatedAt: 1_760_000_120_000,
+            focus: decisionItem,
+            decisions: [decisionItem, holdItem],
+            snoozed: [],
+            streams: streams,
+            outcomes: [],
+            workingCount: 2,
+            needsYouCount: 1,
+            openDecisionCount: 1
+        )
+    }
+
+    static func parseFlowSnapshot(_ data: Data) -> FlowSnapshotModel? {
+        try? JSONDecoder().decode(FlowSnapshotModel.self, from: data)
+    }
+
+    @discardableResult
+    func fetchFlowSnapshot() async -> FlowSnapshotModel? {
+        guard let url = URL(string: "/api/flow", relativeTo: baseURL) else { return nil }
+        let myGen: UInt64 = stateLock.withLock {
+            flowFetchGen &+= 1
+            return flowFetchGen
+        }
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let snap = Self.parseFlowSnapshot(data) else {
+                return nil
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let s = self.state else { return }
+                let isLatest = self.stateLock.withLock { self.flowFetchGen == myGen }
+                guard isLatest else { return }
+                s.applyFlowSnapshot(snap)
+            }
+            return snap
+        } catch {
+            return nil
+        }
+    }
+
+    @discardableResult
+    func snoozeFlowItem(itemId: String, revision: String, durationMs: Int = 900_000) async -> Bool {
+        guard !itemId.isEmpty,
+              let url = URL(string: "/api/flow/snooze", relativeTo: baseURL) else { return false }
+        let req = makeAuthenticatedPost(
+            url: url,
+            body: [
+                "itemId": itemId,
+                "revision": revision,
+                "durationMs": max(60_000, durationMs)
+            ]
+        )
+        do {
+            let (_, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code >= 200 && code < 300 else { return false }
+            _ = await fetchFlowSnapshot()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    func unsnoozeFlowItem(itemId: String) async -> Bool {
+        guard let encoded = Self.encodePathSegment(itemId),
+              let url = URL(string: "/api/flow/snooze/\(encoded)", relativeTo: baseURL) else { return false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        applyAuthHeaders(to: &req)
+        do {
+            let (_, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code >= 200 && code < 300 else { return false }
+            _ = await fetchFlowSnapshot()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    func submitDecisionChoice(artifactId: String, optionId: String, expectedRevision: Int) async -> Bool {
+        guard let encoded = Self.encodePathSegment(artifactId),
+              !optionId.isEmpty,
+              let url = URL(string: "/api/artifacts/\(encoded)/review", relativeTo: baseURL) else { return false }
+        let req = makeAuthenticatedPost(
+            url: url,
+            body: [
+                "decision": "approved",
+                "selectedOptionId": optionId,
+                "expectedRevision": expectedRevision
+            ]
+        )
+        do {
+            let (_, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code >= 200 && code < 300 {
+                await fetchSpaceSnapshot()
+                _ = await fetchFlowSnapshot()
+                return true
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.composerStatusNote = (code == 409)
+                    ? "Decision updated — refreshing"
+                    : "Could not submit choice (HTTP \(code))"
+                s.composerStatusExpiry = s.elapsedTime + 3.0
+                s.markDirty()
+            }
+            if code == 409 {
+                await fetchSpaceSnapshot()
+                _ = await fetchFlowSnapshot()
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    internal func scheduleDebouncedFlowRefresh() {
+        let prevTask: Task<Void, Never>? = stateLock.withLock {
+            let old = flowDebounceTask
+            flowDebounceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, let self else { return }
+                _ = await self.fetchFlowSnapshot()
+            }
+            return old
+        }
+        prevTask?.cancel()
+    }
+}
