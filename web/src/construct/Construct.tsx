@@ -86,6 +86,7 @@ export function Construct(props: ConstructProps) {
   const [externalSelectSeq, setExternalSelectSeq] = createSignal(0);
   const [summonMode, setSummonMode] = createSignal<SummonMode>('closed');
   const [settingsOpen, setSettingsOpen] = createSignal(false);
+  const [stageSessionId, setStageSessionId] = createSignal<string | undefined>(undefined);
 
   let lastSnapshotSeq = 0;
 
@@ -497,6 +498,13 @@ export function Construct(props: ConstructProps) {
         setChangesToggleSeq((n) => n + 1);
         return;
       }
+      if (mod && e.altKey && (e.code === 'KeyF' || e.key.toLowerCase() === 'f') && !inInput && !settingsOpen()) {
+        if (stageSessionId() ?? intentTargetSession()?.id) {
+          e.preventDefault();
+          setSummonMode((m) => (m === 'code' ? 'closed' : 'code'));
+        }
+        return;
+      }
       if (mod && e.shiftKey && e.key.toLowerCase() === 'f' && summonMode() === 'closed' && !settingsOpen()) {
         e.preventDefault();
         setImmersiveToggleSeq((n) => n + 1);
@@ -601,16 +609,18 @@ export function Construct(props: ConstructProps) {
             onSendIntent={intentTargetSession() ? handleSendArtifactIntent : undefined}
             targetSessionId={intentTargetSession()?.id}
             targetSessionTitle={intentTargetSession() ? plainTitle(intentTargetSession()!.title) : undefined}
+            onPrimarySessionChange={setStageSessionId}
           />
         </main>
       </div>
 
-      {/* Command Palette & New Agent Modal (⌘K / ⌘N) */}
+      {/* Command Palette & New Agent Modal (⌘K / ⌘N / ⌘⌥F) */}
       <SummonBar
         mode={summonMode()}
         artifacts={spaceState().artifacts}
         placements={spaceState().placements}
         sessions={sessions()}
+        activeSessionId={stageSessionId() ?? intentTargetSession()?.id}
         onOpen={setSummonMode}
         onClose={() => setSummonMode('closed')}
         onJumpToPlacement={(id) => focusPlacement(id)}

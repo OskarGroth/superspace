@@ -153,6 +153,7 @@ export interface OrbitalStageProps {
   onSendIntent?: (sourceTitle: string, intent: ArtifactIntent, expectedTargetSessionId?: string) => void;
   targetSessionId?: string;
   targetSessionTitle?: string;
+  onPrimarySessionChange?: (sessionId: string | undefined) => void;
 }
 
 interface QuickFileState {
@@ -172,7 +173,6 @@ function quickFileBasename(relPath: string): string {
 }
 
 export function OrbitalStage(props: OrbitalStageProps) {
-  let rootEl: HTMLDivElement | undefined;
   let quickFileSeq = 0;
   let preserveQuickFileOnNextRev = false;
   const [masterRatio, setMasterRatio] = createSignal(DEFAULT_MASTER_RATIO);
@@ -207,7 +207,14 @@ export function OrbitalStage(props: OrbitalStageProps) {
         }>
       ).detail;
       if (!detail?.sessionId || !detail?.path) return;
+      const activeSid = primarySessionId();
+      if (activeSid && detail.sessionId !== activeSid) {
+        if (!props.sessions.has(detail.sessionId)) return;
+        setEphemeralSessionId(detail.sessionId);
+      }
       ev.preventDefault();
+      closeFlow();
+      closeTriage();
       const seq = ++quickFileSeq;
       const next: QuickFileState = {
         sessionId: detail.sessionId,
@@ -228,10 +235,10 @@ export function OrbitalStage(props: OrbitalStageProps) {
       }
     };
     document.addEventListener('keydown', onDocKeyDown);
-    rootEl?.addEventListener('superspace:open-file-preview', onOpenFilePreview);
+    document.addEventListener('superspace:open-file-preview', onOpenFilePreview);
     return () => {
       document.removeEventListener('keydown', onDocKeyDown);
-      rootEl?.removeEventListener('superspace:open-file-preview', onOpenFilePreview);
+      document.removeEventListener('superspace:open-file-preview', onOpenFilePreview);
     };
   });
 
@@ -443,6 +450,13 @@ export function OrbitalStage(props: OrbitalStageProps) {
     }
     return activeItem()?.artifact.sessionId;
   });
+
+  createEffect(
+    () => primarySessionId(),
+    (sid) => {
+      props.onPrimarySessionChange?.(sid);
+    },
+  );
 
   const activeQuickFile = createMemo<QuickFileState | undefined>(() => {
     const qf = quickFile();
@@ -1088,7 +1102,6 @@ export function OrbitalStage(props: OrbitalStageProps) {
 
   return (
     <div
-      ref={(el) => (rootEl = el)}
       class={[
         'orbital-root',
         'orbital-with-rail',
