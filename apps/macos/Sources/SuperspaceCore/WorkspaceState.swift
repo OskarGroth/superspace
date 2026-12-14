@@ -59,6 +59,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var backdropEnvironment: BackdropEnvironment?
     public var ambientAnchorNormX: Double?
     public var ambientAnchorNormY: Double?
+    public var companionEyeColor: LivingOrbEyeColor
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -74,7 +75,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         backdropStyle: BackdropStyle = .contours,
         backdropEnvironment: BackdropEnvironment? = nil,
         ambientAnchorNormX: Double? = nil,
-        ambientAnchorNormY: Double? = nil
+        ambientAnchorNormY: Double? = nil,
+        companionEyeColor: LivingOrbEyeColor = .glacier
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -90,6 +92,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.backdropEnvironment = backdropEnvironment
         self.ambientAnchorNormX = ambientAnchorNormX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.ambientAnchorNormY = ambientAnchorNormY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
+        self.companionEyeColor = companionEyeColor
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -107,6 +110,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case backdropEnvironment
         case ambientAnchorNormX
         case ambientAnchorNormY
+        case companionEyeColor
     }
 
     public init(from decoder: Decoder) throws {
@@ -129,6 +133,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         let rawAY = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormY)
         self.ambientAnchorNormX = rawAX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.ambientAnchorNormY = rawAY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
+        self.companionEyeColor = try container.decodeIfPresent(LivingOrbEyeColor.self, forKey: .companionEyeColor) ?? .glacier
     }
 
     public static var defaultFileURL: URL {
@@ -1428,10 +1433,29 @@ public final class WorkspaceState: @unchecked Sendable {
                 selectedSwiftUIProjectPreviewId = nil
                 swiftuiPendingPackageBuildPreviewId = nil
                 invalidatePendingAffect()
+                agentPresenceProjection = nil
+                agentPresenceEmote = nil
+                agentPresenceProgress = nil
+                agentPresenceExpiresAt = 0
+                if agentPresenceReactionGen != 0 && skyOrbAnimator.choreographyGeneration == agentPresenceReactionGen {
+                    skyOrbAnimator.clearChoreography()
+                } else {
+                    skyOrbAnimator.clearLocalChoreography()
+                }
+                agentPresenceReactionExpiresAt = 0
+                agentPresenceReactionGen = 0
+                resetPokeCombo(includeAlternation: true)
+                wasNearOrbPointer = false
+                lastQuestionCockUptime = -10
                 lastEvaluatedAssistantEntryId = nil
                 turnBaselineAssistantIds.removeAll(keepingCapacity: true)
                 pendingTurnFinishAffectSessionId = nil
                 pendingTurnFinishAffectDeadline = 0
+                companionMoodValence = 0
+                companionMoodUpdatedUptime = ProcessInfo.processInfo.systemUptime
+                recentMoodArc.removeAll(keepingCapacity: true)
+                lastAffectSource = nil
+                lastAffectLatencyMs = 0
                 onSwiftUISessionChanged?()
             }
         }
@@ -1801,8 +1825,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public var ambientAnchorNormY: Double? = nil
     /// True while the user is actively dragging the collapsed Ambient Floating Orb / Capsule across the screen.
     public var isDraggingAmbientCapsule: Bool = false
-    /// Last rendered Sky Orb center in flipped window points (used for accurate 3D pointer gaze vectors).
+    /// Last rendered Sky Orb center and diameter in flipped window points (used for 3D pointer gaze & directional pokes).
     public var lastSkyOrbCenterPt: CGPoint? = nil
+    public var lastSkyOrbSizePt: Float = 20
     /// True during frames when the centered 116pt Empty-Stage Hero Companion is visible on the open canvas.
     public var heroCompanionVisible: Bool = false
     /// Target flipped-window rect for the Empty-Stage Hero Companion, computed by `ChatView` and flown smoothly by `SkyOverlayView`.
@@ -1812,13 +1837,51 @@ public final class WorkspaceState: @unchecked Sendable {
     public var stageGlanceExpiresAt: Double = 0
     /// Monotonic counter used to vary tactile orb-poke expressions organically without back-to-back repeats.
     private var lastPokeVariant: Int = -1
+    /// Rapid multi-poke escalation state (1-2 varied beats -> 3 giggling joyful -> 4+ playful dizzy/love with cooldown).
+    private var pokeComboCount: Int = 0
+    private var lastPokeUptime: TimeInterval = -10
+    private var pokeEscalationCooldownUntil: TimeInterval = -10
+    private var pokeEscalationToggle: Bool = false
+    /// Tracks edge-triggered hover entry onto the Companion orb for subtle anticipation micro-perk.
+    private var wasNearOrbPointer: Bool = false
+    /// Debounces subtle curious head-cock when typing `?` in the composer.
+    private var lastQuestionCockUptime: TimeInterval = -10
     /// Optional host-validated agent presence override (from `set_presence` MCP tool -> SSE `presence` event).
     public var agentPresenceProjection: LivingOrbProjection? = nil
     public var agentPresenceEmote: LivingOrbEmote? = nil
     public var agentPresenceProgress: Float? = nil
     public var agentPresenceExpiresAt: Double = 0
+    /// Expiration timestamp & originating choreography generation protecting explicit `set_presence(reaction:)`
+    /// playback from premature poke/affect override without ever leaking to unrelated choreography.
+    public var agentPresenceReactionExpiresAt: Double = 0
+    public var agentPresenceReactionGen: UInt64 = 0
+    /// True while either an explicit projection/emote/progress `set_presence` or the originating explicit
+    /// `set_presence(reaction:)` choreography is still active within its TTL.
+    public var hasActiveExplicitAgentPresence: Bool {
+        if agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt {
+            return true
+        }
+        if agentPresenceReactionGen != 0
+            && skyOrbAnimator.hasActiveChoreography
+            && skyOrbAnimator.choreographyGeneration == agentPresenceReactionGen
+            && elapsedTime < agentPresenceReactionExpiresAt {
+            return true
+        }
+        return false
+    }
     /// Unified Living Glass Canvas animator driving smooth SDF morphs, 3D gaze, & reaction beats for the Sky Orb.
     public let skyOrbAnimator = LivingOrbAnimator()
+    /// User-chosen Companion eye color palette (persisted in `AppPreferences`, mirrored to `skyOrbAnimator.eyeColor`).
+    public private(set) var companionEyeColor: LivingOrbEyeColor = .glacier
+
+    public func setCompanionEyeColor(_ color: LivingOrbEyeColor, triggerFeedback: Bool = false) {
+        companionEyeColor = color
+        skyOrbAnimator.eyeColor = color
+        if triggerFeedback && skyOrbAnimator.projB == .eyes && !isCompanionOrbProtected {
+            skyOrbAnimator.triggerAnticipationBlink()
+        }
+        markDirty()
+    }
     /// On-device non-deterministic affect director (`FoundationModels` on macOS 26+ with `< 1 ms` `NLEmbedding` fallback).
     public let affectDirector = LivingOrbAffectDirector()
     /// Monotonic main-thread generation invalidated on session switch, higher-priority transitions, or new turns.
@@ -1830,6 +1893,15 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Deferred turn-completion correlation when `working -> idle` arrives slightly before final transcript append.
     public var pendingTurnFinishAffectSessionId: String? = nil
     public var pendingTurnFinishAffectDeadline: Double = 0
+    /// Analytical decaying conversational mood memory (`[-1, 1]`, positive = warm/delighted, negative = tense/focused).
+    /// Decays purely analytically with monotonic `systemUptime` — continues decaying across 0Hz sleep with zero wake cost.
+    public var companionMoodValence: Float = 0
+    public var companionMoodUpdatedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    /// Rolling last 3 affect emote names giving `FoundationModels` lightweight conversational arc context.
+    public var recentMoodArc: [String] = []
+    /// Most recent on-device Affect Director engine label & latency (for optional Cmd+I telemetry HUD).
+    public var lastAffectSource: String? = nil
+    public var lastAffectLatencyMs: Double = 0
     /// Live pointer hover signal near the top edge to animate the Vision AI Menu Bar Strip.
     public var menuBarPointerHovering: Bool = false
     /// Explicit pin override (used by `--show-menubar` / visual verification harnesses).
@@ -1908,6 +1980,8 @@ public final class WorkspaceState: @unchecked Sendable {
     // Monotonic clock & idle-suspension hooks
     public var elapsedTime: Double = 0
     public var lastActivityWallTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    /// Monotonic uptime of the last genuine user interaction (never reset by passive background refreshes or clock wakes).
+    public var lastUserInputUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     public var isDisplaySuspended: Bool = false
     public var idleSuspensionCount: Int = 0
     /// When false (interactive default), living `Contours`/`Aurora` backdrops drift smoothly even when the pointer stops.
@@ -2066,6 +2140,20 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public func markDirty() {
         lastActivityWallTime = CFAbsoluteTimeGetCurrent()
+        onNeedsDisplay?()
+    }
+
+    /// Records genuine user interaction (mouse, keyboard, scroll, tap) for the 60s sleepy wind-down timer
+    /// without conflating passive background SSE/space polls with user activity.
+    public func noteUserInput(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lastUserInputUptime = uptime
+    }
+
+    /// Wakes the display for a passive timer-driven transition (e.g. menu bar clock tick or sleepy wind-down)
+    /// WITHOUT resetting `lastUserInputUptime` or shortening a newer genuine-activity grace window.
+    public func wakeDisplaySilently() {
+        let passiveStamp = CFAbsoluteTimeGetCurrent() - 0.85
+        lastActivityWallTime = max(lastActivityWallTime, passiveStamp)
         onNeedsDisplay?()
     }
 
@@ -2249,7 +2337,7 @@ public final class WorkspaceState: @unchecked Sendable {
 
     private func resolveWorkingOrbState(promptOverride: String?) -> (projection: LivingOrbProjection, audioLevel: Float) {
         let toolList = liveActiveTools.isEmpty ? activeToolNames : liveActiveTools.map(\.name)
-        let toolSummaries = liveActiveTools.compactMap(\.summary)
+        let toolSummaries = liveActiveTools.isEmpty ? [] : liveActiveTools.map { $0.summary ?? "" }
         let latestPrompt = promptOverride ?? entries.last(where: { $0.kind == "user" })?.text
         let mapped = LivingOrbReflex.workingProjection(
             toolNames: toolList,
@@ -2260,7 +2348,7 @@ public final class WorkspaceState: @unchecked Sendable {
         // Explicitly select `.progressArc` with real fresh checklist progress when working through
         // an in-progress plan and no more specialized visual projection (e.g. orchestrating/exploring/converging) took precedence.
         if let freshProgress = activeFreshChecklistProgress,
-           (mapped == .thinking || mapped == .progressArc) {
+           (mapped == .eyes || mapped == .thinking || mapped == .progressArc) {
             return (.progressArc, freshProgress)
         }
         if mapped == .progressArc {
@@ -2327,6 +2415,24 @@ public final class WorkspaceState: @unchecked Sendable {
         return 0
     }
 
+    /// True while any host-priority or protected companion state (needsYou, voice, explicit presence,
+    /// protected showcase, or speech-synced cue) owns the Companion orb.
+    private var isCompanionOrbProtected: Bool {
+        livePendingCount > 0 || !pendingRequests.isEmpty
+            || voiceRecording || isSpeakingReply
+            || hasActiveExplicitAgentPresence
+            || skyOrbAnimator.isShowcaseRunning || skyOrbAnimator.hasSyncedSpeechCue
+    }
+
+    private func resetPokeCombo(includeAlternation: Bool = false) {
+        pokeComboCount = 0
+        lastPokeUptime = -10
+        if includeAlternation {
+            pokeEscalationCooldownUntil = -10
+            pokeEscalationToggle = false
+        }
+    }
+
     /// Applies a host-validated agent presence cue (`set_presence` MCP -> SSE `presence`).
     /// Never allows spoofing `.needsYou` (semantic amber stays strictly host-owned).
     public func applyAgentPresence(
@@ -2339,11 +2445,16 @@ public final class WorkspaceState: @unchecked Sendable {
         invalidatePendingAffect()
         let clampedDuration = max(0.5, min(15.0, durationSeconds))
         if let reaction {
-            agentPresenceProjection = nil
-            agentPresenceEmote = nil
-            agentPresenceProgress = nil
-            agentPresenceExpiresAt = 0
-            triggerSkyOrbReaction(reaction)
+            // Preserve existing explicit showcase ownership & TTL if replacement is rejected (e.g. during an active showcase).
+            if triggerSkyOrbReaction(reaction) {
+                resetPokeCombo()
+                agentPresenceProjection = nil
+                agentPresenceEmote = nil
+                agentPresenceProgress = nil
+                agentPresenceExpiresAt = 0
+                agentPresenceReactionExpiresAt = elapsedTime + clampedDuration
+                agentPresenceReactionGen = skyOrbAnimator.choreographyGeneration
+            }
             return
         }
         // Security/semantic invariant: agents can never spoof `.needsYou` amber alerts.
@@ -2353,8 +2464,11 @@ public final class WorkspaceState: @unchecked Sendable {
             if skyOrbAnimator.isShowcaseRunning || skyOrbAnimator.hasSyncedSpeechCue {
                 return
             }
-            // Explicit agent presence takes priority over interruptible local poke/affect beats.
+            // Explicit agent presence takes priority over interruptible local poke/affect beats and clears poke combos.
+            resetPokeCombo()
             skyOrbAnimator.clearLocalChoreography()
+            agentPresenceReactionExpiresAt = 0
+            agentPresenceReactionGen = 0
             agentPresenceProjection = safeProj ?? ((emote != nil) ? .eyes : ((progress != nil) ? .progressArc : nil))
             agentPresenceEmote = emote
             agentPresenceProgress = progress.map { max(0.0, min(1.0, $0)) }
@@ -2367,10 +2481,98 @@ public final class WorkspaceState: @unchecked Sendable {
     }
 
     /// Triggers a choreographed multi-beat reaction on the Sky Orb and wakes the compositor cleanly.
-    public func triggerSkyOrbReaction(_ reaction: LivingOrbReaction) {
+    /// Returns `true` when accepted and played; skips protected states (needsYou, voice, showcase) without
+    /// injecting head velocity or expression impulses.
+    @discardableResult
+    public func triggerSkyOrbReaction(_ reaction: LivingOrbReaction) -> Bool {
         invalidatePendingAffect()
+        let canPlayReaction = !skyOrbAnimator.isShowcaseRunning
+            && !skyOrbAnimator.hasSyncedSpeechCue
+            && livePendingCount == 0
+            && pendingRequests.isEmpty
+            && !voiceRecording
+            && !isSpeakingReply
+        guard canPlayReaction else {
+            return false
+        }
+        // Clear any prior explicit reaction protection so an ordinary reaction never inherits it.
+        agentPresenceReactionExpiresAt = 0
+        agentPresenceReactionGen = 0
+        recordMoodSignal(forReaction: reaction)
         skyOrbAnimator.playReaction(reaction)
         markDirty()
+        return true
+    }
+
+    /// Purely analytical monotonic mood decay (`tau = 45s`, snaps cleanly to `0` below `0.08`).
+    /// Uses `ProcessInfo.processInfo.systemUptime` so mood continues decaying accurately while suspended at 0Hz.
+    public func decayedMoodValence(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Float {
+        let age = max(0.0, uptime - companionMoodUpdatedUptime)
+        let decayed = companionMoodValence * Float(exp(-age / 45.0))
+        return abs(decayed) < 0.08 ? 0 : decayed
+    }
+
+    /// Nudges conversational mood valence and appends to the bounded 3-element mood arc.
+    public func recordMoodSignal(forEmote emote: LivingOrbEmote, at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let base = decayedMoodValence(at: uptime)
+        let delta: Float
+        switch emote {
+        case .love, .amazed, .joyful:          delta = 0.55
+        case .happy, .wink, .proud:            delta = 0.35
+        case .skeptical, .confused:            delta = -0.40
+        case .thinking:                        delta = -0.05
+        case .curious, .sleepy, .dizzy, .surprised: delta = 0.0
+        }
+        if abs(delta) > 0.001 {
+            companionMoodValence = max(-1.0, min(1.0, base + delta))
+            companionMoodUpdatedUptime = uptime
+        }
+        let name = LivingOrbAffectDirector.emoteName(emote)
+        if recentMoodArc.last != name {
+            recentMoodArc.append(name)
+            if recentMoodArc.count > 3 {
+                recentMoodArc.removeFirst(recentMoodArc.count - 3)
+            }
+        }
+    }
+
+    private func recordMoodSignal(forReaction reaction: LivingOrbReaction) {
+        switch reaction {
+        case .userThanks:
+            recordMoodSignal(forEmote: .love)
+        case .turnSuccess, .userAmazed:
+            recordMoodSignal(forEmote: .amazed)
+        case .taskWink, .userGreeting:
+            recordMoodSignal(forEmote: .wink)
+        case .turnError, .userSkeptical:
+            recordMoodSignal(forEmote: .skeptical)
+        case .userFocused:
+            recordMoodSignal(forEmote: .thinking)
+        default:
+            break
+        }
+    }
+
+    /// Single source of truth for non-choreographed `.eyes` expression (shared by `stepSprings`, `canSuspendTo0Hz`, and `refreshMenuBarClock`).
+    /// Yields to explicit `agentPresenceEmote`, shows the contemplative `.thinking` face while working/starting,
+    /// winds down gently to `.sleepy` after 60s of genuine user inactivity on Empty-Stage Hero, holds a warm `.happy`
+    /// glow briefly after positive breakthroughs, and otherwise settles on `.curious`.
+    public func desiredIdleEyeEmote(nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> LivingOrbEmote {
+        if agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt {
+            return agentPresenceEmote ?? .curious
+        }
+        if livePhase == "working" || livePhase == "starting" {
+            return .thinking
+        }
+        let isQuietIdle = (livePendingCount == 0 && pendingRequests.isEmpty
+            && !voiceRecording && !isSpeakingReply && !voiceModeActive)
+        if isQuietIdle && heroCompanionVisible && (nowUptime - lastUserInputUptime) >= 60.0 {
+            return .sleepy
+        }
+        if decayedMoodValence(at: nowUptime) >= 0.42 {
+            return .happy
+        }
+        return .curious
     }
 
     /// Briefly directs the Companion's 3D gaze toward a normalized stage direction (e.g. `+0.72` right when an artifact materializes).
@@ -2383,46 +2585,97 @@ public final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    /// Tactile direct-click / poke physics on the Companion orb: injects a springy liquid-glass recoil
-    /// and plays an organically varied, non-repeating micro-beat (without overriding host `needsYou`,
-    /// `listening`, active explicit `set_presence`, or synced voice showcase).
+    /// Converts a pointer-originated window coordinate (flipped AppKit Y) into a normalized
+    /// `[-1, 1]` offset (`+Y` up) relative to the last rendered Sky Orb center and diameter.
+    public func normalizedOrbPokeOffset(forPointerPoint pt: CGPoint) -> CGPoint? {
+        guard let center = lastSkyOrbCenterPt else { return nil }
+        let rad = max(10.0, CGFloat(lastSkyOrbSizePt) * 0.5)
+        let nx = max(-1.0, min(1.0, (pt.x - center.x) / rad))
+        let ny = max(-1.0, min(1.0, -(pt.y - center.y) / rad))
+        return CGPoint(x: nx, y: ny)
+    }
+
+    /// Tactile direct-click / poke physics on the Companion orb: injects a springy liquid-glass recoil,
+    /// escalates playfully on rapid multi-pokes (3 taps -> giggling joyful, 4+ taps -> tickled dizzy/love),
+    /// and never overrides host `needsYou`, `listening`, active explicit `set_presence`, or synced voice showcase.
     @discardableResult
-    public func pokeCompanionOrb() -> LivingOrbEmote {
+    public func pokeCompanionOrb(
+        atNormalizedOffset offset: CGPoint? = nil,
+        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> LivingOrbEmote {
+        noteUserInput(at: uptime)
         orbTapRecoilSpring.velocity = -4.2
         orbTapRecoilSpring.animate(to: 0.0)
 
-        let hasActiveExplicitPresence = (agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt)
-        if livePendingCount > 0 || !pendingRequests.isEmpty || voiceRecording || isSpeakingReply
-            || hasActiveExplicitPresence
-            || skyOrbAnimator.isShowcaseRunning || skyOrbAnimator.hasSyncedSpeechCue {
+        if isCompanionOrbProtected {
+            resetPokeCombo()
             markDirty()
             return skyOrbAnimator.emoteB
         }
 
-        invalidatePendingAffect()
-        let variants: [(LivingOrbProjection, LivingOrbEmote, Float, Float)] = [
-            (.eyes, .wink, -0.14, 0.10),
-            (.eyes, .joyful, 0.0, 0.16),
-            (.raindrop, .curious, 0.0, 0.0),
-            (.eyes, .amazed, 0.0, 0.18),
-            (.eyes, .happy, 0.12, 0.12)
-        ]
-        var nextIdx = Int.random(in: 0..<variants.count)
-        if nextIdx == lastPokeVariant {
-            nextIdx = (nextIdx + 1) % variants.count
+        // Rapid multi-poke combo tracking (1.8s window)
+        if (uptime - lastPokeUptime) <= 1.8 {
+            pokeComboCount += 1
+        } else {
+            pokeComboCount = 1
         }
-        lastPokeVariant = nextIdx
-        let pick = variants[nextIdx]
-        let beat = LivingOrbBeat(
-            projection: pick.0,
-            emote: pick.1,
-            duration: (pick.0 == .raindrop) ? 1.55 : 1.15,
-            lookX: pick.2,
-            lookY: pick.3
-        )
-        skyOrbAnimator.playChoreography([beat])
+        lastPokeUptime = uptime
+
+        // Only inject 3D directional head impulse & anticipation blink when the orb is not in a protected state.
+        // Pointer clicks pass their exact normalized offset (`+Y` up); VoiceOver/keyboard passes `nil` (gentle upward perk).
+        let normOffset: (Float, Float) = offset.map { (Float($0.x), Float($0.y)) } ?? (0, -0.28)
+        let impulseIntensity: Float = (pokeComboCount >= 3) ? 1.22 : 1.0
+        skyOrbAnimator.applyPokeImpulse(normX: normOffset.0, normY: normOffset.1, intensity: impulseIntensity)
+
+        invalidatePendingAffect()
+
+        let beat: LivingOrbBeat
+        if pokeComboCount >= 4 && uptime >= pokeEscalationCooldownUntil {
+            pokeComboCount = 0
+            pokeEscalationCooldownUntil = uptime + 3.5
+            let escalatedEmote: LivingOrbEmote = pokeEscalationToggle ? .love : .dizzy
+            pokeEscalationToggle.toggle()
+            beat = LivingOrbBeat(
+                projection: .eyes,
+                emote: escalatedEmote,
+                duration: 1.45,
+                lookX: 0.0,
+                lookY: escalatedEmote == .love ? 0.14 : 0.04
+            )
+        } else if pokeComboCount == 3 {
+            beat = LivingOrbBeat(
+                projection: .eyes,
+                emote: .joyful,
+                duration: 1.25,
+                lookX: 0.0,
+                lookY: 0.16
+            )
+        } else {
+            let variants: [(LivingOrbProjection, LivingOrbEmote, Float, Float)] = [
+                (.eyes, .wink, -0.14, 0.10),
+                (.eyes, .joyful, 0.0, 0.16),
+                (.raindrop, .curious, 0.0, 0.0),
+                (.eyes, .amazed, 0.0, 0.18),
+                (.eyes, .happy, 0.12, 0.12)
+            ]
+            var nextIdx = Int.random(in: 0..<variants.count)
+            if nextIdx == lastPokeVariant {
+                nextIdx = (nextIdx + 1) % variants.count
+            }
+            lastPokeVariant = nextIdx
+            let pick = variants[nextIdx]
+            beat = LivingOrbBeat(
+                projection: pick.0,
+                emote: pick.1,
+                duration: (pick.0 == .raindrop) ? 1.55 : 1.15,
+                lookX: pick.2,
+                lookY: pick.3
+            )
+        }
+        // Suppress the synchronous expression nod so it never cancels or reverses the directional physical poke recoil.
+        skyOrbAnimator.playChoreography([beat], suppressExpressionImpulse: true)
         markDirty()
-        return pick.1
+        return beat.emote
     }
 
     /// Dispatches an async on-device affect evaluation (`FoundationModels` on macOS 26+ with `< 1 ms` `NLEmbedding` fallback).
@@ -2433,7 +2686,8 @@ public final class WorkspaceState: @unchecked Sendable {
         guard !skyOrbAnimator.isShowcaseRunning, !skyOrbAnimator.hasSyncedSpeechCue else { return }
         let expectedSessionId = activeSessionId
         let capturedGen = affectContextGeneration
-        affectDirector.evaluate(text: text, trigger: trigger) { [weak self] directive in
+        let arcSnapshot = recentMoodArc
+        affectDirector.evaluate(text: text, trigger: trigger, recentMoodArc: arcSnapshot) { [weak self] directive in
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard self.affectContextGeneration == capturedGen,
@@ -2451,9 +2705,12 @@ public final class WorkspaceState: @unchecked Sendable {
         if skyOrbAnimator.isShowcaseRunning || skyOrbAnimator.hasSyncedSpeechCue {
             return
         }
-        if agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt {
+        if hasActiveExplicitAgentPresence {
             return
         }
+        lastAffectSource = directive.source
+        lastAffectLatencyMs = directive.latencyMs
+        recordMoodSignal(forEmote: directive.emote)
         let safeProj = (directive.projection == .needsYou) ? .eyes : directive.projection
         let beat = LivingOrbBeat(
             projection: safeProj,
@@ -2485,18 +2742,80 @@ public final class WorkspaceState: @unchecked Sendable {
         resolveSkyOrbState().audioLevel
     }
 
+    /// Gently sweeps the Companion's 3D gaze across the composer caret as the user types,
+    /// adding a whisper-subtle curious head-cock when a `?` is newly inserted at the caret
+    /// (debounced, zero API calls, never fights active pointer hover or protected states).
+    public func noteComposerTyping(
+        text: String,
+        caretUTF16: Int,
+        previousText: String = "",
+        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard composerFocused else { return }
+        guard !ambientPointerHovering, !wasNearOrbPointer, !isCompanionOrbProtected else {
+            return
+        }
+        if stageGlanceTarget != nil && elapsedTime < stageGlanceExpiresAt {
+            return
+        }
+        if text.isEmpty {
+            skyOrbAnimator.setLookTarget(x: 0, y: 0)
+            markDirty()
+            return
+        }
+        let newU = Array(text.utf16)
+        let oldU = Array(previousText.utf16)
+        let pos = max(0, min(newU.count, caretUTF16))
+        let charRatio = min(1.0, Float(pos) / 72.0)
+        let lookX: Float = heroCompanionVisible ? (-0.26 + 0.52 * charRatio) : (0.24 + 0.24 * charRatio)
+        let lookY: Float = heroCompanionVisible ? -0.24 : 0.04
+        skyOrbAnimator.setLookTarget(x: lookX, y: lookY)
+        // Detect `?` (UTF-16 0x3F) inside the actual changed UTF-16 span right before the caret
+        // (works for mid-draft insertions, equal-length `!`->`?` replacements, AND shorter selection replacements,
+        // while ignoring unrelated edits on drafts that already ended with `?`).
+        var pref = 0
+        while pref < oldU.count && pref < newU.count && oldU[pref] == newU[pref] {
+            pref += 1
+        }
+        var suff = 0
+        while suff < (oldU.count - pref) && suff < (newU.count - pref)
+            && oldU[oldU.count - 1 - suff] == newU[newU.count - 1 - suff] {
+            suff += 1
+        }
+        let changedEnd = newU.count - suff
+        let insertedAtCaret = pos > pref && pos <= changedEnd && newU[pos - 1] == 0x3F
+        if skyOrbAnimator.projB == .eyes && !skyOrbAnimator.hasActiveChoreography
+            && insertedAtCaret && (uptime - lastQuestionCockUptime) >= 1.2 {
+            lastQuestionCockUptime = uptime
+            skyOrbAnimator.applyCuriousHeadCock(direction: 1.0)
+        }
+        markDirty()
+    }
+
+    /// Re-centers composer-driven gaze on composer blur WITHOUT simulating a pointer exit or clearing `wasNearOrbPointer`.
+    public func noteComposerFocusChanged(focused: Bool) {
+        guard !focused, !ambientPointerHovering, !wasNearOrbPointer else { return }
+        if stageGlanceTarget != nil && elapsedTime < stageGlanceExpiresAt {
+            return
+        }
+        skyOrbAnimator.setLookTarget(x: 0, y: 0)
+        markDirty()
+    }
+
     /// Feeds live flipped-point pointer coordinates into the Sky Orb's 3D spherical gaze & shake-reflex springs.
     public func updateSkyOrbPointer(at pt: CGPoint?) {
         guard let pt, let center = lastSkyOrbCenterPt else {
+            wasNearOrbPointer = false
             if let glance = stageGlanceTarget, elapsedTime < stageGlanceExpiresAt {
                 skyOrbAnimator.setLookTarget(x: Float(glance.x), y: Float(glance.y))
                 return
             }
-            // Gently glance toward the composer text when focused & typing (tracking approximate typing progress)
-            if composerFocused && !composerText.isEmpty {
-                let charRatio = min(1.0, Float(composerText.count) / 72.0)
-                let lookX: Float = heroCompanionVisible ? (-0.28 + 0.56 * charRatio) : (0.24 + 0.24 * charRatio)
-                let lookY: Float = heroCompanionVisible ? -0.26 : 0.04
+            // Gently glance toward the composer caret when focused & typing
+            if composerFocused && !composerText.isEmpty && !isCompanionOrbProtected {
+                let caretPos = max(0, min(composerText.utf16.count, composerEditor.selectedNSRange.location))
+                let charRatio = min(1.0, Float(caretPos) / 72.0)
+                let lookX: Float = heroCompanionVisible ? (-0.26 + 0.52 * charRatio) : (0.24 + 0.24 * charRatio)
+                let lookY: Float = heroCompanionVisible ? -0.24 : 0.04
                 skyOrbAnimator.setLookTarget(x: lookX, y: lookY)
             } else {
                 skyOrbAnimator.setLookTarget(x: 0, y: 0)
@@ -2510,6 +2829,18 @@ public final class WorkspaceState: @unchecked Sendable {
         let normX = max(-1.0, min(1.0, dx / 240.0))
         let normY = max(-1.0, min(1.0, -dy / 200.0))
         let nearOrb = dist <= 130.0
+        let enteredNearOrb = nearOrb && !wasNearOrbPointer
+        wasNearOrbPointer = nearOrb
+        // Never allow pointer hover perks or shake-to-dizzy reflexes to hijack protected / explicit agent presence states.
+        if isCompanionOrbProtected {
+            return
+        }
+        if enteredNearOrb
+            && skyOrbAnimator.projB == .eyes
+            && !skyOrbAnimator.hasActiveChoreography {
+            skyOrbAnimator.applyHoverPerk(normX: normX)
+            markDirty()
+        }
         if skyOrbAnimator.recordPointerSample(normX: normX, normY: normY, time: elapsedTime, nearOrb: nearOrb) {
             markDirty()
         }
@@ -2530,7 +2861,8 @@ public final class WorkspaceState: @unchecked Sendable {
             backdropStyle: backdropConfig.style,
             backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil,
             ambientAnchorNormX: ambientAnchorNormX,
-            ambientAnchorNormY: ambientAnchorNormY
+            ambientAnchorNormY: ambientAnchorNormY,
+            companionEyeColor: companionEyeColor
         )
     }
 
@@ -2564,10 +2896,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if skyOrbAnimator.projB != desiredSkyOrbProjection {
                 return false
             }
-            let desiredIdleEmote: LivingOrbEmote = (agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt)
-                ? (agentPresenceEmote ?? .curious)
-                : .curious
-            if skyOrbAnimator.projB == .eyes && skyOrbAnimator.emoteB != desiredIdleEmote {
+            if skyOrbAnimator.projB == .eyes && skyOrbAnimator.emoteB != desiredIdleEyeEmote() {
                 return false
             }
         }
@@ -2622,13 +2951,16 @@ public final class WorkspaceState: @unchecked Sendable {
         autoPresentArtifactId: String? = nil,
         sourceSessionId: String? = nil
     ) {
+        var snapshotChanged = false
         let parsedBackdrop = parsed.compactMap(BackdropConfig.parse(fromArtifact:)).first
         if let backdrop = parsedBackdrop {
             if backdropConfig != backdrop {
                 backdropConfig = backdrop
+                snapshotChanged = true
             }
         } else if backdropConfig.sourceArtifactId != nil {
             backdropConfig.sourceArtifactId = nil
+            snapshotChanged = true
         }
 
         if parsed.isEmpty {
@@ -2636,17 +2968,28 @@ public final class WorkspaceState: @unchecked Sendable {
                 if spaceArtifacts.isEmpty {
                     spaceArtifacts = [WorkspaceState.defaultNativeSurface]
                     selectedArtifactId = WorkspaceState.defaultNativeSurface.id
+                    snapshotChanged = true
                 }
             } else {
-                spaceArtifacts = []
-                selectedArtifactId = nil
+                if !spaceArtifacts.isEmpty || selectedArtifactId != nil {
+                    spaceArtifacts = []
+                    selectedArtifactId = nil
+                    snapshotChanged = true
+                }
             }
-            markDirty()
+            if snapshotChanged {
+                markDirty()
+            }
             return
         }
 
         let prevSelected = selectedArtifact
+        let prevSelectedId = selectedArtifactId
+        let prevUndo = undoableArtifactEdit
         let prevRevisionsById = Dictionary(uniqueKeysWithValues: spaceArtifacts.map { ($0.id, $0.revision) })
+        if spaceArtifacts != parsed {
+            snapshotChanged = true
+        }
         spaceArtifacts = parsed
 
         // Surface a quiet transient Undo pill ONLY when an agent live-patches an existing visual/document/surface
@@ -2774,8 +3117,11 @@ public final class WorkspaceState: @unchecked Sendable {
            (next.kind == "visual" || next.kind == "preview"),
            (prevSelected?.id != next.id || prevSelected?.updatedAt != next.updatedAt || prevSelected?.content != next.content) {
             onWebContentChanged?()
+            snapshotChanged = true
         }
-        markDirty()
+        if snapshotChanged || selectedArtifactId != prevSelectedId || undoableArtifactEdit != prevUndo {
+            markDirty()
+        }
     }
 
     public var selectedArtifact: SpaceArtifact? {
@@ -2858,7 +3204,17 @@ public final class WorkspaceState: @unchecked Sendable {
         if next != menuBarClockText {
             menuBarClockText = next
             if menuBarRevealSpring.position > 0.02 || menuBarRevealSpring.target > 0.5 {
-                markDirty()
+                wakeDisplaySilently()
+            }
+        }
+        // Coalesced low-power 15s check: gracefully wind Empty-Stage Hero eyes down to `.sleepy`
+        // after 60s of inactivity (or relax warm mood back to `.curious`), waking only for the ~0.35s morph.
+        if !skyOrbAnimator.hasActiveChoreography && !skyOrbAnimator.hasSyncedSpeechCue
+            && skyOrbAnimator.projB == .eyes {
+            let targetIdleEmote = desiredIdleEyeEmote()
+            if skyOrbAnimator.emoteB != targetIdleEmote {
+                skyOrbAnimator.setTargetEmote(targetIdleEmote)
+                wakeDisplaySilently()
             }
         }
     }
@@ -3104,18 +3460,32 @@ public final class WorkspaceState: @unchecked Sendable {
             agentPresenceProgress = nil
             agentPresenceExpiresAt = 0
         }
+        if agentPresenceReactionGen != 0 {
+            let sameOrigin = (skyOrbAnimator.choreographyGeneration == agentPresenceReactionGen)
+            if !sameOrigin || !skyOrbAnimator.hasActiveChoreography {
+                agentPresenceReactionExpiresAt = 0
+                agentPresenceReactionGen = 0
+            } else if elapsedTime >= agentPresenceReactionExpiresAt {
+                // Enforce the explicit `set_presence(reaction:, durationMs:)` TTL by terminating originating playback cleanly.
+                skyOrbAnimator.clearChoreography()
+                agentPresenceReactionExpiresAt = 0
+                agentPresenceReactionGen = 0
+            }
+        }
         if let pendingSid = pendingTurnFinishAffectSessionId, elapsedTime >= pendingTurnFinishAffectDeadline {
             pendingTurnFinishAffectSessionId = nil
             pendingTurnFinishAffectDeadline = 0
-            let hasExplicitPresence = (agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt)
             if pendingSid == activeSessionId
                 && livePhase != "working" && livePhase != "starting"
                 && pendingRequests.isEmpty && liveError == nil
-                && !hasExplicitPresence {
+                && !hasActiveExplicitAgentPresence {
                 triggerSkyOrbReaction(.turnSuccess)
             }
         }
         let resolvedOrb = resolveSkyOrbState()
+        if isCompanionOrbProtected && pokeComboCount > 0 {
+            resetPokeCombo()
+        }
         skyOrbAnimator.setTargetProjection(resolvedOrb.projection)
         skyOrbAnimator.step(dt: dt, audioLevel: effectiveAudioLevelForDisplayedOrb())
         // Reconcile immediately after step so an expiring choreography beat starts morphing back
@@ -3124,9 +3494,11 @@ public final class WorkspaceState: @unchecked Sendable {
             if skyOrbAnimator.projB != resolvedOrb.projection {
                 skyOrbAnimator.setTargetProjection(resolvedOrb.projection)
             }
-            let hasExplicitPresence = (agentPresenceProjection != nil && elapsedTime < agentPresenceExpiresAt)
-            if !hasExplicitPresence && skyOrbAnimator.projB == .eyes && skyOrbAnimator.emoteB != .curious {
-                skyOrbAnimator.setTargetEmote(.curious)
+            if skyOrbAnimator.projB == .eyes {
+                let idleEmote = desiredIdleEyeEmote()
+                if skyOrbAnimator.emoteB != idleEmote {
+                    skyOrbAnimator.setTargetEmote(idleEmote)
+                }
             }
         }
         for kind in CompanionSlotKind.allCases {

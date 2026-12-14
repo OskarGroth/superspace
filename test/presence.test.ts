@@ -15,6 +15,12 @@ import {
   type PermissionMode,
   type PresenceEvent,
 } from '../shared/types.ts';
+import {
+  applyPresenceEvent,
+  clearPresence,
+  presenceStore,
+  resolveWebCompanionState,
+} from '../web/src/state/presence.ts';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -105,8 +111,14 @@ describe('Living Glass Companion set_presence MCP tool', () => {
   it('registers set_presence in SUPERSPACE_TOOLS, TOOL_SPECS, and Claude MCP adapter without needs_you', async () => {
     expect(SUPERSPACE_TOOLS).toContain('set_presence');
     expect(PRESENCE_PROJECTIONS as readonly string[]).not.toContain('needs_you');
+    expect(PRESENCE_PROJECTIONS).toContain('eureka');
+    expect(PRESENCE_EMOTES).toContain('thinking');
+    expect(PRESENCE_EMOTES as readonly string[]).not.toContain('focused');
     expect(PRESENCE_EMOTES).toContain('amazed');
     expect(PRESENCE_EMOTES).toContain('love');
+    expect(PRESENCE_EMOTES).toContain('proud');
+    expect(PRESENCE_EMOTES).toContain('surprised');
+    expect(PRESENCE_EMOTES).toHaveLength(13);
     expect(PRESENCE_REACTIONS).toContain('celebrate');
 
     const spec = TOOL_SPECS.find((t) => t.name === 'set_presence');
@@ -182,6 +194,20 @@ describe('Living Glass Companion set_presence MCP tool', () => {
         durationMs: 3500,
       });
 
+      // 3b. New Wave 7 emotes (`proud`, `surprised`) + `eureka` lightbulb projection accepted cleanly
+      for (const emote of ['proud', 'surprised'] as const) {
+        const res = await invokeTool(driver, sid, 'set_presence', { projection: 'eyes', emote });
+        expect(res.error).toBeUndefined();
+      }
+      const resEureka = await invokeTool(driver, sid, 'set_presence', { projection: 'eureka' });
+      expect(resEureka.error).toBeUndefined();
+      const resShowcase = await invokeTool(driver, sid, 'set_presence', { reaction: 'showcase' });
+      expect(resShowcase.error).toBeUndefined();
+      expect(emitted).toHaveLength(7);
+      expect(emitted.slice(3, 5).map((e) => e.emote)).toEqual(['proud', 'surprised']);
+      expect(emitted[5]?.projection).toBe('eureka');
+      expect(emitted[6]).toMatchObject({ reaction: 'showcase', durationMs: 15_000 });
+
       // 4. Strictly rejects needs_you spoofing, unknown values, empty payload, and extra keys
       const spoof = await invokeTool(driver, sid, 'set_presence', { projection: 'needs_you' });
       expect(spoof.error).toBe(true);
@@ -203,10 +229,78 @@ describe('Living Glass Companion set_presence MCP tool', () => {
       expect(extraKey.error).toBe(true);
 
       // No invalid call should have emitted an SSE event
-      expect(emitted).toHaveLength(3);
+      expect(emitted).toHaveLength(7);
     } finally {
       messaging.close();
       db.close();
     }
+  });
+
+  it('validates web/mobile SSE presence store, rejects needs_you spoofing, and honors host waiting priority', () => {
+    clearPresence();
+    const now = 1_000_000;
+
+    // Rejects needs_you spoofing and invalid values
+    expect(applyPresenceEvent({ sessionId: 's1', projection: 'needs_you' }, now)).toBe(false);
+    expect(applyPresenceEvent({ sessionId: 's1', projection: 'unknown' }, now)).toBe(false);
+    expect(applyPresenceEvent({ sessionId: 's1' }, now)).toBe(false);
+    expect(presenceStore.get().bySession.s1).toBeUndefined();
+
+    // Accepts valid progress + clamps TTL and accounts for delayed `at` timestamps
+    expect(applyPresenceEvent({ sessionId: 's1', progress: 0.72, durationMs: 99_999, at: now - 2000 }, now)).toBe(true);
+    const active = presenceStore.get().bySession.s1;
+    expect(active?.projection).toBe('progress');
+    expect(active?.progress).toBeCloseTo(0.72, 3);
+    expect(active?.expiresAt).toBe(now + 13_000);
+
+    // Discards already-expired delayed mobile SSE events
+    expect(applyPresenceEvent({ sessionId: 's2', projection: 'eclipse', durationMs: 2000, at: now - 5000 }, now)).toBe(false);
+    expect(presenceStore.get().bySession.s2).toBeUndefined();
+
+    // Preserves determinate progress: 0 vs indeterminate undefined, and honors reaction semantics even alongside projection
+    expect(applyPresenceEvent({ sessionId: 's3', progress: 0, durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession.s3, now }).progress).toBe(0);
+    expect(applyPresenceEvent({ sessionId: 's4', projection: 'progress', durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession.s4, now }).progress).toBeUndefined();
+    expect(applyPresenceEvent({ sessionId: 's5', projection: 'calm', reaction: 'celebrate', durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession.s5, now })).toEqual({
+      projection: 'eyes',
+      emote: 'amazed',
+    });
+
+    // Accepts Wave 7 emotes & `eureka` lightbulb projection in web/mobile SSE presence store
+    for (const emote of ['proud', 'surprised'] as const) {
+      const sid = `s-${emote}`;
+      expect(applyPresenceEvent({ sessionId: sid, projection: 'eyes', emote, durationMs: 2000 }, now)).toBe(true);
+      expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession[sid], now })).toEqual({
+        projection: 'eyes',
+        emote,
+      });
+    }
+    expect(applyPresenceEvent({ sessionId: 's-eureka', projection: 'eureka', durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession['s-eureka'], now })).toEqual({
+      projection: 'eureka',
+      emote: 'curious',
+    });
+
+    // Normalizes legacy SSE `emote: "focused"` payloads cleanly to `thinking` on web/mobile
+    expect(applyPresenceEvent({ sessionId: 's-legacy-focused', projection: 'eyes', emote: 'focused', durationMs: 2000 }, now)).toBe(true);
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, presence: presenceStore.get().bySession['s-legacy-focused'], now })).toEqual({
+      projection: 'eyes',
+      emote: 'thinking',
+    });
+
+    // Host waiting strictly preempts agent presence
+    expect(resolveWebCompanionState({ isWaiting: true, isWorking: true, presence: active, now: now + 100 }).projection).toBe('needs_you');
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: true, presence: active, now: now + 100 }).projection).toBe('progress');
+    // Expired presence falls back cleanly to working Companion Eyes (`thinking` face) / empty-stage eyes / calm
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: true, presence: active, now: now + 20_000 })).toEqual({
+      projection: 'eyes',
+      emote: 'thinking',
+    });
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, isEmptyThread: true, presence: active, now: now + 20_000 }).projection).toBe('eyes');
+    expect(resolveWebCompanionState({ isWaiting: false, isWorking: false, isEmptyThread: false, presence: active, now: now + 20_000 }).projection).toBe('calm');
+
+    clearPresence();
   });
 });

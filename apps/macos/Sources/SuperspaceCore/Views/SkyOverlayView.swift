@@ -842,6 +842,7 @@ public enum SkyOverlayView {
             let ownsOrb = (!state.voiceModeActive || ambientBlend > 0.25) && voiceT < 0.25
             if ownsOrb {
                 state.lastSkyOrbCenterPt = CGPoint(x: orbRect.midX, y: orbRect.midY)
+                state.lastSkyOrbSizePt = orbSize
             }
 
             if voiceHandoffAlpha > 0.001 {
@@ -1236,8 +1237,21 @@ public enum SkyOverlayView {
             if state.osrFramesReceived > 0 {
                 rows.append(("Web frames", "\(state.osrFramesReceived)"))
             }
+            if let affectSrc = state.lastAffectSource {
+                let shortSrc: String
+                switch affectSrc {
+                case "foundation_models": shortSrc = "Apple FM"
+                case "nl_embedding":      shortSrc = "NLEmbed"
+                default:                  shortSrc = "Reflex"
+                }
+                rows.append(("Affect", String(format: "%@ · %.1f ms", shortSrc, state.lastAffectLatencyMs)))
+            }
+            let moodVal = state.decayedMoodValence()
+            if abs(moodVal) > 0.05 {
+                rows.append(("Mood", String(format: "%+.2f", moodVal)))
+            }
 
-            let popW: Float = 188
+            let popW: Float = (state.lastAffectSource != nil) ? 208 : 188
             let rowH: Float = 22
             let padY: Float = 12
             let popH: Float = padY * 2 + Float(rows.count) * rowH

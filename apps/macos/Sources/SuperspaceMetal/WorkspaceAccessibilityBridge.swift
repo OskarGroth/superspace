@@ -499,7 +499,7 @@ final class WorkspaceAccessibilityBridge {
             let label = explicit ?? describeModalAction(act, state: state)
             return ButtonDescriptor(key: "modal:\(act)", title: label, approvalSnapshot: nil)
         case .settingsSurfaceAction(let act):
-            let label = explicit ?? describeSettingsAction(act)
+            let label = explicit ?? describeSettingsAction(act, state: state)
             return ButtonDescriptor(key: "settings:\(sid):\(act)", title: label, approvalSnapshot: nil)
         case .removePendingAttachment(let id):
             return ButtonDescriptor(key: "rm-attach:\(id)", title: explicit ?? "Remove Attachment", approvalSnapshot: nil)
@@ -647,9 +647,13 @@ final class WorkspaceAccessibilityBridge {
         }
     }
 
-    private func describeSettingsAction(_ act: SettingsSurfaceAction) -> String {
+    private func describeSettingsAction(_ act: SettingsSurfaceAction, state: WorkspaceState) -> String {
         switch act {
         case .setLightMode(let light): return light ? "Light Theme" : "Dark Theme"
+        case .setCompanionEyeColor(let color):
+            return color == state.companionEyeColor
+                ? "Companion Eyes: \(color.label) (Selected)"
+                : "Companion Eyes: \(color.label)"
         case .setPresentationMode(let mode): return "Window Style: \(mode.rawValue)"
         case .toggleSpaceSummon: return "Toggle OS Space Summon"
         case .toggleAmbientAutoTuck: return "Toggle Ambient Auto-Tuck"

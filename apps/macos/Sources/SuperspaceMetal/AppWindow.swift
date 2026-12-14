@@ -172,6 +172,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 realtimeVoice.stopStandbyWake()
                 clientHeartbeatTimer?.invalidate()
                 clientHeartbeatTimer = nil
+                state.affectDirector.shutdown()
             }
         }
     }
@@ -2244,6 +2245,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.markDirty()
         requestRender()
         if !inHarnessMode {
+            state.affectDirector.prewarm()
             syncHoldToTalkMonitors()
             syncWakeWordStandby()
             syncFiveFingerGestureController()
@@ -2301,6 +2303,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func shutdown() {
+        state.affectDirector.shutdown()
         multitouchGesture.stop(restoreSystemGestures: !inHarnessMode)
         if let obs = windowCloseObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -2772,11 +2775,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if state.composerFocused != lastAXComposerFocused {
             lastAXComposerFocused = state.composerFocused
             NSAccessibility.post(element: self, notification: .focusedUIElementChanged)
+            state.noteComposerFocusChanged(focused: state.composerFocused)
         }
         let curComposerText = state.composerEditor.text
         if curComposerText != lastAXComposerText {
+            let prevComposerText = lastAXComposerText
             lastAXComposerText = curComposerText
             accessibilityBridge.postComposerValueChanged()
+            state.noteComposerTyping(
+                text: curComposerText,
+                caretUTF16: state.composerEditor.selectedNSRange.location,
+                previousText: prevComposerText
+            )
         }
         let curComposerSel = state.composerEditor.selectedNSRange
         if curComposerSel != lastAXComposerSelection {
@@ -2883,6 +2893,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     // MARK: - Continuous Trackpad Pinch Gesture (`NSMagnificationGestureRecognizer`)
 
     @objc private func handlePinch(_ rec: NSMagnificationGestureRecognizer) {
+        state.noteUserInput()
         state.markDirty()
         let loc = rec.location(in: self)
         let now = CACurrentMediaTime()
@@ -3051,6 +3062,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseMoved(with event: NSEvent) {
+        state.noteUserInput()
         let pt = convert(event.locationInWindow, from: nil)
         requestRender()
 
@@ -3120,6 +3132,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseDragged(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
         if ambientDragArmed {
@@ -3215,6 +3228,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseDown(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
 
@@ -3344,6 +3358,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 pendingInlineClickAction = nil
                 updatePreviewIntent(forAction: region.action)
                 controller.handle(action: region.action)
+                return
+            case .tapCompanionOrb:
+                pendingInlineClickAction = nil
+                let normOffset = state.normalizedOrbPokeOffset(forPointerPoint: pt)
+                controller.handleTapCompanionOrb(atNormalizedOffset: normOffset)
                 return
             default:
                 pendingInlineClickAction = nil
@@ -3613,6 +3632,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
         if let webRect = webSlotRectPt(), webRect.contains(pt),
@@ -3771,6 +3791,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func scrollWheel(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
         let isPrecise = event.hasPreciseScrollingDeltas
@@ -5127,6 +5148,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     // MARK: - Keyboard Dispatch (Search, Selection, Terminal PTY, Web OSR, Composer)
 
     override func keyDown(with event: NSEvent) {
+        state.noteUserInput()
         state.markDirty()
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers ?? ""

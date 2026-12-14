@@ -198,6 +198,7 @@ public enum VoiceModeView {
         let drawVoiceOrb = (voiceT >= 0.25) && hasRoomForOrb && !orbIntersectsApproval
         if drawVoiceOrb {
             state.lastSkyOrbCenterPt = CGPoint(x: CGFloat(orbCenterX), y: CGFloat(orbCenterY))
+            state.lastSkyOrbSizePt = orbSize
 
             // Soft ambient lift shadow beneath the crystal sphere
             let shadowOpacity = mixFloat(0.24, 0.12, light) * voiceOrbAlpha

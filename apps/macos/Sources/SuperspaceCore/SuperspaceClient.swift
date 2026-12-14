@@ -4546,17 +4546,35 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
             }
         } else if name == "presence" {
-            if let ev = Self.parsePresenceEvent(data),
-               ev.sessionId == nil || currentActiveSessionId == nil || ev.sessionId == currentActiveSessionId {
-                DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state else { return }
-                    s.applyAgentPresence(
-                        projection: ev.projection,
-                        emote: ev.emote,
-                        reaction: ev.reaction,
-                        progress: ev.progress,
-                        durationSeconds: ev.durationSeconds
-                    )
+            if let ev = Self.parsePresenceEvent(data) {
+                stateLock.lock()
+                let queuedActiveSid = _activeSessionId
+                let queuedSelectionGen = sessionSelectionGen
+                stateLock.unlock()
+                if ev.sessionId == nil || queuedActiveSid == nil || ev.sessionId == queuedActiveSid {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, let s = self.state else { return }
+                        self.stateLock.lock()
+                        let curActiveSid = self._activeSessionId
+                        let curSelectionGen = self.sessionSelectionGen
+                        self.stateLock.unlock()
+                        // Revalidate session identity and selection generation on the main queue so a session
+                        // switch while queued never restores stale presence over the newly selected session.
+                        guard curSelectionGen == queuedSelectionGen else { return }
+                        if let targetSid = ev.sessionId {
+                            guard s.activeSessionId == targetSid && (curActiveSid == nil || curActiveSid == targetSid) else { return }
+                        } else {
+                            // Sessionless presence requires unchanged client session identity and matching workspace session identity.
+                            guard curActiveSid == queuedActiveSid && s.activeSessionId == curActiveSid else { return }
+                        }
+                        s.applyAgentPresence(
+                            projection: ev.projection,
+                            emote: ev.emote,
+                            reaction: ev.reaction,
+                            progress: ev.progress,
+                            durationSeconds: ev.durationSeconds
+                        )
+                    }
                 }
             }
         } else if name == "orchestration" || name == "goal" {
@@ -4615,6 +4633,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             case "eclipse", "lunar_eclipse": projection = .lunarEclipse
             case "raindrop": projection = .raindrop
             case "helix": projection = .helix
+            case "eureka", "lightbulb": projection = .eureka
             case "needs_you", "needsyou":
                 // Security invariant: never allow presence events to spoof host amber alerts.
                 return nil
@@ -4630,13 +4649,15 @@ public final class SuperspaceClient: @unchecked Sendable {
             case "happy": emote = .happy
             case "wink": emote = .wink
             case "skeptical": emote = .skeptical
-            case "focused": emote = .focused
+            case "thinking", "focused": emote = .thinking
             case "amazed": emote = .amazed
             case "sleepy": emote = .sleepy
             case "love": emote = .love
             case "dizzy": emote = .dizzy
             case "confused": emote = .confused
             case "joyful": emote = .joyful
+            case "proud": emote = .proud
+            case "surprised": emote = .surprised
             default:
                 return nil
             }

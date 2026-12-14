@@ -17,6 +17,7 @@ public enum LivingOrbProjection: Int, CaseIterable, Sendable {
     case lunarEclipse = 9  // Sculptural obsidian moon & diamond-ring corona
     case raindrop = 10     // Acoustic crystal surface interference ripples
     case helix = 11        // Twin braided 3D depth-of-field resonance helix
+    case eureka = 12       // Sculpted glowing 3D glass lightbulb ("aha!" breakthrough)
 
     /// Maps legacy 4-state `orbState` scalars (`0=calm, 1=working, 2=waiting, 3=voice`)
     /// onto semantic Living Glass Canvas projections.
@@ -36,13 +37,95 @@ public enum LivingOrbEmote: Int, CaseIterable, Sendable {
     case happy = 1
     case wink = 2
     case skeptical = 3
-    case focused = 4
+    case thinking = 4
     case amazed = 5
     case sleepy = 6
     case love = 7
     case dizzy = 8
     case confused = 9
     case joyful = 10
+    case proud = 11
+    case surprised = 12
+}
+
+/// User-customizable Superspace Companion eye color palette (packed in 4 bits of `fillColor.x`; `0` = legacy default).
+/// Applies strictly to Companion `Eyes` optics — never alters host-owned `Needs you` semantic amber.
+public enum LivingOrbEyeColor: Int, CaseIterable, Codable, Equatable, Sendable {
+    case glacier = 0
+    case emerald = 1
+    case violet = 2
+    case rose = 3
+    case amber = 4
+    case cobalt = 5
+    case frost = 6
+
+    public var id: String {
+        switch self {
+        case .glacier: return "glacier"
+        case .emerald: return "emerald"
+        case .violet: return "violet"
+        case .rose: return "rose"
+        case .amber: return "amber"
+        case .cobalt: return "cobalt"
+        case .frost: return "frost"
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .glacier: return "Glacier"
+        case .emerald: return "Emerald"
+        case .violet: return "Violet"
+        case .rose: return "Rose"
+        case .amber: return "Amber"
+        case .cobalt: return "Cobalt"
+        case .frost: return "Frost"
+        }
+    }
+
+    /// Quiet studio swatch color used by Settings UI dots.
+    public var swatchColor: SIMD4<Float> {
+        switch self {
+        case .glacier: return SIMD4<Float>(0.32, 0.78, 0.98, 1.0)
+        case .emerald: return SIMD4<Float>(0.20, 0.84, 0.62, 1.0)
+        case .violet:  return SIMD4<Float>(0.62, 0.46, 0.98, 1.0)
+        case .rose:    return SIMD4<Float>(0.96, 0.48, 0.66, 1.0)
+        case .amber:   return SIMD4<Float>(0.96, 0.70, 0.24, 1.0)
+        case .cobalt:  return SIMD4<Float>(0.28, 0.54, 0.98, 1.0)
+        case .frost:   return SIMD4<Float>(0.80, 0.85, 0.92, 1.0)
+        }
+    }
+
+    public init?(name: String) {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "glacier", "default", "cyan": self = .glacier
+        case "emerald", "mint", "green": self = .emerald
+        case "violet", "purple", "amethyst": self = .violet
+        case "rose", "pink", "sakura": self = .rose
+        case "amber", "gold", "honey": self = .amber
+        case "cobalt", "blue", "sapphire": self = .cobalt
+        case "frost", "silver", "white": self = .frost
+        default: return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let str = try? single.decode(String.self), let parsed = LivingOrbEyeColor(name: str) {
+            self = parsed
+            return
+        }
+        if let raw = try? single.decode(Int.self), let parsed = LivingOrbEyeColor(rawValue: raw) {
+            self = parsed
+            return
+        }
+        self = .glacier
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var single = encoder.singleValueContainer()
+        try single.encode(id)
+    }
 }
 
 /// A single timed beat inside a multi-beat Superspace Companion reaction choreography.
@@ -127,7 +210,7 @@ public enum LivingOrbReaction: Equatable, Sendable {
             ]
         case .userFocused:
             return [
-                LivingOrbBeat(projection: .eyes, emote: .focused, duration: 0.70, lookX: 0.0, lookY: -0.12)
+                LivingOrbBeat(projection: .eyes, emote: .thinking, duration: 0.75, lookX: 0.16, lookY: 0.14)
             ]
         case .dizzyShake:
             return [
@@ -135,32 +218,35 @@ public enum LivingOrbReaction: Equatable, Sendable {
                 LivingOrbBeat(projection: .eyes, emote: .sleepy, duration: 0.60, lookX: 0.0, lookY: -0.10)
             ]
         case .showcase:
-            // Proud, fluid tour through every Living Glass cognitive mode followed by all 11 Companion face emotes
+            // Bounded 13.92s tour: 12 projection-morphing beats × 0.76s (> 0.72s projection morph) +
+            // 12 in-place face emote beats × 0.40s (> 0.34s emote morph) — every morph reaches 100% cleanly within 15s.
             return [
-                // Act 1: Living Glass Cognitive & Ambient Modes
-                LivingOrbBeat(projection: .calm, emote: .happy, duration: 1.35, lookX: 0.0, lookY: 0.0, label: "Mode · Calm Horizon"),
-                LivingOrbBeat(projection: .listening, emote: .curious, duration: 1.40, lookX: 0.0, lookY: 0.04, label: "Mode · Acoustic Wave"),
-                LivingOrbBeat(projection: .thinking, emote: .focused, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Ferrofluid Thinking"),
-                LivingOrbBeat(projection: .exploring, emote: .curious, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Nebula Exploring"),
-                LivingOrbBeat(projection: .orchestrating, emote: .focused, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Orbital Orchestrating"),
-                LivingOrbBeat(projection: .converging, emote: .focused, duration: 1.50, lookX: 0.0, lookY: 0.0, label: "Mode · Caustic Converging"),
-                LivingOrbBeat(projection: .progressArc, emote: .focused, duration: 1.45, lookX: 0.0, lookY: 0.0, label: "Mode · Progress Horizon", progress: 0.78),
-                LivingOrbBeat(projection: .lunarEclipse, emote: .curious, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Lunar Eclipse"),
-                LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 1.45, lookX: 0.0, lookY: 0.0, label: "Mode · Raindrop Ripples"),
-                LivingOrbBeat(projection: .helix, emote: .curious, duration: 1.55, lookX: 0.0, lookY: 0.0, label: "Mode · Resonance Helix"),
-                // Act 2: All 11 Companion Luminous Face Emotes
-                LivingOrbBeat(projection: .eyes, emote: .curious, duration: 1.30, lookX: 0.14, lookY: 0.08, label: "Emote · Curious"),
-                LivingOrbBeat(projection: .eyes, emote: .happy, duration: 1.30, lookX: 0.0, lookY: 0.12, label: "Emote · Happy"),
-                LivingOrbBeat(projection: .eyes, emote: .wink, duration: 1.30, lookX: -0.16, lookY: 0.08, label: "Emote · Wink"),
-                LivingOrbBeat(projection: .eyes, emote: .amazed, duration: 1.35, lookX: 0.0, lookY: 0.18, label: "Emote · Amazed"),
-                LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 1.35, lookX: 0.0, lookY: 0.16, label: "Emote · Joyful"),
-                LivingOrbBeat(projection: .eyes, emote: .love, duration: 1.35, lookX: 0.08, lookY: 0.14, label: "Emote · Love"),
-                LivingOrbBeat(projection: .eyes, emote: .focused, duration: 1.25, lookX: 0.0, lookY: -0.10, label: "Emote · Focused"),
-                LivingOrbBeat(projection: .eyes, emote: .skeptical, duration: 1.30, lookX: 0.24, lookY: 0.08, label: "Emote · Skeptical"),
-                LivingOrbBeat(projection: .eyes, emote: .confused, duration: 1.30, lookX: -0.22, lookY: 0.10, label: "Emote · Confused"),
-                LivingOrbBeat(projection: .eyes, emote: .dizzy, duration: 1.35, lookX: 0.0, lookY: 0.04, label: "Emote · Dizzy"),
-                LivingOrbBeat(projection: .eyes, emote: .sleepy, duration: 1.30, lookX: 0.0, lookY: -0.14, label: "Emote · Sleepy"),
-                LivingOrbBeat(projection: .eyes, emote: .happy, duration: 1.15, lookX: 0.0, lookY: 0.10, label: "Ready")
+                // Act 1: All 11 Living Glass Cognitive & Ambient Art Modes (each >= 0.76s so 0.72s SDF morph completes 100%)
+                LivingOrbBeat(projection: .calm, emote: .happy, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Calm Horizon"),
+                LivingOrbBeat(projection: .listening, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.04, label: "Mode · Acoustic Wave"),
+                LivingOrbBeat(projection: .thinking, emote: .thinking, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Ferrofluid"),
+                LivingOrbBeat(projection: .exploring, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Nebula Exploring"),
+                LivingOrbBeat(projection: .orchestrating, emote: .thinking, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Orbital Orchestrating"),
+                LivingOrbBeat(projection: .converging, emote: .thinking, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Caustic Converging"),
+                LivingOrbBeat(projection: .progressArc, emote: .thinking, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Progress Horizon", progress: 0.78),
+                LivingOrbBeat(projection: .lunarEclipse, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Lunar Eclipse"),
+                LivingOrbBeat(projection: .raindrop, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Raindrop Ripples"),
+                LivingOrbBeat(projection: .helix, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.0, label: "Mode · Resonance Helix"),
+                LivingOrbBeat(projection: .eureka, emote: .curious, duration: 0.76, lookX: 0.0, lookY: 0.06, label: "Mode · Eureka Lightbulb"),
+                // Act 2: All 13 Companion Luminous Face Emotes (first `.eyes` entry gets 0.76s for 0.72s projection morph; remaining 12 get 0.40s for 0.34s emote morph)
+                LivingOrbBeat(projection: .eyes, emote: .curious, duration: 0.76, lookX: 0.14, lookY: 0.08, label: "Emote · Curious"),
+                LivingOrbBeat(projection: .eyes, emote: .happy, duration: 0.40, lookX: 0.0, lookY: 0.12, label: "Emote · Happy"),
+                LivingOrbBeat(projection: .eyes, emote: .wink, duration: 0.40, lookX: -0.16, lookY: 0.08, label: "Emote · Wink"),
+                LivingOrbBeat(projection: .eyes, emote: .proud, duration: 0.40, lookX: 0.08, lookY: 0.14, label: "Emote · Proud"),
+                LivingOrbBeat(projection: .eyes, emote: .surprised, duration: 0.40, lookX: 0.0, lookY: 0.14, label: "Emote · Surprised"),
+                LivingOrbBeat(projection: .eyes, emote: .amazed, duration: 0.40, lookX: 0.0, lookY: 0.18, label: "Emote · Amazed"),
+                LivingOrbBeat(projection: .eyes, emote: .joyful, duration: 0.40, lookX: 0.0, lookY: 0.16, label: "Emote · Joyful"),
+                LivingOrbBeat(projection: .eyes, emote: .love, duration: 0.40, lookX: 0.08, lookY: 0.14, label: "Emote · Love"),
+                LivingOrbBeat(projection: .eyes, emote: .thinking, duration: 0.40, lookX: 0.18, lookY: 0.15, label: "Emote · Thinking"),
+                LivingOrbBeat(projection: .eyes, emote: .skeptical, duration: 0.40, lookX: 0.24, lookY: 0.08, label: "Emote · Skeptical"),
+                LivingOrbBeat(projection: .eyes, emote: .confused, duration: 0.40, lookX: -0.22, lookY: 0.10, label: "Emote · Confused"),
+                LivingOrbBeat(projection: .eyes, emote: .dizzy, duration: 0.40, lookX: 0.0, lookY: 0.04, label: "Emote · Dizzy"),
+                LivingOrbBeat(projection: .eyes, emote: .sleepy, duration: 0.40, lookX: 0.0, lookY: -0.14, label: "Emote · Sleepy")
             ]
         }
     }
@@ -169,72 +255,103 @@ public enum LivingOrbReaction: Equatable, Sendable {
 /// Zero-latency offline Tier-3 reflex classifiers for immediate user-prompt and tool-telemetry mapping.
 public enum LivingOrbReflex {
     /// Classifies active tool telemetry (names + summaries) and current-turn user prompt intent
-    /// into the most expressive semantic Living Glass projection:
+    /// into the most expressive semantic Living Glass projection — resting naturally on Companion `.eyes`
+    /// (with the contemplative `.thinking` face) during reasoning, coding, and ordinary tool calls,
+    /// and morphing briefly into specialized cognitive modes only for unmistakable multi-agent,
+    /// verification/build, or active search telemetry:
     /// - `.orchestrating` (Orbital Planes): multi-agent / subagent / council / messaging
-    /// - `.converging` (Caustic Converging): tests, builds, lint, typecheck, diffs, reviews, commits
-    /// - `.helix` (Resonance Helix): writing/editing code, creating/patching artifacts, SwiftUI previews, design
-    /// - `.exploring` (Nebula Satin Silk): reading, searching, grep, web research, listing, inspecting
-    /// - `.raindrop` (Raindrop Ripples): shell commands, external MCP tools, client apps, sync/deploy
-    /// - `.thinking` (Ferrofluid Pearl): pure open-ended reasoning
+    /// - `.converging` (Caustic Converging): active tests, builds, lint, typecheck, audits
+    /// - `.exploring` (Nebula Satin Silk): active search, grep, web browsing/fetching
+    /// - `.eyes` (Companion Thinking Face): resting default while thinking, editing, reading, or running shell steps
     public static func workingProjection(
         toolNames: [String],
         toolSummaries: [String] = [],
         userPrompt: String? = nil,
         hasConstellation: Bool
     ) -> LivingOrbProjection {
-        let toolJoined = (toolNames + toolSummaries)
-            .joined(separator: " ")
-            .lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let maxCount = max(toolNames.count, toolSummaries.count)
+        let orchestratingToolNames = ["agent", "task", "spawn_agent", "send_message", "list_sessions", "read_session", "subagent", "swarm", "council"]
+        let shellToolNames = ["bash", "shell", "run_command", "terminal", "command"]
+        let convergingToolNames = ["test", "vitest", "lint", "typecheck", "tsc", "build", "xcodebuild", "verify", "audit", "codesign"]
+        let exploringToolNames = ["search", "grep", "grep_search", "rg", "find", "find_by_name", "glob", "websearch", "webfetch", "web_search", "web_fetch", "fetch", "browse"]
+        let exploringCmdHeads = Set(["rg", "grep", "find", "ag", "fd", "curl"])
+        let convergingCmdHeads = Set(["vitest", "jest", "pytest", "oxlint", "eslint", "tsc", "xcodebuild", "codesign"])
 
-        if !toolJoined.isEmpty {
-            let orchestratingTokens = ["spawn_agent", "send_message", "list_sessions", "read_session", "subagent", "swarm", "council", "agent"]
-            if hasConstellation || matchesAnyToken(toolJoined, tokens: orchestratingTokens) {
+        var hasConverging = false
+        var hasExploring = false
+
+        for i in 0..<maxCount {
+            let name = (i < toolNames.count ? toolNames[i] : "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let summary = (i < toolSummaries.count ? toolSummaries[i] : "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if name.isEmpty && summary.isEmpty { continue }
+
+            // 1. Multi-agent orchestration (strictly on tool identity so `Agent("Audit ...")` always stays `.orchestrating`)
+            if !name.isEmpty && matchesAnyToken(name, tokens: orchestratingToolNames) {
                 return .orchestrating
             }
-            let convergingTokens = ["test", "vitest", "lint", "typecheck", "tsc", "build", "xcodebuild", "verify", "diff", "check", "commit", "review", "audit", "codesign"]
-            if matchesAnyToken(toolJoined, tokens: convergingTokens) {
-                return .converging
+            if !name.isEmpty && matchesAnyToken(name, tokens: convergingToolNames) {
+                hasConverging = true
+                continue
             }
-            let helixTokens = ["edit", "write", "multiedit", "notebookedit", "present_artifact", "patch_artifact", "propose_widget", "mutate_workspace", "swiftui"]
-            if matchesAnyToken(toolJoined, tokens: helixTokens) {
-                return .helix
+            if !name.isEmpty && matchesAnyToken(name, tokens: exploringToolNames) {
+                hasExploring = true
+                continue
             }
-            let exploringTokens = ["search", "grep", "rg", "find", "glob", "read", "list", "web", "fetch", "browse", "inspect", "get_workspace", "status", "log"]
-            if matchesAnyToken(toolJoined, tokens: exploringTokens) {
-                return .exploring
-            }
-            let raindropTokens = ["bash", "shell", "run_command", "mcp__", "external:", "present_client_app", "curl", "rsync", "ssh", "deploy"]
-            if matchesAnyToken(toolJoined, tokens: raindropTokens) {
-                return .raindrop
+
+            // 2. Shell commands (`Bash`, Codex `Command`, etc.): classify strictly from THIS tool's own command heads
+            // so `Edit("test/presence.test.ts") + Bash("git status")` never leaks file paths, and `rg foo test/bar.ts` stays `.exploring`
+            let isShell = name.isEmpty || matchesAnyToken(name, tokens: shellToolNames)
+            if isShell && !summary.isEmpty {
+                let segments = summary
+                    .replacingOccurrences(of: "&&", with: ";")
+                    .replacingOccurrences(of: "||", with: ";")
+                    .replacingOccurrences(of: "|", with: ";")
+                    .split(separator: ";")
+                for seg in segments {
+                    let words = seg.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                    guard !words.isEmpty else { continue }
+                    // Skip leading env assignments (`FOO=1`) and runners (`npx`, `pnpm`, `yarn`, `env`)
+                    var idx = 0
+                    while idx < words.count && (words[idx].contains("=") || words[idx] == "env" || words[idx] == "npx" || words[idx] == "pnpm" || words[idx] == "yarn") {
+                        idx += 1
+                    }
+                    guard idx < words.count else { continue }
+                    let cmd = (words[idx] as NSString).lastPathComponent
+                    let sub1 = (idx + 1 < words.count) ? words[idx + 1] : ""
+                    let sub2 = (idx + 2 < words.count) ? words[idx + 2] : ""
+
+                    if exploringCmdHeads.contains(cmd) {
+                        hasExploring = true
+                    } else if convergingCmdHeads.contains(cmd)
+                        || (cmd == "swift" && (sub1 == "test" || sub1 == "build"))
+                        || (cmd == "cargo" && (sub1 == "test" || sub1 == "build" || sub1 == "check" || sub1 == "clippy"))
+                        || (cmd == "npm" && (sub1 == "test" || (sub1 == "run" && (sub2 == "test" || sub2 == "lint" || sub2 == "typecheck" || sub2 == "build" || sub2 == "check"))))
+                        || (cmd == "go" && (sub1 == "test" || sub1 == "build" || sub1 == "vet")) {
+                        hasConverging = true
+                    }
+                }
             }
         }
 
         if hasConstellation {
             return .orchestrating
         }
+        if hasConverging {
+            return .converging
+        }
+        if hasExploring {
+            return .exploring
+        }
 
-        // Before the first tool call fires (or during pure reasoning), infer immediate intent from the user's task prompt
+        // Before tools fire, rest warmly on Companion Eyes (`.thinking` face), shifting only for explicit multi-agent orchestration
         if let prompt = userPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !prompt.isEmpty {
-            let promptOrchestrate = ["spawn", "subagent", "council", "astra", "orchestrate", "delegate", "team"]
+            let promptOrchestrate = ["spawn", "subagent", "council", "orchestrate", "delegate", "swarm"]
             if matchesAnyToken(prompt, tokens: promptOrchestrate) {
                 return .orchestrating
             }
-            let promptConverge = ["test", "verify", "audit", "review", "lint", "typecheck", "diff", "commit", "merge", "deploy", "ship"]
-            if matchesAnyToken(prompt, tokens: promptConverge) {
-                return .converging
-            }
-            let promptHelix = ["build", "create", "design", "write", "edit", "implement", "refactor", "fix", "make", "swiftui", "artifact", "ui", "shader", "animate"]
-            if matchesAnyToken(prompt, tokens: promptHelix) {
-                return .helix
-            }
-            let promptExplore = ["search", "find", "look up", "research", "explore", "read", "check", "list", "inspect", "browse", "what is", "where is", "how does", "why"]
-            if matchesAnyToken(prompt, tokens: promptExplore) {
-                return .exploring
-            }
         }
 
-        return .thinking
+        return .eyes
     }
 
     private static func matchesAnyToken(_ haystack: String, tokens: [String]) -> Bool {
@@ -393,9 +510,9 @@ public enum LivingOrbSpeechCueParser {
             phrases: ["acoustic wave", "listening mode", "listening state"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "thinking", projection: .thinking, emote: .focused, label: "Mode · Ferrofluid Thinking"),
-            tagKeys: ["thinking", "ferrofluid", "ferrofluid_thinking"],
-            phrases: ["ferrofluid thinking", "ferrofluid", "thinking mode", "thinking state"]
+            cue: LivingOrbSpeechCue(key: "ferrofluid", projection: .thinking, emote: .thinking, label: "Mode · Ferrofluid"),
+            tagKeys: ["ferrofluid", "ferrofluid_thinking"],
+            phrases: ["ferrofluid thinking", "ferrofluid"]
         ),
         CueRule(
             cue: LivingOrbSpeechCue(key: "exploring", projection: .exploring, emote: .curious, label: "Mode · Nebula Exploring"),
@@ -403,17 +520,17 @@ public enum LivingOrbSpeechCueParser {
             phrases: ["nebula exploring", "nebula mode", "nebula", "exploring mode"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "orchestrating", projection: .orchestrating, emote: .focused, label: "Mode · Orbital Orchestrating"),
+            cue: LivingOrbSpeechCue(key: "orchestrating", projection: .orchestrating, emote: .thinking, label: "Mode · Orbital Orchestrating"),
             tagKeys: ["orchestrating", "orbital", "orbital_orchestrating"],
             phrases: ["orbital orchestrating", "orbital mode", "orchestrating mode", "orchestrating"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "converging", projection: .converging, emote: .focused, label: "Mode · Caustic Converging"),
+            cue: LivingOrbSpeechCue(key: "converging", projection: .converging, emote: .thinking, label: "Mode · Caustic Converging"),
             tagKeys: ["converging", "caustic", "caustic_converging"],
             phrases: ["caustic converging", "caustic mode", "converging mode", "caustic", "converging"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .focused, label: "Mode · Progress Horizon", progress: 0.78),
+            cue: LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .thinking, label: "Mode · Progress Horizon", progress: 0.78),
             tagKeys: ["progress", "progress_arc", "progress_horizon"],
             phrases: ["progress horizon", "progress arc", "progress mode", "progress ring"]
         ),
@@ -432,7 +549,12 @@ public enum LivingOrbSpeechCueParser {
             tagKeys: ["helix", "resonance_helix"],
             phrases: ["resonance helix", "helix mode", "helix"]
         ),
-        // 11 Companion luminous face emotes
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "eureka", projection: .eureka, emote: .curious, label: "Mode · Eureka Lightbulb", lookX: 0.0, lookY: 0.06),
+            tagKeys: ["eureka", "lightbulb", "bulb", "idea", "aha"],
+            phrases: ["eureka lightbulb", "eureka mode", "lightbulb mode", "light bulb", "lightbulb", "eureka"]
+        ),
+        // 13 Companion luminous face emotes
         CueRule(
             cue: LivingOrbSpeechCue(key: "curious", projection: .eyes, emote: .curious, label: "Emote · Curious", lookX: 0.14, lookY: 0.08),
             tagKeys: ["curious"],
@@ -459,14 +581,24 @@ public enum LivingOrbSpeechCueParser {
             phrases: ["joyful", "overjoyed"]
         ),
         CueRule(
+            cue: LivingOrbSpeechCue(key: "proud", projection: .eyes, emote: .proud, label: "Emote · Proud", lookX: 0.08, lookY: 0.14),
+            tagKeys: ["proud", "smug"],
+            phrases: ["proud emote", "proud face", "proud eyes", "proud", "smug"]
+        ),
+        CueRule(
+            cue: LivingOrbSpeechCue(key: "surprised", projection: .eyes, emote: .surprised, label: "Emote · Surprised", lookX: 0.0, lookY: 0.14),
+            tagKeys: ["surprised", "whoa"],
+            phrases: ["surprised emote", "surprised face", "surprised eyes", "surprised"]
+        ),
+        CueRule(
             cue: LivingOrbSpeechCue(key: "love", projection: .eyes, emote: .love, label: "Emote · Love", lookX: 0.08, lookY: 0.14),
             tagKeys: ["love", "hearts"],
             phrases: ["love emote", "love face", "love eyes", "heart eyes", "love"]
         ),
         CueRule(
-            cue: LivingOrbSpeechCue(key: "focused", projection: .eyes, emote: .focused, label: "Emote · Focused", lookX: 0.0, lookY: -0.10),
-            tagKeys: ["focused"],
-            phrases: ["focused", "locked in"]
+            cue: LivingOrbSpeechCue(key: "thinking_face", projection: .eyes, emote: .thinking, label: "Emote · Thinking", lookX: 0.18, lookY: 0.15),
+            tagKeys: ["thinking", "pondering", "thoughtful", "focused"],
+            phrases: ["thinking face", "thinking emote", "thinking eyes", "pondering", "thoughtful"]
         ),
         CueRule(
             cue: LivingOrbSpeechCue(key: "skeptical", projection: .eyes, emote: .skeptical, label: "Emote · Skeptical", lookX: 0.24, lookY: 0.08),
@@ -680,9 +812,9 @@ public enum LivingOrbSpeechCueParser {
         let singleWordModeExtras: [(String, LivingOrbSpeechCue)] = allowSingleWordModeNouns ? [
             ("calm", LivingOrbSpeechCue(key: "calm", projection: .calm, emote: .curious, label: "Mode · Calm Horizon")),
             ("listening", LivingOrbSpeechCue(key: "listening", projection: .listening, emote: .curious, label: "Mode · Acoustic Wave")),
-            ("thinking", LivingOrbSpeechCue(key: "thinking", projection: .thinking, emote: .focused, label: "Mode · Ferrofluid Thinking")),
+            ("thinking", LivingOrbSpeechCue(key: "thinking_face", projection: .eyes, emote: .thinking, label: "Emote · Thinking", lookX: 0.18, lookY: 0.15)),
             ("exploring", LivingOrbSpeechCue(key: "exploring", projection: .exploring, emote: .curious, label: "Mode · Nebula Exploring")),
-            ("progress", LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .focused, label: "Mode · Progress Horizon", progress: 0.78))
+            ("progress", LivingOrbSpeechCue(key: "progress", projection: .progressArc, emote: .thinking, label: "Mode · Progress Horizon", progress: 0.78))
         ] : []
 
         func scanPhrase(_ phrase: String, cue: LivingOrbSpeechCue) {
@@ -790,6 +922,8 @@ public struct LivingOrbParams: Equatable, Sendable {
     public var eyeGazeX: Float         // -1..1 internal optical caustic gaze lead X
     public var eyeGazeY: Float         // -1..1 internal optical caustic gaze lead Y
     public var audioLevel: Float       // 0..1 live voice/audio amplitude
+    public var eyeSquash: Float        // 0.68..1.32 area-preserving Pixar squash-and-stretch (1.0 = neutral)
+    public var eyeColor: LivingOrbEyeColor // 0..6 user-customizable Companion eye color palette (0 = Glacier)
 
     public init(
         projA: LivingOrbProjection = .calm,
@@ -804,7 +938,9 @@ public struct LivingOrbParams: Equatable, Sendable {
         blink: Float = -1.0,
         eyeGazeX: Float = 0,
         eyeGazeY: Float = 0,
-        audioLevel: Float = 0
+        audioLevel: Float = 0,
+        eyeSquash: Float = 1.0,
+        eyeColor: LivingOrbEyeColor = .glacier
     ) {
         self.projA = projA
         self.projB = projB
@@ -819,6 +955,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         self.eyeGazeX = eyeGazeX
         self.eyeGazeY = eyeGazeY
         self.audioLevel = audioLevel
+        self.eyeSquash = eyeSquash
+        self.eyeColor = eyeColor
     }
 
     /// Convenience static configuration for a settled projection (no active morph).
@@ -830,7 +968,9 @@ public struct LivingOrbParams: Equatable, Sendable {
         headRoll: Float = 0,
         blink: Float = 0,
         eyeGaze: SIMD2<Float> = .zero,
-        audioLevel: Float = 0
+        audioLevel: Float = 0,
+        eyeSquash: Float = 1.0,
+        eyeColor: LivingOrbEyeColor = .glacier
     ) -> LivingOrbParams {
         LivingOrbParams(
             projA: projection,
@@ -845,17 +985,37 @@ public struct LivingOrbParams: Equatable, Sendable {
             blink: blink,
             eyeGazeX: eyeGaze.x,
             eyeGazeY: eyeGaze.y,
-            audioLevel: audioLevel
+            audioLevel: audioLevel,
+            eyeSquash: eyeSquash,
+            eyeColor: eyeColor
         )
     }
 
-    /// Packs `emoteA`, `emoteB`, and `emoteMorph` losslessly into a single IEEE-754 float:
-    /// `float(emoteA + emoteB * 16) + clamp(emoteMorph, 0, 0.999)`.
+    /// Packs `projA` (bits 0..3), `eyeColor` (bits 4..7), and an explicit payload-presence marker (bit 8 = 256)
+    /// into a single exact integer float (`256..511`). Eliminates zero-valued payload ambiguity (`projA == .calm`,
+    /// `morph == 0`, `eyeColor == .glacier`) while legacy callers emitting `fillColor.x == 0` still fall back cleanly.
+    public var packedProjAAndEyeColor: Float {
+        let p = max(0, min(15, projA.rawValue))
+        let c = max(0, min(15, eyeColor.rawValue))
+        return Float(256 | p | (c << 4))
+    }
+
+    /// Packs exact integer `emoteA` (bits 0..3), `emoteB` (bits 4..7), 6-bit quantized `eyeSquash`
+    /// (`0` = neutral 1.0, `1..63` = [0.68, 1.32] in bits 8..13), and bounded-precision `emoteMorph`
+    /// (`<= 0.002` fractional quantization error at max squash; 5-ULP safety margin below the next integer).
     public var packedEmote: Float {
         let a = max(0, min(15, emoteA.rawValue))
         let b = max(0, min(15, emoteB.rawValue))
-        let frac = max(0.0, min(0.999, emoteMorph))
-        return Float(a + b * 16) + frac
+        let squashBits: Int
+        if abs(eyeSquash - 1.0) < 0.003 {
+            squashBits = 0
+        } else {
+            let clamped = max(0.68, min(1.32, eyeSquash))
+            let q = Int(round((clamped - 0.68) / 0.64 * 62.0)) + 1
+            squashBits = max(1, min(63, q))
+        }
+        let frac = max(0.0, min(0.995, emoteMorph * 0.995))
+        return Float(a + b * 16 + squashBits * 256) + frac
     }
 }
 
@@ -869,6 +1029,7 @@ public final class LivingOrbAnimator {
 
     public private(set) var emoteA: LivingOrbEmote = .curious
     public private(set) var emoteB: LivingOrbEmote = .curious
+    public var eyeColor: LivingOrbEyeColor = .glacier
     public private(set) var emoteMorph: Float = 1.0
 
     public private(set) var headYaw: Float = 0
@@ -887,13 +1048,24 @@ public final class LivingOrbAnimator {
     private var targetLookY: Float = 0
     public private(set) var blink: Float = 0
     private var blinkTimer: Float = 0
+    private var blinkDuration: Float = 0.19
     private var nextBlinkIn: Float = 3.2
+    private var blinkOpeningBounceFired: Bool = false
+    private var blinkCycleCount: Int = 0
+    private var pendingDoubleBlinkDelay: Float = 0
+
+    // Area-preserving playful eye squash-and-stretch spring (1.0 = neutral, <1 = squish, >1 = pop stretch)
+    public private(set) var eyeSquash: Float = 1.0
+    private var squashVel: Float = 0
 
     // Choreography beat queue
     private var beatQueue: [LivingOrbBeat] = []
     private var activeBeat: LivingOrbBeat? = nil
     private var activeBeatRemaining: Float = 0
     private var choreographyProtectedFromListening: Bool = false
+    /// Monotonic token incremented whenever a new choreography starts or clears so callers can bind
+    /// TTL/protection strictly to the originating reaction and never transfer it to unrelated beats.
+    public private(set) var choreographyGeneration: UInt64 = 0
     // Audio-locked speech-synced cue (held exactly as long as the spoken segment plays)
     private var syncedSpeechCue: LivingOrbSpeechCue? = nil
 
@@ -937,6 +1109,7 @@ public final class LivingOrbAnimator {
     /// Locks the orb to an exact mode/emote in real-time synchronization with spoken audio.
     /// Held cleanly until the next spoken cue starts, `clearSyncedSpeechCue()` is called, or `.needsYou` preempts.
     public func setSyncedSpeechCue(_ cue: LivingOrbSpeechCue) {
+        choreographyGeneration &+= 1
         activeBeat = nil
         activeBeatRemaining = 0
         choreographyProtectedFromListening = false
@@ -948,6 +1121,8 @@ public final class LivingOrbAnimator {
 
     /// Releases the active audio-synced speech cue so normal runtime telemetry resumes cleanly.
     public func clearSyncedSpeechCue() {
+        guard syncedSpeechCue != nil else { return }
+        choreographyGeneration &+= 1
         syncedSpeechCue = nil
     }
 
@@ -963,18 +1138,24 @@ public final class LivingOrbAnimator {
     }
 
     /// Plays an ordered sequence of timed beats, automatically punctuating transitions with anticipation blinks.
-    public func playChoreography(_ beats: [LivingOrbBeat], protectFromListening: Bool = false) {
+    public func playChoreography(
+        _ beats: [LivingOrbBeat],
+        protectFromListening: Bool = false,
+        suppressExpressionImpulse: Bool = false
+    ) {
         guard !beats.isEmpty else { return }
+        choreographyGeneration &+= 1
         syncedSpeechCue = nil
         choreographyProtectedFromListening = protectFromListening
         beatQueue = Array(beats.dropFirst())
-        activateBeat(beats[0])
+        activateBeat(beats[0], applyExpressionImpulse: !suppressExpressionImpulse)
     }
 
     /// Cancels only interruptible local beats (pokes, local affect directives, turn reactions)
     /// while leaving protected voice showcases and synced speech cues intact.
     public func clearLocalChoreography() {
         guard hasInterruptibleLocalChoreography else { return }
+        choreographyGeneration &+= 1
         activeBeat = nil
         activeBeatRemaining = 0
         beatQueue.removeAll(keepingCapacity: true)
@@ -982,6 +1163,7 @@ public final class LivingOrbAnimator {
 
     /// Cancels any active reaction choreography or synced speech cue (e.g. on `.needsYou` or user barge-in).
     public func clearChoreography() {
+        choreographyGeneration &+= 1
         activeBeat = nil
         activeBeatRemaining = 0
         choreographyProtectedFromListening = false
@@ -1075,18 +1257,53 @@ public final class LivingOrbAnimator {
     }
 
     public func triggerAnticipationBlink() {
+        // Consumes any pending inter-blink follow-up and defers the next organic cycle so
+        // an anticipation blink immediately before or during a double-blink never produces a triple-blink.
+        pendingDoubleBlinkDelay = 0
+        nextBlinkIn = max(nextBlinkIn, 2.2)
         if blinkTimer <= 0.001 {
-            blinkTimer = 0.19
+            blinkDuration = 0.19
+            blinkTimer = blinkDuration
+            blinkOpeningBounceFired = false
         }
     }
 
-    /// True when all choreography beats, SDF morphs, emote blends, head springs, and blink impulses
+    /// Applies a directional 3D physical poke impulse to the sphere's head/roll springs
+    /// (`normX`/`normY` in `[-1, 1]` relative to orb center, `+Y` up) plus playful squash-and-stretch
+    /// so tapping any edge nudges the liquid crystal cleanly away before rebounding to 0Hz settle.
+    public func applyPokeImpulse(normX: Float, normY: Float, intensity: Float = 1.0) {
+        let nx = max(-1.0, min(1.0, normX))
+        let ny = max(-1.0, min(1.0, normY))
+        let mult = max(0.5, min(1.5, intensity))
+        yawVel = max(-4.5, min(4.5, yawVel - nx * 2.4 * mult))
+        pitchVel = max(-3.5, min(3.5, pitchVel - ny * 2.1 * mult))
+        rollVel = max(-3.5, min(3.5, rollVel + nx * 1.6 * mult))
+        squashVel = max(-5.0, min(5.0, squashVel - 2.8 * mult))
+        triggerAnticipationBlink()
+    }
+
+    /// Subtle Pixar hover anticipation perk when the cursor glides onto the idle Eyes orb.
+    public func applyHoverPerk(normX: Float) {
+        let nx = max(-1.0, min(1.0, normX))
+        squashVel = max(-5.0, min(5.0, squashVel + 0.85))
+        rollVel = max(-3.5, min(3.5, rollVel - nx * 0.55))
+    }
+
+    /// Whisper-subtle curious head-cock & tiny perk (e.g. when the user types `?` while composing).
+    public func applyCuriousHeadCock(direction: Float = 1.0) {
+        let dir: Float = direction >= 0 ? 1.0 : -1.0
+        rollVel = max(-3.5, min(3.5, rollVel + dir * 0.72))
+        squashVel = max(-5.0, min(5.0, squashVel + 0.55))
+    }
+
+    /// True when all choreography beats, SDF morphs, emote blends, head springs, squash spring, and blink impulses
     /// have settled so the native compositor can suspend cleanly to 0Hz idle.
     public var isSettled: Bool {
         if hasActiveChoreography { return false }
         if projA != projB && morph < 0.999 { return false }
         if emoteA != emoteB && emoteMorph < 0.999 { return false }
-        if blinkTimer > 0.001 || blink > 0.004 { return false }
+        if blinkTimer > 0.001 || blink > 0.004 || pendingDoubleBlinkDelay > 0.001 { return false }
+        if abs(eyeSquash - 1.0) > 0.005 || abs(squashVel) > 0.01 { return false }
         let velMag = abs(yawVel) + abs(pitchVel) + abs(rollVel) + abs(gazeVelX) + abs(gazeVelY)
         if velMag > 0.01 { return false }
         let (effLookX, effLookY) = effectiveLookTarget
@@ -1153,30 +1370,57 @@ public final class LivingOrbAnimator {
 
         stepSpring(pos: &eyeGazeX, vel: &gazeVelX, target: effLookX, k: 185.0, d: 21.0, dt: dt)
         stepSpring(pos: &eyeGazeY, vel: &gazeVelY, target: effLookY, k: 185.0, d: 21.0, dt: dt)
+        stepSpring(pos: &eyeSquash, vel: &squashVel, target: 1.0, k: 215.0, d: 14.5, dt: dt)
+        eyeSquash = max(0.70, min(1.30, eyeSquash))
 
-        // 4. Organic biological dual-lid blink cycle (active while Eyes projection is visible)
+        // 4. Organic biological dual-lid blink cycle with occasional Pixar double-blink (active while Eyes visible)
         if projB == .eyes || projA == .eyes {
             if blinkTimer > 0 {
                 blinkTimer = max(0, blinkTimer - dt)
-                let u = 1.0 - (blinkTimer / 0.19)
+                let u = 1.0 - (blinkTimer / max(0.05, blinkDuration))
                 if u < 0.38 {
                     let s = u / 0.38
                     blink = s * s * (3.0 - 2.0 * s)
                 } else {
+                    if !blinkOpeningBounceFired {
+                        blinkOpeningBounceFired = true
+                        squashVel = max(-5.0, min(5.0, squashVel + 1.35))
+                    }
                     let s = (u - 0.38) / 0.62
                     blink = 1.0 - s * s * (3.0 - 2.0 * s)
                 }
+                if blinkTimer <= 0 {
+                    blink = 0
+                    blinkOpeningBounceFired = false
+                }
+            } else if pendingDoubleBlinkDelay > 0 {
+                blink = 0
+                pendingDoubleBlinkDelay = max(0, pendingDoubleBlinkDelay - dt)
+                if pendingDoubleBlinkDelay <= 0 {
+                    blinkDuration = 0.15
+                    blinkTimer = blinkDuration
+                    blinkOpeningBounceFired = false
+                }
             } else {
                 blink = 0
+                blinkOpeningBounceFired = false
                 nextBlinkIn -= dt
                 if nextBlinkIn <= 0 {
-                    blinkTimer = 0.19
+                    blinkCycleCount &+= 1
+                    blinkDuration = 0.19
+                    blinkTimer = blinkDuration
+                    blinkOpeningBounceFired = false
+                    if blinkCycleCount % 4 == 0 {
+                        pendingDoubleBlinkDelay = 0.11
+                    }
                     nextBlinkIn = 3.4 + 1.8 * sin(Float(audioLevel * 5.0 + headYaw * 7.0)).magnitude
                 }
             }
         } else {
             blink = 0
             blinkTimer = 0
+            pendingDoubleBlinkDelay = 0
+            blinkOpeningBounceFired = false
         }
     }
 
@@ -1196,7 +1440,9 @@ public final class LivingOrbAnimator {
             blink: blink,
             eyeGazeX: eyeGazeX,
             eyeGazeY: eyeGazeY,
-            audioLevel: audioLevel
+            audioLevel: audioLevel,
+            eyeSquash: eyeSquash,
+            eyeColor: eyeColor
         )
     }
 
@@ -1210,11 +1456,42 @@ public final class LivingOrbAnimator {
         return (targetLookX, targetLookY)
     }
 
-    private func activateBeat(_ beat: LivingOrbBeat) {
+    private func activateBeat(_ beat: LivingOrbBeat, applyExpressionImpulse: Bool = true) {
         activeBeat = beat
         activeBeatRemaining = beat.duration
         applyProjectionTarget(beat.projection)
         setTargetEmote(beat.emote)
+        // Subtle physically weighted spring nod/tilt & squash-pop impulse on expression beats (always settles back to 0Hz)
+        if applyExpressionImpulse && beat.projection == .eyes {
+            switch beat.emote {
+            case .joyful, .amazed, .love:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 1.25))
+                squashVel = max(-5.0, min(5.0, squashVel + 1.85))
+            case .surprised:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 1.05))
+                squashVel = max(-5.0, min(5.0, squashVel + 2.25))
+            case .proud:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 0.90))
+                rollVel = max(-3.5, min(3.5, rollVel - 0.70))
+                squashVel = max(-5.0, min(5.0, squashVel + 0.85))
+            case .happy, .wink:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 0.75))
+                rollVel = max(-3.5, min(3.5, rollVel + (beat.emote == .wink ? 0.95 : -0.55)))
+                squashVel = max(-5.0, min(5.0, squashVel + 1.15))
+            case .skeptical, .confused:
+                rollVel = max(-3.5, min(3.5, rollVel + 1.05))
+                squashVel = max(-5.0, min(5.0, squashVel + 0.65))
+            case .thinking:
+                pitchVel = max(-3.5, min(3.5, pitchVel + 0.65))
+                rollVel = max(-3.5, min(3.5, rollVel + 0.75))
+                squashVel = max(-5.0, min(5.0, squashVel + 0.55))
+            case .sleepy:
+                pitchVel = max(-3.5, min(3.5, pitchVel - 0.85))
+                squashVel = max(-5.0, min(5.0, squashVel - 1.05))
+            default:
+                break
+            }
+        }
     }
 
     private func applyProjectionTarget(_ next: LivingOrbProjection) {
@@ -1224,6 +1501,8 @@ public final class LivingOrbAnimator {
         morph = 0.0
         if next == .eyes {
             triggerAnticipationBlink()
+        } else if next == .eureka {
+            pitchVel = max(-3.5, min(3.5, pitchVel + 1.10))
         }
     }
 
@@ -1231,8 +1510,10 @@ public final class LivingOrbAnimator {
         guard projB == .eyes else { return 0.0 }
         switch emote {
         case .skeptical: return 0.11
+        case .thinking: return 0.10
         case .confused: return 0.19
         case .wink: return -0.08
+        case .proud: return -0.10
         case .curious: return 0.03
         case .love: return -0.05
         default: return 0.0

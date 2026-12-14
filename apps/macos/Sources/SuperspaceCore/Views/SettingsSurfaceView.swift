@@ -7,6 +7,7 @@ import simd
 /// Interactive actions emitted by the open-canvas Settings companion surface.
 public enum SettingsSurfaceAction: Equatable, Sendable {
     case setLightMode(Bool)
+    case setCompanionEyeColor(LivingOrbEyeColor)
     case setPresentationMode(WindowPresentationMode)
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
@@ -176,9 +177,9 @@ public enum SettingsSurfaceView {
             cursorY += 48
         }
 
-        // MARK: 2. Appearance (Dark / Light) & Presence (Window / OS Space + Auto-tuck orb)
+        // MARK: 2. Appearance (Dark / Light), Companion Eyes & Presence (Window / OS Space + Auto-tuck orb)
         do {
-            let blockH: Float = 166
+            let blockH: Float = 224
             if scrollVP.isVisible(y: cursorY, height: blockH) {
                 let y = drawY(cursorY)
                 UIPrimitives.drawFieldLabel(
@@ -205,7 +206,78 @@ public enum SettingsSurfaceView {
                     appendHit(segRects[1], action: .setLightMode(true))
                 }
 
-                let presY = y + 66
+                // Quiet Companion eye color swatch row (fits cleanly inside narrow 210pt slots incl. ±3pt hit pads)
+                let eyeY = y + 64
+                UIPrimitives.drawFieldLabel(
+                    ctx: ctx,
+                    text: "Companion eyes · \(state.companionEyeColor.label)",
+                    x: leftX,
+                    y: eyeY,
+                    opacity: alpha,
+                    clipPx: slotClip
+                )
+                let colorCount = Float(LivingOrbEyeColor.allCases.count)
+                let hitPad: Float = 3.0
+                let usableW = max(120.0, contentW - hitPad * 2.0)
+                let dotSize: Float = min(22.0, floor((usableW - max(0.0, colorCount - 1.0) * 6.0) / max(1.0, colorCount)))
+                let dotGap: Float = min(10.0, max(4.0, floor((usableW - colorCount * dotSize) / max(1.0, colorCount - 1.0))))
+                let dotStartX = leftX + hitPad
+                let dotY = eyeY + 21
+                for (idx, preset) in LivingOrbEyeColor.allCases.enumerated() {
+                    let dx = dotStartX + Float(idx) * (dotSize + dotGap)
+                    let selected = (preset == state.companionEyeColor)
+                    if selected {
+                        ctx.addSolidRect(
+                            x: dx - 2.5,
+                            y: dotY - 2.5,
+                            w: dotSize + 5.0,
+                            h: dotSize + 5.0,
+                            radius: (dotSize + 5.0) * 0.5,
+                            fill: pal.textPrimary,
+                            opacity: alpha * 0.90,
+                            clipPx: slotClip
+                        )
+                        ctx.addSolidRect(
+                            x: dx - 1.0,
+                            y: dotY - 1.0,
+                            w: dotSize + 2.0,
+                            h: dotSize + 2.0,
+                            radius: (dotSize + 2.0) * 0.5,
+                            fill: state.lightModeTarget
+                                ? SIMD4<Float>(0.95, 0.96, 0.97, 0.96)
+                                : SIMD4<Float>(0.06, 0.07, 0.10, 0.96),
+                            opacity: alpha,
+                            clipPx: slotClip
+                        )
+                    }
+                    ctx.addSolidRect(
+                        x: dx,
+                        y: dotY,
+                        w: dotSize,
+                        h: dotSize,
+                        radius: dotSize * 0.5,
+                        fill: preset.swatchColor,
+                        opacity: alpha * (selected ? 1.0 : 0.84),
+                        clipPx: slotClip
+                    )
+                    // Subtle top-left studio catchlight glint on each eye-color bead
+                    ctx.addSolidRect(
+                        x: dx + 5.0,
+                        y: dotY + 4.5,
+                        w: 4.5,
+                        h: 4.5,
+                        radius: 2.25,
+                        fill: SIMD4<Float>(1.0, 1.0, 1.0, 0.72),
+                        opacity: alpha,
+                        clipPx: slotClip
+                    )
+                    appendHit(
+                        CGRect(x: CGFloat(dx - 3), y: CGFloat(dotY - 3), width: CGFloat(dotSize + 6), height: CGFloat(dotSize + 6)),
+                        action: .setCompanionEyeColor(preset)
+                    )
+                }
+
+                let presY = y + 124
                 UIPrimitives.drawFieldLabel(
                     ctx: ctx,
                     text: "Presence",
@@ -277,7 +349,7 @@ public enum SettingsSurfaceView {
                     clipPx: slotClip
                 )
             }
-            cursorY += 196
+            cursorY += 254
         }
 
         drawHairline(at: cursorY)

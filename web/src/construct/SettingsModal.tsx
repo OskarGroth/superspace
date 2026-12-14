@@ -12,7 +12,10 @@ import { disablePush, enablePush, getPushStatus, sendTestPush, type PushClientSt
 import { fetchTranscribeStatus, type TranscribeStatusClient } from '../VoiceButton.tsx';
 import {
   backgroundStore,
+  COMPANION_EYE_COLORS,
+  eyeColorStore,
   setBackgroundStyle,
+  setCompanionEyeColor,
   setTheme,
   themeStore,
   type BackgroundStyle,
@@ -76,6 +79,7 @@ const SHORTCUTS: [string, string][] = [
 export function SettingsModal(props: SettingsModalProps) {
   const activeTheme = fromStore(themeStore);
   const activeBg = fromStore(backgroundStore);
+  const activeEyeColor = fromStore(eyeColorStore);
   const activeDefaultMode = fromStore(defaultPermissionModeStore);
   const bridge = desktopBridge();
   const hasAppIconPicker = Boolean(bridge?.getAppIconMode && bridge?.setAppIconMode);
@@ -342,6 +346,54 @@ export function SettingsModal(props: SettingsModalProps) {
                       </span>
                       <span class="settings-theme-hint">{opt.hint}</span>
                     </div>
+                  </button>
+                )}
+              </For>
+            </div>
+          </section>
+
+          <section class="settings-section" aria-labelledby="settings-eye-color-label">
+            <div class="settings-section-head">
+              <span id="settings-eye-color-label" class="settings-section-title">
+                Companion eyes
+              </span>
+              <span class="settings-eye-color-value">
+                {COMPANION_EYE_COLORS.find((c) => c.id === activeEyeColor())?.label ?? 'Glacier'}
+              </span>
+            </div>
+
+            <div class="settings-eye-color-row" role="radiogroup" aria-label="Companion eye color">
+              <For each={COMPANION_EYE_COLORS}>
+                {(opt, idx) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={activeEyeColor() === opt.id ? 'true' : 'false'}
+                    tabindex={activeEyeColor() === opt.id ? 0 : -1}
+                    aria-label={opt.label}
+                    title={opt.label}
+                    class={['settings-eye-swatch', { active: activeEyeColor() === opt.id }]}
+                    style={{ '--eye-swatch': opt.swatch }}
+                    onClick={() => setCompanionEyeColor(opt.id)}
+                    onKeyDown={(e) => {
+                      const len = COMPANION_EYE_COLORS.length;
+                      let nextIdx = -1;
+                      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx() + 1) % len;
+                      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = (idx() - 1 + len) % len;
+                      else if (e.key === 'Home') nextIdx = 0;
+                      else if (e.key === 'End') nextIdx = len - 1;
+                      if (nextIdx < 0) return;
+                      e.preventDefault();
+                      const nextOpt = COMPANION_EYE_COLORS[nextIdx];
+                      if (!nextOpt) return;
+                      setCompanionEyeColor(nextOpt.id);
+                      const group = e.currentTarget.parentElement;
+                      const radios = group?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                      radios?.[nextIdx]?.focus();
+                    }}
+                  >
+                    <span class="settings-eye-swatch-dot" aria-hidden="true" />
+                    <span class="settings-eye-swatch-label">{opt.label}</span>
                   </button>
                 )}
               </For>
