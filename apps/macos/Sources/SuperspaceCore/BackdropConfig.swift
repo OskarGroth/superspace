@@ -8,12 +8,18 @@ public enum BackdropStyle: String, CaseIterable, Codable, Equatable, Sendable {
     case contours
     case void
     case aurora
+    case fold
+    case caustics
+    case horizon
 
     public var label: String {
         switch self {
         case .contours: return "Contours"
         case .void: return "Void"
         case .aurora: return "Aurora"
+        case .fold: return "Fold"
+        case .caustics: return "Caustics"
+        case .horizon: return "Horizon"
         }
     }
 
@@ -22,6 +28,30 @@ public enum BackdropStyle: String, CaseIterable, Codable, Equatable, Sendable {
         case .contours: return 1.0
         case .void: return 2.0
         case .aurora: return 3.0
+        case .fold: return 4.0
+        case .caustics: return 5.0
+        case .horizon: return 6.0
+        }
+    }
+
+    /// Parses canonical raw values as well as friendly agent aliases (e.g. `"obsidian-fold"`, `"opal-horizon"`).
+    public static func parse(_ raw: String) -> BackdropStyle? {
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+            .replacingOccurrences(of: " ", with: "-")
+        if let exact = BackdropStyle(rawValue: norm) {
+            return exact
+        }
+        switch norm {
+        case "obsidian-fold", "liquid-fold", "obsidianfold":
+            return .fold
+        case "caustic-veil", "caustic", "causticveil":
+            return .caustics
+        case "opal-horizon", "porcelain-horizon", "opal", "opalhorizon", "porcelainhorizon":
+            return .horizon
+        default:
+            return nil
         }
     }
 }
@@ -112,7 +142,7 @@ public enum BackdropEnvironment: String, CaseIterable, Codable, Equatable, Senda
     ) {
         switch self {
         case .obsidian:
-            // Pure crisp architectural alabaster (Gestalt-grade neutral light surface)
+            // Pure crisp architectural alabaster (Light Opal neutral surface)
             return (
                 bg: SIMD3<Float>(0.952, 0.952, 0.958),
                 primary: SIMD3<Float>(0.865, 0.867, 0.876),
@@ -400,10 +430,8 @@ public struct BackdropConfig: Codable, Equatable, Sendable {
         }
 
         var style: BackdropStyle = .void
-        if let rawStyle = (dict["style"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           let parsedStyle = BackdropStyle(rawValue: rawStyle) {
+        if let rawStyle = dict["style"] as? String,
+           let parsedStyle = BackdropStyle.parse(rawStyle) {
             style = parsedStyle
         }
 

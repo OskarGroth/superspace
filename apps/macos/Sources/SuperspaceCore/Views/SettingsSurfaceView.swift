@@ -191,8 +191,8 @@ public enum SettingsSurfaceView {
             category: .appearance,
             group: "Backdrop",
             title: "Backdrop atmosphere",
-            subtitle: "Void rests silently at 0Hz; Aurora drifts softly behind content",
-            keywords: ["void", "aurora", "shader", "background", "backdrop", "motion"]
+            subtitle: "Void rests at 0Hz; living shaders breathe softly",
+            keywords: ["void", "fold", "obsidian", "caustic", "caustics", "veil", "horizon", "opal", "porcelain", "aurora", "shader", "background", "backdrop", "motion"]
         ),
         SettingsRowDescriptor(
             id: .backdropPalette,
@@ -1038,8 +1038,15 @@ public enum SettingsSurfaceView {
         switch id {
         case .ambientAutoTuck, .fiveFingerExpose, .voiceHoldToTalk, .voiceAutoSend, .advancedHud:
             return (36, 20)
-        case .presentationMode, .theme, .backdropAtmosphere:
+        case .presentationMode, .theme:
             return (min(176, innerW), 28)
+        case .backdropAtmosphere:
+            let w = min(348, innerW)
+            if w < 228 {
+                return (w, 86) // 3 compact rows (2+2+1) so "Caustics" never clips at ultra-narrow widths
+            }
+            let twoRows = isNarrowCard || (w < 328)
+            return (w, twoRows ? 56 : 28)
         case .activeSessionMode:
             return (min(232, innerW), 28)
         case .companionExpressivity, .companionIdleStyle:
@@ -1049,12 +1056,12 @@ public enum SettingsSurfaceView {
         case .voiceWakePhrase:
             return (min(264, innerW), 28)
         case .backdropPalette:
-            let w = min(312, innerW)
-            let twoRows = isNarrowCard || (w < 284)
+            let w = min(356, innerW)
+            let twoRows = isNarrowCard || (w < 344)
             return (w, twoRows ? 56 : 26)
         case .backdropCustomActions:
-            let w = min(264, innerW)
-            let twoRows = (w < 248)
+            let w = min(296, innerW)
+            let twoRows = (w < 276)
             return (w, twoRows ? 60 : 28)
         case .companionPresets:
             let w = innerW
@@ -1233,19 +1240,65 @@ public enum SettingsSurfaceView {
             }
 
         case .backdropAtmosphere:
-            let styles: [BackdropStyle] = [.void, .aurora]
-            // Never falsely highlight Void when a legacy saved Contours backdrop is active (-1 = none selected).
-            let selectedIdx = styles.firstIndex(of: backdrop.style) ?? -1
-            let rects = UIPrimitives.drawSegmentedControl(
-                ctx: ctx,
-                labels: styles.map(\.label),
-                selectedIndex: selectedIdx,
-                amberIndex: nil,
-                x: cx, y: cy, w: cw, h: ch,
-                clipPx: clipPx
-            )
-            for (idx, r) in rects.enumerated() where idx < styles.count {
-                appendHit(r, .setBackdropStyle(styles[idx]), clipBounds)
+            let styles: [BackdropStyle] = [.void, .fold, .caustics, .horizon, .aurora]
+            if ch >= 76 {
+                let rows: [[BackdropStyle]] = [[.void, .fold], [.caustics, .horizon], [.aurora]]
+                for (rowIdx, rowStyles) in rows.enumerated() {
+                    let ry = cy + Float(rowIdx) * 30
+                    let selectedIdx = rowStyles.firstIndex(of: backdrop.style) ?? -1
+                    let rects = UIPrimitives.drawSegmentedControl(
+                        ctx: ctx,
+                        labels: rowStyles.map(\.label),
+                        selectedIndex: selectedIdx,
+                        amberIndex: nil,
+                        x: cx, y: ry, w: cw, h: 26,
+                        clipPx: clipPx
+                    )
+                    for (idx, r) in rects.enumerated() where idx < rowStyles.count {
+                        appendHit(r, .setBackdropStyle(rowStyles[idx]), clipBounds)
+                    }
+                }
+            } else if ch >= 48 {
+                let topStyles: [BackdropStyle] = [.void, .fold, .caustics]
+                let bottomStyles: [BackdropStyle] = [.horizon, .aurora]
+                let topIdx = topStyles.firstIndex(of: backdrop.style) ?? -1
+                let bottomIdx = bottomStyles.firstIndex(of: backdrop.style) ?? -1
+                let topRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: topStyles.map(\.label),
+                    selectedIndex: topIdx,
+                    amberIndex: nil,
+                    x: cx, y: cy, w: cw, h: 26,
+                    clipPx: clipPx
+                )
+                for (idx, r) in topRects.enumerated() where idx < topStyles.count {
+                    appendHit(r, .setBackdropStyle(topStyles[idx]), clipBounds)
+                }
+                let bottomRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: bottomStyles.map(\.label),
+                    selectedIndex: bottomIdx,
+                    amberIndex: nil,
+                    x: cx, y: cy + 30, w: cw, h: 26,
+                    clipPx: clipPx
+                )
+                for (idx, r) in bottomRects.enumerated() where idx < bottomStyles.count {
+                    appendHit(r, .setBackdropStyle(bottomStyles[idx]), clipBounds)
+                }
+            } else {
+                // Never falsely highlight Void when a legacy saved Contours backdrop is active (-1 = none selected).
+                let selectedIdx = styles.firstIndex(of: backdrop.style) ?? -1
+                let rects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: styles.map(\.label),
+                    selectedIndex: selectedIdx,
+                    amberIndex: nil,
+                    x: cx, y: cy, w: cw, h: ch,
+                    clipPx: clipPx
+                )
+                for (idx, r) in rects.enumerated() where idx < styles.count {
+                    appendHit(r, .setBackdropStyle(styles[idx]), clipBounds)
+                }
             }
 
         case .backdropPalette:
@@ -1310,7 +1363,7 @@ public enum SettingsSurfaceView {
                 )
                 appendHit(resetRect, .resetBackdropDefaults, clipBounds)
             } else {
-                let resetW: Float = min(102, max(82, Float(atlas.measureWidth(text: resetLabel, role: .medium, sizePt: 11.5)) + 16))
+                let resetW: Float = min(122, max(92, Float(atlas.measureWidth(text: resetLabel, role: .medium, sizePt: 11.5)) + 26))
                 let gap: Float = 6
                 let custW = max(96, cw - resetW - gap)
                 let custCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(custW), height: CGFloat(ch))

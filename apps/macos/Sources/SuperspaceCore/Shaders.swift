@@ -154,6 +154,30 @@ inline float fbm2(float2 p) {
     return v;
 }
 
+inline float valueNoiseC2(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    // Quintic C2 interpolation prevents specular normal kinks on liquid-glass surfaces
+    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+inline float fbm3C2(float2 p) {
+    const float2x2 rot = float2x2(float2(0.80, 0.60), float2(-0.60, 0.80));
+    float v = 0.0;
+    float amp = 0.52;
+    for (int i = 0; i < 3; i++) {
+        v += amp * valueNoiseC2(p);
+        p = rot * p * 2.02 + float2(13.7, 29.3);
+        amp *= 0.48;
+    }
+    return v;
+}
+
 inline float terrainHeight(float2 p, float t) {
     float2 w = float2(
         fbm2(p * 0.95 + float2(t * 0.08, -t * 0.05)),
@@ -304,7 +328,438 @@ vertex FullscreenOut fullscreenVertex(uint vid [[vertex_id]]) {
 // Style 1 (or <=1, default): Contours — 3D sculpted topographic glass ribbons
 // Style 2: Void — Ultra-calm obsidian/alabaster atmospheric horizon gradient
 // Style 3: Aurora — Slow sculptural volumetric silk aurora curtains
+// Style 4: Fold — Sculpted liquid-obsidian / glazed-opal architectural drape
+// Style 5: Caustics — Refracted frosted-glass skylight caustics
+// Style 6: Horizon — Curved opalescent Fresnel meniscus & still liquid mirror
 // ============================================================================
+
+// Thin-film precious opal play-of-color (low-saturation architectural mineral iridescence).
+// Cycles smoothly through pearl rose-peach, glacial opal aqua, and moonstone iris-lavender.
+inline float3 opalIridescence(float phase) {
+    float s0 = 0.5 + 0.5 * cos(phase);
+    float s1 = 0.5 + 0.5 * cos(phase - 2.0943951);
+    float s2 = 0.5 + 0.5 * cos(phase - 4.1887902);
+    float3 rosePearl = float3(0.996, 0.888, 0.896);
+    float3 aquaOpal  = float3(0.828, 0.962, 0.976);
+    float3 irisPearl = float3(0.918, 0.892, 0.996);
+    float wSum = max(s0 + s1 + s2, 0.001);
+    return (rosePearl * s0 + aquaOpal * s1 + irisPearl * s2) / wSum;
+}
+
+// Preserves 100% pure studio obsidian/opal calibration when the default Obsidian
+// palette is active (`hasPaletteTint <= 0.5`), while smoothly harmonizing with
+// Twilight/Midnight/Dawn or any custom agent hex overrides (including achromatic or bg-only).
+inline float3 applyBackdropPaletteTint(
+    float3 col,
+    float lightMode,
+    float hasPaletteTint,
+    float3 u_bg,
+    float3 u_primary,
+    float3 u_secondary,
+    float3 u_accent
+) {
+    if (hasPaletteTint <= 0.5) {
+        return col;
+    }
+    float colLuma = dot(col, float3(0.299, 0.587, 0.114));
+    float3 darkMid = mix(u_primary, u_secondary, 0.50);
+    float3 darkHighlight = mix(darkMid, u_accent, clamp(colLuma * 2.4, 0.0, 1.0));
+    float3 darkTarget = mix(u_bg, darkHighlight, clamp(colLuma * 3.0, 0.0, 1.0));
+    float3 lightMid = mix(u_primary, u_secondary, 0.48);
+    float3 lightHighlight = mix(u_bg, u_accent, clamp((colLuma - 0.80) * 4.5, 0.0, 1.0));
+    float3 lightTarget = mix(lightMid, lightHighlight, clamp((colLuma - 0.72) * 3.4, 0.0, 1.0));
+    float3 target = mix(darkTarget, lightTarget, lightMode);
+    float amount = mix(0.48, 0.36, lightMode);
+    return clamp(mix(col, target, amount), 0.0, 1.0);
+}
+
+// --- Style 4: Obsidian Fold helpers ---
+
+inline float foldCrestY(float x, float t) {
+    float drift = t * 0.052;
+    float apex = 0.37 + 0.022 * sin(drift * 0.72);
+    float dx = x - apex;
+    float shoulderLeft = 0.375 + 0.042 * sin(x * 3.0 + drift * 0.75) + 0.018 * cos(x * 1.8 - drift * 0.45);
+    float asymDx = dx < 0.0 ? dx * 2.85 : dx * 3.65;
+    float peak = 0.155 * exp(-(asymDx * asymDx));
+    float slopeRight = 0.295 * smoothstep(apex - 0.03, 0.96, x);
+    float tailLift = 0.052 * smoothstep(0.68, 1.05, x) * (0.86 + 0.14 * sin(drift * 0.85 + 1.1));
+    return shoulderLeft + peak - slopeRight + tailLift;
+}
+
+inline float backCrestY(float x, float t) {
+    float drift = t * 0.040;
+    float dx = (x - 0.76 - 0.025 * cos(drift * 0.6)) * 2.35;
+    return 0.445
+        + 0.072 * exp(-(dx * dx))
+        - 0.115 * smoothstep(0.05, 0.65, 1.0 - x)
+        + 0.016 * sin(x * 3.9 - drift);
+}
+
+inline float foldSurfaceHeight(float2 uv, float crestY, float t) {
+    float depth = max(crestY - uv.y, 0.0);
+    float convexBody = 0.22 * (1.0 - exp(-depth * 9.5)) + 0.12 * sqrt(depth + 0.0032);
+
+    float drift = t * 0.058;
+    float flowA = sin(uv.x * 4.2 + uv.y * 2.8 + drift * 0.85) * 0.36;
+    float flowB = cos(uv.x * 2.6 - uv.y * 4.4 - drift * 0.68) * 0.34;
+
+    float2 lobePos = (uv - float2(0.28 + 0.015 * sin(drift * 0.5), 0.275 + 0.01 * cos(drift * 0.4))) * float2(3.6, 5.2);
+    float mainLobe = 0.145 * exp(-dot(lobePos, lobePos));
+
+    float creaseCoord1 = (uv.y - (0.31 + (uv.x - 0.20) * 0.48 + 0.032 * sin(uv.x * 7.5 + drift))) * 18.5;
+    float pinchedCrease1 = -0.048 * exp(-(creaseCoord1 * creaseCoord1)) * smoothstep(0.015, 0.14, depth) * (1.0 - smoothstep(0.12, 0.58, uv.x));
+
+    float creaseCoord2 = (uv.y - (crestY - 0.055 - 0.024 * sin(uv.x * 6.2 - drift * 0.7))) * 22.0;
+    float flankCrease = -0.036 * exp(-(creaseCoord2 * creaseCoord2)) * smoothstep(0.32, 0.68, uv.x) * smoothstep(0.01, 0.12, depth);
+
+    float fluidWaves =
+        0.046 * sin((uv.x * 6.4 + uv.y * 5.8 + flowA * 1.45) + drift * 0.8) * smoothstep(0.01, 0.22, depth)
+        + 0.028 * cos((uv.x * 9.2 - uv.y * 5.2 + flowB * 1.55) - drift * 0.65) * smoothstep(0.02, 0.28, depth);
+
+    float lowerArcY = 0.088 + 0.042 * sin(uv.x * 3.1 - 0.5 + drift * 0.55) + 0.018 * cos(uv.x * 5.4);
+    float lowerDelta = (uv.y - lowerArcY) * 19.0;
+    float lowerRibbon = 0.056 * exp(-(lowerDelta * lowerDelta));
+
+    return convexBody + mainLobe + pinchedCrease1 + flankCrease + fluidWaves + lowerRibbon;
+}
+
+inline float3 sampleStudioSoftbox(float3 R, float lightMode, float breath) {
+    float2 sbPos = R.xy - float2(-0.22, 0.28);
+    float boxDist = length(sbPos * float2(1.55, 2.05));
+    float primaryBox = pow(max(1.0 - smoothstep(0.10, 0.84, boxDist), 0.0), 1.45);
+    float boxCore = 1.0 - smoothstep(0.04, 0.46, boxDist);
+
+    float warmD = (R.y - 0.10 + R.x * 0.42) * 5.4;
+    float warmStrip = exp(-(warmD * warmD)) * (1.0 - smoothstep(0.15, 0.76, boxDist));
+
+    float rimD = (R.y - 0.52 - R.x * 0.24) * 8.5;
+    float rimStrip = exp(-(rimD * rimD)) * smoothstep(-0.35, 0.65, R.x);
+
+    float bounceD = (R.y + 0.28 - R.x * 0.14) * 8.2;
+    float lowerBounce = exp(-(bounceD * bounceD));
+
+    float3 darkCool = float3(0.36, 0.46, 0.59);
+    float3 darkCore = float3(0.54, 0.62, 0.72);
+    float3 darkWarm = float3(0.72, 0.62, 0.56);
+    float3 darkRim  = float3(0.64, 0.72, 0.82);
+    float3 darkEnv  = darkCool * (primaryBox * 0.72)
+                    + darkCore * (boxCore * 0.24)
+                    + darkWarm * (warmStrip * 0.30)
+                    + darkRim  * (rimStrip * 0.48 + lowerBounce * 0.32);
+
+    float3 lightBase = float3(0.825, 0.822, 0.825);
+    float3 lightCool = float3(0.992, 0.995, 1.000);
+    float3 lightWarm = float3(0.975, 0.946, 0.928);
+    float3 lightEnv  = mix(lightBase, lightCool, clamp(primaryBox * 0.92 + boxCore * 0.35 + rimStrip * 0.62, 0.0, 1.0));
+    lightEnv = mix(lightEnv, lightWarm, clamp(warmStrip * 0.55, 0.0, 0.55));
+    lightEnv += float3(0.045, 0.048, 0.055) * lowerBounce;
+
+    return mix(darkEnv * breath, lightEnv * (0.988 + 0.020 * (breath - 1.0)), lightMode);
+}
+
+inline float3 renderObsidianFold(
+    float2 uv,
+    float aspect,
+    float resY,
+    float t,
+    float lightMode,
+    float activePulse,
+    float intensity
+) {
+    float breath = 1.0 + 0.035 * sin(t * 0.32) + activePulse * (0.12 * sin(t * 1.45) + 0.09);
+    float strength = mix(0.68, 1.24, clamp(intensity * 0.5, 0.0, 1.0));
+
+    float skyGrad = smoothstep(0.16, 1.0, uv.y);
+    float2 domeDelta = (uv - float2(0.45, 0.74)) * float2(aspect * 0.54, 1.05);
+    float studioDom = exp(-dot(domeDelta, domeDelta) * 1.18);
+
+    float3 darkSky = mix(float3(0.056, 0.058, 0.066), float3(0.030, 0.031, 0.035), skyGrad);
+    darkSky += float3(0.026, 0.029, 0.036) * studioDom * breath;
+
+    float3 lightSky = mix(float3(0.876, 0.862, 0.850), float3(0.934, 0.928, 0.922), skyGrad);
+    lightSky += float3(0.024, 0.022, 0.020) * studioDom;
+
+    float3 col = mix(darkSky, lightSky, lightMode);
+
+    float bCrest = backCrestY(uv.x, t);
+    float bMask = 1.0 - smoothstep(-0.003, 0.005, uv.y - bCrest);
+    if (bMask > 0.001) {
+        float bDepth = max(bCrest - uv.y, 0.0);
+        float bRim = exp(-bDepth * 52.0);
+        float bGlow = exp(-bDepth * 10.5) * smoothstep(0.38, 0.96, uv.x);
+        float3 darkBack = mix(float3(0.016, 0.018, 0.022), float3(0.044, 0.050, 0.060), bGlow)
+                        + float3(0.16, 0.19, 0.24) * bRim * 0.52 * breath * strength;
+        float3 lightBack = mix(float3(0.848, 0.838, 0.830), float3(0.916, 0.910, 0.905), bGlow)
+                         + float3(0.092, 0.094, 0.098) * bRim;
+        col = mix(col, mix(darkBack, lightBack, lightMode), bMask * 0.84);
+    }
+
+    float crestY = foldCrestY(uv.x, t);
+    float signedDist = uv.y - crestY;
+    float aaWidth = max(fwidth(signedDist) * 1.1, 1.6 / max(resY * 0.5, 420.0));
+    float foldMask = 1.0 - smoothstep(-aaWidth, aaWidth, signedDist);
+
+    float edgeHalo = exp(-pow(max(signedDist, 0.0) * 20.0, 1.45)) * (1.0 - foldMask);
+    col += mix(float3(0.036, 0.042, 0.054), float3(-0.026, -0.025, -0.023), lightMode) * edgeHalo * 0.52;
+
+    if (foldMask > 0.001) {
+        float2 epsX = float2(0.0020, 0.0);
+        float2 epsY = float2(0.0, 0.0020);
+        float cR = foldCrestY(uv.x + epsX.x, t);
+        float cL = foldCrestY(uv.x - epsX.x, t);
+
+        float hR = foldSurfaceHeight(uv + epsX, cR, t);
+        float hL = foldSurfaceHeight(uv - epsX, cL, t);
+        float hU = foldSurfaceHeight(uv + epsY, crestY, t);
+        float hD = foldSurfaceHeight(uv - epsY, crestY, t);
+
+        float dhdx = (hR - hL) / (2.0 * epsX.x);
+        float dhdy = (hU - hD) / (2.0 * epsY.y);
+        float3 N = normalize(float3(-dhdx * 0.56, -dhdy * 0.56, 1.0));
+        float3 V = normalize(float3(-(uv.x - 0.48) * 0.30, -(uv.y - 0.40) * 0.24, 1.0));
+        float3 R = reflect(-V, N);
+
+        float NdotV = clamp(dot(N, V), 0.0, 1.0);
+        float fresnel = 0.055 + 0.945 * pow(max(1.0 - NdotV, 0.0), 3.8);
+
+        float3 envSpec = sampleStudioSoftbox(R, lightMode, breath);
+
+        float3 Lkey = normalize(float3(-0.38, 0.62, 0.68));
+        float3 Hkey = normalize(Lkey + V);
+        float NdotH = max(dot(N, Hkey), 0.0);
+        float specBroad = pow(NdotH, 18.0);
+        float specCrisp = pow(NdotH, 96.0);
+        float diffWrap  = clamp(dot(N, Lkey) * 0.5 + 0.5, 0.0, 1.0);
+
+        float depthFromCrest = max(crestY - uv.y, 0.0);
+        float crestRim = exp(-depthFromCrest * 115.0) * (0.42 + 0.58 * smoothstep(0.04, 0.46, uv.x));
+        float shoulderD = (depthFromCrest - 0.018) * 58.0;
+        float crestShoulder = exp(-(shoulderD * shoulderD)) * 0.34;
+
+        float3 darkCore = float3(0.004, 0.006, 0.010);
+        float3 darkFold = darkCore
+            + envSpec * (0.28 + 0.72 * fresnel) * 0.74 * strength
+            + float3(0.26, 0.33, 0.44) * (specBroad * 0.22) * breath * strength
+            + float3(0.68, 0.73, 0.80) * (specCrisp * 0.30 + crestRim * 0.48 + crestShoulder * 0.16) * breath * strength;
+        darkFold = min(darkFold, float3(0.32, 0.36, 0.42));
+        darkFold *= 0.82 + 0.18 * smoothstep(0.0, 0.20, uv.y);
+
+        float3 opalValley = float3(0.762, 0.752, 0.746);
+        float3 opalBody   = float3(0.892, 0.886, 0.880);
+        float3 opalBlush  = float3(0.952, 0.924, 0.904);
+        float3 lightFold  = mix(opalValley, opalBody, smoothstep(0.08, 0.92, diffWrap));
+        float valleyAO = clamp(1.0 - N.z, 0.0, 1.0);
+        lightFold = mix(lightFold, float3(0.775, 0.782, 0.796), valleyAO * 0.42);
+        lightFold = mix(lightFold, opalBlush, smoothstep(0.20, 0.80, specBroad) * 0.46);
+        lightFold = mix(lightFold, envSpec, 0.32 + 0.56 * fresnel);
+        // Whisper-delicate glazed-opal Fresnel iridescence along grazing shoulders & crest
+        float3 foldOpal = opalIridescence(uv.x * 2.4 + R.y * 1.8 + t * 0.03);
+        lightFold = mix(lightFold, foldOpal, clamp((fresnel * 0.22 + crestShoulder * 0.28) * strength, 0.0, 0.30));
+        lightFold += float3(0.14, 0.145, 0.155) * (specCrisp * 0.72 + crestRim * 0.85 + crestShoulder * 0.28);
+        lightFold = clamp(lightFold, float3(0.755), float3(0.996));
+
+        float3 foldCol = mix(darkFold, lightFold, lightMode);
+        col = mix(col, foldCol, foldMask);
+    }
+
+    float vig = 1.0 - smoothstep(0.62, 1.56, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
+    col = mix(col * mix(0.84, 0.96, lightMode), col, 0.78 + 0.22 * vig);
+    return col;
+}
+
+// --- Style 5: Caustic Veil helpers ---
+
+inline float causticArcFromWarp(float2 p, float2 w, float t, float seed) {
+    float drift = t * 0.045;
+    float2 q = p + w * 0.58;
+
+    float phaseA = q.x * 3.4 + 0.65 * sin(q.y * 1.65 + drift * 0.72 + seed) + 0.32 * (q.y * q.y);
+    float phaseB = q.x * 2.2 - q.y * 0.85 + 0.58 * cos(q.y * 2.15 - drift * 0.56 - seed);
+    float phaseC = q.x * 4.6 + q.y * 0.55 + 0.42 * sin(q.y * 2.4 + q.x * 1.1 + drift * 0.48);
+
+    float dA = fract(phaseA * 0.52) - 0.5;
+    float sA = dA < 0.0 ? dA * 14.5 : dA * 4.6;
+    float arcA = exp(-(sA * sA));
+
+    float dB = fract(phaseB * 0.48 + 0.28) - 0.5;
+    float sB = dB < 0.0 ? dB * 12.0 : dB * 4.0;
+    float arcB = exp(-(sB * sB));
+
+    float dC = fract(phaseC * 0.42 + 0.61) - 0.5;
+    float sC = dC < 0.0 ? dC * 16.0 : dC * 5.2;
+    float arcC = exp(-(sC * sC));
+
+    return arcA * 0.38 + arcB * 0.32 + arcC * 0.16 + (arcA * arcB) * 0.92 + (arcA * arcC) * 0.45;
+}
+
+inline float3 renderCausticVeil(
+    float2 uv,
+    float aspect,
+    float t,
+    float lightMode,
+    float activePulse,
+    float intensity
+) {
+    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float breath = 1.0 + 0.038 * sin(t * 0.30) + activePulse * (0.14 * sin(t * 1.35) + 0.10);
+    float strength = mix(0.65, 1.30, clamp(intensity * 0.5, 0.0, 1.0));
+
+    const float2x2 tilt = float2x2(float2(0.86, -0.51), float2(0.51, 0.86));
+    float2 tp = tilt * p;
+
+    float bCoreD = (tp.x - 0.12) * 1.15;
+    float beamCore = exp(-(bCoreD * bCoreD)) * smoothstep(-0.72, 0.62, uv.y * 0.72 + uv.x * 0.44);
+    float wWashD = (tp.x + 0.04) * 0.72;
+    float wideWash = exp(-(wWashD * wWashD)) * smoothstep(-0.85, 0.55, uv.y * 0.65 + uv.x * 0.35);
+    float windowMask = clamp(0.18 * wideWash + 0.82 * beamCore, 0.0, 1.0);
+
+    float2 rqVec = (uv - float2(0.38, 0.50)) * float2(1.85, 1.55);
+    float readingQuiet = 1.0 - 0.34 * exp(-dot(rqVec, rqVec));
+
+    // Share low-frequency domain warp across the 3 close dispersion taps (3x cheaper GPU evaluation)
+    float drift = t * 0.045;
+    float seed = 1.3;
+    float2 sharedWarp = float2(
+        fbm3C2(tp * 1.15 + float2(drift * 0.30 + seed, -drift * 0.22)),
+        fbm3C2(tp * 1.05 + float2(-drift * 0.24, drift * 0.26 + seed * 1.7))
+    ) - 0.5;
+
+    float disp = 0.011;
+    float cCool = causticArcFromWarp(tp + float2(-disp, disp * 0.4), sharedWarp, t, seed);
+    float cMid  = causticArcFromWarp(tp, sharedWarp, t, seed);
+    float cWarm = causticArcFromWarp(tp + float2(disp, -disp * 0.4), sharedWarp, t, seed);
+
+    float wallGrad = smoothstep(0.0, 1.0, uv.y * 0.68 + uv.x * 0.32);
+    float2 cpVec = (uv - float2(0.78, 0.88)) * float2(aspect * 0.55, 0.95);
+    float cornerPool = exp(-dot(cpVec, cpVec) * 1.55);
+
+    float3 darkWall = mix(float3(0.026, 0.028, 0.032), float3(0.050, 0.054, 0.062), wallGrad);
+    darkWall += float3(0.032, 0.038, 0.048) * cornerPool * breath;
+
+    float3 darkCaustic = float3(
+        cWarm * 0.112 + cMid * 0.048,
+        cMid  * 0.162,
+        cCool * 0.132 + cMid * 0.060
+    ) * (0.22 + 0.78 * windowMask) * readingQuiet * breath * strength;
+    float3 darkCol = darkWall + darkCaustic;
+
+    float3 lightShadow = float3(0.822, 0.816, 0.810);
+    float3 lightWall   = mix(float3(0.844, 0.838, 0.830), float3(0.886, 0.880, 0.873), wallGrad);
+    lightWall = mix(lightShadow, lightWall, 0.55 + 0.45 * wideWash);
+    float trough = clamp(1.0 - cMid * 1.4, 0.0, 1.0) * windowMask * readingQuiet;
+    lightWall -= float3(0.024, 0.023, 0.021) * trough;
+
+    float3 lightCaustic = float3(
+        cWarm * 0.088 + cMid * 0.046,
+        cMid  * 0.130,
+        cCool * 0.082 + cMid * 0.042
+    ) * (0.20 + 0.80 * windowMask) * readingQuiet * breath * strength;
+    float3 lightCol = lightWall + lightCaustic + float3(0.026, 0.024, 0.020) * cornerPool;
+    lightCol = clamp(lightCol, float3(0.79), float3(0.994));
+
+    float3 col = mix(darkCol, lightCol, lightMode);
+    float vig = 1.0 - smoothstep(0.60, 1.54, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+    col = mix(col * mix(0.84, 0.96, lightMode), col, 0.80 + 0.20 * vig);
+    return col;
+}
+
+// --- Style 6: Opal Horizon (Curved Opalescent Fresnel Meniscus & Still Liquid Mirror) ---
+
+inline float3 renderOpalHorizon(
+    float2 uv,
+    float aspect,
+    float t,
+    float lightMode,
+    float activePulse,
+    float intensity
+) {
+    float drift = t * 0.045;
+    float breath = 1.0 + 0.038 * sin(t * 0.28) + activePulse * (0.14 * sin(t * 1.4) + 0.11);
+    float strength = mix(0.68, 1.28, clamp(intensity * 0.5, 0.0, 1.0));
+
+    float xC = (uv.x - 0.5) * aspect;
+    float sway = 0.007 * sin(drift + xC * 0.75);
+    float horizonY = 0.288 - 0.064 * (xC * xC) + sway;
+    float dy = uv.y - horizonY;
+
+    float2 domeVec = float2(xC * 0.70, (uv.y - horizonY - 0.045) * 1.72);
+    float domeGlow = exp(-dot(domeVec, domeVec) * 2.25) * breath;
+    float2 wideVec = float2(xC * 0.44, (uv.y - horizonY) * 1.08);
+    float wideDome = exp(-dot(wideVec, wideVec) * 1.25);
+
+    float aaDy = max(fwidth(dy) * 1.15, 0.0020);
+    float aboveMask = smoothstep(-aaDy, aaDy * 1.25, dy);
+
+    float mcD = dy * 110.0;
+    float meniscusCore = exp(-(mcD * mcD)) * exp(-(xC * xC) * 0.48);
+    float mwD = (dy - 0.0040) * 58.0;
+    float meniscusWarm = exp(-(mwD * mwD)) * exp(-(xC * xC) * 0.72);
+    float mCoolD = (dy + 0.0052) * 54.0;
+    float meniscusCool = exp(-(mCoolD * mCoolD)) * exp(-(xC * xC) * 0.65);
+    float meniscusHalo = exp(-pow(max(dy, 0.0) * 13.5, 1.35)) * exp(-(xC * xC) * 0.36);
+
+    float planeDepth = max(-dy, 0.0);
+    float perspZ = 1.0 / (planeDepth + 0.058);
+    float ripple = sin(perspZ * 1.05 - t * 0.22 + sin(xC * 1.6 + drift) * 0.55) * 0.5 + 0.5;
+    float rippleFine = cos(perspZ * 2.15 + xC * 2.0 - t * 0.16) * 0.5 + 0.5;
+    float mirrorShimmer = (0.68 * ripple + 0.32 * rippleFine) * exp(-planeDepth * 4.8) * exp(-(xC * xC) * 0.58);
+    float grazingFresnel = exp(-planeDepth * 14.5);
+
+    // Thin-film precious opal dispersion phase shifting smoothly along the curved meniscus & mirror
+    float opalPhase = xC * 2.25 + sin(xC * 1.15 - drift * 0.65) * 0.85 + drift * 0.42;
+    float3 opalSkyPrism = opalIridescence(opalPhase);
+    float3 opalMirrorPrism = opalIridescence(opalPhase + 1.25 + planeDepth * 5.6 + ripple * 0.45);
+    // Chromatic offset for Dark Obsidian black-opal gleam (centered around neutral 1.0)
+    float3 darkOpalTint = mix(float3(0.42, 0.48, 0.56), opalSkyPrism * 0.62, 0.58);
+
+    // Dark Obsidian: deep volcanic void + black-opal Fresnel meniscus + glossy obsidian mirror
+    float3 darkSky = mix(float3(0.040, 0.042, 0.049), float3(0.024, 0.025, 0.029), smoothstep(0.0, 0.66, max(dy, 0.0)));
+    darkSky += float3(0.056, 0.062, 0.074) * wideDome * 0.72 * strength;
+    darkSky += mix(float3(0.118, 0.125, 0.140), opalSkyPrism * 0.145, 0.38) * domeGlow * 0.58 * strength;
+    darkSky += mix(float3(0.17, 0.18, 0.21), opalSkyPrism * 0.21, 0.48) * meniscusHalo * 0.54 * breath * strength;
+
+    float3 darkPlane = mix(float3(0.012, 0.014, 0.018), float3(0.036, 0.041, 0.050), grazingFresnel);
+    darkPlane += mix(float3(0.105, 0.116, 0.136), opalMirrorPrism * 0.145, 0.46) * mirrorShimmer * 0.68 * breath * strength;
+    darkPlane += float3(0.070, 0.058, 0.054) * exp(-planeDepth * 8.5) * exp(-(xC * xC) * 1.05) * breath;
+
+    float3 darkCol = mix(darkPlane, darkSky, aboveMask);
+    darkCol += darkOpalTint * meniscusCore * 0.68 * breath * strength;
+    darkCol += float3(0.24, 0.17, 0.16) * meniscusWarm * 0.34 * breath * strength;
+    darkCol += float3(0.12, 0.20, 0.24) * meniscusCool * 0.26 * breath * strength;
+    // Soft filmic shoulder keeps Dark Obsidian meniscus luminous without blowing out white UI text
+    float3 darkCap = float3(0.44, 0.48, 0.54);
+    darkCol = darkCap * (1.0 - exp(-max(darkCol, float3(0.0)) / darkCap));
+
+    // Light Opal: luminous translucent Australian white opal sky + iridescent thin-film meniscus + mother-of-pearl mirror
+    float3 lightSky = mix(float3(0.944, 0.940, 0.946), float3(0.902, 0.901, 0.910), smoothstep(0.0, 0.72, max(dy, 0.0)));
+    // Soft opalescent play-of-color blooming gently along the curved horizon dome (keeps upper canvas serene!)
+    float opalDomeMask = clamp((wideDome * 0.42 + meniscusHalo * 0.68) * strength, 0.0, 0.76);
+    lightSky = mix(lightSky, opalSkyPrism, opalDomeMask);
+    // Luminous backlit milk-opal apex glow
+    lightSky = mix(lightSky, float3(0.994, 0.990, 0.992), clamp(domeGlow * 0.52, 0.0, 0.62));
+
+    // Below the horizon: translucent milky-opal mirror plane with shifting pearlescent aqua/rose/iris ripples
+    float3 lightPlane = mix(float3(0.844, 0.842, 0.858), float3(0.904, 0.902, 0.914), grazingFresnel);
+    float mirrorOpalAmt = clamp((grazingFresnel * 0.42 + mirrorShimmer * 0.76) * breath * strength, 0.0, 0.86);
+    lightPlane = mix(lightPlane, opalMirrorPrism, mirrorOpalAmt);
+    lightPlane = mix(lightPlane, float3(0.992, 0.990, 0.994), clamp(mirrorShimmer * 0.44 * breath, 0.0, 0.52));
+    // Crisp architectural moonstone shadow crease just beneath the curved opal lip
+    float underLipShadow = exp(-planeDepth * 38.0) * smoothstep(0.0, 0.007, planeDepth);
+    lightPlane -= float3(0.052, 0.046, 0.036) * underLipShadow * exp(-(xC * xC) * 0.42);
+
+    float3 lightCol = mix(lightPlane, lightSky, aboveMask);
+    // Thin-film chromatic glass prism flanking the backlit white meniscus arc
+    lightCol = mix(lightCol, float3(0.998, 0.875, 0.865), clamp(meniscusWarm * 0.66 * breath * strength, 0.0, 0.72));
+    lightCol = mix(lightCol, float3(0.805, 0.952, 0.978), clamp(meniscusCool * 0.62 * breath * strength, 0.0, 0.68));
+    lightCol = mix(lightCol, float3(1.0, 0.999, 0.997), clamp(meniscusCore * 0.96 * breath, 0.0, 0.98));
+    lightCol = clamp(lightCol, float3(0.79), float3(0.997));
+
+    float3 col = mix(darkCol, lightCol, lightMode);
+    float vig = 1.0 - smoothstep(0.62, 1.56, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+    col = mix(col * mix(0.84, 0.965, lightMode), col, 0.80 + 0.20 * vig);
+    return col;
+}
 
 inline float3 shadeVoidDark(
     float2 uv,
@@ -485,10 +940,13 @@ fragment float4 contoursFragment(
     float t = u.time;
 
     // Uniform-encoded backdrop parameters (100% ABI-compatible with existing ContoursUniformsGPU):
-    // - u.bg.a: style selector (<= 1 = Contours [default], 2 = Void, 3 = Aurora)
+    // - u.bg.a: style selector (<= 1 = Contours, 2 = Void, 3 = Aurora, 4 = Fold, 5 = Caustics, 6 = Horizon)
     // - u.primary.a: ribbon / atmosphere intensity (0.0..2.0, default 1.0)
     int style = int(round(u.bg.a));
     float ribbonStrength = clamp(u.primary.a, 0.0, 2.0);
+    // Normalize live working pulse (0.25 idle -> 0.0, 0.85 working -> 1.0) & restore real-time seconds
+    float activePulse = clamp((u.pulse - 0.25) / 0.60, 0.0, 1.0);
+    float livingTime = t * 4.5454545;
 
     float3 u_bg = u.bg.rgb;
     float3 u_primary = u.primary.rgb;
@@ -558,6 +1016,24 @@ fragment float4 contoursFragment(
             float3 lightCol = shadeAuroraLight(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
             col = mix(darkCol, lightCol, u.lightMode);
         }
+    } else if (style == 4) {
+        // Style 4: Obsidian Fold — Sculpted liquid-obsidian / glazed-opal architectural drape
+        float zoomScale = clamp(u.zoom / 1.55, 0.45, 2.0);
+        float2 zUv = (uv - 0.5) * zoomScale + 0.5;
+        col = renderObsidianFold(zUv, aspect, u.resolution.y, livingTime, u.lightMode, activePulse, ribbonStrength);
+        col = applyBackdropPaletteTint(col, u.lightMode, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
+    } else if (style == 5) {
+        // Style 5: Caustic Veil — Refracted frosted-glass skylight caustics
+        float zoomScale = clamp(u.zoom / 1.55, 0.45, 2.0);
+        float2 zUv = (uv - 0.5) * zoomScale + 0.5;
+        col = renderCausticVeil(zUv, aspect, livingTime, u.lightMode, activePulse, ribbonStrength);
+        col = applyBackdropPaletteTint(col, u.lightMode, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
+    } else if (style == 6) {
+        // Style 6: Opal Horizon — Curved opalescent Fresnel meniscus & still liquid mirror
+        float zoomScale = clamp(u.zoom / 1.55, 0.45, 2.0);
+        float2 zUv = (uv - 0.5) * zoomScale + 0.5;
+        col = renderOpalHorizon(zUv, aspect, livingTime, u.lightMode, activePulse, ribbonStrength);
+        col = applyBackdropPaletteTint(col, u.lightMode, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
     } else {
         // Style 1 (default): Contours — 3D sculpted topographic glass-ribbon terrain
         float persp = mix(1.55, 0.78, smoothstep(0.0, 1.0, uv.y));

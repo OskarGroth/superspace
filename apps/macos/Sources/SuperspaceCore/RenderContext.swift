@@ -27,6 +27,7 @@ public struct ContoursUniformsGPU {
         backdrop: BackdropConfig = .default
     ) -> ContoursUniformsGPU {
         let colors = backdrop.resolvedColors(lightMode: lightMode)
+        let hasPaletteTint: Float = (backdrop.environment != .obsidian || backdrop.customColors != nil) ? 1.0 : 0.0
         return ContoursUniformsGPU(
             resolution: SIMD2<Float>(pxW, pxH),
             time: time,
@@ -35,7 +36,7 @@ public struct ContoursUniformsGPU {
             zoom: backdrop.zoom,
             bg: SIMD4<Float>(colors.bg.x, colors.bg.y, colors.bg.z, backdrop.style.shaderStyleCode),
             primary: SIMD4<Float>(colors.primary.x, colors.primary.y, colors.primary.z, backdrop.ribbonIntensity),
-            secondary: SIMD4<Float>(colors.secondary.x, colors.secondary.y, colors.secondary.z, 1.0),
+            secondary: SIMD4<Float>(colors.secondary.x, colors.secondary.y, colors.secondary.z, hasPaletteTint),
             accent: SIMD4<Float>(colors.accent.x, colors.accent.y, colors.accent.z, 1.0)
         )
     }

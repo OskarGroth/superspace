@@ -11752,4 +11752,247 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertNil(mismatchedTarget.artifactId, "Mismatched Flow vs Artifact revision must fail closed for direct decision submission")
         XCTAssertTrue(mismatchedTarget.options.isEmpty)
     }
+
+    func testLivingBackdropsFoldCausticsOpalHorizonMetalAndSettings() throws {
+        // 1. BackdropStyle raw values, shader codes, friendly aliases, and Artifact JSON parsing
+        XCTAssertEqual(BackdropStyle.fold.shaderStyleCode, 4.0)
+        XCTAssertEqual(BackdropStyle.caustics.shaderStyleCode, 5.0)
+        XCTAssertEqual(BackdropStyle.horizon.shaderStyleCode, 6.0)
+        XCTAssertEqual(BackdropStyle.parse("obsidian-fold"), .fold)
+        XCTAssertEqual(BackdropStyle.parse("caustic_veil"), .caustics)
+        XCTAssertEqual(BackdropStyle.parse("opal-horizon"), .horizon)
+        XCTAssertEqual(BackdropStyle.parse("porcelain-horizon"), .horizon)
+
+        for style in [BackdropStyle.fold, .caustics, .horizon] {
+            let prefs = AppPreferences(backdropStyle: style)
+            let data = try JSONEncoder().encode(prefs)
+            let decoded = try JSONDecoder().decode(AppPreferences.self, from: data)
+            XCTAssertEqual(decoded.backdropStyle, style)
+
+            let art = SpaceArtifact(
+                id: "backdrop",
+                kind: "document",
+                title: "Backdrop",
+                content: #"{"style":"\#(style.rawValue)","environment":"obsidian","speed":1.0}"#,
+                sessionId: nil,
+                updatedAt: 1,
+                surfacePayload: nil,
+                revision: 1
+            )
+            let parsed = try XCTUnwrap(BackdropConfig.parse(fromArtifact: art))
+            XCTAssertEqual(parsed.style, style)
+        }
+
+        // 2. Living animation tick behavior (Void suspends to 0Hz; Fold/Caustics/Horizon keep breathing)
+        let idleState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        idleState.presentationMode = .window
+        idleState.spaceSummonSpring.snap(to: 1.0)
+        idleState.allowLivingBackdropIdleSuspend = false
+        idleState.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+        for _ in 0..<240 { idleState.stepSprings(dt: 1.0 / 60.0) }
+        idleState.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+
+        idleState.backdropConfig = BackdropConfig(style: .void, environment: .obsidian, speed: 1.0)
+        XCTAssertTrue(idleState.canSuspendTo0Hz, "Void backdrop must suspend cleanly to 0Hz")
+        for style in [BackdropStyle.fold, .caustics, .horizon] {
+            idleState.backdropConfig = BackdropConfig(style: style, environment: .obsidian, speed: 1.0)
+            XCTAssertFalse(idleState.canSuspendTo0Hz, "\(style.label) living backdrop must animate while visible")
+        }
+
+        // 3. Settings UI search keywords + hit regions for all 5 consumer backdrop styles (wide & narrow)
+        for kw in ["fold", "caustics", "opal", "horizon", "void", "aurora"] {
+            let matches = SettingsSurfaceView.filteredRows(category: .appearance, query: kw)
+            XCTAssertTrue(matches.contains(where: { $0.id == .backdropAtmosphere }), "Search '\(kw)' must match .backdropAtmosphere")
+        }
+
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.presentationMode = .window
+        state.spaceSummonSpring.snap(to: 1.0)
+        state.selectedSettingsCategory = .appearance
+        state.companionSlots = [.settings]
+        state.snapSpaceSlotTransitions()
+
+        let consumerStyles: [BackdropStyle] = [.void, .fold, .caustics, .horizon, .aurora]
+        for width: CGFloat in [820, 368, 240] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: 0.0)
+            let res = SettingsSurfaceView.render(
+                ctx: ctx,
+                state: state,
+                backdrop: state.backdropConfig,
+                slotRect: CGRect(x: 0, y: 0, width: width, height: 760),
+                scrollY: 0,
+                alpha: 1.0,
+                osrRunning: false,
+                osrStatusNote: ""
+            )
+            for style in consumerStyles {
+                XCTAssertTrue(
+                    res.hitRegions.contains(where: { $0.action == .setBackdropStyle(style) }),
+                    "Settings Appearance must expose hit region for \(style.label) at width \(width)"
+                )
+            }
+        }
+
+        // 4. Isolated `contoursFragment` GPU verification (zero UI pixels!) for Fold, Caustics, Opal Horizon
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = try device.makeLibrary(source: MetalShaderSource.source, options: nil)
+        let vertFn = try XCTUnwrap(library.makeFunction(name: "fullscreenVertex"))
+        let fragFn = try XCTUnwrap(library.makeFunction(name: "contoursFragment"))
+        let pipeDesc = MTLRenderPipelineDescriptor()
+        pipeDesc.vertexFunction = vertFn
+        pipeDesc.fragmentFunction = fragFn
+        pipeDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        let contoursPipe = try device.makeRenderPipelineState(descriptor: pipeDesc)
+
+        let isoW = 640
+        let isoH = 400
+        let isoDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: isoW,
+            height: isoH,
+            mipmapped: false
+        )
+        isoDesc.usage = [.renderTarget, .shaderRead]
+        isoDesc.storageMode = .shared
+        let isoTex = try XCTUnwrap(device.makeTexture(descriptor: isoDesc))
+
+        func renderIsolatedBackdrop(
+            backdrop: BackdropConfig,
+            lightMode: Float,
+            pulse: Float = 0.25,
+            time: Float = 3.08
+        ) throws -> (avgLuma: Float, maxLuma: Float, maxChroma: Float, hash: UInt64) {
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = isoTex
+            rpd.colorAttachments[0].loadAction = .dontCare
+            rpd.colorAttachments[0].storeAction = .store
+            let enc = try XCTUnwrap(cmd.makeRenderCommandEncoder(descriptor: rpd))
+            var u = ContoursUniformsGPU.make(
+                pxW: Float(isoW * 2),
+                pxH: Float(isoH * 2),
+                time: time,
+                lightMode: lightMode,
+                pulse: pulse,
+                backdrop: backdrop
+            )
+            enc.setRenderPipelineState(contoursPipe)
+            enc.setFragmentBytes(&u, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+
+            let bpr = isoW * 4
+            var bytes = [UInt8](repeating: 0, count: bpr * isoH)
+            isoTex.getBytes(&bytes, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, isoW, isoH), mipmapLevel: 0)
+            var sumLuma: Double = 0
+            var maxLuma: Float = 0
+            var maxChroma: Float = 0
+            var count = 0
+            var hash: UInt64 = 1469598103934665603
+            for y in stride(from: 0, to: isoH, by: 4) {
+                for x in stride(from: 0, to: isoW, by: 4) {
+                    let i = y * bpr + x * 4
+                    let b = Float(bytes[i]) / 255.0
+                    let g = Float(bytes[i + 1]) / 255.0
+                    let r = Float(bytes[i + 2]) / 255.0
+                    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                    sumLuma += Double(luma)
+                    if luma > maxLuma { maxLuma = luma }
+                    if chroma > maxChroma { maxChroma = chroma }
+                    hash = (hash ^ UInt64(bytes[i] &+ bytes[i + 1] &+ bytes[i + 2])) &* 1099511628211
+                    count += 1
+                }
+            }
+            return (Float(sumLuma / Double(max(1, count))), maxLuma, maxChroma, hash)
+        }
+
+        var isolatedDarkHashes = Set<UInt64>()
+        var isolatedLightHashes = Set<UInt64>()
+        for style in [BackdropStyle.void, .fold, .caustics, .horizon] {
+            let cfg = BackdropConfig(style: style, environment: .obsidian, speed: 1.0)
+            let darkWorking = try renderIsolatedBackdrop(backdrop: cfg, lightMode: 0.0, pulse: 0.85)
+            let lightIdle = try renderIsolatedBackdrop(backdrop: cfg, lightMode: 1.0, pulse: 0.25)
+
+            XCTAssertLessThan(darkWorking.avgLuma, 0.22, "Isolated \(style.label) Dark Obsidian must stay deep")
+            XCTAssertLessThan(darkWorking.maxLuma, 0.50, "Isolated \(style.label) Dark Obsidian peak highlight must stay bounded even while working")
+            XCTAssertGreaterThan(lightIdle.avgLuma, 0.78, "Isolated \(style.label) Light Opal must stay bright and legible")
+            if style == .horizon {
+                XCTAssertGreaterThan(lightIdle.maxChroma, 0.06, "Isolated Opal Horizon Light Opal must exhibit genuine pearlescent opal dispersion")
+            }
+            isolatedDarkHashes.insert(darkWorking.hash)
+            isolatedLightHashes.insert(lightIdle.hash)
+        }
+        XCTAssertEqual(isolatedDarkHashes.count, 4, "Isolated Void/Fold/Caustics/Horizon Dark Obsidian renders must be distinct")
+        XCTAssertEqual(isolatedLightHashes.count, 4, "Isolated Void/Fold/Caustics/Horizon Light Opal renders must be distinct")
+
+        // Verify zoom and custom achromatic background overrides visibly affect isolated backdrop output
+        let baseFold = try renderIsolatedBackdrop(backdrop: BackdropConfig(style: .fold, environment: .obsidian, zoom: 1.55), lightMode: 0.0)
+        let zoomedFold = try renderIsolatedBackdrop(backdrop: BackdropConfig(style: .fold, environment: .obsidian, zoom: 2.35), lightMode: 0.0)
+        let customBgFold = try renderIsolatedBackdrop(
+            backdrop: BackdropConfig(style: .fold, environment: .obsidian, customColors: BackdropCustomColors(bg: "#262626")),
+            lightMode: 0.0
+        )
+        XCTAssertNotEqual(baseFold.hash, zoomedFold.hash, "Backdrop zoom must visibly affect Fold shader")
+        XCTAssertNotEqual(baseFold.hash, customBgFold.hash, "Achromatic bg-only customColors override must visibly affect Fold shader")
+
+        // 5. Full MetalRenderer pipeline verification & optional Retina PNG proof dump
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let dumpDir = ProcessInfo.processInfo.environment["SUPERSPACE_DUMP_BACKDROPS_DIR"]
+        let renderSize = CGSize(width: 1280, height: 800)
+        for style in [BackdropStyle.fold, .caustics, .horizon] {
+            for isLight in [false, true] {
+                let s = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+                s.presentationMode = .window
+                s.spaceSummonSpring.snap(to: 1.0)
+                s.setLightMode(isLight, immediate: true)
+                s.backdropConfig = BackdropConfig(style: style, environment: .obsidian, speed: 1.0)
+                s.elapsedTime = 14.0
+                s.companionSlots = []
+                s.snapSpaceSlotTransitions()
+
+                let pngPath = dumpDir.map { "\($0)/metal-\(style.rawValue)-\(isLight ? "light" : "dark").png" }
+                XCTAssertNotNil(renderer.renderToTexture(
+                    state: s,
+                    sizePt: renderSize,
+                    backingScale: 2.0,
+                    captureToPNGPath: pngPath
+                ))
+            }
+        }
+
+        if let dumpDir {
+            for isLight in [false, true] {
+                let s = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+                s.presentationMode = .window
+                s.spaceSummonSpring.snap(to: 1.0)
+                s.setLightMode(isLight, immediate: true)
+                s.backdropConfig = BackdropConfig(style: .horizon, environment: .obsidian, speed: 1.0)
+                s.elapsedTime = 14.0
+                s.selectedSettingsCategory = .appearance
+                s.companionSlots = [.settings]
+                s.snapSpaceSlotTransitions()
+                _ = renderer.renderToTexture(
+                    state: s,
+                    sizePt: CGSize(width: 1440, height: 900),
+                    backingScale: 2.0,
+                    captureToPNGPath: "\(dumpDir)/metal-settings-horizon-\(isLight ? "light" : "dark").png"
+                )
+            }
+        }
+    }
 }

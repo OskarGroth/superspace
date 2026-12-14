@@ -57,6 +57,7 @@ public final class MetalRenderer {
     private let fallbackGlassTex: MTLTexture
     private var sceneTex: MTLTexture?
     private var contoursHalfTex: MTLTexture?
+    private var contoursSharpTex: MTLTexture?
     private var contoursBlurTex: MTLTexture?
     private var blurQuarter: MTLTexture?
     private var blurEighth: MTLTexture?
@@ -232,6 +233,7 @@ public final class MetalRenderer {
 
         sceneTex = makeTex(w, h)
         contoursHalfTex = makeTex(w / 4, h / 4)
+        contoursSharpTex = nil
         contoursBlurTex = makeTex(w / 4, h / 4)
         blurQuarter = makeTex(w / 4, h / 4)
         blurEighth = makeTex(w / 8, h / 8)
@@ -552,12 +554,34 @@ public final class MetalRenderer {
         let fullyCoveredByOpaqueSlot = scene.fullyCoveredByOpaqueSlot
         let backdropAlpha = max(0.0, min(1.0, scene.backdropAlpha))
 
-        // === PASS 0A: Quarter-Res Contours Atmosphere (Full Active Refresh — Zero 12Hz Stutter!) ===
+        // === PASS 0A: Living Atmospheric Backdrop ===
         // Skipped completely when collapsed into transparent Ambient Floating Sky (`backdropAlpha < 0.005`).
-        let didContours = backdropAlpha >= 0.005 && !fullyCoveredByOpaqueSlot && contoursHalfTex != nil
-        if didContours, let cTex = contoursHalfTex {
+        // Only sharp-silhouette styles (`.fold`, `.horizon`) lazily allocate/render at half-res (w/2 × h/2);
+        // smooth volumetric styles (`.void`, `.aurora`, `.caustics`, `.contours`) stay at quarter-res (w/4 × h/4).
+        let needsSharpBackdrop = (scene.backdropConfig.style == .fold || scene.backdropConfig.style == .horizon)
+        if needsSharpBackdrop, backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot {
+            let sw = max(pxW / 2, 2)
+            let sh = max(pxH / 2, 2)
+            if contoursSharpTex == nil || contoursSharpTex!.width != sw || contoursSharpTex!.height != sh {
+                let d = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm,
+                    width: sw,
+                    height: sh,
+                    mipmapped: false
+                )
+                d.usage = [.renderTarget, .shaderRead]
+                d.storageMode = .private
+                contoursSharpTex = device.makeTexture(descriptor: d)
+            }
+        } else if !needsSharpBackdrop && contoursSharpTex != nil {
+            contoursSharpTex = nil
+        }
+
+        let activeBackdropTex: MTLTexture? = needsSharpBackdrop ? (contoursSharpTex ?? contoursHalfTex) : contoursHalfTex
+        let didContours = backdropAlpha >= 0.005 && !fullyCoveredByOpaqueSlot && activeBackdropTex != nil && contoursHalfTex != nil
+        if didContours, let renderTex = activeBackdropTex, let quarterTex = contoursHalfTex {
             let crp = MTLRenderPassDescriptor()
-            crp.colorAttachments[0].texture = cTex
+            crp.colorAttachments[0].texture = renderTex
             crp.colorAttachments[0].loadAction = .dontCare
             crp.colorAttachments[0].storeAction = .store
             if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: crp) {
@@ -575,9 +599,9 @@ public final class MetalRenderer {
             }
             lastContoursRenderTime = scene.elapsedTime
             lastContoursLightMode = lightMode
-            lastContoursSize = (cTex.width, cTex.height)
+            lastContoursSize = (renderTex.width, renderTex.height)
 
-            // Pre-blur Contours into `contoursBlurTex` via 6-pass Dual-Kawase pyramid (~28pt / 56px Retina)
+            // Pre-blur backdrop into `contoursBlurTex` via Dual-Kawase pyramid (~28pt / 56px Retina).
             if let cBlur = contoursBlurTex, let b8 = blurEighth, let b16 = blurSixteenth, let b32 = blur32nd {
                 func encodeFullKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) {
                     let krp = MTLRenderPassDescriptor()
@@ -595,7 +619,11 @@ public final class MetalRenderer {
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                     enc.endEncoding()
                 }
-                encodeFullKawase(pipeline: kawaseDownPipeline, src: cTex, dst: b8, offset: 2.4)
+                if renderTex !== quarterTex {
+                    // Clean 2x step from half-res sharp backdrop into quarter-res before 8th-res Kawase pyramid
+                    encodeFullKawase(pipeline: kawaseDownPipeline, src: renderTex, dst: quarterTex, offset: 1.5)
+                }
+                encodeFullKawase(pipeline: kawaseDownPipeline, src: quarterTex, dst: b8, offset: 2.4)
                 encodeFullKawase(pipeline: kawaseDownPipeline, src: b8, dst: b16, offset: 2.8)
                 encodeFullKawase(pipeline: kawaseDownPipeline, src: b16, dst: b32, offset: 3.2)
                 encodeFullKawase(pipeline: kawaseUpPipeline, src: b32, dst: b16, offset: 2.8)
@@ -606,7 +634,7 @@ public final class MetalRenderer {
 
         // Shared Pass 0B backdrop encoder (Contours + Native Companion Slots + Web IOSurface + Shaders)
         let encodeBackdropContent: (MTLRenderCommandEncoder, Int, Int, MTLScissorRect?) -> Void = { enc, targetW, targetH, restoreScissor in
-            if backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot, let cTex = self.contoursHalfTex {
+            if backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot, let cTex = activeBackdropTex {
                 var bAlpha = backdropAlpha
                 enc.setRenderPipelineState(self.blitPipeline)
                 enc.setFragmentTexture(cTex, index: 0)
@@ -615,8 +643,8 @@ public final class MetalRenderer {
             }
 
             var res = SIMD2<Float>(Float(pxW), Float(pxH))
-            let nativeBlurTex = self.contoursBlurTex ?? self.contoursHalfTex ?? self.fallbackGlassTex
-            let nativeSceneTex = self.contoursHalfTex ?? nativeBlurTex
+            let nativeBlurTex = self.contoursBlurTex ?? activeBackdropTex ?? self.fallbackGlassTex
+            let nativeSceneTex = activeBackdropTex ?? nativeBlurTex
             self.encodeLayerDraw(
                 enc: enc,
                 layerIndex: RenderLayer.nativeArtifact.rawValue,
