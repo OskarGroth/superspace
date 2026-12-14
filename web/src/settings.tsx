@@ -3,7 +3,7 @@
 import { For, Show } from 'solid-js';
 import { Popover } from './Popover.tsx';
 import { EFFORTS, PRIMARY_PERMISSION_MODES, type Effort, type ModelOption, type PermissionMode, type PrimaryPermissionMode, type StartOptions } from '../../shared/types.ts';
-import { hydrateDefaultPermissionMode } from './state/permissionPrefs.ts';
+import { getDefaultPermissionModeVersion, hydrateDefaultPermissionMode } from './state/permissionPrefs.ts';
 
 /** Human-facing names for Superspace's permission modes. */
 export const MODE_LABEL: Record<PermissionMode, string> = {
@@ -25,17 +25,23 @@ export const MODE_HINT: Record<PermissionMode, string> = {
 const EFFORT_LABEL: Record<Effort, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 
 let options: Promise<StartOptions> | undefined;
+let optionsGen = 0;
 /** Drops the cached `/api/options` response (e.g. after updating host settings). */
 export function invalidateStartOptions(): void {
+  optionsGen++;
   options = undefined;
 }
 /** Folders, models, and host defaults, fetched once per page (a new session refreshes them). */
 export function startOptions(fresh = false): Promise<StartOptions> {
   if (fresh || !options) {
+    const gen = ++optionsGen;
+    const modeVer = getDefaultPermissionModeVersion();
     options = fetch('/api/options')
       .then((r) => (r.ok ? (r.json() as Promise<StartOptions>) : Promise.reject(new Error('Could not load options'))))
       .then((data) => {
-        if (data.defaultPermissionMode) hydrateDefaultPermissionMode(data.defaultPermissionMode);
+        if (gen === optionsGen && data.defaultPermissionMode) {
+          hydrateDefaultPermissionMode(data.defaultPermissionMode, modeVer);
+        }
         return data;
       });
   }

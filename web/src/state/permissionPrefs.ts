@@ -30,8 +30,16 @@ function writeCachedDefault(mode: PrimaryPermissionMode): void {
 
 export const defaultPermissionModeStore = new Store<PrimaryPermissionMode>(readCachedDefault());
 
-/** Syncs the client store from `/api/options` without overwriting with invalid values. */
-export function hydrateDefaultPermissionMode(mode: unknown): void {
+let modeVersion = 0;
+
+/** Returns the monotonic version of local/saved default-mode writes so stale `/api/options` responses cannot clobber newer saves. */
+export function getDefaultPermissionModeVersion(): number {
+  return modeVersion;
+}
+
+/** Syncs the client store from `/api/options` without overwriting newer local saves or invalid values. */
+export function hydrateDefaultPermissionMode(mode: unknown, expectedVersion?: number): void {
+  if (expectedVersion !== undefined && expectedVersion !== modeVersion) return;
   if (typeof mode === 'string' && PRIMARY_PERMISSION_MODES.includes(mode as PrimaryPermissionMode)) {
     const valid = mode as PrimaryPermissionMode;
     writeCachedDefault(valid);
@@ -41,12 +49,15 @@ export function hydrateDefaultPermissionMode(mode: unknown): void {
 
 /** Persists a new global default permission mode on the host (human-only endpoint). */
 export async function saveDefaultPermissionMode(mode: PrimaryPermissionMode): Promise<PrimaryPermissionMode> {
+  const writeVersion = ++modeVersion;
   const res = await post<{ ok: true; defaultPermissionMode: PrimaryPermissionMode }>('/api/settings/default-mode', {
     permissionMode: mode,
   });
   const saved = PRIMARY_PERMISSION_MODES.includes(res.defaultPermissionMode) ? res.defaultPermissionMode : mode;
-  writeCachedDefault(saved);
-  defaultPermissionModeStore.set(saved);
+  if (writeVersion === modeVersion) {
+    writeCachedDefault(saved);
+    defaultPermissionModeStore.set(saved);
+  }
   return saved;
 }
 

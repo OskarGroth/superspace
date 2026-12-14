@@ -1,7 +1,7 @@
 // Apple/Linear-grade 2-Tier Searchable Settings modal floating over the Living Surface.
 // Opened via the sidebar gear button, Spaces bar / mobile header, or ⌘,.
 
-import { createMemo, createSignal, For, Match, onSettled, Show, Switch } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch } from 'solid-js';
 import {
   PRIMARY_PERMISSION_MODES,
   type PresenceEmote,
@@ -157,12 +157,51 @@ export function SettingsModal(props: SettingsModalProps) {
   const [pairError, setPairError] = createSignal<string | undefined>(undefined);
   const [pairCopied, setPairCopied] = createSignal(false);
   const [pairSecLeft, setPairSecLeft] = createSignal(0);
+  const [confirmingSuper, setConfirmingSuper] = createSignal(false);
 
+  let dialogRef: HTMLDivElement | undefined;
   let searchInputRef: HTMLInputElement | undefined;
   let pairTimer: ReturnType<typeof setInterval> | undefined;
   let pairCopyTimer: ReturnType<typeof setTimeout> | undefined;
   let pairDisposed = false;
   let pairReqGen = 0;
+  let pushReqGen = 0;
+
+  const focusableInDialog = (): HTMLElement[] => {
+    if (!dialogRef) return [];
+    const nodes = dialogRef.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    return Array.from(nodes).filter((el) => el.offsetParent !== null);
+  };
+
+  const handleRadioGroupKeyDown = <T extends string>(
+    e: KeyboardEvent,
+    items: readonly T[],
+    current: T,
+    onSelect: (next: T) => void,
+  ) => {
+    let delta = 0;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') delta = 1;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') delta = -1;
+    else if (e.key === 'Home') delta = -items.length;
+    else if (e.key === 'End') delta = items.length;
+    else return;
+    e.preventDefault();
+    const curIdx = Math.max(0, items.indexOf(current));
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? items.length - 1
+          : (curIdx + delta + items.length) % items.length;
+    const nextVal = items[nextIdx];
+    if (nextVal === undefined) return;
+    onSelect(nextVal);
+    const group = (e.currentTarget as HTMLElement | null)?.closest('[role="radiogroup"]');
+    const radios = group?.querySelectorAll<HTMLElement>('[role="radio"]');
+    radios?.[nextIdx]?.focus();
+  };
 
   const searchResult = createMemo(() =>
     filterSettings(searchQuery(), { hasAppIconPicker }),
@@ -280,13 +319,39 @@ export function SettingsModal(props: SettingsModalProps) {
     }, 1500);
   };
 
+  const pairingSurfaceVisible = createMemo(() => {
+    const res = searchResult();
+    if (res.isSearching) {
+      return res.matchingItems.some((item) => item.id === 'pair-device');
+    }
+    return activeCategory() === 'remote';
+  });
+
+  // Cancel any active or in-flight pairing ticket immediately when the pairing surface becomes hidden.
+  createEffect(
+    () => pairingSurfaceVisible(),
+    (visible) => {
+      if (!visible && (pairTicket() !== undefined || pairBusy())) {
+        cancelPairing(true);
+      }
+    },
+  );
+
   onSettled(() => {
+    const previouslyFocused =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    queueMicrotask(() => {
+      if (pairDisposed) return;
+      (searchInputRef ?? dialogRef)?.focus();
+    });
+
     void startOptions(true).catch(() => {});
     void fetchTranscribeStatus(true).then((s) => {
       if (!pairDisposed) setVoiceStatus(s);
     });
+    const initPushGen = ++pushReqGen;
     void getPushStatus().then((s) => {
-      if (!pairDisposed) setPushStatus(s);
+      if (!pairDisposed && initPushGen === pushReqGen) setPushStatus(s);
     });
     if (bridge?.getAppIconMode) {
       void bridge
@@ -300,6 +365,33 @@ export function SettingsModal(props: SettingsModalProps) {
     }
 
     const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Tab') {
+        const focusables = focusableInDialog();
+        if (focusables.length === 0) {
+          e.preventDefault();
+          dialogRef?.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        const inside = Boolean(active && dialogRef?.contains(active));
+        if (!inside) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+          return;
+        }
+        if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+          return;
+        }
+        if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+          return;
+        }
+      }
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         searchInputRef?.focus();
@@ -309,7 +401,9 @@ export function SettingsModal(props: SettingsModalProps) {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        if (searchQuery().trim().length > 0) {
+        if (confirmingSuper()) {
+          setConfirmingSuper(false);
+        } else if (searchQuery().trim().length > 0) {
           setSearchQuery('');
         } else {
           props.onClose();
@@ -322,6 +416,9 @@ export function SettingsModal(props: SettingsModalProps) {
       pairDisposed = true;
       window.removeEventListener('keydown', onWindowKeyDown, true);
       cancelPairing(true);
+      if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
+        previouslyFocused.focus();
+      }
     };
   });
 
@@ -330,7 +427,7 @@ export function SettingsModal(props: SettingsModalProps) {
     if (!bridge?.setAppIconMode) return;
     try {
       const saved = await bridge.setAppIconMode(mode);
-      if (saved === 'system' || saved === 'dark' || saved === 'light') {
+      if (!pairDisposed && (saved === 'system' || saved === 'dark' || saved === 'light')) {
         setAppIconMode(saved);
       }
     } catch {
@@ -339,48 +436,73 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   const handleTogglePush = async () => {
-    if (pushBusy()) return;
+    if (pushBusy() || pushStatus() === undefined) return;
+    const gen = ++pushReqGen;
     setPushBusy(true);
     setPushError(undefined);
     setPushNote(undefined);
     try {
       const next = pushStatus()?.subscribed ? await disablePush() : await enablePush();
-      setPushStatus(next);
-      if (next.subscribed) setPushNote('Enabled on this device');
+      if (!pairDisposed && gen === pushReqGen) {
+        setPushStatus(next);
+        if (next.subscribed) setPushNote('Enabled on this device');
+      }
     } catch (err) {
-      setPushError(err instanceof Error ? err.message : 'Could not update push notifications');
+      if (!pairDisposed && gen === pushReqGen) {
+        setPushError(err instanceof Error ? err.message : 'Could not update push notifications');
+      }
     } finally {
-      setPushBusy(false);
+      if (!pairDisposed && gen === pushReqGen) setPushBusy(false);
     }
   };
 
   const handleTestPush = async () => {
-    if (pushBusy()) return;
+    if (pushBusy() || pushStatus() === undefined) return;
+    const gen = ++pushReqGen;
     setPushBusy(true);
     setPushError(undefined);
     setPushNote(undefined);
     try {
       const res = await sendTestPush();
-      setPushNote(res.sent > 0 ? 'Test ping sent' : 'Could not reach push service');
+      if (!pairDisposed && gen === pushReqGen) {
+        setPushNote(res.sent > 0 ? 'Test ping sent' : 'Could not reach push service');
+      }
     } catch (err) {
-      setPushError(err instanceof Error ? err.message : 'Failed to send test ping');
+      if (!pairDisposed && gen === pushReqGen) {
+        setPushError(err instanceof Error ? err.message : 'Failed to send test ping');
+      }
     } finally {
-      setPushBusy(false);
+      if (!pairDisposed && gen === pushReqGen) setPushBusy(false);
     }
   };
 
-  const pickDefaultMode = async (m: PrimaryPermissionMode) => {
+  const commitDefaultMode = async (m: PrimaryPermissionMode) => {
     if (modeBusy() || activeDefaultMode() === m) return;
     setModeBusy(true);
     setModeError(undefined);
+    setConfirmingSuper(false);
     try {
       await saveDefaultPermissionMode(m);
       invalidateStartOptions();
     } catch (err) {
-      setModeError((err as Error).message || 'Could not update default mode');
+      if (!pairDisposed) {
+        setModeError((err as Error).message || 'Could not update default mode');
+      }
     } finally {
-      setModeBusy(false);
+      if (!pairDisposed) setModeBusy(false);
     }
+  };
+
+  const pickDefaultMode = (m: PrimaryPermissionMode) => {
+    if (modeBusy()) return;
+    if (m === 'super' && activeDefaultMode() !== 'super') {
+      // Explicit advance disclosure before persisting cross-device Super default (no prompts).
+      setConfirmingSuper(true);
+      setModeError(undefined);
+      return;
+    }
+    setConfirmingSuper(false);
+    void commitDefaultMode(m);
   };
 
   const selectCategory = (id: SettingsCategoryId) => {
@@ -409,9 +531,18 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   role="radio"
+                  tabindex={previewEmote() === em.id ? 0 : -1}
                   aria-checked={previewEmote() === em.id ? 'true' : 'false'}
                   class={['smodal-emote-chip', { 'is-active': previewEmote() === em.id }]}
                   onClick={() => setPreviewEmote(em.id)}
+                  onKeyDown={(e) =>
+                    handleRadioGroupKeyDown(
+                      e,
+                      PREVIEW_EMOTES.map((x) => x.id),
+                      previewEmote(),
+                      (next) => setPreviewEmote(next),
+                    )
+                  }
                 >
                   {em.label}
                 </button>
@@ -447,6 +578,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   role="radio"
+                  tabindex={activeDefaultMode() === m ? 0 : -1}
                   disabled={modeBusy()}
                   aria-checked={activeDefaultMode() === m ? 'true' : 'false'}
                   title={MODE_HINT[m]}
@@ -454,7 +586,12 @@ export function SettingsModal(props: SettingsModalProps) {
                     'smodal-seg-btn',
                     { 'is-active': activeDefaultMode() === m, 'is-super': m === 'super' },
                   ]}
-                  onClick={() => void pickDefaultMode(m)}
+                  onClick={() => pickDefaultMode(m)}
+                  onKeyDown={(e) =>
+                    handleRadioGroupKeyDown(e, PRIMARY_PERMISSION_MODES, activeDefaultMode(), (next) =>
+                      pickDefaultMode(next),
+                    )
+                  }
                 >
                   <Show when={m === 'super'}>
                     <span class="settings-super-dot" aria-hidden="true" />
@@ -464,8 +601,33 @@ export function SettingsModal(props: SettingsModalProps) {
               )}
             </For>
           </div>
+          <Show when={confirmingSuper()}>
+            <div class="smodal-super-confirm" role="region" aria-label="Confirm Super default mode">
+              <p class="smodal-footnote">
+                <strong>Super — Full access, no prompts:</strong> new threads across your devices will run workspace tools without asking first. Host secrets, pairing keys, and LaunchAgents remain kernel-protected.
+              </p>
+              <div class="smodal-row-control">
+                <button
+                  type="button"
+                  class="smodal-btn is-primary"
+                  disabled={modeBusy()}
+                  onClick={() => void commitDefaultMode('super')}
+                >
+                  Enable Super default
+                </button>
+                <button
+                  type="button"
+                  class="smodal-btn"
+                  disabled={modeBusy()}
+                  onClick={() => setConfirmingSuper(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </Show>
           <p class="smodal-footnote">
-            {MODE_HINT[activeDefaultMode()]} · Host secrets, pairing keys, and LaunchAgents stay kernel-protected in every mode.
+            {MODE_HINT[activeDefaultMode()]} · Super runs with full workspace access and no prompts; host secrets stay protected in every mode.
           </p>
           <Show when={modeError()}>
             {(err) => <div class="card-error">{err()}</div>}
@@ -577,9 +739,18 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   role="radio"
+                  tabindex={activeTheme() === opt.id ? 0 : -1}
                   aria-checked={activeTheme() === opt.id ? 'true' : 'false'}
                   class={['smodal-visual-card', { 'is-active': activeTheme() === opt.id }]}
                   onClick={() => setTheme(opt.id)}
+                  onKeyDown={(e) =>
+                    handleRadioGroupKeyDown(
+                      e,
+                      THEME_OPTIONS.map((x) => x.id),
+                      activeTheme(),
+                      (next) => setTheme(next),
+                    )
+                  }
                 >
                   <div class={['smodal-swatch-preview', `swatch-${opt.id}`]} aria-hidden="true">
                     <div class="smodal-swatch-rail">
@@ -633,9 +804,18 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   role="radio"
+                  tabindex={activeBg() === opt.id ? 0 : -1}
                   aria-checked={activeBg() === opt.id ? 'true' : 'false'}
                   class={['smodal-visual-card', { 'is-active': activeBg() === opt.id }]}
                   onClick={() => setBackgroundStyle(opt.id)}
+                  onKeyDown={(e) =>
+                    handleRadioGroupKeyDown(
+                      e,
+                      BACKGROUND_OPTIONS.map((x) => x.id),
+                      activeBg(),
+                      (next) => setBackgroundStyle(next),
+                    )
+                  }
                 >
                   <div
                     class={['smodal-swatch-preview', 'swatch-bg', `swatch-bg-${opt.id}`]}
@@ -791,9 +971,18 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   role="radio"
+                  tabindex={activeExpressivity() === lvl.id ? 0 : -1}
                   aria-checked={activeExpressivity() === lvl.id ? 'true' : 'false'}
                   class={['smodal-seg-btn', { 'is-active': activeExpressivity() === lvl.id }]}
                   onClick={() => setCompanionExpressivity(lvl.id)}
+                  onKeyDown={(e) =>
+                    handleRadioGroupKeyDown(
+                      e,
+                      COMPANION_EXPRESSIVITY_LEVELS.map((x) => x.id),
+                      activeExpressivity(),
+                      (next) => setCompanionExpressivity(next),
+                    )
+                  }
                 >
                   {lvl.label}
                 </button>
@@ -852,7 +1041,7 @@ export function SettingsModal(props: SettingsModalProps) {
                   <button
                     type="button"
                     class="smodal-btn"
-                    disabled={pushBusy() || (pushStatus() !== undefined && !pushStatus()!.supported)}
+                    disabled={pushBusy() || pushStatus() === undefined || !pushStatus()!.supported}
                     onClick={() => void handleTogglePush()}
                   >
                     Add to Home Screen
@@ -864,7 +1053,7 @@ export function SettingsModal(props: SettingsModalProps) {
                   role="switch"
                   aria-labelledby="settings-push-label"
                   aria-checked={pushStatus()?.subscribed ? 'true' : 'false'}
-                  disabled={pushBusy() || (pushStatus() !== undefined && !pushStatus()!.supported)}
+                  disabled={pushBusy() || pushStatus() === undefined || !pushStatus()!.supported}
                   class={['smodal-switch-hit', { 'is-on': Boolean(pushStatus()?.subscribed) }]}
                   onClick={() => void handleTogglePush()}
                 >
@@ -1056,6 +1245,10 @@ export function SettingsModal(props: SettingsModalProps) {
       }}
     >
       <div
+        ref={(el) => {
+          dialogRef = el;
+        }}
+        tabindex={-1}
         class="smodal"
         role="dialog"
         aria-modal="true"

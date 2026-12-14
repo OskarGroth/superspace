@@ -541,7 +541,7 @@
   transition: background 130ms ease, opacity 130ms ease;
 }
 
-.smodal-btn:hover:not(:disabled) {
+.smodal-btn:not(.is-primary):hover:not(:disabled) {
   background: rgb(255 255 255 / 0.14);
 }
 
@@ -552,6 +552,15 @@
 
 .smodal-btn.is-primary:hover:not(:disabled) {
   opacity: 0.9;
+}
+
+.smodal-super-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgb(255 184 77 / 0.08);
 }
 
 .smodal-btn:disabled {
@@ -1166,7 +1175,7 @@
   background: rgb(0 0 0 / 0.06);
 }
 
-:root[data-theme='light'] .smodal-btn:hover:not(:disabled) {
+:root[data-theme='light'] .smodal-btn:not(.is-primary):hover:not(:disabled) {
   background: rgb(0 0 0 / 0.1);
 }
 
@@ -1296,7 +1305,7 @@
     background: rgb(0 0 0 / 0.06);
   }
 
-  :root:not([data-theme='dark']) .smodal-btn:hover:not(:disabled) {
+  :root:not([data-theme='dark']) .smodal-btn:not(.is-primary):hover:not(:disabled) {
     background: rgb(0 0 0 / 0.1);
   }
 
@@ -1382,8 +1391,10 @@
   }
 
   .smodal-search-clear {
-    width: 34px;
-    height: 34px;
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
   }
 
   .smodal-layout {
@@ -1435,6 +1446,12 @@
   .smodal-switch-hit {
     min-height: 44px;
     min-width: 44px;
+  }
+
+  .smodal-embedded-card button,
+  .smodal-embedded-card input,
+  .smodal-embedded-card select {
+    min-height: 44px;
   }
 
   .smodal-orb-stage {
