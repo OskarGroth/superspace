@@ -20,6 +20,28 @@ public enum SkyOverlayView {
         }
         return raw
     }
+
+    /// Whisper-quiet 1-line status caption surfaced inside the expanded Ambient Floating Sky pill when idle.
+    public static func ambientStatusCaption(for state: WorkspaceState) -> (text: String, isNeedsYou: Bool) {
+        let needsYou = state.flowNeedsYouCount
+        if needsYou > 0 {
+            return ("\(needsYou) needs you · Open Flow", true)
+        }
+        let workingCount: Int = {
+            if let snap = state.effectiveFlowSnapshot {
+                return snap.workingCount
+            }
+            let sessionWorking = state.sessions.filter { $0.status == "working" }.count
+            if state.livePhase == "working" || state.livePhase == "starting" {
+                return max(1, sessionWorking)
+            }
+            return sessionWorking
+        }()
+        if workingCount > 0 {
+            return ("\(workingCount) working", false)
+        }
+        return ("\(state.voiceReplyPersona.displayName) ready", false)
+    }
     /// Tail-fits `text` to `maxWidthPt` so the newest spoken words remain visible inside the composer capsule.
     private static func tailFitText(
         _ text: String,
@@ -1089,6 +1111,16 @@ public enum SkyOverlayView {
                     .trimmingCharacters(in: .whitespaces)
                 let hasLiveVoiceTranscript = state.voiceRecording && (!liveFinal.isEmpty || !liveVolatile.isEmpty)
 
+                let isAmbientIdleWhisper = (
+                    ambientBlend > 0.5
+                    && !state.voiceModeActive
+                    && !hasDraft
+                    && !state.voiceRecording
+                    && !state.composerFocused
+                    && (state.composerStatusNote == nil || state.elapsedTime >= state.composerStatusExpiry)
+                )
+                let ambientWhisper = isAmbientIdleWhisper ? ambientStatusCaption(for: state) : nil
+
                 if hasLiveVoiceTranscript {
                     let vpX = Float(inputRectPt.minX)
                     let vpY = Float(inputRectPt.minY)
@@ -1179,6 +1211,69 @@ public enum SkyOverlayView {
                     computedClampedScrollY = 0
                     computedComposerLayout = nil
                     computedDesiredHeightPt = 44
+                } else if let whisper = ambientWhisper, whisper.isNeedsYou {
+                    // Ambient Floating Sky whisper-quiet needs-you status caption (clicking opens `.flow` cleanly)
+                    let vpX = Float(inputRectPt.minX)
+                    let vpY = Float(inputRectPt.minY)
+                    let vpW = max(32, Float(inputRectPt.width))
+                    let vpH = max(18.5, Float(inputRectPt.height))
+                    let whisperClip = SIMD4<Float>(
+                        (vpX - 2) * scale,
+                        (vpY - 2) * scale,
+                        (vpW + 4) * scale,
+                        (vpH + 4) * scale
+                    )
+                    let dotSize: Float = 5.0
+                    let dotY = cy + (ch - dotSize) * 0.5
+                    ctx.addSolidRect(
+                        x: vpX,
+                        y: dotY,
+                        w: dotSize,
+                        h: dotSize,
+                        radius: dotSize * 0.5,
+                        fill: pal.warnAmber,
+                        opacity: 0.94 * pillContentReveal,
+                        clipPx: whisperClip
+                    )
+                    let textX = vpX + dotSize + 7.0
+                    let maxTextW = CGFloat(max(24, vpW - (dotSize + 9.0)))
+                    let fitted = atlas.truncateSingleLine(
+                        text: whisper.text,
+                        role: .medium,
+                        sizePt: 12.6,
+                        maxWidthPt: maxTextW
+                    )
+                    let textW = Float(atlas.measureWidth(text: fitted, role: .medium, sizePt: 12.6))
+                    ctx.drawLine(
+                        fitted,
+                        x: textX,
+                        y: cy + (ch - 15.2) * 0.5,
+                        role: .medium,
+                        sizePt: 12.6,
+                        color: pal.skyTextPrimary,
+                        opacity: 0.90 * pillContentReveal,
+                        clipPx: whisperClip
+                    )
+                    if pillContentReveal > 0.5 {
+                        let hitW = min(vpW + 8, (textX - vpX) + textW + 10)
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: CGRect(x: CGFloat(vpX - 4), y: CGFloat(cy), width: CGFloat(hitW), height: CGFloat(ch)),
+                            action: .toggleSlot(.flow),
+                            accessibilityLabel: whisper.text
+                        ))
+                        let remX = vpX - 4 + hitW
+                        let remW = (vpX + vpW + 4) - remX
+                        if remW > 20 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(remX), y: CGFloat(cy), width: CGFloat(remW), height: CGFloat(ch)),
+                                action: .focusComposer
+                            ))
+                        }
+                    }
+                    computedCaretRectPt = .zero
+                    computedClampedScrollY = 0
+                    computedComposerLayout = nil
+                    computedDesiredHeightPt = 44
                 } else {
                     let placeholder: String
                     if state.voiceModeActive && ambientBlend > 0.5 {
@@ -1195,6 +1290,8 @@ public enum SkyOverlayView {
                         placeholder = "Listening… speak your prompt"
                     } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
                         placeholder = note
+                    } else if let whisper = ambientWhisper {
+                        placeholder = whisper.text
                     } else {
                         let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
                         let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
@@ -1227,7 +1324,7 @@ public enum SkyOverlayView {
                         : min(124, max(44, CGFloat(editorResult.layout.totalHeightPt) + 25.5))
                 }
 
-                if pillContentReveal > 0.5 {
+                if pillContentReveal > 0.5 && !(ambientWhisper?.isNeedsYou ?? false) {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(inputLeft - 4), y: CGFloat(cy), width: CGFloat(inputMaxW + 8), height: CGFloat(ch)),
                         action: .focusComposer

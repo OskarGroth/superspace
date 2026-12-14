@@ -2171,7 +2171,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(decodedLegacy.voiceAutoSend)
         XCTAssertTrue(decodedLegacy.voiceHoldToTalkEnabled)
         XCTAssertFalse(decodedLegacy.lightMode)
-        XCTAssertEqual(decodedLegacy.backdropStyle, .contours)
+        XCTAssertEqual(decodedLegacy.backdropStyle, .void)
         XCTAssertNil(decodedLegacy.backdropEnvironment)
 
         // 2. Empty JSON object decodes cleanly with all defaults
@@ -6249,5 +6249,381 @@ final class SuperspaceCoreTests: XCTestCase {
         // Second Esc closes Flow slot cleanly
         XCTAssertTrue(controller.handleFlowKeyCommand(.escape))
         XCTAssertFalse(state.companionSlots.contains(.flow))
+    }
+
+    // MARK: - Milestone 2: Apple/Linear Settings Craft & Living Glass Companion Orb vNext
+
+    func testAppPreferencesVoidDefaultContoursBackwardsCompatAndCompanionOrbFieldsRoundTrip() throws {
+        // 1. Default AppPreferences must use `.void` backdrop (0Hz silent calm) and Companion Orb defaults
+        let defaults = AppPreferences()
+        XCTAssertEqual(defaults.backdropStyle, .void)
+        XCTAssertEqual(defaults.companionVesselFinish, .obsidian)
+        XCTAssertEqual(defaults.companionExpressivity, .balanced)
+        XCTAssertEqual(defaults.companionIdleStyle, .eyes)
+
+        // 2. Empty JSON decodes cleanly to defaults
+        let decodedEmpty = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
+        XCTAssertEqual(decodedEmpty, defaults)
+
+        // 3. Explicit legacy `"backdropStyle":"contours"` in saved preferences.json still decodes cleanly
+        let savedContoursJSON = #"{"backdropStyle":"contours","lightMode":true}"#
+        let decodedContours = try JSONDecoder().decode(AppPreferences.self, from: Data(savedContoursJSON.utf8))
+        XCTAssertEqual(decodedContours.backdropStyle, .contours)
+        XCTAssertTrue(decodedContours.lightMode)
+        XCTAssertEqual(decodedContours.companionVesselFinish, .obsidian)
+        XCTAssertEqual(decodedContours.companionExpressivity, .balanced)
+        XCTAssertEqual(decodedContours.companionIdleStyle, .eyes)
+
+        // 4. Full round-trip of all VesselFinish, Expressivity, and IdleStyle values
+        for finish in LivingOrbVesselFinish.allCases {
+            for expr in LivingOrbExpressivity.allCases {
+                for style in LivingOrbIdleStyle.allCases {
+                    let prefs = AppPreferences(
+                        backdropStyle: .aurora,
+                        companionEyeColor: .violet,
+                        companionVesselFinish: finish,
+                        companionExpressivity: expr,
+                        companionIdleStyle: style
+                    )
+                    let data = try JSONEncoder().encode(prefs)
+                    let roundTripped = try JSONDecoder().decode(AppPreferences.self, from: data)
+                    XCTAssertEqual(roundTripped.companionVesselFinish, finish)
+                    XCTAssertEqual(roundTripped.companionExpressivity, expr)
+                    XCTAssertEqual(roundTripped.companionIdleStyle, style)
+                    XCTAssertEqual(roundTripped.backdropStyle, .aurora)
+                }
+            }
+        }
+
+        // 5. WorkspaceController Settings actions persist Companion Orb vNext preferences to disk
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("m2-prefs-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let prefsURL = tmpDir.appendingPathComponent("preferences.json")
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        controller.preferencesURL = prefsURL
+
+        controller.handle(action: .settingsSurfaceAction(.setCompanionVesselFinish(.bronze)))
+        controller.handle(action: .settingsSurfaceAction(.setCompanionExpressivity(.quiet)))
+        controller.handle(action: .settingsSurfaceAction(.setCompanionIdleStyle(.eclipse)))
+
+        XCTAssertEqual(state.companionVesselFinish, .bronze)
+        XCTAssertEqual(state.skyOrbAnimator.vesselFinish, .bronze)
+        XCTAssertEqual(state.companionExpressivity, .quiet)
+        XCTAssertEqual(state.companionIdleStyle, .eclipse)
+
+        let reloaded = AppPreferences.load(from: prefsURL)
+        XCTAssertEqual(reloaded.companionVesselFinish, .bronze)
+        XCTAssertEqual(reloaded.companionExpressivity, .quiet)
+        XCTAssertEqual(reloaded.companionIdleStyle, .eclipse)
+    }
+
+    func testLivingOrbVesselFinishBitPackingIdleStylesExpressivityAndProofReadyGlance() {
+        // 1. Exact GPU bit-packing across ALL projections (13) x eye colors (7) x vessel finishes (4)
+        XCTAssertEqual(LivingOrbVesselFinish.allCases.count, 4)
+        for proj in LivingOrbProjection.allCases {
+            for color in LivingOrbEyeColor.allCases {
+                for finish in LivingOrbVesselFinish.allCases {
+                    let params = LivingOrbParams.steady(proj, emote: .curious, eyeColor: color, vesselFinish: finish)
+                    let packedFloat = params.packedProjAAndEyeColor
+                    let packedInt = Int(round(packedFloat))
+                    XCTAssertEqual(Float(packedInt), packedFloat, "Packed value must be an exact Float32 integer")
+                    XCTAssertEqual(packedInt & 256, 256, "Bit 8 explicit payload marker must always be set")
+                    XCTAssertEqual(packedInt & 15, proj.rawValue, "Bits 0..3 must preserve projA")
+                    XCTAssertEqual((packedInt >> 4) & 15, color.rawValue, "Bits 4..7 must preserve eyeColor")
+                    XCTAssertEqual((packedInt >> 9) & 3, finish.rawValue, "Bits 9..10 must preserve vesselFinish")
+                    if finish == .obsidian {
+                        XCTAssertEqual(packedInt, 256 | proj.rawValue | (color.rawValue << 4), "Obsidian must stay 100% legacy bit-compatible")
+                    }
+                }
+            }
+        }
+
+        // 2. Animator mirrors vesselFinish into generated GPU params
+        let anim = LivingOrbAnimator(initialProjection: .eyes)
+        anim.vesselFinish = .mercury
+        XCTAssertEqual(anim.params(audioLevel: 0).vesselFinish, .mercury)
+        XCTAssertEqual((Int(round(anim.params(audioLevel: 0).packedProjAAndEyeColor)) >> 9) & 3, LivingOrbVesselFinish.mercury.rawValue)
+
+        // 3. Idle styles (Eyes | Horizon | Eclipse) wire cleanly into resolveSkyOrbState()
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.ambientPointerHovering = true
+        state.companionIdleStyle = .eyes
+        XCTAssertEqual(state.desiredSkyOrbProjection, .eyes)
+
+        state.companionIdleStyle = .horizon
+        XCTAssertEqual(state.desiredSkyOrbProjection, .calm)
+
+        state.companionIdleStyle = .eclipse
+        XCTAssertEqual(state.desiredSkyOrbProjection, .lunarEclipse)
+
+        state.ambientPointerHovering = false
+        XCTAssertEqual(state.desiredSkyOrbProjection, .lunarEclipse)
+        state.companionIdleStyle = .eyes
+        XCTAssertEqual(state.desiredSkyOrbProjection, .calm)
+
+        // 4. Expressivity == .quiet suppresses unsolicited autonomous emotes & hover pokes, but preserves protected showcase
+        state.companionExpressivity = .quiet
+        XCTAssertFalse(state.triggerSkyOrbReaction(.turnSuccess), "Quiet expressivity must suppress unsolicited reactions")
+        state.applyLocalAffectDirective(LivingOrbAffectDirective(projection: .eyes, emote: .joyful, source: "stochastic_reflex"))
+        XCTAssertFalse(state.skyOrbAnimator.hasActiveChoreography, "Quiet expressivity must suppress autonomous affect directives")
+        XCTAssertTrue(state.triggerSkyOrbReaction(.showcase), "Protected showcase must remain playable even in Quiet mode")
+        state.skyOrbAnimator.clearChoreography()
+
+        // 5. triggerProofReadyGlance glances right and settles cleanly back to 0Hz
+        state.companionExpressivity = .balanced
+        state.triggerProofReadyGlance(duration: 1.0)
+        XCTAssertNotNil(state.stageGlanceTarget)
+        XCTAssertGreaterThan(state.stageGlanceTarget?.x ?? 0, 0.4)
+        XCTAssertFalse(state.canSuspendTo0Hz, "Active proof-ready glance must animate until expiry")
+
+        for _ in 0..<240 {
+            state.stepSprings(dt: 1.0 / 60.0)
+        }
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        XCTAssertNil(state.stageGlanceTarget, "Finite proof-ready glance must clear after duration")
+        XCTAssertTrue(state.skyOrbAnimator.isSettled)
+        XCTAssertTrue(state.canSuspendTo0Hz, "Workspace must settle cleanly back to 0Hz after proof-ready glance")
+    }
+
+    func testSettingsSurfaceViewWideAndNarrowDarkAndLightSearchCategoriesAndZeroOverlap() throws {
+        // 1. Descriptor & cross-category search invariants (honest Active session mode, Advanced isolation, zero ALL-CAPS)
+        let activeModeDesc = try XCTUnwrap(SettingsSurfaceView.allDescriptors.first(where: { $0.id == .activeSessionMode }))
+        XCTAssertEqual(activeModeDesc.title, "Active session mode")
+        XCTAssertEqual(activeModeDesc.subtitle, "Applies to the current session only")
+        XCTAssertFalse(activeModeDesc.title.lowercased().contains("default"))
+
+        // Diagnostics strictly isolated in Advanced
+        for cat in SettingsCategory.allCases where cat != .advanced {
+            let rows = SettingsSurfaceView.filteredRows(category: cat, query: "")
+            XCTAssertFalse(rows.contains(where: { $0.id == .advancedHud || $0.id == .advancedOSR || $0.id == .advancedStressTest }),
+                           "Diagnostics must never leak into \(cat.label)")
+        }
+        let advRows = SettingsSurfaceView.filteredRows(category: .advanced, query: "")
+        XCTAssertEqual(Set(advRows.map(\.id)), Set([.advancedHud, .advancedOSR, .advancedStressTest]))
+
+        // Cross-category instant search finds rows regardless of currently selected category
+        XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .general, query: "bronze").contains(where: { $0.id == .companionVesselFinish }))
+        XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .general, query: "audition").contains(where: { $0.id == .voicePersona }))
+        XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .appearance, query: "120hz").contains(where: { $0.id == .advancedHud }))
+        XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .voice, query: "current session").contains(where: { $0.id == .activeSessionMode }))
+
+        // Anti-slop Ban #1: no ALL-CAPS titles or category labels
+        for cat in SettingsCategory.allCases {
+            XCTAssertNotEqual(cat.label, cat.label.uppercased(), "Category label must not be ALL-CAPS: \(cat.label)")
+        }
+        for desc in SettingsSurfaceView.allDescriptors {
+            XCTAssertNotEqual(desc.title, desc.title.uppercased(), "Row title must not be ALL-CAPS: \(desc.title)")
+        }
+
+        // 2. Render verification across Wide (900pt) & Narrow (320pt), Dark Obsidian (0.0) & Light Opal (1.0), all 6 categories + search
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+
+        var auditionedPersona: VoiceReplyPersona? = nil
+        state.onAuditionVoicePersona = { persona in
+            auditionedPersona = persona
+        }
+
+        let configs: [(label: String, rect: CGRect, light: Float)] = [
+            ("Wide Dark", CGRect(x: 0, y: 0, width: 900, height: 720), 0.0),
+            ("Wide Light", CGRect(x: 0, y: 0, width: 900, height: 720), 1.0),
+            ("Narrow Dark", CGRect(x: 0, y: 0, width: 320, height: 680), 0.0),
+            ("Narrow Light", CGRect(x: 0, y: 0, width: 320, height: 680), 1.0)
+        ]
+
+        for cfg in configs {
+            state.setLightMode(cfg.light > 0.5, immediate: true)
+            for cat in SettingsCategory.allCases {
+                controller.handle(action: .settingsSurfaceAction(.selectSettingsCategory(cat)))
+                XCTAssertEqual(state.selectedSettingsCategory, cat)
+                ctx.clearFrameLists()
+                ctx.beginFrame(scale: 2.0, light: cfg.light)
+                let hoverPt = CGPoint(x: cfg.rect.midX, y: cfg.rect.minY + 130)
+                let res = SettingsSurfaceView.render(
+                    ctx: ctx,
+                    state: state,
+                    backdrop: state.backdropConfig,
+                    slotRect: cfg.rect,
+                    scrollY: 0,
+                    alpha: 1.0,
+                    osrRunning: false,
+                    osrStatusNote: "",
+                    hoverPointPt: hoverPt
+                )
+                // Every hit region must lie strictly within slotRect with zero clipping out-of-bounds
+                XCTAssertFalse(res.hitRegions.isEmpty, "\(cfg.label) / \(cat.label) must emit hit regions")
+                for hit in res.hitRegions {
+                    XCTAssertTrue(cfg.rect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt),
+                                  "\(cfg.label) / \(cat.label) hit \(hit.action) clipped outside slotRect")
+                    XCTAssertGreaterThanOrEqual(hit.rectPt.width, 4)
+                    XCTAssertGreaterThanOrEqual(hit.rectPt.height, 4)
+                }
+                // Check sibling interactive regions never accidentally overlap (ignoring deliberate search-clear inside search well)
+                let nonSearchHits = res.hitRegions.filter {
+                    $0.action != .focusSettingsSearch && $0.action != .clearSettingsSearch
+                }
+                for i in 0..<nonSearchHits.count {
+                    for j in (i + 1)..<nonSearchHits.count {
+                        let a = nonSearchHits[i].rectPt.insetBy(dx: 1.0, dy: 1.0)
+                        let b = nonSearchHits[j].rectPt.insetBy(dx: 1.0, dy: 1.0)
+                        XCTAssertFalse(a.intersects(b),
+                                       "\(cfg.label) / \(cat.label) overlap between \(nonSearchHits[i].action) and \(nonSearchHits[j].action)")
+                    }
+                }
+                // Verify all 6 category rail/chip buttons are emitted
+                let catHits = res.hitRegions.compactMap { hit -> SettingsCategory? in
+                    if case .selectSettingsCategory(let c) = hit.action { return c }
+                    return nil
+                }
+                XCTAssertEqual(Set(catHits), Set(SettingsCategory.allCases), "\(cfg.label) must expose all 6 categories")
+            }
+        }
+
+        // 3. Cross-category search renders matching controls (e.g., searching "voice" from General shows Audition)
+        controller.handle(action: .settingsSurfaceAction(.selectSettingsCategory(.general)))
+        controller.handle(action: .settingsSurfaceAction(.focusSettingsSearch))
+        XCTAssertTrue(state.settingsSearchFocused)
+        state.settingsSearchQuery = "audition"
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        let searchRes = SettingsSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            backdrop: state.backdropConfig,
+            slotRect: CGRect(x: 0, y: 0, width: 900, height: 720),
+            scrollY: 0,
+            alpha: 1.0,
+            osrRunning: false,
+            osrStatusNote: "",
+            hoverPointPt: nil
+        )
+        XCTAssertTrue(searchRes.hitRegions.contains(where: {
+            if case .auditionVoicePersona = $0.action { return true }
+            return false
+        }), "Searching 'audition' from General must surface the Voice Audition button")
+        XCTAssertTrue(searchRes.hitRegions.contains(where: { $0.action == .clearSettingsSearch }))
+
+        // Audition button invokes callback cleanly
+        controller.handle(action: .settingsSurfaceAction(.auditionVoicePersona(.ari)))
+        XCTAssertEqual(auditionedPersona, .ari)
+        XCTAssertEqual(state.voiceReplyPersona, .ari)
+    }
+
+    func testConstellationCanSuspendTo0HzWhenIdleWithNeedsYouCountAndAmbientWhisperOpensFlow() {
+        // 1. Constellation with needsYouCount > 0 and activeCount == 0 must suspend cleanly to 0Hz
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let waitingSnap = OrchestrationSnapshotModel(
+            rootSessionId: "root-1",
+            nodes: [
+                OrchestrationNodeModel(id: "root-1", title: "Root", backend: "claude", role: "orchestrator", status: "waiting"),
+                OrchestrationNodeModel(id: "aud-1", title: "Auditor", backend: "codex", role: "auditor", parentId: "root-1", status: "needs_you")
+            ],
+            edges: [],
+            events: [],
+            goal: nil,
+            activeCount: 0,
+            needsYouCount: 2
+        )
+        state.orchestrationSnapshot = waitingSnap
+        state.companionSlots = [.orchestration]
+        state.snapSpaceSlotTransitions()
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        XCTAssertTrue(state.canSuspendTo0Hz, "Settled Constellation with needsYouCount > 0 and activeCount == 0 must NOT spin at 120Hz")
+
+        // Active working workers still keep 120Hz alive
+        let activeSnap = OrchestrationSnapshotModel(
+            rootSessionId: "root-1",
+            nodes: waitingSnap.nodes,
+            edges: [],
+            events: [],
+            goal: nil,
+            activeCount: 1,
+            needsYouCount: 1
+        )
+        state.orchestrationSnapshot = activeSnap
+        XCTAssertFalse(state.canSuspendTo0Hz, "Actively working Constellation nodes should keep 120Hz alive")
+
+        // 2. Ambient Floating Sky whisper captions & clicking needs-you opens Flow cleanly
+        let ambientState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        ambientState.voiceReplyPersona = .ari
+        ambientState.setPresentationMode(.osPlane, summoned: false, immediate: true)
+        ambientState.ambientPointerHovering = true
+        ambientState.ambientPillSpring.snap(to: 1.0)
+
+        XCTAssertEqual(SkyOverlayView.ambientStatusCaption(for: ambientState).text, "Ari ready")
+        XCTAssertFalse(SkyOverlayView.ambientStatusCaption(for: ambientState).isNeedsYou)
+
+        ambientState.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1000,
+            focus: nil,
+            decisions: [],
+            snoozed: [],
+            streams: [],
+            outcomes: [],
+            workingCount: 2,
+            needsYouCount: 0,
+            openDecisionCount: 0
+        )
+        XCTAssertEqual(SkyOverlayView.ambientStatusCaption(for: ambientState).text, "2 working")
+        XCTAssertFalse(SkyOverlayView.ambientStatusCaption(for: ambientState).isNeedsYou)
+
+        ambientState.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1001,
+            focus: SuperspaceClient.demoFlowSnapshot.decisions.first,
+            decisions: Array(SuperspaceClient.demoFlowSnapshot.decisions.prefix(1)),
+            snoozed: [],
+            streams: [],
+            outcomes: [],
+            workingCount: 1,
+            needsYouCount: 1,
+            openDecisionCount: 1
+        )
+        let needsCaption = SkyOverlayView.ambientStatusCaption(for: ambientState)
+        XCTAssertEqual(needsCaption.text, "1 needs you · Open Flow")
+        XCTAssertTrue(needsCaption.isNeedsYou)
+
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SkyOverlayView.renderTopChromeAndCapsule(
+            ctx: ctx,
+            state: ambientState,
+            slots: ambientState.companionSlots,
+            fsIdx: 0,
+            webSlotRectPt: nil,
+            webSlotOpacity: 0,
+            shaderSlotRectPt: nil,
+            shaderSlotOpacity: 0,
+            webProvider: StubWebProvider(),
+            chatRect: CGRect(x: 0, y: 0, width: 600, height: 800),
+            capsuleRect: CGRect(x: 100, y: 720, width: 460, height: 44),
+            windowW: 1200,
+            expClamped: 0,
+            splitChatAlpha: 0,
+            workspaceAlpha: 0,
+            ambientBlend: 1.0,
+            ambientPillExpand: 1.0,
+            topInset: 0,
+            useNativeOverlayComposer: false
+        )
+        let flowHit = ctx.hitRegions.first(where: {
+            if case .toggleSlot(.flow) = $0.action { return true }
+            return false
+        })
+        XCTAssertNotNil(flowHit, "Expanded ambient pill with needs-you must emit a clickable .toggleSlot(.flow) whisper hit region")
+
+        let controller = WorkspaceController(state: ambientState)
+        controller.handle(action: .toggleSlot(.flow))
+        XCTAssertTrue(ambientState.companionSlots.contains(.flow), "Clicking needs-you whisper must open .flow")
+        XCTAssertTrue(ambientState.isSummonedTarget, "Clicking needs-you whisper from collapsed Ambient Sky must summon OS Space")
     }
 }
