@@ -1,13 +1,19 @@
 ---
 name: superspace-ui-craft
-description: Enforce Superspace's Quiet Obsidian Sci-Fi UI Craft & Anti-Slop Standard whenever designing, authoring, or reviewing any native UI, Metal view, modal sheet, control, or design token.
+description: Enforce Superspace's Design Philosophy, macro spatial taste, and native Metal/Solid UI craft standards whenever designing, authoring, or reviewing any view, modal, control, or design token.
 ---
 
-# Superspace UI Craft & Anti-Slop Standard
+# Superspace UI Craft & Taste Standard
 
-Use this checklist before writing, editing, or signing off on any Superspace native view, Metal primitive, modal sheet, approval card, control, or design token. Canonical visual direction lives in `docs/design/README.md`, and canonical domain contracts live in `shared/types.ts` and `server/`.
+**Read [`docs/design/README.md`](../../../docs/design/README.md) first.** Checklists catch micro-slop, but design philosophy and macro taste are what make Superspace feel unmistakable. Before writing or approving any UI:
 
-## 1. 4-Tier Surface, Living Backdrop & Signature Chrome
+- **Start with the interaction state (`Discuss ⇄ Decide ⇄ Observe`):** What state is the user in, and what is the *minimum* affordance that makes it effortless? Never trap a standalone posture inside a cramped drawer beside an empty void, and never bolt IDE clutter onto a calm post-AI surface.
+- **Subtract before adding:** Check macro composition across the whole window — what owns the screen, where does the eye rest, are any controls duplicated, and what can be deleted?
+- **Hold equal craft in both themes:** Every surface must feel intentional and high-contrast in both **Dark Obsidian** (Dark) and **Light Opal** (Light).
+
+Canonical contracts live in `shared/types.ts` and `server/`.
+
+## 1. 3-Tier Surface Implementation, Living Backdrop & Signature Chrome
 
 Verify every element sits in the right tier and earns its border:
 

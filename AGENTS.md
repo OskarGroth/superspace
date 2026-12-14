@@ -4,7 +4,7 @@
 
 It brings together **T3 Code’s** BYOS multi-model control, **bb’s** malleable customizable workspace, **OpenClaw’s** Solid 2 speed, and **Apple-quiet craft** — strictly local-first over Tailscale with zero cloud relays, zero telemetry, and zero token scraping.
 
-Read [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for product direction and workflow, [docs/design/README.md](docs/design/README.md) for the **quiet obsidian sci-fi** living-surface design philosophy, [docs/REFERENCES.md](docs/REFERENCES.md) for open-source prior art (**OpenClaw**, **bb**, and **T3 Code**), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the host and runners work, and [docs/TESTING.md](docs/TESTING.md) for verification commands.
+Read [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for product direction and workflow, [docs/design/README.md](docs/design/README.md) for the design philosophy, [docs/REFERENCES.md](docs/REFERENCES.md) for open-source prior art (**OpenClaw**, **bb**, and **T3 Code**), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the host and runners work, and [docs/TESTING.md](docs/TESTING.md) for verification commands.
 
 > If a gitignored `AGENTS.local.md` or `docs/private/` exists in this checkout, read it for maintainer-specific workflow and research notes.
 
@@ -14,7 +14,7 @@ Read [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for product direction and workfl
 2. **Remote access without harness caps:** One host on your Mac with detached per-session runners that survive restarts, reachable from desktop and phone over Tailscale only.
 3. **Multi-model, multi-modal & cross-model messaging:** First-class support for multiple agent backends (Claude Code, Codex, Antigravity, and others behind a shared backend interface), multimodal inputs/outputs, and host-owned messaging so agents across different models can coordinate under explicit budgets and boundaries.
 4. **Cross-account session carry-over:** Multiple user-owned profiles/accounts in one workspace, with explicit, safe session carry-over when hitting plan limits or switching models.
-5. **Living generative AI surface (quiet obsidian sci-fi):** A calm, sculptural *Ex Machina* / *Her* / visionOS Solid 2 surface where chat is the voice/command channel and focused living artifacts & bespoke sandboxed UIs materialize cleanly on the open obsidian canvas — generous whitespace, monochrome restraint, zero busy KPI dashboards, and 1-click Undo (see [docs/design/README.md](docs/design/README.md)).
+5. **Living adaptive AI surface:** A calm, sculptural *Ex Machina* / *Her* / visionOS surface across Dark Obsidian and Light Opal themes — adapting fluidly across **Discuss ⇄ Decide ⇄ Observe** so focused living artifacts, decisions, and bespoke sandboxed UIs materialize cleanly on demand with generous whitespace, monochrome restraint, zero busy KPI dashboards, and 1-click Undo (see [docs/design/README.md](docs/design/README.md)).
 
 ## Reference-first engineering
 
