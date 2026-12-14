@@ -394,16 +394,25 @@ export function Conversation(props: {
 
   const emptyHeroOrb = createMemo(() => {
     const activePresence = presenceMap().bySession[props.session.id];
+    const now = Date.now();
     const base = resolveWebCompanionState({
       isWaiting: isSessionWaiting(),
       isWorking: isSessionWorking(),
       isEmptyThread: true,
       presence: activePresence,
+      now,
     });
     const poke = pokeState();
     // Never override host waiting, active working, or explicit SSE presence; auto-scoped to active session
     if (poke && poke.sessionId === props.session.id && !isPokeBlocked() && base.projection === 'eyes') {
       return { projection: poke.beat.projection, emote: poke.beat.emote };
+    }
+    const isRestingIdle =
+      !isSessionWaiting() &&
+      !isSessionWorking() &&
+      !(activePresence && activePresence.expiresAt > now);
+    if (isRestingIdle && base.projection === 'eyes') {
+      return { projection: 'calm' as const, emote: base.emote };
     }
     return base;
   });

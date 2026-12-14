@@ -15,19 +15,32 @@ import {
   tokenizeSettingsQuery,
 } from '../web/src/state/settingsSearch.ts';
 import {
+  applyCompanionPreset,
   applyTheme,
   COMPANION_EXPRESSIVITY_LEVELS,
+  COMPANION_IDLE_STYLES,
+  COMPANION_PRESETS,
   COMPANION_VESSEL_FINISHES,
   expressivityStore,
+  eyeColorStore,
+  isValidCompanionPreset,
   isValidExpressivity,
+  isValidOrbIdleStyle,
   isValidVesselFinish,
+  matchingCompanionPreset,
+  orbIdleStyleStore,
   readStoredExpressivity,
+  readStoredOrbIdleStyle,
   readStoredVesselFinish,
   setCompanionExpressivity,
+  setCompanionEyeColor,
   setCompanionVesselFinish,
+  setOrbIdleStyle,
   vesselFinishStore,
   type CompanionExpressivity,
+  type CompanionPresetId,
   type CompanionVesselFinish,
+  type OrbIdleStyle,
 } from '../web/src/theme.ts';
 
 function stubMemoryStorage() {
@@ -50,8 +63,10 @@ function stubMemoryStorage() {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  eyeColorStore.set('glacier');
   vesselFinishStore.set('obsidian');
   expressivityStore.set('balanced');
+  orbIdleStyleStore.set('eyes');
 });
 
 describe('settingsSearch.ts — 2-tier cross-category search & descriptors', () => {
@@ -76,7 +91,7 @@ describe('settingsSearch.ts — 2-tier cross-category search & descriptors', () 
     expect(webAll.matchingIds.has('app-icon')).toBe(false);
     expect(webAll.totalMatches).toBe(availableSettingsItems({ hasAppIconPicker: false }).length);
     expect(webAll.countsByCategory.general).toBe(2);
-    expect(webAll.countsByCategory.companion).toBe(3);
+    expect(webAll.countsByCategory.companion).toBe(5);
 
     const desktopAll = filterSettings('', { hasAppIconPicker: true });
     expect(desktopAll.matchingIds.has('app-icon')).toBe(true);
@@ -85,14 +100,24 @@ describe('settingsSearch.ts — 2-tier cross-category search & descriptors', () 
   });
 
   it('filters across categories by title, consequence description, and keywords with accurate category counts', () => {
-    // "obsidian" spans Appearance (theme) and Companion (vessel finish)
+    // "obsidian" spans Appearance (theme) and Companion (presets + vessel finish)
     const obsidian = filterSettings('obsidian');
     expect(obsidian.isSearching).toBe(true);
     expect(obsidian.matchingIds.has('theme')).toBe(true);
+    expect(obsidian.matchingIds.has('companion-presets')).toBe(true);
     expect(obsidian.matchingIds.has('companion-vessel-finish')).toBe(true);
     expect(obsidian.countsByCategory.appearance).toBe(1);
-    expect(obsidian.countsByCategory.companion).toBe(1);
+    expect(obsidian.countsByCategory.companion).toBe(2);
     expect(obsidian.matchingCategories).toEqual(['appearance', 'companion']);
+
+    // Preset & idle style keywords
+    expect(filterSettings('obsidian calm').matchingIds.has('companion-presets')).toBe(true);
+    expect(filterSettings('preset').matchingIds.has('companion-presets')).toBe(true);
+    expect(filterSettings('mercury playful').matchingIds.has('companion-presets')).toBe(true);
+    expect(filterSettings('quartz minimal').matchingIds.has('companion-presets')).toBe(true);
+    expect(filterSettings('bronze studio').matchingIds.has('companion-presets')).toBe(true);
+    expect(filterSettings('eclipse').matchingIds.has('companion-idle-style')).toBe(true);
+    expect(filterSettings('horizon').matchingIds.has('companion-idle-style')).toBe(true);
 
     // Vessel material keywords
     for (const finish of ['mercury', 'quartz', 'bronze']) {
@@ -112,8 +137,15 @@ describe('settingsSearch.ts — 2-tier cross-category search & descriptors', () 
     expect(tokenizeSettingsQuery('  Companion   Bronze  ')).toEqual(['companion', 'bronze']);
 
     const narrowed = filterSettings('companion bronze');
-    expect(narrowed.matchingItems.map((i) => i.id)).toEqual(['companion-vessel-finish']);
-    expect(narrowed.totalMatches).toBe(1);
+    expect(narrowed.matchingItems.map((i) => i.id)).toEqual([
+      'companion-presets',
+      'companion-vessel-finish',
+    ]);
+    expect(narrowed.totalMatches).toBe(2);
+
+    const exactPreset = filterSettings('obsidian calm');
+    expect(exactPreset.matchingItems.map((i) => i.id)).toEqual(['companion-presets']);
+    expect(exactPreset.totalMatches).toBe(1);
 
     const pushIphone = filterSettings('push iphone');
     expect(pushIphone.matchingItems.map((i) => i.id)).toEqual(['push-notifications']);
@@ -236,18 +268,169 @@ describe('vesselFinishStore & expressivityStore — persistence & safe fallbacks
     const storage = stubMemoryStorage();
     storage.set('superspace.vesselFinish', 'quartz');
     storage.set('superspace.expressivity', 'quiet');
+    storage.set('superspace.idleStyle', 'eclipse');
     vi.stubGlobal('location', { search: '' });
 
     applyTheme();
     expect(vesselFinishStore.get()).toBe('quartz');
     expect(expressivityStore.get()).toBe('quiet');
+    expect(orbIdleStyleStore.get()).toBe('eclipse');
 
-    vi.stubGlobal('location', { search: '?vesselFinish=bronze&expressivity=playful' });
+    vi.stubGlobal('location', { search: '?vesselFinish=bronze&expressivity=playful&idleStyle=horizon' });
     applyTheme();
     expect(vesselFinishStore.get()).toBe('bronze');
     expect(expressivityStore.get()).toBe('playful');
+    expect(orbIdleStyleStore.get()).toBe('horizon');
     expect(storage.get('superspace.vesselFinish')).toBe('bronze');
     expect(storage.get('superspace.expressivity')).toBe('playful');
+    expect(storage.get('superspace.idleStyle')).toBe('horizon');
+
+    // Preset URL override hydrates all three fields cleanly
+    vi.stubGlobal('location', { search: '?preset=obsidianCalm' });
+    applyTheme();
+    expect(vesselFinishStore.get()).toBe('obsidian');
+    expect(orbIdleStyleStore.get()).toBe('horizon');
+    expect(expressivityStore.get()).toBe('quiet');
+  });
+});
+
+describe('orbIdleStyleStore & COMPANION_PRESETS — macOS 1:1 parity, persistence & helpers', () => {
+  it('defines the 3 idle styles and 4 curated presets matching Native macOS 1:1', () => {
+    expect(COMPANION_IDLE_STYLES.map((s) => s.id)).toEqual(['eyes', 'horizon', 'eclipse']);
+    for (const style of COMPANION_IDLE_STYLES) {
+      expect(style.label.length).toBeGreaterThan(0);
+      expect(style.description.length).toBeGreaterThan(0);
+    }
+
+    expect(
+      COMPANION_PRESETS.map((p) => ({
+        id: p.id,
+        label: p.label,
+        vessel: p.vessel,
+        idleStyle: p.idleStyle,
+        expressivity: p.expressivity,
+      })),
+    ).toEqual([
+      {
+        id: 'obsidianCalm',
+        label: 'Obsidian Calm',
+        vessel: 'obsidian',
+        idleStyle: 'horizon',
+        expressivity: 'quiet',
+      },
+      {
+        id: 'mercuryPlayful',
+        label: 'Mercury Playful',
+        vessel: 'mercury',
+        idleStyle: 'eyes',
+        expressivity: 'playful',
+      },
+      {
+        id: 'quartzMinimal',
+        label: 'Quartz Minimal',
+        vessel: 'quartz',
+        idleStyle: 'eclipse',
+        expressivity: 'quiet',
+      },
+      {
+        id: 'bronzeStudio',
+        label: 'Bronze Studio',
+        vessel: 'bronze',
+        idleStyle: 'eyes',
+        expressivity: 'balanced',
+      },
+    ]);
+  });
+
+  it('persists orbIdleStyle safely to localStorage and falls back cleanly on invalid or throwing storage', () => {
+    const storage = stubMemoryStorage();
+
+    expect(orbIdleStyleStore.get()).toBe('eyes');
+    expect(readStoredOrbIdleStyle()).toBe('eyes');
+
+    setOrbIdleStyle('horizon');
+    expect(orbIdleStyleStore.get()).toBe('horizon');
+    expect(storage.get('superspace.idleStyle')).toBe('horizon');
+    expect(readStoredOrbIdleStyle()).toBe('horizon');
+
+    setOrbIdleStyle('eclipse');
+    expect(orbIdleStyleStore.get()).toBe('eclipse');
+    expect(storage.get('superspace.idleStyle')).toBe('eclipse');
+    expect(readStoredOrbIdleStyle()).toBe('eclipse');
+
+    // Default ('eyes') removes the key for clean storage
+    setOrbIdleStyle('eyes');
+    expect(orbIdleStyleStore.get()).toBe('eyes');
+    expect(storage.has('superspace.idleStyle')).toBe(false);
+    expect(readStoredOrbIdleStyle()).toBe('eyes');
+
+    // Invalid persisted or runtime values fall back cleanly to 'eyes'
+    storage.set('superspace.idleStyle', 'supernova');
+    expect(isValidOrbIdleStyle('supernova')).toBe(false);
+    expect(readStoredOrbIdleStyle()).toBe('eyes');
+    setOrbIdleStyle('supernova' as OrbIdleStyle);
+    expect(orbIdleStyleStore.get()).toBe('eyes');
+
+    // Throwing storage (Safari private mode) never throws
+    vi.stubGlobal('localStorage', {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: () => {
+        throw new Error('SecurityError');
+      },
+    });
+    expect(readStoredOrbIdleStyle()).toBe('eyes');
+    expect(() => setOrbIdleStyle('eclipse')).not.toThrow();
+    expect(orbIdleStyleStore.get()).toBe('eclipse');
+  });
+
+  it('applies presets atomically via applyCompanionPreset and detects active matches via matchingCompanionPreset', () => {
+    const storage = stubMemoryStorage();
+    setCompanionEyeColor('violet');
+
+    for (const preset of COMPANION_PRESETS) {
+      const applied = applyCompanionPreset(preset.id);
+      expect(applied?.id).toBe(preset.id);
+      expect(vesselFinishStore.get()).toBe(preset.vessel);
+      expect(orbIdleStyleStore.get()).toBe(preset.idleStyle);
+      expect(expressivityStore.get()).toBe(preset.expressivity);
+      // Presets never overwrite the user's chosen eye color
+      expect(eyeColorStore.get()).toBe('violet');
+      expect(
+        matchingCompanionPreset(
+          vesselFinishStore.get(),
+          orbIdleStyleStore.get(),
+          expressivityStore.get(),
+        )?.id,
+      ).toBe(preset.id);
+    }
+
+    // Quartz Minimal persisted values in storage
+    applyCompanionPreset('quartzMinimal');
+    expect(storage.get('superspace.vesselFinish')).toBe('quartz');
+    expect(storage.get('superspace.idleStyle')).toBe('eclipse');
+    expect(storage.get('superspace.expressivity')).toBe('quiet');
+
+    // Customizing a single axis clears the active preset match cleanly
+    setOrbIdleStyle('horizon');
+    expect(
+      matchingCompanionPreset(
+        vesselFinishStore.get(),
+        orbIdleStyleStore.get(),
+        expressivityStore.get(),
+      ),
+    ).toBeUndefined();
+
+    // Unknown preset id is a safe no-op
+    expect(isValidCompanionPreset('unknownPreset')).toBe(false);
+    expect(applyCompanionPreset('unknownPreset' as CompanionPresetId)).toBeUndefined();
+    expect(vesselFinishStore.get()).toBe('quartz');
+    expect(orbIdleStyleStore.get()).toBe('horizon');
+    expect(expressivityStore.get()).toBe('quiet');
   });
 });
 
@@ -334,6 +517,10 @@ describe('SettingsModal, settingsModal.css & LivingOrb static hygiene guardrails
 
     // Preserved core Settings features & new Companion Orb controls
     expect(cleanSettingsTsx).toContain('<LivingOrb');
+    expect(cleanSettingsTsx).toContain('COMPANION_PRESETS');
+    expect(cleanSettingsTsx).toContain('COMPANION_IDLE_STYLES');
+    expect(cleanSettingsTsx).toContain('applyCompanionPreset');
+    expect(cleanSettingsTsx).toContain('matchingCompanionPreset');
     expect(cleanSettingsTsx).toContain('COMPANION_VESSEL_FINISHES');
     expect(cleanSettingsTsx).toContain('COMPANION_EXPRESSIVITY_LEVELS');
     expect(cleanSettingsTsx).toContain('role="switch"');
@@ -344,12 +531,16 @@ describe('SettingsModal, settingsModal.css & LivingOrb static hygiene guardrails
     expect(cleanSettingsTsx.match(/id="settings-default-mode-label"/g)?.length).toBe(1);
     expect(cleanSettingsTsx).toContain('⌘⇧M');
 
-    // LivingOrb subscribes to vessel finish & expressivity and respects reduced motion
+    // LivingOrb subscribes to vessel finish, expressivity & idle style and respects reduced motion
     expect(cleanOrbTsx).toContain('vesselFinishStore');
     expect(cleanOrbTsx).toContain('expressivityStore');
+    expect(cleanOrbTsx).toContain('orbIdleStyleStore');
     expect(cleanOrbTsx).toContain('prefers-reduced-motion: reduce');
     for (const finish of ['obsidian', 'mercury', 'quartz', 'bronze']) {
       expect(cleanOrbTsx).toContain(finish);
+    }
+    for (const idle of ['eyes', 'horizon', 'eclipse']) {
+      expect(cleanOrbTsx).toContain(idle);
     }
   });
 });

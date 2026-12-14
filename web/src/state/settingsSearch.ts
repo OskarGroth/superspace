@@ -15,6 +15,8 @@ export type SettingsItemId =
   | 'shortcuts'
   | 'theme'
   | 'background'
+  | 'companion-presets'
+  | 'companion-idle-style'
   | 'companion-eye-color'
   | 'companion-vessel-finish'
   | 'companion-expressivity'
@@ -75,7 +77,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategoryMeta[] = [
   {
     id: 'companion',
     label: 'Companion',
-    description: 'Living Glass Orb eye tint, optical vessel finish, and expressivity',
+    description: 'Curated presets, idle style, eye tint, vessel finish, and expressivity',
   },
   {
     id: 'voice',
@@ -141,6 +143,49 @@ export const SETTINGS_ITEMS: readonly SettingsItemDescriptor[] = [
   },
 
   // Companion
+  {
+    id: 'companion-presets',
+    category: 'companion',
+    group: 'Living Glass Orb',
+    title: 'Presets',
+    subtitle: 'Curated vessel, idle style, and expressivity combinations',
+    keywords: [
+      'companion',
+      'orb',
+      'preset',
+      'presets',
+      'obsidian',
+      'calm',
+      'mercury',
+      'playful',
+      'quartz',
+      'minimal',
+      'bronze',
+      'studio',
+      'curated',
+    ],
+  },
+  {
+    id: 'companion-idle-style',
+    category: 'companion',
+    group: 'Living Glass Orb',
+    title: 'Idle style',
+    subtitle: 'Resting optical projection shown while agents are calm',
+    keywords: [
+      'companion',
+      'orb',
+      'idle',
+      'style',
+      'eyes',
+      'horizon',
+      'eclipse',
+      'lunar',
+      'corona',
+      'resting',
+      'calm',
+      'ribbon',
+    ],
+  },
   {
     id: 'companion-eye-color',
     category: 'companion',
