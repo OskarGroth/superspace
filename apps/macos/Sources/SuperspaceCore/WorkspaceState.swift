@@ -220,19 +220,40 @@ public struct AppPreferences: Codable, Equatable, Sendable {
             .appendingPathComponent("preferences.json")
     }
 
+    /// Returns `<stateDir>/preferences.json` when an explicit isolated `stateDir` is configured, or `nil` for default production storage.
+    public static func preferencesFileURL(stateDir: String?) -> URL? {
+        guard let raw = stateDir?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: raw, isDirectory: true).appendingPathComponent("preferences.json")
+    }
+
+    private static func isRegularFileInRealDir(_ url: URL) -> Bool {
+        var dirSt = stat()
+        guard lstat(url.deletingLastPathComponent().path, &dirSt) == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+        var st = stat()
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
     public static func load(from url: URL? = nil) -> AppPreferences {
         if let explicit = url {
-            if let data = try? Data(contentsOf: explicit),
+            if isRegularFileInRealDir(explicit),
+               let data = try? Data(contentsOf: explicit),
                let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data) {
                 return decoded
             }
             return AppPreferences()
         }
-        if let data = try? Data(contentsOf: defaultFileURL),
+        if isRegularFileInRealDir(defaultFileURL),
+           let data = try? Data(contentsOf: defaultFileURL),
            let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data) {
             return decoded
         }
-        if let legacyData = try? Data(contentsOf: legacyFileURL),
+        if isRegularFileInRealDir(legacyFileURL),
+           let legacyData = try? Data(contentsOf: legacyFileURL),
            let decoded = try? JSONDecoder().decode(AppPreferences.self, from: legacyData) {
             return decoded
         }
@@ -242,7 +263,15 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public func save(to url: URL? = nil) {
         let target = url ?? Self.defaultFileURL
         let dir = target.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var dirSt = stat()
+        if lstat(dir.path, &dirSt) == 0 {
+            guard (dirSt.st_mode & S_IFMT) == S_IFDIR else { return }
+        } else {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard lstat(dir.path, &dirSt) == 0 && (dirSt.st_mode & S_IFMT) == S_IFDIR else { return }
+        }
+        var leafSt = stat()
+        if lstat(target.path, &leafSt) == 0 && (leafSt.st_mode & S_IFMT) != S_IFREG { return }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? enc.encode(self) else { return }
