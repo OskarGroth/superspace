@@ -86,10 +86,6 @@ export function Construct(props: ConstructProps) {
   const [externalSelectSeq, setExternalSelectSeq] = createSignal(0);
   const [summonMode, setSummonMode] = createSignal<SummonMode>('closed');
   const [settingsOpen, setSettingsOpen] = createSignal(false);
-  const [stageSessionId, setStageSessionId] = createSignal<string | undefined>(undefined);
-  const [codeMatchTrigger, setCodeMatchTrigger] = createSignal<
-    { seq: number; sessionId: string; path: string; startLine?: number; endLine?: number } | undefined
-  >(undefined);
 
   let lastSnapshotSeq = 0;
 
@@ -501,26 +497,6 @@ export function Construct(props: ConstructProps) {
         setChangesToggleSeq((n) => n + 1);
         return;
       }
-      if (
-        mod &&
-        e.altKey &&
-        !e.shiftKey &&
-        !e.defaultPrevented &&
-        (e.code === 'KeyF' || e.key.toLowerCase() === 'f') &&
-        !settingsOpen() &&
-        !props.importOpen
-      ) {
-        if (summonMode() === 'code') {
-          e.preventDefault();
-          setSummonMode('closed');
-          return;
-        }
-        if (!inInput && (stageSessionId() ?? intentTargetSession()?.id)) {
-          e.preventDefault();
-          setSummonMode('code');
-        }
-        return;
-      }
       if (mod && e.shiftKey && e.key.toLowerCase() === 'f' && summonMode() === 'closed' && !settingsOpen()) {
         e.preventDefault();
         setImmersiveToggleSeq((n) => n + 1);
@@ -531,7 +507,7 @@ export function Construct(props: ConstructProps) {
         jumpNextWaiting();
         return;
       }
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape') {
         if (props.importOpen) props.onCloseImport?.();
         else if (settingsOpen()) setSettingsOpen(false);
         else if (summonMode() !== 'closed') setSummonMode('closed');
@@ -625,28 +601,16 @@ export function Construct(props: ConstructProps) {
             onSendIntent={intentTargetSession() ? handleSendArtifactIntent : undefined}
             targetSessionId={intentTargetSession()?.id}
             targetSessionTitle={intentTargetSession() ? plainTitle(intentTargetSession()!.title) : undefined}
-            onPrimarySessionChange={setStageSessionId}
-            codeMatchTrigger={codeMatchTrigger()}
           />
         </main>
       </div>
 
-      {/* Command Palette & New Agent Modal (⌘K / ⌘N / ⌘⌥F) */}
+      {/* Command Palette & New Agent Modal (⌘K / ⌘N) */}
       <SummonBar
         mode={summonMode()}
         artifacts={spaceState().artifacts}
         placements={spaceState().placements}
         sessions={sessions()}
-        activeSessionId={stageSessionId() ?? intentTargetSession()?.id}
-        onOpenCodeMatch={(sessionId, path, line) =>
-          setCodeMatchTrigger((prev) => ({
-            seq: (prev?.seq ?? 0) + 1,
-            sessionId,
-            path,
-            startLine: line,
-            endLine: line,
-          }))
-        }
         onOpen={setSummonMode}
         onClose={() => setSummonMode('closed')}
         onJumpToPlacement={(id) => focusPlacement(id)}

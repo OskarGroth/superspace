@@ -121,6 +121,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var voiceModeInterruptedHeardExcerpt: (sessionId: String, text: String)? = nil
     private var voiceModeLastTTSEndedAt: CFAbsoluteTime = 0
     private var voiceModeApprovalTarget: (sessionId: String, requestId: String, revision: String?)? = nil
+    private var voiceModeDecisionTargetAtSpeechStart: VoiceModeCompanionTarget? = nil
     private var voiceModeStreamTurnGen: UInt64 = 0
     private var prevLivePhaseForVoiceMode: String = "idle"
     private var announcedPendingRequestIds: Set<String> = []
@@ -667,14 +668,6 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         client.onSessionFilesUpdated = { [weak self] in
             guard let self else { return }
             if self.renderer.commandPalette.isOpen && self.renderer.commandPalette.isFileMode {
-                self.renderer.commandPalette.updateQuery(self.renderer.commandPalette.query, state: self.state)
-                self.state.markDirty()
-                self.requestRender()
-            }
-        }
-        client.onCodeSearchUpdated = { [weak self] in
-            guard let self else { return }
-            if self.renderer.commandPalette.isOpen && self.renderer.commandPalette.isCodeSearchMode {
                 self.renderer.commandPalette.updateQuery(self.renderer.commandPalette.query, state: self.state)
                 self.state.markDirty()
                 self.requestRender()
@@ -1676,6 +1669,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         voiceModeFallbackSpeakWorkItem?.cancel()
         voiceModeFallbackSpeakWorkItem = nil
         voiceModeUtteranceSessionId = state.activeSessionId
+        voiceModeDecisionTargetAtSpeechStart = state.lastVoiceModeVisibleDecisionTarget
         if let sid = state.activeSessionId, let pending = state.pendingRequests.first {
             voiceModeApprovalTarget = (sessionId: sid, requestId: pending.requestId, revision: pending.revision)
         } else {
@@ -3934,6 +3928,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             window?.performDrag(with: event)
             return
         }
+        if let appRect = renderer.lastScene?.approvalCardRectPt, appRect.contains(pt) {
+            return
+        }
         if let hitSlot = slotKindAndRect(at: pt) {
             state.activeFullscreenSlotIndex = hitSlot.index
             if hitSlot.kind == .web {
@@ -4487,20 +4484,6 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 controller.toggleCommandPalette()
             }
             return true
-        case "f" where flags.contains(.option):
-            guard !state.newSessionSheet.isOpen,
-                  !state.pairHostSheet.isOpen,
-                  !state.voiceModeActive,
-                  !state.terminalFocused,
-                  !state.webSlotFocused,
-                  state.focusTarget != .swiftuiPreview,
-                  state.focusTarget != .findBar,
-                  state.focusTarget != .documentReviewNote,
-                  !state.settingsSearchFocused else {
-                return false
-            }
-            controller.openCodeSearch()
-            return true
         case "f" where flags.contains(.shift):
             guard !state.newSessionSheet.isOpen,
                   !state.pairHostSheet.isOpen,
@@ -4522,7 +4505,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 && !state.composerFocused
                 && !state.terminalFocused {
                 controller.focusSettingsSearch()
-            } else {
+            } else if state.isChatVisible {
                 controller.toggleFindBar()
             }
             return true
@@ -5231,6 +5214,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         // Safe hands-free voice approval / multiple-choice selection when a host-owned request is pending in Voice Mode.
         // Security invariants:
         // 1. Validate exact session AND exact `(requestId, revision)` captured when the user started speaking.
+        // Directly resolve non-privileged Voice Mode Decision Cards by voice ("option 1", "choose recommended", "snooze", "next decision").
+        // Security invariants:
+        // 1. Strictly gated on zero pending runtime approvals so privileged approvals are never touched by voice.
+        // 2. Strictly bound to the EXACT decision target (id, artifactId, artifactRevision) captured visibly at speech onset
+        //    AND still visibly rendered now — mid-utterance decision switches or withdrawals fail closed.
+        if state.voiceModeActive,
+           state.pendingRequests.isEmpty && state.livePendingCount == 0,
+           let onsetTarget = voiceModeDecisionTargetAtSpeechStart,
+           let currentVisible = state.lastVoiceModeVisibleDecisionTarget,
+           onsetTarget.id == currentVisible.id,
+           onsetTarget.artifactId == currentVisible.artifactId,
+           onsetTarget.artifactRevision == currentVisible.artifactRevision,
+           let decisionAction = VoiceModeView.matchSpokenDecisionCommand(transcript: trimmed, target: onsetTarget) {
+            voiceModeDecisionTargetAtSpeechStart = nil
+            voiceOutput.stop(fadeMs: 20)
+            controller.handle(action: decisionAction)
+            if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
+                scheduleVoiceModeAutoResume(delay: 0.25)
+            }
+            state.markDirty()
+            requestRender()
+            return
+        }
+        voiceModeDecisionTargetAtSpeechStart = nil
+
         // Safe Voice Pulse hands-free navigation/triage commands ("brief me", "show proof", "snooze", "open thread").
         // HARD SECURITY INVARIANT: Voice Pulse commands NEVER approve, deny, or resolve runtime approvals or decisions.
         if state.voiceModeActive, let pulseCmd = VoicePulseCommand.parse(trimmed) {
@@ -6447,7 +6455,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
         if !state.terminalFocused && !renderer.selection.searchOpen {
-            let isChatVisible = (state.expansionSpring.position < 0.5)
+            let isChatVisible = state.isChatVisible
             let surface = renderer.selection.activeSurface ?? (isChatVisible ? "chat" : "diff")
             renderer.selection.selectAll(
                 inSurface: surface,

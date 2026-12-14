@@ -74,11 +74,25 @@ public enum SceneBuilder {
         let companionPresence = min(1.0, max(0.0, totalPresence))
         let effectiveSlotReserve: Float = 260 + min(1.0, max(0.0, totalPresence - 1.0)) * 220
 
+        // Full-Canvas Adaptive Postures: when Flow, Constellation, or Settings is active,
+        // smoothly dissolve the dead empty Chat column on 120Hz springs so the active posture
+        // (and any Peeked proof beside Flow) owns the entire calm canvas to the right of Sidebar.
+        let hasStandalonePosture = displaySlots.contains(where: { $0.isStandaloneCanvasPosture })
+        let standalonePresence: Float = hasStandalonePosture
+            ? (displaySlots.filter(\.isStandaloneCanvasPosture).map { state.slotPresence($0) }.max() ?? 0)
+            : 0.0
+        let standaloneCanvasT: Float = hasStandalonePosture
+            ? smoothstep(0.0, 0.92, min(1.0, standalonePresence))
+            : 0.0
+
         // Responsive FlexLayout honoring interactive column splitter widths (`sidebarWidthPt` & `chatSplitRatio`)
         let sidebarW = max(168, min(state.sidebarWidthPt, W * 0.28))
         let remainingW = max(360, W - sidebarW)
         let ratio = max(0.26, min(0.62, state.chatSplitRatio))
         let chatTargetW = max(290, min(remainingW - effectiveSlotReserve, remainingW * ratio))
+        let composerH = Float(max(44, min(116, state.composerHeightPt)))
+        let isSettingsSolePosture = (slots == [.settings] && expClamped < 0.05 && ambientBlend < 0.25 && state.slotPresence(.settings) > 0.35)
+        let standaloneBottomClearance = isSettingsSolePosture ? (18 + safeBottomPt) : (composerH + 34 + safeBottomPt)
 
         var companionBoxes: [LayoutBox] = []
         companionBoxes.reserveCapacity(displayCount)
@@ -121,6 +135,32 @@ public enum SceneBuilder {
             ]
         )
         let resolved = FlexLayout.compute(rootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
+        let standaloneRootBox = LayoutBox(
+            id: "standalone-root",
+            axis: .horizontal,
+            gap: 0,
+            align: .stretch,
+            children: [
+                LayoutBox(id: "sidebar", width: sidebarW, minWidth: 168, flexGrow: 0, flexShrink: 0),
+                LayoutBox(
+                    id: "companions",
+                    axis: .horizontal,
+                    gap: 16,
+                    padding: EdgeInsets(
+                        top: 14 + workspaceTopOffset + nonNotchMenuPush,
+                        right: 18,
+                        bottom: standaloneBottomClearance,
+                        left: 16
+                    ),
+                    align: .stretch,
+                    minWidth: 260,
+                    flexGrow: 1.0,
+                    flexShrink: 1.0,
+                    children: companionBoxes
+                )
+            ]
+        )
+        let standaloneResolved = FlexLayout.compute(standaloneRootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
         let sidebarRect = resolved.rect(for: "sidebar") ?? CGRect(x: 0, y: 0, width: CGFloat(sidebarW), height: CGFloat(H))
         let splitChatRect = resolved.rect(for: "chat") ?? CGRect(x: CGFloat(sidebarW), y: 0, width: 380, height: CGFloat(H))
         // When no companion slots are open, center Chat calmly on the open obsidian canvas;
@@ -155,7 +195,12 @@ public enum SceneBuilder {
             height: max(180, CGFloat(H - max(54, safeTopPt + 48) - max(22, safeBottomPt + 18)))
         )
         let splitChromeAlpha = (1.0 - smoothstep(0.04, 0.48, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
-        let splitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
+        let rawSplitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
+        let splitChatAlpha = rawSplitChatAlpha * (1.0 - smoothstep(0.0, 0.65, standaloneCanvasT))
+        state.isChatVisible = (splitChatAlpha > 0.25)
+        if voiceT <= 0.55 {
+            state.lastVoiceModeVisibleDecisionTarget = nil
+        }
 
         // Compute morphed + 120Hz spring-transitioned rects for each displayed companion slot
         var displaySlotRectsPt: [CGRect] = []
@@ -164,7 +209,11 @@ public enum SceneBuilder {
         for i in 0..<displayCount {
             let kind = displaySlots[i]
             let p = state.slotPresence(kind)
-            let baseSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
+            let splitSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
+            let fullStageSlotRect = standaloneResolved.rect(for: "slot-\(i)") ?? splitSlotRect
+            let baseSlotRect = (standaloneCanvasT > 0.001)
+                ? lerpRect(splitSlotRect, fullStageSlotRect, t: CGFloat(standaloneCanvasT))
+                : splitSlotRect
             let isPeekTarget = (voicePeekSlotIdx == i && voicePeekT > 0.005)
             if i == displayFSIdx {
                 let morphed = lerpRect(baseSlotRect, fullWindowRect, t: CGFloat(expClamped))
@@ -487,7 +536,6 @@ public enum SceneBuilder {
             splitChromeAlpha: splitChromeAlpha
         )
 
-        let composerH = Float(max(44, min(116, state.composerHeightPt)))
         let chatResult = ChatView.render(
             ctx: ctx,
             state: state,
@@ -559,13 +607,23 @@ public enum SceneBuilder {
             }
         }
 
-        // 3. Morphing Composer Anchor Rect (Split <-> Fullscreen Sky <-> Ambient Floating Sky over macOS)
+        // 3. Morphing Composer Anchor Rect (Split <-> Full-Canvas Posture <-> Fullscreen Sky <-> Ambient Floating Sky over macOS)
         let splitCompRect = CGRect(
             x: chatRect.minX + 16,
             y: CGFloat(H - composerH - 18 - safeBottomPt),
             width: chatRect.width - 32,
             height: CGFloat(composerH)
         )
+        let standaloneCapsuleW: CGFloat = min(560, max(300, CGFloat(remainingW) - 64))
+        let standaloneCompRect = CGRect(
+            x: CGFloat(sidebarW) + (CGFloat(remainingW) - standaloneCapsuleW) * 0.5,
+            y: CGFloat(H - composerH - 18 - safeBottomPt),
+            width: standaloneCapsuleW,
+            height: CGFloat(composerH)
+        )
+        let baseSplitCompRect = (standaloneCanvasT > 0.001)
+            ? lerpRect(splitCompRect, standaloneCompRect, t: CGFloat(standaloneCanvasT))
+            : splitCompRect
         let skyCapsuleW: CGFloat = min(520, CGFloat(W) - 48)
         let skyCompRect = CGRect(
             x: (CGFloat(W) - skyCapsuleW) * 0.5,
@@ -573,7 +631,7 @@ public enum SceneBuilder {
             width: skyCapsuleW,
             height: CGFloat(composerH)
         )
-        let workspaceCompRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expClamped))
+        let workspaceCompRect = lerpRect(baseSplitCompRect, skyCompRect, t: CGFloat(expClamped))
         let fullAmbientW: CGFloat = min(580, CGFloat(W) - 48)
         let tuckedOrbSize: CGFloat = 44
         let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
@@ -677,7 +735,8 @@ public enum SceneBuilder {
                 topInset: workspaceTopOffset,
                 useNativeOverlayComposer: useNativeOverlayComposer,
                 imageCache: imageCache,
-                isCommandPaletteOpen: commandPalette.isOpen
+                isCommandPaletteOpen: commandPalette.isOpen,
+                hideCapsule: isSettingsSolePosture
             )
         } else {
             composerOut = SkyOverlayView.ComposerRenderOutput(

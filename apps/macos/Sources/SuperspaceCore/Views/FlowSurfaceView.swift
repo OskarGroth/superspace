@@ -45,7 +45,8 @@ public enum FlowSurfaceView {
             ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
-        let contentW = min(max(200, fw - 36), 680)
+        let maxStageW: Float = (state.flowDisplayMode == .overview) ? 840 : 700
+        let contentW = min(max(200, fw - 44), maxStageW)
         let leftX = fx + (fw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : 12
 
@@ -769,9 +770,18 @@ public enum FlowSurfaceView {
             }
         }
 
-        // Calm footer row: borderless "Peek proof" (when proof != nil), "Snooze 15m" / "Unsnooze", and "Open thread"
+        // Calm footer row: borderless "Peek proof" (skipped when Decision Card already rendered "Peek comparison"), "Snooze 15m" / "Unsnooze", and "Open thread"
+        var decisionHasComparison = false
+        if item.kind == .decision,
+           let artId = item.artifactId,
+           let art = state.resolvedSpaceArtifact(id: artId),
+           let payload = DecisionPayloadModel.parse(from: art.content),
+           let compId = payload.artifactId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !compId.isEmpty {
+            decisionHasComparison = true
+        }
         var footerActions: [(label: String, action: HitAction)] = []
-        if let proof = item.proof {
+        if let proof = item.proof, !decisionHasComparison {
             footerActions.append(("Peek proof", .peekFlowProof(proof)))
         }
         if item.snoozedUntil != nil {

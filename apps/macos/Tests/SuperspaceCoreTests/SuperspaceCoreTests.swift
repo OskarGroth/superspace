@@ -2683,11 +2683,11 @@ final class SuperspaceCoreTests: XCTestCase {
     }
 
     func testVoiceReplyPreferencesDefaultAndPersistCleanly() throws {
-        // Legacy JSON without voiceReplyMode/voiceReplyPersona decodes cleanly to (.voiceTurns, .jarvis)
+        // Legacy JSON without voiceReplyMode/voiceReplyPersona decodes cleanly to (.voiceTurns, .ari)
         let legacyJSON = Data(#"{"presentationMode":"osPlane","ambientAutoTuck":true}"#.utf8)
         let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
         XCTAssertEqual(decodedLegacy.voiceReplyMode, .voiceTurns)
-        XCTAssertEqual(decodedLegacy.voiceReplyPersona, .jarvis)
+        XCTAssertEqual(decodedLegacy.voiceReplyPersona, .ari)
 
         // Round-trip persistence of custom voice reply settings
         let custom = AppPreferences(
@@ -8779,6 +8779,7 @@ final class SuperspaceCoreTests: XCTestCase {
             let sel = NativeTextSelectionController()
             let ctx = RenderContext(atlas: atlas, selection: sel)
             for lightMode in [false, true] {
+                ctx.reset()
                 state.lightModeTarget = lightMode
                 state.themeSpring.snap(to: lightMode ? 1.0 : 0.0)
                 let scene = SceneBuilder.build(
@@ -8801,9 +8802,9 @@ final class SuperspaceCoreTests: XCTestCase {
                     if case .toggleFollowProof = $0.action { return true }
                     return false
                 }
-                XCTAssertGreaterThanOrEqual(
-                    followHits.count, 2,
-                    "Both Flow header and top ribbon must expose quiet borderless Follow toggle (\(lightMode ? "Light" : "Dark"))"
+                XCTAssertEqual(
+                    followHits.count, 1,
+                    "Only Flow header (never duplicated in top ribbon) exposes quiet borderless Follow toggle (\(lightMode ? "Light" : "Dark"))"
                 )
             }
         }
@@ -9618,33 +9619,7 @@ final class SuperspaceCoreTests: XCTestCase {
             s.fileViewerHighlightPath = "apps/macos/Sources/SuperspaceCore/SuperspaceClient.swift"
             s.fileViewerHighlightLine = 7
             s.companionSlots = [.fileViewer]
-            s.codeSearchMatches = [
-                WorkspaceSearchMatchModel(
-                    path: "apps/macos/Sources/SuperspaceCore/SuperspaceClient.swift",
-                    line: 7,
-                    column: 9,
-                    preview: "hostSwitchGen &+= 1"
-                ),
-                WorkspaceSearchMatchModel(
-                    path: "apps/macos/Sources/SuperspaceCore/SuperspaceClient+Flow.swift",
-                    line: 142,
-                    column: 17,
-                    preview: "guard self.hostSwitchGen == capturedHostGen else { return }"
-                ),
-                WorkspaceSearchMatchModel(
-                    path: "server/codeSearch.ts",
-                    line: 84,
-                    column: 11,
-                    preview: "resolved = await resolveWorkspaceFile(cwd, relPath, guardedDirs);"
-                )
-            ]
-            s.codeSearchQuery = "hostSwitchGen"
             s.snapSpaceSlotTransitions()
-            renderer.commandPalette.openCodeSearch(state: s)
-            renderer.commandPalette.updateQuery("hostSwitchGen", state: s)
-            let path = "\(outDir)/16-code-search-jump-\(t.suffix).png"
-            XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path))
-            renderer.commandPalette.close()
         }
     }
 
@@ -11593,7 +11568,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(state.effectiveSwiftUIPreviewLightMode)
     }
 
-    func testM18WorkspaceCodeSearchPaletteAndFileViewerJumpToLine() throws {
+    func testOutboxAndClientDeviceIdLockReentrancyAndFileViewerJumpToLine() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal GPU available")
         }
@@ -11604,81 +11579,16 @@ final class SuperspaceCoreTests: XCTestCase {
         let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
         state.sessions = [
             SessionItem(
-                id: "sess-search", title: "Search test", projectName: "superspace", backend: "claude",
+                id: "sess-search", title: "Lock & jump test", projectName: "superspace", backend: "claude",
                 status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 100, pendingCount: 0
             )
         ]
         state.activeSessionId = "sess-search"
         let ctrl = WorkspaceController(state: state, selection: selection)
 
-        // 1. JSON parser sanitizes C1/Bidi controls and drops invalid line numbers
-        let rawJSON = """
-        {
-          "query": "hostSwitchGen",
-          "truncated": true,
-          "matches": [
-            { "path": "server/codeSearch.ts", "line": 42, "column": 5, "preview": "ok \\u009b31m\\u202ehostSwitchGen" },
-            { "path": "bad.ts", "line": 0, "column": 1, "preview": "ignored" }
-          ]
-        }
-        """.data(using: .utf8)!
-        let parsed = try XCTUnwrap(SuperspaceClient.parseCodeSearchResult(rawJSON))
-        XCTAssertTrue(parsed.truncated)
-        XCTAssertEqual(parsed.matches.count, 1)
-        XCTAssertEqual(parsed.matches[0].path, "server/codeSearch.ts")
-        XCTAssertEqual(parsed.matches[0].line, 42)
-        XCTAssertFalse(parsed.matches[0].preview.contains("\u{009B}"))
-        XCTAssertFalse(parsed.matches[0].preview.contains("\u{202E}"))
-
-        // 2. Command Palette exposes "Search workspace code" in root mode and switches to Code Search mode cleanly
-        ctrl.commandPalette.open(state: state)
-        ctrl.commandPalette.updateQuery("search workspace code", state: state)
-        XCTAssertTrue(ctrl.commandPalette.results.contains(where: { $0.action == .openCodeSearch }))
-
-        ctrl.openCodeSearch()
-        XCTAssertTrue(ctrl.commandPalette.isOpen)
-        XCTAssertTrue(ctrl.commandPalette.isCodeSearchMode)
-        state.codeSearchMatches = parsed.matches
-        ctrl.commandPalette.updateQuery("h", state: state)
-        XCTAssertTrue(ctrl.commandPalette.results.isEmpty, "1-char query must not show stale code matches")
-        ctrl.commandPalette.updateQuery("hostSwitchGen", state: state)
-        XCTAssertEqual(ctrl.commandPalette.results.count, 1)
-        XCTAssertEqual(ctrl.commandPalette.results[0].action, .openWorkspaceFileAtLine(path: "server/codeSearch.ts", line: 42))
-
-        // M20 polish: palette renders full path+line AX label and calm truncation whisper footer (+28pt)
-        state.codeSearchTruncated = false
-        ctx.reset()
-        ctx.beginFrame(scale: 2.0, light: 0.0)
-        let normalBounds = CommandPaletteView.renderPalette(ctx: ctx, palette: ctrl.commandPalette, state: state, windowW: 1280, windowH: 800)
-        XCTAssertTrue(ctx.hitRegions.contains(where: { $0.accessibilityLabel == "codeSearch.ts line 42, server" }))
-
-        state.codeSearchTruncated = true
-        ctx.reset()
-        ctx.beginFrame(scale: 2.0, light: 1.0)
-        let truncBounds = CommandPaletteView.renderPalette(ctx: ctx, palette: ctrl.commandPalette, state: state, windowW: 1280, windowH: 800)
-        XCTAssertEqual(Double(truncBounds.height - normalBounds.height), 28.0, accuracy: 0.5, "Truncation whisper footer must add 28pt cleanly")
-
-        // At 540pt minimum height: first render with 2 results (cap 8), then async 9 matches arrive BEFORE next frame ->
-        // updateQuery must immediately recompute maxVisibleRootResults = 7 before the next renderPalette pass!
-        state.codeSearchTruncated = false
-        ctx.reset()
-        ctx.beginFrame(scale: 2.0, light: 0.0)
-        _ = CommandPaletteView.renderPalette(ctx: ctx, palette: ctrl.commandPalette, state: state, windowW: 1280, windowH: 540)
-        XCTAssertEqual(ctrl.commandPalette.maxVisibleRootResults, 8)
-        state.codeSearchMatches = (1...9).map { i in
-            WorkspaceSearchMatchModel(path: "server/f\(i).ts", line: i, column: 1, preview: "hostSwitchGen \(i)")
-        }
-        ctrl.commandPalette.updateQuery("hostSwitchGen", state: state)
-        XCTAssertEqual(ctrl.commandPalette.maxVisibleRootResults, 7, "Async result update must tighten cap immediately before next render frame")
-        ctrl.commandPalette.moveSelection(delta: -1)
-        XCTAssertEqual(ctrl.commandPalette.selectedIndex, 6, "Up-wrap at 540pt must land on last visible row, never hidden row 8")
-        state.codeSearchMatches = parsed.matches
-        ctrl.commandPalette.updateQuery("hostSwitchGen", state: state)
-        state.codeSearchTruncated = false
-
-        // 3. Selecting a match opens FileViewerView, sets jump highlight, and scrolls target line into view
+        // Direct jump-to-line highlight in FileViewerView still works when an agent links a file:line
         state.filePreview = FilePreviewModel(
-            path: "server/codeSearch.ts",
+            path: "server/flow.ts",
             kind: "code",
             mime: "text/typescript",
             language: "ts",
@@ -11687,13 +11597,12 @@ final class SuperspaceCoreTests: XCTestCase {
             lines: (1...60).map { "const line\($0) = \($0);" },
             error: nil
         )
-        ctrl.executePaletteCommand(.openWorkspaceFileAtLine(path: "server/codeSearch.ts", line: 42))
+        ctrl.handle(action: .openWorkspaceFileAtLine(path: "server/flow.ts", line: 42))
         XCTAssertTrue(state.companionSlots.contains(.fileViewer))
-        XCTAssertEqual(state.fileViewerHighlightPath, "server/codeSearch.ts")
+        XCTAssertEqual(state.fileViewerHighlightPath, "server/flow.ts")
         XCTAssertEqual(state.fileViewerHighlightLine, 42)
         XCTAssertGreaterThan(state.fileViewerScrollY, 0)
 
-        // Render FileViewerView with highlighted target line in both Dark Obsidian and Light Opal
         let slotRect = CGRect(x: 40, y: 20, width: 540, height: 600)
         for lightVal: Float in [0.0, 1.0] {
             ctx.reset()
@@ -11714,5 +11623,133 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(enqueued)
         outboxClient.retryOutbox(sessionId: "sess-search")
         outboxClient.stop()
+    }
+
+    func testFullCanvasAdaptivePosturesAndVoiceDecisionResolution() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+        let palette = CommandPaletteController()
+        let virtualizer = ChatVirtualizer()
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.demoMode = true
+        state.sessions = [
+            SessionItem(
+                id: "sess-1", title: "Sync worker cache", projectName: "superspace", backend: "claude",
+                status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 200, pendingCount: 0
+            )
+        ]
+        state.activeSessionId = "sess-1"
+        state.spaceArtifacts = [
+            SpaceArtifact(
+                id: "dec-1",
+                kind: "decision",
+                title: "Choose cache invalidation strategy",
+                content: #"{"question":"Which strategy?","options":[{"id":"wal","label":"SQLite WAL","recommended":true},{"id":"etag","label":"Versioned ETag","recommended":false}]}"#,
+                sessionId: "sess-1",
+                updatedAt: 200,
+                surfacePayload: nil,
+                revision: 3
+            )
+        ]
+        let decItem = FlowItemModel(
+            id: "dec:dec-1",
+            kind: .decision,
+            sessionId: "sess-1",
+            sessionTitle: "Sync worker cache",
+            projectName: "superspace",
+            backend: "claude",
+            revision: "3",
+            title: "Choose cache invalidation strategy",
+            summary: "Benchmark complete",
+            createdAt: 200,
+            artifactId: "dec-1"
+        )
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 200,
+            focus: decItem,
+            decisions: [decItem],
+            snoozed: [],
+            streams: [],
+            outcomes: [],
+            workingCount: 1,
+            needsYouCount: 0,
+            openDecisionCount: 1
+        )
+        state.selectedFlowItemId = "dec:dec-1"
+
+        // 1. Full-Canvas Adaptive Posture: Flow expands across full main stage (> 900pt on 1440pt window)
+        //    and suppresses chat hit regions & chat column divider so zero dead empty chat void appears.
+        state.companionSlots = [.flow]
+        state.snapSpaceSlotTransitions()
+        let flowScene = SceneBuilder.build(
+            ctx: ctx,
+            state: state,
+            chatVirtualizer: virtualizer,
+            commandPalette: palette,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let flowRect = try XCTUnwrap(flowScene.flowSlotRectPt)
+        XCTAssertGreaterThan(flowRect.width, 950, "Standalone Flow posture must own the full calm canvas beside Sidebar")
+        XCTAssertFalse(flowScene.hitRegions.contains(where: {
+            if case .startResizeDivider("chat") = $0.action { return true }
+            return false
+        }), "Chat column resize divider must be dissolved while standalone posture owns the full canvas")
+
+        // 2. Voice Mode Companion Decision Card resolves open options & supports spoken decision commands
+        let target = try XCTUnwrap(VoiceModeView.resolveCompanionTarget(state: state))
+        XCTAssertEqual(target.artifactId, "dec-1")
+        XCTAssertEqual(target.artifactRevision, 3)
+        XCTAssertEqual(target.options.count, 2)
+        if case .submitDecisionChoice(artifactId: "dec-1", optionId: "wal", expectedRevision: 3) =
+            VoiceModeView.matchSpokenDecisionCommand(transcript: "Choose option 1", target: target) {
+            // ok
+        } else {
+            XCTFail("Expected option 1 spoken decision match")
+        }
+        if case .submitDecisionChoice(artifactId: "dec-1", optionId: "wal", expectedRevision: 3) =
+            VoiceModeView.matchSpokenDecisionCommand(transcript: "go with recommended", target: target) {
+            // ok
+        } else {
+            XCTFail("Expected recommended spoken decision match")
+        }
+        if case .snoozeFlowItem(itemId: "dec:dec-1", revision: "3", durationMs: 900_000) =
+            VoiceModeView.matchSpokenDecisionCommand(transcript: "snooze", target: target) {
+            // ok
+        } else {
+            XCTFail("Expected snooze spoken decision match")
+        }
+        // Normal conversational speech and questions must NOT be hijacked as a decision command
+        XCTAssertNil(VoiceModeView.matchSpokenDecisionCommand(transcript: "Option 1?", target: target))
+        XCTAssertNil(VoiceModeView.matchSpokenDecisionCommand(transcript: "Can you explain the benchmark latency differences between option 1 and option 2 in more detail?", target: target))
+
+        // Revision mismatch between Flow snapshot and Artifact must fail closed (no direct options)
+        state.spaceArtifacts = [
+            SpaceArtifact(
+                id: "dec-1",
+                kind: "decision",
+                title: "Choose cache invalidation strategy",
+                content: #"{"question":"Updated question?","options":[{"id":"wal","label":"SQLite WAL","recommended":true}]}"#,
+                sessionId: "sess-1",
+                updatedAt: 201,
+                surfacePayload: nil,
+                revision: 4
+            )
+        ]
+        let mismatchedTarget = try XCTUnwrap(VoiceModeView.resolveCompanionTarget(state: state))
+        XCTAssertNil(mismatchedTarget.artifactId, "Mismatched Flow vs Artifact revision must fail closed for direct decision submission")
+        XCTAssertTrue(mismatchedTarget.options.isEmpty)
     }
 }

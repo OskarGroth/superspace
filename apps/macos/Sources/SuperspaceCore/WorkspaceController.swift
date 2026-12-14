@@ -172,10 +172,6 @@ public final class WorkspaceController {
 
         // Close competing modal/overlay states when focus moves away
         if target != .commandPalette && commandPalette.isOpen {
-            if commandPalette.isCodeSearchMode {
-                client?.cancelCodeSearchFetch()
-                state.codeSearchLoading = false
-            }
             commandPalette.close()
         }
         if target != .settings {
@@ -406,49 +402,8 @@ public final class WorkspaceController {
         state.markDirty()
     }
 
-    /// Opens the `⌘⌥F` Instant Workspace Code Search inside the Liquid Glass Command Palette.
-    /// Guarded by caller against active modal sheets / Voice Mode; toggles closed if already open in code search mode.
-    public func openCodeSearch() {
-        if commandPalette.isOpen && commandPalette.isCodeSearchMode {
-            client?.cancelCodeSearchFetch()
-            state.codeSearchLoading = false
-            setFocus(.none)
-            return
-        }
-        client?.cancelCodeSearchFetch()
-        state.codeSearchMatches = []
-        state.codeSearchQuery = ""
-        state.codeSearchLoading = false
-        state.codeSearchTruncated = false
-        setFocus(.commandPalette)
-        commandPalette.openCodeSearch(state: state)
-        state.markDirty()
-    }
-
-    /// Updates the root Command Palette query and triggers debounced server file/code search when applicable.
+    /// Updates the root Command Palette query and triggers debounced server file search when applicable.
     public func updateCommandPaletteQuery(_ query: String) {
-        if commandPalette.isCodeSearchMode {
-            let normalized = ReviewPinModel.sanitizeInline(query, maxChars: 120)
-            if normalized != state.codeSearchQuery {
-                // Immediately clear stale rows so previous query matches are never clickable while loading
-                state.codeSearchMatches = []
-                state.codeSearchTruncated = false
-            }
-            commandPalette.updateQuery(normalized, state: state)
-            if normalized.count < 2 {
-                client?.cancelCodeSearchFetch()
-                state.codeSearchMatches = []
-                state.codeSearchQuery = ""
-                state.codeSearchLoading = false
-                state.codeSearchTruncated = false
-                commandPalette.updateQuery(normalized, state: state)
-            } else if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
-                state.codeSearchLoading = true
-                client.scheduleCodeSearchFetch(sessionId: sid, query: normalized)
-            }
-            state.markDirty()
-            return
-        }
         commandPalette.updateQuery(query, state: state)
         if commandPalette.isFileMode,
            let client,
@@ -577,33 +532,7 @@ public final class WorkspaceController {
     public func handle(action: HitAction) {
         switch action {
         case .selectSession(let sid):
-            if sid != state.activeSessionId {
-                pauseFollowIfUserNavigated(reason: "selectSession")
-            }
-            state.showOrbQuickMenu = false
-            setFocus(.none)
-            selection.clearSelection()
-            chatVirtualizer?.resetForSessionChange(sessionId: sid)
-            if sid == StressTestFixtures.sessionId {
-                executePaletteCommand(.loadChatStressTest)
-                return
-            }
-            if let client {
-                client.selectSession(sid)
-            } else {
-                state.activeSessionId = sid
-                if let matched = state.sessions.first(where: { $0.id == sid }), !matched.cwd.isEmpty {
-                    state.activeSessionCwd = matched.cwd
-                }
-            }
-            hostDelegate?.resetTerminalSession()
-            state.swiftuiProjectPreviews = []
-            state.selectedSwiftUIProjectPreviewId = nil
-            state.swiftuiPendingPackageBuildPreviewId = nil
-            if state.swiftuiPreviewMode == .projectPreview {
-                hostDelegate?.stopSwiftUIPreview()
-            }
-            state.markDirty()
+            selectSessionInternal(sid, dismissStandalonePostures: true)
 
         case .selectArtifact(let aid):
             if aid != state.selectedArtifactId {
@@ -2659,12 +2588,6 @@ public final class WorkspaceController {
         case .openWorkspaceFile(let path):
             handle(action: .openWorkspaceFile(path))
 
-        case .openWorkspaceFileAtLine(let path, let line):
-            handle(action: .openWorkspaceFileAtLine(path: path, line: line))
-
-        case .openCodeSearch:
-            openCodeSearch()
-
         case .launchCouncil(let sessionId):
             handle(action: .launchCouncil(sessionId: sessionId))
         }
@@ -3113,6 +3036,44 @@ public final class WorkspaceController {
         state.markDirty()
     }
 
+    private func selectSessionInternal(_ sid: String, dismissStandalonePostures: Bool) {
+        if sid != state.activeSessionId {
+            pauseFollowIfUserNavigated(reason: "selectSession")
+        }
+        if dismissStandalonePostures,
+           state.companionSlots.contains(where: { $0.isStandaloneCanvasPosture }) {
+            state.companionSlots.removeAll { $0.isStandaloneCanvasPosture }
+            if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
+                state.expansionSpring.target = 0.0
+            }
+            state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+        }
+        state.showOrbQuickMenu = false
+        setFocus(.none)
+        selection.clearSelection()
+        chatVirtualizer?.resetForSessionChange(sessionId: sid)
+        if sid == StressTestFixtures.sessionId {
+            executePaletteCommand(.loadChatStressTest)
+            return
+        }
+        if let client {
+            client.selectSession(sid)
+        } else {
+            state.activeSessionId = sid
+            if let matched = state.sessions.first(where: { $0.id == sid }), !matched.cwd.isEmpty {
+                state.activeSessionCwd = matched.cwd
+            }
+        }
+        hostDelegate?.resetTerminalSession()
+        state.swiftuiProjectPreviews = []
+        state.selectedSwiftUIProjectPreviewId = nil
+        state.swiftuiPendingPackageBuildPreviewId = nil
+        if state.swiftuiPreviewMode == .projectPreview {
+            hostDelegate?.stopSwiftUIPreview()
+        }
+        state.markDirty()
+    }
+
     /// Opens a proof companion slot beside `.flow` without ever clobbering `.flow`,
     /// tracking Flow-owned proof slots explicitly and tearing down `.appWindow` capture if replaced.
     private func openProofSlotBesideFlow(_ targetSlot: CompanionSlotKind) {
@@ -3160,11 +3121,11 @@ public final class WorkspaceController {
             setFocus(.none)
         }
         // For cross-session proofs whose backing view binds to the active session, switch cleanly first
-        // so changes/orchestration fetches are never discarded for non-active sessions.
+        // without dismissing `.flow` so Flow + Peeked Proof stay side-by-side.
         if (proof.kind == .diffs || proof.kind == .constellation || proof.kind == .swiftui),
            !proof.sessionId.isEmpty,
            proof.sessionId != activeSessionId {
-            handle(action: .selectSession(proof.sessionId))
+            selectSessionInternal(proof.sessionId, dismissStandalonePostures: false)
         }
         switch proof.kind {
         case .diffs:

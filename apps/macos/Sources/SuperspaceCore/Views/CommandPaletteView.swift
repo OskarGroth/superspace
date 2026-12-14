@@ -40,30 +40,13 @@ public enum CommandPaletteView {
         let items = isActionPanel
             ? Array(palette.filteredSubActions.prefix(10))
             : Array(palette.results.prefix(10))
+        let activeSelectedIndex = isActionPanel ? palette.subActionSelectedIndex : palette.selectedIndex
         let activeQuery = isActionPanel ? palette.subActionQuery : palette.query
 
-        palette.lastWindowHeightPt = windowH
-        let rootLayout = CommandPaletteController.computeVisibleRootLayout(
-            windowH: windowH,
-            isActionPanel: isActionPanel,
-            isCodeSearchMode: palette.isCodeSearchMode,
-            itemCount: items.count,
-            totalCodeMatches: state.codeSearchMatches.count,
-            codeSearchTruncated: state.codeSearchTruncated
-        )
-        let showCodeTruncFooter = rootLayout.showCodeTruncFooter
-        let footerH: Float = showCodeTruncFooter ? 28 : 0
-        let adjustedMaxListH = rootLayout.adjustedMaxListH
-        if !isActionPanel {
-            palette.maxVisibleRootResults = rootLayout.maxVisibleRows
-            if !items.isEmpty && palette.selectedIndex >= min(items.count, palette.maxVisibleRootResults) {
-                palette.selectedIndex = max(0, min(items.count, palette.maxVisibleRootResults) - 1)
-            }
-        }
-        let clampedActiveSelectedIndex = isActionPanel ? palette.subActionSelectedIndex : palette.selectedIndex
+        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - 36)
         let rawListH: Float = items.isEmpty ? 52 : Float(items.count) * rowH + 16
-        let listH = min(rawListH, adjustedMaxListH)
-        let palH = breadcrumbH + searchBarH + listH + footerH
+        let listH = min(rawListH, maxListH)
+        let palH = breadcrumbH + searchBarH + listH
         let palClip = SIMD4<Float>(palX * scale, palY * scale, palW * scale, palH * scale)
 
         let boundsRect = CGRect(x: CGFloat(palX), y: CGFloat(palY), width: CGFloat(palW), height: CGFloat(palH))
@@ -141,8 +124,6 @@ public enum CommandPaletteView {
             let placeholder: String
             if isActionPanel {
                 placeholder = "Filter actions…"
-            } else if palette.isCodeSearchMode {
-                placeholder = "Search code across workspace…"
             } else if palette.isFileMode {
                 placeholder = "Open file in workspace…"
             } else {
@@ -181,7 +162,7 @@ public enum CommandPaletteView {
         )
 
         let listTop = searchBarTopY + searchBarH + 8
-        let listBottom = palY + palH - footerH - 8
+        let listBottom = palY + palH - 8
         let selectedRowFill = mixColor(
             SIMD4<Float>(1, 1, 1, 0.10),
             SIMD4<Float>(0.07, 0.07, 0.08, 0.075),
@@ -193,21 +174,10 @@ public enum CommandPaletteView {
             pal.light
         )
 
-        var renderedRowCount = 0
         if items.isEmpty {
             let emptyMsg: String
             if isActionPanel {
                 emptyMsg = "No matching actions"
-            } else if palette.isCodeSearchMode {
-                if activeQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 {
-                    emptyMsg = "Type 2+ characters to search code across workspace…"
-                } else if state.codeSearchLoading {
-                    emptyMsg = "Searching workspace…"
-                } else if state.codeSearchTruncated {
-                    emptyMsg = "Search incomplete — try again or narrow your query"
-                } else {
-                    emptyMsg = "No code matches found"
-                }
             } else if palette.isFileMode {
                 emptyMsg = activeQuery.isEmpty ? "No files indexed in workspace yet" : "No matching files"
             } else {
@@ -224,9 +194,8 @@ public enum CommandPaletteView {
             for (idx, item) in items.enumerated() {
                 let ry = listTop + Float(idx) * rowH
                 if ry + rowH > listBottom + 2 { break }
-                renderedRowCount += 1
 
-                let isSelected = (idx == clampedActiveSelectedIndex)
+                let isSelected = (idx == activeSelectedIndex)
                 let rowRect = CGRect(x: CGFloat(palX + 8), y: CGFloat(ry), width: CGFloat(palW - 16), height: CGFloat(rowH - 2))
 
                 if isSelected {
@@ -299,44 +268,12 @@ public enum CommandPaletteView {
                     clipPx: palClip
                 )
 
-                let axLabel: String = {
-                    if case let .openWorkspaceFileAtLine(path, line) = item.action {
-                        let base = (path as NSString).lastPathComponent
-                        let dir = (path as NSString).deletingLastPathComponent
-                        let safeBase = ReviewPinModel.sanitizeInline(base.isEmpty ? path : base, maxChars: 80)
-                        if dir.isEmpty {
-                            return "\(safeBase) line \(line)"
-                        }
-                        let safeDir = ReviewPinModel.sanitizeInline(dir, maxChars: 120)
-                        return "\(safeBase) line \(line), \(safeDir)"
-                    }
-                    return item.title
-                }()
                 ctx.hitRegions.append(HitRegion(
                     rectPt: rowRect,
                     action: .executePaletteItem(item.action),
-                    accessibilityLabel: axLabel
+                    accessibilityLabel: item.title
                 ))
             }
-        }
-
-        if showCodeTruncFooter {
-            let footerY = palY + palH - footerH
-            ctx.addSolidRect(
-                x: palX + 16, y: footerY, w: palW - 32, h: 0.5,
-                radius: 0, fill: pal.hairlineColor, opacity: 0.70, clipPx: palClip
-            )
-            let visibleCount = max(1, renderedRowCount)
-            let truncMsg = state.codeSearchTruncated
-                ? "Search reached limit — type more to narrow"
-                : "Showing top \(visibleCount) of \(state.codeSearchMatches.count) — type more to narrow"
-            ctx.drawLine(
-                atlas.truncateSingleLine(text: truncMsg, role: .regular, sizePt: 10.8, maxWidthPt: CGFloat(max(80, palW - 40))),
-                x: palX + 20, y: footerY + 7.5,
-                role: .regular, sizePt: 10.8,
-                color: pal.skyTextMuted, opacity: 0.78,
-                clipPx: palClip
-            )
         }
 
         return boundsRect

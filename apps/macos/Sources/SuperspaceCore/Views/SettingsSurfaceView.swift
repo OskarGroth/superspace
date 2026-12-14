@@ -400,12 +400,12 @@ public enum SettingsSurfaceView {
         let padX: Float = isWide ? 22 : 14
         let topOffset: Float = 16
 
-        let railW: Float = 144
-        let railGap: Float = 24
-        let usableW: Float = isWide ? min(max(320, aw - padX * 2), railW + railGap + 600) : max(180, aw - padX * 2)
+        let railW: Float = 156
+        let railGap: Float = 28
+        let usableW: Float = isWide ? min(max(320, aw - padX * 2), railW + railGap + 680) : max(180, aw - padX * 2)
         let originX: Float = isWide ? (ax + (aw - usableW) * 0.5) : (ax + padX)
         let contentX: Float = isWide ? (originX + railW + railGap) : originX
-        let contentW: Float = isWide ? min(600, max(200, usableW - railW - railGap)) : usableW
+        let contentW: Float = isWide ? min(680, max(200, usableW - railW - railGap)) : usableW
 
         let effectiveHover: CGPoint? = {
             guard let pt = hoverPointPt, slotRect.contains(pt) else { return nil }
@@ -766,7 +766,62 @@ public enum SettingsSurfaceView {
             cursorY += chipsBlockH + 14
         }
 
-        // MARK: 4. Filtered Rows Grouped into Flat Tonal Cards
+        // MARK: 4. Live Companion Orb Studio Preview (Companion category only — instant feedback on every click)
+        if !isSearching && state.selectedSettingsCategory == .companion {
+            let previewH: Float = 104
+            if scrollVP.isVisible(y: cursorY, height: previewH) {
+                let py = drawY(cursorY)
+                UIPrimitives.drawSettingsGroup(
+                    ctx: ctx,
+                    x: contentX,
+                    y: py,
+                    w: contentW,
+                    h: previewH,
+                    radius: 14,
+                    opacity: alpha,
+                    clipPx: bodyClipPx
+                )
+                let orbSz: Float = 72
+                let orbX = contentX + 18
+                let orbY = py + (previewH - orbSz) * 0.5
+                ctx.addShadowRect(
+                    x: orbX + 6, y: orbY + 10,
+                    w: orbSz - 12, h: orbSz - 12,
+                    radius: (orbSz - 12) * 0.5, spread: 16,
+                    opacity: mixFloat(0.26, 0.10, pal.light) * alpha
+                )
+                let previewParams = state.skyOrbAnimator.params(audioLevel: 0.0)
+                ctx.addLivingOrb(
+                    x: orbX,
+                    y: orbY,
+                    size: orbSz,
+                    time: Float(state.elapsedTime),
+                    params: previewParams,
+                    opacity: alpha
+                )
+                let infoX = orbX + orbSz + 20
+                let infoMaxW = CGFloat(max(80, contentX + contentW - infoX - 18))
+                let headline = "\(state.companionVesselFinish.label) · \(state.companionIdleStyle.label)"
+                let detail = "\(state.companionEyeColor.label) eyes · \(state.companionExpressivity.label) expressivity"
+                ctx.drawLine(
+                    atlas.truncateSingleLine(text: headline, role: .semibold, sizePt: 14.2, maxWidthPt: infoMaxW),
+                    x: infoX, y: py + 32,
+                    role: .semibold, sizePt: 14.2,
+                    color: pal.textPrimary, opacity: alpha * 0.96,
+                    clipPx: bodyClipPx
+                )
+                ctx.drawLine(
+                    atlas.truncateSingleLine(text: detail, role: .regular, sizePt: 12.0, maxWidthPt: infoMaxW),
+                    x: infoX, y: py + 53,
+                    role: .regular, sizePt: 12.0,
+                    color: pal.textMuted, opacity: alpha * 0.88,
+                    clipPx: bodyClipPx
+                )
+            }
+            cursorY += previewH + 14
+        }
+
+        // MARK: 5. Filtered Rows Grouped into Flat Tonal Cards
         let rows = filteredRows(category: state.selectedSettingsCategory, query: trimmedQuery)
 
         if rows.isEmpty {
@@ -1740,12 +1795,14 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
         }
+        let swatchLuma = swatchColor.x * 0.299 + swatchColor.y * 0.587 + swatchColor.z * 0.114
+        let needsRim = (secondaryDot == nil && swatchLuma < 0.28)
         ctx.addSolidRect(
             x: dotX, y: dotY, w: dotSize, h: dotSize,
             radius: dotSize * 0.5,
             fill: swatchColor,
-            border: .zero,
-            borderWidth: 0,
+            border: needsRim ? SIMD4<Float>(1, 1, 1, 0.36) : .zero,
+            borderWidth: needsRim ? 0.9 : 0,
             opacity: alpha * 0.98,
             clipPx: clipPx
         )

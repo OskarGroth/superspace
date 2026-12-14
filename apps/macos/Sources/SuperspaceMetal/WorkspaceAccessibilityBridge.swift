@@ -681,8 +681,7 @@ final class WorkspaceAccessibilityBridge {
         case .openWorkspaceFile(let path):
             return ButtonDescriptor(key: "open-file-\(path)", title: explicit ?? "Open \(path)", approvalSnapshot: nil)
         case .openWorkspaceFileAtLine(let path, let line):
-            let safePath = ReviewPinModel.sanitizeInline(path, maxChars: 120)
-            return ButtonDescriptor(key: "open-file-line-\(path)-\(line)", title: explicit ?? "Open \(safePath) line \(line)", approvalSnapshot: nil)
+            return ButtonDescriptor(key: "open-file-\(path)-\(line)", title: explicit ?? "Open \(path) line \(line)", approvalSnapshot: nil)
         case .askAgentFileViewer(let s, let e):
             return ButtonDescriptor(key: "file-ask-agent-\(s)-\(e)", title: explicit ?? "Ask agent", approvalSnapshot: nil)
         case .closeFileViewer:
@@ -811,9 +810,7 @@ final class WorkspaceAccessibilityBridge {
         case .requestCrossModelHandoff(let backend): return "Handoff to \(backend)"
         case .forkActiveSession: return "Fork Active Session"
         case .undoArtifactChange(_, let rev, _): return "Undo Artifact Change (Rev \(rev))"
-        case .openWorkspaceFile(let path): return "Open File \(ReviewPinModel.sanitizeInline(path, maxChars: 120))"
-        case .openWorkspaceFileAtLine(let path, let line): return "Open File \(ReviewPinModel.sanitizeInline(path, maxChars: 120)) line \(line)"
-        case .openCodeSearch: return "Search workspace code"
+        case .openWorkspaceFile(let path): return "Open File \(path)"
         case .launchCouncil: return "Launch cross-model council"
         }
     }

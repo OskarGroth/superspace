@@ -283,7 +283,8 @@ public enum SkyOverlayView {
         topInset: Float = 0.0,
         useNativeOverlayComposer: Bool,
         imageCache: ChatImageTextureCache? = nil,
-        isCommandPaletteOpen: Bool = false
+        isCommandPaletteOpen: Bool = false,
+        hideCapsule: Bool = false
     ) -> ComposerRenderOutput {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -509,7 +510,7 @@ public enum SkyOverlayView {
                         x: labelX, y: textY,
                         role: role, sizePt: 12.0,
                         color: isActive ? activeTextCol : quietTextCol,
-                        opacity: easeAlpha * (isActive ? 0.96 : 0.52)
+                        opacity: easeAlpha * (isActive ? 0.96 : mixFloat(0.56, 0.76, light))
                     )
                     if isActive {
                         let barW: Float = 10
@@ -523,58 +524,6 @@ public enum SkyOverlayView {
                             rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(totalW + 16), height: CGFloat(hitH)),
                             action: .toggleSlot(kind)
                         ))
-                    }
-                }
-
-                // 6B. Quiet borderless monochrome `Follow` Living Proof toggle beside `Flow` (elevated neutral fill when ON, never amber)
-                do {
-                    let followOn = state.followProofEnabled
-                    let followLabel = "Follow"
-                    let followRole: FontRole = followOn ? .medium : .regular
-                    let followTextW = Float(atlas.measureWidth(text: followLabel, role: followRole, sizePt: 12.0))
-                    let dotSpace: Float = followOn ? 9.5 : 0.0
-                    let pillPadX: Float = followOn ? 9.0 : 0.0
-                    let itemW = followTextW + dotSpace + pillPadX * 2.0
-                    if rx - 18 - itemW > notchMaxX {
-                        rx -= (18 + itemW)
-                        if followOn {
-                            let pillH: Float = 20.0
-                            let pillY = rowMidY - pillH * 0.5
-                            let pillFill = mixColor(
-                                SIMD4<Float>(1, 1, 1, 0.14),
-                                SIMD4<Float>(0.07, 0.07, 0.08, 0.10),
-                                light
-                            )
-                            ctx.addSolidRect(
-                                x: rx, y: pillY, w: itemW, h: pillH,
-                                radius: pillH * 0.5, fill: pillFill,
-                                border: .zero, borderWidth: 0,
-                                opacity: easeAlpha
-                            )
-                        }
-                        var labelX = rx + pillPadX
-                        if followOn {
-                            ctx.addSolidRect(
-                                x: labelX, y: rowMidY - 2.25, w: 4.5, h: 4.5,
-                                radius: 2.25, fill: activeTextCol,
-                                opacity: easeAlpha * 0.88
-                            )
-                            labelX += dotSpace
-                        }
-                        ctx.drawLine(
-                            followLabel,
-                            x: labelX, y: textY,
-                            role: followRole, sizePt: 12.0,
-                            color: followOn ? activeTextCol : quietTextCol,
-                            opacity: easeAlpha * (followOn ? 0.96 : 0.52)
-                        )
-                        if canHit {
-                            ctx.hitRegions.append(HitRegion(
-                                rectPt: CGRect(x: CGFloat(rx - 6), y: 0, width: CGFloat(itemW + 12), height: CGFloat(hitH)),
-                                action: .toggleFollowProof,
-                                accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof"
-                            ))
-                        }
                     }
                 }
 
@@ -967,7 +916,7 @@ public enum SkyOverlayView {
         var computedDesiredHeightPt: CGFloat = 44
         var computedClampedScrollY: Float = 0
         var computedComposerLayout: TextEditorLayout? = nil
-        do {
+        if !hideCapsule {
             let cx = Float(capsuleRect.minX)
             let cy = Float(capsuleRect.minY)
             let cw = Float(capsuleRect.width)

@@ -12,6 +12,18 @@ import simd
 /// - Two sculptural circular bottom controls (Mic / Mute / Interrupt + Close `×`)
 ///
 /// Strictly AppKit-free (`Foundation`, `CoreGraphics`, `simd` only).
+public struct VoiceDecisionOptionChoice: Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let recommended: Bool
+
+    public init(id: String, label: String, recommended: Bool) {
+        self.id = id
+        self.label = label
+        self.recommended = recommended
+    }
+}
+
 public struct VoiceModeCompanionTarget: Equatable, Sendable {
     public let id: String
     public let sessionId: String
@@ -23,6 +35,9 @@ public struct VoiceModeCompanionTarget: Equatable, Sendable {
     public let revision: String?
     public let isActionableFlowItem: Bool
     public let canCycleNext: Bool
+    public let artifactId: String?
+    public let artifactRevision: Int?
+    public let options: [VoiceDecisionOptionChoice]
 
     public init(
         id: String,
@@ -34,7 +49,10 @@ public struct VoiceModeCompanionTarget: Equatable, Sendable {
         summary: String,
         revision: String?,
         isActionableFlowItem: Bool,
-        canCycleNext: Bool
+        canCycleNext: Bool,
+        artifactId: String? = nil,
+        artifactRevision: Int? = nil,
+        options: [VoiceDecisionOptionChoice] = []
     ) {
         self.id = id
         self.sessionId = sessionId
@@ -46,10 +64,64 @@ public struct VoiceModeCompanionTarget: Equatable, Sendable {
         self.revision = revision
         self.isActionableFlowItem = isActionableFlowItem
         self.canCycleNext = canCycleNext
+        self.artifactId = artifactId
+        self.artifactRevision = artifactRevision
+        self.options = options
     }
 }
 
 public enum VoiceModeView {
+    /// Matches explicit, short spoken decision commands when a non-privileged `.decision`
+    /// Companion Card is visible in Voice Mode. Never matches runtime tool approvals.
+    public static func matchSpokenDecisionCommand(
+        transcript: String,
+        target: VoiceModeCompanionTarget
+    ) -> HitAction? {
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 60, !trimmed.hasSuffix("?") else { return nil }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: #"[^\p{L}\p{N}\s]"#, with: " ", options: .regularExpression)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return nil }
+
+        if target.isActionableFlowItem {
+            if normalized == "snooze" || normalized == "snooze it" || normalized == "snooze that" || normalized == "snooze decision" {
+                return .snoozeFlowItem(itemId: target.id, revision: target.revision ?? "1", durationMs: 900_000)
+            }
+        }
+        if target.canCycleNext {
+            if normalized == "next decision" || normalized == "skip decision" || normalized == "next item" {
+                return .voiceModeNextFlowItem
+            }
+        }
+        guard let artId = target.artifactId,
+              let artRev = target.artifactRevision,
+              !target.options.isEmpty else {
+            return nil
+        }
+
+        let indexPhrases: [(Int, [String])] = [
+            (0, ["option 1", "option one", "choose option 1", "choose option one", "pick option 1", "pick option one", "first option", "choose the first", "choose the first one", "pick the first", "pick the first one"]),
+            (1, ["option 2", "option two", "choose option 2", "choose option two", "pick option 2", "pick option two", "second option", "choose the second", "choose the second one", "pick the second", "pick the second one"]),
+            (2, ["option 3", "option three", "choose option 3", "choose option three", "pick option 3", "pick option three", "third option", "choose the third", "choose the third one", "pick the third", "pick the third one"])
+        ]
+        for (idx, phrases) in indexPhrases where idx < target.options.count {
+            if phrases.contains(normalized) {
+                return .submitDecisionChoice(artifactId: artId, optionId: target.options[idx].id, expectedRevision: artRev)
+            }
+        }
+        let recommendedPhrases = ["choose recommended", "pick recommended", "go with recommended", "use recommended", "select recommended"]
+        if recommendedPhrases.contains(normalized) {
+            let recOpts = target.options.filter(\.recommended)
+            if recOpts.count == 1 {
+                return .submitDecisionChoice(artifactId: artId, optionId: recOpts[0].id, expectedRevision: artRev)
+            }
+        }
+        return nil
+    }
+
     /// Resolves the calm, single-focus Companion Card target for Voice Mode.
     /// Priority 1: `state.currentFocusedFlowItem` ONLY when `.decision` or `.outcome`
     ///             (runtime approvals use full `ApprovalCardView` and NEVER surface here).
@@ -60,17 +132,43 @@ public enum VoiceModeView {
         if let focused = state.currentFocusedFlowItem,
            (focused.kind == .decision || focused.kind == .outcome) {
             let tag = (focused.kind == .decision) ? "Open decision" : "Ready to review"
+            var resolvedArtId: String? = nil
+            var resolvedArtRev: Int? = nil
+            var resolvedOptions: [VoiceDecisionOptionChoice] = []
+            var resolvedTitle = focused.title.isEmpty ? focused.sessionTitle : focused.title
+            var resolvedSummary = focused.summary.isEmpty ? focused.sessionTitle : focused.summary
+            if focused.kind == .decision,
+               let artId = focused.artifactId,
+               let art = state.resolvedSpaceArtifact(id: artId),
+               String(art.revision) == focused.revision,
+               let payload = DecisionPayloadModel.parse(from: art.content),
+               payload.resolvedAt == nil && payload.withdrawnAt == nil {
+                resolvedArtId = art.id
+                resolvedArtRev = art.revision
+                resolvedOptions = payload.options.prefix(3).map {
+                    VoiceDecisionOptionChoice(id: $0.id, label: $0.label, recommended: $0.recommended)
+                }
+                if !payload.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    resolvedTitle = payload.question
+                }
+                if let reason = payload.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                    resolvedSummary = reason
+                }
+            }
             return VoiceModeCompanionTarget(
                 id: focused.id,
                 sessionId: focused.sessionId,
                 kindTag: tag,
                 isReadyTone: focused.kind == .outcome,
                 projectName: focused.projectName,
-                title: focused.title.isEmpty ? focused.sessionTitle : focused.title,
-                summary: focused.summary.isEmpty ? focused.sessionTitle : focused.summary,
+                title: resolvedTitle,
+                summary: resolvedSummary,
                 revision: focused.revision,
                 isActionableFlowItem: true,
-                canCycleNext: eligibleFlowItems.count > 1
+                canCycleNext: eligibleFlowItems.count > 1,
+                artifactId: resolvedArtId,
+                artifactRevision: resolvedArtRev,
+                options: resolvedOptions
             )
         }
         if let readyHighlight = snap.digest?.highlights.first(where: { $0.kind == "ready" }) {
@@ -384,15 +482,17 @@ public enum VoiceModeView {
                 role: .medium,
                 sizePt: 13.0,
                 color: statusInfo.isAmber ? pal.warnAmber : pal.textMuted,
-                opacity: (statusInfo.isAmber ? 0.95 : 0.82) * alpha
+                opacity: (statusInfo.isAmber ? 0.96 : 0.90) * alpha
             )
         }
 
         // 4. Live Dictation, Subtle Editorial Captions & Floating Liquid Glass Companion Focus Card
         // Always show live user dictation while speaking (even if general Captions are toggled off) so the user
         // always gets immediate visual confirmation of what Superspace is hearing!
-        let companionCardH: Float = 106
-        let showCompanionCard = (companionCandidate != nil) && (dockY - statusY >= 156)
+        let hasDirectOptions = (companionCandidate?.artifactId != nil && !(companionCandidate?.options.isEmpty ?? true))
+        let directOptionCount = hasDirectOptions ? min(3, companionCandidate?.options.count ?? 0) : 0
+        let companionCardH: Float = hasDirectOptions ? (96 + Float(directOptionCount) * 38 + 38) : 106
+        let showCompanionCard = (companionCandidate != nil) && (dockY - statusY >= (companionCardH + 32))
         let captionTopY = statusY + 28
         let companionMinBottomGap: Float = 22
         let maxCaptionBottomY = showCompanionCard ? (dockY - companionCardH - companionMinBottomGap - 16) : (dockY - 20)
@@ -414,10 +514,16 @@ public enum VoiceModeView {
         }
 
         // 4B. Calm, single-focus Apple Liquid Glass Companion Card (NEVER renders Allow; hidden during dictation/approvals)
+        var visibleCardTarget: VoiceModeCompanionTarget? = nil
         if showCompanionCard, let target = companionCandidate {
             let cardAlpha = alpha * (1.0 - smoothstep(0.15, 0.35, peekT))
             if cardAlpha > 0.01 {
-                let cardW = min(460, max(220, stageW - 56))
+                if interactive && cardAlpha > 0.5 {
+                    visibleCardTarget = target
+                }
+                let cardW = hasDirectOptions
+                    ? min(540, max(240, stageW - 48))
+                    : min(460, max(220, stageW - 56))
                 let cardX = orbCenterX - cardW * 0.5
                 let maxCardY = dockY - companionCardH - companionMinBottomGap
                 let preferredCardY: Float = {
@@ -439,6 +545,7 @@ public enum VoiceModeView {
                 )
             }
         }
+        state.lastVoiceModeVisibleDecisionTarget = visibleCardTarget
 
         // 5. Iconic Minimal Bottom Dock: two sculptural 56×56pt circular controls (Mic/Mute + Close ×)
         let btnSize: Float = 56
@@ -662,29 +769,114 @@ public enum VoiceModeView {
             clipPx: cardClip
         )
 
-        // Row 3: concise 1-line summary (`11.8pt .regular`, muted)
+        // Row 3: concise 1–2 line summary (`11.8pt .regular`, muted — never clips mid-sentence)
         let summaryText = target.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDirectOptions = (target.artifactId != nil && target.artifactRevision != nil && !target.options.isEmpty)
+        var cursorY: Float = y + 49.5
         if !summaryText.isEmpty {
-            let fittedSummary = atlas.truncateSingleLine(
+            let sumLines = atlas.wrapLines(
                 text: summaryText,
                 role: .regular,
                 sizePt: 11.8,
-                maxWidthPt: CGFloat(innerW)
+                maxWidthPt: CGFloat(innerW),
+                maxLines: hasDirectOptions ? 2 : 1
             )
-            ctx.drawLine(
-                fittedSummary,
-                x: x + padX,
-                y: y + 49.5,
-                role: .regular,
-                sizePt: 11.8,
-                color: pal.skyTextMuted,
-                opacity: 0.88 * alpha,
-                clipPx: cardClip
-            )
+            for ln in sumLines {
+                ctx.drawLine(
+                    ln,
+                    x: x + padX,
+                    y: cursorY,
+                    role: .regular,
+                    sizePt: 11.8,
+                    color: pal.skyTextMuted,
+                    opacity: 0.90 * alpha,
+                    clipPx: cardClip
+                )
+                cursorY += 16.5
+            }
         }
 
-        // Row 4: 100% borderless quiet interior pills (`Open`, optional `Snooze 15m`, optional `Next`) — NEVER `Allow`!
-        let btnY = y + 71
+        // Row 4 (optional): Stacked full-width decision options (zero truncation, 1-click or voice selectable)
+        var nextBtnY = max(y + 71, cursorY + 8)
+        if hasDirectOptions, let artId = target.artifactId, let artRev = target.artifactRevision {
+            let optH: Float = 32
+            let gap: Float = 6
+            let recText = "Recommended"
+            let recW = Float(atlas.measureWidth(text: recText, role: .medium, sizePt: 10.6))
+            for (idx, opt) in target.options.prefix(3).enumerated() {
+                let oy = nextBtnY
+                let rowRect = CGRect(x: CGFloat(x + padX), y: CGFloat(oy), width: CGFloat(innerW), height: CGFloat(optH))
+                let rowFill: SIMD4<Float>
+                let inkColor: SIMD4<Float>
+                if opt.recommended {
+                    rowFill = mixColor(
+                        SIMD4<Float>(1.0, 1.0, 1.0, 0.94),
+                        SIMD4<Float>(0.08, 0.085, 0.095, 0.94),
+                        light
+                    )
+                    inkColor = mixColor(
+                        SIMD4<Float>(0.05, 0.055, 0.065, 1.0),
+                        SIMD4<Float>(0.98, 0.985, 0.995, 1.0),
+                        light
+                    )
+                } else {
+                    rowFill = mixColor(
+                        SIMD4<Float>(1.0, 1.0, 1.0, 0.085),
+                        SIMD4<Float>(0.07, 0.07, 0.08, 0.072),
+                        light
+                    )
+                    inkColor = pal.skyTextPrimary
+                }
+                ctx.addSolidRect(
+                    x: x + padX, y: oy, w: innerW, h: optH,
+                    radius: 9, fill: rowFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: cardClip
+                )
+                let numbered = "\(idx + 1). \(opt.label)"
+                let availLabelW = innerW - 24 - (opt.recommended ? (recW + 12) : 0)
+                let fittedOpt = atlas.truncateSingleLine(
+                    text: numbered,
+                    role: opt.recommended ? .semibold : .medium,
+                    sizePt: 12.2,
+                    maxWidthPt: CGFloat(max(40, availLabelW))
+                )
+                ctx.drawLine(
+                    fittedOpt,
+                    x: x + padX + 12,
+                    y: oy + (optH - 14.5) * 0.5,
+                    role: opt.recommended ? .semibold : .medium,
+                    sizePt: 12.2,
+                    color: inkColor,
+                    opacity: alpha * (opt.recommended ? 0.98 : 0.92),
+                    clipPx: cardClip
+                )
+                if opt.recommended {
+                    ctx.drawLine(
+                        recText,
+                        x: x + padX + innerW - 12 - recW,
+                        y: oy + (optH - 12.6) * 0.5,
+                        role: .medium,
+                        sizePt: 10.6,
+                        color: inkColor,
+                        opacity: alpha * 0.72,
+                        clipPx: cardClip
+                    )
+                }
+                if interactive {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: rowRect,
+                        action: .submitDecisionChoice(artifactId: artId, optionId: opt.id, expectedRevision: artRev),
+                        accessibilityLabel: "Choose option \(idx + 1): \(opt.label)"
+                    ))
+                }
+                nextBtnY += optH + gap
+            }
+            nextBtnY += 4
+        }
+
+        // Row 5 (or 4): 100% borderless quiet interior pills (`Open`, optional `Snooze 15m`, optional `Next`) — NEVER `Allow`!
+        let btnY = nextBtnY
         let btnH: Float = 25
         var bx = x + padX
         var actions: [(label: String, tone: ButtonTone, action: HitAction, a11y: String)] = [

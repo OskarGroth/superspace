@@ -7,8 +7,6 @@ import {
 export interface ParsedFileTarget extends FilePreviewTarget {
   startLine?: number;
   endLine?: number;
-  /** When true (e.g. code-search jump), render text/HTML/SVG/Mermaid as escaped source so line highlights work safely. */
-  viewSource?: boolean;
 }
 
 const VALID_KINDS = new Set<string>(FILE_PREVIEW_KINDS);
@@ -40,7 +38,6 @@ export function parseFilePreviewPayload(content?: string): ParsedFileTarget | un
   const startLine = parsePositiveInt(rec.startLine);
   const rawEnd = parsePositiveInt(rec.endLine);
   const endLine = startLine && rawEnd && rawEnd >= startLine ? rawEnd : startLine;
-  const viewSource = rec.viewSource === true;
 
   return {
     path,
@@ -48,6 +45,5 @@ export function parseFilePreviewPayload(content?: string): ParsedFileTarget | un
     ...(mime ? { mime } : {}),
     ...(startLine ? { startLine } : {}),
     ...(endLine ? { endLine } : {}),
-    ...(viewSource ? { viewSource: true } : {}),
   };
 }

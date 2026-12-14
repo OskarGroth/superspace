@@ -642,8 +642,8 @@ public enum NativeSurfaceView {
                 pal.light
             )
             let radioRingBorder = mixColor(
-                SIMD4<Float>(1, 1, 1, 0.30),
-                SIMD4<Float>(0.07, 0.07, 0.08, 0.28),
+                SIMD4<Float>(1, 1, 1, 0.36),
+                SIMD4<Float>(0.07, 0.08, 0.10, 0.32),
                 pal.light
             )
             let radioSelectedOuter = mixColor(
@@ -698,7 +698,7 @@ public enum NativeSurfaceView {
                     ctx.addSolidRect(
                         x: dotX, y: dotY, w: dotSize, h: dotSize,
                         radius: dotSize * 0.5, fill: .zero,
-                        border: radioRingBorder, borderWidth: 1.0,
+                        border: radioRingBorder, borderWidth: 1.1,
                         opacity: rowAlpha, clipPx: clipPx
                     )
                 }

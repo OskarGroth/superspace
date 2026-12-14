@@ -97,7 +97,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         voiceHoldToTalkEnabled: Bool = true,
         fiveFingerSpaceGesture: Bool = true,
         voiceReplyMode: VoiceReplyMode = .voiceTurns,
-        voiceReplyPersona: VoiceReplyPersona = .jarvis,
+        voiceReplyPersona: VoiceReplyPersona = .ari,
         lightMode: Bool = false,
         backdropStyle: BackdropStyle = .void,
         backdropEnvironment: BackdropEnvironment? = nil,
@@ -174,7 +174,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.voiceHoldToTalkEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceHoldToTalkEnabled) ?? true
         self.fiveFingerSpaceGesture = try container.decodeIfPresent(Bool.self, forKey: .fiveFingerSpaceGesture) ?? true
         self.voiceReplyMode = try container.decodeIfPresent(VoiceReplyMode.self, forKey: .voiceReplyMode) ?? .voiceTurns
-        self.voiceReplyPersona = try container.decodeIfPresent(VoiceReplyPersona.self, forKey: .voiceReplyPersona) ?? .jarvis
+        self.voiceReplyPersona = try container.decodeIfPresent(VoiceReplyPersona.self, forKey: .voiceReplyPersona) ?? .ari
         self.lightMode = try container.decodeIfPresent(Bool.self, forKey: .lightMode) ?? false
         self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .void
         self.backdropEnvironment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .backdropEnvironment)
@@ -306,6 +306,10 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     case swiftui
     case fileViewer
 
+    public var isStandaloneCanvasPosture: Bool {
+        self == .flow || self == .settings || self == .orchestration
+    }
+
     public var label: String {
         switch self {
         case .flow: return "Flow"
@@ -362,22 +366,6 @@ public enum WebPreviewViewportMode: String, CaseIterable, Equatable, Sendable {
 }
 
 /// Read-only workspace file preview model populated by `GET /api/sessions/:id/file?meta=1`.
-public struct WorkspaceSearchMatchModel: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let path: String
-    public let line: Int
-    public let column: Int
-    public let preview: String
-
-    public init(path: String, line: Int, column: Int, preview: String) {
-        self.path = path
-        self.line = max(1, line)
-        self.column = max(1, column)
-        self.preview = ReviewPinModel.sanitizeInline(preview, maxChars: 160)
-        self.id = "\(path):\(self.line):\(self.column)"
-    }
-}
-
 public struct FilePreviewModel: Equatable, Sendable {
     public let path: String
     public let name: String
@@ -2181,10 +2169,6 @@ public final class WorkspaceState: @unchecked Sendable {
                     pendingAttachments = []
                 }
                 resetReviewForwardPanelState()
-                codeSearchMatches = []
-                codeSearchQuery = ""
-                codeSearchLoading = false
-                codeSearchTruncated = false
                 fileViewerHighlightPath = nil
                 fileViewerHighlightLine = nil
                 onSwiftUISessionChanged?()
@@ -2234,7 +2218,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var voiceAutoSend: Bool = true
     public var voiceHoldToTalkEnabled: Bool = true
     public var voiceReplyMode: VoiceReplyMode = .voiceTurns
-    public var voiceReplyPersona: VoiceReplyPersona = .jarvis
+    public var voiceReplyPersona: VoiceReplyPersona = .ari
     public var isSpeakingReply: Bool = false
     public var speakingEntryId: String? = nil
     public var speakingAudioLevel: Float = 0.0
@@ -2263,6 +2247,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onTriggerVoicePulse: ((String) -> Void)?
     /// Read-only spoken brief callback used by Flow Catch-Up `Speak brief` (falls back to `onTriggerVoicePulse`).
     public var onSpeakVoicePulse: ((String) -> Void)?
+    /// Exact Companion Decision target visibly rendered on screen in the latest Voice Mode frame (nil when hidden/peeked/collapsed).
+    public var lastVoiceModeVisibleDecisionTarget: VoiceModeCompanionTarget? = nil
+    /// True when the split/centered Chat column is visibly rendered (false in fullscreen or standalone Flow/Settings/Constellation postures).
+    public var isChatVisible: Bool = true
     public var settingsOpen: Bool = false
     public var selectedSettingsCategory: SettingsCategory = .general
     public var settingsSearchQuery: String = ""
@@ -2315,13 +2303,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
 
-    // Quick File Switcher (`⌘P`), Workspace Code Search (`⌘⌥F`) & Pure-Metal File Viewer (`.fileViewer`)
+    // Quick File Switcher (`⌘P`) & Pure-Metal File Viewer (`.fileViewer`)
     public var sessionFiles: [String] = []
     public var sessionFilesSessionId: String? = nil
-    public var codeSearchMatches: [WorkspaceSearchMatchModel] = []
-    public var codeSearchQuery: String = ""
-    public var codeSearchLoading: Bool = false
-    public var codeSearchTruncated: Bool = false
     public var filePreview: FilePreviewModel? = nil
     public var filePreviewLoadingPath: String? = nil
     public var fileViewerHighlightPath: String? = nil

@@ -38,8 +38,6 @@ public enum PaletteAction: Equatable {
     case forkActiveSession
     case undoArtifactChange(artifactId: String, targetRevision: Int, expectedRevision: Int)
     case openWorkspaceFile(String)
-    case openWorkspaceFileAtLine(path: String, line: Int)
-    case openCodeSearch
     case launchCouncil(sessionId: String)
 }
 
@@ -71,40 +69,9 @@ public struct PaletteItem: Identifiable, Equatable {
 public final class CommandPaletteController {
     public var isOpen: Bool = false
     public var isFileMode: Bool = false
-    public var isCodeSearchMode: Bool = false
     public var query: String = ""
     public var selectedIndex: Int = 0
     public var results: [PaletteItem] = []
-    /// Maximum visible root rows fitted by the latest palette layout/query update (clamps keyboard navigation).
-    public var maxVisibleRootResults: Int = 10
-    /// Last rendered window height in points so async result updates recompute `maxVisibleRootResults` immediately.
-    public var lastWindowHeightPt: Float = 800
-
-    /// Pure geometry formula shared between `CommandPaletteView` and `CommandPaletteController.updateQuery`.
-    public static func computeVisibleRootLayout(
-        windowH: Float,
-        isActionPanel: Bool,
-        isCodeSearchMode: Bool,
-        itemCount: Int,
-        totalCodeMatches: Int,
-        codeSearchTruncated: Bool
-    ) -> (showCodeTruncFooter: Bool, maxVisibleRows: Int, adjustedMaxListH: Float) {
-        let palY: Float = 92
-        let breadcrumbH: Float = isActionPanel ? 36 : 0
-        let searchBarH: Float = 48
-        let rowH: Float = 42
-        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - 36)
-        let maxFitRows = max(1, Int(floor((maxListH - 16) / rowH)))
-        let potentialVisibleCount = min(itemCount, maxFitRows)
-        let showCodeTruncFooter = !isActionPanel
-            && isCodeSearchMode
-            && itemCount > 0
-            && (codeSearchTruncated || totalCodeMatches > potentialVisibleCount)
-        let footerH: Float = showCodeTruncFooter ? 28 : 0
-        let adjustedMaxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - footerH - 36)
-        let visibleRowCap = max(1, Int(floor((adjustedMaxListH - 16 + 2) / rowH)))
-        return (showCodeTruncFooter, min(10, visibleRowCap), adjustedMaxListH)
-    }
 
     /// Raycast-style Stage-2 contextual Action Panel state (`⌘K` or `→` while open).
     public var subActionContext: (parentItem: PaletteItem, actions: [PaletteItem])? = nil
@@ -131,7 +98,6 @@ public final class CommandPaletteController {
     public func open(state: WorkspaceState) {
         isOpen = true
         isFileMode = false
-        isCodeSearchMode = false
         query = ""
         selectedIndex = 0
         subActionContext = nil
@@ -145,21 +111,6 @@ public final class CommandPaletteController {
     public func openFilePicker(state: WorkspaceState) {
         isOpen = true
         isFileMode = true
-        isCodeSearchMode = false
-        query = ""
-        selectedIndex = 0
-        subActionContext = nil
-        subActionQuery = ""
-        subActionSelectedIndex = 0
-        filteredSubActions = []
-        updateQuery("", state: state)
-    }
-
-    /// Opens the palette in Instant Workspace Code Search (`⌘⌥F`) mode, jumping directly to file:line in `FileViewerView`.
-    public func openCodeSearch(state: WorkspaceState) {
-        isOpen = true
-        isFileMode = false
-        isCodeSearchMode = true
         query = ""
         selectedIndex = 0
         subActionContext = nil
@@ -172,7 +123,6 @@ public final class CommandPaletteController {
     public func close() {
         isOpen = false
         isFileMode = false
-        isCodeSearchMode = false
         query = ""
         selectedIndex = 0
         results = []
@@ -405,62 +355,8 @@ public final class CommandPaletteController {
         let previousSelectedId = (selectedIndex >= 0 && selectedIndex < results.count) ? results[selectedIndex].id : nil
         query = q
 
-        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if isCodeSearchMode {
-            if trimmed.count < 2 {
-                results = []
-            } else {
-                results = state.codeSearchMatches.prefix(Self.maxResults).map { match in
-                    let base = (match.path as NSString).lastPathComponent
-                    let dir = (match.path as NSString).deletingLastPathComponent
-                    let compactDir: String = {
-                        if dir.isEmpty { return "Code" }
-                        let parts = dir.split(separator: "/")
-                        if parts.count <= 2 { return dir }
-                        return parts.suffix(2).joined(separator: "/")
-                    }()
-                    let safeBase = ReviewPinModel.sanitizeInline(base.isEmpty ? match.path : base, maxChars: 80)
-                    let safeDir = ReviewPinModel.sanitizeInline(compactDir, maxChars: 32)
-                    let safePreview = ReviewPinModel.sanitizeInline(
-                        match.preview.isEmpty ? match.path : match.preview,
-                        maxChars: 160
-                    )
-                    return PaletteItem(
-                        id: "codesearch:\(match.id)",
-                        title: "\(safeBase):L\(match.line)",
-                        subtitle: safePreview,
-                        category: safeDir,
-                        shortcut: nil,
-                        action: .openWorkspaceFileAtLine(path: match.path, line: match.line)
-                    )
-                }
-            }
-            let layout = Self.computeVisibleRootLayout(
-                windowH: lastWindowHeightPt,
-                isActionPanel: false,
-                isCodeSearchMode: true,
-                itemCount: min(10, results.count),
-                totalCodeMatches: state.codeSearchMatches.count,
-                codeSearchTruncated: state.codeSearchTruncated
-            )
-            maxVisibleRootResults = layout.maxVisibleRows
-            let visibleCap = min(results.count, max(1, maxVisibleRootResults))
-            if results.isEmpty {
-                selectedIndex = 0
-            } else if queryChanged {
-                selectedIndex = 0
-            } else if let prevId = previousSelectedId,
-                      let preservedIdx = results.firstIndex(where: { $0.id == prevId }),
-                      preservedIdx < visibleCap {
-                selectedIndex = preservedIdx
-            } else {
-                selectedIndex = max(0, min(selectedIndex, visibleCap - 1))
-            }
-            return
-        }
-
         let candidates = isFileMode ? buildFileCandidates(state: state) : buildCandidates(state: state)
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if trimmed.isEmpty {
             if isFileMode {
@@ -501,26 +397,15 @@ public final class CommandPaletteController {
             results = Array(scored.prefix(Self.maxResults).map(\.item))
         }
 
-        let layout = Self.computeVisibleRootLayout(
-            windowH: lastWindowHeightPt,
-            isActionPanel: false,
-            isCodeSearchMode: false,
-            itemCount: min(10, results.count),
-            totalCodeMatches: 0,
-            codeSearchTruncated: false
-        )
-        maxVisibleRootResults = layout.maxVisibleRows
-        let visibleCap = min(results.count, max(1, maxVisibleRootResults))
         if results.isEmpty {
             selectedIndex = 0
         } else if queryChanged {
             selectedIndex = 0
         } else if let prevId = previousSelectedId,
-                  let preservedIdx = results.firstIndex(where: { $0.id == prevId }),
-                  preservedIdx < visibleCap {
+                  let preservedIdx = results.firstIndex(where: { $0.id == prevId }) {
             selectedIndex = preservedIdx
         } else {
-            selectedIndex = max(0, min(selectedIndex, visibleCap - 1))
+            selectedIndex = max(0, min(selectedIndex, results.count - 1))
         }
     }
 
@@ -539,7 +424,7 @@ public final class CommandPaletteController {
             selectedIndex = 0
             return
         }
-        let count = min(results.count, max(1, maxVisibleRootResults))
+        let count = results.count
         selectedIndex = ((selectedIndex + delta) % count + count) % count
     }
 
@@ -548,8 +433,7 @@ public final class CommandPaletteController {
             guard subActionSelectedIndex >= 0 && subActionSelectedIndex < filteredSubActions.count else { return nil }
             return filteredSubActions[subActionSelectedIndex]
         }
-        let visibleCap = min(results.count, max(1, maxVisibleRootResults))
-        guard selectedIndex >= 0 && selectedIndex < visibleCap else { return nil }
+        guard selectedIndex >= 0 && selectedIndex < results.count else { return nil }
         return results[selectedIndex]
     }
 
@@ -738,20 +622,6 @@ public final class CommandPaletteController {
                 keywords: "council blind audit second opinion cross model review",
                 basePriority: 84
             ))
-        }
-        list.append(Candidate(
-            item: PaletteItem(
-                id: "cmd:workspace-code-search",
-                title: "Search workspace code",
-                subtitle: "Find text across session files and jump to line",
-                category: "Command",
-                shortcut: "⌘⌥F",
-                action: .openCodeSearch
-            ),
-            keywords: "search code grep find symbol workspace files jump line",
-            basePriority: 78
-        ))
-        if let active = state.activeSession, (active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
             let allBackends: [(id: String, label: String)] = [
                 ("claude", "Claude"),
                 ("codex", "Codex"),

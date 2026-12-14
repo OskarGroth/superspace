@@ -327,7 +327,6 @@ public final class SuperspaceClient: @unchecked Sendable {
     public var onSpaceArtifactsUpdated: ((String?) -> Void)?
     public var onSessionChangesUpdated: ((String, SessionChangesModel) -> Void)?
     public var onSessionFilesUpdated: (() -> Void)?
-    public var onCodeSearchUpdated: (() -> Void)?
 
     /// Optional hook called on the main queue when `/api/sessions` SSE connects or reconnects.
     public var onSessionsConnected: (() -> Void)?
@@ -379,10 +378,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var inFlightCouncilSessionIds: Set<String> = []
     internal var flowDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
-    private var codeSearchFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
     private var sessionFilesDebounceTask: Task<Void, Never>?
-    private var codeSearchDebounceTask: Task<Void, Never>?
     private var outboxBySession: [String: [OutboxMessage]] = [:]
     private var confirmedServerEntryIdsBySession: [String: Set<String>] = [:]
 
@@ -649,24 +646,20 @@ public final class SuperspaceClient: @unchecked Sendable {
         let prevSpaces: Task<Void, Never>?
         let prevFlowDebounce: Task<Void, Never>?
         let prevSessionFilesDebounce: Task<Void, Never>?
-        let prevCodeSearchDebounce: Task<Void, Never>?
         stateLock.lock()
         sessionSelectionGen &+= 1
         sessionFilesFetchGen &+= 1
-        codeSearchFetchGen &+= 1
         filePreviewFetchGen &+= 1
         prevEvents = eventsTask
         prevSession = sessionStreamTask
         prevSpaces = spacesTask
         prevFlowDebounce = flowDebounceTask
         prevSessionFilesDebounce = sessionFilesDebounceTask
-        prevCodeSearchDebounce = codeSearchDebounceTask
         eventsTask = nil
         sessionStreamTask = nil
         spacesTask = nil
         flowDebounceTask = nil
         sessionFilesDebounceTask = nil
-        codeSearchDebounceTask = nil
         oldSession = _session
         _sessionInvalidated = true
         stateLock.unlock()
@@ -674,8 +667,6 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevSession?.cancel()
         prevSpaces?.cancel()
         prevFlowDebounce?.cancel()
-        prevSessionFilesDebounce?.cancel()
-        prevCodeSearchDebounce?.cancel()
         prevSessionFilesDebounce?.cancel()
         oldSession.invalidateAndCancel()
     }
@@ -716,14 +707,11 @@ public final class SuperspaceClient: @unchecked Sendable {
         reviewForwardSendGen &+= 1
         inFlightCouncilSessionIds.removeAll()
         sessionFilesFetchGen &+= 1
-        codeSearchFetchGen &+= 1
         filePreviewFetchGen &+= 1
         let prevFlowTask = flowDebounceTask
         let prevFilesTask = sessionFilesDebounceTask
-        let prevSearchTask = codeSearchDebounceTask
         flowDebounceTask = nil
         sessionFilesDebounceTask = nil
-        codeSearchDebounceTask = nil
         allowDemo = _allowDemoFallback
         stateLock.unlock()
 
@@ -732,7 +720,6 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevSpaces?.cancel()
         prevFlowTask?.cancel()
         prevFilesTask?.cancel()
-        prevSearchTask?.cancel()
         oldSession.invalidateAndCancel()
 
         if !allowDemo {
@@ -826,10 +813,6 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.pendingAttachmentsBySession = [:]
             s.sessionFiles = []
             s.sessionFilesSessionId = nil
-            s.codeSearchMatches = []
-            s.codeSearchQuery = ""
-            s.codeSearchLoading = false
-            s.codeSearchTruncated = false
             s.filePreview = nil
             s.filePreviewLoadingPath = nil
             s.fileViewerHighlightPath = nil
@@ -1109,7 +1092,6 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
         sessionSelectionGen &+= 1
         sessionFilesFetchGen &+= 1
-        codeSearchFetchGen &+= 1
         filePreviewFetchGen &+= 1
         reviewForwardInfoGen &+= 1
         reviewForwardSendGen &+= 1
@@ -1120,15 +1102,12 @@ public final class SuperspaceClient: @unchecked Sendable {
         _endedRequestIds.removeAll()
         let prevStream = sessionStreamTask
         let prevFilesDebounce = sessionFilesDebounceTask
-        let prevCodeSearchDebounce = codeSearchDebounceTask
         sessionStreamTask = nil
         sessionFilesDebounceTask = nil
-        codeSearchDebounceTask = nil
         stateLock.unlock()
 
         prevStream?.cancel()
         prevFilesDebounce?.cancel()
-        prevCodeSearchDebounce?.cancel()
 
         // Synchronously apply on main thread so calling `sendMessage` in the same runloop turn
         // always observes the newly selected `state.activeSessionId`.
@@ -2383,157 +2362,6 @@ public final class SuperspaceClient: @unchecked Sendable {
         stateLock.withLock {
             sessionFilesFetchGen &+= 1
             return sessionFilesFetchGen
-        }
-    }
-
-    public func beginCodeSearchFetch() -> UInt64 {
-        let prev: Task<Void, Never>? = stateLock.withLock {
-            codeSearchFetchGen &+= 1
-            let old = codeSearchDebounceTask
-            codeSearchDebounceTask = nil
-            return old
-        }
-        prev?.cancel()
-        return stateLock.withLock { codeSearchFetchGen }
-    }
-
-    public func cancelCodeSearchFetch() {
-        let prev: Task<Void, Never>? = stateLock.withLock {
-            codeSearchFetchGen &+= 1
-            let old = codeSearchDebounceTask
-            codeSearchDebounceTask = nil
-            return old
-        }
-        prev?.cancel()
-    }
-
-    /// Debounces live literal code search fetches while typing in `⌘⌥F` Workspace Code Search.
-    /// Captures the immutable host context & generation synchronously at user-action time so a
-    /// host switch during the debounce delay can NEVER transmit the query to a different host.
-    public func scheduleCodeSearchFetch(sessionId: String, query: String) {
-        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
-        let trimmed = ReviewPinModel.sanitizeInline(query, maxChars: 120)
-        guard trimmed.count >= 2 else {
-            cancelCodeSearchFetch()
-            return
-        }
-        let captured = snapshotRequestContextWithHostGen()
-        let gen: UInt64 = stateLock.withLock {
-            codeSearchFetchGen &+= 1
-            return codeSearchFetchGen
-        }
-        let prevTask: Task<Void, Never>? = stateLock.withLock {
-            let old = codeSearchDebounceTask
-            codeSearchDebounceTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                guard !Task.isCancelled, let self else { return }
-                _ = await self.fetchCodeSearch(
-                    sessionId: sessionId,
-                    query: trimmed,
-                    generation: gen,
-                    capturedContext: captured.context,
-                    capturedHostGen: captured.hostGen
-                )
-            }
-            return old
-        }
-        prevTask?.cancel()
-    }
-
-    /// Parses `GET /api/sessions/:id/search` JSON response into sanitized `WorkspaceSearchMatchModel` items.
-    public static func parseCodeSearchResult(_ data: Data) -> (matches: [WorkspaceSearchMatchModel], truncated: Bool)? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawMatches = obj["matches"] as? [[String: Any]] else {
-            return nil
-        }
-        let truncated = (obj["truncated"] as? Bool) ?? false
-        let matches: [WorkspaceSearchMatchModel] = rawMatches.compactMap { m in
-            guard let path = m["path"] as? String, !path.isEmpty,
-                  let line = m["line"] as? Int, line >= 1 else {
-                return nil
-            }
-            let col = (m["column"] as? Int) ?? 1
-            let preview = (m["preview"] as? String) ?? ""
-            return WorkspaceSearchMatchModel(path: path, line: line, column: col, preview: preview)
-        }
-        return (matches, truncated)
-    }
-
-    /// Executes a generation- and host-guarded literal workspace code search (`GET /api/sessions/:id/search?q=...`).
-    /// Validates `hostSwitchGen` BOTH before transmitting over the network and before committing results.
-    @discardableResult
-    internal func fetchCodeSearch(
-        sessionId: String,
-        query: String,
-        generation: UInt64? = nil,
-        capturedContext: AtomicRequestContext? = nil,
-        capturedHostGen: UInt64? = nil
-    ) async -> [WorkspaceSearchMatchModel]? {
-        let trimmed = ReviewPinModel.sanitizeInline(query, maxChars: 120)
-        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), trimmed.count >= 2,
-              let encodedSid = Self.encodePathSegment(sessionId) else {
-            return nil
-        }
-        let fallback = snapshotRequestContextWithHostGen()
-        let ctx = capturedContext ?? fallback.context
-        let myHostGen = capturedHostGen ?? fallback.hostGen
-        let myGen = generation ?? stateLock.withLock {
-            codeSearchFetchGen &+= 1
-            return codeSearchFetchGen
-        }
-        // Fail closed BEFORE transmission if host switched or a newer search superseded us.
-        let stillCurrentBeforeSend = stateLock.withLock {
-            self.hostSwitchGen == myHostGen && self.codeSearchFetchGen == myGen
-        }
-        guard stillCurrentBeforeSend else { return nil }
-
-        guard var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else {
-            return nil
-        }
-        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/search"
-        comps.percentEncodedQuery = "q=\(Self.percentEncodeQueryValue(trimmed))&limit=30"
-        guard let url = comps.url else { return nil }
-
-        var req = URLRequest(url: url)
-        if let key = ctx.verifiedSecret {
-            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
-        }
-
-        do {
-            let (data, resp) = try await ctx.session.data(for: req)
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            let parsed = ok ? Self.parseCodeSearchResult(data) : nil
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let s = self.state else { return }
-                let stillValid = self.stateLock.withLock {
-                    self.hostSwitchGen == myHostGen && self.codeSearchFetchGen == myGen
-                }
-                guard stillValid, self.originString == ctx.origin, s.activeSessionId == sessionId else { return }
-                s.codeSearchLoading = false
-                s.codeSearchQuery = trimmed
-                if let parsed {
-                    s.codeSearchMatches = parsed.matches
-                    s.codeSearchTruncated = parsed.truncated
-                } else {
-                    s.codeSearchMatches = []
-                    s.codeSearchTruncated = false
-                }
-                s.markDirty()
-                self.onCodeSearchUpdated?()
-            }
-            return parsed?.matches
-        } catch {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let s = self.state else { return }
-                let stillValid = self.stateLock.withLock {
-                    self.hostSwitchGen == myHostGen && self.codeSearchFetchGen == myGen
-                }
-                guard stillValid, self.originString == ctx.origin, s.activeSessionId == sessionId else { return }
-                s.codeSearchLoading = false
-                s.markDirty()
-                self.onCodeSearchUpdated?()
-            }
-            return nil
         }
     }
 

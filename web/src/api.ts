@@ -1,4 +1,4 @@
-import type { FlowSnapshot, FlowSnoozeEntry, WorkspaceSearchResult } from '../../shared/types.ts';
+import type { FlowSnapshot, FlowSnoozeEntry } from '../../shared/types.ts';
 import { key, unpaired } from './state/key.ts';
 
 /** Headers every change carries: JSON, and this browser's key. */
@@ -56,31 +56,6 @@ export async function snoozeFlowItem(
 /** Restores a snoozed Flow item immediately (`DELETE /api/flow/snooze/:itemId` with pairing key). */
 export async function unsnoozeFlowItem(itemId: string): Promise<{ ok: true }> {
   return del<{ ok: true }>(`/api/flow/snooze/${encodeURIComponent(itemId)}`);
-}
-
-/** Searches workspace text files for a session (`GET /api/sessions/:id/search?q=...`, read-only).
- * Intentionally avoids global auth side effects so stale 401 responses cannot invalidate a newer pairing;
- * callers check request/pairing generations before acting on `ApiError(401)`. */
-export async function searchWorkspaceCodeApi(
-  sessionId: string,
-  query: string,
-  opts?: { limit?: number; signal?: AbortSignal },
-): Promise<WorkspaceSearchResult> {
-  const limit = Math.max(1, Math.min(50, Math.floor(opts?.limit ?? 30)));
-  const safeQuery = Array.from(
-    query.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD'),
-  )
-    .slice(0, 120)
-    .join('');
-  const url = `${sessionPath(sessionId, 'search')}?q=${encodeURIComponent(safeQuery)}&limit=${limit}`;
-  const res = await fetch(url, { cache: 'no-store', ...(opts?.signal ? { signal: opts.signal } : {}) });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(data?.error ?? `Could not search workspace (${res.status})`, res.status);
-  return {
-    query: typeof data?.query === 'string' ? data.query : safeQuery,
-    matches: Array.isArray(data?.matches) ? data.matches : [],
-    truncated: Boolean(data?.truncated),
-  };
 }
 
 export const sessionPath = (id: string, action: string) => `/api/sessions/${encodeURIComponent(id)}/${action}`;

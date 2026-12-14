@@ -22,8 +22,6 @@ import { fromStore } from '../adapter.ts';
 import { post, requestIds } from '../api.ts';
 import { backendLabel, MAIN_PROFILE, plainTitle } from '../format.ts';
 import { Settings, startOptions } from '../settings.tsx';
-import { codeSearchStore, resetWebCodeSearch, scheduleWebCodeSearch } from '../state/codeSearch.ts';
-import { pairingGeneration, unpaired } from '../state/key.ts';
 import { defaultPermissionModeStore, nextPrimaryPermissionMode } from '../state/permissionPrefs.ts';
 import { setTheme, themeStore } from '../theme.ts';
 import { StatusDot } from '../StatusDot.tsx';
@@ -36,32 +34,25 @@ import {
   XIcon,
 } from './icons.tsx';
 
-export type SummonMode = 'closed' | 'search' | 'code' | 'agent' | 'preview';
+export type SummonMode = 'closed' | 'search' | 'agent' | 'preview';
 
 interface SummonBarProps {
   mode: SummonMode;
   artifacts: Artifact[];
   placements: Placement[];
   sessions: SessionSummary[];
-  activeSessionId?: string;
   onOpen: (mode: SummonMode) => void;
   onClose: () => void;
   onJumpToPlacement: (placementId: string) => void;
   onSummonSession: (sessionId: string) => void;
   onCreatePreview: (port: number, path?: string, title?: string) => void;
   onOpenSettings?: () => void;
-  onOpenCodeMatch?: (sessionId: string, path: string, line: number) => void;
 }
 
 export function SummonBar(props: SummonBarProps) {
   const [query, setQuery] = createSignal('');
-  const [codeQuery, setCodeQuery] = createSignal('');
   const [selectedIdx, setSelectedIdx] = createSignal(0);
-  const [codeSelectedIdx, setCodeSelectedIdx] = createSignal(0);
   const activeTheme = fromStore(themeStore);
-  const codeSearchState = fromStore(codeSearchStore);
-  const isUnpaired = fromStore(unpaired);
-  const pairGen = fromStore(pairingGeneration);
 
   // Agent launcher state (loaded lazily on first open).
   const [folders, setFolders] = createSignal<StartOptions['folders']>([]);
@@ -91,8 +82,6 @@ export function SummonBar(props: SummonBarProps) {
   const [loadingPorts, setLoadingPorts] = createSignal(false);
 
   let searchInput: HTMLInputElement | undefined;
-  let codeSearchInput: HTMLInputElement | undefined;
-  let codeResultsEl: HTMLDivElement | undefined;
   let promptInput: HTMLTextAreaElement | undefined;
   const idFor = requestIds();
 
@@ -113,28 +102,17 @@ export function SummonBar(props: SummonBarProps) {
       }
     };
     window.addEventListener('keydown', onCycle);
-    return () => {
-      window.removeEventListener('keydown', onCycle);
-      resetWebCodeSearch();
-    };
+    return () => window.removeEventListener('keydown', onCycle);
   });
 
   createEffect(
     () => props.mode,
     (m) => {
       setError(undefined);
-      if (m !== 'code') {
-        resetWebCodeSearch();
-      }
       if (m === 'search') {
         setQuery('');
         setSelectedIdx(0);
         queueMicrotask(() => searchInput?.focus());
-      } else if (m === 'code') {
-        setCodeQuery('');
-        setCodeSelectedIdx(0);
-        resetWebCodeSearch();
-        queueMicrotask(() => codeSearchInput?.focus());
       } else if (m === 'agent') {
         setModeTouched(false);
         setModeRaw(defaultPermissionModeStore.get());
@@ -175,29 +153,6 @@ export function SummonBar(props: SummonBarProps) {
           });
         return () => ac.abort();
       }
-    },
-  );
-
-  // Reset code search state cleanly if the target session or pairing state changes while the Code tab is open.
-  createEffect(
-    () => (props.mode === 'code' ? `${props.activeSessionId ?? ''}::${pairGen()}::${isUnpaired() ? '1' : '0'}` : undefined),
-    (key) => {
-      if (key === undefined) return;
-      setCodeQuery('');
-      setCodeSelectedIdx(0);
-      resetWebCodeSearch();
-    },
-  );
-
-  // Keep the keyboard-selected code match scrolled into view inside the 360px scroll container.
-  createEffect(
-    () => (props.mode === 'code' ? [activeCodeIdx(), codeMatches().length] as const : undefined),
-    (sel) => {
-      if (!sel || sel[1] === 0) return;
-      queueMicrotask(() => {
-        const activeBtn = codeResultsEl?.querySelector<HTMLElement>('.summon-item.on');
-        activeBtn?.scrollIntoView({ block: 'nearest' });
-      });
     },
   );
 
@@ -351,18 +306,6 @@ export function SummonBar(props: SummonBarProps) {
           props.onClose();
         },
       },
-      ...(props.activeSessionId
-        ? [
-            {
-              id: 'act:code-search',
-              label: 'Search workspace code',
-              detail: 'Find text across session files and jump to line',
-              badge: '⌘⌥F',
-              kind: 'action' as const,
-              run: () => props.onOpen('code'),
-            },
-          ]
-        : []),
       ...(props.onOpenSettings
         ? [
             {
@@ -389,28 +332,6 @@ export function SummonBar(props: SummonBarProps) {
   });
 
   const activeIdx = createMemo(() => Math.min(selectedIdx(), Math.max(0, items().length - 1)));
-  const codeMatches = createMemo(() => codeSearchState().matches.slice(0, 20));
-  const activeCodeIdx = createMemo(() => Math.min(codeSelectedIdx(), Math.max(0, codeMatches().length - 1)));
-
-  const compactMatchDir = (relPath: string): string => {
-    const slash = relPath.lastIndexOf('/');
-    if (slash <= 0) return 'Code';
-    const parts = relPath.slice(0, slash).split('/').filter(Boolean);
-    return parts.length <= 2 ? parts.join('/') : parts.slice(-2).join('/');
-  };
-
-  const matchBasename = (relPath: string): string => {
-    const slash = relPath.lastIndexOf('/');
-    return slash >= 0 ? relPath.slice(slash + 1) : relPath;
-  };
-
-  const openCodeMatchRow = (relPath: string, line: number) => {
-    const sid = props.activeSessionId;
-    if (!sid) return;
-    resetWebCodeSearch();
-    props.onClose();
-    props.onOpenCodeMatch?.(sid, relPath, line);
-  };
 
   return (
     <Show when={props.mode !== 'closed'}>
@@ -426,12 +347,6 @@ export function SummonBar(props: SummonBarProps) {
                 <SearchIcon size={13} />
                 <span>Search</span>
               </button>
-              <Show when={props.activeSessionId}>
-                <button class={['summon-tab', { on: props.mode === 'code' }]} onClick={() => props.onOpen('code')}>
-                  <SearchIcon size={13} />
-                  <span>Code</span>
-                </button>
-              </Show>
               <button class={['summon-tab', { on: props.mode === 'agent' }]} onClick={() => props.onOpen('agent')}>
                 <PlusIcon size={13} />
                 <span>New Agent</span>
@@ -522,97 +437,6 @@ export function SummonBar(props: SummonBarProps) {
                     </button>
                   )}
                 </For>
-              </div>
-            </Show>
-
-            {/* Instant Workspace Code Search (`GET /api/sessions/:id/search` -> Jump-to-Line) */}
-            <Show when={props.mode === 'code'}>
-              <div class="summon-search-row">
-                <SearchIcon size={15} class="muted" />
-                <input
-                  ref={(el) => (codeSearchInput = el)}
-                  class="summon-input"
-                  aria-label="Search workspace code"
-                  placeholder="Search code across workspace…"
-                  value={codeQuery()}
-                  onInput={(e) => {
-                    const next = e.currentTarget.value;
-                    setCodeQuery(next);
-                    setCodeSelectedIdx(0);
-                    scheduleWebCodeSearch(props.activeSessionId ?? '', next);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.isComposing) return;
-                    const list = codeMatches();
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setCodeSelectedIdx((i) => (list.length ? (i + 1) % list.length : 0));
-                    } else if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setCodeSelectedIdx((i) => (list.length ? (i - 1 + list.length) % list.length : 0));
-                    } else if (e.key === 'Enter' && list[activeCodeIdx()]) {
-                      e.preventDefault();
-                      const hit = list[activeCodeIdx()]!;
-                      openCodeMatchRow(hit.path, hit.line);
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      props.onClose();
-                    }
-                  }}
-                />
-              </div>
-              <div ref={(el) => (codeResultsEl = el)} class="summon-results" role="listbox" aria-label="Workspace code matches">
-                <Show
-                  when={codeMatches().length > 0}
-                  fallback={
-                    <div class="summon-empty" role="status">
-                      {isUnpaired()
-                        ? 'Pair device to search workspace code'
-                        : !props.activeSessionId
-                          ? 'Select a session to search workspace code'
-                          : codeSearchState().error
-                            ? codeSearchState().error
-                            : codeQuery().trim().length < 2
-                              ? 'Type 2+ characters to search code across workspace…'
-                              : codeSearchState().loading
-                                ? 'Searching workspace…'
-                                : codeSearchState().truncated
-                                  ? 'Search incomplete — try again or narrow your query'
-                                  : 'No code matches found'}
-                    </div>
-                  }
-                >
-                  <For each={codeMatches()}>
-                    {(hit, idx) => (
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={idx() === activeCodeIdx() ? 'true' : 'false'}
-                        class={['summon-item', { on: idx() === activeCodeIdx() }]}
-                        aria-label={`${hit.path} line ${hit.line}`}
-                        onMouseEnter={() => setCodeSelectedIdx(idx())}
-                        onClick={() => openCodeMatchRow(hit.path, hit.line)}
-                      >
-                        <span class="summon-item-left">
-                          <span class="summon-item-text">
-                            <span class="summon-item-label">
-                              {matchBasename(hit.path)}:L{hit.line}
-                            </span>
-                            <span class="summon-item-detail">{hit.preview || hit.path}</span>
-                          </span>
-                        </span>
-                        <span class="acard-pill subtle">{compactMatchDir(hit.path)}</span>
-                      </button>
-                    )}
-                  </For>
-                  <Show when={codeSearchState().truncated || codeSearchState().matches.length > 20}>
-                    <div class="summon-empty" role="status">
-                      {codeSearchState().truncated
-                        ? 'Search reached limit — type more to narrow'
-                        : 'Showing top 20 matches — type more to narrow'}
-                    </div>
-                  </Show>
-                </Show>
               </div>
             </Show>
 

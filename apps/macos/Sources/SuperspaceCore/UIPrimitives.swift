@@ -448,10 +448,14 @@ public enum UIPrimitives {
         } else if selected {
             fill = mixColor(
                 SIMD4<Float>(1, 1, 1, 0.14),
-                SIMD4<Float>(1, 1, 1, 0.92),
+                SIMD4<Float>(0.08, 0.085, 0.095, 0.90),
                 pal.light
             )
-            ink = pal.skyTextPrimary
+            ink = mixColor(
+                pal.skyTextPrimary,
+                SIMD4<Float>(0.98, 0.985, 0.995, 1.0),
+                pal.light
+            )
             inkOpacity = 1.0
         } else {
             fill = mixColor(

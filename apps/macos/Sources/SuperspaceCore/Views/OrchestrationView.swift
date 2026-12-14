@@ -387,7 +387,7 @@ public enum OrchestrationView {
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
-        let contentW = min(max(120, aw - 32), min(max(120, aw), 780))
+        let contentW = min(max(120, aw - 44), min(max(120, aw), 880))
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : 10
         var curY = ay + topOffset
@@ -1106,9 +1106,9 @@ public enum OrchestrationView {
             let frac = Float(min(maxScroll, Double(scrollY))) / Float(maxScroll)
             UIPrimitives.drawOverlayScrollbar(
                 ctx: ctx,
-                viewportX: leftX, viewportY: bodyTop, viewportW: contentW, viewportH: bodyH,
+                viewportX: leftX, viewportY: bodyTop, viewportW: min(aw - 4, contentW + 14), viewportH: bodyH,
                 maxScroll: Float(maxScroll), scrollFraction: frac,
-                activityAlpha: alpha * 0.55, clipPx: bodyClipPx
+                activityAlpha: alpha * 0.55, clipPx: clipPx
             )
         }
 
