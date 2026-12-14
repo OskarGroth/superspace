@@ -60,6 +60,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var ambientAnchorNormX: Double?
     public var ambientAnchorNormY: Double?
     public var companionEyeColor: LivingOrbEyeColor
+    public var companionVesselFinish: LivingOrbVesselFinish
+    public var companionExpressivity: LivingOrbExpressivity
+    public var companionIdleStyle: LivingOrbIdleStyle
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -72,11 +75,14 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         voiceReplyMode: VoiceReplyMode = .voiceTurns,
         voiceReplyPersona: VoiceReplyPersona = .jarvis,
         lightMode: Bool = false,
-        backdropStyle: BackdropStyle = .contours,
+        backdropStyle: BackdropStyle = .void,
         backdropEnvironment: BackdropEnvironment? = nil,
         ambientAnchorNormX: Double? = nil,
         ambientAnchorNormY: Double? = nil,
-        companionEyeColor: LivingOrbEyeColor = .glacier
+        companionEyeColor: LivingOrbEyeColor = .glacier,
+        companionVesselFinish: LivingOrbVesselFinish = .obsidian,
+        companionExpressivity: LivingOrbExpressivity = .balanced,
+        companionIdleStyle: LivingOrbIdleStyle = .eyes
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -93,6 +99,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.ambientAnchorNormX = ambientAnchorNormX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.ambientAnchorNormY = ambientAnchorNormY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.companionEyeColor = companionEyeColor
+        self.companionVesselFinish = companionVesselFinish
+        self.companionExpressivity = companionExpressivity
+        self.companionIdleStyle = companionIdleStyle
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -111,6 +120,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case ambientAnchorNormX
         case ambientAnchorNormY
         case companionEyeColor
+        case companionVesselFinish
+        case companionExpressivity
+        case companionIdleStyle
     }
 
     public init(from decoder: Decoder) throws {
@@ -127,13 +139,16 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.voiceReplyMode = try container.decodeIfPresent(VoiceReplyMode.self, forKey: .voiceReplyMode) ?? .voiceTurns
         self.voiceReplyPersona = try container.decodeIfPresent(VoiceReplyPersona.self, forKey: .voiceReplyPersona) ?? .jarvis
         self.lightMode = try container.decodeIfPresent(Bool.self, forKey: .lightMode) ?? false
-        self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .contours
+        self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .void
         self.backdropEnvironment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .backdropEnvironment)
         let rawAX = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormX)
         let rawAY = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormY)
         self.ambientAnchorNormX = rawAX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.ambientAnchorNormY = rawAY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.companionEyeColor = try container.decodeIfPresent(LivingOrbEyeColor.self, forKey: .companionEyeColor) ?? .glacier
+        self.companionVesselFinish = try container.decodeIfPresent(LivingOrbVesselFinish.self, forKey: .companionVesselFinish) ?? .obsidian
+        self.companionExpressivity = try container.decodeIfPresent(LivingOrbExpressivity.self, forKey: .companionExpressivity) ?? .balanced
+        self.companionIdleStyle = try container.decodeIfPresent(LivingOrbIdleStyle.self, forKey: .companionIdleStyle) ?? .eyes
     }
 
     public static var defaultFileURL: URL {
@@ -1560,7 +1575,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onVoicePreferencesChanged: (() -> Void)?
     public var onSpeakEntry: ((String, String) -> Void)?
     public var onStopSpeaking: (() -> Void)?
+    public var onAuditionVoicePersona: ((VoiceReplyPersona) -> Void)?
     public var settingsOpen: Bool = false
+    public var selectedSettingsCategory: SettingsCategory = .general
+    public var settingsSearchQuery: String = ""
+    public var settingsSearchFocused: Bool = false
+    /// Most recent pointer coordinate in flipped window points (nil when pointer leaves window), used for hover highlights.
+    public var hoverPointPt: CGPoint? = nil
     public var newSessionSheet = NewSessionSheetState()
     public var pairHostSheet = PairHostSheetState()
     public var pendingAttachments: [PendingAttachment] = []
@@ -1927,6 +1948,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public let skyOrbAnimator = LivingOrbAnimator()
     /// User-chosen Companion eye color palette (persisted in `AppPreferences`, mirrored to `skyOrbAnimator.eyeColor`).
     public private(set) var companionEyeColor: LivingOrbEyeColor = .glacier
+    /// User-chosen Living Glass Orb optical vessel material finish (persisted in `AppPreferences`, mirrored to `skyOrbAnimator.vesselFinish`).
+    public private(set) var companionVesselFinish: LivingOrbVesselFinish = .obsidian
+    /// Controls how lively or restrained autonomous companion emotes and hover micro-pokes are.
+    public var companionExpressivity: LivingOrbExpressivity = .balanced
+    /// Controls the calm resting projection displayed when agents are idle.
+    public var companionIdleStyle: LivingOrbIdleStyle = .eyes
 
     public func setCompanionEyeColor(_ color: LivingOrbEyeColor, triggerFeedback: Bool = false) {
         companionEyeColor = color
@@ -1934,6 +1961,12 @@ public final class WorkspaceState: @unchecked Sendable {
         if triggerFeedback && skyOrbAnimator.projB == .eyes && !isCompanionOrbProtected {
             skyOrbAnimator.triggerAnticipationBlink()
         }
+        markDirty()
+    }
+
+    public func setCompanionVesselFinish(_ finish: LivingOrbVesselFinish) {
+        companionVesselFinish = finish
+        skyOrbAnimator.vesselFinish = finish
         markDirty()
     }
     /// On-device non-deterministic affect director (`FoundationModels` on macOS 26+ with `< 1 ms` `NLEmbedding` fallback).
@@ -2370,7 +2403,11 @@ public final class WorkspaceState: @unchecked Sendable {
             if voiceRecording && !voiceModeMuted {
                 return (.listening, voiceAudioLevel)
             }
-            return (.eyes, 0)
+            switch companionIdleStyle {
+            case .eyes: return (.eyes, 0)
+            case .horizon: return (.calm, 0)
+            case .eclipse: return (.lunarEclipse, 0)
+            }
         }
         if voiceRecording {
             return (.listening, voiceAudioLevel)
@@ -2390,9 +2427,16 @@ public final class WorkspaceState: @unchecked Sendable {
             return resolveWorkingOrbState(promptOverride: nil)
         }
         if ambientPointerHovering || heroCompanionVisible {
-            return (.eyes, 0)
+            switch companionIdleStyle {
+            case .eyes: return (.eyes, 0)
+            case .horizon: return (.calm, 0)
+            case .eclipse: return (.lunarEclipse, 0)
+            }
         }
-        return (.calm, 0)
+        switch companionIdleStyle {
+        case .eyes, .horizon: return (.calm, 0)
+        case .eclipse: return (.lunarEclipse, 0)
+        }
     }
 
     private func resolveWorkingOrbState(promptOverride: String?) -> (projection: LivingOrbProjection, audioLevel: Float) {
@@ -2546,6 +2590,9 @@ public final class WorkspaceState: @unchecked Sendable {
     @discardableResult
     public func triggerSkyOrbReaction(_ reaction: LivingOrbReaction) -> Bool {
         invalidatePendingAffect()
+        if companionExpressivity == .quiet && !reaction.isProtectedShowcase {
+            return false
+        }
         let canPlayReaction = !skyOrbAnimator.isShowcaseRunning
             && !skyOrbAnimator.hasSyncedSpeechCue
             && livePendingCount == 0
@@ -2645,6 +2692,16 @@ public final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
+    /// Glances briefly right toward newly arrived proof/artifacts with a subtle completion nod,
+    /// then settles cleanly back to center and 0Hz idle suspension.
+    public func triggerProofReadyGlance(duration: Double = 1.6) {
+        guard !isCompanionOrbProtected else { return }
+        triggerStageGlance(normX: 0.64, normY: 0.08, duration: duration)
+        if companionExpressivity != .quiet && skyOrbAnimator.projB == .eyes && !skyOrbAnimator.hasActiveChoreography {
+            skyOrbAnimator.applyCuriousHeadCock(direction: 0.7)
+        }
+    }
+
     /// Converts a pointer-originated window coordinate (flipped AppKit Y) into a normalized
     /// `[-1, 1]` offset (`+Y` up) relative to the last rendered Sky Orb center and diameter.
     public func normalizedOrbPokeOffset(forPointerPoint pt: CGPoint) -> CGPoint? {
@@ -2669,6 +2726,16 @@ public final class WorkspaceState: @unchecked Sendable {
 
         if isCompanionOrbProtected {
             resetPokeCombo()
+            markDirty()
+            return skyOrbAnimator.emoteB
+        }
+
+        // In Quiet expressivity mode, keep tactile recoil subtle without unsolicited playful emotes
+        if companionExpressivity == .quiet {
+            resetPokeCombo()
+            if skyOrbAnimator.projB == .eyes {
+                skyOrbAnimator.triggerAnticipationBlink()
+            }
             markDirty()
             return skyOrbAnimator.emoteB
         }
@@ -2742,6 +2809,7 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Non-blocking, zero cloud, strictly presentation-only; invalidates stale work immediately before throttling.
     public func evaluateAffect(text: String, trigger: LivingOrbAffectTrigger) {
         invalidatePendingAffect()
+        guard companionExpressivity != .quiet else { return }
         guard !voiceRecording, !isSpeakingReply, livePendingCount == 0, pendingRequests.isEmpty else { return }
         guard !skyOrbAnimator.isShowcaseRunning, !skyOrbAnimator.hasSyncedSpeechCue else { return }
         let expectedSessionId = activeSessionId
@@ -2759,6 +2827,9 @@ public final class WorkspaceState: @unchecked Sendable {
 
     /// Applies an ephemeral on-device affect cue if no higher-priority runtime state or explicit agent cue is active.
     public func applyLocalAffectDirective(_ directive: LivingOrbAffectDirective) {
+        if companionExpressivity == .quiet {
+            return
+        }
         if livePendingCount > 0 || !pendingRequests.isEmpty || voiceRecording || isSpeakingReply {
             return
         }
@@ -2844,7 +2915,8 @@ public final class WorkspaceState: @unchecked Sendable {
         }
         let changedEnd = newU.count - suff
         let insertedAtCaret = pos > pref && pos <= changedEnd && newU[pos - 1] == 0x3F
-        if skyOrbAnimator.projB == .eyes && !skyOrbAnimator.hasActiveChoreography
+        if companionExpressivity != .quiet
+            && skyOrbAnimator.projB == .eyes && !skyOrbAnimator.hasActiveChoreography
             && insertedAtCaret && (uptime - lastQuestionCockUptime) >= 1.2 {
             lastQuestionCockUptime = uptime
             skyOrbAnimator.applyCuriousHeadCock(direction: 1.0)
@@ -2895,6 +2967,10 @@ public final class WorkspaceState: @unchecked Sendable {
         if isCompanionOrbProtected {
             return
         }
+        if companionExpressivity == .quiet {
+            skyOrbAnimator.setLookTarget(x: normX, y: normY)
+            return
+        }
         if enteredNearOrb
             && skyOrbAnimator.projB == .eyes
             && !skyOrbAnimator.hasActiveChoreography {
@@ -2922,7 +2998,10 @@ public final class WorkspaceState: @unchecked Sendable {
             backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil,
             ambientAnchorNormX: ambientAnchorNormX,
             ambientAnchorNormY: ambientAnchorNormY,
-            companionEyeColor: companionEyeColor
+            companionEyeColor: companionEyeColor,
+            companionVesselFinish: companionVesselFinish,
+            companionExpressivity: companionExpressivity,
+            companionIdleStyle: companionIdleStyle
         )
     }
 
@@ -2972,11 +3051,11 @@ public final class WorkspaceState: @unchecked Sendable {
         if companionSlots.contains(.shader) && sceneMode.isContinuouslyAnimatedShader {
             return false
         }
-        // Keep 120Hz alive while Constellation is open AND has live motion (working/needs-you orbs or active replay);
-        // suspend cleanly to 0Hz idle when all orbs are settled and replay is paused!
+        // Keep 120Hz alive while Constellation is open AND has live motion (actively working orbs or active replay);
+        // suspend cleanly to 0Hz idle once springs/replay/orb motion settle — never spin 120Hz purely for static needsYouCount!
         if companionSlots.contains(.orchestration) {
             if orchestrationReplayPlaying { return false }
-            if let snap = orchestrationSnapshot, (snap.activeCount > 0 || snap.needsYouCount > 0) {
+            if let snap = orchestrationSnapshot, snap.activeCount > 0 {
                 return false
             }
         }

@@ -2,12 +2,41 @@ import Foundation
 import CoreGraphics
 import simd
 
+// MARK: - Settings Categories
+
+/// Two-tier navigation categories for Superspace's open-canvas Settings surface.
+public enum SettingsCategory: String, CaseIterable, Equatable, Sendable {
+    case general
+    case appearance
+    case companion
+    case voice
+    case host
+    case advanced
+
+    public var label: String {
+        switch self {
+        case .general: return "General"
+        case .appearance: return "Appearance"
+        case .companion: return "Companion"
+        case .voice: return "Voice"
+        case .host: return "Safety & Host"
+        case .advanced: return "Advanced"
+        }
+    }
+}
+
 // MARK: - Decoupled Settings Surface Actions (Zero AppKit)
 
 /// Interactive actions emitted by the open-canvas Settings companion surface.
 public enum SettingsSurfaceAction: Equatable, Sendable {
+    case selectSettingsCategory(SettingsCategory)
+    case focusSettingsSearch
+    case clearSettingsSearch
     case setLightMode(Bool)
     case setCompanionEyeColor(LivingOrbEyeColor)
+    case setCompanionVesselFinish(LivingOrbVesselFinish)
+    case setCompanionExpressivity(LivingOrbExpressivity)
+    case setCompanionIdleStyle(LivingOrbIdleStyle)
     case setPresentationMode(WindowPresentationMode)
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
@@ -22,6 +51,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case setVoiceAutoSend(Bool)
     case setVoiceReplyMode(VoiceReplyMode)
     case setVoiceReplyPersona(VoiceReplyPersona)
+    case auditionVoicePersona(VoiceReplyPersona)
     case openPairing
     case toggleSlot(CompanionSlotKind)
     case toggleFullscreen
@@ -43,11 +73,65 @@ public struct SettingsSurfaceHitRegion: Equatable, Sendable {
     }
 }
 
-// MARK: - Open-Canvas Settings Companion Surface
+// MARK: - Descriptor-Driven Row Model
 
-/// Stateless Apple-quiet open-canvas Settings companion surface.
+public enum SettingsRowID: String, Equatable, Sendable {
+    case presentationMode
+    case ambientAutoTuck
+    case fiveFingerExpose
+    case activeSessionMode
+    case theme
+    case backdropAtmosphere
+    case backdropPalette
+    case backdropCustomActions
+    case companionEyeColor
+    case companionVesselFinish
+    case companionExpressivity
+    case companionIdleStyle
+    case voiceHoldToTalk
+    case voiceWakePhrase
+    case voiceAutoSend
+    case voiceSpokenReplies
+    case voicePersona
+    case hostConnection
+    case hostPrivacy
+    case advancedHud
+    case advancedOSR
+    case advancedStressTest
+}
+
+public struct SettingsRowDescriptor: Equatable, Sendable {
+    public let id: SettingsRowID
+    public let category: SettingsCategory
+    public let group: String
+    public let title: String
+    public let subtitle: String
+    public let keywords: [String]
+
+    public init(
+        id: SettingsRowID,
+        category: SettingsCategory,
+        group: String,
+        title: String,
+        subtitle: String,
+        keywords: [String]
+    ) {
+        self.id = id
+        self.category = category
+        self.group = group
+        self.title = title
+        self.subtitle = subtitle
+        self.keywords = keywords
+    }
+}
+
+// MARK: - Open-Canvas 2-Tier Searchable Settings Surface
+
+/// Stateless Apple/Linear-grade open-canvas Settings companion surface.
 /// Floats directly on the living backdrop with a `ContentBlurLayer` optical halo hugging
-/// only the drawn Settings content — zero dimming scrim, zero modal box, zero vertical divider.
+/// only the drawn Settings content — borderless left category rail (`aw >= 520`) with
+/// automatic horizontal category chip fallback (`aw < 520`), instant `⌘F` cross-category
+/// search, grouped flat tonal cards, toggle switches, and pointer hover feedback.
 public enum SettingsSurfaceView {
     private static let primaryPermissionModes: [(label: String, id: String)] = [
         ("Super", "super"),
@@ -55,6 +139,226 @@ public enum SettingsSurfaceView {
         ("Ask", "default"),
         ("Plan", "plan")
     ]
+
+    public static let allDescriptors: [SettingsRowDescriptor] = [
+        // General
+        SettingsRowDescriptor(
+            id: .presentationMode,
+            category: .general,
+            group: "Space & window",
+            title: "Presentation mode",
+            subtitle: "Switch between desktop window and summonable OS Space",
+            keywords: ["window", "os space", "overlay", "skylight", "presence", "summon"]
+        ),
+        SettingsRowDescriptor(
+            id: .ambientAutoTuck,
+            category: .general,
+            group: "Space & window",
+            title: "Auto-tuck floating orb",
+            subtitle: "Collapses the floating bar to a compact orb when idle",
+            keywords: ["ambient", "orb", "tuck", "floating", "pill", "collapse"]
+        ),
+        SettingsRowDescriptor(
+            id: .fiveFingerExpose,
+            category: .general,
+            group: "Space & window",
+            title: "5-finger Exposé",
+            subtitle: "Pinch with five fingers to swap OS Space from any app",
+            keywords: ["gesture", "trackpad", "pinch", "expose", "five", "space"]
+        ),
+        SettingsRowDescriptor(
+            id: .activeSessionMode,
+            category: .general,
+            group: "Session",
+            title: "Active session mode",
+            subtitle: "Applies to the current session only",
+            keywords: ["permission", "approval", "super", "auto", "ask", "plan", "mode", "safety"]
+        ),
+
+        // Appearance
+        SettingsRowDescriptor(
+            id: .theme,
+            category: .appearance,
+            group: "Surface",
+            title: "Theme",
+            subtitle: "Switches between Dark Obsidian and Light Opal surfaces",
+            keywords: ["dark", "light", "obsidian", "opal", "daylight", "appearance"]
+        ),
+        SettingsRowDescriptor(
+            id: .backdropAtmosphere,
+            category: .appearance,
+            group: "Backdrop",
+            title: "Backdrop atmosphere",
+            subtitle: "Void rests silently at 0Hz; Aurora drifts softly behind content",
+            keywords: ["void", "aurora", "shader", "background", "backdrop", "motion"]
+        ),
+        SettingsRowDescriptor(
+            id: .backdropPalette,
+            category: .appearance,
+            group: "Backdrop",
+            title: "Backdrop palette",
+            subtitle: "Curated monochrome and dusk palettes with full light parity",
+            keywords: ["obsidian", "twilight", "midnight", "dawn", "color", "palette", "environment"]
+        ),
+        SettingsRowDescriptor(
+            id: .backdropCustomActions,
+            category: .appearance,
+            group: "Backdrop",
+            title: "Custom backdrop",
+            subtitle: "Let an agent edit your live Backdrop artifact or restore defaults",
+            keywords: ["agent", "customize", "reset", "artifact", "backdrop", "defaults"]
+        ),
+
+        // Companion
+        SettingsRowDescriptor(
+            id: .companionEyeColor,
+            category: .companion,
+            group: "Living Glass Orb",
+            title: "Eye color",
+            subtitle: "Studio cabochon eye tint; never alters semantic amber alerts",
+            keywords: ["eyes", "glacier", "emerald", "violet", "rose", "amber", "cobalt", "frost", "orb"]
+        ),
+        SettingsRowDescriptor(
+            id: .companionVesselFinish,
+            category: .companion,
+            group: "Living Glass Orb",
+            title: "Vessel finish",
+            subtitle: "Optical sphere material finish for the companion vessel",
+            keywords: ["obsidian", "mercury", "quartz", "bronze", "glass", "metal", "material", "orb"]
+        ),
+        SettingsRowDescriptor(
+            id: .companionExpressivity,
+            category: .companion,
+            group: "Living Glass Orb",
+            title: "Expressivity",
+            subtitle: "Quiet suppresses unsolicited emotes and hover micro-pokes",
+            keywords: ["quiet", "balanced", "playful", "emotes", "reactions", "poke", "personality"]
+        ),
+        SettingsRowDescriptor(
+            id: .companionIdleStyle,
+            category: .companion,
+            group: "Living Glass Orb",
+            title: "Idle style",
+            subtitle: "Resting optical projection shown while agents are calm",
+            keywords: ["eyes", "horizon", "eclipse", "idle", "resting", "calm", "orb"]
+        ),
+
+        // Voice
+        SettingsRowDescriptor(
+            id: .voiceHoldToTalk,
+            category: .voice,
+            group: "Input",
+            title: "Hold to talk",
+            subtitle: "Hold Right ⌥ to speak from any app",
+            keywords: ["option", "microphone", "dictation", "push", "ptt", "voice", "speak"]
+        ),
+        SettingsRowDescriptor(
+            id: .voiceWakePhrase,
+            category: .voice,
+            group: "Input",
+            title: "Wake phrase",
+            subtitle: "On-device standby phrase with zero cloud audio",
+            keywords: ["hey space", "superspace", "ari", "wake", "standby", "hands-free"]
+        ),
+        SettingsRowDescriptor(
+            id: .voiceAutoSend,
+            category: .voice,
+            group: "Input",
+            title: "Auto-send after speaking",
+            subtitle: "Dispatches your spoken prompt immediately on release",
+            keywords: ["send", "draft", "submit", "auto", "voice"]
+        ),
+        SettingsRowDescriptor(
+            id: .voiceSpokenReplies,
+            category: .voice,
+            group: "Replies",
+            title: "Spoken replies",
+            subtitle: "Mirrors voice turns or speaks every completed answer aloud",
+            keywords: ["tts", "speak", "silent", "always", "voice turns", "replies", "audio"]
+        ),
+        SettingsRowDescriptor(
+            id: .voicePersona,
+            category: .voice,
+            group: "Replies",
+            title: "Voice persona",
+            subtitle: "Local Mac Studio MLX voice with instant preview",
+            keywords: ["ari", "jarvis", "alba", "marius", "audition", "persona", "tts", "voice"]
+        ),
+
+        // Safety & Host
+        SettingsRowDescriptor(
+            id: .hostConnection,
+            category: .host,
+            group: "Host",
+            title: "Host connection",
+            subtitle: "Connect or re-pair with your local or Tailscale Superspace host",
+            keywords: ["host", "pair", "tailscale", "url", "server", "connect", "switch"]
+        ),
+        SettingsRowDescriptor(
+            id: .hostPrivacy,
+            category: .host,
+            group: "Privacy",
+            title: "Local-first privacy",
+            subtitle: "Tailscale only · Zero cloud relays, zero telemetry, zero token scraping",
+            keywords: ["privacy", "security", "local", "tailscale", "telemetry", "safety"]
+        ),
+
+        // Advanced
+        SettingsRowDescriptor(
+            id: .advancedHud,
+            category: .advanced,
+            group: "Engine & diagnostics",
+            title: "120Hz HUD",
+            subtitle: "Shows live frame interval, GPU cost, and 0Hz idle sleep count",
+            keywords: ["fps", "hud", "telemetry", "performance", "120hz", "debug", "diagnostics"]
+        ),
+        SettingsRowDescriptor(
+            id: .advancedOSR,
+            category: .advanced,
+            group: "Engine & diagnostics",
+            title: "Chromium OSR",
+            subtitle: "On-demand headless preview engine; sleeps at 0 MB when closed",
+            keywords: ["chromium", "osr", "web", "preview", "browser", "sleep", "iosurface"]
+        ),
+        SettingsRowDescriptor(
+            id: .advancedStressTest,
+            category: .advanced,
+            group: "Engine & diagnostics",
+            title: "Load Stress Test (200t)",
+            subtitle: "Loads a synthetic 200-turn conversation to verify scroll smoothness",
+            keywords: ["stress", "benchmark", "200t", "synthetic", "test", "scroll"]
+        )
+    ]
+
+    /// Filters descriptors by `query` across ALL categories when non-empty,
+    /// or returns the ordered rows for `category` when `query` is blank.
+    public static func filteredRows(category: SettingsCategory, query: String) -> [SettingsRowDescriptor] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty {
+            return allDescriptors.filter { $0.category == category }
+        }
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return allDescriptors.filter { desc in
+            let haystack = (
+                desc.title + " " +
+                desc.subtitle + " " +
+                desc.group + " " +
+                desc.category.label + " " +
+                desc.keywords.joined(separator: " ")
+            ).lowercased()
+            return tokens.allSatisfy { haystack.contains($0) }
+        }
+    }
+
+    /// Returns per-category match counts for an active search query.
+    public static func searchMatchCounts(query: String) -> [SettingsCategory: Int] {
+        let matches = filteredRows(category: .general, query: query)
+        var counts: [SettingsCategory: Int] = [:]
+        for row in matches {
+            counts[row.category, default: 0] += 1
+        }
+        return counts
+    }
 
     @discardableResult
     public static func render(
@@ -65,7 +369,8 @@ public enum SettingsSurfaceView {
         scrollY: Float,
         alpha: Float,
         osrRunning: Bool,
-        osrStatusNote: String
+        osrStatusNote: String,
+        hoverPointPt: CGPoint? = nil
     ) -> (hitRegions: [SettingsSurfaceHitRegion], maxScrollY: Double) {
         guard alpha > 0.005, slotRect.width >= 20, slotRect.height >= 20 else {
             return ([], 0)
@@ -81,55 +386,47 @@ public enum SettingsSurfaceView {
         let ah = Float(slotRect.height)
 
         let slotClip = SIMD4<Float>(ax * scale, ay * scale, aw * scale, ah * scale)
-        let contentW = min(max(200, aw - 44), 560)
-        let leftX = ax + (aw - contentW) * 0.5
+        let isWide = (aw >= 520)
+        let padX: Float = isWide ? 22 : 14
         let topOffset: Float = 16
 
-        var scrollVP = FlexLayout.ScrollViewport(
-            contentHeight: 0,
-            viewportHeight: ah,
-            scrollOffset: max(0, scrollY)
-        )
+        let railW: Float = 144
+        let railGap: Float = 24
+        let usableW: Float = isWide ? min(max(320, aw - padX * 2), railW + railGap + 600) : max(180, aw - padX * 2)
+        let originX: Float = isWide ? (ax + (aw - usableW) * 0.5) : (ax + padX)
+        let contentX: Float = isWide ? (originX + railW + railGap) : originX
+        let contentW: Float = isWide ? min(600, max(200, usableW - railW - railGap)) : usableW
 
-        var hits: [SettingsSurfaceHitRegion] = []
-        hits.reserveCapacity(24)
+        let effectiveHover: CGPoint? = {
+            guard let pt = hoverPointPt, slotRect.contains(pt) else { return nil }
+            return pt
+        }()
 
-        func drawY(_ cy: Float) -> Float {
-            ay + cy - scrollVP.scrollOffset
+        func isHovered(_ rect: CGRect) -> Bool {
+            guard let pt = effectiveHover else { return false }
+            return rect.contains(pt)
         }
 
-        func appendHit(_ rect: CGRect, action: SettingsSurfaceAction) {
+        var hits: [SettingsSurfaceHitRegion] = []
+        hits.reserveCapacity(40)
+
+        func appendHit(_ rect: CGRect, action: SettingsSurfaceAction, clipTo bounds: CGRect) {
             guard alpha > 0.25 else { return }
-            let clipped = rect.intersection(slotRect)
+            let clipped = rect.intersection(bounds)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
             hits.append(SettingsSurfaceHitRegion(rectPt: clipped, action: action))
         }
 
-        func drawHairline(at cy: Float) {
-            guard scrollVP.isVisible(y: cy, height: 2) else { return }
-            ctx.addSolidRect(
-                x: leftX,
-                y: drawY(cy),
-                w: contentW,
-                h: 0.75,
-                radius: 0,
-                fill: pal.hairlineColor,
-                opacity: alpha * 0.65,
-                clipPx: slotClip
-            )
-        }
-
-        // Unclipped horizontal ContentBlurLayer hugging only the actual drawn Settings content height
-        // so Contours / Aurora / Void remain 100% sharp in the open negative space around and below.
+        // Unclipped ContentBlurLayer hugging the Settings block so the living backdrop stays sharp around margins.
         var blurInstanceIndex: Int? = nil
-        if alpha > 0.01 && (contentW + 16) > 4 {
+        if alpha > 0.01 && (usableW + 16) > 4 {
             let initialBlurH = max(80, ah - topOffset - 12)
             if initialBlurH > 4 {
                 blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
                 ctx.addContentBlur(
-                    x: leftX - 8,
+                    x: originX - 8,
                     y: ay + topOffset - 4,
-                    w: contentW + 16,
+                    w: usableW + 16,
                     h: initialBlurH,
                     radius: 16,
                     falloff: 28,
@@ -138,856 +435,1320 @@ public enum SettingsSurfaceView {
             }
         }
 
-        var cursorY: Float = topOffset
-
-        // MARK: 1. Header ("Settings" + quiet borderless "Done")
+        // MARK: 1. Pinned Header ("Settings" + quiet borderless "Done")
+        let headerY = ay + topOffset
         do {
-            let blockH: Float = 36
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
-                let y = drawY(cursorY)
-                let doneW: Float = 62
-                let doneH: Float = 28
-                let doneX = leftX + contentW - doneW
-                let doneY = y + 2
-                let titleMaxW = CGFloat(max(60, doneX - leftX - 12))
+            let doneW: Float = 62
+            let doneH: Float = 28
+            let doneX = originX + usableW - doneW
+            let doneY = headerY + 1
+            let titleMaxW = CGFloat(max(60, doneX - originX - 12))
 
+            ctx.drawLine(
+                atlas.truncateSingleLine(text: "Settings", role: .semibold, sizePt: 17, maxWidthPt: titleMaxW),
+                x: originX,
+                y: headerY + 3,
+                role: .semibold,
+                sizePt: 17,
+                color: pal.textPrimary,
+                opacity: alpha,
+                clipPx: slotClip
+            )
+
+            let doneCandidate = CGRect(x: CGFloat(doneX), y: CGFloat(doneY), width: CGFloat(doneW), height: CGFloat(doneH))
+            let doneRect = drawHoverableQuietButton(
+                ctx: ctx,
+                label: "Done",
+                x: doneX,
+                y: doneY,
+                w: doneW,
+                h: doneH,
+                tone: .neutral,
+                hovered: isHovered(doneCandidate),
+                opacity: alpha,
+                clipPx: slotClip
+            )
+            appendHit(doneRect, action: .closeSettingsSlot, clipTo: slotRect)
+        }
+
+        // MARK: 2. Pinned Instant Search Input (`⌘F` filters across ALL categories)
+        let searchY = headerY + 38
+        let searchH: Float = 30
+        let searchQuery = state.settingsSearchQuery
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSearching = !trimmedQuery.isEmpty
+
+        do {
+            let searchRect = CGRect(x: CGFloat(originX), y: CGFloat(searchY), width: CGFloat(usableW), height: CGFloat(searchH))
+            UIPrimitives.drawTextWell(
+                ctx: ctx,
+                x: originX,
+                y: searchY,
+                w: usableW,
+                h: searchH,
+                focused: state.settingsSearchFocused,
+                radius: 9,
+                clipPx: slotClip
+            )
+            if isHovered(searchRect) && !state.settingsSearchFocused {
+                let hoverTint = mixColor(
+                    SIMD4<Float>(1, 1, 1, 0.025),
+                    SIMD4<Float>(0.07, 0.07, 0.08, 0.025),
+                    pal.light
+                )
+                ctx.addSolidRect(
+                    x: originX, y: searchY, w: usableW, h: searchH,
+                    radius: 9, fill: hoverTint,
+                    border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: slotClip
+                )
+            }
+
+            let iconX = originX + 10
+            let textY = searchY + (searchH - 14.4) * 0.5
+            ctx.drawLine(
+                "⌕",
+                x: iconX,
+                y: textY - 0.5,
+                role: .regular,
+                sizePt: 13.0,
+                color: pal.textMuted,
+                opacity: alpha * 0.78,
+                clipPx: slotClip
+            )
+
+            let clearSize: Float = 18
+            let hasClear = !searchQuery.isEmpty
+            let rightReserve: Float = hasClear ? (clearSize + 14) : 10
+            let textX = iconX + 18
+            let maxQueryW = max(40, usableW - (textX - originX) - rightReserve)
+
+            if searchQuery.isEmpty {
+                let placeholder = atlas.truncateSingleLine(
+                    text: "Search settings…",
+                    role: .regular,
+                    sizePt: 12.2,
+                    maxWidthPt: CGFloat(maxQueryW)
+                )
                 ctx.drawLine(
-                    atlas.truncateSingleLine(text: "Settings", role: .semibold, sizePt: 17, maxWidthPt: titleMaxW),
-                    x: leftX,
-                    y: y + 4,
-                    role: .semibold,
-                    sizePt: 17,
+                    placeholder,
+                    x: textX,
+                    y: textY,
+                    role: .regular,
+                    sizePt: 12.2,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.74,
+                    clipPx: slotClip
+                )
+            } else {
+                let fitted = atlas.truncateSingleLine(
+                    text: searchQuery,
+                    role: .regular,
+                    sizePt: 12.2,
+                    maxWidthPt: CGFloat(maxQueryW)
+                )
+                ctx.drawLine(
+                    fitted,
+                    x: textX,
+                    y: textY,
+                    role: .regular,
+                    sizePt: 12.2,
                     color: pal.textPrimary,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-
-                let doneRect = UIPrimitives.drawQuietButton(
-                    ctx: ctx,
-                    label: "Done",
-                    x: doneX,
-                    y: doneY,
-                    w: doneW,
-                    h: doneH,
-                    tone: .neutral,
-                    clipPx: slotClip
-                )
-                appendHit(doneRect, action: .closeSettingsSlot)
-            }
-            cursorY += 48
-        }
-
-        // MARK: 2. Appearance (Dark / Light), Companion Eyes & Presence (Window / OS Space + Auto-tuck orb)
-        do {
-            let blockH: Float = 224
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
-                let y = drawY(cursorY)
-                UIPrimitives.drawFieldLabel(
-                    ctx: ctx,
-                    text: "Appearance",
-                    x: leftX,
-                    y: y,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-                let segRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: ["Dark", "Light"],
-                    selectedIndex: state.lightModeTarget ? 1 : 0,
-                    amberIndex: nil,
-                    x: leftX,
-                    y: y + 20,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                if segRects.count == 2 {
-                    appendHit(segRects[0], action: .setLightMode(false))
-                    appendHit(segRects[1], action: .setLightMode(true))
-                }
-
-                // Quiet Companion eye color swatch row (fits cleanly inside narrow 210pt slots incl. ±3pt hit pads)
-                let eyeY = y + 64
-                UIPrimitives.drawFieldLabel(
-                    ctx: ctx,
-                    text: "Companion eyes · \(state.companionEyeColor.label)",
-                    x: leftX,
-                    y: eyeY,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-                let colorCount = Float(LivingOrbEyeColor.allCases.count)
-                let hitPad: Float = 3.0
-                let usableW = max(120.0, contentW - hitPad * 2.0)
-                let dotSize: Float = min(22.0, floor((usableW - max(0.0, colorCount - 1.0) * 6.0) / max(1.0, colorCount)))
-                let dotGap: Float = min(10.0, max(4.0, floor((usableW - colorCount * dotSize) / max(1.0, colorCount - 1.0))))
-                let dotStartX = leftX + hitPad
-                let dotY = eyeY + 21
-                for (idx, preset) in LivingOrbEyeColor.allCases.enumerated() {
-                    let dx = dotStartX + Float(idx) * (dotSize + dotGap)
-                    let selected = (preset == state.companionEyeColor)
-                    if selected {
-                        ctx.addSolidRect(
-                            x: dx - 2.5,
-                            y: dotY - 2.5,
-                            w: dotSize + 5.0,
-                            h: dotSize + 5.0,
-                            radius: (dotSize + 5.0) * 0.5,
-                            fill: pal.textPrimary,
-                            opacity: alpha * 0.90,
-                            clipPx: slotClip
-                        )
-                        ctx.addSolidRect(
-                            x: dx - 1.0,
-                            y: dotY - 1.0,
-                            w: dotSize + 2.0,
-                            h: dotSize + 2.0,
-                            radius: (dotSize + 2.0) * 0.5,
-                            fill: state.lightModeTarget
-                                ? SIMD4<Float>(0.95, 0.96, 0.97, 0.96)
-                                : SIMD4<Float>(0.06, 0.07, 0.10, 0.96),
-                            opacity: alpha,
-                            clipPx: slotClip
-                        )
-                    }
-                    ctx.addSolidRect(
-                        x: dx,
-                        y: dotY,
-                        w: dotSize,
-                        h: dotSize,
-                        radius: dotSize * 0.5,
-                        fill: preset.swatchColor,
-                        opacity: alpha * (selected ? 1.0 : 0.84),
-                        clipPx: slotClip
-                    )
-                    // Subtle top-left studio catchlight glint on each eye-color bead
-                    ctx.addSolidRect(
-                        x: dx + 5.0,
-                        y: dotY + 4.5,
-                        w: 4.5,
-                        h: 4.5,
-                        radius: 2.25,
-                        fill: SIMD4<Float>(1.0, 1.0, 1.0, 0.72),
-                        opacity: alpha,
-                        clipPx: slotClip
-                    )
-                    appendHit(
-                        CGRect(x: CGFloat(dx - 3), y: CGFloat(dotY - 3), width: CGFloat(dotSize + 6), height: CGFloat(dotSize + 6)),
-                        action: .setCompanionEyeColor(preset)
-                    )
-                }
-
-                let presY = y + 124
-                UIPrimitives.drawFieldLabel(
-                    ctx: ctx,
-                    text: "Presence",
-                    x: leftX,
-                    y: presY,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-                let presRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: ["Window", "OS Space"],
-                    selectedIndex: state.presentationMode == .osPlane ? 1 : 0,
-                    amberIndex: nil,
-                    x: leftX,
-                    y: presY + 20,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                if presRects.count == 2 {
-                    appendHit(presRects[0], action: .setPresentationMode(.window))
-                    appendHit(presRects[1], action: .setPresentationMode(.osPlane))
-                }
-
-                let chipY = presY + 58
-                let tuckChipRect = UIPrimitives.drawQuietChip(
-                    ctx: ctx,
-                    label: state.ambientAutoTuck ? "Auto-tuck orb · On" : "Auto-tuck orb · Off",
-                    x: leftX,
-                    y: chipY,
-                    maxW: min(contentW, 168),
-                    selected: state.ambientAutoTuck,
-                    clipPx: slotClip
-                )
-                appendHit(tuckChipRect, action: .toggleAmbientAutoTuck)
-
-                let gestureChipX = Float(tuckChipRect.maxX) + 8
-                let gestureChipMaxW = max(60, (leftX + contentW) - gestureChipX)
-                let gestureChipRect = UIPrimitives.drawQuietChip(
-                    ctx: ctx,
-                    label: state.fiveFingerSpaceGesture ? "5-finger Exposé · On" : "5-finger Exposé · Off",
-                    x: gestureChipX,
-                    y: chipY,
-                    maxW: min(gestureChipMaxW, 180),
-                    selected: state.fiveFingerSpaceGesture,
-                    clipPx: slotClip
-                )
-                appendHit(gestureChipRect, action: .toggleFiveFingerSpaceGesture)
-
-                let presenceCaption: String
-                if state.presentationMode == .osPlane {
-                    let backend = state.isSkyLightSpaceActive ? "SkyLight" : "Overlay"
-                    presenceCaption = state.fiveFingerSpaceGesture
-                        ? "\(backend) · 5-finger swaps Space (pauses Show Desktop while active)"
-                        : "\(backend) · ⌥Space swaps Space from any app"
-                } else {
-                    presenceCaption = state.fiveFingerSpaceGesture
-                        ? "⌥Space or 5-finger pinch swaps OS Space (pauses Show Desktop)"
-                        : "⌥Space summons OS Space from any app"
-                }
-                ctx.drawLine(
-                    atlas.truncateSingleLine(text: presenceCaption, role: .regular, sizePt: 11.0, maxWidthPt: CGFloat(contentW)),
-                    x: leftX,
-                    y: chipY + 30.0,
-                    role: .regular,
-                    sizePt: 11.0,
-                    color: pal.textMuted,
-                    opacity: alpha * 0.85,
-                    clipPx: slotClip
-                )
-            }
-            cursorY += 254
-        }
-
-        drawHairline(at: cursorY)
-        cursorY += 20
-
-        // MARK: 3. Voice (Hold Right ⌥, Wake Phrase, Auto-send, Voice Reply & Persona)
-        do {
-            let blockH: Float = 228
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
-                let y = drawY(cursorY)
-                UIPrimitives.drawFieldLabel(
-                    ctx: ctx,
-                    text: "Voice",
-                    x: leftX,
-                    y: y,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-
-                // Segmented control 1: Hold Right ⌥ to talk
-                let holdRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: ["Hold Right ⌥", "Off"],
-                    selectedIndex: state.voiceHoldToTalkEnabled ? 0 : 1,
-                    amberIndex: nil,
-                    x: leftX,
-                    y: y + 20,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                if holdRects.count == 2 {
-                    appendHit(holdRects[0], action: .setVoiceHoldToTalk(true))
-                    appendHit(holdRects[1], action: .setVoiceHoldToTalk(false))
-                }
-
-                // Segmented control 2: Wake phrase
-                let wakeSelectedIdx: Int = {
-                    guard state.wakeWordEnabled else { return 0 }
-                    let norm = state.wakePhrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if norm == "ari" || norm == "hey ari" { return 3 }
-                    if norm == "superspace" || norm == "super space" { return 2 }
-                    return 1
-                }()
-                let wakeRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: ["Off", "Hey Space", "Superspace", "Ari"],
-                    selectedIndex: wakeSelectedIdx,
-                    amberIndex: nil,
-                    x: leftX,
-                    y: y + 58,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                if wakeRects.count == 4 {
-                    appendHit(wakeRects[0], action: .setVoiceWakePhrase(nil))
-                    appendHit(wakeRects[1], action: .setVoiceWakePhrase("Hey Space"))
-                    appendHit(wakeRects[2], action: .setVoiceWakePhrase("Superspace"))
-                    appendHit(wakeRects[3], action: .setVoiceWakePhrase("Ari"))
-                }
-
-                // Segmented control 3: After speaking
-                let sendRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: ["Auto-send", "Draft"],
-                    selectedIndex: state.voiceAutoSend ? 0 : 1,
-                    amberIndex: nil,
-                    x: leftX,
-                    y: y + 96,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                if sendRects.count == 2 {
-                    appendHit(sendRects[0], action: .setVoiceAutoSend(true))
-                    appendHit(sendRects[1], action: .setVoiceAutoSend(false))
-                }
-
-                // Segmented control 4: Voice back (Mirror modality)
-                let replyIdx: Int = {
-                    switch state.voiceReplyMode {
-                    case .voiceTurns: return 0
-                    case .always: return 1
-                    case .off: return 2
-                    }
-                }()
-                let replyRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: ["Speak on voice", "Always speak", "Silent"],
-                    selectedIndex: replyIdx,
-                    amberIndex: nil,
-                    x: leftX,
-                    y: y + 134,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                if replyRects.count == 3 {
-                    appendHit(replyRects[0], action: .setVoiceReplyMode(.voiceTurns))
-                    appendHit(replyRects[1], action: .setVoiceReplyMode(.always))
-                    appendHit(replyRects[2], action: .setVoiceReplyMode(.off))
-                }
-
-                // Voice persona chips (Ari · Jarvis · Alba · Marius)
-                let personaY = y + 172
-                var px = leftX
-                let personas: [VoiceReplyPersona] = [.ari, .jarvis, .alba, .marius]
-                for p in personas {
-                    let chipRect = UIPrimitives.drawQuietChip(
-                        ctx: ctx,
-                        label: p.displayName,
-                        x: px,
-                        y: personaY,
-                        maxW: 96,
-                        selected: state.voiceReplyPersona == p,
-                        clipPx: slotClip
-                    )
-                    appendHit(chipRect, action: .setVoiceReplyPersona(p))
-                    px = Float(chipRect.maxX) + 8
-                }
-
-                ctx.drawLine(
-                    atlas.truncateSingleLine(
-                        text: "On-device ANE input · Studio MLX voice-back · Zero cloud audio",
-                        role: .regular,
-                        sizePt: 11.2,
-                        maxWidthPt: CGFloat(contentW)
-                    ),
-                    x: leftX,
-                    y: personaY + 32,
-                    role: .regular,
-                    sizePt: 11.2,
-                    color: pal.textMuted,
-                    opacity: alpha * 0.86,
-                    clipPx: slotClip
-                )
-            }
-            cursorY += 238
-        }
-
-        drawHairline(at: cursorY)
-        cursorY += 20
-
-        // MARK: 4. Backdrop (Style + Environment + Agent-Editable Artifact Controls)
-        do {
-            // Keep `Contours` shader intact in code for artifact compatibility, but surface only `Void | Aurora` in UI.
-            let styles: [BackdropStyle] = [.void, .aurora]
-            let environments = BackdropEnvironment.allCases
-            let blockH: Float = 154
-
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
-                let y = drawY(cursorY)
-                UIPrimitives.drawFieldLabel(
-                    ctx: ctx,
-                    text: "Backdrop",
-                    x: leftX,
-                    y: y,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-
-                // Style segmented control: Void / Aurora
-                let selectedStyleIdx = styles.firstIndex(of: backdrop.style) ?? 0
-                let styleRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: styles.map(\.label),
-                    selectedIndex: selectedStyleIdx,
-                    amberIndex: nil,
-                    x: leftX,
-                    y: y + 20,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                for (idx, rect) in styleRects.enumerated() where idx < styles.count {
-                    appendHit(rect, action: .setBackdropStyle(styles[idx]))
-                }
-
-                // Environment segmented control: Obsidian / Twilight / Midnight / Dawn
-                let selectedEnvIdx = environments.firstIndex(of: backdrop.environment) ?? 1
-                let envRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: environments.map(\.label),
-                    selectedIndex: selectedEnvIdx,
-                    amberIndex: nil,
-                    x: leftX,
-                    y: y + 58,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                for (idx, rect) in envRects.enumerated() where idx < environments.count {
-                    appendHit(rect, action: .setBackdropEnvironment(environments[idx]))
-                }
-
-                // Editable Backdrop artifact status line
-                let isArtifactDriven = (backdrop.sourceArtifactId != nil)
-                let statusLineY = y + 98
-                let statusText = isArtifactDriven
-                    ? "Editable via Backdrop artifact"
-                    : "Living shader backdrop · editable by agents"
-                let dotColor = isArtifactDriven ? pal.goodGreen : pal.textMuted
-                ctx.addSolidRect(
-                    x: leftX,
-                    y: statusLineY + 5,
-                    w: 6,
-                    h: 6,
-                    radius: 3,
-                    fill: dotColor,
-                    opacity: alpha * (isArtifactDriven ? 0.94 : 0.55),
-                    clipPx: slotClip
-                )
-                ctx.drawLine(
-                    atlas.truncateSingleLine(
-                        text: statusText,
-                        role: .regular,
-                        sizePt: 11.8,
-                        maxWidthPt: CGFloat(max(60, contentW - 14))
-                    ),
-                    x: leftX + 13,
-                    y: statusLineY,
-                    role: .regular,
-                    sizePt: 11.8,
-                    color: pal.textSecondary,
-                    opacity: alpha * 0.90,
-                    clipPx: slotClip
-                )
-
-                // Borderless quiet action buttons: Customize with Agent + Reset (when customized)
-                let actionRowY = y + 122
-                let customizeLabel = "Customize with Agent"
-                let customizeW = min(
-                    contentW,
-                    max(146, Float(atlas.measureWidth(text: customizeLabel, role: .medium, sizePt: 12)) + 24)
-                )
-                let customizeRect = UIPrimitives.drawQuietButton(
-                    ctx: ctx,
-                    label: customizeLabel,
-                    x: leftX,
-                    y: actionRowY,
-                    w: customizeW,
-                    h: 28,
-                    tone: .neutral,
-                    clipPx: slotClip
-                )
-                appendHit(customizeRect, action: .customizeBackdropWithAgent)
-
-                if backdrop.isCustomized {
-                    let resetLabel = "Reset"
-                    let resetW = max(58, Float(atlas.measureWidth(text: resetLabel, role: .medium, sizePt: 12)) + 20)
-                    let resetX = leftX + customizeW + 8
-                    if resetX + resetW <= leftX + contentW + 1 {
-                        let resetRect = UIPrimitives.drawQuietButton(
-                            ctx: ctx,
-                            label: resetLabel,
-                            x: resetX,
-                            y: actionRowY,
-                            w: resetW,
-                            h: 28,
-                            tone: .subtle,
-                            clipPx: slotClip
-                        )
-                        appendHit(resetRect, action: .resetBackdropDefaults)
-                    }
-                }
-            }
-            cursorY += 168
-        }
-
-        drawHairline(at: cursorY)
-        cursorY += 20
-
-        // MARK: 4. Approval mode (Canonical PRIMARY_PERMISSION_MODES: Super / Auto / Ask / Plan)
-        do {
-            let selectedModeIdx = Self.permissionModeIndex(for: state.activePermissionMode)
-            let blockH: Float = 74
-
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
-                let y = drawY(cursorY)
-                UIPrimitives.drawFieldLabel(
-                    ctx: ctx,
-                    text: "Approval mode",
-                    x: leftX,
-                    y: y,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-                let modeRects = UIPrimitives.drawSegmentedControl(
-                    ctx: ctx,
-                    labels: Self.primaryPermissionModes.map(\.label),
-                    selectedIndex: selectedModeIdx,
-                    amberIndex: 0, // Semantic warm amber strictly for Super mode
-                    x: leftX,
-                    y: y + 20,
-                    w: contentW,
-                    h: 30,
-                    clipPx: slotClip
-                )
-                for (idx, rect) in modeRects.enumerated() where idx < Self.primaryPermissionModes.count {
-                    appendHit(rect, action: .setPermissionMode(Self.primaryPermissionModes[idx].id))
-                }
-
-                let modeCaption = Self.permissionModeCaption(for: Self.primaryPermissionModes[selectedModeIdx].id)
-                ctx.drawLine(
-                    atlas.truncateSingleLine(
-                        text: modeCaption,
-                        role: .regular,
-                        sizePt: 11.2,
-                        maxWidthPt: CGFloat(contentW)
-                    ),
-                    x: leftX,
-                    y: y + 57,
-                    role: .regular,
-                    sizePt: 11.2,
-                    color: pal.textMuted,
-                    opacity: alpha * 0.86,
-                    clipPx: slotClip
-                )
-            }
-            cursorY += 86
-        }
-
-        drawHairline(at: cursorY)
-        cursorY += 20
-
-        // MARK: 5. Host
-        do {
-            let blockH: Float = 76
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
-                let y = drawY(cursorY)
-                UIPrimitives.drawFieldLabel(
-                    ctx: ctx,
-                    text: "Host",
-                    x: leftX,
-                    y: y,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-
-                // Status dot + full hostURL.absoluteString across full column width
-                let urlY = y + 20
-                ctx.addSolidRect(
-                    x: leftX,
-                    y: urlY + 5,
-                    w: 6,
-                    h: 6,
-                    radius: 3,
-                    fill: state.connected ? pal.goodGreen : pal.warnAmber,
                     opacity: alpha * 0.96,
                     clipPx: slotClip
                 )
-                ctx.drawLine(
-                    atlas.truncateSingleLine(
-                        text: state.hostURL.absoluteString,
-                        role: .medium,
-                        sizePt: 12.2,
-                        maxWidthPt: CGFloat(max(80, contentW - 14))
-                    ),
-                    x: leftX + 13,
-                    y: urlY,
-                    role: .medium,
-                    sizePt: 12.2,
-                    color: pal.textPrimary,
-                    opacity: alpha * 0.95,
-                    clipPx: slotClip
-                )
-
-                // Connection label + quiet "Pair / Switch Host" button
-                let subRowY = y + 44
-                let pairLabel = "Pair / Switch Host"
-                let pairW = min(
-                    contentW * 0.56,
-                    max(126, Float(atlas.measureWidth(text: pairLabel, role: .medium, sizePt: 12)) + 22)
-                )
-                let pairH: Float = 28
-                let pairX = leftX + contentW - pairW
-                let statusMaxW = CGFloat(max(60, pairX - (leftX + 13) - 12))
-
-                let connLabel: String
-                if state.connected {
-                    connLabel = state.paired ? "Connected · Paired" : "Connected"
-                } else {
-                    let note = state.statusLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                    connLabel = note.isEmpty ? "Offline" : note
+                if state.settingsSearchFocused && state.caretBlinkVisible {
+                    let qW = Float(atlas.measureWidth(text: fitted, role: .regular, sizePt: 12.2))
+                    ctx.addSolidRect(
+                        x: min(originX + usableW - rightReserve - 1, textX + qW + 1),
+                        y: searchY + 7,
+                        w: 1.5,
+                        h: searchH - 14,
+                        radius: 0.75,
+                        fill: pal.textPrimary,
+                        opacity: alpha * 0.90,
+                        clipPx: slotClip
+                    )
                 }
-
-                ctx.drawLine(
-                    atlas.truncateSingleLine(
-                        text: connLabel,
-                        role: .regular,
-                        sizePt: 11.5,
-                        maxWidthPt: statusMaxW
-                    ),
-                    x: leftX + 13,
-                    y: subRowY + 7,
-                    role: .regular,
-                    sizePt: 11.5,
-                    color: pal.textMuted,
-                    opacity: alpha * 0.88,
-                    clipPx: slotClip
-                )
-
-                let pairRect = UIPrimitives.drawQuietButton(
-                    ctx: ctx,
-                    label: pairLabel,
-                    x: pairX,
-                    y: subRowY,
-                    w: pairW,
-                    h: pairH,
-                    tone: .neutral,
-                    clipPx: slotClip
-                )
-                appendHit(pairRect, action: .openPairing)
             }
-            cursorY += 88
+
+            if state.settingsSearchFocused && searchQuery.isEmpty && state.caretBlinkVisible {
+                ctx.addSolidRect(
+                    x: textX,
+                    y: searchY + 7,
+                    w: 1.5,
+                    h: searchH - 14,
+                    radius: 0.75,
+                    fill: pal.textPrimary,
+                    opacity: alpha * 0.90,
+                    clipPx: slotClip
+                )
+            }
+
+            // Focus hit region covers search well (except clear button, registered after so it wins in reverse painter order)
+            appendHit(searchRect, action: .focusSettingsSearch, clipTo: slotRect)
+
+            if hasClear {
+                let clearX = originX + usableW - clearSize - 7
+                let clearY = searchY + (searchH - clearSize) * 0.5
+                let clearRect = CGRect(x: CGFloat(clearX), y: CGFloat(clearY), width: CGFloat(clearSize), height: CGFloat(clearSize))
+                let clearFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, isHovered(clearRect) ? 0.16 : 0.09),
+                    SIMD4<Float>(0.07, 0.07, 0.08, isHovered(clearRect) ? 0.14 : 0.08),
+                    pal.light
+                )
+                ctx.addSolidRect(
+                    x: clearX, y: clearY, w: clearSize, h: clearSize,
+                    radius: clearSize * 0.5, fill: clearFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: slotClip
+                )
+                let xGlyphW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 12))
+                ctx.drawLine(
+                    "×",
+                    x: clearX + (clearSize - xGlyphW) * 0.5,
+                    y: clearY + (clearSize - 14.4) * 0.5,
+                    role: .medium,
+                    sizePt: 12,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.92,
+                    clipPx: slotClip
+                )
+                appendHit(clearRect, action: .clearSettingsSearch, clipTo: slotRect)
+            }
         }
 
-        drawHairline(at: cursorY)
-        cursorY += 20
+        // MARK: 3. Body Area (Left Category Rail on Wide | Scrollable Content Column)
+        let bodyTopY = searchY + searchH + 14
+        let bodyH = max(40, (ay + ah) - bodyTopY)
+        let bodyClipRect = CGRect(x: CGFloat(ax), y: CGFloat(bodyTopY), width: CGFloat(aw), height: CGFloat(bodyH))
+        let bodyClipPx = SIMD4<Float>(ax * scale, bodyTopY * scale, aw * scale, bodyH * scale)
 
-        // MARK: 6. Workspace (Responsive borderless quiet chips)
-        do {
-            let isFullscreen = state.expansionSpring.target > 0.5
-            let isStressActive = (state.activeSessionId == StressTestFixtures.sessionId)
-            let chips: [(label: String, selected: Bool, action: SettingsSurfaceAction)] = [
-                ("Surface", state.companionSlots.contains(.surface), .toggleSlot(.surface)),
-                ("Web Preview", state.companionSlots.contains(.web), .toggleSlot(.web)),
-                ("Fullscreen", isFullscreen, .toggleFullscreen),
-                ("Voice", state.voiceRecording, .toggleVoice),
-                ("120Hz HUD", state.showHud, .toggleHud),
-                ("Stress Test (200t)", isStressActive, .loadStressTest)
-            ]
+        let matchCounts = isSearching ? searchMatchCounts(query: trimmedQuery) : [:]
+        var railBottomY: Float = bodyTopY
 
-            let chipGapX: Float = 8
-            let chipGapY: Float = 8
+        if isWide {
+            var ry = bodyTopY
+            let itemH: Float = 29
+            for cat in SettingsCategory.allCases {
+                let candidate = CGRect(x: CGFloat(originX), y: CGFloat(ry), width: CGFloat(railW), height: CGFloat(itemH))
+                let badge: String? = {
+                    guard isSearching else { return nil }
+                    let n = matchCounts[cat] ?? 0
+                    return n > 0 ? "\(n)" : nil
+                }()
+                let itemRect = UIPrimitives.drawCategoryRailItem(
+                    ctx: ctx,
+                    label: cat.label,
+                    x: originX,
+                    y: ry,
+                    w: railW,
+                    h: itemH,
+                    selected: !isSearching && (state.selectedSettingsCategory == cat),
+                    badgeText: badge,
+                    amberBadge: false,
+                    hovered: isHovered(candidate),
+                    opacity: alpha * (isSearching && badge == nil ? 0.55 : 1.0),
+                    clipPx: bodyClipPx
+                )
+                appendHit(itemRect, action: .selectSettingsCategory(cat), clipTo: bodyClipRect)
+                ry += itemH + 3
+            }
+            railBottomY = ry
+        }
+
+        // Scroll viewport for the right content column (and narrow category chips + rows)
+        var scrollVP = FlexLayout.ScrollViewport(
+            contentHeight: 0,
+            viewportHeight: bodyH,
+            scrollOffset: max(0, scrollY)
+        )
+
+        func drawY(_ cy: Float) -> Float {
+            bodyTopY + cy - scrollVP.scrollOffset
+        }
+
+        var cursorY: Float = 0
+
+        // Narrow layout (`aw < 520`): compact horizontal category chips above single-column rows
+        if !isWide {
+            let chipGapX: Float = 6
+            let chipGapY: Float = 6
             let chipH: Float = 24
             let chipPadX: Float = 10
 
-            // Pre-layout chips into wrapped rows so both visibility checks and total height are exact.
-            struct PlacedChip {
+            struct PlacedCatChip {
+                let category: SettingsCategory
                 let label: String
                 let selected: Bool
-                let action: SettingsSurfaceAction
                 let relX: Float
                 let relY: Float
-                let maxW: Float
+                let w: Float
             }
 
-            var placed: [PlacedChip] = []
-            placed.reserveCapacity(chips.count)
-            var rx: Float = 0
-            var ry: Float = 22
-            for item in chips {
-                let role: FontRole = item.selected ? .semibold : .medium
-                let labelW = Float(atlas.measureWidth(text: item.label, role: role, sizePt: 11.5))
-                let estW = min(contentW, max(24, labelW + chipPadX * 2))
-                if rx > 0 && rx + estW > contentW {
-                    rx = 0
-                    ry += chipH + chipGapY
+            var placed: [PlacedCatChip] = []
+            placed.reserveCapacity(SettingsCategory.allCases.count)
+            var cx: Float = 0
+            var cy: Float = 0
+            for cat in SettingsCategory.allCases {
+                let selected = !isSearching && (state.selectedSettingsCategory == cat)
+                let countSuffix: String = {
+                    guard isSearching, let n = matchCounts[cat], n > 0 else { return "" }
+                    return " (\(n))"
+                }()
+                let lbl = cat.label + countSuffix
+                let role: FontRole = selected ? .semibold : .medium
+                let textW = Float(atlas.measureWidth(text: lbl, role: role, sizePt: 11.5))
+                let chipW = min(contentW, max(40, textW + chipPadX * 2))
+                if cx > 0 && cx + chipW > contentW {
+                    cx = 0
+                    cy += chipH + chipGapY
                 }
-                placed.append(PlacedChip(
-                    label: item.label,
-                    selected: item.selected,
-                    action: item.action,
-                    relX: rx,
-                    relY: ry,
-                    maxW: max(24, contentW - rx)
+                placed.append(PlacedCatChip(
+                    category: cat,
+                    label: lbl,
+                    selected: selected,
+                    relX: cx,
+                    relY: cy,
+                    w: chipW
                 ))
-                rx += estW + chipGapX
+                cx += chipW + chipGapX
             }
-            let blockH = ry + chipH
-
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
-                let y = drawY(cursorY)
-                UIPrimitives.drawFieldLabel(
-                    ctx: ctx,
-                    text: "Workspace",
-                    x: leftX,
-                    y: y,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
+            let chipsBlockH = cy + chipH
+            if scrollVP.isVisible(y: cursorY, height: chipsBlockH) {
+                let baseY = drawY(cursorY)
                 for chip in placed {
+                    let chipX = contentX + chip.relX
+                    let chipY = baseY + chip.relY
+                    let candidate = CGRect(x: CGFloat(chipX), y: CGFloat(chipY), width: CGFloat(chip.w), height: CGFloat(chipH))
                     let chipRect = UIPrimitives.drawQuietChip(
                         ctx: ctx,
                         label: chip.label,
-                        x: leftX + chip.relX,
-                        y: y + chip.relY,
-                        maxW: chip.maxW,
+                        x: chipX,
+                        y: chipY,
+                        maxW: chip.w,
                         selected: chip.selected,
                         amberAccent: false,
-                        clipPx: slotClip
+                        clipPx: bodyClipPx
                     )
-                    appendHit(chipRect, action: chip.action)
+                    if !chip.selected && isHovered(candidate) {
+                        let hoverOverlay = mixColor(
+                            SIMD4<Float>(1, 1, 1, 0.055),
+                            SIMD4<Float>(0.07, 0.07, 0.08, 0.048),
+                            pal.light
+                        )
+                        ctx.addSolidRect(
+                            x: Float(chipRect.minX),
+                            y: Float(chipRect.minY),
+                            w: Float(chipRect.width),
+                            h: Float(chipRect.height),
+                            radius: 12,
+                            fill: hoverOverlay,
+                            border: .zero,
+                            borderWidth: 0,
+                            opacity: alpha,
+                            clipPx: bodyClipPx
+                        )
+                    }
+                    appendHit(chipRect, action: .selectSettingsCategory(chip.category), clipTo: bodyClipRect)
                 }
             }
-            cursorY += blockH + 16
+            cursorY += chipsBlockH + 14
         }
 
-        drawHairline(at: cursorY)
-        cursorY += 20
+        // MARK: 4. Filtered Rows Grouped into Flat Tonal Cards
+        let rows = filteredRows(category: state.selectedSettingsCategory, query: trimmedQuery)
 
-        // MARK: 7. Chromium OSR
-        do {
-            let blockH: Float = 52
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
+        if rows.isEmpty {
+            let emptyH: Float = 84
+            if scrollVP.isVisible(y: cursorY, height: emptyH) {
                 let y = drawY(cursorY)
-                UIPrimitives.drawFieldLabel(
+                UIPrimitives.drawSettingsGroup(
                     ctx: ctx,
-                    text: "Chromium OSR",
-                    x: leftX,
+                    x: contentX,
                     y: y,
+                    w: contentW,
+                    h: emptyH,
+                    radius: 12,
                     opacity: alpha,
-                    clipPx: slotClip
+                    clipPx: bodyClipPx
                 )
-
-                let trimmedNote = osrStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
-                let statusDesc: String
-                if osrRunning {
-                    if trimmedNote.isEmpty {
-                        statusDesc = "Active · IOSurface bridge ready"
-                    } else if trimmedNote.lowercased().hasPrefix("active") {
-                        statusDesc = trimmedNote
-                    } else {
-                        statusDesc = "Active · \(trimmedNote)"
-                    }
+                let msg = "No settings match “\(trimmedQuery)”"
+                let fitted = atlas.truncateSingleLine(text: msg, role: .medium, sizePt: 12.5, maxWidthPt: CGFloat(max(60, contentW - 28)))
+                let msgW = Float(atlas.measureWidth(text: fitted, role: .medium, sizePt: 12.5))
+                ctx.drawLine(
+                    fitted,
+                    x: contentX + (contentW - msgW) * 0.5,
+                    y: y + 18,
+                    role: .medium,
+                    sizePt: 12.5,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.88,
+                    clipPx: bodyClipPx
+                )
+                let clearBtnW: Float = 96
+                let clearBtnX = contentX + (contentW - clearBtnW) * 0.5
+                let clearBtnY = y + 44
+                let clearCandidate = CGRect(x: CGFloat(clearBtnX), y: CGFloat(clearBtnY), width: CGFloat(clearBtnW), height: 26)
+                let clearRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Clear search",
+                    x: clearBtnX,
+                    y: clearBtnY,
+                    w: clearBtnW,
+                    h: 26,
+                    tone: .neutral,
+                    hovered: isHovered(clearCandidate),
+                    opacity: alpha,
+                    clipPx: bodyClipPx
+                )
+                appendHit(clearRect, action: .clearSettingsSearch, clipTo: bodyClipRect)
+            }
+            cursorY += emptyH + 16
+        } else {
+            // Partition rows into ordered contiguous groups
+            struct RowGroup {
+                let title: String
+                let rows: [SettingsRowDescriptor]
+            }
+            var groups: [RowGroup] = []
+            for row in rows {
+                let groupTitle = isSearching ? "\(row.category.label) · \(row.group)" : row.group
+                if let last = groups.last, last.title == groupTitle {
+                    var updated = last.rows
+                    updated.append(row)
+                    groups[groups.count - 1] = RowGroup(title: groupTitle, rows: updated)
                 } else {
-                    if trimmedNote.isEmpty {
-                        statusDesc = "Asleep · 0 MB on-demand"
-                    } else if trimmedNote.lowercased().hasPrefix("asleep") {
-                        statusDesc = trimmedNote
-                    } else {
-                        statusDesc = "Asleep · \(trimmedNote)"
+                    groups.append(RowGroup(title: groupTitle, rows: [row]))
+                }
+            }
+
+            for (groupIdx, group) in groups.enumerated() {
+                if groupIdx > 0 {
+                    cursorY += 16
+                }
+
+                // Group header label (sentence case, 11.5pt .medium)
+                let labelH: Float = 18
+                if scrollVP.isVisible(y: cursorY, height: labelH) {
+                    UIPrimitives.drawFieldLabel(
+                        ctx: ctx,
+                        text: group.title,
+                        x: contentX + 4,
+                        y: drawY(cursorY),
+                        opacity: alpha,
+                        clipPx: bodyClipPx
+                    )
+                }
+                cursorY += 20
+
+                // Pre-measure every row in this group for exact tonal card height
+                let rowSpecs: [(desc: SettingsRowDescriptor, trailingW: Float, trailingH: Float, rowH: Float)] = group.rows.map { desc in
+                    let dims = trailingDimensions(for: desc.id, contentW: contentW)
+                    let measured = UIPrimitives.measureSettingRow(
+                        hasSubtitle: true,
+                        w: contentW,
+                        trailingWidth: dims.w,
+                        trailingHeight: dims.h
+                    )
+                    return (desc, dims.w, dims.h, measured.height)
+                }
+                let cardH = rowSpecs.reduce(Float(0)) { $0 + $1.rowH }
+
+                if scrollVP.isVisible(y: cursorY, height: cardH) {
+                    let cardTopY = drawY(cursorY)
+                    UIPrimitives.drawSettingsGroup(
+                        ctx: ctx,
+                        x: contentX,
+                        y: cardTopY,
+                        w: contentW,
+                        h: cardH,
+                        radius: 12,
+                        opacity: alpha,
+                        clipPx: bodyClipPx
+                    )
+
+                    var rowOffsetY: Float = 0
+                    for (rowIdx, spec) in rowSpecs.enumerated() {
+                        let ry = cardTopY + rowOffsetY
+                        if rowIdx > 0 {
+                            UIPrimitives.drawSettingsRowDivider(
+                                ctx: ctx,
+                                x: contentX,
+                                y: ry,
+                                w: contentW,
+                                insetX: 14,
+                                opacity: alpha,
+                                clipPx: bodyClipPx
+                            )
+                        }
+
+                        let rowCandidate = CGRect(
+                            x: CGFloat(contentX),
+                            y: CGFloat(ry),
+                            width: CGFloat(contentW),
+                            height: CGFloat(spec.rowH)
+                        )
+                        let rowHovered = isHovered(rowCandidate)
+                        let dynamicSubtitle = resolvedSubtitle(
+                            for: spec.desc,
+                            state: state,
+                            backdrop: backdrop,
+                            osrRunning: osrRunning,
+                            osrStatusNote: osrStatusNote
+                        )
+
+                        let layout = UIPrimitives.drawSettingRow(
+                            ctx: ctx,
+                            title: spec.desc.title,
+                            subtitle: dynamicSubtitle,
+                            x: contentX,
+                            y: ry,
+                            w: contentW,
+                            trailingWidth: spec.trailingW,
+                            trailingHeight: spec.trailingH,
+                            hovered: rowHovered,
+                            opacity: alpha,
+                            clipPx: bodyClipPx
+                        )
+
+                        renderRowControl(
+                            id: spec.desc.id,
+                            ctx: ctx,
+                            state: state,
+                            backdrop: backdrop,
+                            osrRunning: osrRunning,
+                            controlRect: layout.controlRect,
+                            rowRect: layout.rowRect,
+                            alpha: alpha,
+                            clipPx: bodyClipPx,
+                            clipBounds: bodyClipRect,
+                            isHovered: isHovered,
+                            appendHit: appendHit
+                        )
+
+                        rowOffsetY += spec.rowH
                     }
                 }
 
-                let btnLabel = osrRunning ? "Sleep OSR" : "Open Preview"
-                let btnW = min(
-                    contentW * 0.48,
-                    max(96, Float(atlas.measureWidth(text: btnLabel, role: .medium, sizePt: 12)) + 24)
-                )
-                let btnH: Float = 28
-                let btnX = leftX + contentW - btnW
-                let btnY = y + 20
-                let textMaxW = CGFloat(max(60, btnX - (leftX + 13) - 12))
-
-                ctx.addSolidRect(
-                    x: leftX,
-                    y: btnY + 11,
-                    w: 6,
-                    h: 6,
-                    radius: 3,
-                    fill: osrRunning ? pal.goodGreen : pal.textMuted,
-                    opacity: alpha * (osrRunning ? 0.95 : 0.50),
-                    clipPx: slotClip
-                )
-                ctx.drawLine(
-                    atlas.truncateSingleLine(
-                        text: statusDesc,
-                        role: .regular,
-                        sizePt: 12.0,
-                        maxWidthPt: textMaxW
-                    ),
-                    x: leftX + 13,
-                    y: btnY + 7,
-                    role: .regular,
-                    sizePt: 12.0,
-                    color: pal.textPrimary,
-                    opacity: alpha * 0.88,
-                    clipPx: slotClip
-                )
-
-                let osrRect = UIPrimitives.drawQuietButton(
-                    ctx: ctx,
-                    label: btnLabel,
-                    x: btnX,
-                    y: btnY,
-                    w: btnW,
-                    h: btnH,
-                    tone: osrRunning ? .danger : .neutral,
-                    clipPx: slotClip
-                )
-                appendHit(osrRect, action: osrRunning ? .shutdownOSR : .toggleSlot(.web))
+                cursorY += cardH
             }
-            cursorY += 66
-        }
-
-        // Quiet privacy posture caption (zero shortcut legends)
-        do {
-            if scrollVP.isVisible(y: cursorY, height: 18) {
-                ctx.drawLine(
-                    atlas.truncateSingleLine(
-                        text: "Local-first · Tailscale only · Zero telemetry",
-                        role: .regular,
-                        sizePt: 11.0,
-                        maxWidthPt: CGFloat(contentW)
-                    ),
-                    x: leftX,
-                    y: drawY(cursorY),
-                    role: .regular,
-                    sizePt: 11.0,
-                    color: pal.textMuted,
-                    opacity: alpha * 0.68,
-                    clipPx: slotClip
-                )
-            }
-            cursorY += 24
         }
 
         // Tighten ContentBlurLayer to hug the exact drawn Settings content height
         if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-            let blurTop = ay + max(0, topOffset - 4 - scrollVP.scrollOffset)
-            let blurBottom = min(ay + ah - 12, ay + cursorY + 6 - scrollVP.scrollOffset)
-            let visibleContentH = max(60, blurBottom - blurTop)
+            let contentBottom = bodyTopY + cursorY + 12 - scrollVP.scrollOffset
+            let maxVisibleBottom = max(railBottomY + 8, contentBottom)
+            let blurTop = ay + topOffset - 4
+            let blurBottom = min(ay + ah - 10, maxVisibleBottom)
+            let visibleContentH = max(84, blurBottom - blurTop)
             ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.y = blurTop * scale
             ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = visibleContentH * scale
         }
 
-        scrollVP.contentHeight = cursorY + 28
+        scrollVP.contentHeight = cursorY + 24
         if scrollVP.maxOffset > 2 {
             let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.settingsScrollActivityTime) * alpha
             UIPrimitives.drawOverlayScrollbar(
                 ctx: ctx,
-                viewportX: ax,
-                viewportY: ay + topOffset,
-                viewportW: aw,
-                viewportH: max(60, ah - topOffset),
+                viewportX: contentX,
+                viewportY: bodyTopY,
+                viewportW: contentW,
+                viewportH: max(60, bodyH),
                 maxScroll: scrollVP.maxOffset,
                 scrollFraction: scrollVP.scrollOffset / max(1, scrollVP.maxOffset),
                 activityAlpha: sbAlpha,
-                clipPx: slotClip
+                clipPx: bodyClipPx
             )
         }
+
         return (hitRegions: hits, maxScrollY: Double(scrollVP.maxOffset))
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Trailing Control Sizing & Rendering
+
+    private static func trailingDimensions(for id: SettingsRowID, contentW: Float) -> (w: Float, h: Float) {
+        let innerW = max(140, contentW - 28)
+        let isNarrowCard = (contentW < 340)
+        switch id {
+        case .ambientAutoTuck, .fiveFingerExpose, .voiceHoldToTalk, .voiceAutoSend, .advancedHud:
+            return (36, 20)
+        case .presentationMode, .theme, .backdropAtmosphere:
+            return (min(176, innerW), 28)
+        case .activeSessionMode:
+            return (min(232, innerW), 28)
+        case .companionExpressivity, .companionIdleStyle:
+            return (min(228, innerW), 28)
+        case .voiceSpokenReplies:
+            return (min(244, innerW), 28)
+        case .voiceWakePhrase:
+            return (min(264, innerW), 28)
+        case .backdropPalette:
+            let w = min(312, innerW)
+            let twoRows = isNarrowCard || (w < 284)
+            return (w, twoRows ? 56 : 26)
+        case .backdropCustomActions:
+            let w = min(264, innerW)
+            let twoRows = (w < 248)
+            return (w, twoRows ? 60 : 28)
+        case .companionEyeColor:
+            return (min(206, innerW), 26)
+        case .companionVesselFinish:
+            let w = min(312, innerW)
+            let twoRows = isNarrowCard || (w < 284)
+            return (w, twoRows ? 56 : 26)
+        case .voicePersona:
+            let w = min(304, innerW)
+            let twoRows = isNarrowCard || (w < 284)
+            return (w, twoRows ? 60 : 28)
+        case .hostConnection:
+            return (min(144, innerW), 28)
+        case .hostPrivacy:
+            return (64, 22)
+        case .advancedOSR:
+            return (min(116, innerW), 28)
+        case .advancedStressTest:
+            return (min(104, innerW), 28)
+        }
+    }
+
+    private static func resolvedSubtitle(
+        for desc: SettingsRowDescriptor,
+        state: WorkspaceState,
+        backdrop: BackdropConfig,
+        osrRunning: Bool,
+        osrStatusNote: String
+    ) -> String {
+        switch desc.id {
+        case .presentationMode:
+            if state.presentationMode == .osPlane {
+                let backend = state.isSkyLightSpaceActive ? "SkyLight" : "Overlay"
+                return "\(backend) OS Space · ⌥Space summons from any app"
+            }
+            return desc.subtitle
+        case .activeSessionMode:
+            return "Applies to the current session only"
+        case .backdropPalette:
+            return "Active palette: \(backdrop.environment.label)"
+        case .backdropCustomActions:
+            return backdrop.sourceArtifactId != nil
+                ? "Live-synced via your Backdrop Space artifact"
+                : desc.subtitle
+        case .companionEyeColor:
+            return "Selected: \(state.companionEyeColor.label) · Never alters amber alerts"
+        case .companionVesselFinish:
+            return "Selected: \(state.companionVesselFinish.label) · Optical sphere material"
+        case .voicePersona:
+            return "Local MLX voice · \(state.voiceReplyPersona.displayName)"
+        case .hostConnection:
+            let status: String
+            if state.connected {
+                status = state.paired ? "Connected · Paired" : "Connected"
+            } else {
+                let note = state.statusLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                status = note.isEmpty ? "Offline" : note
+            }
+            return "\(status) · \(state.hostURL.absoluteString)"
+        case .advancedOSR:
+            let note = osrStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
+            if osrRunning {
+                return note.isEmpty ? "Active · IOSurface bridge ready" : "Active · \(note)"
+            }
+            return note.isEmpty ? "Asleep · 0 MB on-demand" : "Asleep · \(note)"
+        default:
+            return desc.subtitle
+        }
+    }
+
+    private static func renderRowControl(
+        id: SettingsRowID,
+        ctx: RenderContext,
+        state: WorkspaceState,
+        backdrop: BackdropConfig,
+        osrRunning: Bool,
+        controlRect: CGRect,
+        rowRect: CGRect,
+        alpha: Float,
+        clipPx: SIMD4<Float>,
+        clipBounds: CGRect,
+        isHovered: (CGRect) -> Bool,
+        appendHit: (CGRect, SettingsSurfaceAction, CGRect) -> Void
+    ) {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let cx = Float(controlRect.minX)
+        let cy = Float(controlRect.minY)
+        let cw = Float(controlRect.width)
+        let ch = Float(controlRect.height)
+
+        switch id {
+        // MARK: General
+        case .presentationMode:
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: ["Window", "OS Space"],
+                selectedIndex: state.presentationMode == .osPlane ? 1 : 0,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            if rects.count == 2 {
+                appendHit(rects[0], .setPresentationMode(.window), clipBounds)
+                appendHit(rects[1], .setPresentationMode(.osPlane), clipBounds)
+            }
+
+        case .ambientAutoTuck:
+            let rect = UIPrimitives.drawToggleSwitch(
+                ctx: ctx,
+                isOn: state.ambientAutoTuck,
+                x: cx, y: cy, w: 36, h: 20,
+                hovered: isHovered(rowRect),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleAmbientAutoTuck, clipBounds)
+
+        case .fiveFingerExpose:
+            let rect = UIPrimitives.drawToggleSwitch(
+                ctx: ctx,
+                isOn: state.fiveFingerSpaceGesture,
+                x: cx, y: cy, w: 36, h: 20,
+                hovered: isHovered(rowRect),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleFiveFingerSpaceGesture, clipBounds)
+
+        case .activeSessionMode:
+            let selectedIdx = permissionModeIndex(for: state.activePermissionMode)
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: primaryPermissionModes.map(\.label),
+                selectedIndex: selectedIdx,
+                amberIndex: 0, // Semantic warm amber strictly for Super mode
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            for (idx, r) in rects.enumerated() where idx < primaryPermissionModes.count {
+                appendHit(r, .setPermissionMode(primaryPermissionModes[idx].id), clipBounds)
+            }
+
+        // MARK: Appearance
+        case .theme:
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: ["Dark", "Light"],
+                selectedIndex: state.lightModeTarget ? 1 : 0,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            if rects.count == 2 {
+                appendHit(rects[0], .setLightMode(false), clipBounds)
+                appendHit(rects[1], .setLightMode(true), clipBounds)
+            }
+
+        case .backdropAtmosphere:
+            let styles: [BackdropStyle] = [.void, .aurora]
+            let selectedIdx = styles.firstIndex(of: backdrop.style) ?? 0
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: styles.map(\.label),
+                selectedIndex: selectedIdx,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            for (idx, r) in rects.enumerated() where idx < styles.count {
+                appendHit(r, .setBackdropStyle(styles[idx]), clipBounds)
+            }
+
+        case .backdropPalette:
+            let envs = BackdropEnvironment.allCases
+            let twoRows = (ch >= 48)
+            let cols = twoRows ? 2 : envs.count
+            let gapX: Float = 5
+            let gapY: Float = 5
+            let pillW = max(44, (cw - gapX * Float(cols - 1)) / Float(cols))
+            let pillH: Float = twoRows ? 25 : ch
+
+            for (idx, env) in envs.enumerated() {
+                let col = idx % cols
+                let row = idx / cols
+                let px = cx + Float(col) * (pillW + gapX)
+                let py = cy + Float(row) * (pillH + gapY)
+                let pRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pillW), height: CGFloat(pillH))
+                let selected = (backdrop.environment == env)
+                let hovered = isHovered(pRect)
+
+                let envPal = env.palette(lightMode: pal.light)
+                let swatchRGB = mix3(envPal.primary, envPal.accent, 0.55)
+                let swatchColor = SIMD4<Float>(swatchRGB.x, swatchRGB.y, swatchRGB.z, 1.0)
+
+                drawVisualSwatchPill(
+                    ctx: ctx,
+                    label: env.label,
+                    swatchColor: swatchColor,
+                    secondaryDot: SIMD4<Float>(envPal.bg.x, envPal.bg.y, envPal.bg.z, 1.0),
+                    x: px, y: py, w: pillW, h: pillH,
+                    selected: selected,
+                    hovered: hovered,
+                    alpha: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(pRect, .setBackdropEnvironment(env), clipBounds)
+            }
+
+        case .backdropCustomActions:
+            let twoRows = (ch >= 52)
+            let resetLabel = "Reset defaults"
+            let custLabel = "Customize with Agent"
+            if twoRows {
+                let custCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: 26)
+                let custRect = drawHoverableQuietButton(
+                    ctx: ctx, label: custLabel,
+                    x: cx, y: cy, w: cw, h: 26,
+                    tone: .neutral, hovered: isHovered(custCandidate),
+                    opacity: alpha, clipPx: clipPx
+                )
+                appendHit(custRect, .customizeBackdropWithAgent, clipBounds)
+
+                let resetY = cy + 32
+                let resetCandidate = CGRect(x: CGFloat(cx), y: CGFloat(resetY), width: CGFloat(cw), height: 26)
+                let resetRect = drawHoverableQuietButton(
+                    ctx: ctx, label: resetLabel,
+                    x: cx, y: resetY, w: cw, h: 26,
+                    tone: backdrop.isCustomized ? .neutral : .subtle,
+                    hovered: isHovered(resetCandidate),
+                    opacity: alpha * (backdrop.isCustomized ? 1.0 : 0.72),
+                    clipPx: clipPx
+                )
+                appendHit(resetRect, .resetBackdropDefaults, clipBounds)
+            } else {
+                let resetW: Float = min(102, max(82, Float(atlas.measureWidth(text: resetLabel, role: .medium, sizePt: 11.5)) + 16))
+                let gap: Float = 6
+                let custW = max(96, cw - resetW - gap)
+                let custCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(custW), height: CGFloat(ch))
+                let custRect = drawHoverableQuietButton(
+                    ctx: ctx, label: custLabel,
+                    x: cx, y: cy, w: custW, h: ch,
+                    tone: .neutral, hovered: isHovered(custCandidate),
+                    opacity: alpha, clipPx: clipPx
+                )
+                appendHit(custRect, .customizeBackdropWithAgent, clipBounds)
+
+                let resetX = cx + custW + gap
+                let resetCandidate = CGRect(x: CGFloat(resetX), y: CGFloat(cy), width: CGFloat(resetW), height: CGFloat(ch))
+                let resetRect = drawHoverableQuietButton(
+                    ctx: ctx, label: resetLabel,
+                    x: resetX, y: cy, w: resetW, h: ch,
+                    tone: backdrop.isCustomized ? .neutral : .subtle,
+                    hovered: isHovered(resetCandidate),
+                    opacity: alpha * (backdrop.isCustomized ? 1.0 : 0.72),
+                    clipPx: clipPx
+                )
+                appendHit(resetRect, .resetBackdropDefaults, clipBounds)
+            }
+
+        // MARK: Companion
+        case .companionEyeColor:
+            let colors = LivingOrbEyeColor.allCases
+            let count = Float(colors.count)
+            let hitPad: Float = 3.0
+            let usable = max(120, cw - hitPad * 2)
+            let dotSize: Float = min(20.0, floor((usable - max(0, count - 1) * 5.0) / max(1, count)))
+            let dotGap: Float = min(9.0, max(4.0, floor((usable - count * dotSize) / max(1, count - 1))))
+            let totalW = count * dotSize + max(0, count - 1) * dotGap
+            let startX = cx + max(hitPad, (cw - totalW) * 0.5)
+            let dotY = cy + (ch - dotSize) * 0.5
+
+            for (idx, preset) in colors.enumerated() {
+                let dx = startX + Float(idx) * (dotSize + dotGap)
+                let hitRect = CGRect(
+                    x: CGFloat(dx - hitPad),
+                    y: CGFloat(dotY - hitPad),
+                    width: CGFloat(dotSize + hitPad * 2),
+                    height: CGFloat(dotSize + hitPad * 2)
+                )
+                let selected = (preset == state.companionEyeColor)
+                let hovered = isHovered(hitRect)
+
+                if selected || hovered {
+                    let ringSize = dotSize + 5.0
+                    ctx.addSolidRect(
+                        x: dx - 2.5, y: dotY - 2.5,
+                        w: ringSize, h: ringSize,
+                        radius: ringSize * 0.5,
+                        fill: pal.textPrimary,
+                        opacity: alpha * (selected ? 0.90 : 0.34),
+                        clipPx: clipPx
+                    )
+                    ctx.addSolidRect(
+                        x: dx - 1.0, y: dotY - 1.0,
+                        w: dotSize + 2.0, h: dotSize + 2.0,
+                        radius: (dotSize + 2.0) * 0.5,
+                        fill: mixColor(
+                            SIMD4<Float>(0.06, 0.07, 0.10, 0.96),
+                            SIMD4<Float>(0.95, 0.96, 0.97, 0.96),
+                            pal.light
+                        ),
+                        opacity: alpha,
+                        clipPx: clipPx
+                    )
+                }
+                ctx.addSolidRect(
+                    x: dx, y: dotY, w: dotSize, h: dotSize,
+                    radius: dotSize * 0.5,
+                    fill: preset.swatchColor,
+                    opacity: alpha * (selected ? 1.0 : (hovered ? 0.95 : 0.84)),
+                    clipPx: clipPx
+                )
+                // Studio cabochon top-left catchlight
+                let catchS = max(3.5, dotSize * 0.21)
+                ctx.addSolidRect(
+                    x: dx + dotSize * 0.23,
+                    y: dotY + dotSize * 0.20,
+                    w: catchS, h: catchS,
+                    radius: catchS * 0.5,
+                    fill: SIMD4<Float>(1, 1, 1, 0.72),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(hitRect, .setCompanionEyeColor(preset), clipBounds)
+            }
+
+        case .companionVesselFinish:
+            let finishes = LivingOrbVesselFinish.allCases
+            let twoRows = (ch >= 48)
+            let cols = twoRows ? 2 : finishes.count
+            let gapX: Float = 5
+            let gapY: Float = 5
+            let pillW = max(44, (cw - gapX * Float(cols - 1)) / Float(cols))
+            let pillH: Float = twoRows ? 25 : ch
+
+            for (idx, finish) in finishes.enumerated() {
+                let col = idx % cols
+                let row = idx / cols
+                let px = cx + Float(col) * (pillW + gapX)
+                let py = cy + Float(row) * (pillH + gapY)
+                let pRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pillW), height: CGFloat(pillH))
+                drawVisualSwatchPill(
+                    ctx: ctx,
+                    label: finish.label,
+                    swatchColor: finish.swatchColor,
+                    secondaryDot: nil,
+                    x: px, y: py, w: pillW, h: pillH,
+                    selected: state.companionVesselFinish == finish,
+                    hovered: isHovered(pRect),
+                    alpha: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(pRect, .setCompanionVesselFinish(finish), clipBounds)
+            }
+
+        case .companionExpressivity:
+            let levels = LivingOrbExpressivity.allCases
+            let selectedIdx = levels.firstIndex(of: state.companionExpressivity) ?? 1
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: levels.map(\.label),
+                selectedIndex: selectedIdx,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            for (idx, r) in rects.enumerated() where idx < levels.count {
+                appendHit(r, .setCompanionExpressivity(levels[idx]), clipBounds)
+            }
+
+        case .companionIdleStyle:
+            let styles = LivingOrbIdleStyle.allCases
+            let selectedIdx = styles.firstIndex(of: state.companionIdleStyle) ?? 0
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: styles.map(\.label),
+                selectedIndex: selectedIdx,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            for (idx, r) in rects.enumerated() where idx < styles.count {
+                appendHit(r, .setCompanionIdleStyle(styles[idx]), clipBounds)
+            }
+
+        // MARK: Voice
+        case .voiceHoldToTalk:
+            let rect = UIPrimitives.drawToggleSwitch(
+                ctx: ctx,
+                isOn: state.voiceHoldToTalkEnabled,
+                x: cx, y: cy, w: 36, h: 20,
+                hovered: isHovered(rowRect),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(rect.insetBy(dx: -4, dy: -4), .setVoiceHoldToTalk(!state.voiceHoldToTalkEnabled), clipBounds)
+
+        case .voiceWakePhrase:
+            let wakeSelectedIdx: Int = {
+                guard state.wakeWordEnabled else { return 0 }
+                let norm = state.wakePhrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if norm == "ari" || norm == "hey ari" { return 3 }
+                if norm == "superspace" || norm == "super space" { return 2 }
+                return 1
+            }()
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: ["Off", "Hey Space", "Superspace", "Ari"],
+                selectedIndex: wakeSelectedIdx,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            if rects.count == 4 {
+                appendHit(rects[0], .setVoiceWakePhrase(nil), clipBounds)
+                appendHit(rects[1], .setVoiceWakePhrase("Hey Space"), clipBounds)
+                appendHit(rects[2], .setVoiceWakePhrase("Superspace"), clipBounds)
+                appendHit(rects[3], .setVoiceWakePhrase("Ari"), clipBounds)
+            }
+
+        case .voiceAutoSend:
+            let rect = UIPrimitives.drawToggleSwitch(
+                ctx: ctx,
+                isOn: state.voiceAutoSend,
+                x: cx, y: cy, w: 36, h: 20,
+                hovered: isHovered(rowRect),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(rect.insetBy(dx: -4, dy: -4), .setVoiceAutoSend(!state.voiceAutoSend), clipBounds)
+
+        case .voiceSpokenReplies:
+            let replyIdx: Int = {
+                switch state.voiceReplyMode {
+                case .voiceTurns: return 0
+                case .always: return 1
+                case .off: return 2
+                }
+            }()
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: ["Voice turns", "Always", "Silent"],
+                selectedIndex: replyIdx,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            if rects.count == 3 {
+                appendHit(rects[0], .setVoiceReplyMode(.voiceTurns), clipBounds)
+                appendHit(rects[1], .setVoiceReplyMode(.always), clipBounds)
+                appendHit(rects[2], .setVoiceReplyMode(.off), clipBounds)
+            }
+
+        case .voicePersona:
+            let personas: [VoiceReplyPersona] = [.ari, .jarvis, .alba, .marius]
+            let selectedIdx = personas.firstIndex(of: state.voiceReplyPersona) ?? 0
+            let twoRows = (ch >= 52)
+            if twoRows {
+                let segRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: personas.map(\.displayName),
+                    selectedIndex: selectedIdx,
+                    amberIndex: nil,
+                    x: cx, y: cy, w: cw, h: 28,
+                    clipPx: clipPx
+                )
+                for (idx, r) in segRects.enumerated() where idx < personas.count {
+                    appendHit(r, .setVoiceReplyPersona(personas[idx]), clipBounds)
+                }
+                let audW: Float = min(cw, 92)
+                let audY = cy + 34
+                let audCandidate = CGRect(x: CGFloat(cx), y: CGFloat(audY), width: CGFloat(audW), height: 26)
+                let audRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Audition",
+                    x: cx, y: audY, w: audW, h: 26,
+                    tone: .neutral,
+                    hovered: isHovered(audCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(audRect, .auditionVoicePersona(state.voiceReplyPersona), clipBounds)
+            } else {
+                let audW: Float = 72
+                let gap: Float = 6
+                let segW = max(140, cw - audW - gap)
+                let segRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: personas.map(\.displayName),
+                    selectedIndex: selectedIdx,
+                    amberIndex: nil,
+                    x: cx, y: cy, w: segW, h: ch,
+                    clipPx: clipPx
+                )
+                for (idx, r) in segRects.enumerated() where idx < personas.count {
+                    appendHit(r, .setVoiceReplyPersona(personas[idx]), clipBounds)
+                }
+                let audX = cx + segW + gap
+                let audCandidate = CGRect(x: CGFloat(audX), y: CGFloat(cy), width: CGFloat(audW), height: CGFloat(ch))
+                let audRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Audition",
+                    x: audX, y: cy, w: audW, h: ch,
+                    tone: .neutral,
+                    hovered: isHovered(audCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(audRect, .auditionVoicePersona(state.voiceReplyPersona), clipBounds)
+            }
+
+        // MARK: Safety & Host
+        case .hostConnection:
+            let dotSize: Float = 6
+            let dotGap: Float = 8
+            let btnW = max(96, cw - dotSize - dotGap)
+            ctx.addSolidRect(
+                x: cx,
+                y: cy + (ch - dotSize) * 0.5,
+                w: dotSize,
+                h: dotSize,
+                radius: dotSize * 0.5,
+                fill: state.connected ? pal.goodGreen : pal.warnAmber,
+                opacity: alpha * 0.96,
+                clipPx: clipPx
+            )
+            let btnX = cx + dotSize + dotGap
+            let btnCandidate = CGRect(x: CGFloat(btnX), y: CGFloat(cy), width: CGFloat(btnW), height: CGFloat(ch))
+            let pairRect = drawHoverableQuietButton(
+                ctx: ctx,
+                label: "Pair / Switch Host",
+                x: btnX, y: cy, w: btnW, h: ch,
+                tone: .neutral,
+                hovered: isHovered(btnCandidate),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(pairRect, .openPairing, clipBounds)
+
+        case .hostPrivacy:
+            let dotSize: Float = 5.5
+            let label = "Private"
+            let lblW = Float(atlas.measureWidth(text: label, role: .medium, sizePt: 11.2))
+            let totalW = dotSize + 6 + lblW
+            let startX = cx + max(0, cw - totalW)
+            ctx.addSolidRect(
+                x: startX,
+                y: cy + (ch - dotSize) * 0.5,
+                w: dotSize,
+                h: dotSize,
+                radius: dotSize * 0.5,
+                fill: pal.goodGreen,
+                opacity: alpha * 0.88,
+                clipPx: clipPx
+            )
+            ctx.drawLine(
+                label,
+                x: startX + dotSize + 6,
+                y: cy + (ch - 13.4) * 0.5,
+                role: .medium,
+                sizePt: 11.2,
+                color: pal.textMuted,
+                opacity: alpha * 0.88,
+                clipPx: clipPx
+            )
+
+        // MARK: Advanced
+        case .advancedHud:
+            let rect = UIPrimitives.drawToggleSwitch(
+                ctx: ctx,
+                isOn: state.showHud,
+                x: cx, y: cy, w: 36, h: 20,
+                hovered: isHovered(rowRect),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleHud, clipBounds)
+
+        case .advancedOSR:
+            let dotSize: Float = 6
+            let dotGap: Float = 8
+            let btnW = max(78, cw - dotSize - dotGap)
+            ctx.addSolidRect(
+                x: cx,
+                y: cy + (ch - dotSize) * 0.5,
+                w: dotSize,
+                h: dotSize,
+                radius: dotSize * 0.5,
+                fill: osrRunning ? pal.goodGreen : pal.textMuted,
+                opacity: alpha * (osrRunning ? 0.95 : 0.48),
+                clipPx: clipPx
+            )
+            let btnX = cx + dotSize + dotGap
+            let btnLabel = osrRunning ? "Sleep OSR" : "Open Preview"
+            let btnCandidate = CGRect(x: CGFloat(btnX), y: CGFloat(cy), width: CGFloat(btnW), height: CGFloat(ch))
+            let osrRect = drawHoverableQuietButton(
+                ctx: ctx,
+                label: btnLabel,
+                x: btnX, y: cy, w: btnW, h: ch,
+                tone: osrRunning ? .danger : .neutral,
+                hovered: isHovered(btnCandidate),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(osrRect, osrRunning ? .shutdownOSR : .toggleSlot(.web), clipBounds)
+
+        case .advancedStressTest:
+            let isStressActive = (state.activeSessionId == StressTestFixtures.sessionId)
+            let btnLabel = isStressActive ? "Reload 200t" : "Load 200t"
+            let btnCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch))
+            let stressRect = drawHoverableQuietButton(
+                ctx: ctx,
+                label: btnLabel,
+                x: cx, y: cy, w: cw, h: ch,
+                tone: .neutral,
+                hovered: isHovered(btnCandidate),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(stressRect, .loadStressTest, clipBounds)
+        }
+    }
+
+    // MARK: - Quiet Visual Helpers
+
+    private static func drawVisualSwatchPill(
+        ctx: RenderContext,
+        label: String,
+        swatchColor: SIMD4<Float>,
+        secondaryDot: SIMD4<Float>?,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        selected: Bool,
+        hovered: Bool,
+        alpha: Float,
+        clipPx: SIMD4<Float>
+    ) {
+        let pal = ctx.pal
+        let fill: SIMD4<Float>
+        if selected {
+            fill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.14),
+                SIMD4<Float>(1, 1, 1, 0.94),
+                pal.light
+            )
+        } else if hovered {
+            fill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.085),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.078),
+                pal.light
+            )
+        } else {
+            fill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.048),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.045),
+                pal.light
+            )
+        }
+
+        ctx.addSolidRect(
+            x: x, y: y, w: w, h: h,
+            radius: 8,
+            fill: fill,
+            border: .zero,
+            borderWidth: 0,
+            opacity: alpha,
+            clipPx: clipPx
+        )
+
+        let dotSize: Float = 10
+        let dotX = x + 7
+        let dotY = y + (h - dotSize) * 0.5
+        if let sec = secondaryDot {
+            ctx.addSolidRect(
+                x: dotX - 1, y: dotY - 1, w: dotSize + 2, h: dotSize + 2,
+                radius: (dotSize + 2) * 0.5,
+                fill: sec,
+                border: .zero,
+                borderWidth: 0,
+                opacity: alpha * 0.92,
+                clipPx: clipPx
+            )
+        }
+        ctx.addSolidRect(
+            x: dotX, y: dotY, w: dotSize, h: dotSize,
+            radius: dotSize * 0.5,
+            fill: swatchColor,
+            border: .zero,
+            borderWidth: 0,
+            opacity: alpha * 0.98,
+            clipPx: clipPx
+        )
+        // Subtle specular glint on swatch bead
+        ctx.addSolidRect(
+            x: dotX + 2.2, y: dotY + 2.0, w: 2.8, h: 2.8,
+            radius: 1.4,
+            fill: SIMD4<Float>(1, 1, 1, 0.65),
+            opacity: alpha,
+            clipPx: clipPx
+        )
+
+        let role: FontRole = selected ? .semibold : .medium
+        let textX = dotX + dotSize + 5
+        let maxTextW = CGFloat(max(12, w - (textX - x) - 6))
+        let fitted = ctx.atlas.truncateSingleLine(text: label, role: role, sizePt: 11.0, maxWidthPt: maxTextW)
+        ctx.drawLine(
+            fitted,
+            x: textX,
+            y: y + (h - 13.2) * 0.5,
+            role: role,
+            sizePt: 11.0,
+            color: selected ? pal.skyTextPrimary : pal.skyTextMuted,
+            opacity: alpha * (selected ? 0.98 : 0.88),
+            clipPx: clipPx
+        )
+    }
+
+    @discardableResult
+    private static func drawHoverableQuietButton(
+        ctx: RenderContext,
+        label: String,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        tone: ButtonTone,
+        hovered: Bool,
+        opacity: Float,
+        clipPx: SIMD4<Float>
+    ) -> CGRect {
+        if hovered {
+            let hoverFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.055),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.048),
+                ctx.pal.light
+            )
+            ctx.addSolidRect(
+                x: x, y: y, w: w, h: h,
+                radius: 8, fill: hoverFill,
+                border: .zero, borderWidth: 0,
+                opacity: opacity, clipPx: clipPx
+            )
+        }
+        return UIPrimitives.drawQuietButton(
+            ctx: ctx,
+            label: label,
+            x: x, y: y, w: w, h: h,
+            tone: tone,
+            clipPx: clipPx
+        )
+    }
+
+    @inline(__always)
+    private static func mix3(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ t: Float) -> SIMD3<Float> {
+        a + (b - a) * t
+    }
 
     private static func permissionModeIndex(for mode: String) -> Int {
         switch mode {
@@ -995,19 +1756,6 @@ public enum SettingsSurfaceView {
         case "auto": return 1
         case "plan": return 3
         default: return 2 // "default" / "Ask"
-        }
-    }
-
-    private static func permissionModeCaption(for modeId: String) -> String {
-        switch modeId {
-        case "super":
-            return "Runs without tool approval prompts for this session."
-        case "auto":
-            return "Approves routine actions automatically; asks on high-risk operations."
-        case "plan":
-            return "Inspects and drafts an explicit plan before making changes."
-        default:
-            return "Prompts for explicit approval before edits or shell commands."
         }
     }
 }

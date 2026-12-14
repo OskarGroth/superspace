@@ -128,6 +128,121 @@ public enum LivingOrbEyeColor: Int, CaseIterable, Codable, Equatable, Sendable {
     }
 }
 
+/// User-customizable Living Glass Orb optical vessel material finish
+/// (packed in bits `9..10` of `fillColor.x`; `0` = Obsidian default, 100% backwards-compatible).
+public enum LivingOrbVesselFinish: Int, CaseIterable, Codable, Equatable, Sendable {
+    case obsidian = 0
+    case mercury = 1
+    case quartz = 2
+    case bronze = 3
+
+    public var id: String {
+        switch self {
+        case .obsidian: return "obsidian"
+        case .mercury: return "mercury"
+        case .quartz: return "quartz"
+        case .bronze: return "bronze"
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .obsidian: return "Obsidian"
+        case .mercury: return "Mercury"
+        case .quartz: return "Quartz"
+        case .bronze: return "Bronze"
+        }
+    }
+
+    /// Quiet studio swatch color used by Settings UI material pills.
+    public var swatchColor: SIMD4<Float> {
+        switch self {
+        case .obsidian: return SIMD4<Float>(0.18, 0.19, 0.22, 1.0)
+        case .mercury:  return SIMD4<Float>(0.76, 0.79, 0.84, 1.0)
+        case .quartz:   return SIMD4<Float>(0.88, 0.90, 0.94, 1.0)
+        case .bronze:   return SIMD4<Float>(0.58, 0.48, 0.39, 1.0)
+        }
+    }
+
+    public init?(name: String) {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "obsidian", "default", "dark": self = .obsidian
+        case "mercury", "silver", "chrome": self = .mercury
+        case "quartz", "crystal", "frost": self = .quartz
+        case "bronze", "titanium", "warm": self = .bronze
+        default: return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let str = try? single.decode(String.self), let parsed = LivingOrbVesselFinish(name: str) {
+            self = parsed
+            return
+        }
+        if let raw = try? single.decode(Int.self), let parsed = LivingOrbVesselFinish(rawValue: raw) {
+            self = parsed
+            return
+        }
+        self = .obsidian
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var single = encoder.singleValueContainer()
+        try single.encode(id)
+    }
+}
+
+/// Controls how lively or restrained the Companion's autonomous emotes and micro-reactions are.
+public enum LivingOrbExpressivity: String, CaseIterable, Codable, Equatable, Sendable {
+    case quiet
+    case balanced
+    case playful
+
+    public var label: String {
+        switch self {
+        case .quiet: return "Quiet"
+        case .balanced: return "Balanced"
+        case .playful: return "Playful"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let raw = try? single.decode(String.self),
+           let parsed = LivingOrbExpressivity(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            self = parsed
+            return
+        }
+        self = .balanced
+    }
+}
+
+/// Controls the calm resting projection displayed inside the Living Glass Orb when agents are idle.
+public enum LivingOrbIdleStyle: String, CaseIterable, Codable, Equatable, Sendable {
+    case eyes
+    case horizon
+    case eclipse
+
+    public var label: String {
+        switch self {
+        case .eyes: return "Eyes"
+        case .horizon: return "Horizon"
+        case .eclipse: return "Eclipse"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let raw = try? single.decode(String.self),
+           let parsed = LivingOrbIdleStyle(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            self = parsed
+            return
+        }
+        self = .eyes
+    }
+}
+
 /// A single timed beat inside a multi-beat Superspace Companion reaction choreography.
 public struct LivingOrbBeat: Equatable, Sendable {
     public var projection: LivingOrbProjection
@@ -924,6 +1039,7 @@ public struct LivingOrbParams: Equatable, Sendable {
     public var audioLevel: Float       // 0..1 live voice/audio amplitude
     public var eyeSquash: Float        // 0.68..1.32 area-preserving Pixar squash-and-stretch (1.0 = neutral)
     public var eyeColor: LivingOrbEyeColor // 0..6 user-customizable Companion eye color palette (0 = Glacier)
+    public var vesselFinish: LivingOrbVesselFinish // 0..3 optical vessel material finish (0 = Obsidian)
 
     public init(
         projA: LivingOrbProjection = .calm,
@@ -940,7 +1056,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         eyeGazeY: Float = 0,
         audioLevel: Float = 0,
         eyeSquash: Float = 1.0,
-        eyeColor: LivingOrbEyeColor = .glacier
+        eyeColor: LivingOrbEyeColor = .glacier,
+        vesselFinish: LivingOrbVesselFinish = .obsidian
     ) {
         self.projA = projA
         self.projB = projB
@@ -957,6 +1074,7 @@ public struct LivingOrbParams: Equatable, Sendable {
         self.audioLevel = audioLevel
         self.eyeSquash = eyeSquash
         self.eyeColor = eyeColor
+        self.vesselFinish = vesselFinish
     }
 
     /// Convenience static configuration for a settled projection (no active morph).
@@ -970,7 +1088,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         eyeGaze: SIMD2<Float> = .zero,
         audioLevel: Float = 0,
         eyeSquash: Float = 1.0,
-        eyeColor: LivingOrbEyeColor = .glacier
+        eyeColor: LivingOrbEyeColor = .glacier,
+        vesselFinish: LivingOrbVesselFinish = .obsidian
     ) -> LivingOrbParams {
         LivingOrbParams(
             projA: projection,
@@ -987,17 +1106,19 @@ public struct LivingOrbParams: Equatable, Sendable {
             eyeGazeY: eyeGaze.y,
             audioLevel: audioLevel,
             eyeSquash: eyeSquash,
-            eyeColor: eyeColor
+            eyeColor: eyeColor,
+            vesselFinish: vesselFinish
         )
     }
 
-    /// Packs `projA` (bits 0..3), `eyeColor` (bits 4..7), and an explicit payload-presence marker (bit 8 = 256)
-    /// into a single exact integer float (`256..511`). Eliminates zero-valued payload ambiguity (`projA == .calm`,
-    /// `morph == 0`, `eyeColor == .glacier`) while legacy callers emitting `fillColor.x == 0` still fall back cleanly.
+    /// Packs `projA` (bits 0..3), `eyeColor` (bits 4..7), explicit payload-presence marker (bit 8 = 256),
+    /// and `vesselFinish` (bits 9..10) into a single exact integer float (`256..2047`).
+    /// Eliminates zero-valued payload ambiguity while keeping Obsidian (`0`) 100% backwards-compatible.
     public var packedProjAAndEyeColor: Float {
         let p = max(0, min(15, projA.rawValue))
         let c = max(0, min(15, eyeColor.rawValue))
-        return Float(256 | p | (c << 4))
+        let v = max(0, min(3, vesselFinish.rawValue))
+        return Float(256 | p | (c << 4) | (v << 9))
     }
 
     /// Packs exact integer `emoteA` (bits 0..3), `emoteB` (bits 4..7), 6-bit quantized `eyeSquash`
@@ -1030,6 +1151,7 @@ public final class LivingOrbAnimator {
     public private(set) var emoteA: LivingOrbEmote = .curious
     public private(set) var emoteB: LivingOrbEmote = .curious
     public var eyeColor: LivingOrbEyeColor = .glacier
+    public var vesselFinish: LivingOrbVesselFinish = .obsidian
     public private(set) var emoteMorph: Float = 1.0
 
     public private(set) var headYaw: Float = 0
@@ -1442,7 +1564,8 @@ public final class LivingOrbAnimator {
             eyeGazeY: eyeGazeY,
             audioLevel: audioLevel,
             eyeSquash: eyeSquash,
-            eyeColor: eyeColor
+            eyeColor: eyeColor,
+            vesselFinish: vesselFinish
         )
     }
 

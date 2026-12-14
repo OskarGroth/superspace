@@ -332,7 +332,8 @@ public enum SceneBuilder {
                     scrollY: Float(state.settingsScrollY),
                     alpha: slotAlpha,
                     osrRunning: webProvider.isRunning,
-                    osrStatusNote: webProvider.statusNote
+                    osrStatusNote: webProvider.statusNote,
+                    hoverPointPt: state.hoverPointPt
                 )
                 for hit in settingsResult.hitRegions {
                     ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .settingsSurfaceAction(hit.action)))

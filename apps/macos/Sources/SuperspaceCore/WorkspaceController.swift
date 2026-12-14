@@ -137,8 +137,13 @@ public final class WorkspaceController {
         if target != .commandPalette && commandPalette.isOpen {
             commandPalette.close()
         }
-        if target != .settings && state.settingsOpen {
-            state.settingsOpen = false
+        if target != .settings {
+            if state.settingsOpen {
+                state.settingsOpen = false
+            }
+            if state.settingsSearchFocused {
+                state.settingsSearchFocused = false
+            }
         }
         if target != .newSessionSheet && state.newSessionSheet.isOpen {
             state.newSessionSheet.isOpen = false
@@ -361,8 +366,19 @@ public final class WorkspaceController {
         hostDelegate?.syncTerminalLifecycle()
     }
 
+    public func focusSettingsSearch() {
+        if !state.companionSlots.contains(.settings) {
+            openSettingsSlot()
+        }
+        setFocus(.settings)
+        state.settingsSearchFocused = true
+        state.markDirty()
+    }
+
     private func closeSettingsSlot() {
         state.settingsOpen = false
+        state.settingsSearchFocused = false
+        state.settingsSearchQuery = ""
         let hadWeb = state.hasWebSlotOpen
         state.companionSlots.removeAll { $0 == .settings }
         if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
@@ -486,7 +502,20 @@ public final class WorkspaceController {
                 setFocus(.none)
             }
             let hadAppWindow = state.hasAppWindowSlotOpen
-            state.toggleCompanionSlot(kind)
+            let openingFlowFromCollapsedAmbient = (
+                kind == .flow
+                && state.presentationMode == .osPlane
+                && !state.isSummonedTarget
+            )
+            if openingFlowFromCollapsedAmbient {
+                if !state.companionSlots.contains(.flow) {
+                    state.toggleCompanionSlot(.flow)
+                }
+                state.toggleSpaceSummon()
+                hostDelegate?.syncPresentationMode(summoning: true)
+            } else {
+                state.toggleCompanionSlot(kind)
+            }
             if kind == .flow {
                 if state.companionSlots.contains(.flow) {
                     if let snap = state.effectiveFlowSnapshot, state.selectedFlowItemId == nil {
@@ -1183,6 +1212,23 @@ public final class WorkspaceController {
 
     private func handleSettingsSurfaceAction(_ action: SettingsSurfaceAction) {
         switch action {
+        case .selectSettingsCategory(let category):
+            state.selectedSettingsCategory = category
+            state.settingsSearchQuery = ""
+            state.settingsSearchFocused = false
+            state.settingsScrollSpring.snap(to: 0)
+            state.settingsScrollY = 0
+            state.markDirty()
+
+        case .focusSettingsSearch:
+            focusSettingsSearch()
+
+        case .clearSettingsSearch:
+            state.settingsSearchQuery = ""
+            state.settingsScrollSpring.snap(to: 0)
+            state.settingsScrollY = 0
+            state.markDirty()
+
         case .setLightMode(let light):
             state.setLightMode(light)
             state.currentPreferences.save(to: preferencesURL)
@@ -1193,6 +1239,20 @@ public final class WorkspaceController {
         case .setCompanionEyeColor(let color):
             state.setCompanionEyeColor(color, triggerFeedback: true)
             state.currentPreferences.save(to: preferencesURL)
+
+        case .setCompanionVesselFinish(let finish):
+            state.setCompanionVesselFinish(finish)
+            state.currentPreferences.save(to: preferencesURL)
+
+        case .setCompanionExpressivity(let expressivity):
+            state.companionExpressivity = expressivity
+            state.currentPreferences.save(to: preferencesURL)
+            state.markDirty()
+
+        case .setCompanionIdleStyle(let style):
+            state.companionIdleStyle = style
+            state.currentPreferences.save(to: preferencesURL)
+            state.markDirty()
 
         case .setPresentationMode(let mode):
             handle(action: .setPresentationMode(mode))
@@ -1290,6 +1350,15 @@ public final class WorkspaceController {
             state.voiceReplyPersona = persona
             state.currentPreferences.save(to: preferencesURL)
             state.onVoicePreferencesChanged?()
+            state.markDirty()
+
+        case .auditionVoicePersona(let persona):
+            state.voiceReplyPersona = persona
+            state.currentPreferences.save(to: preferencesURL)
+            state.onVoicePreferencesChanged?()
+            state.composerStatusNote = "Auditioning \(persona.displayName)…"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.onAuditionVoicePersona?(persona)
             state.markDirty()
 
         case .openPairing:

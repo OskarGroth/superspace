@@ -673,32 +673,47 @@ final class WorkspaceAccessibilityBridge {
 
     private func describeSettingsAction(_ act: SettingsSurfaceAction, state: WorkspaceState) -> String {
         switch act {
+        case .selectSettingsCategory(let cat):
+            return cat == state.selectedSettingsCategory
+                ? "Settings Category: \(cat.label) (Selected)"
+                : "Settings Category: \(cat.label)"
+        case .focusSettingsSearch: return "Search Settings"
+        case .clearSettingsSearch: return "Clear Settings Search"
         case .setLightMode(let light): return light ? "Light Theme" : "Dark Theme"
         case .setCompanionEyeColor(let color):
             return color == state.companionEyeColor
                 ? "Companion Eyes: \(color.label) (Selected)"
                 : "Companion Eyes: \(color.label)"
-        case .setPresentationMode(let mode): return "Window Style: \(mode.rawValue)"
+        case .setCompanionVesselFinish(let finish):
+            return finish == state.companionVesselFinish
+                ? "Companion Vessel Finish: \(finish.label) (Selected)"
+                : "Companion Vessel Finish: \(finish.label)"
+        case .setCompanionExpressivity(let expr):
+            return "Companion Expressivity: \(expr.label)"
+        case .setCompanionIdleStyle(let style):
+            return "Companion Idle Style: \(style.label)"
+        case .setPresentationMode(let mode): return "Presentation Mode: \(mode.label)"
         case .toggleSpaceSummon: return "Toggle OS Space Summon"
-        case .toggleAmbientAutoTuck: return "Toggle Ambient Auto-Tuck"
-        case .toggleFiveFingerSpaceGesture: return "Toggle Five-Finger Space Gesture"
-        case .setBackdropStyle(let style): return "Backdrop Style: \(style.rawValue)"
-        case .setBackdropEnvironment(let env): return "Backdrop Palette: \(env.rawValue)"
+        case .toggleAmbientAutoTuck: return "Auto-tuck Floating Orb"
+        case .toggleFiveFingerSpaceGesture: return "5-finger Exposé"
+        case .setBackdropStyle(let style): return "Backdrop Atmosphere: \(style.label)"
+        case .setBackdropEnvironment(let env): return "Backdrop Palette: \(env.label)"
         case .customizeBackdropWithAgent: return "Customize Backdrop with Agent"
         case .resetBackdropDefaults: return "Reset Backdrop Defaults"
-        case .setPermissionMode(let mode): return "Default Permission Mode: \(permissionModeLabel(mode))"
-        case .setVoiceHoldToTalk(let hold): return hold ? "Voice Mode: Hold to Talk" : "Voice Mode: Toggle"
+        case .setPermissionMode(let mode): return "Active Session Mode: \(permissionModeLabel(mode))"
+        case .setVoiceHoldToTalk(let hold): return hold ? "Enable Hold to Talk" : "Disable Hold to Talk"
         case .setVoiceWakePhrase(let phrase): return phrase.map { "Wake Phrase: \($0)" } ?? "Disable Wake Phrase"
-        case .setVoiceAutoSend(let auto): return auto ? "Enable Voice Auto-Send" : "Disable Voice Auto-Send"
-        case .setVoiceReplyMode(let mode): return "Voice Reply Mode: \(mode.rawValue)"
-        case .setVoiceReplyPersona(let persona): return "Voice Persona: \(persona.rawValue)"
-        case .openPairing: return "Pair Host"
+        case .setVoiceAutoSend(let auto): return auto ? "Enable Auto-send After Speaking" : "Disable Auto-send After Speaking"
+        case .setVoiceReplyMode(let mode): return "Spoken Replies: \(mode.rawValue)"
+        case .setVoiceReplyPersona(let persona): return "Voice Persona: \(persona.displayName)"
+        case .auditionVoicePersona(let persona): return "Audition Voice: \(persona.displayName)"
+        case .openPairing: return "Pair / Switch Host"
         case .toggleSlot(let kind): return "Toggle \(kind.label)"
         case .toggleFullscreen: return "Toggle Fullscreen"
         case .toggleVoice: return "Toggle Voice"
-        case .toggleHud: return "Toggle Telemetry HUD"
-        case .loadStressTest: return "Load Chat Stress Test"
-        case .shutdownOSR: return "Stop Chromium Preview"
+        case .toggleHud: return "Toggle 120Hz HUD"
+        case .loadStressTest: return "Load Stress Test (200t)"
+        case .shutdownOSR: return "Sleep Chromium OSR"
         case .closeSettingsSlot: return "Close Settings"
         }
     }

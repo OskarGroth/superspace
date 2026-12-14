@@ -621,6 +621,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.onStopSpeaking = { [weak self] in
             self?.voiceOutput.stop(fadeMs: 25)
         }
+        state.onAuditionVoicePersona = { [weak self] persona in
+            guard let self, !self.inHarnessMode else { return }
+            let sample = "Hi, I'm \(persona.displayName). Ready when you are."
+            self.voiceOutput.speak(
+                text: sample,
+                entryId: "audition-\(persona.rawValue)",
+                voice: persona,
+                sanitize: false,
+                summaryMode: false,
+                using: self.client
+            )
+        }
         voiceOutput.onSpeakingStateChanged = { [weak self] isSpeaking, entryId, spokenText in
             guard let self else { return }
             self.state.isSpeakingReply = isSpeaking
@@ -3064,6 +3076,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     override func mouseMoved(with event: NSEvent) {
         state.noteUserInput()
         let pt = convert(event.locationInWindow, from: nil)
+        state.hoverPointPt = pt
         requestRender()
 
         state.updateSkyOrbPointer(at: pt)
@@ -3080,7 +3093,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let isExplicitActionButton: Bool = {
                     guard let hit else { return false }
                     switch hit.action {
-                    case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute, .removePendingAttachment:
+                    case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute, .removePendingAttachment, .toggleSlot:
                         return true
                     case .toggleSpaceSummon:
                         return state.ambientPillSpring.position >= 0.45 && hit.rectPt.midX > capRect.minX + 64
@@ -3123,6 +3136,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseExited(with event: NSEvent) {
+        state.hoverPointPt = nil
         state.updateSkyOrbPointer(at: nil)
         updateVisionMenuBarHover(at: nil)
         updateFloatingResizeHandles(at: nil, dragging: activeResizeDivider)
@@ -3257,7 +3271,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 guard let region else { return false }
                 switch region.action {
                 case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
-                     .removePendingAttachment:
+                     .removePendingAttachment, .toggleSlot:
                     return true
                 case .toggleSpaceSummon:
                     return state.ambientPillSpring.position >= 0.45 && region.rectPt.midX > capRect.minX + 64
@@ -3975,7 +3989,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.toggleCommandPalette()
             return true
         case "f":
-            controller.toggleFindBar()
+            if state.companionSlots.contains(.settings) && !state.composerFocused && !state.terminalFocused {
+                controller.focusSettingsSearch()
+            } else {
+                controller.toggleFindBar()
+            }
             return true
         case "g" where renderer.selection.searchOpen:
             if flags.contains(.shift) {
@@ -5356,6 +5374,48 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                let typed = event.characters, !typed.isEmpty,
                typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
                 renderer.commandPalette.updateQuery(renderer.commandPalette.query + typed, state: state)
+                state.markDirty()
+                return
+            }
+            return
+        }
+
+        // 0C. Active Settings instant `⌘F` search bar typing
+        if state.companionSlots.contains(.settings) && state.settingsSearchFocused {
+            if event.keyCode == 53 { // Escape clears query or exits search focus
+                if !state.settingsSearchQuery.isEmpty {
+                    state.settingsSearchQuery = ""
+                    state.settingsScrollSpring.snap(to: 0)
+                    state.settingsScrollY = 0
+                } else {
+                    state.settingsSearchFocused = false
+                    if state.focusTarget == .settings {
+                        controller.setFocus(.none)
+                    }
+                }
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return finishes typing while keeping filtered rows visible
+                state.settingsSearchFocused = false
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                if !state.settingsSearchQuery.isEmpty {
+                    state.settingsSearchQuery.removeLast()
+                    state.settingsScrollSpring.snap(to: 0)
+                    state.settingsScrollY = 0
+                    state.markDirty()
+                }
+                return
+            }
+            if !flags.contains(.command) && !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                state.settingsSearchQuery.append(typed)
+                state.settingsScrollSpring.snap(to: 0)
+                state.settingsScrollY = 0
                 state.markDirty()
                 return
             }
