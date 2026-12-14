@@ -1,0 +1,1476 @@
+/* Apple/Linear-grade 2-Tier Searchable Settings modal & Companion Orb vessel finish UI.
+   Quiet Obsidian Sci-Fi & Light Opal parity:
+   - Borderless flat tonal cards (border-radius: 12px, 0.5px inset row dividers)
+   - Zero ALL-CAPS tracked labels, zero decorative keycap badges
+   - Neutral monochrome containers & primary CTAs; amber reserved strictly for active Super mode
+   - Literal backdrop-filter blur values (never var(...))
+   - Mobile iPhone (< 680px): 100dvh, safe-area insets, horizontal pill rail, >= 44px touch targets */
+
+.smodal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgb(6 8 12 / 0.48);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  animation: smodal-fade 0.16s ease both;
+}
+
+@keyframes smodal-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes smodal-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.smodal {
+  width: min(820px, calc(100vw - 32px));
+  height: min(680px, calc(100dvh - 40px));
+  max-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  background: rgb(18 20 26 / 0.94);
+  -webkit-backdrop-filter: blur(28px) saturate(145%);
+  backdrop-filter: blur(28px) saturate(145%);
+  box-shadow:
+    0 0 0 0.5px rgb(255 255 255 / 0.12),
+    inset 0 0.5px 0 rgb(255 255 255 / 0.08),
+    0 32px 84px rgb(0 0 0 / 0.56);
+  color: var(--text);
+  overflow: hidden;
+  animation: smodal-rise 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ---- Header & Cross-Category Search ---- */
+
+.smodal-head {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 164px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px 12px 20px;
+  border-bottom: 0.5px solid rgb(255 255 255 / 0.08);
+}
+
+.smodal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 580;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.smodal-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: 340px;
+  min-height: 34px;
+  padding: 0 8px 0 10px;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.055);
+  transition: background 140ms ease, box-shadow 140ms ease;
+}
+
+.smodal-search-wrap:focus-within {
+  background: rgb(255 255 255 / 0.08);
+  box-shadow: inset 0 0 0 0.75px rgb(255 255 255 / 0.22);
+}
+
+.smodal-search-icon {
+  flex-shrink: 0;
+  color: var(--muted);
+  margin-right: 7px;
+  pointer-events: none;
+}
+
+.smodal-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  padding: 6px 0;
+}
+
+.smodal-search-input:focus,
+.smodal-search-input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.smodal-search-input::placeholder {
+  color: var(--muted);
+  opacity: 0.78;
+}
+
+.smodal-search-clear {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.1);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease;
+}
+
+.smodal-search-clear:hover {
+  background: rgb(255 255 255 / 0.16);
+  color: var(--text);
+}
+
+.smodal-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.055);
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.smodal-close-btn:hover {
+  background: rgb(255 255 255 / 0.11);
+  color: var(--text);
+}
+
+/* ---- 2-Tier Workspace Body ---- */
+
+.smodal-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.smodal-rail {
+  width: 176px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 14px 10px 18px 12px;
+  overflow-y: auto;
+}
+
+.smodal-rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 480;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease, opacity 130ms ease;
+}
+
+.smodal-rail-btn:hover {
+  background: rgb(255 255 255 / 0.055);
+  color: var(--text);
+}
+
+.smodal-rail-btn.is-active {
+  background: rgb(255 255 255 / 0.1);
+  color: var(--text);
+  font-weight: 540;
+}
+
+.smodal-rail-btn.is-dimmed {
+  opacity: 0.42;
+}
+
+.smodal-rail-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.smodal-rail-icon {
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.smodal-rail-btn.is-active .smodal-rail-icon {
+  opacity: 1;
+}
+
+.smodal-rail-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.smodal-rail-count {
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(255 255 255 / 0.11);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+
+.smodal-content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 18px 24px 28px 18px;
+}
+
+.smodal-column {
+  max-width: 600px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.smodal-category-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.smodal-category-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 590;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.smodal-category-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.smodal-search-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.smodal-search-group-title {
+  margin: 4px 0 -8px;
+  font-size: 12.5px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  color: var(--text-2);
+}
+
+.smodal-empty {
+  padding: 36px 20px;
+  border-radius: 12px;
+  background: rgb(255 255 255 / 0.035);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.smodal-empty-title {
+  font-size: 14px;
+  font-weight: 540;
+  color: var(--text);
+}
+
+.smodal-empty-sub {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* ---- Grouped Borderless Flat Tonal Cards ---- */
+
+.smodal-card {
+  border-radius: 12px;
+  background: rgb(255 255 255 / 0.04);
+  overflow: hidden;
+}
+
+.smodal-card-padded {
+  padding: 14px 16px;
+}
+
+.smodal-divider {
+  height: 0.5px;
+  margin: 0 16px;
+  background: rgb(255 255 255 / 0.08);
+}
+
+.smodal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 16px;
+}
+
+.smodal-row-stacked {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px 16px;
+}
+
+.smodal-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.smodal-row-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.smodal-row-title {
+  font-size: 13px;
+  font-weight: 540;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.smodal-row-desc {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.smodal-row-meta {
+  font-size: 12px;
+  color: var(--text-2);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.smodal-row-control {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.smodal-footnote {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+.smodal-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+/* ---- Borderless Apple Segmented Control ---- */
+
+.smodal-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgb(255 255 255 / 0.06);
+  gap: 2px;
+}
+
+.smodal-segmented.is-full {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  width: 100%;
+}
+
+.smodal-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.smodal-seg-btn:hover:not(.is-active):not(:disabled) {
+  color: var(--text);
+}
+
+.smodal-seg-btn.is-active {
+  background: rgb(255 255 255 / 0.14);
+  color: var(--text);
+  font-weight: 550;
+}
+
+.smodal-seg-btn.is-super.is-active {
+  background: rgb(245 158 11 / 0.22);
+  color: #fbbf24;
+}
+
+.smodal-seg-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ---- Borderless Apple Monochrome ToggleSwitch ---- */
+
+.smodal-switch-hit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 2px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.smodal-switch-hit:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.smodal-switch-track {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.16);
+  transition: background 160ms ease;
+}
+
+.smodal-switch-hit.is-on .smodal-switch-track {
+  background: #f5f5f7;
+}
+
+.smodal-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.35);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background 160ms ease;
+}
+
+.smodal-switch-hit.is-on .smodal-switch-thumb {
+  transform: translateX(16px);
+  background: #111113;
+}
+
+/* ---- Buttons (Monochrome Primary + Quiet Borderless Secondary) ---- */
+
+.smodal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 0.08);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 520;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 130ms ease, opacity 130ms ease;
+}
+
+.smodal-btn:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.14);
+}
+
+.smodal-btn.is-primary {
+  background: #f5f5f7;
+  color: #111113;
+}
+
+.smodal-btn.is-primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.smodal-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.smodal-inline-note {
+  font-size: 12px;
+  color: var(--add-fg, #6fdc8c);
+}
+
+/* ---- Companion Live Orb Stage & Swatches ---- */
+
+.smodal-orb-stage {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 16px;
+}
+
+.smodal-orb-well {
+  position: relative;
+  width: 92px;
+  height: 92px;
+  flex-shrink: 0;
+  border-radius: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 35%, rgb(255 255 255 / 0.08), rgb(0 0 0 / 0.24));
+}
+
+.smodal-orb-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.smodal-orb-heading {
+  font-size: 14px;
+  font-weight: 560;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.smodal-orb-spec {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.smodal-emote-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.smodal-emote-chip {
+  min-height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.06);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease;
+}
+
+.smodal-emote-chip:hover {
+  background: rgb(255 255 255 / 0.11);
+  color: var(--text);
+}
+
+.smodal-emote-chip.is-active {
+  background: rgb(255 255 255 / 0.16);
+  color: var(--text);
+}
+
+.smodal-eye-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.smodal-eye-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 0 11px 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.05);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, transform 140ms ease;
+}
+
+.smodal-eye-swatch:hover {
+  background: rgb(255 255 255 / 0.095);
+  color: var(--text);
+}
+
+.smodal-eye-swatch.is-active {
+  background: rgb(255 255 255 / 0.15);
+  color: var(--text);
+}
+
+.smodal-eye-dot {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle at 32% 28%,
+    rgb(255 255 255 / 0.88) 0%,
+    var(--eye-swatch) 48%,
+    color-mix(in srgb, var(--eye-swatch) 62%, #000) 100%
+  );
+  box-shadow: 0 0 8px color-mix(in srgb, var(--eye-swatch) 40%, transparent);
+}
+
+.smodal-vessel-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.smodal-vessel-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 10px;
+  border: 0;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.045);
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.smodal-vessel-card:hover {
+  background: rgb(255 255 255 / 0.085);
+  color: var(--text);
+}
+
+.smodal-vessel-card.is-active {
+  background: rgb(255 255 255 / 0.14);
+  color: var(--text);
+}
+
+.smodal-vessel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.smodal-vessel-sphere {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: radial-gradient(
+    circle at 32% 28%,
+    rgb(255 255 255 / 0.72) 0%,
+    var(--vessel-swatch) 46%,
+    color-mix(in srgb, var(--vessel-swatch) 55%, #000) 100%
+  );
+  box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 0.25);
+}
+
+.smodal-vessel-name {
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--text);
+}
+
+.smodal-vessel-desc {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+/* ---- Appearance Theme, App Icon & Backdrop Visual Cards ---- */
+
+.smodal-visual-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.smodal-visual-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.smodal-visual-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 7px;
+  border: 0;
+  border-radius: 11px;
+  background: rgb(255 255 255 / 0.045);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+
+.smodal-visual-card:hover {
+  background: rgb(255 255 255 / 0.085);
+}
+
+.smodal-visual-card.is-active {
+  background: rgb(255 255 255 / 0.14);
+}
+
+.smodal-swatch-preview {
+  position: relative;
+  height: 58px;
+  border-radius: 7px;
+  display: flex;
+  gap: 6px;
+  padding: 7px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 0.1);
+}
+
+.smodal-swatch-preview.swatch-dark {
+  background: radial-gradient(ellipse 110% 100% at 18% 0%, #242b3c 0%, #0d1017 65%, #07080c 100%);
+}
+
+.smodal-swatch-preview.swatch-light {
+  background: radial-gradient(ellipse 110% 100% at 18% 0%, #ffffff 0%, #eaedf4 65%, #dfe4ee 100%);
+  box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / 0.1);
+}
+
+.smodal-swatch-preview.swatch-system {
+  background: linear-gradient(115deg, #161b26 0%, #0b0e14 49.5%, #eff2f8 50.5%, #dfe5ef 100%);
+}
+
+.smodal-swatch-preview.swatch-bg {
+  align-items: center;
+  justify-content: center;
+}
+
+.smodal-swatch-preview.swatch-bg-contours {
+  background:
+    repeating-radial-gradient(
+      ellipse 130% 85% at 22% 85%,
+      transparent 0px,
+      transparent 6px,
+      rgb(185 212 255 / 0.24) 6.5px,
+      transparent 7.5px
+    ),
+    radial-gradient(ellipse 100% 90% at 75% 20%, #2a395c 0%, #101524 62%, #080a12 100%);
+}
+
+.smodal-swatch-preview.swatch-bg-depth {
+  background:
+    radial-gradient(circle at 22% 28%, rgb(196 220 255 / 0.55) 0%, transparent 11%),
+    radial-gradient(circle at 76% 64%, rgb(246 206 164 / 0.45) 0%, transparent 16%),
+    radial-gradient(circle at 60% 24%, rgb(180 212 255 / 0.35) 0%, transparent 9%),
+    linear-gradient(125deg, #1e2c4a 0%, #0d1220 55%, #23192c 100%);
+}
+
+.smodal-swatch-preview.swatch-bg-quiet {
+  background:
+    radial-gradient(ellipse 120% 90% at 30% 25%, #23304d 0%, transparent 65%),
+    radial-gradient(ellipse 110% 85% at 75% 85%, #2e2236 0%, #0a0d16 72%);
+}
+
+.smodal-swatch-preview.swatch-bg-solid {
+  background: linear-gradient(145deg, #14171f 0%, #0b0d12 100%);
+}
+
+.smodal-swatch-preview.swatch-icon {
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(ellipse 110% 100% at 50% 0%, rgb(255 255 255 / 0.08) 0%, rgb(0 0 0 / 0.18) 100%);
+}
+
+.smodal-swatch-preview.swatch-icon-light {
+  background: radial-gradient(ellipse 110% 100% at 50% 0%, rgb(255 255 255 / 0.16) 0%, rgb(15 20 32 / 0.24) 100%);
+}
+
+.smodal-bg-blur-pill {
+  width: 58%;
+  height: 26px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.08);
+  -webkit-backdrop-filter: blur(8px) saturate(140%);
+  backdrop-filter: blur(8px) saturate(140%);
+  box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 0.16);
+}
+
+.smodal-app-icon-img {
+  width: 40px;
+  height: 40px;
+  border-radius: 9px;
+  object-fit: contain;
+  display: block;
+}
+
+.smodal-app-icon-split {
+  position: relative;
+  width: 40px;
+  height: 40px;
+}
+
+.smodal-app-icon-split .smodal-app-icon-img {
+  position: absolute;
+  inset: 0;
+}
+
+.smodal-app-icon-split .split-dark {
+  clip-path: polygon(0 0, 58% 0, 42% 100%, 0 100%);
+}
+
+.smodal-app-icon-split .split-light {
+  clip-path: polygon(58% 0, 100% 0, 100% 100%, 42% 100%);
+}
+
+.smodal-swatch-rail {
+  width: 32%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.smodal-swatch-pill {
+  height: 5px;
+  border-radius: 3px;
+  background: rgb(255 255 255 / 0.16);
+}
+
+.smodal-swatch-pill.is-active {
+  background: rgb(255 255 255 / 0.36);
+}
+
+.smodal-swatch-pill.is-short {
+  width: 68%;
+}
+
+.smodal-swatch-stage {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.smodal-swatch-line {
+  height: 4px;
+  width: 72%;
+  border-radius: 3px;
+  background: rgb(255 255 255 / 0.18);
+}
+
+.smodal-swatch-line.is-wide {
+  width: 92%;
+  background: rgb(255 255 255 / 0.3);
+}
+
+.smodal-swatch-composer {
+  margin-top: auto;
+  height: 10px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 0.12);
+}
+
+.swatch-light .smodal-swatch-pill {
+  background: rgb(0 0 0 / 0.1);
+}
+
+.swatch-light .smodal-swatch-pill.is-active {
+  background: rgb(255 255 255 / 0.92);
+}
+
+.swatch-light .smodal-swatch-line {
+  background: rgb(0 0 0 / 0.12);
+}
+
+.swatch-light .smodal-swatch-line.is-wide {
+  background: rgb(0 0 0 / 0.24);
+}
+
+.swatch-light .smodal-swatch-composer {
+  background: rgb(255 255 255 / 0.88);
+}
+
+.swatch-system .smodal-swatch-line,
+.swatch-system .smodal-swatch-line.is-wide {
+  background: rgb(0 0 0 / 0.2);
+}
+
+.swatch-system .smodal-swatch-composer {
+  background: rgb(255 255 255 / 0.74);
+}
+
+.smodal-visual-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 3px 1px;
+}
+
+.smodal-visual-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--text);
+}
+
+.smodal-visual-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* ---- Shortcuts Summary (Plain Monospace, Zero Keycap Badges) ---- */
+
+.smodal-shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  font-size: 12.5px;
+}
+
+.smodal-shortcut-desc {
+  color: var(--text-2);
+}
+
+.smodal-shortcut-keys {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- QR Pairing Ticket Panel ---- */
+
+.smodal-pair-panel {
+  margin: 0 16px 14px;
+  padding: 14px;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.045);
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.smodal-qr-frame {
+  flex-shrink: 0;
+  padding: 6px;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.18);
+  line-height: 0;
+}
+
+.smodal-pair-meta {
+  flex: 1;
+  min-width: 170px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.smodal-pair-code {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.smodal-pair-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.smodal-pair-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.smodal-pair-expired {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* ---- Embedded Accounts & Worktrees inside Workspaces Cards ---- */
+
+.smodal-embedded-card {
+  padding: 14px 16px;
+}
+
+.smodal-embedded-card .settings-section-subtle {
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* ---- Light Opal Parity (explicit data-theme='light') ---- */
+
+:root[data-theme='light'] .smodal-backdrop {
+  background: rgb(15 20 30 / 0.24);
+}
+
+:root[data-theme='light'] .smodal {
+  background: rgb(248 249 252 / 0.96);
+  box-shadow:
+    0 0 0 0.5px rgb(0 0 0 / 0.09),
+    inset 0 0.5px 0 rgb(255 255 255 / 0.9),
+    0 24px 64px rgb(0 0 0 / 0.14);
+}
+
+:root[data-theme='light'] .smodal-head {
+  border-bottom: 0.5px solid rgb(0 0 0 / 0.07);
+}
+
+:root[data-theme='light'] .smodal-search-wrap {
+  background: rgb(0 0 0 / 0.045);
+}
+
+:root[data-theme='light'] .smodal-search-wrap:focus-within {
+  background: rgb(0 0 0 / 0.065);
+  box-shadow: inset 0 0 0 0.75px rgb(0 0 0 / 0.18);
+}
+
+:root[data-theme='light'] .smodal-search-clear,
+:root[data-theme='light'] .smodal-close-btn {
+  background: rgb(0 0 0 / 0.05);
+}
+
+:root[data-theme='light'] .smodal-search-clear:hover,
+:root[data-theme='light'] .smodal-close-btn:hover {
+  background: rgb(0 0 0 / 0.1);
+}
+
+:root[data-theme='light'] .smodal-rail-btn:hover {
+  background: rgb(0 0 0 / 0.045);
+}
+
+:root[data-theme='light'] .smodal-rail-btn.is-active {
+  background: rgb(0 0 0 / 0.08);
+}
+
+:root[data-theme='light'] .smodal-rail-count {
+  background: rgb(0 0 0 / 0.08);
+}
+
+:root[data-theme='light'] .smodal-card,
+:root[data-theme='light'] .smodal-empty {
+  background: rgb(0 0 0 / 0.032);
+}
+
+:root[data-theme='light'] .smodal-divider {
+  background: rgb(0 0 0 / 0.07);
+}
+
+:root[data-theme='light'] .smodal-segmented {
+  background: rgb(0 0 0 / 0.055);
+}
+
+:root[data-theme='light'] .smodal-seg-btn.is-active {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.09);
+}
+
+:root[data-theme='light'] .smodal-seg-btn.is-super.is-active {
+  background: rgb(217 119 6 / 0.14);
+  color: #9a4a00;
+  box-shadow: none;
+}
+
+:root[data-theme='light'] .smodal-switch-track {
+  background: rgb(0 0 0 / 0.15);
+}
+
+:root[data-theme='light'] .smodal-switch-hit.is-on .smodal-switch-track {
+  background: #1d1d1f;
+}
+
+:root[data-theme='light'] .smodal-switch-hit.is-on .smodal-switch-thumb {
+  background: #ffffff;
+}
+
+:root[data-theme='light'] .smodal-btn {
+  background: rgb(0 0 0 / 0.06);
+}
+
+:root[data-theme='light'] .smodal-btn:hover:not(:disabled) {
+  background: rgb(0 0 0 / 0.1);
+}
+
+:root[data-theme='light'] .smodal-btn.is-primary {
+  background: #1d1d1f;
+  color: #ffffff;
+}
+
+:root[data-theme='light'] .smodal-orb-well {
+  background: radial-gradient(circle at 50% 35%, rgb(255 255 255 / 0.9), rgb(0 0 0 / 0.05));
+}
+
+:root[data-theme='light'] .smodal-emote-chip,
+:root[data-theme='light'] .smodal-eye-swatch,
+:root[data-theme='light'] .smodal-vessel-card,
+:root[data-theme='light'] .smodal-visual-card,
+:root[data-theme='light'] .smodal-pair-panel {
+  background: rgb(0 0 0 / 0.036);
+}
+
+:root[data-theme='light'] .smodal-emote-chip:hover,
+:root[data-theme='light'] .smodal-eye-swatch:hover,
+:root[data-theme='light'] .smodal-vessel-card:hover,
+:root[data-theme='light'] .smodal-visual-card:hover {
+  background: rgb(0 0 0 / 0.068);
+}
+
+:root[data-theme='light'] .smodal-emote-chip.is-active,
+:root[data-theme='light'] .smodal-eye-swatch.is-active,
+:root[data-theme='light'] .smodal-vessel-card.is-active,
+:root[data-theme='light'] .smodal-visual-card.is-active {
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.08);
+}
+
+:root[data-theme='light'] .smodal-swatch-preview.swatch-bg-solid {
+  background: linear-gradient(145deg, #f3f5f9 0%, #e4e8f0 100%);
+}
+
+/* ---- Light Opal Parity (system prefers-color-scheme: light) ---- */
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .smodal-backdrop {
+    background: rgb(15 20 30 / 0.24);
+  }
+
+  :root:not([data-theme='dark']) .smodal {
+    background: rgb(248 249 252 / 0.96);
+    box-shadow:
+      0 0 0 0.5px rgb(0 0 0 / 0.09),
+      inset 0 0.5px 0 rgb(255 255 255 / 0.9),
+      0 24px 64px rgb(0 0 0 / 0.14);
+  }
+
+  :root:not([data-theme='dark']) .smodal-head {
+    border-bottom: 0.5px solid rgb(0 0 0 / 0.07);
+  }
+
+  :root:not([data-theme='dark']) .smodal-search-wrap {
+    background: rgb(0 0 0 / 0.045);
+  }
+
+  :root:not([data-theme='dark']) .smodal-search-wrap:focus-within {
+    background: rgb(0 0 0 / 0.065);
+    box-shadow: inset 0 0 0 0.75px rgb(0 0 0 / 0.18);
+  }
+
+  :root:not([data-theme='dark']) .smodal-search-clear,
+  :root:not([data-theme='dark']) .smodal-close-btn {
+    background: rgb(0 0 0 / 0.05);
+  }
+
+  :root:not([data-theme='dark']) .smodal-search-clear:hover,
+  :root:not([data-theme='dark']) .smodal-close-btn:hover {
+    background: rgb(0 0 0 / 0.1);
+  }
+
+  :root:not([data-theme='dark']) .smodal-rail-btn:hover {
+    background: rgb(0 0 0 / 0.045);
+  }
+
+  :root:not([data-theme='dark']) .smodal-rail-btn.is-active {
+    background: rgb(0 0 0 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .smodal-rail-count {
+    background: rgb(0 0 0 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .smodal-card,
+  :root:not([data-theme='dark']) .smodal-empty {
+    background: rgb(0 0 0 / 0.032);
+  }
+
+  :root:not([data-theme='dark']) .smodal-divider {
+    background: rgb(0 0 0 / 0.07);
+  }
+
+  :root:not([data-theme='dark']) .smodal-segmented {
+    background: rgb(0 0 0 / 0.055);
+  }
+
+  :root:not([data-theme='dark']) .smodal-seg-btn.is-active {
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.09);
+  }
+
+  :root:not([data-theme='dark']) .smodal-seg-btn.is-super.is-active {
+    background: rgb(217 119 6 / 0.14);
+    color: #9a4a00;
+    box-shadow: none;
+  }
+
+  :root:not([data-theme='dark']) .smodal-switch-track {
+    background: rgb(0 0 0 / 0.15);
+  }
+
+  :root:not([data-theme='dark']) .smodal-switch-hit.is-on .smodal-switch-track {
+    background: #1d1d1f;
+  }
+
+  :root:not([data-theme='dark']) .smodal-switch-hit.is-on .smodal-switch-thumb {
+    background: #ffffff;
+  }
+
+  :root:not([data-theme='dark']) .smodal-btn {
+    background: rgb(0 0 0 / 0.06);
+  }
+
+  :root:not([data-theme='dark']) .smodal-btn:hover:not(:disabled) {
+    background: rgb(0 0 0 / 0.1);
+  }
+
+  :root:not([data-theme='dark']) .smodal-btn.is-primary {
+    background: #1d1d1f;
+    color: #ffffff;
+  }
+
+  :root:not([data-theme='dark']) .smodal-orb-well {
+    background: radial-gradient(circle at 50% 35%, rgb(255 255 255 / 0.9), rgb(0 0 0 / 0.05));
+  }
+
+  :root:not([data-theme='dark']) .smodal-emote-chip,
+  :root:not([data-theme='dark']) .smodal-eye-swatch,
+  :root:not([data-theme='dark']) .smodal-vessel-card,
+  :root:not([data-theme='dark']) .smodal-visual-card,
+  :root:not([data-theme='dark']) .smodal-pair-panel {
+    background: rgb(0 0 0 / 0.036);
+  }
+
+  :root:not([data-theme='dark']) .smodal-emote-chip:hover,
+  :root:not([data-theme='dark']) .smodal-eye-swatch:hover,
+  :root:not([data-theme='dark']) .smodal-vessel-card:hover,
+  :root:not([data-theme='dark']) .smodal-visual-card:hover {
+    background: rgb(0 0 0 / 0.068);
+  }
+
+  :root:not([data-theme='dark']) .smodal-emote-chip.is-active,
+  :root:not([data-theme='dark']) .smodal-eye-swatch.is-active,
+  :root:not([data-theme='dark']) .smodal-vessel-card.is-active,
+  :root:not([data-theme='dark']) .smodal-visual-card.is-active {
+    background: #ffffff;
+    box-shadow: 0 2px 10px rgb(0 0 0 / 0.08);
+  }
+
+  :root:not([data-theme='dark']) .smodal-swatch-preview.swatch-bg-solid {
+    background: linear-gradient(145deg, #f3f5f9 0%, #e4e8f0 100%);
+  }
+}
+
+/* ---- Responsive Mobile / iPhone (< 680px) ---- */
+
+@media (max-width: 679px) {
+  .smodal-backdrop {
+    padding: 0;
+    align-items: stretch;
+  }
+
+  .smodal {
+    width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .smodal-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    row-gap: 10px;
+    padding: 12px 14px;
+  }
+
+  .smodal-title {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .smodal-close-btn {
+    grid-column: 2;
+    grid-row: 1;
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .smodal-search-wrap {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    max-width: none;
+    min-height: 44px;
+  }
+
+  .smodal-search-clear {
+    width: 34px;
+    height: 34px;
+  }
+
+  .smodal-layout {
+    flex-direction: column;
+  }
+
+  .smodal-rail {
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 14px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    border-bottom: 0.5px solid var(--line);
+  }
+
+  .smodal-rail-btn {
+    width: auto;
+    flex-shrink: 0;
+    min-height: 44px;
+    padding: 0 14px;
+    border-radius: 999px;
+  }
+
+  .smodal-content {
+    padding: 16px 14px max(24px, env(safe-area-inset-bottom));
+  }
+
+  .smodal-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .smodal-row-control {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .smodal-seg-btn,
+  .smodal-btn,
+  .smodal-eye-swatch,
+  .smodal-emote-chip {
+    min-height: 44px;
+  }
+
+  .smodal-switch-hit {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .smodal-orb-stage {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .smodal-vessel-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .smodal-visual-grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ---- Reduced Motion Parity ---- */
+
+@media (prefers-reduced-motion: reduce) {
+  .smodal-backdrop,
+  .smodal {
+    animation: none;
+  }
+
+  .smodal-search-wrap,
+  .smodal-search-clear,
+  .smodal-close-btn,
+  .smodal-rail-btn,
+  .smodal-seg-btn,
+  .smodal-switch-track,
+  .smodal-switch-thumb,
+  .smodal-btn,
+  .smodal-emote-chip,
+  .smodal-eye-swatch,
+  .smodal-vessel-card,
+  .smodal-visual-card {
+    transition: none;
+  }
+}

@@ -6,7 +6,74 @@ import { createEffect } from 'solid-js';
 import type { PresenceEmote } from '../../shared/types.ts';
 import { fromStore } from './adapter.ts';
 import type { WebOrbProjection } from './state/presence.ts';
-import { eyeColorStore, type CompanionEyeColor } from './theme.ts';
+import {
+  COMPANION_VESSEL_FINISHES,
+  expressivityStore,
+  eyeColorStore,
+  vesselFinishStore,
+  type CompanionExpressivity,
+  type CompanionEyeColor,
+  type CompanionVesselFinish,
+} from './theme.ts';
+
+interface VesselPalette {
+  darkStops: [string, string, string];
+  lightStops: [string, string, string];
+  darkDome: string;
+  lightDome: string;
+  darkRim: string;
+  lightRim: string;
+  /** Optional subtle specular sheen band (Mercury chrome / Quartz frost / Bronze satin). */
+  darkSheen?: string;
+  lightSheen?: string;
+}
+
+const VESSEL_PALETTES: Record<CompanionVesselFinish, VesselPalette> = {
+  obsidian: {
+    darkStops: ['#141926', '#070910', '#020307'],
+    lightStops: ['#f7f9fc', '#e8edf5', '#cbd4e3'],
+    darkDome: 'rgba(255,255,255,0.34)',
+    lightDome: 'rgba(255,255,255,0.88)',
+    darkRim: 'rgba(255, 255, 255, 0.20)',
+    lightRim: 'rgba(15, 23, 42, 0.14)',
+  },
+  mercury: {
+    darkStops: ['#3e4552', '#1d212b', '#0a0c12'],
+    lightStops: ['#fafcff', '#dde3ed', '#b4bece'],
+    darkDome: 'rgba(240, 246, 255, 0.48)',
+    lightDome: 'rgba(255, 255, 255, 0.96)',
+    darkRim: 'rgba(235, 244, 255, 0.42)',
+    lightRim: 'rgba(15, 23, 42, 0.22)',
+    darkSheen: 'rgba(218, 228, 245, 0.18)',
+    lightSheen: 'rgba(255, 255, 255, 0.42)',
+  },
+  quartz: {
+    darkStops: ['#2b3240', '#181d28', '#0d1018'],
+    lightStops: ['#ffffff', '#eef2f9', '#dae2ef'],
+    darkDome: 'rgba(244, 248, 255, 0.42)',
+    lightDome: 'rgba(255, 255, 255, 0.96)',
+    darkRim: 'rgba(242, 247, 255, 0.34)',
+    lightRim: 'rgba(30, 41, 59, 0.14)',
+    darkSheen: 'rgba(226, 236, 255, 0.14)',
+    lightSheen: 'rgba(255, 255, 255, 0.50)',
+  },
+  bronze: {
+    darkStops: ['#30271f', '#18130f', '#0b0907'],
+    lightStops: ['#f4ede3', '#e0d5c6', '#c2b4a2'],
+    darkDome: 'rgba(242, 220, 194, 0.36)',
+    lightDome: 'rgba(255, 249, 240, 0.88)',
+    darkRim: 'rgba(236, 210, 178, 0.32)',
+    lightRim: 'rgba(68, 50, 34, 0.22)',
+    darkSheen: 'rgba(216, 184, 150, 0.15)',
+    lightSheen: 'rgba(255, 244, 228, 0.32)',
+  },
+};
+
+function expressivityRate(level: CompanionExpressivity): number {
+  if (level === 'quiet') return 0.65;
+  if (level === 'playful') return 1.24;
+  return 1.0;
+}
 
 interface EyePalette {
   darkMain: string;
@@ -83,6 +150,8 @@ export interface LivingOrbProps {
   progress?: number;
   size?: number;
   class?: string;
+  vesselFinish?: CompanionVesselFinish;
+  expressivity?: CompanionExpressivity;
 }
 
 function isLightTheme(): boolean {
@@ -117,10 +186,14 @@ function drawLivingOrbFrame(
   progress: number | undefined,
   light: boolean,
   eyeColor: CompanionEyeColor,
+  vesselFinish: CompanionVesselFinish,
+  expressivity: CompanionExpressivity,
 ): void {
   const cx = size * 0.5;
   const cy = size * 0.5;
   const r = size * 0.46;
+  const vesselPal = VESSEL_PALETTES[vesselFinish] ?? VESSEL_PALETTES.obsidian;
+  const tEff = t * expressivityRate(expressivity);
 
   ctx.clearRect(0, 0, size, size);
   ctx.save();
@@ -128,7 +201,7 @@ function drawLivingOrbFrame(
   ctx.arc(cx, cy, r, 0, Math.PI * 2);
   ctx.clip();
 
-  // 1. Vessel base: Smoked Obsidian (dark) vs Tactile Porcelain-Opal (light)
+  // 1. Vessel base: Sculpted Obsidian / Mercury / Quartz / Bronze across Dark Obsidian & Light Opal
   const vessel = ctx.createRadialGradient(
     cx - r * 0.32,
     cy - r * 0.36,
@@ -137,17 +210,41 @@ function drawLivingOrbFrame(
     cy,
     r * 1.08,
   );
-  if (light) {
-    vessel.addColorStop(0, '#f7f9fc');
-    vessel.addColorStop(0.65, '#e8edf5');
-    vessel.addColorStop(1, '#cbd4e3');
-  } else {
-    vessel.addColorStop(0, '#141926');
-    vessel.addColorStop(0.65, '#070910');
-    vessel.addColorStop(1, '#020307');
-  }
+  const stops = light ? vesselPal.lightStops : vesselPal.darkStops;
+  vessel.addColorStop(0, stops[0]);
+  vessel.addColorStop(0.65, stops[1]);
+  vessel.addColorStop(1, stops[2]);
   ctx.fillStyle = vessel;
   ctx.fillRect(0, 0, size, size);
+
+  // Subtle finish-specific optical luster (Mercury chrome band, Quartz frosted glow, Bronze satin sheen)
+  const sheenColor = light ? vesselPal.lightSheen : vesselPal.darkSheen;
+  if (sheenColor) {
+    ctx.save();
+    if (vesselFinish === 'mercury') {
+      const band = ctx.createLinearGradient(cx - r, cy - r * 0.55, cx + r, cy + r * 0.55);
+      band.addColorStop(0, 'rgba(255,255,255,0)');
+      band.addColorStop(0.46, sheenColor);
+      band.addColorStop(0.62, 'rgba(255,255,255,0)');
+      ctx.fillStyle = band;
+      ctx.fillRect(0, 0, size, size);
+    } else if (vesselFinish === 'quartz') {
+      const milky = ctx.createRadialGradient(cx, cy, r * 0.1, cx, cy, r * 0.96);
+      milky.addColorStop(0, sheenColor);
+      milky.addColorStop(0.75, 'rgba(255,255,255,0)');
+      milky.addColorStop(1, sheenColor);
+      ctx.fillStyle = milky;
+      ctx.fillRect(0, 0, size, size);
+    } else if (vesselFinish === 'bronze') {
+      const satin = ctx.createLinearGradient(cx - r * 0.85, cy - r, cx + r * 0.85, cy + r);
+      satin.addColorStop(0, sheenColor);
+      satin.addColorStop(0.55, 'rgba(255,255,255,0)');
+      satin.addColorStop(1, sheenColor);
+      ctx.fillStyle = satin;
+      ctx.fillRect(0, 0, size, size);
+    }
+    ctx.restore();
+  }
 
   // 2. Projection layer
   if (proj === 'needs_you') {
@@ -207,13 +304,14 @@ function drawLivingOrbFrame(
       const isHero = size >= 44;
 
         // Whisper-quiet warm subsurface cheek blush on joyful/happy/wink/love/proud hero orbs
-      if (isWarmBlush && isHero) {
+      if (isWarmBlush && isHero && expressivity !== 'quiet') {
         const bx = side * eyeW * 0.32;
         const by = eyeH * 0.66;
         const br = eyeW * 0.85;
         const bg = ctx.createRadialGradient(bx, by, 0, bx, by, br);
-        const blushAlphaLight = isProud ? 0.22 : 0.34;
-        const blushAlphaDark = isProud ? 0.20 : 0.30;
+        const exprMult = expressivity === 'playful' ? 1.18 : 1.0;
+        const blushAlphaLight = (isProud ? 0.22 : 0.34) * exprMult;
+        const blushAlphaDark = (isProud ? 0.20 : 0.30) * exprMult;
         bg.addColorStop(
           0,
           light
@@ -313,7 +411,7 @@ function drawLivingOrbFrame(
         const steps = 28;
         for (let i = 0; i <= steps; i++) {
           const frac = i / steps;
-          const ang = frac * turns * Math.PI * 2 * side + t * 2.4 * side;
+          const ang = frac * turns * Math.PI * 2 * side + tEff * 2.4 * side;
           const sr = maxR * frac;
           const sx = Math.cos(ang) * sr;
           const sy = Math.sin(ang) * sr;
@@ -442,15 +540,15 @@ function drawLivingOrbFrame(
       }
     } else {
       // Indeterminate progress sweep when `progress` is omitted
-      const head = -Math.PI * 0.5 + t * 2.1;
+      const head = -Math.PI * 0.5 + tEff * 2.1;
       ctx.beginPath();
       ctx.arc(cx, cy, ringR, head, head + Math.PI * 0.85);
       ctx.stroke();
     }
   } else if (proj === 'thinking' || proj === 'eclipse') {
-    const coreR = r * (proj === 'eclipse' ? 0.44 : 0.36 * (1 + 0.04 * Math.sin(t * 2.0)));
-    const ox = proj === 'eclipse' ? Math.sin(t * 0.6) * r * 0.05 : Math.cos(t * 1.3) * r * 0.035;
-    const oy = proj === 'eclipse' ? Math.cos(t * 0.5) * r * 0.025 : Math.sin(t * 1.1) * r * 0.035;
+    const coreR = r * (proj === 'eclipse' ? 0.44 : 0.36 * (1 + 0.04 * Math.sin(tEff * 2.0)));
+    const ox = proj === 'eclipse' ? Math.sin(tEff * 0.6) * r * 0.05 : Math.cos(tEff * 1.3) * r * 0.035;
+    const oy = proj === 'eclipse' ? Math.cos(tEff * 0.5) * r * 0.025 : Math.sin(tEff * 1.1) * r * 0.035;
     const halo = ctx.createRadialGradient(cx - ox * 1.1, cy - oy * 1.1, coreR * 0.72, cx, cy, coreR * 1.65);
     if (light) {
       halo.addColorStop(0, 'rgba(56, 189, 248, 0.85)');
@@ -484,7 +582,7 @@ function drawLivingOrbFrame(
     ctx.fill();
   } else if (proj === 'eureka') {
     // Clean Sculpted 3D Liquid-Glass Lightbulb (`Eureka` — iconic bulb + glowing filament + soft warm aura, zero busy rays)
-    const pulse = 0.5 + 0.5 * Math.sin(t * 3.4);
+    const pulse = 0.5 + 0.5 * Math.sin(tEff * 3.4);
     const by = cy - r * 0.16;
     const br = r * 0.36;
 
@@ -542,7 +640,7 @@ function drawLivingOrbFrame(
     ctx.restore();
   } else if (proj === 'raindrop') {
     const drawRipple = (phase: number, ox: number, oy: number) => {
-      const ph = (((t * 0.42 + phase) % 1) + 1) % 1;
+      const ph = (((tEff * 0.42 + phase) % 1) + 1) % 1;
       const life = Math.sin(ph * Math.PI);
       const rr = r * (0.12 + 0.70 * Math.pow(ph, 0.82));
       const rx = cx + ox * r;
@@ -600,7 +698,7 @@ function drawLivingOrbFrame(
       for (let i = 0; i <= steps; i++) {
         const u = (i / steps) * 2 - 1;
         const env = Math.cos(u * Math.PI * 0.5);
-        const y = cy + Math.sin(u * freq - t * 2.1 + phaseOffset) * amp * env;
+        const y = cy + Math.sin(u * freq - tEff * 2.1 + phaseOffset) * amp * env;
         const x = cx + u * r * 0.94;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
@@ -623,14 +721,14 @@ function drawLivingOrbFrame(
     cy - r * 0.42,
     r * 0.52,
   );
-  dome.addColorStop(0, light ? 'rgba(255,255,255,0.88)' : 'rgba(255,255,255,0.34)');
+  dome.addColorStop(0, light ? vesselPal.lightDome : vesselPal.darkDome);
   dome.addColorStop(1, 'rgba(255,255,255,0)');
   ctx.fillStyle = dome;
   ctx.fillRect(0, 0, size, size);
 
   ctx.restore();
 
-  ctx.strokeStyle = light ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.20)';
+  ctx.strokeStyle = light ? vesselPal.lightRim : vesselPal.darkRim;
   ctx.lineWidth = Math.max(0.75, size * 0.025);
   ctx.beginPath();
   ctx.arc(cx, cy, r, 0, Math.PI * 2);
@@ -640,6 +738,13 @@ function drawLivingOrbFrame(
 export function LivingOrb(props: LivingOrbProps) {
   let canvas: HTMLCanvasElement | undefined;
   const activeEyeColor = fromStore(eyeColorStore);
+  const activeVesselFinish = fromStore(vesselFinishStore);
+  const activeExpressivity = fromStore(expressivityStore);
+
+  const resolvedFinish = () => props.vesselFinish ?? activeVesselFinish();
+  const resolvedExpressivity = () => props.expressivity ?? activeExpressivity();
+  const resolvedSwatch = () =>
+    COMPANION_VESSEL_FINISHES.find((f) => f.id === resolvedFinish())?.swatch ?? '#2e3038';
 
   createEffect(
     () => ({
@@ -650,6 +755,8 @@ export function LivingOrb(props: LivingOrbProps) {
       // Subscribe to `activeEyeColor()` ONLY while rendering `eyes` so eye-color changes
       // never dispose or restart protected `needs_you` / `eureka` / wave animations.
       eyeColor: props.projection === 'eyes' ? activeEyeColor() : 'glacier',
+      vesselFinish: resolvedFinish(),
+      expressivity: resolvedExpressivity(),
     }),
     (cfg) => {
       const el = canvas;
@@ -690,6 +797,8 @@ export function LivingOrb(props: LivingOrbProps) {
           cfg.progress,
           isLightTheme(),
           cfg.eyeColor,
+          cfg.vesselFinish,
+          cfg.expressivity,
         );
         ctx.restore();
       };
@@ -778,8 +887,25 @@ export function LivingOrb(props: LivingOrbProps) {
       ref={(el) => {
         canvas = el;
       }}
-      class={['living-orb-canvas', props.class]}
-      style={{ width: pxSize(), height: pxSize(), display: 'block', 'flex-shrink': '0' }}
+      data-vessel-finish={resolvedFinish()}
+      data-expressivity={resolvedExpressivity()}
+      class={[
+        'living-orb-canvas',
+        `orb-vessel-${resolvedFinish()}`,
+        {
+          'orb-expressivity-quiet': resolvedExpressivity() === 'quiet',
+          'orb-expressivity-balanced': resolvedExpressivity() === 'balanced',
+          'orb-expressivity-playful': resolvedExpressivity() === 'playful',
+        },
+        props.class,
+      ]}
+      style={{
+        width: pxSize(),
+        height: pxSize(),
+        display: 'block',
+        'flex-shrink': '0',
+        '--orb-vessel-swatch': resolvedSwatch(),
+      }}
       aria-hidden="true"
     />
   );
