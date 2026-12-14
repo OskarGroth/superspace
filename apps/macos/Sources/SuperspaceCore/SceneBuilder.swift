@@ -522,7 +522,7 @@ public enum SceneBuilder {
             height: CGFloat(composerH)
         )
         let workspaceCompRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expClamped))
-        let fullAmbientW: CGFloat = min(500, CGFloat(W) - 48)
+        let fullAmbientW: CGFloat = min(580, CGFloat(W) - 48)
         let tuckedOrbSize: CGFloat = 44
         let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
         let ambientCapsuleH: CGFloat = tuckedOrbSize + (CGFloat(composerH) - tuckedOrbSize) * CGFloat(ambientPillExpand)

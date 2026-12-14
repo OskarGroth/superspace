@@ -375,6 +375,20 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "term-copy:\(blockId)", title: explicit ?? "Copy command output", approvalSnapshot: nil)
         case .askAgentTerminalBlock(let blockId):
             return ButtonDescriptor(key: "term-ask:\(blockId)", title: explicit ?? "Ask agent about command", approvalSnapshot: nil)
+        case .toggleDiffFilesExpanded:
+            return ButtonDescriptor(key: "diff-files-expand:\(sid)", title: explicit ?? "Toggle all changed files", approvalSnapshot: nil)
+        case .toggleDiffFileReviewed(let path):
+            return ButtonDescriptor(key: "diff-review:\(sid):\(path)", title: explicit ?? "Toggle reviewed for \(path)", approvalSnapshot: nil)
+        case .stepDiffHunk(let dir):
+            return ButtonDescriptor(key: "diff-hunk-step:\(dir >= 0 ? "next" : "prev")", title: explicit ?? (dir >= 0 ? "Next diff hunk" : "Previous diff hunk"), approvalSnapshot: nil)
+        case .jumpToNextUnreviewedDiffFile:
+            return ButtonDescriptor(key: "diff-next-unreviewed:\(sid)", title: explicit ?? "Next unreviewed file", approvalSnapshot: nil)
+        case .askAgentDiffHunk(let path, let hunkIndex):
+            return ButtonDescriptor(key: "diff-ask:\(sid):\(path):\(hunkIndex)", title: explicit ?? "Ask agent about diff hunk", approvalSnapshot: nil)
+        case .stageClipboardContext:
+            return ButtonDescriptor(key: "ambient-clipboard", title: explicit ?? "Stage clipboard context", approvalSnapshot: nil)
+        case .snapFrontmostExternalApp:
+            return ButtonDescriptor(key: "ambient-snap-app", title: explicit ?? "Snap frontmost app window", approvalSnapshot: nil)
         case .selectSession(let targetSid):
             let title = explicit ?? (state.sessions.first(where: { $0.id == targetSid })?.title ?? "Session")
             return ButtonDescriptor(key: "session:\(targetSid)", title: "Session: \(title)", approvalSnapshot: nil)
