@@ -775,6 +775,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.currentStreamId = nil
             s.earlierCursor = nil
             s.loadingEarlier = false
+            s.loadingSessionHistory = false
             s.entries = []
             s.flowSnapshot = nil
             s.selectedFlowItemId = nil
@@ -1175,6 +1176,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.currentStreamId = nil
         s.earlierCursor = nil
         s.loadingEarlier = false
+        s.loadingSessionHistory = !self.offlineOnly && !sessionId.hasPrefix("offline-")
         if let snap = s.orchestrationSnapshot {
             let inSameLineage = (snap.rootSessionId == sessionId) || snap.nodes.contains(where: { $0.id == sessionId })
             if inSameLineage {
@@ -5744,6 +5746,14 @@ public final class SuperspaceClient: @unchecked Sendable {
                     self.fetchCheckpoints(for: sessionId)
                 }
             }
+        } else if type == "missing" {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state, s.activeSessionId == sessionId else { return }
+                if s.loadingSessionHistory {
+                    s.loadingSessionHistory = false
+                    s.markDirty()
+                }
+            }
         }
     }
 
@@ -5896,6 +5906,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.currentStreamId = streamId
         s.earlierCursor = cursor
         s.loadingEarlier = false
+        s.loadingSessionHistory = false
         var nextEntries = Array(parsedItems.map(\.entry).suffix(2500))
         if !remainingOutbox.isEmpty {
             nextEntries.append(contentsOf: remainingOutbox.map { $0.toChatEntry() })
@@ -5935,6 +5946,10 @@ public final class SuperspaceClient: @unchecked Sendable {
 
         guard let s = self.state, s.activeSessionId == sessionId else { return }
         var changed = false
+        if s.loadingSessionHistory {
+            s.loadingSessionHistory = false
+            changed = true
+        }
         if !toolOutputs.isEmpty {
             for (tid, outText) in toolOutputs {
                 s.toolOutputsById[tid] = outText

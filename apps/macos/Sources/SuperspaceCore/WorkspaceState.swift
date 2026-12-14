@@ -2376,6 +2376,7 @@ public final class WorkspaceState: @unchecked Sendable {
                     composerContainsRepoCode = restored.isEmpty ? false : (composerDraftContainsRepoCodeBySession[nextSid] ?? false)
                     pendingAttachments = pendingAttachmentsBySession[nextSid] ?? []
                 } else {
+                    loadingSessionHistory = false
                     composerEditor.reset(text: "")
                     composerContainsRepoCode = false
                     pendingAttachments = []
@@ -2392,6 +2393,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var currentStreamId: String? = nil
     public var earlierCursor: String? = nil
     public var loadingEarlier: Bool = false
+    /// True from `selectSession` until the newly selected thread's initial SSE transcript snapshot (`reset` / `missing`) arrives.
+    public var loadingSessionHistory: Bool = false
     public var entries: [ChatEntry] = []
     public var livePartialText: String? = nil
     public var livePhase: String = "idle" {

@@ -929,9 +929,24 @@ public enum ChatView {
         // Empty-Stage Living Glass Companion Hero anchor: ChatView computes the centered 116pt anchor
         // while SkyOverlayView flies the ONE unified Living Glass sphere smoothly between Hero & Sky Capsule!
         // Never float above an active approval card (keeps approval buttons unobstructed & clickable).
-        if visibleBlocks.isEmpty && !state.loadingEarlier
-            && state.pendingRequests.isEmpty && state.livePendingCount == 0
-            && splitChatAlpha > 0.05 && threadH >= 190 {
+        // While switching threads (`loadingSessionHistory` with empty transient buffer), preserve the current
+        // hero state until the initial snapshot arrives so Ari never jumps out of the composer and snaps back.
+        let canShowHero = state.pendingRequests.isEmpty && state.livePendingCount == 0
+            && splitChatAlpha > 0.05 && threadH >= 190
+        if state.loadingSessionHistory && state.entries.isEmpty && canShowHero {
+            if state.heroCompanionVisible {
+                let heroSize: Float = min(124, max(84, min(cw * 0.28, threadH * 0.34)))
+                let heroX = cx + (cw - heroSize) * 0.5
+                let heroY = threadTop + (threadH - heroSize) * 0.44
+                state.heroOrbAnchorRectPt = CGRect(
+                    x: CGFloat(heroX), y: CGFloat(heroY),
+                    width: CGFloat(heroSize), height: CGFloat(heroSize)
+                )
+            }
+        } else if state.entries.isEmpty && visibleBlocks.isEmpty
+            && !state.loadingEarlier
+            && !isWorking && (state.livePartialText?.isEmpty ?? true)
+            && canShowHero {
             let heroSize: Float = min(124, max(84, min(cw * 0.28, threadH * 0.34)))
             let heroX = cx + (cw - heroSize) * 0.5
             let heroY = threadTop + (threadH - heroSize) * 0.44

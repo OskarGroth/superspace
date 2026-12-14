@@ -14263,4 +14263,87 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(reloaded.backdropStyle, .caustics)
         XCTAssertFalse(reloaded.autoCheckUpdates)
     }
+
+    func testThreadSwitchDoesNotBounceHeroOrbDuringHistoryLoad() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.activeSessionId = "thread-a"
+        state.entries = [
+            ChatEntry(id: "e1", kind: "user", text: "Hello Ari", toolName: nil, isError: false)
+        ]
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let virt = ChatVirtualizer()
+        let palette = CommandPaletteController()
+        let web = StubWebProvider()
+        let term = StubTerminalProvider()
+        let imgCache = ChatImageTextureCache(device: device)
+
+        func renderAndStep(frames: Int = 6) {
+            for _ in 0..<frames {
+                let ctx = RenderContext(atlas: atlas, selection: sel)
+                _ = SceneBuilder.build(
+                    ctx: ctx,
+                    state: state,
+                    chatVirtualizer: virt,
+                    commandPalette: palette,
+                    webProvider: web,
+                    terminalProvider: term,
+                    imageCache: imgCache,
+                    isRemoteTerminalConnected: false,
+                    remoteTerminalStatusLabel: nil,
+                    windowW: 1280,
+                    windowH: 820,
+                    scale: 2.0,
+                    useNativeOverlayComposer: false,
+                    onRequestSessionImage: nil
+                )
+                state.stepSprings(dt: 1.0 / 60.0)
+            }
+        }
+
+        // 1. Populated thread A: orb stays docked in composer (`flight == 0`)
+        renderAndStep()
+        XCTAssertFalse(state.heroCompanionVisible)
+        XCTAssertEqual(state.heroOrbFlightSpring.position, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(state.heroOrbFlightSpring.target, 0.0, accuracy: 0.0001)
+
+        // 2. Switching to populated thread B clears entries transiently while `loadingSessionHistory` is true:
+        //    Ari MUST NOT jump out of the composer into hero flight during SSE load!
+        state.activeSessionId = "thread-b"
+        state.loadingSessionHistory = true
+        state.entries = []
+        renderAndStep(frames: 12)
+        XCTAssertFalse(state.heroCompanionVisible, "Transient empty buffer while switching threads must not trigger hero companion")
+        XCTAssertEqual(state.heroOrbFlightSpring.target, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(state.heroOrbFlightSpring.position, 0.0, accuracy: 0.0001)
+
+        // 3. Thread B history arrives -> still docked cleanly at 0
+        state.loadingSessionHistory = false
+        state.entries = [
+            ChatEntry(id: "e2", kind: "assistant", text: "Thread B loaded", toolName: nil, isError: false)
+        ]
+        renderAndStep()
+        XCTAssertFalse(state.heroCompanionVisible)
+        XCTAssertEqual(state.heroOrbFlightSpring.position, 0.0, accuracy: 0.0001)
+
+        // 4. Switching to a genuinely empty new thread C -> stays docked while loading, then flies smoothly up once snapshot confirms empty
+        state.activeSessionId = "thread-c"
+        state.loadingSessionHistory = true
+        state.entries = []
+        renderAndStep(frames: 4)
+        XCTAssertFalse(state.heroCompanionVisible)
+        state.loadingSessionHistory = false
+        renderAndStep(frames: 4)
+        XCTAssertTrue(state.heroCompanionVisible)
+        XCTAssertEqual(state.heroOrbFlightSpring.target, 1.0, accuracy: 0.0001)
+
+        // 5. Switching from empty thread C to empty thread D while loading preserves hero state without dipping/bouncing
+        state.activeSessionId = "thread-d"
+        state.loadingSessionHistory = true
+        state.entries = []
+        renderAndStep(frames: 6)
+        XCTAssertTrue(state.heroCompanionVisible)
+        XCTAssertEqual(state.heroOrbFlightSpring.target, 1.0, accuracy: 0.0001)
+    }
 }
