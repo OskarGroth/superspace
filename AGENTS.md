@@ -24,7 +24,7 @@ Before designing a new subsystem (multi-model runners, worktrees, plugin/extensi
 
 - Own the requested outcome end-to-end: investigate, design cleanly, implement, test, and verify in the running surface when user-facing behavior changes.
 - Prefer the simplest complete solution at the right layer, and remove obsolete paths when replacing them.
-- For substantive changes (shared contracts, data/state, security/privacy, multi-agent messaging, new backends), get an independent review (e.g., another model family or fresh reviewer) before merging.
+- **PR-first delivery:** Never push directly to `main`. Work on a focused branch or worktree, open a PR with plain-English evidence, obtain an independent cross-model review for substantive changes, and squash-merge only the exact verified head SHA (`gh pr merge --squash --delete-branch --match-head-commit <sha>`). See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#engineering-workflow) for the fast vs. substantive lane and escalation rules.
 - Use focused tests for deterministic logic, `npm run typecheck` and `npm run lint` for TS/Solid changes, and the running UI (with synthetic data via `tools/demo.ts` or throwaway sessions) to verify visible behavior. Never weaken a required invariant to get a pass.
 - Summarize work in plain English: what changed for the user, what was actually observed vs. simulated, and any open decision or remaining risk.
 - Keep docs concise and single-owner: update the canonical doc rather than copying rules across files.

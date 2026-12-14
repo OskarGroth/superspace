@@ -42,16 +42,24 @@ It combines **T3 Code’s** BYOS multi-model control, **bb’s** malleable works
 
 ## Engineering workflow
 
-### Independent review
-Substantive changes (shared contracts, host/runner behavior, security/privacy, database migrations, multi-model messaging, desktop IPC) should receive an independent review before merging. Provide the actual diff, requirements, and verification evidence.
+### Issues & priorities
+- Track substantial outcomes as GitHub issues (`area:*` + `status:ready` / `status:active` / `status:blocked` / `needs:oskar`). An outcome is a user-visible result worth prioritizing and accepting — not a file or line count.
+- Keep the pinned **Current priorities** issue (#1) concise and updated in place (Now / Next / Needs maintainer decision). Keep private ops or research notes strictly in gitignored `AGENTS.local.md` and `docs/private/` — never in public issues or PRs.
+
+### Branches, PRs & merge discipline
+- **`main` is the single trunk** and is updated only via Pull Requests (never direct pushes). Work in focused topic branches (`feat/...`, `fix/...`, `chore/...`) or dedicated worktrees (`../superspace-worktrees/<slug>`, never `/tmp`), and delete branches on merge.
+- **Fast lane (surgical fixes / low-risk tweaks):** Branch → PR with plain-English summary & verification → green CI (`Host, Web & Site` + `Native macOS`) → SHA-locked squash merge. Independent review may be skipped with a 1-line trivial rationale in the PR body.
+- **Substantive lane (features, shared contracts, host/runner behavior, security/updater/signing, AX/IME, multi-agent messaging, data/state):** Linked GitHub issue → open PR early → run a **blind independent review** (another model family or fresh read-only reviewer given the actual diff, requirements, and evidence) and record reviewer, reviewed SHA, and finding dispositions in the PR → resolve material findings → SHA-locked squash merge (`gh pr merge --squash --delete-branch --match-head-commit <sha>`).
+- **Escalation (`needs:oskar`):** Routine/approved fixes merge once CI and required review pass. Always pause for explicit maintainer approval before merging or executing: (1) unapproved product direction changes, (2) protected actions (public releases, production deploys, credentials, deletions, paid spend), (3) changes to approval/authority rules (`AGENTS.md`, workflow policies), or (4) unresolved disagreements with an independent reviewer.
+- **Plain-English PR & closeout summaries:** Lead with what changed for the user, what was actually observed in the running app vs. unit-tested, any remaining risk, and explicitly separate *merged to `main`* from *released/deployed*. Use `Closes #N` only when the full promised outcome is complete.
 
 ### Verification
-- Run focused tests (`npm test`), `npm run typecheck`, `npm run lint`, and `npm run build` for server/web changes, plus `cd apps/macos && swift build && swift test` (0 warnings, zero `import AppKit`/`import SwiftUI` in `SuperspaceCore`) for native macOS changes. See [TESTING.md](TESTING.md) for test lanes and `npm run contract` (required after Claude Code or Agent SDK updates).
+- Run focused tests (`npm test`), `npm run typecheck`, `npm run lint`, and `npm run build` for server/web changes, plus `cd apps/macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors` (0 warnings, zero `import AppKit`/`import SwiftUI` in `SuperspaceCore`) and `.build/debug/superspace-metal --verify-ax` for native macOS changes. See [TESTING.md](TESTING.md) for test lanes and `npm run contract` (required after Claude Code or Agent SDK updates).
 - For any visible UI change, verify it in the running surface (desktop and phone width) using synthetic data (`tools/demo.ts`) on a separate `PORT`.
 
-### Branches & shared state
-- Work in clean branches or dedicated worktrees and delete branches once merged.
+### Worktrees & shared state
 - Remember that worktrees share `~/.claude`, `~/.codex`, local ports, subscription limits, and the installed LaunchAgent (`dev.superspace.host` on port `4317`). Always use a separate `PORT` for dev runs and stop temporary servers when done.
+- Before removing any worktree, check `git -C <worktree> status --ignored --porcelain` so ignored scratch/logs aren't lost silently.
 
 ## Context map
 
