@@ -1,7 +1,7 @@
-/* Superspace.sh — Quiet Obsidian Sci-Fi & Borderless Gestalt Minimalism
- * Faithful to .agents/skills/superspace-ui-craft/SKILL.md:
- * - Zero background shader noise (pure Obsidian Void & Nordic Daylight parity)
- * - 100% borderless Gestalt flat tonal stepping on open flow surfaces (zero stroked pills/cards/boxes)
+/* Superspace.sh — Dark Obsidian & Light Opal Open-Canvas Minimalism
+ * Faithful to docs/design/README.md and .agents/skills/superspace-ui-craft/SKILL.md:
+ * - Zero background shader noise (pure Dark Obsidian & Light Opal parity)
+ * - Borderless flat tonal stepping on open flow surfaces (zero stroked pills/cards/boxes)
  * - Crisp 1px inner viewport frame strictly on the bounded product screenshot viewport
  * - Sentence-case typography everywhere (zero ALL-CAPS tracked labels)
  * - Strictly monochrome neutral focus rings and controls (zero decorative amber chrome)
@@ -387,7 +387,7 @@ html[data-theme='light'] .seg-btn.active {
   color: var(--muted);
 }
 
-/* ── Open-Canvas Gestalt Sections (Separated by Whitespace, Zero Heavy Lines) ── */
+/* ── Open-Canvas Sections (Separated by Whitespace, Zero Heavy Lines) ── */
 .section {
   padding: 108px 0;
 }
@@ -419,7 +419,7 @@ html[data-theme='light'] .seg-btn.active {
   color: var(--text-soft);
 }
 
-/* ── Borderless 2×2 Gestalt Architecture Grid ── */
+/* ── Borderless 2×2 Architecture Grid ── */
 .pillars-grid {
   margin-top: 56px;
   display: grid;

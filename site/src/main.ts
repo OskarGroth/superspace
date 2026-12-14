@@ -13,28 +13,38 @@ let currentStageKey = 'constellation';
 const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; mobile?: boolean }> = {
   constellation: {
     src: '/hero-desktop.png',
-    alt: 'Superspace workspace showing live multi-agent Constellation, rich Markdown, and floating composer',
-    caption: 'Multi-agent Constellation — watch parallel workers, blind audits, and handoffs replay step by step.',
+    alt: 'Superspace pure-Metal workspace with multi-agent Constellation over Obsidian Fold, rich Markdown, and Ari Companion Orb',
+    caption: 'Multi-agent Constellation over living Obsidian Fold shaders, with parallel workers, blind audits, and step-by-step replay.',
+  },
+  ari: {
+    src: '/hero-ari.png',
+    alt: 'Ari Companion Orb refracting Opal Horizon in full-duplex Voice Mode above a floating Decision Card',
+    caption: 'Ari, your default customizable Companion Orb, with full-duplex local voice, live backdrop refraction, and floating Decision Cards.',
+  },
+  swiftui: {
+    src: '/hero-swiftui.png',
+    alt: 'Live compiled SwiftUI #Preview running inside a Seatbelt sandbox and streamed over Mach IOSurface beside the chat thread',
+    caption: 'Live SwiftUI #Preview and embedded iOS Simulator streamed straight into Metal over Mach IOSurface inside a Seatbelt sandbox.',
   },
   approval: {
     src: '/hero-approval.png',
-    alt: 'Superspace explicit approval card floating over syntax-highlighted git diff',
-    caption: 'Explicit optical glass approvals — high-risk shell commands lead with Deny over live syntax-highlighted diffs.',
+    alt: 'Adaptive Flow Focus mode presenting a single high-signal agent decision over living Obsidian Fold',
+    caption: 'Adaptive Flow surfaces the single decision that matters now, keeping approvals explicit and the canvas uncluttered.',
   },
   multislot: {
     src: '/hero-multislot.png',
-    alt: 'Superspace multi-slot workspace with Chat, Changes diff, and bounded PTY terminal side-by-side',
-    caption: 'Multi-slot canvas — Chat, syntax-highlighted Changes, and a native PTY terminal side by side at 120Hz.',
+    alt: 'Superspace multi-slot open canvas with Chat, multi-file Changes diff, and native OSC 133 PTY terminal',
+    caption: 'Multi-slot open canvas combining Chat, syntax-highlighted multi-file Changes, and a native OSC 133 terminal at 120Hz.',
   },
   light: {
     src: '/hero-daylight.png',
-    alt: 'Superspace light appearance with Constellation Replay scrubber mid-run',
-    caption: 'Full light and dark appearance parity — live-animated directly in the Metal compositor.',
+    alt: 'Superspace Light Opal appearance with Opal Horizon backdrop and Constellation Replay scrubber mid-run',
+    caption: 'Full Dark Obsidian and Light Opal parity rendered directly on Metal with pearlescent Opal Horizon optics.',
   },
   mobile: {
     src: '/hero-mobile.png',
-    alt: 'Superspace on iPhone Safari over Tailscale — full thread, 1-tap approvals, and local Metal Whisper dictation',
-    caption: 'iPhone over Tailscale Serve — pair in two seconds via 60s QR code for approvals and local Whisper dictation.',
+    alt: 'Superspace on iPhone Safari over Tailscale with full thread, 1-tap approvals, and local Metal Whisper dictation',
+    caption: 'iPhone over private Tailscale Serve, paired in two seconds via 60s QR code for approvals and local Whisper dictation.',
     mobile: true,
   },
 };

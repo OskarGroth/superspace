@@ -5195,7 +5195,7 @@ public final class WorkspaceState: @unchecked Sendable {
                     role: "auditor",
                     reviewOf: "demo-orch",
                     status: "needs_you",
-                    statusNote: "Waiting for Oskar: confirm redaction scope for mail summaries.",
+                    statusNote: "Waiting for review: confirm redaction scope for mail summaries.",
                     createdAt: baseTs + 180_000,
                     lastActivity: baseTs + 240_000
                 ),
