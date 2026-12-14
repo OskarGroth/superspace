@@ -698,6 +698,7 @@ public final class WorkspaceController {
             )
 
         case .selectDiffFile(let path):
+            pauseFollowIfUserNavigated(reason: "selectDiffFile")
             state.selectedDiffFilePath = path
             state.activeDiffHunkIndex = 0
             state.diffScrollSpring.snap(to: 0)
@@ -1110,6 +1111,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .focusSlot(let idx):
+            pauseFollowIfUserNavigated(reason: "focusSlot")
             if idx >= 0 && idx < state.companionSlots.count {
                 state.activeFullscreenSlotIndex = idx
                 state.markDirty()
@@ -1185,6 +1187,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .swiftuiSetMode(let mode):
+            pauseFollowIfUserNavigated(reason: "swiftuiSetMode")
             let changed = (state.swiftuiPreviewMode != mode)
             if changed {
                 if state.focusTarget == .swiftuiPreview {
@@ -1511,6 +1514,7 @@ public final class WorkspaceController {
             peekFlowProof(proof)
 
         case .acceptPendingPeekOffer:
+            pauseFollowIfUserNavigated(reason: "acceptPeekOffer")
             guard let offer = state.pendingPeekOffer else { return }
             state.pendingPeekOffer = nil
             let normalizedOfferKind = offer.kind.lowercased()
@@ -2183,6 +2187,10 @@ public final class WorkspaceController {
         } else if targetSlot == .surface {
             state.sceneMode = .nativeSurface
         }
+        // Clear foreign-viewport keyboard focus whenever automatic Follow swaps content so typed keys never hit swapped targets.
+        if state.focusTarget == .webPreview || state.focusTarget == .terminal || state.focusTarget == .swiftuiPreview {
+            setFocus(.composer)
+        }
         if hadWeb != state.hasWebSlotOpen || targetSlot == .web {
             state.onWebContentChanged?()
         }
@@ -2191,7 +2199,8 @@ public final class WorkspaceController {
     }
 
     /// Handles a newly arrived living proof signal (`.swiftuiPreview`, `.macApp`, `.simulator`, `.artifact`, `.diffs`).
-    /// - Deduplicates identical consecutive proof signals by stable key.
+    /// - Strictly rejects cross-session mismatched signals before updating any offers, dedupe keys, or slots.
+    /// - Uses revision-aware identities and enforces priority so lower-priority refreshes don't displace fresh higher-priority proof.
     /// - When `followProofEnabled == false`: NEVER steals focus or mutates occupied slots; populates `pendingPeekOffer`
     ///   (without downgrading an already-shown higher-priority offer).
     /// - When `followProofEnabled == true`: respects blocking runtime approvals and open modal sheets/Voice Mode,
@@ -2202,23 +2211,35 @@ public final class WorkspaceController {
         kind: ProofSignalKind,
         label: String,
         artifactId: String? = nil,
-        sessionId: String? = nil
+        sessionId: String? = nil,
+        revisionKey: String? = nil
     ) -> Bool {
+        // Strict cross-session ownership validation (P1-2): reject mismatched signals before mutating anything!
+        if let incomingSid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !incomingSid.isEmpty,
+           let activeSid = state.activeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeSid.isEmpty,
+           incomingSid != activeSid {
+            return false
+        }
+
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayLabel = trimmedLabel.isEmpty ? kind.rawValue : trimmedLabel
         let effectiveSession = sessionId ?? state.activeSessionId ?? ""
-        let stableKey = "\(kind.rawValue)|\(effectiveSession)|\(artifactId ?? "")|\(displayLabel)"
+
+        let resolvedArtifact = (artifactId?.isEmpty == false) ? state.resolvedSpaceArtifact(id: artifactId!) : nil
+        let resolvedArtifactKind = resolvedArtifact?.kind
+        let effectiveRevision: String = {
+            if let rev = revisionKey, !rev.isEmpty { return rev }
+            if let art = resolvedArtifact { return "rev:\(art.revision)" }
+            return displayLabel
+        }()
+        let stableKey = "\(kind.rawValue)|\(effectiveSession)|\(artifactId ?? "")|\(effectiveRevision)"
 
         // Deduplicate identical repeated updates so we never churn slots or whispers.
         if state.lastFollowedProofKey == stableKey {
             return false
         }
-
-        // Resolve canonical offer kind string for artifact signals so Peek opens the right slot kind.
-        let resolvedArtifactKind: String? = {
-            guard let aid = artifactId, !aid.isEmpty else { return nil }
-            return state.resolvedSpaceArtifact(id: aid)?.kind
-        }()
 
         // Follow OFF: strictly non-destructive — NEVER steal focus or mutate companionSlots!
         if !state.followProofEnabled {
@@ -2250,7 +2271,16 @@ public final class WorkspaceController {
             return false
         }
 
+        // Priority hold: do not let a lower-priority background diffs refresh immediately stomp
+        // a freshly surfaced higher-priority proof (SwiftUI Preview / Mac App / Simulator / Artifact) within 10 seconds.
+        if kind == .diffs && kind.priorityRank < state.lastFollowedProofPriority,
+           (state.elapsedTime - state.lastFollowedProofTime) < 10.0 {
+            return false
+        }
+
         state.lastFollowedProofKey = stableKey
+        state.lastFollowedProofPriority = kind.priorityRank
+        state.lastFollowedProofTime = state.elapsedTime
         if state.pendingPeekOffer != nil {
             state.pendingPeekOffer = nil
         }
@@ -2311,15 +2341,40 @@ public final class WorkspaceController {
             state.triggerErrorWince()
         } else if nextPhase == .running && prevPhase != .running
             && (state.followProofEnabled || !state.companionSlots.contains(.swiftui)) {
-            if state.swiftuiPreviewMode == .simulator {
-                onProofSignalArrived(kind: .simulator, label: "iOS Simulator", sessionId: state.activeSessionId)
-            } else {
-                let title = state.activeSwiftUIArtifact?.title ?? "SwiftUI Preview"
+            switch state.swiftuiPreviewMode {
+            case .simulator:
+                onProofSignalArrived(
+                    kind: .simulator,
+                    label: "iOS Simulator",
+                    sessionId: state.activeSessionId,
+                    revisionKey: "sim:\(state.selectedSimulatorUDID ?? "default"):\(Int(state.elapsedTime * 10))"
+                )
+            case .projectPreview:
+                // Never fall back to an unrelated SwiftUI artifact when a Project #Preview just completed!
+                let projItem = state.swiftuiProjectPreviews.first(where: { $0.id == state.selectedSwiftUIProjectPreviewId })
                 onProofSignalArrived(
                     kind: .swiftuiPreview,
+                    label: projItem?.title ?? "SwiftUI Preview",
+                    artifactId: nil,
+                    sessionId: state.activeSessionId,
+                    revisionKey: "proj:\(state.selectedSwiftUIProjectPreviewId ?? "default"):\(Int(state.elapsedTime * 10))"
+                )
+            case .artifact:
+                let art = state.activeSwiftUIArtifact
+                onProofSignalArrived(
+                    kind: .swiftuiPreview,
+                    label: art?.title ?? "SwiftUI Preview",
+                    artifactId: art?.id,
+                    sessionId: art?.sessionId ?? state.activeSessionId,
+                    revisionKey: art.map { "rev:\($0.revision)" }
+                )
+            case .macApp:
+                let title = state.selectedMacAppTarget?.name ?? "Mac App"
+                onProofSignalArrived(
+                    kind: .macApp,
                     label: title,
-                    artifactId: state.activeSwiftUIArtifact?.id,
-                    sessionId: state.activeSessionId
+                    sessionId: state.activeSessionId,
+                    revisionKey: "macapp:\(state.selectedMacAppTargetId ?? title):\(Int(state.elapsedTime * 10))"
                 )
             }
         }

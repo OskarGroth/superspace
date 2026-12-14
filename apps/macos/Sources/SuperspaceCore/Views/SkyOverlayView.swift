@@ -1565,12 +1565,14 @@ public enum SkyOverlayView {
         ctx.activeLayer = .skyTop
         defer { ctx.activeLayer = prevLayer }
 
-        let inset: Float = 12.0
-        let popW: Float = min(232.0, max(172.0, windowW - inset * 2.0))
-        let rowH: Float = 32.0
-        let padY: Float = 6.0
+        let inset: Float = min(12.0, max(4.0, min(windowW, windowH) * 0.06))
+        let maxAvailW = max(80.0, windowW - inset * 2.0)
+        let maxAvailH = max(80.0, windowH - inset * 2.0)
+        let popW: Float = min(232.0, maxAvailW)
         let rowCount: Int = 5
-        let popH: Float = padY * 2.0 + Float(rowCount) * rowH
+        let padY: Float = min(6.0, max(2.0, maxAvailH * 0.04))
+        let rowH: Float = min(32.0, max(16.0, (maxAvailH - padY * 2.0) / Float(rowCount)))
+        let popH: Float = min(maxAvailH, padY * 2.0 + Float(rowCount) * rowH)
 
         let orbCenter = state.lastSkyOrbCenterPt ?? CGPoint(x: capsuleRect.minX + 22, y: capsuleRect.midY)
         let orbSize = max(20.0, state.lastSkyOrbSizePt)

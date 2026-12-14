@@ -459,7 +459,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     kind: kind,
                     label: art.title,
                     artifactId: art.id,
-                    sessionId: self.state.activeSessionId
+                    sessionId: art.sessionId,
+                    revisionKey: "rev:\(art.revision)"
                 )
                 self.requestRender()
             }
@@ -468,10 +469,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self else { return }
             guard self.state.followProofEnabled, !changes.files.isEmpty else { return }
             let noun = changes.files.count == 1 ? "changed file" : "changed files"
+            let diffSig = changes.files.map { "\($0.path):\($0.added):\($0.removed)" }.joined(separator: ",")
             self.controller.onProofSignalArrived(
                 kind: .diffs,
                 label: "\(changes.files.count) \(noun)",
-                sessionId: sid
+                sessionId: sid,
+                revisionKey: "diffs:\(diffSig)"
             )
             self.requestRender()
         }
@@ -3947,6 +3950,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 break
             }
         }
+        if state.showOrbQuickMenu {
+            controller.handle(action: .dismissOrbQuickMenu)
+            return
+        }
         if state.expansionSpring.position < 0.5,
            !state.newSessionSheet.isOpen,
            !state.pairHostSheet.isOpen,
@@ -4125,6 +4132,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
+        if state.showOrbQuickMenu {
+            return
+        }
         // Route scroll wheel to the exact hovered companion slot
         if let hit = slotKindAndRect(at: pt) {
             switch hit.kind {
@@ -4218,6 +4228,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         // Route scroll wheel to the Lineage Sidebar when hovering left of the chat column
+        if state.showOrbQuickMenu {
+            controller.handle(action: .dismissOrbQuickMenu)
+            return
+        }
         if state.expansionSpring.position < 0.5,
            let scene = renderer.lastScene,
            pt.x >= 0 && pt.x < CGFloat(scene.sidebarWidthPt) {
@@ -5476,9 +5490,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
         }
 
-        if event.keyCode == 53 && state.showOrbQuickMenu
+        if state.showOrbQuickMenu
             && !state.newSessionSheet.isOpen && !state.pairHostSheet.isOpen && !renderer.commandPalette.isOpen {
-            controller.handle(action: .dismissOrbQuickMenu)
+            // Isolate keyboard input while Companion Orb quick menu is open: Esc dismisses, other keys are consumed
+            // so Return never submits an underlying composer draft or triggers background shortcuts.
+            if event.keyCode == 53 {
+                controller.handle(action: .dismissOrbQuickMenu)
+            }
             return
         }
 

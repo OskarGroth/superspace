@@ -8676,8 +8676,32 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(controller.onProofSignalArrived(kind: .simulator, label: "iPhone 16 Pro", sessionId: "sess-a"))
         XCTAssertEqual(state.swiftuiPreviewMode, .simulator)
 
+        // Immediate lower-priority diffs refresh yields to freshly surfaced Simulator proof (priority hold)
+        XCTAssertFalse(controller.onProofSignalArrived(kind: .diffs, label: "3 changed files", sessionId: "sess-a"))
+        // Cross-session proof signal is strictly rejected before mutating offers, dedupe, or slots
+        XCTAssertFalse(controller.onProofSignalArrived(kind: .macApp, label: "OtherSessionApp", sessionId: "sess-other"))
+        XCTAssertEqual(state.swiftuiPreviewMode, .simulator)
+
+        // After the 10s priority hold window elapses, new diffs surface cleanly
+        state.elapsedTime += 12.0
         XCTAssertTrue(controller.onProofSignalArrived(kind: .diffs, label: "3 changed files", sessionId: "sess-a"))
         XCTAssertTrue(state.companionSlots.contains(.diffs))
+
+        // Verify 15fps wall-clock envelope completion (<= 1.2s) and NaN/negative dt safety
+        let envOrb = LivingOrbAnimator()
+        envOrb.expressivity = .balanced
+        envOrb.triggerDecisionZeroPulse()
+        envOrb.step(dt: .nan)
+        envOrb.step(dt: -0.5)
+        XCTAssertTrue(envOrb.isAnimating, "NaN and negative dt must be ignored safely")
+        envOrb.step(dt: 1.0 / 15.0)
+        XCTAssertGreaterThan(envOrb.decisionZeroPulseLevel, 0, "Pulse envelope must rise smoothly on first valid frame")
+        var elapsedWall = 1.0 / 15.0
+        while elapsedWall < 1.15 {
+            envOrb.step(dt: 1.0 / 15.0)
+            elapsedWall += 1.0 / 15.0
+        }
+        XCTAssertEqual(envOrb.decisionZeroPulseLevel, 0, accuracy: 0.0001, "DecisionZero pulse must complete within <= 1.2s wall clock even at 15fps")
 
         // 4. Safety guard: host-owned blocking runtime approval prevents Follow from hijacking focus!
         state.pendingRequests = [

@@ -14,6 +14,7 @@ final class WorkspaceAccessibilityBridge {
         case pairHost
         case commandPalette
         case settings
+        case orbQuickMenu
     }
 
     struct ApprovalSnapshot: Equatable {
@@ -42,6 +43,7 @@ final class WorkspaceAccessibilityBridge {
         if host.state.pairHostSheet.isOpen { return .pairHost }
         if host.renderer.commandPalette.isOpen { return .commandPalette }
         if host.state.settingsOpen { return .settings }
+        if host.state.showOrbQuickMenu { return .orbQuickMenu }
         return .none
     }
 
@@ -103,6 +105,16 @@ final class WorkspaceAccessibilityBridge {
             if case .settingsSurfaceAction = action { return true }
             if case .closeSettings = action { return true }
             return false
+        case .orbQuickMenu:
+            switch action {
+            case .toggleSlot(.flow), .enterVoiceMode, .toggleFollowProof, .cycleOrbVesselFinish, .openCompanionSettings:
+                return true
+            case .dismissOrbQuickMenu:
+                // Exclude full-window backdrop scrim so it never swallows popover rows
+                return !(rectPt.width >= windowBounds.width * 0.85 && rectPt.height >= windowBounds.height * 0.85)
+            default:
+                return false
+            }
         case .none:
             switch action {
             case .modalSheetAction:

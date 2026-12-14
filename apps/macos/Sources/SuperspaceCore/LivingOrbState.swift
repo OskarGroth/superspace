@@ -1506,12 +1506,14 @@ public final class LivingOrbAnimator {
 
     /// Advances choreography beats, SDF morphing, 2nd-order head/gaze springs, and biological blinks.
     public func step(dt rawDt: Double, audioLevel: Float = 0) {
-        let dt = Float(max(0.0, min(rawDt, 1.0 / 24.0)))
+        guard rawDt.isFinite && rawDt > 0 else { return }
+        let wallDt = Float(rawDt)
+        let dt = Float(min(rawDt, 1.0 / 24.0))
         guard dt > 0 else { return }
 
         // 0. Advance active choreography beat queue
         if activeBeat != nil {
-            activeBeatRemaining -= dt
+            activeBeatRemaining -= wallDt
             if activeBeatRemaining <= 0 {
                 if !beatQueue.isEmpty {
                     let nextBeat = beatQueue.removeFirst()
@@ -1547,16 +1549,17 @@ public final class LivingOrbAnimator {
             }
         }
 
-        // 2B. Advance finite micro-presence envelopes (strictly bounded <= 1.2s, decaying cleanly to 0)
+        // 2B. Advance finite micro-presence envelopes using real wall-clock `wallDt` (NOT physics-clamped `dt`)
+        // so envelopes strictly complete within their <= 1.2s budget even under dropped/15fps frames!
         if decisionZeroPulseRemaining > 0 {
-            decisionZeroPulseRemaining = max(0, decisionZeroPulseRemaining - dt)
+            decisionZeroPulseRemaining = max(0, decisionZeroPulseRemaining - wallDt)
             if decisionZeroPulseRemaining <= 0.0005 {
                 decisionZeroPulseRemaining = 0
                 decisionZeroPulseDuration = 0
             }
         }
         if errorWinceRemaining > 0 {
-            errorWinceRemaining = max(0, errorWinceRemaining - dt)
+            errorWinceRemaining = max(0, errorWinceRemaining - wallDt)
             if errorWinceRemaining <= 0.0005 {
                 errorWinceRemaining = 0
                 errorWinceDuration = 0

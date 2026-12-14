@@ -1846,8 +1846,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var pendingPeekOffer: (artifactId: String, title: String, kind: String)? = nil
     /// Strictly opt-in "Follow Living Proof" adaptive choreography toggle (OFF by default).
     public var followProofEnabled: Bool = false
-    /// Deduplication key for the most recently handled proof arrival signal.
+    /// Deduplication key, priority rank, and arrival time for the most recently handled proof signal.
     public var lastFollowedProofKey: String? = nil
+    public var lastFollowedProofPriority: Int = 0
+    public var lastFollowedProofTime: Double = -100
     /// Compact Apple Liquid Glass quick-actions popover anchored beside the Companion Orb.
     public var showOrbQuickMenu: Bool = false
     public var flowShowSnoozed: Bool = false
@@ -3493,6 +3495,27 @@ public final class WorkspaceState: @unchecked Sendable {
            let targetId = autoPresentArtifactId, !targetId.isEmpty,
            let art = parsed.first(where: { $0.id == targetId }),
            BackdropConfig.parse(fromArtifact: art) == nil {
+            // Focus ownership & safety invariant (P1-1): NEVER hijack blocking runtime approvals, Settings,
+            // modal sheets, Voice Mode, or Orb Quick Menu when an artifact snapshot arrives!
+            let hasProtectedOverlay = !pendingRequests.isEmpty
+                || livePendingCount > 0
+                || settingsOpen
+                || companionSlots.contains(.settings)
+                || newSessionSheet.isOpen
+                || pairHostSheet.isOpen
+                || voiceModeActive
+                || showOrbQuickMenu
+            if hasProtectedOverlay {
+                if let existing = pendingPeekOffer,
+                   ProofSignalKind.fromPendingOfferKind(existing.kind).priorityRank > ProofSignalKind.fromPendingOfferKind(art.kind).priorityRank {
+                    markDirty()
+                    return
+                }
+                pendingPeekOffer = (artifactId: art.id, title: art.title, kind: art.kind)
+                markDirty()
+                return
+            }
+
             let isShowingScratchpad = (
                 prevSelected == nil ||
                 prevSelected?.id == Self.defaultNativeSurface.id ||
@@ -3519,6 +3542,11 @@ public final class WorkspaceState: @unchecked Sendable {
                 let canReplaceScratchpad = (needed == .web && companionSlots.contains(.surface) && isShowingScratchpad)
                 let wouldOverflowSlots = !companionSlots.contains(needed) && companionSlots.count >= 2 && !canReplaceScratchpad
                 if wouldOverflowSlots || slotAlreadyOccupiedByOtherContent {
+                    if let existing = pendingPeekOffer,
+                       ProofSignalKind.fromPendingOfferKind(existing.kind).priorityRank > ProofSignalKind.fromPendingOfferKind(art.kind).priorityRank {
+                        markDirty()
+                        return
+                    }
                     pendingPeekOffer = (artifactId: art.id, title: art.title, kind: art.kind)
                     triggerProofReadyGlance()
                     markDirty()
