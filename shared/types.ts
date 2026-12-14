@@ -25,6 +25,8 @@ export const SUPERSPACE_TOOLS = [
   'list_backends',
   'stop_session',
   'set_presence',
+  'withdraw_decision',
+  'get_system_status',
 ] as const;
 export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
 

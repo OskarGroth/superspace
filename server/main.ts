@@ -12,8 +12,9 @@ import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
 import { GoalEngine } from './goals.ts';
+import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
 import { Driver, DriveError, type DrivenMeta } from './driver.ts';
 import { authoritativePermissionMode, HandoffCoordinator } from './handoff.ts';
@@ -222,6 +223,19 @@ const driver = new Driver({
   guarded: GUARDED,
   guardedFiles: GUARDED_FILES,
 });
+// Coalesced Adaptive Flow SSE invalidation notifications (throttled cleanly so rapid events never flood).
+const flowSnoozes = new FlowSnoozeStore(db);
+let flowBroadcastTimer: NodeJS.Timeout | undefined;
+function scheduleFlowBroadcast(): void {
+  if (flowBroadcastTimer) return;
+  flowBroadcastTimer = setTimeout(() => {
+    flowBroadcastTimer = undefined;
+    const raw = JSON.stringify({ type: 'flow', at: Date.now() });
+    for (const res of listClients) send(res, 'flow', raw);
+  }, 60);
+  flowBroadcastTimer.unref();
+}
+
 // Coalesced Space SSE notifications (prevents refresh floods during rapid agent/drag updates).
 const spaceBroadcastTimers = new Map<string, NodeJS.Timeout>();
 const spaceBroadcastPayloads = new Map<string, { spaceId: string; artifactId?: string; sessionId?: string; kind?: string; fromAgent?: boolean }>();
@@ -230,6 +244,7 @@ function scheduleSpaceBroadcast(
   spaceId: string,
   meta: { artifactId?: string; sessionId?: string; kind?: string; fromAgent?: boolean } = {},
 ): void {
+  scheduleFlowBroadcast();
   const prev = spaceBroadcastPayloads.get(spaceId);
   spaceBroadcastPayloads.set(spaceId, {
     spaceId,
@@ -255,6 +270,7 @@ function scheduleSpaceBroadcast(
 const missions = new MissionEngine(db);
 let missionBroadcastTimer: NodeJS.Timeout | undefined;
 function scheduleMissionBroadcast(spaceId?: string): void {
+  scheduleFlowBroadcast();
   if (missionBroadcastTimer) return;
   missionBroadcastTimer = setTimeout(() => {
     missionBroadcastTimer = undefined;
@@ -342,6 +358,7 @@ const briefs = new BriefStore({
   onCommitted: (brief) => {
     const raw = JSON.stringify({ brief });
     for (const res of listClients) send(res, 'voice_brief', raw);
+    scheduleFlowBroadcast();
   },
 });
 
@@ -378,6 +395,17 @@ const messaging = new Messaging(driver, {
       deviceId: args.deviceId,
     }),
   submitBrief: (caller, callKey, text) => briefs.submitDraft(caller, callKey, text),
+  briefStore: briefs,
+  withdrawDecision: (caller, callId, { id, reason, expectedRevision }) => {
+    const res = spaces.withdrawDecision({ id, reason, expectedRevision, callerSession: caller, callId });
+    if (!res.replayed) {
+      for (const sid of res.spaceIds) {
+        scheduleSpaceBroadcast(sid, { artifactId: res.artifact.id, sessionId: caller, kind: 'decision', fromAgent: true });
+      }
+      scheduleFlowBroadcast();
+    }
+    return res;
+  },
   onPresenceEvent: (ev) => {
     const raw = JSON.stringify(ev);
     for (const res of listClients) send(res, 'presence', raw);
@@ -732,6 +760,7 @@ function refreshList(): Promise<void> {
     listJson = JSON.stringify(list);
     const event = JSON.stringify({ upsert: delta.upsert, remove: delta.remove });
     for (const res of listClients) send(res, 'sessions-delta', event);
+    if (!delta.timeOnly) scheduleFlowBroadcast();
   }).catch((err) => oplog('list-failed', { error: errorCode(err) }));
   return listRun;
 }
@@ -889,6 +918,7 @@ const pendingGoalSessions = new Set<string>();
 function scheduleGoalBroadcast(sessionId: string): void {
   pendingGoalSessions.add(sessionId);
   scheduleOrchestrationBroadcast(sessionId);
+  scheduleFlowBroadcast();
   if (goalBroadcastTimer) return;
   goalBroadcastTimer = setTimeout(() => {
     goalBroadcastTimer = undefined;
@@ -909,6 +939,7 @@ const liveChanged = (id: string) => {
   const live = JSON.stringify({ type: 'live', live: current } satisfies ConversationEvent);
   for (const s of streams.values()) if (s.sessionId === id) send(s.res, 'conversation', live);
   scheduleList(0);
+  scheduleFlowBroadcast();
   const changedMeta = driver.meta(id);
   if (changedMeta?.parent || changedMeta?.reviewOf || goals.latestGoalForSession(id)) {
     scheduleOrchestrationBroadcast(id);
@@ -1756,6 +1787,15 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       return json(res, { ok: true, ...result });
     }
     return notFound(res);
+  }
+  if (parts[1] === 'flow' && parts[2] === 'snooze' && parts.length === 3) {
+    const snooze = flowSnoozes.snooze({
+      itemId: body?.itemId,
+      revision: body?.revision,
+      durationMs: body?.durationMs,
+    });
+    scheduleFlowBroadcast();
+    return json(res, { ok: true, snooze });
   }
   if (parts[1] === 'goals' && parts.length === 4) {
     const goalId = parts[2];
@@ -2789,6 +2829,23 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       throw err;
     }
   }
+  if (req.method === 'DELETE' && parts[1] === 'flow' && parts[2] === 'snooze' && parts.length === 4) {
+    try {
+      assertWriteAuth(req);
+      let itemId = '';
+      try {
+        itemId = decodeURIComponent(parts[3] ?? '');
+      } catch {
+        return json(res, { error: 'Invalid itemId' }, 400);
+      }
+      flowSnoozes.unsnooze(itemId);
+      scheduleFlowBroadcast();
+      return json(res, { ok: true });
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
   if (req.method === 'DELETE' && parts[1] === 'terminals' && parts.length === 3) {
     try {
       assertWriteAuth(req);
@@ -2998,6 +3055,31 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       count: push.subscriptionCount(),
       subscribed: endpoint ? push.hasEndpoint(endpoint) : false,
     });
+  }
+  if (parts[1] === 'flow' && parts.length === 2) {
+    await refreshList();
+    const sessions = JSON.parse(listJson) as SessionSummary[];
+    const pendingBySession = new Map<string, PendingRequest[]>();
+    const liveBySession = new Map<string, LiveState>();
+    for (const s of sessions) {
+      const live = liveOf(s.id);
+      if (live) {
+        liveBySession.set(s.id, live);
+        if (live.pending.length > 0) pendingBySession.set(s.id, live.pending);
+      }
+    }
+    const snapshot = deriveFlow({
+      sessions,
+      pendingBySession,
+      liveBySession,
+      artifacts: spaces.listAllArtifacts(),
+      cohorts: missions.listCohorts(),
+      goals: goals.listGoals(),
+      latestBriefBySession: briefs.latestBySession(),
+      snoozes: flowSnoozes.listAll(),
+      now: Date.now(),
+    });
+    return json(res, snapshot);
   }
   if (parts[1] === 'missions' && parts.length === 2) {
     await refreshList();

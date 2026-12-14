@@ -606,4 +606,51 @@ export class BriefStore {
   latestForSession(sessionId: string): TurnBrief | null {
     return this.listForSession(sessionId, 1)[0] ?? null;
   }
+
+  /** Returns the latest committed TurnBrief per session in one query (for host flow projections). */
+  latestBySession(): Map<string, TurnBrief> {
+    const rows = this.db.sql
+      .prepare(
+        `SELECT b.id, b.session_id, b.turn_key, b.text, b.voice_requested, b.target_device_id, b.input_client_id, b.reply_digest, b.turn_started_at, b.turn_at, b.created_at
+         FROM turn_briefs b
+         INNER JOIN (
+           SELECT session_id, MAX(created_at) AS max_created_at
+           FROM turn_briefs
+           GROUP BY session_id
+         ) latest ON b.session_id = latest.session_id AND b.created_at = latest.max_created_at
+         ORDER BY b.rowid DESC`,
+      )
+      .all() as Array<{
+      id: string;
+      session_id: string;
+      turn_key: string;
+      text: string;
+      voice_requested: number;
+      target_device_id: string | null;
+      input_client_id: string | null;
+      reply_digest: string | null;
+      turn_started_at: number | null;
+      turn_at: number | null;
+      created_at: number;
+    }>;
+
+    const out = new Map<string, TurnBrief>();
+    for (const r of rows) {
+      if (out.has(r.session_id)) continue;
+      out.set(r.session_id, {
+        id: r.id,
+        sessionId: r.session_id,
+        turnKey: r.turn_key,
+        text: r.text,
+        voiceRequested: r.voice_requested === 1,
+        ...(r.target_device_id ? { targetDeviceId: r.target_device_id } : {}),
+        ...(r.input_client_id ? { inputClientId: r.input_client_id } : {}),
+        ...(r.reply_digest ? { replyDigest: r.reply_digest } : {}),
+        ...(r.turn_started_at !== null ? { turnStartedAt: r.turn_started_at } : {}),
+        ...(r.turn_at !== null ? { turnAt: r.turn_at } : {}),
+        createdAt: r.created_at,
+      });
+    }
+    return out;
+  }
 }

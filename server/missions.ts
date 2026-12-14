@@ -45,6 +45,7 @@ export const REPEATABLE_TOOLS = new Set([
   'LS',
   'list_sessions',
   'list_backends',
+  'get_system_status',
   'read_session',
   'mission_tasks',
   'goal',

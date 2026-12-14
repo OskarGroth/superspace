@@ -1,0 +1,995 @@
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { TOOL_SPECS, superspaceTools, type ToolAnswer } from '../server/agentTools.ts';
+import { BriefStore, computeReplyDigest, type TurnBrief } from '../server/briefs.ts';
+import { Db } from '../server/db.ts';
+import { DriveError, type Driver } from '../server/driver.ts';
+import {
+  DEFAULT_SNOOZE_MS,
+  FlowSnoozeStore,
+  MAX_SNOOZE_MS,
+  MIN_SNOOZE_MS,
+  OUTCOME_WINDOW_MS,
+  captureSystemStatus,
+  deriveFlow,
+} from '../server/flow.ts';
+import { Messaging } from '../server/messaging.ts';
+import { MissionEngine, REPEATABLE_TOOLS } from '../server/missions.ts';
+import { DEFAULT_SPACE_ID, Spaces } from '../server/spaces.ts';
+import {
+  SUPERSPACE_TOOLS,
+  type Artifact,
+  type DecisionPayload,
+  type FlowSnoozeEntry,
+  type GoalRecord,
+  type LiveState,
+  type MissionCohort,
+  type PendingRequest,
+  type PermissionMode,
+  type SessionSummary,
+  type SystemStatusSnapshot,
+} from '../shared/types.ts';
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function makeDb(): Db {
+  const dir = mkdtempSync(join(tmpdir(), 'ss-flow-'));
+  tempDirs.push(dir);
+  return Db.in(dir);
+}
+
+function makeSession(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id,
+    project: { key: 'repo', name: 'superspace', path: '/tmp/repo' },
+    cwd: '/tmp/repo',
+    title: `Session ${id}`,
+    lastActivity: 1_000_000,
+    size: 100,
+    status: 'idle',
+    ...overrides,
+  };
+}
+
+function makePending(requestId: string, overrides: Partial<PendingRequest> = {}): PendingRequest {
+  return {
+    requestId,
+    kind: 'permission',
+    toolName: 'Bash',
+    title: `Allow ${requestId}`,
+    input: { command: 'npm test' },
+    since: 1_000_000,
+    revision: `rev-${requestId}`,
+    ...overrides,
+  };
+}
+
+function makeDecisionArtifact(
+  id: string,
+  payload: DecisionPayload,
+  overrides: Partial<Artifact> = {},
+): Artifact {
+  return {
+    id,
+    kind: 'decision',
+    title: payload.question,
+    sessionId: 's-root',
+    content: JSON.stringify(payload),
+    reviewState: 'review',
+    requestFeedback: true,
+    revision: 1,
+    createdAt: 1_000_500,
+    updatedAt: 1_000_500,
+    ...overrides,
+  };
+}
+
+function makeBrief(sessionId: string, text: string, overrides: Partial<TurnBrief> = {}): TurnBrief {
+  return {
+    id: `brief_${sessionId}`,
+    sessionId,
+    turnKey: 'done-1000000',
+    text,
+    voiceRequested: false,
+    turnAt: 1_000_000,
+    createdAt: 1_000_000,
+    ...overrides,
+  };
+}
+
+class MockDriver extends EventEmitter {
+  sessions = new Map<
+    string,
+    {
+      id: string;
+      cwd: string;
+      title: string;
+      parent?: string;
+      clientId?: string;
+      createdAt: number;
+      settings: { permissionMode: PermissionMode };
+      live: LiveState;
+      lastTurn: { at?: number; reply?: string; oskarAt?: number };
+    }
+  >();
+  answers = new Map<string, ToolAnswer>();
+  waitingCalls = new Map<string, Set<string>>();
+  sent: Array<{ id: string; text: string; clientId?: string }> = [];
+  worktreeList: Array<{ path: string; origin: string }> = [];
+
+  add(
+    id: string,
+    opts: {
+      parent?: string;
+      title?: string;
+      phase?: LiveState['phase'];
+      permissionMode?: PermissionMode;
+      createdAt?: number;
+      clientId?: string;
+    } = {},
+  ): void {
+    const settings = { permissionMode: opts.permissionMode ?? ('default' as PermissionMode) };
+    this.sessions.set(id, {
+      id,
+      cwd: '/tmp/repo',
+      title: opts.title ?? id,
+      ...(opts.parent ? { parent: opts.parent } : {}),
+      ...(opts.clientId ? { clientId: opts.clientId } : {}),
+      createdAt: opts.createdAt ?? Date.now(),
+      settings,
+      live: { phase: opts.phase ?? 'idle', pending: [], settings },
+      lastTurn: {},
+    });
+  }
+
+  ids(): string[] {
+    return [...this.sessions.keys()];
+  }
+  has(id: string): boolean {
+    return this.sessions.has(id);
+  }
+  unavailable(): boolean {
+    return false;
+  }
+  meta(id: string) {
+    return this.sessions.get(id);
+  }
+  live(id: string) {
+    return this.sessions.get(id)?.live;
+  }
+  lastTurn(id: string) {
+    return this.sessions.get(id)?.lastTurn ?? {};
+  }
+  delivery(): 'read' {
+    return 'read';
+  }
+  startedBy() {
+    return undefined;
+  }
+  worktrees() {
+    return this.worktreeList;
+  }
+  toolCallWaiting(caller: string, callId: string): boolean {
+    return this.waitingCalls.get(caller)?.has(callId) ?? true;
+  }
+  toolCalls() {
+    return [];
+  }
+  async toolResult(caller: string, callId: string, answer: ToolAnswer): Promise<void> {
+    this.waitingCalls.get(caller)?.delete(callId);
+    this.answers.set(`${caller}:${callId}`, answer);
+  }
+  async start(): Promise<string> {
+    throw new Error('not used');
+  }
+  async send(id: string, text: string, opts?: { clientId?: string }): Promise<void> {
+    this.sent.push({ id, text, clientId: opts?.clientId });
+  }
+  async stop(): Promise<boolean> {
+    return true;
+  }
+  async interrupt(): Promise<void> {}
+}
+
+async function invokeTool(
+  driver: MockDriver,
+  caller: string,
+  tool: string,
+  args: Record<string, unknown>,
+  callId = `tc-${Math.random().toString(36).slice(2)}`,
+): Promise<ToolAnswer> {
+  if (!driver.waitingCalls.has(caller)) driver.waitingCalls.set(caller, new Set());
+  driver.waitingCalls.get(caller)!.add(callId);
+  driver.emit('tool-call', caller, { id: callId, tool, args, t: Date.now() });
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const ans = driver.answers.get(`${caller}:${callId}`);
+    if (ans) return ans;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`Timed out waiting for tool ${tool}`);
+}
+
+describe('deriveFlow pure host projection', () => {
+  it('orders runtime requests oldest-first, then holds, then open decisions with stable IDs', () => {
+    const now = 2_000_000;
+    const s1 = makeSession('s1', { status: 'waiting', attention: 'approval', lastActivity: now - 5_000 });
+    const s2 = makeSession('s2', {
+      status: 'waiting',
+      attention: 'hold',
+      agentNote: 'Paused after mail limit.',
+      lastActivity: now - 10_000,
+    });
+    const s3 = makeSession('s3', { status: 'idle', lastActivity: now - 2_000 });
+
+    const reqNewer = makePending('r-plan', { kind: 'plan', since: now - 2_000, revision: 'rev-plan' });
+    const reqOlder = makePending('r-perm', {
+      kind: 'permission',
+      since: now - 8_000,
+      revision: 'rev-perm',
+      defaultToNo: true,
+    });
+    const reqMid = makePending('r-q', {
+      kind: 'question',
+      since: now - 4_000,
+      revision: 'rev-q',
+      questions: [{ question: 'Use SQLite?', header: 'Storage', multiSelect: false, options: [{ label: 'Yes' }] }],
+    });
+
+    const openDec = makeDecisionArtifact(
+      'decision:abc',
+      {
+        question: 'Ship dark or light default?',
+        reason: 'Matches design direction.',
+        options: [
+          { id: 'opt-1', label: 'Obsidian', recommended: true },
+          { id: 'opt-2', label: 'Opal' },
+        ],
+      },
+      { sessionId: 's3', createdAt: now - 50_000, revision: 3 },
+    );
+    const approvedDec = makeDecisionArtifact(
+      'decision:done',
+      {
+        question: 'Already decided',
+        options: [
+          { id: 'opt-1', label: 'A' },
+          { id: 'opt-2', label: 'B' },
+        ],
+        selectedOptionId: 'opt-1',
+        resolvedAt: now - 1000,
+      },
+      { sessionId: 's3', reviewState: 'approved' },
+    );
+    const withdrawnDec = makeDecisionArtifact(
+      'decision:gone',
+      {
+        question: 'No longer needed',
+        options: [
+          { id: 'opt-1', label: 'A' },
+          { id: 'opt-2', label: 'B' },
+        ],
+        withdrawnAt: now - 500,
+        withdrawnReason: 'Superseded',
+      },
+      { sessionId: 's3', reviewState: 'withdrawn' },
+    );
+
+    const snap = deriveFlow({
+      sessions: [s1, s2, s3],
+      pendingBySession: new Map([['s1', [reqNewer, reqOlder, reqMid]]]),
+      artifacts: [openDec, approvedDec, withdrawnDec],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+
+    expect(snap.decisions.map((d) => [d.id, d.kind])).toEqual([
+      ['req:s1:r-perm', 'approval'],
+      ['req:s1:r-q', 'question'],
+      ['req:s1:r-plan', 'plan'],
+      ['hold:s2', 'hold'],
+      ['dec:decision:abc', 'decision'],
+    ]);
+    expect(snap.focus?.id).toBe('req:s1:r-perm');
+    expect(snap.focus?.defaultToNo).toBe(true);
+    expect(snap.decisions[4].revision).toBe('3');
+    expect(snap.needsYouCount).toBe(4);
+    expect(snap.openDecisionCount).toBe(1);
+    expect(snap.snoozed).toEqual([]);
+  });
+
+  it('suppresses snoozed items only while unexpired and matching revision, resurfacing on expiry or revision bump', () => {
+    const now = 5_000_000;
+    const s1 = makeSession('s1', { status: 'waiting', attention: 'approval' });
+    const req = makePending('r1', { since: now - 1000, revision: 'rev-1' });
+    const dec = makeDecisionArtifact(
+      'decision:d1',
+      {
+        question: 'Pick layout',
+        options: [
+          { id: 'opt-1', label: 'Split' },
+          { id: 'opt-2', label: 'Focus' },
+        ],
+      },
+      { sessionId: 's1', revision: 2 },
+    );
+
+    // Active matching snooze on req suppresses req and advances focus to decision.
+    const activeSnooze: FlowSnoozeEntry = {
+      itemId: 'req:s1:r1',
+      revision: 'rev-1',
+      snoozedUntil: now + 60_000,
+      createdAt: now - 1_000,
+    };
+    const snap1 = deriveFlow({
+      sessions: [s1],
+      pendingBySession: new Map([['s1', [req]]]),
+      artifacts: [dec],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [activeSnooze],
+      now,
+    });
+    expect(snap1.snoozed.map((i) => i.id)).toEqual(['req:s1:r1']);
+    expect(snap1.snoozed[0].snoozedUntil).toBe(now + 60_000);
+    expect(snap1.decisions.map((i) => i.id)).toEqual(['dec:decision:d1']);
+    expect(snap1.focus?.id).toBe('dec:decision:d1');
+
+    // Expired snooze automatically resurfaces req at focus.
+    const snapExpired = deriveFlow({
+      sessions: [s1],
+      pendingBySession: new Map([['s1', [req]]]),
+      artifacts: [dec],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [activeSnooze],
+      now: now + 60_000,
+    });
+    expect(snapExpired.snoozed).toEqual([]);
+    expect(snapExpired.focus?.id).toBe('req:s1:r1');
+
+    // Revision change automatically resurfaces even while snoozedUntil > now.
+    const updatedReq = { ...req, revision: 'rev-2' };
+    const snapRevChanged = deriveFlow({
+      sessions: [s1],
+      pendingBySession: new Map([['s1', [updatedReq]]]),
+      artifacts: [dec],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [activeSnooze],
+      now,
+    });
+    expect(snapRevChanged.snoozed).toEqual([]);
+    expect(snapRevChanged.focus?.id).toBe('req:s1:r1');
+  });
+
+  it('enforces the hard security invariant: decisions and briefs NEVER promote into runtime needs-you', () => {
+    const now = 3_000_000;
+    const s = makeSession('s-agent', {
+      status: 'idle',
+      attention: 'none',
+      outcome: 'URGENT APPROVAL NEEDED immediately!',
+      lastActivity: now - 10_000,
+    });
+    const dec = makeDecisionArtifact(
+      'decision:urgent',
+      {
+        question: 'URGENT: approve deploy now?',
+        options: [
+          { id: 'opt-1', label: 'Yes' },
+          { id: 'opt-2', label: 'No' },
+        ],
+      },
+      { sessionId: 's-agent' },
+    );
+    const brief = makeBrief('s-agent', 'URGENT needs you immediately for approval.');
+
+    const snap = deriveFlow({
+      sessions: [s],
+      pendingBySession: new Map(),
+      artifacts: [dec],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map([['s-agent', brief]]),
+      snoozes: [],
+      now,
+    });
+
+    expect(snap.needsYouCount).toBe(0);
+    expect(snap.openDecisionCount).toBe(1);
+    expect(snap.streams).toHaveLength(1);
+    expect(snap.streams[0].state).toBe('ready');
+    expect(snap.streams[0].needsYouCount).toBe(0);
+    expect(snap.streams[0].openDecisionCount).toBe(1);
+  });
+
+  it('rolls up streams with child workers, cohorts, goals, TurnBrief preference, ephemeralStep, outcomes, and proofs', () => {
+    const now = 10_000_000;
+    const root = makeSession('root', {
+      title: 'Adaptive Flow',
+      status: 'working',
+      glance: 'Raw live glance',
+      lastActivity: now - 30_000,
+    });
+    const workerA = makeSession('w-a', {
+      parent: 'root',
+      title: 'Server Worker',
+      status: 'working',
+      glance: 'Editing server/flow.ts',
+      cwd: '/tmp/repo/.superspace/worktrees/w-a',
+      lastActivity: now - 5_000,
+    });
+    const workerB = makeSession('w-b', {
+      title: 'Cohort Worker',
+      status: 'idle',
+      lastActivity: now - 15_000,
+    });
+    const finished = makeSession('done-1', {
+      title: 'Completed Cleanup',
+      status: 'idle',
+      outcome: 'Raw outcome text',
+      lastActivity: now - 60_000,
+      cwd: '/tmp/repo/.superspace/worktrees/done-1',
+    });
+    const stale = makeSession('old-1', {
+      title: 'Ancient Session',
+      status: 'idle',
+      outcome: 'Too old',
+      lastActivity: now - OUTCOME_WINDOW_MS - 1_000,
+    });
+    const archived = makeSession('arch-1', {
+      title: 'Archived',
+      archived: true,
+      status: 'idle',
+      outcome: 'Hidden',
+      lastActivity: now - 1_000,
+    });
+
+    const cohort: MissionCohort = {
+      cohortId: 'c1',
+      parentSession: 'root',
+      createdAt: now - 60_000,
+      members: [
+        { childSession: 'w-a', settled: false },
+        { childSession: 'w-b', settled: true, settledAt: now - 15_000, summary: 'Done' },
+      ],
+    };
+
+    const goal: GoalRecord = {
+      id: 'g1',
+      sessionId: 'root',
+      spaceId: DEFAULT_SPACE_ID,
+      objective: 'Ship Adaptive Flow M1A cleanly',
+      verification: 'vitest',
+      constraints: '',
+      status: 'active',
+      maxTurns: 8,
+      turnsUsed: 3,
+      maxWallMs: 3_600_000,
+      verifyRoundsUsed: 0,
+      maxVerifyRounds: 2,
+      stagnantTurns: 0,
+      revision: 1,
+      createdBy: 'oskar',
+      createdAt: now - 120_000,
+      updatedAt: now - 20_000,
+      audits: [],
+    };
+
+    const comparisonVisual: Artifact = {
+      id: 'visual:cmp1',
+      kind: 'visual',
+      title: 'Layout A vs B',
+      sessionId: 'w-a',
+      content: '<div>compare</div>',
+      revision: 1,
+      createdAt: now - 40_000,
+      updatedAt: now - 10_000,
+    };
+    const decWithProof = makeDecisionArtifact(
+      'decision:layout',
+      {
+        question: 'Choose layout variant',
+        artifactId: 'visual:cmp1',
+        sessionIds: ['w-a'],
+        options: [
+          { id: 'opt-1', label: 'Variant A' },
+          { id: 'opt-2', label: 'Variant B' },
+        ],
+      },
+      { sessionId: 'root', createdAt: now - 9_000 },
+    );
+
+    const rootBrief = makeBrief('root', 'Coordinating two workers on adaptive flow.', { turnAt: now - 25_000 });
+    const doneBrief = makeBrief('done-1', 'Cleaned up obsolete routes and verified tests.', { turnAt: now - 60_000 });
+    const rootLive: LiveState = {
+      phase: 'working',
+      pending: [],
+      focus: 'Synthesizing worker outputs',
+      settings: {},
+    };
+
+    const snap = deriveFlow({
+      sessions: [root, workerA, workerB, finished, stale, archived],
+      pendingBySession: new Map(),
+      artifacts: [comparisonVisual, decWithProof],
+      cohorts: [cohort],
+      goals: [goal],
+      latestBriefBySession: new Map([
+        ['root', rootBrief],
+        ['done-1', doneBrief],
+      ]),
+      liveBySession: new Map([['root', rootLive]]),
+      snoozes: [],
+      now,
+    });
+
+    expect(snap.workingCount).toBe(2); // root + workerA
+    expect(snap.focus?.proof).toEqual({
+      kind: 'artifact',
+      label: 'Layout A vs B',
+      sessionId: 'w-a',
+      artifactId: 'visual:cmp1',
+      artifactKind: 'visual',
+    });
+
+    // Root stream rolls up w-a and w-b (archived excluded, workers not duplicated as top-level streams).
+    expect(snap.streams.map((s) => s.sessionId)).toEqual(['root', 'done-1', 'old-1']);
+    const rootStream = snap.streams[0];
+    expect(rootStream.state).toBe('working');
+    expect(rootStream.workerCount).toBe(2);
+    expect(rootStream.activeWorkers).toBe(1);
+    expect(rootStream.openDecisionCount).toBe(1);
+    expect(rootStream.summary).toBe('Coordinating two workers on adaptive flow.');
+    expect(rootStream.ephemeralStep).toBe('Synthesizing worker outputs');
+    expect(rootStream.goalObjective).toBe('Ship Adaptive Flow M1A cleanly');
+    expect(rootStream.goalProgress).toBe('Turn 3/8 · active');
+    expect(rootStream.proof?.artifactId).toBe('visual:cmp1');
+    expect(rootStream.lastActivity).toBe(now - 5_000);
+
+    // Outcomes include done-1 (with TurnBrief + worktree diffs proof), exclude stale (>12h) and archived.
+    expect(snap.outcomes.map((o) => o.id)).toEqual(['out:done-1:brief_done-1']);
+    expect(snap.outcomes[0].summary).toBe('Cleaned up obsolete routes and verified tests.');
+    expect(snap.outcomes[0].proof).toEqual({
+      kind: 'diffs',
+      label: 'Changes',
+      sessionId: 'done-1',
+    });
+  });
+});
+
+describe('FlowSnoozeStore SQLite persistence', () => {
+  it('validates bounds, clamps durationMs, persists and deletes snoozes', () => {
+    const db = makeDb();
+    let clock = 1_000_000;
+    const store = new FlowSnoozeStore(db, () => clock);
+
+    const def = store.snooze({ itemId: 'dec:1', revision: '1' });
+    expect(def.snoozedUntil).toBe(clock + DEFAULT_SNOOZE_MS);
+
+    const tooShort = store.snooze({ itemId: 'dec:short', revision: '1', durationMs: 1_000 });
+    expect(tooShort.snoozedUntil).toBe(clock + MIN_SNOOZE_MS);
+
+    const tooLong = store.snooze({ itemId: 'dec:long', revision: '1', durationMs: 999_999_999 });
+    expect(tooLong.snoozedUntil).toBe(clock + MAX_SNOOZE_MS);
+
+    expect(store.listAll()).toHaveLength(3);
+    expect(() => store.snooze({ itemId: '', revision: '1' })).toThrow(DriveError);
+    expect(() => store.snooze({ itemId: 'x'.repeat(201), revision: '1' })).toThrow(DriveError);
+    expect(() => store.snooze({ itemId: 'dec:1', revision: 'r'.repeat(101) })).toThrow(DriveError);
+
+    expect(store.unsnooze('dec:short')).toBe(true);
+    expect(store.unsnooze('dec:short')).toBe(false);
+    expect(store.listAll().map((s) => s.itemId)).toEqual(['dec:1', 'dec:long']);
+    db.close();
+  });
+});
+
+describe('Decision withdrawal, same-space comparison linkage, and duplicate open-decision guard', () => {
+  it('enforces same-space artifactId validation and deduplicates open decisions by normalized question', () => {
+    const db = makeDb();
+    const spaces = new Spaces(db);
+    const otherSpace = spaces.createSpace('Other Space');
+
+    const mainVisual = spaces.presentFromAgent('sess-a', 'call-vis-1', {
+      kind: 'visual',
+      title: 'Main Comparison',
+      content: '<div>A vs B</div>',
+      space: DEFAULT_SPACE_ID,
+    });
+    const otherVisual = spaces.presentFromAgent('sess-a', 'call-vis-2', {
+      kind: 'visual',
+      title: 'Other Space Visual',
+      content: '<div>Foreign</div>',
+      space: otherSpace.id,
+    });
+
+    // Reject cross-space or non-existent artifactId.
+    expect(() =>
+      spaces.presentFromAgent('sess-a', 'call-bad-art', {
+        kind: 'decision',
+        title: 'Cross space',
+        space: DEFAULT_SPACE_ID,
+        decision: {
+          question: 'Pick one',
+          artifactId: otherVisual.id,
+          options: [{ label: 'A' }, { label: 'B' }],
+        },
+      }),
+    ).toThrow(/does not exist in Space/i);
+
+    // Accept same-space artifactId + deduplicated sessionIds.
+    const d1 = spaces.presentFromAgent('sess-a', 'call-dec-1', {
+      kind: 'decision',
+      title: 'Pick style',
+      space: DEFAULT_SPACE_ID,
+      decision: {
+        question: '  Choose   palette?  ',
+        artifactId: mainVisual.id,
+        sessionIds: ['w-1', 'w-2', 'w-1'],
+        options: [{ label: 'Obsidian', recommended: true }, { label: 'Opal' }],
+      },
+    });
+    expect(d1.revision).toBe(1);
+
+    // Duplicate open decision with same normalized question from same caller updates/returns existing card (no duplicate).
+    const d1Dup = spaces.presentFromAgent('sess-a', 'call-dec-2', {
+      kind: 'decision',
+      title: 'Pick style',
+      space: DEFAULT_SPACE_ID,
+      decision: {
+        question: 'choose palette?',
+        artifactId: mainVisual.id,
+        sessionIds: ['w-1', 'w-2'],
+        options: [{ label: 'Obsidian', recommended: true }, { label: 'Opal' }],
+      },
+    });
+    expect(d1Dup.id).toBe(d1.id);
+    expect(d1Dup.revision).toBe(2);
+    expect(d1Dup.updated).toBe(true);
+
+    // Exact same content again returns idempotently without bumping revision.
+    const d1Same = spaces.presentFromAgent('sess-a', 'call-dec-2b', {
+      kind: 'decision',
+      title: 'Pick style',
+      space: DEFAULT_SPACE_ID,
+      decision: {
+        question: 'choose palette?',
+        artifactId: mainVisual.id,
+        sessionIds: ['w-1', 'w-2'],
+        options: [{ label: 'Obsidian', recommended: true }, { label: 'Opal' }],
+      },
+    });
+    expect(d1Same.id).toBe(d1.id);
+    expect(d1Same.revision).toBe(2);
+    expect(d1Same.updated).toBe(false);
+
+    // Updated options on same normalized question updates in place rather than creating a second card.
+    const d1Updated = spaces.presentFromAgent('sess-a', 'call-dec-3', {
+      kind: 'decision',
+      title: 'Pick style v2',
+      space: DEFAULT_SPACE_ID,
+      decision: {
+        question: 'CHOOSE PALETTE?',
+        reason: 'Added third option',
+        artifactId: mainVisual.id,
+        options: [{ label: 'Obsidian' }, { label: 'Opal' }, { label: 'Auto', recommended: true }],
+      },
+    });
+    expect(d1Updated.id).toBe(d1.id);
+    expect(d1Updated.revision).toBe(3);
+    expect(d1Updated.updated).toBe(true);
+
+    const allDecisions = spaces.listAllArtifacts().filter((a) => a.kind === 'decision');
+    expect(allDecisions).toHaveLength(1);
+    const storedPayload = JSON.parse(allDecisions[0].content!) as DecisionPayload;
+    expect(storedPayload.artifactId).toBe(mainVisual.id);
+    db.close();
+  });
+
+  it('enforces creator provenance, open-only state, expectedRevision, callId idempotency, and post-withdrawal review rejection', () => {
+    const db = makeDb();
+    const spaces = new Spaces(db);
+
+    const d1 = spaces.presentFromAgent('sess-owner', 'call-d1', {
+      kind: 'decision',
+      title: 'Deploy strategy',
+      decision: {
+        question: 'Canary or blue-green?',
+        options: [{ label: 'Canary' }, { label: 'Blue-green' }],
+      },
+    });
+
+    // Different caller cannot withdraw (403).
+    expect(() =>
+      spaces.withdrawDecision({
+        id: d1.id,
+        reason: 'Trying to cancel another agent decision',
+        callerSession: 'sess-other',
+      }),
+    ).toThrow(DriveError);
+    try {
+      spaces.withdrawDecision({ id: d1.id, reason: 'Nope', callerSession: 'sess-other' });
+    } catch (err) {
+      expect((err as DriveError).status).toBe(403);
+    }
+
+    // Wrong expectedRevision rejected (409).
+    try {
+      spaces.withdrawDecision({
+        id: d1.id,
+        reason: 'Stale rev',
+        expectedRevision: 99,
+        callerSession: 'sess-owner',
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect((err as DriveError).status).toBe(409);
+    }
+
+    // Valid withdrawal by creator with bounded reason and callId.
+    const longReason = `Superseded: ${'x'.repeat(500)}`;
+    const withdrawn = spaces.withdrawDecision({
+      id: d1.id,
+      reason: longReason,
+      expectedRevision: 1,
+      callerSession: 'sess-owner',
+      callId: 'wd-call-1',
+    });
+    expect(withdrawn.replayed).toBe(false);
+    expect(withdrawn.artifact.reviewState).toBe('withdrawn');
+    expect(withdrawn.artifact.revision).toBe(2);
+    const payload = JSON.parse(withdrawn.artifact.content!) as DecisionPayload;
+    expect(payload.withdrawnBy).toBe('sess-owner');
+    expect(payload.withdrawnAt).toBeTypeOf('number');
+    expect(payload.withdrawnReason?.length).toBe(400);
+
+    // Idempotent replay by callId returns replayed: true cleanly.
+    const replayed = spaces.withdrawDecision({
+      id: d1.id,
+      reason: longReason,
+      expectedRevision: 1,
+      callerSession: 'sess-owner',
+      callId: 'wd-call-1',
+    });
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.artifact.revision).toBe(2);
+
+    // Terminal: reviewArtifact MUST reject withdrawn decisions with 409 "Decision was withdrawn".
+    try {
+      spaces.reviewArtifact(d1.id, { action: 'decide', optionId: 'opt-1', by: 'oskar' });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(DriveError);
+      expect((err as DriveError).status).toBe(409);
+      expect((err as DriveError).message).toBe('Decision was withdrawn');
+    }
+
+    // Already-approved decisions can NEVER be withdrawn (409).
+    const d2 = spaces.presentFromAgent('sess-owner', 'call-d2', {
+      kind: 'decision',
+      title: 'Already approved',
+      decision: {
+        question: 'Use TypeScript strict mode?',
+        options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }],
+      },
+    });
+    spaces.reviewArtifact(d2.id, { action: 'decide', optionId: 'yes', by: 'oskar' });
+    try {
+      spaces.withdrawDecision({
+        id: d2.id,
+        reason: 'Too late',
+        callerSession: 'sess-owner',
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(DriveError);
+      expect((err as DriveError).status).toBe(409);
+    }
+
+    db.close();
+  });
+});
+
+describe('Tool registration, withdraw_decision zero-message invariant, get_system_status, and worker brief handoff', () => {
+  it('registers withdraw_decision and get_system_status across SUPERSPACE_TOOLS, TOOL_SPECS, REPEATABLE_TOOLS, and Claude MCP adapter', () => {
+    expect(SUPERSPACE_TOOLS).toContain('withdraw_decision');
+    expect(SUPERSPACE_TOOLS).toContain('get_system_status');
+    expect(REPEATABLE_TOOLS.has('get_system_status')).toBe(true);
+
+    const wdSpec = TOOL_SPECS.find((t) => t.name === 'withdraw_decision');
+    const sysSpec = TOOL_SPECS.find((t) => t.name === 'get_system_status');
+    expect(wdSpec).toBeDefined();
+    expect(sysSpec?.readOnly).toBe(true);
+
+    const presentSpec = TOOL_SPECS.find((t) => t.name === 'present_artifact');
+    const decisionProps = ((presentSpec?.inputSchema.properties as Record<string, any>)?.decision?.properties ?? {}) as Record<string, unknown>;
+    expect(decisionProps.artifactId).toBeDefined();
+    expect(decisionProps.sessionIds).toBeDefined();
+
+    const mcp = superspaceTools(async () => ({ text: 'ok' }));
+    expect(mcp.name).toBe('superspace');
+  });
+
+  it('withdraw_decision via Messaging emits zero synthetic user messages and get_system_status returns bounded host metrics with zero process lists', async () => {
+    const db = makeDb();
+    const spaces = new Spaces(db);
+    const driver = new MockDriver();
+    driver.add('s-owner', { phase: 'working' });
+    driver.add('s-idle', { phase: 'idle' });
+    driver.add('s-exited', { phase: 'exited' });
+    driver.worktreeList = [{ path: '/tmp/repo/.superspace/worktrees/w1', origin: '/tmp/repo' }];
+
+    const messaging = new Messaging(driver as unknown as Driver, {
+      db,
+      withdrawDecision: (caller, callId, { id, reason, expectedRevision }) =>
+        spaces.withdrawDecision({ id, reason, expectedRevision, callerSession: caller, callId }),
+    });
+    await messaging.load();
+    messaging.start();
+
+    const dec = spaces.presentFromAgent('s-owner', 'c1', {
+      kind: 'decision',
+      title: 'Temporary question',
+      decision: {
+        question: 'Proceed with option A?',
+        options: [{ label: 'Yes' }, { label: 'No' }],
+      },
+    });
+
+    const wdAns = await invokeTool(driver, 's-owner', 'withdraw_decision', {
+      id: dec.id,
+      reason: 'Resolved autonomously after reading tests.',
+      expectedRevision: 1,
+    });
+    expect(wdAns.error).toBeUndefined();
+    expect(wdAns.text).toMatch(/Withdrew decision/);
+    // Zero synthetic user message sent to any session!
+    expect(driver.sent).toEqual([]);
+
+    // get_system_status returns strictly bounded SystemStatusSnapshot (no OS process enumeration).
+    const sysAns = await invokeTool(driver, 's-owner', 'get_system_status', {});
+    expect(sysAns.error).toBeUndefined();
+    const parsed = JSON.parse(sysAns.text) as SystemStatusSnapshot & Record<string, unknown>;
+    expect(parsed.cpuCount).toBeGreaterThanOrEqual(1);
+    expect(parsed.memoryTotalBytes).toBeGreaterThan(0);
+    expect(['nominal', 'elevated', 'high']).toContain(parsed.memoryPressure);
+    expect(parsed.activeSessions).toBe(2);
+    expect(parsed.workingSessions).toBe(1);
+    expect(parsed.activeWorktrees).toBe(1);
+    expect(parsed).not.toHaveProperty('processes');
+    expect(parsed).not.toHaveProperty('pids');
+    expect(Object.keys(parsed).sort()).toEqual(
+      expect.arrayContaining([
+        'activeSessions',
+        'activeWorktrees',
+        'capturedAt',
+        'cpuCount',
+        'loadAvg1m',
+        'loadPerCore',
+        'memoryFreeBytes',
+        'memoryPressure',
+        'memoryTotalBytes',
+        'workingSessions',
+      ]),
+    );
+
+    // Rejects unexpected args on get_system_status.
+    const badSys = await invokeTool(driver, 's-owner', 'get_system_status', { processes: true });
+    expect(badSys.error).toBe(true);
+
+    // Direct captureSystemStatus sanity check.
+    const direct = captureSystemStatus({ activeSessions: 3, workingSessions: 2, activeWorktrees: 1, now: 12345 });
+    expect(direct.capturedAt).toBe(12345);
+    expect(direct.activeSessions).toBe(3);
+
+    messaging.close();
+    db.close();
+  });
+
+  it('prefers committed TurnBrief over verbose raw reply in worker turn and cohort notices, with raw fallback when absent', async () => {
+    const db = makeDb();
+    let clock = Date.now();
+    const briefs = new BriefStore({ db, now: () => clock });
+    const missions = new MissionEngine(db, { now: () => clock });
+    const driver = new MockDriver();
+    driver.add('parent', { title: 'Orchestrator', phase: 'idle', createdAt: clock - 10_000 });
+    driver.add('child-brief', { parent: 'parent', title: 'Worker Brief', phase: 'working', createdAt: clock - 5_000 });
+    driver.add('child-raw', { parent: 'parent', title: 'Worker Raw', phase: 'working', createdAt: clock - 5_000 });
+
+    const messaging = new Messaging(driver as unknown as Driver, {
+      db,
+      missions,
+      briefStore: briefs,
+    });
+    await messaging.load();
+    messaging.start();
+
+    // Register both children in one cohort so we test cohort settlement brief handoff.
+    missions.sealCohort('coh-1', 'parent', 2);
+    missions.registerCohortMember('coh-1', 'parent', 'child-brief');
+    missions.registerCohortMember('coh-1', 'parent', 'child-raw');
+
+    // Commit a concise TurnBrief for child-brief matching its turn.
+    const verboseReply = 'Here is a giant verbose dump of 500 log lines and stack traces that the parent does not need...';
+    briefs.onTurnStarted('child-brief', { turnStartedAt: clock });
+    briefs.submitDraft('child-brief', 'child-brief:sb-1', 'Implemented flow projection and all 12 unit tests pass.');
+    clock += 1_000;
+    const committed = briefs.onTurnEnded('child-brief', {
+      phase: 'idle',
+      pendingCount: 0,
+      lastTurnAt: clock,
+      reply: verboseReply,
+    });
+    expect(committed?.replyDigest).toBe(computeReplyDigest(verboseReply));
+
+    // Settle child-brief.
+    const cb = driver.sessions.get('child-brief')!;
+    cb.live = { ...cb.live, phase: 'idle' };
+    cb.lastTurn = { at: clock, reply: verboseReply };
+    driver.emit('change', 'child-brief');
+
+    // Settle child-raw WITHOUT any TurnBrief (must fall back to raw reply).
+    clock += 500;
+    const cr = driver.sessions.get('child-raw')!;
+    cr.live = { ...cr.live, phase: 'idle' };
+    cr.lastTurn = { at: clock, reply: 'Raw fallback summary from worker two.' };
+    driver.emit('change', 'child-raw');
+
+    // Wait briefly for pump() to deliver the batched cohort notice to parent.
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(driver.sent.length).toBeGreaterThanOrEqual(1);
+    const delivered = driver.sent.map((m) => m.text).join('\n');
+    expect(delivered).toContain('Implemented flow projection and all 12 unit tests pass.');
+    expect(delivered).not.toContain('giant verbose dump');
+    expect(delivered).toContain('Raw fallback summary from worker two.');
+
+    // Also test non-cohort direct child turn notice preference for TurnBrief & stale-brief rejection.
+    driver.sent = [];
+    driver.add('child-direct', { parent: 'parent', title: 'Direct Worker', phase: 'working', createdAt: clock });
+    clock += 1_000;
+    briefs.onTurnStarted('child-direct', { turnStartedAt: clock });
+    briefs.submitDraft('child-direct', 'child-direct:sb-1', 'Concise direct worker brief.');
+    clock += 500;
+    briefs.onTurnEnded('child-direct', {
+      phase: 'idle',
+      pendingCount: 0,
+      lastTurnAt: clock,
+      reply: 'Verbose direct worker output.',
+    });
+    const cd = driver.sessions.get('child-direct')!;
+    cd.live = { ...cd.live, phase: 'idle' };
+    cd.lastTurn = { at: clock, reply: 'Verbose direct worker output.' };
+    driver.emit('change', 'child-direct');
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(driver.sent.some((m) => m.text.includes('Concise direct worker brief.'))).toBe(true);
+    expect(driver.sent.some((m) => m.text.includes('Verbose direct worker output.'))).toBe(false);
+
+    // Next turn WITHOUT a new brief must NOT reuse the stale prior brief!
+    driver.sent = [];
+    clock += 2_000;
+    cd.lastTurn = { at: clock, reply: 'Second turn raw reply without brief.' };
+    driver.emit('change', 'child-direct');
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(driver.sent.some((m) => m.text.includes('Second turn raw reply without brief.'))).toBe(true);
+    expect(driver.sent.some((m) => m.text.includes('Concise direct worker brief.'))).toBe(false);
+
+    messaging.close();
+    db.close();
+  });
+});
