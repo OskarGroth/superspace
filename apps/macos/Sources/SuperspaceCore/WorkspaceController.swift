@@ -42,6 +42,9 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func stopSwiftUIPreview()
     func captureSwiftUISimulatorScreenshot(_ udid: String)
     func sendSwiftUISimulatorButton(_ name: String)
+    func setSwiftUISimulatorAppearance(lightMode: Bool)
+    func buildAndRunMacApp(packageDir: String, targetName: String)
+    func stopMacApp()
     func sendSwiftUIDiagnosticsToAgent()
 }
 
@@ -68,6 +71,10 @@ public extension WorkspaceHostDelegate {
     func refreshLocalSwiftUISimulators() {}
     func stopSwiftUIPreview() {}
     func captureSwiftUISimulatorScreenshot(_ udid: String) {}
+    func sendSwiftUISimulatorButton(_ name: String) {}
+    func setSwiftUISimulatorAppearance(lightMode: Bool) {}
+    func buildAndRunMacApp(packageDir: String, targetName: String) {}
+    func stopMacApp() {}
     func sendSwiftUIDiagnosticsToAgent() {}
 }
 
@@ -144,6 +151,9 @@ public final class WorkspaceController {
             if state.settingsSearchFocused {
                 state.settingsSearchFocused = false
             }
+        }
+        if state.appWindowFilterFocused {
+            state.appWindowFilterFocused = false
         }
         if target != .newSessionSheet && state.newSessionSheet.isOpen {
             state.newSessionSheet.isOpen = false
@@ -915,6 +925,7 @@ public final class WorkspaceController {
             if state.focusTarget == .composer {
                 setFocus(.none)
             }
+            state.appWindowFilterFocused = false
             openAppWindowSlotIfNeeded()
             state.selectedAppWindowID = windowID
             if let matched = state.availableAppWindows.first(where: { $0.windowID == windowID }) {
@@ -941,6 +952,21 @@ public final class WorkspaceController {
             state.appWindowScrollY = 0
             state.onStopAppWindowCapture?()
             state.onRefreshAppWindows?()
+            state.markDirty()
+
+        case .snapCapturedAppWindowToChat:
+            state.onSnapCapturedAppWindow?()
+            state.markDirty()
+
+        case .focusAppWindowFilter:
+            setFocus(.none)
+            state.appWindowFilterFocused = true
+            hostDelegate?.makeWorkspaceFirstResponder()
+            state.markDirty()
+
+        case .clearAppWindowFilter:
+            state.appWindowFilterQuery = ""
+            state.appWindowScrollY = 0
             state.markDirty()
 
         case .focusSlot(let idx):
@@ -1032,6 +1058,11 @@ public final class WorkspaceController {
                 client?.fetchSwiftUIPreviews(sessionId: sid)
             } else if mode == .simulator {
                 hostDelegate?.refreshLocalSwiftUISimulators()
+                if let client {
+                    Task { _ = await client.fetchSimGrants() }
+                }
+            } else if mode == .macApp {
+                refreshMacAppExecutableTargets()
             }
             state.markDirty()
 
@@ -1126,12 +1157,18 @@ public final class WorkspaceController {
 
         case .swiftuiRefreshSimulators:
             hostDelegate?.refreshLocalSwiftUISimulators()
+            if let client {
+                Task { _ = await client.fetchSimGrants() }
+            }
             state.markDirty()
 
         case .swiftuiSelectSimulator(let udid):
             state.selectedSimulatorUDID = udid
             state.swiftuiPreviewMode = .simulator
             hostDelegate?.selectSwiftUISimulator(udid)
+            if let client {
+                Task { _ = await client.fetchSimGrants() }
+            }
             state.markDirty()
 
         case .swiftuiClearSelectedSimulator:
@@ -1145,6 +1182,91 @@ public final class WorkspaceController {
 
         case .swiftuiSimulatorButton(let name):
             hostDelegate?.sendSwiftUISimulatorButton(name)
+            state.markDirty()
+
+        case .swiftuiSimulatorToggleAppearance:
+            let nextLight = !(state.simulatorAppearanceLight ?? state.lightModeTarget)
+            state.simulatorAppearanceLight = nextLight
+            hostDelegate?.setSwiftUISimulatorAppearance(lightMode: nextLight)
+            state.markDirty()
+
+        case .swiftuiGrantSimAccess(let sessionId, let udid):
+            guard !sessionId.isEmpty, !udid.isEmpty else {
+                state.markDirty()
+                return
+            }
+            if let client {
+                Task { _ = await client.grantSimAccess(sessionId: sessionId, udid: udid) }
+            } else {
+                let nowMs = Date().timeIntervalSince1970 * 1000.0
+                let devName = state.swiftuiSimulators.first(where: { $0.udid.caseInsensitiveCompare(udid) == .orderedSame })?.name
+                let localGrant = SimGrantModel(
+                    id: "local-grant-\(UUID().uuidString.prefix(8))",
+                    sessionId: sessionId,
+                    udid: udid,
+                    deviceName: devName,
+                    grantedBy: "human",
+                    createdAt: nowMs,
+                    expiresAt: nowMs + 900_000,
+                    revokedAt: nil
+                )
+                state.simGrants.removeAll { $0.sessionId == sessionId && $0.udid.caseInsensitiveCompare(udid) == .orderedSame }
+                state.simGrants.append(localGrant)
+                state.composerStatusNote = "Agent granted Simulator access for 15m"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+            }
+            state.markDirty()
+
+        case .swiftuiRevokeSimGrant(let grantId):
+            state.simGrants.removeAll { $0.id == grantId }
+            if let client {
+                Task { _ = await client.revokeSimGrant(grantId: grantId) }
+            } else {
+                state.composerStatusNote = "Simulator access revoked"
+                state.composerStatusExpiry = state.elapsedTime + 2.6
+            }
+            state.markDirty()
+
+        case .swiftuiRefreshMacAppTargets:
+            refreshMacAppExecutableTargets()
+            state.markDirty()
+
+        case .swiftuiSelectMacAppTarget(let targetId):
+            if state.swiftpmExecutableTargets.contains(where: { $0.id == targetId }) {
+                if state.selectedMacAppTargetId != targetId {
+                    hostDelegate?.stopMacApp()
+                    state.selectedMacAppTargetId = targetId
+                    state.macAppBuildPhase = .idle
+                    state.macAppRunningPID = nil
+                    state.macAppStatusNote = ""
+                    state.macAppBuildDiagnostics = []
+                    state.macAppRawErrorOutput = ""
+                }
+            }
+            state.markDirty()
+
+        case .buildAndRunMacApp(let packageDir, let targetName):
+            guard SwiftPMExecutableScanner.isValidTargetName(targetName) else {
+                state.markDirty()
+                return
+            }
+            if let match = state.swiftpmExecutableTargets.first(where: { $0.packageDir == packageDir && $0.name == targetName }) {
+                state.selectedMacAppTargetId = match.id
+            }
+            state.swiftuiPreviewMode = .macApp
+            state.macAppBuildPhase = .compiling
+            state.macAppRunningPID = nil
+            state.macAppStatusNote = "Building \(targetName)…"
+            state.macAppBuildDiagnostics = []
+            state.macAppRawErrorOutput = ""
+            hostDelegate?.buildAndRunMacApp(packageDir: packageDir, targetName: targetName)
+            state.markDirty()
+
+        case .stopMacApp:
+            hostDelegate?.stopMacApp()
+            state.macAppBuildPhase = .idle
+            state.macAppRunningPID = nil
+            state.macAppStatusNote = ""
             state.markDirty()
 
         case .swiftuiSendDiagnosticsToAgent:
@@ -2129,6 +2251,20 @@ public final class WorkspaceController {
                 }
             }
             return true
+        }
+    }
+
+    // MARK: - SwiftPM Mac App Read-Only Target Discovery (Never Auto-Builds or Auto-Runs)
+
+    public func refreshMacAppExecutableTargets() {
+        let cwd = state.activeSessionCwd ?? state.activeSession?.cwd ?? ""
+        let targets = SwiftPMExecutableScanner.scanExecutableTargets(in: cwd)
+        state.swiftpmExecutableTargets = targets
+        if let cur = state.selectedMacAppTargetId,
+           !targets.contains(where: { $0.id == cur }) {
+            state.selectedMacAppTargetId = targets.first?.id
+        } else if state.selectedMacAppTargetId == nil {
+            state.selectedMacAppTargetId = targets.first?.id
         }
     }
 }

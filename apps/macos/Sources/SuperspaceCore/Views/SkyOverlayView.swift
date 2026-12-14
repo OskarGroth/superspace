@@ -596,11 +596,12 @@ public enum SkyOverlayView {
                 }
 
                 // When a live macOS app window (`.appWindow`) is actively streaming, surface quiet
-                // borderless `Switch` and `Focus` controls inside the hover top ribbon (zero chrome over app pixels!).
+                // borderless `Switch`, `Focus`, and `Snap to Chat` controls inside the hover top ribbon (zero chrome over app pixels!).
                 if appWindowSlotRectPt != nil && appWindowSlotOpacity > 0.3 && state.capturedAppWindow != nil {
                     let appActions: [(label: String, action: HitAction)] = [
                         ("Switch", .clearSelectedAppWindow),
-                        ("Focus", .focusCapturedApp)
+                        ("Focus", .focusCapturedApp),
+                        ("Snap to Chat", .snapCapturedAppWindowToChat)
                     ]
                     for item in appActions {
                         let aw = Float(atlas.measureWidth(text: item.label, role: .medium, sizePt: 12.0))

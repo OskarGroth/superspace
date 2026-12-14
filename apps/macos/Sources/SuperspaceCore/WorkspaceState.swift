@@ -995,6 +995,9 @@ public enum HitAction {
     case requestScreenCapturePermission
     case focusCapturedApp
     case clearSelectedAppWindow
+    case snapCapturedAppWindowToChat
+    case focusAppWindowFilter
+    case clearAppWindowFilter
 
     // Constellation (Multi-Agent Orchestration) actions
     case selectOrchestrationNode(String)
@@ -1019,6 +1022,13 @@ public enum HitAction {
     case swiftuiClearSelectedSimulator
     case swiftuiCaptureSimulatorScreenshot(String)
     case swiftuiSimulatorButton(String)
+    case swiftuiSimulatorToggleAppearance
+    case swiftuiGrantSimAccess(sessionId: String, udid: String)
+    case swiftuiRevokeSimGrant(grantId: String)
+    case swiftuiRefreshMacAppTargets
+    case swiftuiSelectMacAppTarget(String)
+    case buildAndRunMacApp(packageDir: String, targetName: String)
+    case stopMacApp
     case swiftuiSendDiagnosticsToAgent
 
     // Adaptive Flow Surface, Interactive Decision Cards & Non-Destructive Peek Offer actions
@@ -1676,9 +1686,43 @@ public final class WorkspaceState: @unchecked Sendable {
     public var swiftuiIsRemoteHost: Bool = false
     public var swiftuiSimulators: [SimulatorDeviceInfo] = []
     public var selectedSimulatorUDID: String? = nil
+    public var simulatorAppearanceLight: Bool? = nil
+    /// Active host-owned human Simulator grants (`GET /api/swiftui/simulators/grants`).
+    public var simGrants: [SimGrantModel] = []
+    /// Discovered local SwiftPM `.executableTarget` items for the active session's cwd (never auto-executed).
+    public var swiftpmExecutableTargets: [SwiftPMExecutableTarget] = []
+    public var selectedMacAppTargetId: String? = nil
+    public var macAppBuildPhase: SwiftUIBuildPhase = .idle
+    public var macAppRunningPID: Int32? = nil
+    public var macAppStatusNote: String = ""
+    public var macAppBuildDiagnostics: [SwiftUICompileDiagnostic] = []
+    public var macAppRawErrorOutput: String = ""
     public var swiftuiBuildPhase: SwiftUIBuildPhase = .idle
     public var swiftuiScrollY: Double = 0
     public var swiftuiMaxScrollY: Double = 0
+
+    /// Returns the active, unrevoked, non-expired human Simulator grant for the given UDID & session (if any).
+    public func activeSimGrant(
+        for udid: String,
+        sessionId: String? = nil,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000.0
+    ) -> SimGrantModel? {
+        guard let sid = sessionId ?? activeSessionId, !sid.isEmpty, !udid.isEmpty else { return nil }
+        return simGrants.first {
+            $0.sessionId == sid &&
+            $0.udid.caseInsensitiveCompare(udid) == .orderedSame &&
+            $0.isActive(nowMs: nowMs)
+        }
+    }
+
+    /// Currently selected SwiftPM executable target in `.macApp` mode (defaults to the first discovered target).
+    public var selectedMacAppTarget: SwiftPMExecutableTarget? {
+        if let selId = selectedMacAppTargetId,
+           let match = swiftpmExecutableTargets.first(where: { $0.id == selId }) {
+            return match
+        }
+        return swiftpmExecutableTargets.first
+    }
     /// Fired whenever `.swiftui` leaves `companionSlots` so the host stops helper/capture processes immediately.
     public var onSwiftUISlotClosed: (() -> Void)?
     /// Fired whenever `activeSessionId` changes so any live workspace `#Preview` is stopped centrally.
@@ -1775,6 +1819,9 @@ public final class WorkspaceState: @unchecked Sendable {
         case .simulator:
             guard let udid = selectedSimulatorUDID else { return nil }
             return SwiftUISourceExtractor.simulatorRunKey(udid: udid)
+        case .macApp:
+            guard macAppBuildPhase == .running, let target = selectedMacAppTarget else { return nil }
+            return SwiftUISourceExtractor.macAppRunKey(packageDir: target.packageDir, targetName: target.name)
         }
     }
     public var terminalScrollLines: Int = 0
@@ -1811,6 +1858,9 @@ public final class WorkspaceState: @unchecked Sendable {
                         focusTarget = .none
                     }
                     onSwiftUISlotClosed?()
+                }
+                if oldValue.contains(.appWindow) && !companionSlots.contains(.appWindow) {
+                    appWindowFilterFocused = false
                 }
             }
         }
@@ -2099,6 +2149,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var selectedAppWindowID: UInt32? = nil
     public var capturedAppWindow: CapturedAppWindowInfo? = nil
     public var appWindowPermissionGranted: Bool = true
+    public var appWindowFilterQuery: String = ""
+    public var appWindowFilterFocused: Bool = false
     public var appWindowScrollY: Float = 0
     public var appWindowMaxScrollY: Float = 0
     public var hasAppWindowSlotOpen: Bool { companionSlots.contains(.appWindow) }
@@ -2107,6 +2159,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onRequestScreenCapturePermission: (() -> Void)?
     public var onFocusCapturedApp: (() -> Void)?
     public var onStopAppWindowCapture: (() -> Void)?
+    public var onSnapCapturedAppWindow: (() -> Void)?
 
     // Frame telemetry (for live HUD & benchmark report)
     public var lastFrameIntervalMs: Double = 8.33
@@ -3020,7 +3073,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var canSuspendTo0Hz: Bool {
         if !allSpringsSettled { return false }
         if livePhase == "working" || livePhase == "starting" { return false }
-        if companionSlots.contains(.swiftui) && swiftuiBuildPhase == .compiling { return false }
+        if companionSlots.contains(.swiftui) && (swiftuiBuildPhase == .compiling || macAppBuildPhase == .compiling) { return false }
         // Keep 120Hz active for the live coral audio-reactive ring during active recording
         // or while the monumental Voice Mode companion orb is breathing on stage;
         // `.standbyWake` runs off-GPU on the audio thread and intentionally allows 0Hz idle suspension.

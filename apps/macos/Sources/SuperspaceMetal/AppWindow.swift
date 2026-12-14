@@ -388,14 +388,29 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        swiftuiBridge.liveMacAppRunner.onStateChanged = { [weak self] phase, pid, note, diags, rawErr in
+            guard let self else { return }
+            self.state.macAppBuildPhase = phase
+            self.state.macAppRunningPID = pid
+            self.state.macAppStatusNote = note
+            self.state.macAppBuildDiagnostics = diags
+            self.state.macAppRawErrorOutput = rawErr
+            self.state.markDirty()
+            self.requestRender()
+        }
         state.swiftuiIsRemoteHost = client.isTailnetHost
         state.onSwiftUISlotClosed = { [weak self] in
-            self?.swiftuiBridge.stopAll(clearTexture: false)
+            guard let self else { return }
+            self.swiftuiBridge.stopAll(clearTexture: false)
+            self.state.macAppBuildPhase = .idle
+            self.state.macAppRunningPID = nil
         }
         state.onSwiftUISessionChanged = { [weak self] in
             guard let self else { return }
-            if self.state.swiftuiPreviewMode == .projectPreview {
+            if self.state.swiftuiPreviewMode == .projectPreview || self.state.swiftuiPreviewMode == .macApp {
                 self.swiftuiBridge.stopAll(clearTexture: true)
+                self.state.macAppBuildPhase = .idle
+                self.state.macAppRunningPID = nil
             }
         }
         client.onSpaceArtifactsUpdated = { [weak self] autoPresentId in
@@ -467,6 +482,42 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.appWindowBridge.stopCapture()
             self.state.capturedAppWindow = nil
             self.state.selectedAppWindowID = nil
+            self.state.markDirty()
+            self.requestRender()
+        }
+        state.onSnapCapturedAppWindow = { [weak self] in
+            guard let self else { return }
+            guard let png = self.appWindowBridge.captureCurrentFramePNG(), !png.isEmpty else {
+                self.state.composerStatusNote = "No live window frame available"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                self.state.markDirty()
+                self.requestRender()
+                return
+            }
+            let rawApp = self.state.capturedAppWindow?.appName ?? "window"
+            let safeBase = rawApp
+                .lowercased()
+                .replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            let fileName = (safeBase.isEmpty ? "window" : safeBase) + "-snapshot.png"
+            switch AttachmentValidator.validateAndCreate(
+                name: fileName,
+                mimeType: "image/png",
+                data: png,
+                existing: self.state.pendingAttachments
+            ) {
+            case .success(let att):
+                self.state.pendingAttachments.append(att)
+                if att.isImage {
+                    self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                }
+                self.state.composerStatusNote = "Window snapshot attached"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                self.controller.setFocus(.composer)
+            case .failure(let err):
+                self.state.composerStatusNote = err.localizedDescription
+                self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+            }
             self.state.markDirty()
             self.requestRender()
         }
@@ -1702,6 +1753,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if let udid = state.selectedSimulatorUDID {
                 selectSwiftUISimulator(udid)
             }
+        case .macApp:
+            // Strict human-authorization gate: Mac App targets ONLY build/run via explicit `.buildAndRunMacApp` clicks.
+            break
         }
     }
 
@@ -1936,6 +1990,28 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         swiftuiBridge.sendSimulatorButton(name)
     }
 
+    func setSwiftUISimulatorAppearance(lightMode: Bool) {
+        swiftuiBridge.updateAppearance(lightMode: lightMode, force: true)
+    }
+
+    func buildAndRunMacApp(packageDir: String, targetName: String) {
+        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+        let sizePt = renderer.lastScene?.swiftuiTextureViewportRectPt?.size
+            ?? renderer.lastScene?.swiftuiSlotRectPt?.size
+            ?? CGSize(width: max(480, bounds.width * 0.48), height: max(360, bounds.height - 96))
+        swiftuiBridge.liveMacAppRunner.buildAndRun(
+            packageDir: packageDir,
+            targetName: targetName,
+            workspaceRoot: state.activeSessionCwd,
+            targetSizePt: sizePt,
+            scale: scale
+        )
+    }
+
+    func stopMacApp() {
+        swiftuiBridge.liveMacAppRunner.stop()
+    }
+
     func stopSwiftUIPreview() {
         swiftuiBridge.stopAll(clearTexture: true)
     }
@@ -1963,6 +2039,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             ) {
             case .success(let att):
                 self.state.pendingAttachments.append(att)
+                if att.isImage {
+                    self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                }
                 self.state.composerStatusNote = "Attached \(devName) frame to composer"
                 self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
                 self.controller.setFocus(.composer)
@@ -1980,19 +2059,30 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func sendSwiftUIDiagnosticsToAgent() {
-        let diags = swiftuiBridge.diagnostics
+        let diags: [SwiftUICompileDiagnostic]
+        let fallbackNote: String
         let targetTitle: String
         switch state.swiftuiPreviewMode {
         case .artifact:
+            diags = swiftuiBridge.diagnostics
+            fallbackNote = swiftuiBridge.statusNote
             targetTitle = state.activeSwiftUIArtifact?.title ?? "SwiftUI Artifact"
         case .projectPreview:
+            diags = swiftuiBridge.diagnostics
+            fallbackNote = swiftuiBridge.statusNote
             targetTitle = state.swiftuiProjectPreviews.first(where: { $0.id == state.selectedSwiftUIProjectPreviewId })?.title ?? "SwiftUI Preview"
         case .simulator:
+            diags = swiftuiBridge.diagnostics
+            fallbackNote = swiftuiBridge.statusNote
             targetTitle = state.swiftuiSimulators.first(where: { $0.udid == state.selectedSimulatorUDID })?.name ?? "iOS Simulator"
+        case .macApp:
+            diags = state.macAppBuildDiagnostics
+            fallbackNote = state.macAppRawErrorOutput.isEmpty ? state.macAppStatusNote : state.macAppRawErrorOutput
+            targetTitle = state.selectedMacAppTarget?.name ?? "Mac App"
         }
         let lines = diags.prefix(6).map { "Line \($0.line):\($0.column) [\($0.severity)]: \($0.message)" }
-        let body = lines.isEmpty ? swiftuiBridge.statusNote : lines.joined(separator: "\n")
-        let prompt = "Fix this SwiftUI build error in \(targetTitle):\n```\n\(body)\n```"
+        let body = lines.isEmpty ? fallbackNote : lines.joined(separator: "\n")
+        let prompt = "Fix this Swift build error in \(targetTitle):\n```\n\(body)\n```"
         prefillComposer(prompt)
     }
 
@@ -2368,6 +2458,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         voiceOutput.stop(fadeMs: 0)
         voiceRecorder.cancel()
         osrBridge.stopForProcessExit()
+        swiftuiBridge.stopAll(clearTexture: true)
         appWindowBridge.stopCapture()
         terminalPTY.stop()
         remoteTerminal?.stop()
@@ -5415,6 +5506,42 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
+        // 0D. Active AppWindow picker search filter typing
+        if state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil && state.appWindowFilterFocused {
+            if event.keyCode == 53 { // Escape clears query or exits filter focus
+                if !state.appWindowFilterQuery.isEmpty {
+                    state.appWindowFilterQuery = ""
+                    state.appWindowScrollY = 0
+                } else {
+                    state.appWindowFilterFocused = false
+                }
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return finishes typing while keeping filtered rows visible
+                state.appWindowFilterFocused = false
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                if !state.appWindowFilterQuery.isEmpty {
+                    state.appWindowFilterQuery.removeLast()
+                    state.appWindowScrollY = 0
+                    state.markDirty()
+                }
+                return
+            }
+            if !flags.contains(.command) && !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                state.appWindowFilterQuery = String((state.appWindowFilterQuery + typed).prefix(80))
+                state.appWindowScrollY = 0
+                state.markDirty()
+                return
+            }
+            return
+        }
+
         // 1. Active `⌘F` Find-in-Thread search bar typing (full-document + visible match sync!)
         if renderer.selection.searchOpen && !state.composerFocused {
             if event.keyCode == 53 { // Escape closes search
@@ -5636,6 +5763,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 state.settingsSearchQuery = String((state.settingsSearchQuery + singleLine).prefix(80))
                 state.settingsScrollY = 0
                 state.settingsScrollSpring.snap(to: 0)
+                state.markDirty()
+            }
+            return
+        }
+        if state.appWindowFilterFocused && state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil {
+            if !pasteStr.isEmpty {
+                let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                state.appWindowFilterQuery = String((state.appWindowFilterQuery + singleLine).prefix(80))
+                state.appWindowScrollY = 0
                 state.markDirty()
             }
             return
