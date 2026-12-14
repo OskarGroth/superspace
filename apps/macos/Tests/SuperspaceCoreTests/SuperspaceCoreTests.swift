@@ -2261,11 +2261,25 @@ final class SuperspaceCoreTests: XCTestCase {
     }
 
     private final class StubTerminalProvider: TerminalSurfaceProvider {
-        private let emulator = TerminalEmulator(cols: 80, rows: 24)
+        let emulator: TerminalEmulator
         var isRunning: Bool = false
         var title: String = "Terminal"
+
+        init(cols: Int = 80, rows: Int = 24, maxScrollback: Int = 200) {
+            self.emulator = TerminalEmulator(cols: cols, rows: rows, maxScrollback: maxScrollback)
+        }
+
         func snapshot() -> TerminalSnapshot { emulator.snapshot() }
         func resize(cols: Int, rows: Int) { emulator.resize(cols: cols, rows: rows) }
+        func extractCommandOutput(blockId: UInt64, maxLines: Int) -> String? {
+            emulator.extractCommandOutput(blockId: blockId, maxLines: maxLines)
+        }
+        func formatAskAgentDraft(blockId: UInt64) -> String? {
+            emulator.formatAskAgentDraft(blockId: blockId)
+        }
+        func adjacentPromptScrollOffset(fromCurrentScrollLines: Int, direction: Int) -> Int? {
+            emulator.adjacentPromptScrollOffset(fromCurrentScrollLines: fromCurrentScrollLines, direction: direction)
+        }
     }
 
     private final class MockAppWindowProvider: AppWindowTextureProvider {
@@ -7806,5 +7820,317 @@ final class SuperspaceCoreTests: XCTestCase {
         }), "Mac App error state must expose 'Send Error to Agent'")
         controller.handle(action: .swiftuiSendDiagnosticsToAgent)
         XCTAssertEqual(spy.sendDiagCalls, 1)
+    }
+
+    // MARK: - Milestone 6: Ghostty-Grade `OSC 133` + `OSC 7` Semantic Command Blocks
+
+    private final class TerminalBlockSpyDelegate: WorkspaceHostDelegate {
+        var copiedTexts: [String] = []
+        var focusComposerCalls: Int = 0
+        var submitComposerCalls: Int = 0
+
+        func focusComposer() { focusComposerCalls += 1 }
+        func blurComposer() {}
+        func copyToClipboard(_ text: String) { copiedTexts.append(text) }
+        func openExternalURL(_ url: URL) {}
+        func toggleVoiceRecording() {}
+        func syncOSRLifecycle() {}
+        func shutdownOSR() {}
+        func selectPreviewURL(_ url: URL) {}
+        func notifyWebSlotResized(_ size: CGSize) {}
+        func notifyTerminalGridResized(cols: Int, rows: Int) {}
+        func resetTerminalSession() {}
+        func openPairingSheet() {}
+        func openNewSessionSheet() {}
+        func submitComposer() { submitComposerCalls += 1 }
+    }
+
+    func testTerminalEmulatorOSC133AndOSC7SemanticCommandBlocksExtractionAndDraft() throws {
+        let emu = TerminalEmulator(cols: 80, rows: 24, maxScrollback: 200)
+
+        // 1. Safe OSC 7 parsing (file:// with host, percent-encoded spaces, and rejection of non-file URLs)
+        emu.feed(Data("\u{1B}]7;file://mac/Users/oskar/superspace\u{07}".utf8))
+        XCTAssertEqual(emu.currentWorkingDirectory, "/Users/oskar/superspace")
+
+        emu.feed(Data("\u{1B}]7;http://evil.example/etc/passwd\u{07}".utf8))
+        XCTAssertEqual(emu.currentWorkingDirectory, "/Users/oskar/superspace", "Non-file OSC 7 must be ignored")
+
+        // 2. Block 1: standard Zsh flow (133;A -> prompt -> 133;B -> command -> \r\n -> 133;C -> output -> 133;D;0)
+        emu.feed(Data("\u{1B}]133;A\u{07}oskar@mac % \u{1B}]133;B\u{07}echo hello\r\n\u{1B}]133;C\u{07}hello world   \r\nsecond line\r\n\u{1B}]133;D;0\u{07}".utf8))
+
+        // 3. Block 2: updated percent-encoded cwd + non-zero exit code 127 + 133;C emitted BEFORE \r\n
+        emu.feed(Data("\u{1B}]7;file://mac/Users/oskar/My%20Repo/superspace\u{07}".utf8))
+        XCTAssertEqual(emu.currentWorkingDirectory, "/Users/oskar/My Repo/superspace")
+        emu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}missing-cmd --flag\u{1B}]133;C\u{07}\r\nzsh: command not found: missing-cmd\r\n\u{1B}]133;D;127\u{07}".utf8))
+
+        // 4. Block 3: still running (no 133;D yet -> exitCode == nil)
+        emu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}swift build\r\n\u{1B}]133;C\u{07}Building target...\r\n".utf8))
+
+        let blocks = emu.commandBlocks
+        XCTAssertEqual(blocks.count, 3)
+
+        let b1 = blocks[0]
+        XCTAssertEqual(b1.id, 1)
+        XCTAssertEqual(b1.promptAbsRow, 0)
+        XCTAssertEqual(b1.commandAbsRow, 0)
+        XCTAssertEqual(b1.outputAbsRow, 1)
+        XCTAssertEqual(b1.endAbsRow, 3)
+        XCTAssertEqual(b1.exitCode, 0)
+        XCTAssertEqual(b1.cwd, "/Users/oskar/superspace")
+        XCTAssertEqual(b1.commandText, "echo hello")
+        XCTAssertEqual(emu.extractCommandOutput(blockId: b1.id), "hello world\nsecond line")
+
+        let b2 = blocks[1]
+        XCTAssertEqual(b2.id, 2)
+        XCTAssertEqual(b2.exitCode, 127)
+        XCTAssertEqual(b2.cwd, "/Users/oskar/My Repo/superspace")
+        XCTAssertEqual(b2.commandText, "missing-cmd --flag")
+        XCTAssertEqual(emu.extractCommandOutput(blockId: b2.id), "zsh: command not found: missing-cmd")
+
+        let b3 = blocks[2]
+        XCTAssertEqual(b3.id, 3)
+        XCTAssertNil(b3.exitCode)
+        XCTAssertNil(b3.endAbsRow)
+        XCTAssertEqual(b3.commandText, "swift build")
+        XCTAssertEqual(emu.extractCommandOutput(blockId: b3.id), "Building target...")
+
+        // 5. `formatAskAgentDraft` includes command, exit code, cwd, and fenced output
+        let draft2 = try XCTUnwrap(emu.formatAskAgentDraft(blockId: b2.id))
+        XCTAssertTrue(draft2.contains("exit 127"))
+        XCTAssertTrue(draft2.contains("/Users/oskar/My Repo/superspace"))
+        XCTAssertTrue(draft2.contains("missing-cmd --flag"))
+        XCTAssertTrue(draft2.contains("zsh: command not found: missing-cmd"))
+        XCTAssertTrue(draft2.contains("```"))
+
+        // 6. Verify output tail capping (`<= 80` lines and `<= 4,000` chars)
+        let bigEmu = TerminalEmulator(cols: 120, rows: 24, maxScrollback: 400)
+        bigEmu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}cat huge.log\r\n\u{1B}]133;C\u{07}".utf8))
+        for i in 1...130 {
+            let line = String(format: "line-%03d-%@", i, String(repeating: "x", count: 70))
+            bigEmu.feed(Data("\(line)\r\n".utf8))
+        }
+        bigEmu.feed(Data("\u{1B}]133;D;1\u{07}".utf8))
+
+        let bigBlock = try XCTUnwrap(bigEmu.commandBlocks.last)
+        let capped120 = try XCTUnwrap(bigEmu.extractCommandOutput(blockId: bigBlock.id, maxLines: 120))
+        XCTAssertEqual(capped120.split(separator: "\n").count, 120)
+        XCTAssertTrue(capped120.contains("line-130-"))
+        XCTAssertFalse(capped120.contains("line-001-"))
+
+        let hugeDraft = try XCTUnwrap(bigEmu.formatAskAgentDraft(blockId: bigBlock.id))
+        XCTAssertTrue(hugeDraft.contains("exit 1"))
+        XCTAssertTrue(hugeDraft.contains("line-130-"))
+        XCTAssertFalse(hugeDraft.contains("line-001-"))
+        // Extract the ```text ... ``` output fence content and verify strict <= 80 lines & <= 4,000 chars
+        let textFenceMarker = "```text\n"
+        let markerRange = try XCTUnwrap(hugeDraft.range(of: textFenceMarker))
+        let afterMarker = hugeDraft[markerRange.upperBound...]
+        let closeRange = try XCTUnwrap(afterMarker.range(of: "\n```"))
+        let fencedBody = String(afterMarker[..<closeRange.lowerBound])
+        XCTAssertLessThanOrEqual(fencedBody.count, 4_000)
+        XCTAssertLessThanOrEqual(fencedBody.split(separator: "\n", omittingEmptySubsequences: false).count, 80)
+    }
+
+    func testTerminalEmulatorOSC133MonotonicAbsRowEvictionAndPromptNavigation() throws {
+        // 1. Ring eviction + 100-block cap preserve monotonic absRow and accurate output extraction
+        let ringEmu = TerminalEmulator(cols: 60, rows: 6, maxScrollback: 24)
+        for i in 1...125 {
+            ringEmu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}cmd-\(i)\r\n\u{1B}]133;C\u{07}out-\(i)\r\n\u{1B}]133;D;0\u{07}".utf8))
+        }
+        let snap = ringEmu.snapshot()
+        XCTAssertLessThanOrEqual(snap.commandBlocks.count, 100)
+        XCTAssertGreaterThan(snap.baseAbsRow, 0, "Scrollback ring eviction must advance monotonic baseAbsRow")
+        let latest = try XCTUnwrap(snap.commandBlocks.last)
+        XCTAssertEqual(latest.commandText, "cmd-125")
+        XCTAssertEqual(ringEmu.extractCommandOutput(blockId: latest.id), "out-125")
+        for block in snap.commandBlocks {
+            let lastRow = (block.endAbsRow ?? block.promptAbsRow)
+            XCTAssertGreaterThanOrEqual(lastRow, snap.baseAbsRow, "Fully evicted blocks must be pruned cleanly")
+        }
+
+        // 2. `adjacentPromptScrollOffset` for `⌘↑` (`-1`) and `⌘↓` (`+1`)
+        let navEmu = TerminalEmulator(cols: 60, rows: 6, maxScrollback: 100)
+        for i in 1...5 {
+            navEmu.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}step-\(i)\r\n\u{1B}]133;C\u{07}line-a-\(i)\r\nline-b-\(i)\r\nline-c-\(i)\r\n\u{1B}]133;D;0\u{07}".utf8))
+        }
+        let navSnap = navEmu.snapshot()
+        XCTAssertGreaterThan(navSnap.scrollbackCount, 0)
+        XCTAssertNil(navEmu.adjacentPromptScrollOffset(fromCurrentScrollLines: 0, direction: 0))
+        XCTAssertNil(navEmu.adjacentPromptScrollOffset(fromCurrentScrollLines: 0, direction: 1), "Already at bottom")
+
+        var walkedUp: [Int] = []
+        var cursorScroll = 0
+        while let prev = navEmu.adjacentPromptScrollOffset(fromCurrentScrollLines: cursorScroll, direction: -1) {
+            XCTAssertGreaterThan(prev, cursorScroll, "⌘↑ must strictly move further into scrollback")
+            XCTAssertLessThanOrEqual(prev, navSnap.scrollbackCount)
+            walkedUp.append(prev)
+            cursorScroll = prev
+        }
+        XCTAssertGreaterThanOrEqual(walkedUp.count, 3, "Should walk across multiple older semantic prompts")
+        XCTAssertNil(navEmu.adjacentPromptScrollOffset(fromCurrentScrollLines: cursorScroll, direction: -1))
+
+        var walkedDown: [Int] = []
+        while let next = navEmu.adjacentPromptScrollOffset(fromCurrentScrollLines: cursorScroll, direction: 1) {
+            XCTAssertLessThan(next, cursorScroll, "⌘↓ must strictly move toward newer prompts")
+            XCTAssertGreaterThanOrEqual(next, 0)
+            walkedDown.append(next)
+            cursorScroll = next
+        }
+        XCTAssertEqual(cursorScroll, 0, "⌘↓ should walk cleanly back to bottom")
+        XCTAssertEqual(walkedDown.count, walkedUp.count)
+    }
+
+    func testTerminalViewGhosttyGutterDotsHoverPillsClippedHitRegionsAndAskAgentNeverAutoSends() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to verify TerminalView rendering")
+        }
+
+        let provider = StubTerminalProvider(cols: 72, rows: 16, maxScrollback: 100)
+        provider.isRunning = true
+        provider.emulator.feed(Data("\u{1B}]7;file://mac/Users/oskar/superspace\u{07}".utf8))
+        provider.emulator.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}git status\r\n\u{1B}]133;C\u{07}On branch main\r\nnothing to commit\r\n\u{1B}]133;D;0\u{07}".utf8))
+        provider.emulator.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}swift test\r\n\u{1B}]133;C\u{07}error: test failed\r\n\u{1B}]133;D;1\u{07}".utf8))
+        provider.emulator.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}sleep 5\r\n\u{1B}]133;C\u{07}waiting...\r\n".utf8))
+
+        let blocks = provider.emulator.commandBlocks
+        XCTAssertEqual(blocks.count, 3)
+        let okBlock = blocks[0]
+        let failBlock = blocks[1]
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.setPrimarySlot(.terminal)
+        state.snapSpaceSlotTransitions()
+        state.focusTarget = .terminal
+
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        let slotRect = CGRect(x: 420, y: 40, width: 520, height: 340)
+        let contentRect = CGRect(x: 420, y: 40 + 26, width: 520, height: 340 - 26)
+        let cellH = Float(atlas.measureMonospaceCell(sizePt: 12.0).heightPt)
+        let gridOriginY: Float = 40 + 26 + 8
+        let hoverOverFailBlock = CGPoint(
+            x: 560,
+            y: CGFloat(gridOriginY + Float(failBlock.promptAbsRow) * cellH + cellH * 0.5)
+        )
+
+        // Verify both Dark Obsidian (`light: 0.0`) and Light Opal (`light: 1.0`)
+        for lightVal: Float in [0.0, 1.0] {
+            // A) Without hover: whisper 4pt gutter status dots exist, NO hover pills, NO Warp command boxes
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = TerminalView.render(
+                ctx: ctx,
+                state: state,
+                terminalProvider: provider,
+                isRemoteConnected: false,
+                remoteStatusLabel: nil,
+                rectPt: slotRect,
+                radiusPt: 14,
+                alpha: 1.0,
+                hoverPointPt: nil
+            )
+            XCTAssertFalse(ctx.hitRegions.contains(where: {
+                if case .copyTerminalBlockOutput = $0.action { return true }
+                if case .askAgentTerminalBlock = $0.action { return true }
+                return false
+            }), "Hover pills must not register when pointer is not hovering")
+
+            let uiQuads = ctx.layerUI[ctx.activeLayer.rawValue]
+            let pal = ThemePalette.make(light: lightVal)
+            // 4pt circular gutter dots scaled by 2.0 -> 8px x 8px, radius 4px, zero border
+            let gutterDots = uiQuads.filter { q in
+                abs(q.rect.z - 8.0) < 0.1 && abs(q.rect.w - 8.0) < 0.1 && abs(q.params0.x - 4.0) < 0.1 && q.params0.y == 0
+            }
+            XCTAssertEqual(gutterDots.count, 3, "Every visible semantic prompt must render a 4pt gutter status dot")
+            XCTAssertTrue(gutterDots.contains(where: { $0.fillColor == pal.goodGreen }), "Exit 0 dot must use pal.goodGreen")
+            XCTAssertTrue(gutterDots.contains(where: { $0.fillColor == pal.badRose }), "Non-zero exit dot must use pal.badRose")
+
+            // Zero Warp boxes: only the single outer bounded terminal viewport has a border
+            let borderedQuads = uiQuads.filter { $0.params0.y > 0.01 }
+            XCTAssertEqual(borderedQuads.count, 1, "Zero Warp-style bordered command boxes allowed")
+
+            // B) Hover over failing command block: borderless `Copy` & `Ask agent` pills strictly clipped to `contentRect`
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = TerminalView.render(
+                ctx: ctx,
+                state: state,
+                terminalProvider: provider,
+                isRemoteConnected: false,
+                remoteStatusLabel: nil,
+                rectPt: slotRect,
+                radiusPt: 14,
+                alpha: 1.0,
+                hoverPointPt: hoverOverFailBlock
+            )
+            let copyHit = ctx.hitRegions.first(where: {
+                if case .copyTerminalBlockOutput(let id) = $0.action { return id == failBlock.id }
+                return false
+            })
+            let askHit = ctx.hitRegions.first(where: {
+                if case .askAgentTerminalBlock(let id) = $0.action { return id == failBlock.id }
+                return false
+            })
+            let unwrappedCopyHit = try XCTUnwrap(copyHit, "Hovering command block must expose Copy pill")
+            let unwrappedAskHit = try XCTUnwrap(askHit, "Hovering command block must expose Ask agent pill")
+            XCTAssertTrue(contentRect.insetBy(dx: -0.5, dy: -0.5).contains(unwrappedCopyHit.rectPt), "Copy pill hit region must be clipped to terminal viewport")
+            XCTAssertTrue(contentRect.insetBy(dx: -0.5, dy: -0.5).contains(unwrappedAskHit.rectPt), "Ask agent pill hit region must be clipped to terminal viewport")
+
+            // Pills must remain strictly borderless (`borderWidth == 0`), so bordered quad count stays 1
+            let hoveredBorderedQuads = ctx.layerUI[ctx.activeLayer.rawValue].filter { $0.params0.y > 0.01 }
+            XCTAssertEqual(hoveredBorderedQuads.count, 1, "Hover pills must be borderless (borderWidth == 0)")
+
+            // C) Hover in header bar above terminal content: must NOT expose command pills
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = TerminalView.render(
+                ctx: ctx,
+                state: state,
+                terminalProvider: provider,
+                isRemoteConnected: false,
+                remoteStatusLabel: nil,
+                rectPt: slotRect,
+                radiusPt: 14,
+                alpha: 1.0,
+                hoverPointPt: CGPoint(x: 560, y: 48)
+            )
+            XCTAssertFalse(ctx.hitRegions.contains(where: {
+                if case .copyTerminalBlockOutput = $0.action { return true }
+                if case .askAgentTerminalBlock = $0.action { return true }
+                return false
+            }))
+        }
+
+        // Verify WorkspaceController actions: Copy, Ask agent (NEVER auto-sends!), and ⌘↑ / ⌘↓ prompt jump
+        let spy = TerminalBlockSpyDelegate()
+        let controller = WorkspaceController(state: state, terminalProvider: provider, hostDelegate: spy)
+
+        controller.handle(action: .copyTerminalBlockOutput(okBlock.id))
+        XCTAssertEqual(spy.copiedTexts.last, "On branch main\nnothing to commit")
+        XCTAssertEqual(state.composerStatusNote, "Copied output")
+
+        XCTAssertTrue(state.composerEditor.text.isEmpty)
+        XCTAssertTrue(state.terminalFocused)
+        controller.handle(action: .askAgentTerminalBlock(failBlock.id))
+        XCTAssertTrue(state.composerEditor.text.contains("swift test"))
+        XCTAssertTrue(state.composerEditor.text.contains("exit 1"))
+        XCTAssertTrue(state.composerEditor.text.contains("error: test failed"))
+        XCTAssertTrue(state.composerFocused, "Ask agent must focus the composer")
+        XCTAssertFalse(state.terminalFocused)
+        XCTAssertEqual(spy.focusComposerCalls, 1)
+        XCTAssertEqual(spy.submitComposerCalls, 0, "Ask agent MUST NEVER auto-send!")
+        XCTAssertFalse(state.composerEditor.text.isEmpty, "Ask agent must keep draft in composer without submitting")
+        XCTAssertTrue(state.entries.isEmpty, "Ask agent MUST NEVER submit into chat entries!")
+
+        // Verify `jumpTerminalPrompt` updates `state.terminalScrollLines` when scrollback is present
+        for i in 1...18 {
+            provider.emulator.feed(Data("\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}run-\(i)\r\n\u{1B}]133;C\u{07}res-\(i)\r\n\u{1B}]133;D;0\u{07}".utf8))
+        }
+        state.terminalScrollLines = 0
+        XCTAssertTrue(controller.jumpTerminalPrompt(direction: -1))
+        let jumpedUp = state.terminalScrollLines
+        XCTAssertGreaterThan(jumpedUp, 0)
+        XCTAssertTrue(controller.jumpTerminalPrompt(direction: 1))
+        XCTAssertLessThan(state.terminalScrollLines, jumpedUp)
     }
 }

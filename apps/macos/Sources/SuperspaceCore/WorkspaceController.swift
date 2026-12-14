@@ -100,6 +100,7 @@ public final class WorkspaceController {
     public let selection: NativeTextSelectionController
     public let commandPalette: CommandPaletteController
     public let chatVirtualizer: ChatVirtualizer?
+    public weak var terminalProvider: TerminalSurfaceProvider?
     public weak var hostDelegate: WorkspaceHostDelegate?
     /// Optional override for local UI preferences persistence (defaults to `AppPreferences.defaultFileURL`).
     public var preferencesURL: URL? = nil
@@ -119,6 +120,7 @@ public final class WorkspaceController {
         selection: NativeTextSelectionController = NativeTextSelectionController(),
         commandPalette: CommandPaletteController = CommandPaletteController(),
         chatVirtualizer: ChatVirtualizer? = nil,
+        terminalProvider: TerminalSurfaceProvider? = nil,
         hostDelegate: WorkspaceHostDelegate? = nil
     ) {
         self.state = state
@@ -126,10 +128,26 @@ public final class WorkspaceController {
         self.selection = selection
         self.commandPalette = commandPalette
         self.chatVirtualizer = chatVirtualizer
+        self.terminalProvider = terminalProvider
         self.hostDelegate = hostDelegate
     }
 
     // MARK: - Active Session Helper
+
+    /// Jumps the terminal scrollback to the previous (`direction < 0`, `⌘↑`) or next (`direction > 0`, `⌘↓`)
+    /// semantic `OSC 133` prompt boundary. Returns `true` if the scroll offset changed.
+    @discardableResult
+    public func jumpTerminalPrompt(direction: Int) -> Bool {
+        guard let nextScroll = terminalProvider?.adjacentPromptScrollOffset(
+            fromCurrentScrollLines: state.terminalScrollLines,
+            direction: direction
+        ), nextScroll != state.terminalScrollLines else {
+            return false
+        }
+        state.terminalScrollLines = nextScroll
+        state.markDirty()
+        return true
+    }
 
     private var activeSessionId: String? {
         state.activeSessionId ?? state.sessions.first?.id
@@ -689,6 +707,33 @@ public final class WorkspaceController {
 
         case .focusTerminal:
             setFocus(.terminal)
+
+        case .copyTerminalBlockOutput(let blockId):
+            if let output = terminalProvider?.extractCommandOutput(blockId: blockId, maxLines: 120), !output.isEmpty {
+                hostDelegate?.copyToClipboard(output)
+                state.composerStatusNote = "Copied output"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+                state.markDirty()
+            } else if let block = terminalProvider?.snapshot().commandBlocks.first(where: { $0.id == blockId }),
+                      !block.commandText.isEmpty {
+                hostDelegate?.copyToClipboard(block.commandText)
+                state.composerStatusNote = "Copied output"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+                state.markDirty()
+            } else {
+                state.composerStatusNote = "No output to copy"
+                state.composerStatusExpiry = state.elapsedTime + 2.0
+                state.markDirty()
+            }
+
+        case .askAgentTerminalBlock(let blockId):
+            // Strictly draft-only: populate composer and focus it — NEVER auto-send!
+            guard let draft = terminalProvider?.formatAskAgentDraft(blockId: blockId), !draft.isEmpty else {
+                return
+            }
+            state.composerEditor.setText(draft, selectEnd: true, recordUndo: true)
+            setFocus(.composer)
+            state.markDirty()
 
         case .copyText(let str):
             hostDelegate?.copyToClipboard(str)

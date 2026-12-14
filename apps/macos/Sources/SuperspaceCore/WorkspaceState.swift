@@ -948,6 +948,8 @@ public enum HitAction {
     case activatePreviewPort(Int)
     case triggerSurfaceAction(action: String, label: String)
     case focusTerminal
+    case copyTerminalBlockOutput(UInt64)
+    case askAgentTerminalBlock(UInt64)
     case copyText(String)
     case copyTextWithBadge(text: String, badgeId: String)
     case scrollToLatest

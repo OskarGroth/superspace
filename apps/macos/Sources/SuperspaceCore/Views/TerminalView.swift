@@ -14,7 +14,8 @@ public enum TerminalView {
         rectPt: CGRect,
         radiusPt: Float,
         safeTopInset: Float = 0,
-        alpha: Float
+        alpha: Float,
+        hoverPointPt: CGPoint? = nil
     ) -> (gridSize: (cols: Int, rows: Int), clampedScrollLines: Int) {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -48,7 +49,15 @@ public enum TerminalView {
         let headerH: Float = 26
         let topPad: Float = radiusPt < 1.0 ? (10 + safeTopInset) : 0
         let headerY = ay + topPad
-        let termClip = SIMD4<Float>(ax * scale, (headerY + headerH) * scale, aw * scale, max(20, ah - headerH - topPad) * scale)
+        let contentY = headerY + headerH
+        let contentH = max(20, ah - headerH - topPad)
+        let terminalContentRect = CGRect(
+            x: CGFloat(ax),
+            y: CGFloat(contentY),
+            width: CGFloat(aw),
+            height: CGFloat(contentH)
+        )
+        let termClip = SIMD4<Float>(ax * scale, contentY * scale, aw * scale, contentH * scale)
 
         // Minimal bounded viewport header bar
         let isTermActive = terminalProvider.isRunning || isRemoteConnected
@@ -59,10 +68,10 @@ public enum TerminalView {
         let cellW = Float(cellMetrics.widthPt)
         let cellH = Float(cellMetrics.heightPt)
 
-        let padX: Float = 12
+        let padX: Float = 14
         let padY: Float = 8
         let gridOriginX = ax + padX
-        let gridOriginY = headerY + headerH + padY
+        let gridOriginY = contentY + padY
         let usableW = max(cellW * 12, aw - padX * 2)
         let usableH = max(cellH * 4, ah - topPad - headerH - padY * 2)
 
@@ -190,6 +199,164 @@ public enum TerminalView {
                         border: SIMD4<Float>(0.65, 0.74, 0.86, 0.55), borderWidth: 1.0,
                         opacity: alpha, clipPx: termClip
                     )
+                }
+            }
+        }
+
+        // Ghostty-quiet `OSC 133` semantic markers:
+        // - Whisper `4pt` circular gutter status dot beside every visible prompt row (ZERO Warp boxes).
+        // - On pointer hover over a visible command block, two quiet borderless floating pills (`Copy`, `Ask agent`)
+        //   strictly clipped to `terminalContentRect`.
+        if !snap.commandBlocks.isEmpty && endIdx > startIdx {
+            let visibleStartAbsRow = snap.baseAbsRow + startIdx
+            let visibleEndAbsRowExclusive = snap.baseAbsRow + endIdx
+            let dotSize: Float = 4.0
+            let dotX: Float = ax + 5.0
+            let neutralDotColor = mixColor(
+                SIMD4<Float>(0.68, 0.72, 0.78, 0.44),
+                SIMD4<Float>(0.72, 0.76, 0.82, 0.50),
+                pal.light
+            )
+
+            for block in snap.commandBlocks {
+                guard block.promptAbsRow >= visibleStartAbsRow && block.promptAbsRow < visibleEndAbsRowExclusive else {
+                    continue
+                }
+                let displayRow = block.promptAbsRow - visibleStartAbsRow
+                let rowY = gridOriginY + Float(displayRow) * cellH
+                if rowY > ay + ah || rowY + cellH < contentY { continue }
+
+                let dotColor: SIMD4<Float>
+                if let code = block.exitCode {
+                    dotColor = (code == 0) ? pal.goodGreen : pal.badRose
+                } else {
+                    dotColor = neutralDotColor
+                }
+                let dotY = rowY + (cellH - dotSize) * 0.5
+                ctx.addSolidRect(
+                    x: dotX,
+                    y: dotY,
+                    w: dotSize,
+                    h: dotSize,
+                    radius: dotSize * 0.5,
+                    fill: dotColor,
+                    opacity: alpha,
+                    clipPx: termClip
+                )
+            }
+
+            let effectiveHoverPt = hoverPointPt ?? state.hoverPointPt
+            if alpha > 0.5, let hoverPt = effectiveHoverPt, terminalContentRect.contains(hoverPt) {
+                let lastLineAbsRow = snap.baseAbsRow + max(0, totalLines - 1)
+                let hoverY = Float(hoverPt.y)
+
+                for idx in snap.commandBlocks.indices {
+                    let block = snap.commandBlocks[idx]
+                    let spanStartAbs = block.promptAbsRow
+                    let nextPromptAbs = (idx + 1 < snap.commandBlocks.count) ? snap.commandBlocks[idx + 1].promptAbsRow : nil
+
+                    let rawEndAbs: Int
+                    if let endAbs = block.endAbsRow {
+                        rawEndAbs = max(spanStartAbs, endAbs > spanStartAbs ? endAbs - 1 : endAbs)
+                    } else if let nextP = nextPromptAbs {
+                        rawEndAbs = max(spanStartAbs, nextP - 1)
+                    } else {
+                        rawEndAbs = max(spanStartAbs, lastLineAbsRow)
+                    }
+                    let spanEndAbs = nextPromptAbs.map { min(rawEndAbs, max(spanStartAbs, $0 - 1)) } ?? rawEndAbs
+
+                    let visStartAbs = max(spanStartAbs, visibleStartAbsRow)
+                    let visEndAbs = min(spanEndAbs, visibleEndAbsRowExclusive - 1)
+                    guard visStartAbs <= visEndAbs else { continue }
+
+                    let blockTopY = gridOriginY + Float(visStartAbs - visibleStartAbsRow) * cellH
+                    let blockBottomY = gridOriginY + Float(visEndAbs - visibleStartAbsRow + 1) * cellH
+                    guard hoverY >= blockTopY && hoverY < blockBottomY else { continue }
+
+                    let pillH: Float = 20
+                    let pillRadius: Float = 10
+                    let pillPadX: Float = 8
+                    let pillGap: Float = 5
+                    let pillFontSize: CGFloat = 10.5
+
+                    let copyLabel = "Copy"
+                    let askLabel = "Ask agent"
+                    let copyW = Float(atlas.measureWidth(text: copyLabel, role: .medium, sizePt: pillFontSize)) + pillPadX * 2
+                    let askW = Float(atlas.measureWidth(text: askLabel, role: .medium, sizePt: pillFontSize)) + pillPadX * 2
+
+                    let rightEdge = ax + aw - 10
+                    let askX = rightEdge - askW
+                    let copyX = askX - pillGap - copyW
+                    let minPillY = contentY + 4
+                    let maxPillY = max(minPillY, contentY + contentH - pillH - 4)
+                    let idealPillY = blockTopY + max(0, (cellH - pillH) * 0.5)
+                    let pillY = max(minPillY, min(maxPillY, idealPillY))
+
+                    let pillFill = mixColor(
+                        SIMD4<Float>(0.11, 0.13, 0.18, 0.90),
+                        SIMD4<Float>(0.16, 0.19, 0.25, 0.92),
+                        pal.light
+                    )
+                    let pillHoverFill = mixColor(
+                        SIMD4<Float>(0.19, 0.22, 0.29, 0.96),
+                        SIMD4<Float>(0.24, 0.28, 0.36, 0.96),
+                        pal.light
+                    )
+                    let pillTextCol = mixColor(
+                        SIMD4<Float>(0.92, 0.94, 0.97, 0.92),
+                        SIMD4<Float>(0.96, 0.97, 0.99, 0.96),
+                        pal.light
+                    )
+
+                    let pills: [(label: String, x: Float, w: Float, action: HitAction, a11y: String)] = [
+                        (copyLabel, copyX, copyW, .copyTerminalBlockOutput(block.id), "Copy command output"),
+                        (askLabel, askX, askW, .askAgentTerminalBlock(block.id), "Ask agent about command")
+                    ]
+
+                    for pill in pills {
+                        let rawRect = CGRect(
+                            x: CGFloat(pill.x),
+                            y: CGFloat(pillY),
+                            width: CGFloat(pill.w),
+                            height: CGFloat(pillH)
+                        )
+                        let clippedRect = rawRect.intersection(terminalContentRect)
+                        guard !clippedRect.isNull && !clippedRect.isEmpty && clippedRect.width > 12 && clippedRect.height > 8 else {
+                            continue
+                        }
+                        let isPillHovered = clippedRect.contains(hoverPt)
+                        ctx.addSolidRect(
+                            x: pill.x,
+                            y: pillY,
+                            w: pill.w,
+                            h: pillH,
+                            radius: pillRadius,
+                            fill: isPillHovered ? pillHoverFill : pillFill,
+                            border: .zero,
+                            borderWidth: 0,
+                            opacity: alpha,
+                            clipPx: termClip
+                        )
+                        let textY = pillY + (pillH - 12.6) * 0.5
+                        ctx.drawLine(
+                            pill.label,
+                            x: pill.x + pillPadX,
+                            y: textY,
+                            role: .medium,
+                            sizePt: pillFontSize,
+                            color: pillTextCol,
+                            opacity: alpha,
+                            clipPx: termClip
+                        )
+                        ctx.hitRegions.append(
+                            HitRegion(
+                                rectPt: clippedRect,
+                                action: pill.action,
+                                accessibilityLabel: pill.a11y
+                            )
+                        )
+                    }
+                    break
                 }
             }
         }
