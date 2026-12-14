@@ -7276,4 +7276,535 @@ final class SuperspaceCoreTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Milestone 4B: SwiftPM Scanner, Simulator Grants & Toolbar, Searchable AppWindow, & PID-Exact Mac App Gate
+
+    private final class MockSwiftUIPreviewProvider: SwiftUIPreviewTextureProvider {
+        var latestTexture: MTLTexture? = nil
+        var buildPhase: SwiftUIBuildPhase = .idle
+        var activeRunKey: String? = nil
+        var textureRunKey: String? = nil
+        var statusNote: String = ""
+        var diagnostics: [SwiftUICompileDiagnostic] = []
+        var frameCount: UInt64 = 1
+        var compileDurationMs: Int = 12
+        var isSimulatorStreaming: Bool = false
+
+        func acquireFrameForGPU(expectedRunKey: String) -> (texture: MTLTexture, onGPUComplete: @Sendable () -> Void)? {
+            guard textureRunKey == expectedRunKey, let tex = latestTexture else { return nil }
+            return (tex, {})
+        }
+    }
+
+    private final class MacAppSpyHostDelegate: WorkspaceHostDelegate {
+        var buildCalls: [(packageDir: String, targetName: String)] = []
+        var stopCalls: Int = 0
+        var simAppearanceCalls: [Bool] = []
+        var simButtonCalls: [String] = []
+        var simShotCalls: [String] = []
+        var sendDiagCalls: Int = 0
+
+        func focusComposer() {}
+        func blurComposer() {}
+        func copyToClipboard(_ text: String) {}
+        func openExternalURL(_ url: URL) {}
+        func toggleVoiceRecording() {}
+        func syncOSRLifecycle() {}
+        func shutdownOSR() {}
+        func selectPreviewURL(_ url: URL) {}
+        func notifyWebSlotResized(_ size: CGSize) {}
+        func notifyTerminalGridResized(cols: Int, rows: Int) {}
+        func resetTerminalSession() {}
+        func openPairingSheet() {}
+        func openNewSessionSheet() {}
+
+        func setSwiftUISimulatorAppearance(lightMode: Bool) {
+            simAppearanceCalls.append(lightMode)
+        }
+        func sendSwiftUISimulatorButton(_ name: String) {
+            simButtonCalls.append(name)
+        }
+        func captureSwiftUISimulatorScreenshot(_ udid: String) {
+            simShotCalls.append(udid)
+        }
+        func buildAndRunMacApp(packageDir: String, targetName: String) {
+            buildCalls.append((packageDir, targetName))
+        }
+        func stopMacApp() {
+            stopCalls += 1
+        }
+        func sendSwiftUIDiagnosticsToAgent() {
+            sendDiagCalls += 1
+        }
+    }
+
+    func testMilestone4BSwiftPMExecutableScannerValidationAndSymlinkSafety() throws {
+        // 1. Target name validation against ^[A-Za-z0-9._-]{1,64}$
+        XCTAssertTrue(SwiftPMExecutableScanner.isValidTargetName("MyMacApp"))
+        XCTAssertTrue(SwiftPMExecutableScanner.isValidTargetName("superspace-metal_2.0"))
+        XCTAssertFalse(SwiftPMExecutableScanner.isValidTargetName(""))
+        XCTAssertFalse(SwiftPMExecutableScanner.isValidTargetName("."))
+        XCTAssertFalse(SwiftPMExecutableScanner.isValidTargetName(".."))
+        XCTAssertFalse(SwiftPMExecutableScanner.isValidTargetName("bad;rm -rf /"))
+        XCTAssertFalse(SwiftPMExecutableScanner.isValidTargetName("app$(whoami)"))
+        XCTAssertFalse(SwiftPMExecutableScanner.isValidTargetName("with space"))
+        XCTAssertFalse(SwiftPMExecutableScanner.isValidTargetName("path/escape"))
+        XCTAssertFalse(SwiftPMExecutableScanner.isValidTargetName(String(repeating: "a", count: 65)))
+
+        // 2. Parsing valid & invalid declarations while ignoring comments
+        let sampleManifest = """
+        // swift-tools-version: 5.10
+        import PackageDescription
+        let package = Package(
+            name: "Demo",
+            targets: [
+                // .executableTarget(name: "CommentedOutApp"),
+                /* .executableTarget(name: "BlockCommentedApp"), */
+                .executableTarget(
+                    name: "AlphaApp",
+                    dependencies: []
+                ),
+                .executableTarget(name: "bad;evil"),
+                .executableTarget(name: "Beta-Tool_1.2"),
+                .executableTarget(name: "AlphaApp")
+            ]
+        )
+        """
+        let parsed = SwiftPMExecutableScanner.parseExecutableTargetNames(from: sampleManifest)
+        XCTAssertEqual(parsed, ["AlphaApp", "Beta-Tool_1.2"])
+
+        // 3. Filesystem scan: root Package.swift + apps/*/Package.swift + missing Package.swift + symlink escape rejection
+        let fm = FileManager.default
+        let tmpBase = fm.temporaryDirectory.appendingPathComponent("ss-m4b-scan-\(UUID().uuidString)")
+        let repoDir = tmpBase.appendingPathComponent("repo")
+        let childAppDir = repoDir.appendingPathComponent("apps/macos")
+        let outsideDir = tmpBase.appendingPathComponent("outside")
+        let symlinkChildDir = repoDir.appendingPathComponent("apps/escaped")
+        defer { try? fm.removeItem(at: tmpBase) }
+
+        try fm.createDirectory(at: childAppDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+        // Missing Package.swift returns empty
+        XCTAssertTrue(SwiftPMExecutableScanner.scanExecutableTargets(in: repoDir.path).isEmpty)
+        XCTAssertTrue(SwiftPMExecutableScanner.scanExecutableTargets(in: tmpBase.appendingPathComponent("nonexistent").path).isEmpty)
+
+        // Write valid root and child manifests
+        try """
+        import PackageDescription
+        let package = Package(name: "Root", targets: [.executableTarget(name: "RootCLI")])
+        """.write(to: repoDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        try """
+        import PackageDescription
+        let package = Package(name: "Mac", targets: [
+            .executableTarget(name: "StudioApp"),
+            .executableTarget(name: "evil`id`")
+        ])
+        """.write(to: childAppDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+
+        // Create symlink escaping outside repoDir under apps/escaped -> outsideDir
+        try """
+        import PackageDescription
+        let package = Package(name: "Outside", targets: [.executableTarget(name: "EscapedApp")])
+        """.write(to: outsideDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(atPath: symlinkChildDir.path, withDestinationPath: outsideDir.path)
+
+        let discovered = SwiftPMExecutableScanner.scanExecutableTargets(in: repoDir.path)
+        XCTAssertEqual(discovered.map(\.name), ["RootCLI", "StudioApp"])
+        XCTAssertFalse(discovered.contains(where: { $0.name == "EscapedApp" }), "Symlink escaping cwd MUST be rejected")
+        XCTAssertFalse(discovered.contains(where: { $0.name.contains("evil") }), "Shell metacharacter target names MUST be rejected")
+    }
+
+    func testMilestone4BSimGrantDecodingAndSimulatorToolbarDarkAndLightParity() throws {
+        // 1. SimGrantModel JSON decoding (envelope + single + active/expired/revoked checks)
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let activeExpires = nowMs + 600_000 // +10 min
+        let expiredAt = nowMs - 60_000
+        let listJSON = """
+        {
+          "grants": [
+            {
+              "id": "grant-active-1",
+              "sessionId": "sess-sim-1",
+              "udid": "11111111-2222-3333-4444-555555555555",
+              "deviceName": "iPhone 16 Pro",
+              "grantedBy": "human",
+              "createdAt": \(nowMs - 60_000),
+              "expiresAt": \(activeExpires)
+            },
+            {
+              "id": "grant-expired-2",
+              "sessionId": "sess-sim-1",
+              "udid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+              "grantedBy": "human",
+              "createdAt": \(nowMs - 120_000),
+              "expiresAt": \(expiredAt)
+            },
+            {
+              "id": "grant-revoked-3",
+              "sessionId": "sess-sim-1",
+              "udid": "11111111-2222-3333-4444-555555555555",
+              "grantedBy": "human",
+              "createdAt": \(nowMs - 60_000),
+              "expiresAt": \(activeExpires),
+              "revokedAt": \(nowMs - 10_000)
+            }
+          ]
+        }
+        """
+        let decoded = SuperspaceClient.parseSimGrants(Data(listJSON.utf8))
+        XCTAssertEqual(decoded.count, 3)
+        XCTAssertTrue(decoded[0].isActive(nowMs: nowMs))
+        XCTAssertEqual(decoded[0].remainingMinutes(nowMs: nowMs), 10)
+        XCTAssertFalse(decoded[1].isActive(nowMs: nowMs))
+        XCTAssertEqual(decoded[1].remainingMinutes(nowMs: nowMs), 0)
+        XCTAssertFalse(decoded[2].isActive(nowMs: nowMs))
+
+        let singleJSON = """
+        {
+          "grant": {
+            "id": "grant-single",
+            "sessionId": "sess-sim-1",
+            "udid": "11111111-2222-3333-4444-555555555555",
+            "deviceName": "iPhone 16 Pro",
+            "grantedBy": "human",
+            "createdAt": \(nowMs),
+            "expiresAt": \(activeExpires)
+          }
+        }
+        """
+        let singleGrant = SuperspaceClient.parseSimGrantResponse(Data(singleJSON.utf8))
+        XCTAssertEqual(singleGrant?.id, "grant-single")
+        XCTAssertEqual(singleGrant?.deviceName, "iPhone 16 Pro")
+
+        // 2. Simulator toolbar rendering in Dark Obsidian & Light Opal + hit actions + clipped hits
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to verify Simulator toolbar rendering")
+        }
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 390, height: 844, mipmapped: false)
+        texDesc.usage = [.shaderRead]
+        let dummyTex = device.makeTexture(descriptor: texDesc)
+
+        let simUDID = "11111111-2222-3333-4444-555555555555"
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.activeSessionId = "sess-sim-1"
+        state.swiftuiPreviewMode = .simulator
+        state.selectedSimulatorUDID = simUDID
+        state.swiftuiSimulators = [
+            SimulatorDeviceInfo(udid: simUDID, name: "iPhone 16 Pro", state: "Booted", osVersion: "iOS 18.2", deviceFamily: "iphone")
+        ]
+
+        let spy = MacAppSpyHostDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+        let provider = MockSwiftUIPreviewProvider()
+        provider.latestTexture = dummyTex
+        provider.isSimulatorStreaming = true
+        provider.buildPhase = .running
+        provider.activeRunKey = SwiftUISourceExtractor.simulatorRunKey(udid: simUDID)
+        provider.textureRunKey = provider.activeRunKey
+        provider.statusNote = "iPhone 16 Pro · Live"
+
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        let slotRect = CGRect(x: 420, y: 40, width: 460, height: 680)
+
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            let res = SwiftUIPreviewSlotView.render(
+                ctx: ctx,
+                state: state,
+                provider: provider,
+                rectPt: slotRect,
+                isFullscreenSlot: false,
+                expClamped: 0.0,
+                safeTopInset: 0,
+                alpha: 1.0
+            )
+            XCTAssertNotNil(res.textureViewportRectPt)
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .swiftuiSimulatorToggleAppearance = $0.action { return true }
+                return false
+            }), "Simulator toolbar must expose Appearance toggle")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .swiftuiSimulatorButton("home") = $0.action { return true }
+                return false
+            }), "Simulator toolbar must expose Home button")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .swiftuiSimulatorButton("lock") = $0.action { return true }
+                return false
+            }), "Simulator toolbar must expose Lock button")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .swiftuiCaptureSimulatorScreenshot(let id) = $0.action { return id == simUDID }
+                return false
+            }), "Simulator toolbar must expose Attach PNG button")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .swiftuiGrantSimAccess(let sid, let uid) = $0.action {
+                    return sid == "sess-sim-1" && uid == simUDID
+                }
+                return false
+            }), "Simulator toolbar must expose 'Allow agent · 15m' when ungranted")
+            for hit in ctx.hitRegions {
+                XCTAssertTrue(slotRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt), "Every Simulator hit rect must stay clipped inside slotRect")
+            }
+        }
+
+        // Exercise toolbar actions: Appearance toggle, Lock, Grant -> Revoke toggle
+        controller.handle(action: .swiftuiSimulatorToggleAppearance)
+        XCTAssertEqual(spy.simAppearanceCalls, [true])
+        controller.handle(action: .swiftuiSimulatorButton("lock"))
+        XCTAssertEqual(spy.simButtonCalls, ["lock"])
+        controller.handle(action: .swiftuiGrantSimAccess(sessionId: "sess-sim-1", udid: simUDID))
+        let granted = state.activeSimGrant(for: simUDID)
+        XCTAssertNotNil(granted)
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SwiftUIPreviewSlotView.render(
+            ctx: ctx, state: state, provider: provider, rectPt: slotRect,
+            isFullscreenSlot: false, expClamped: 0.0, safeTopInset: 0, alpha: 1.0
+        )
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .swiftuiRevokeSimGrant(let gid) = $0.action { return gid == granted?.id }
+            return false
+        }), "Granted Simulator toolbar must surface immediate Revoke action")
+
+        if let gid = granted?.id {
+            controller.handle(action: .swiftuiRevokeSimGrant(grantId: gid))
+        }
+        XCTAssertNil(state.activeSimGrant(for: simUDID))
+    }
+
+    func testMilestone4BAppWindowSearchFilterGroupedRenderingAndSnapToChat() throws {
+        let signalWin = CapturedAppWindowInfo(
+            windowID: 101, pid: 5001, appName: "Signal",
+            bundleID: "org.whispersystems.signal-desktop", windowTitle: "Design Review",
+            widthPt: 1200, heightPt: 800
+        )
+        let safariWin = CapturedAppWindowInfo(
+            windowID: 102, pid: 5002, appName: "Safari",
+            bundleID: "com.apple.Safari", windowTitle: "Superspace Docs",
+            widthPt: 1320, heightPt: 860
+        )
+        let xcodeWin = CapturedAppWindowInfo(
+            windowID: 103, pid: 5003, appName: "Xcode",
+            bundleID: "com.apple.dt.Xcode", windowTitle: "MetalRenderer.swift",
+            widthPt: 1440, heightPt: 900
+        )
+
+        // 1. Search filtering across appName, windowTitle, and bundleID
+        let all = [signalWin, safariWin, xcodeWin]
+        XCTAssertEqual(AppWindowSlotView.filteredWindows(from: all, query: "").count, 3)
+        XCTAssertEqual(AppWindowSlotView.filteredWindows(from: all, query: "signal").map(\.windowID), [101])
+        XCTAssertEqual(AppWindowSlotView.filteredWindows(from: all, query: "MetalRenderer").map(\.windowID), [103])
+        XCTAssertEqual(AppWindowSlotView.filteredWindows(from: all, query: "com.apple.Safari").map(\.windowID), [102])
+
+        // 2. Searchable grouped AppWindowSlotView rendering & viewport-clipped hits
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to verify AppWindowSlotView rendering")
+        }
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.appWindowPermissionGranted = true
+        state.availableAppWindows = all
+        state.appWindowFilterQuery = "Safari"
+        state.appWindowFilterFocused = true
+
+        var snapCount = 0
+        state.onSnapCapturedAppWindow = { snapCount += 1 }
+        let controller = WorkspaceController(state: state)
+
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        let slotRect = CGRect(x: 400, y: 40, width: 520, height: 640)
+
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = AppWindowSlotView.render(
+                ctx: ctx,
+                state: state,
+                appWindowProvider: nil,
+                rectPt: slotRect,
+                isFullscreenSlot: false,
+                expClamped: 0.0,
+                safeTopInset: 0,
+                alpha: 1.0
+            )
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .focusAppWindowFilter = $0.action { return true }
+                return false
+            }), "AppWindowSlotView must expose recessed search filter well")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .clearAppWindowFilter = $0.action { return true }
+                return false
+            }), "Non-empty filter query must expose clear button")
+            let windowHits = ctx.hitRegions.compactMap { hit -> UInt32? in
+                if case .selectAppWindow(let id) = hit.action { return id }
+                return nil
+            }
+            XCTAssertEqual(windowHits, [102], "Filtered window list must only register matching window hit")
+            for hit in ctx.hitRegions {
+                XCTAssertTrue(slotRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt))
+            }
+        }
+
+        // Clear filter action resets query
+        controller.handle(action: .clearAppWindowFilter)
+        XCTAssertEqual(state.appWindowFilterQuery, "")
+
+        // 3. Top ribbon exposes "Snap to Chat" beside Switch & Focus when a live app window is captured
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let mockProvider = MockAppWindowProvider()
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 64, height: 64, mipmapped: false)
+        texDesc.usage = [.shaderRead]
+        mockProvider.latestTexture = device.makeTexture(descriptor: texDesc)
+        mockProvider.isCapturing = true
+        mockProvider.capturedWindow = signalWin
+
+        state.setPrimarySlot(.appWindow)
+        state.snapSpaceSlotTransitions()
+        state.selectedAppWindowID = signalWin.windowID
+        state.capturedAppWindow = signalWin
+        state.menuBarRevealSpring.snap(to: 1.0)
+
+        let liveScene = renderer.prepareScene(
+            state: state,
+            windowW: 1280,
+            windowH: 800,
+            scale: 2.0,
+            appWindowProvider: mockProvider
+        )
+        XCTAssertTrue(liveScene.hitRegions.contains(where: {
+            if case .snapCapturedAppWindowToChat = $0.action { return true }
+            return false
+        }), "Top ribbon must expose 'Snap to Chat' action beside Switch & Focus when live app window is streaming")
+
+        controller.handle(action: .snapCapturedAppWindowToChat)
+        XCTAssertEqual(snapCount, 1)
+    }
+
+    func testMilestone4BMacAppModeExplicitHumanAuthorizationGateAndLifecycle() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("ss-m4b-macapp-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmpDir) }
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        try """
+        // swift-tools-version: 5.10
+        import PackageDescription
+        let package = Package(
+            name: "ObsidianDemo",
+            targets: [
+                .executableTarget(name: "ObsidianDemoApp"),
+                .executableTarget(name: "ObsidianHelper")
+            ]
+        )
+        """.write(to: tmpDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.activeSessionCwd = tmpDir.path
+        let spy = MacAppSpyHostDelegate()
+        let controller = WorkspaceController(state: state, hostDelegate: spy)
+
+        // 1. Switching to `.macApp` mode scans targets read-only and NEVER auto-builds or auto-runs!
+        controller.handle(action: .swiftuiSetMode(.macApp))
+        XCTAssertEqual(state.swiftuiPreviewMode, .macApp)
+        XCTAssertEqual(state.swiftpmExecutableTargets.map(\.name), ["ObsidianDemoApp", "ObsidianHelper"])
+        XCTAssertEqual(state.macAppBuildPhase, .idle)
+        XCTAssertTrue(spy.buildCalls.isEmpty, "Scanning SwiftPM targets MUST NEVER auto-build or auto-launch!")
+        XCTAssertNil(state.expectedSwiftUIRunKey)
+
+        // 2. Render `.macApp` authorization card in Dark Obsidian & Light Opal
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available to verify Mac App mode rendering")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        let slotRect = CGRect(x: 420, y: 40, width: 480, height: 640)
+        let provider = MockSwiftUIPreviewProvider()
+
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            let res = SwiftUIPreviewSlotView.render(
+                ctx: ctx, state: state, provider: provider, rectPt: slotRect,
+                isFullscreenSlot: false, expClamped: 0.0, safeTopInset: 0, alpha: 1.0
+            )
+            XCTAssertNil(res.textureViewportRectPt)
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .buildAndRunMacApp(_, let name) = $0.action { return name == "ObsidianDemoApp" }
+                return false
+            }), "Mac App authorization card must surface explicit Build & Run CTA")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .swiftuiSelectMacAppTarget = $0.action { return true }
+                return false
+            }), "Multiple targets must expose selectable rows")
+            for hit in ctx.hitRegions {
+                XCTAssertTrue(slotRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt))
+            }
+        }
+
+        // 3. Explicit human `.buildAndRunMacApp` invokes runner with exact target
+        let target = try XCTUnwrap(state.selectedMacAppTarget)
+        controller.handle(action: .buildAndRunMacApp(packageDir: target.packageDir, targetName: target.name))
+        XCTAssertEqual(state.macAppBuildPhase, .compiling)
+        XCTAssertEqual(spy.buildCalls.count, 1)
+        XCTAssertEqual(spy.buildCalls.first?.targetName, "ObsidianDemoApp")
+        XCTAssertEqual(spy.buildCalls.first?.packageDir, target.packageDir)
+
+        // 4. Running state with live texture binds viewport + exposes Rebuild and Stop actions
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 640, height: 480, mipmapped: false)
+        texDesc.usage = [.shaderRead]
+        provider.latestTexture = device.makeTexture(descriptor: texDesc)
+        state.macAppBuildPhase = .running
+        state.macAppRunningPID = 42424
+        let runKey = SwiftUISourceExtractor.macAppRunKey(packageDir: target.packageDir, targetName: target.name)
+        provider.activeRunKey = runKey
+        provider.textureRunKey = runKey
+        XCTAssertEqual(state.expectedSwiftUIRunKey, runKey)
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        let runningRes = SwiftUIPreviewSlotView.render(
+            ctx: ctx, state: state, provider: provider, rectPt: slotRect,
+            isFullscreenSlot: false, expClamped: 0.0, safeTopInset: 0, alpha: 1.0
+        )
+        XCTAssertNotNil(runningRes.textureViewportRectPt)
+        XCTAssertEqual(runningRes.expectedRunKey, runKey)
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .stopMacApp = $0.action { return true }
+            return false
+        }), "Running Mac App must expose Stop action")
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .buildAndRunMacApp(_, let name) = $0.action { return name == "ObsidianDemoApp" }
+            return false
+        }), "Running Mac App must expose Rebuild action")
+
+        // 5. Stop action cleanly terminates & returns to idle
+        controller.handle(action: .stopMacApp)
+        XCTAssertEqual(spy.stopCalls, 1)
+        XCTAssertEqual(state.macAppBuildPhase, .idle)
+        XCTAssertNil(state.macAppRunningPID)
+
+        // 6. Error state surfaces diagnostics + "Send Error to Agent" + "Rebuild"
+        state.macAppBuildPhase = .error
+        state.macAppBuildDiagnostics = [
+            SwiftUICompileDiagnostic(line: 42, column: 8, severity: "error", message: "cannot find 'MissingView' in scope")
+        ]
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SwiftUIPreviewSlotView.render(
+            ctx: ctx, state: state, provider: provider, rectPt: slotRect,
+            isFullscreenSlot: false, expClamped: 0.0, safeTopInset: 0, alpha: 1.0
+        )
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .swiftuiSendDiagnosticsToAgent = $0.action { return true }
+            return false
+        }), "Mac App error state must expose 'Send Error to Agent'")
+        controller.handle(action: .swiftuiSendDiagnosticsToAgent)
+        XCTAssertEqual(spy.sendDiagCalls, 1)
+    }
 }

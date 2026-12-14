@@ -532,6 +532,12 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "focus-captured-app", title: explicit ?? "Focus Captured App", approvalSnapshot: nil)
         case .clearSelectedAppWindow:
             return ButtonDescriptor(key: "clear-appwin", title: explicit ?? "Clear Captured Window", approvalSnapshot: nil)
+        case .snapCapturedAppWindowToChat:
+            return ButtonDescriptor(key: "snap-appwin", title: explicit ?? "Snap Window to Chat", approvalSnapshot: nil)
+        case .focusAppWindowFilter:
+            return ButtonDescriptor(key: "filter-appwin", title: explicit ?? "Filter Open Windows", approvalSnapshot: nil)
+        case .clearAppWindowFilter:
+            return ButtonDescriptor(key: "clear-filter-appwin", title: explicit ?? "Clear Window Filter", approvalSnapshot: nil)
         case .undoArtifactRevision(let aid, let rev, _):
             return ButtonDescriptor(key: "undo-artifact:\(aid):\(rev)", title: explicit ?? "Undo Artifact Change", approvalSnapshot: nil)
         case .selectOrchestrationNode(let nid):
@@ -580,6 +586,20 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "swiftui-sim-shot:\(udid)", title: explicit ?? "Attach Simulator Screenshot", approvalSnapshot: nil)
         case .swiftuiSimulatorButton(let name):
             return ButtonDescriptor(key: "swiftui-sim-btn:\(name)", title: explicit ?? "Simulator \(name.capitalized) Button", approvalSnapshot: nil)
+        case .swiftuiSimulatorToggleAppearance:
+            return ButtonDescriptor(key: "swiftui-sim-appearance", title: explicit ?? "Toggle Simulator Appearance", approvalSnapshot: nil)
+        case .swiftuiGrantSimAccess(let sid, let udid):
+            return ButtonDescriptor(key: "swiftui-sim-grant:\(sid):\(udid)", title: explicit ?? "Allow Agent Simulator Access", approvalSnapshot: nil)
+        case .swiftuiRevokeSimGrant(let gid):
+            return ButtonDescriptor(key: "swiftui-sim-revoke:\(gid)", title: explicit ?? "Revoke Agent Simulator Access", approvalSnapshot: nil)
+        case .swiftuiRefreshMacAppTargets:
+            return ButtonDescriptor(key: "swiftui-macapp-scan", title: explicit ?? "Scan SwiftPM Mac Apps", approvalSnapshot: nil)
+        case .swiftuiSelectMacAppTarget(let tid):
+            return ButtonDescriptor(key: "swiftui-macapp-target:\(tid)", title: explicit ?? "Select SwiftPM Mac App Target", approvalSnapshot: nil)
+        case .buildAndRunMacApp(let pkg, let name):
+            return ButtonDescriptor(key: "swiftui-macapp-run:\(pkg):\(name)", title: explicit ?? "Build & Run \(name)", approvalSnapshot: nil)
+        case .stopMacApp:
+            return ButtonDescriptor(key: "swiftui-macapp-stop", title: explicit ?? "Stop Mac App", approvalSnapshot: nil)
         case .swiftuiSendDiagnosticsToAgent:
             return ButtonDescriptor(key: "swiftui-send-error", title: explicit ?? "Send Build Error to Agent", approvalSnapshot: nil)
         case .setFlowDisplayMode(let mode):
@@ -823,6 +843,9 @@ final class WorkspaceAccessibilityBridge {
         case (.requestScreenCapturePermission, .requestScreenCapturePermission): return true
         case (.focusCapturedApp, .focusCapturedApp): return true
         case (.clearSelectedAppWindow, .clearSelectedAppWindow): return true
+        case (.snapCapturedAppWindowToChat, .snapCapturedAppWindowToChat): return true
+        case (.focusAppWindowFilter, .focusAppWindowFilter): return true
+        case (.clearAppWindowFilter, .clearAppWindowFilter): return true
         case (.undoArtifactRevision(let a1, let r1, let e1), .undoArtifactRevision(let a2, let r2, let e2)):
             return a1 == a2 && r1 == r2 && e1 == e2
         case (.swiftuiSetMode(let a), .swiftuiSetMode(let b)): return a == b
@@ -839,6 +862,13 @@ final class WorkspaceAccessibilityBridge {
         case (.swiftuiClearSelectedSimulator, .swiftuiClearSelectedSimulator): return true
         case (.swiftuiCaptureSimulatorScreenshot(let a), .swiftuiCaptureSimulatorScreenshot(let b)): return a == b
         case (.swiftuiSimulatorButton(let a), .swiftuiSimulatorButton(let b)): return a == b
+        case (.swiftuiSimulatorToggleAppearance, .swiftuiSimulatorToggleAppearance): return true
+        case (.swiftuiGrantSimAccess(let s1, let u1), .swiftuiGrantSimAccess(let s2, let u2)): return s1 == s2 && u1 == u2
+        case (.swiftuiRevokeSimGrant(let a), .swiftuiRevokeSimGrant(let b)): return a == b
+        case (.swiftuiRefreshMacAppTargets, .swiftuiRefreshMacAppTargets): return true
+        case (.swiftuiSelectMacAppTarget(let a), .swiftuiSelectMacAppTarget(let b)): return a == b
+        case (.buildAndRunMacApp(let p1, let n1), .buildAndRunMacApp(let p2, let n2)): return p1 == p2 && n1 == n2
+        case (.stopMacApp, .stopMacApp): return true
         case (.swiftuiSendDiagnosticsToAgent, .swiftuiSendDiagnosticsToAgent): return true
         case (.setFlowDisplayMode(let a), .setFlowDisplayMode(let b)): return a == b
         case (.selectFlowItem(let a), .selectFlowItem(let b)): return a == b
