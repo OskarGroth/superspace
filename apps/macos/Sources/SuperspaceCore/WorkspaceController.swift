@@ -1957,9 +1957,12 @@ public final class WorkspaceController {
                 return
             }
             state.reviewForwardOpen = true
+            state.reviewForwardOpenedAt = state.elapsedTime
             state.reviewForwardError = nil
+            state.reviewForwardInfoStale = false
             if let client {
                 let captured = client.snapshotRequestContextWithHostGen()
+                let infoGen = client.beginReviewForwardInfoFetch()
                 state.reviewForwardLoading = true
                 state.markDirty()
                 Task {
@@ -1967,6 +1970,7 @@ public final class WorkspaceController {
                         sessionId: active.id,
                         capturedContext: captured.context,
                         capturedHostGen: captured.hostGen,
+                        capturedGen: infoGen,
                         preserveError: false
                     )
                 }
@@ -1979,6 +1983,7 @@ public final class WorkspaceController {
             client?.invalidateReviewForwardGenerations()
             state.reviewForwardOpen = false
             state.reviewForwardLoading = false
+            state.reviewForwardInfoStale = false
             state.reviewForwardError = nil
             state.markDirty()
 
@@ -1992,6 +1997,7 @@ public final class WorkspaceController {
             }
             if let client {
                 let captured = client.snapshotRequestContextWithHostGen()
+                let infoGen = client.beginReviewForwardInfoFetch()
                 state.reviewForwardLoading = true
                 state.reviewForwardError = nil
                 state.markDirty()
@@ -2000,6 +2006,7 @@ public final class WorkspaceController {
                         sessionId: active.id,
                         capturedContext: captured.context,
                         capturedHostGen: captured.hostGen,
+                        capturedGen: infoGen,
                         preserveError: false
                     )
                 }
@@ -2007,19 +2014,39 @@ public final class WorkspaceController {
                 state.markDirty()
             }
 
-        case .confirmReviewForward:
+        case .confirmReviewForward(let expectedSessionId, let expectedTargetId, let expectedDigest, let expectedAllowResume):
+            // Guard against accidental double-click immediately after opening the Step-2 panel
+            // AND strictly verify that every preview-bound field still matches the live authoritative info.
+            guard (state.elapsedTime - state.reviewForwardOpenedAt) >= 0.35 || state.reviewForwardOpenedAt < 0 else {
+                return
+            }
             guard state.reviewForwardOpen,
                   !state.reviewForwardLoading,
                   !state.reviewForwardSending,
+                  !state.reviewForwardInfoStale,
                   let active = state.activeSession,
+                  active.id == expectedSessionId,
                   let info = state.reviewForwardInfo,
-                  info.sessionId == active.id,
+                  info.sessionId == expectedSessionId,
+                  info.reviewOf == expectedTargetId,
+                  info.replyDigest == expectedDigest,
+                  info.needsResume == expectedAllowResume,
                   info.blockedReason == nil,
-                  let digest = info.replyDigest, !digest.isEmpty else {
+                  !expectedDigest.isEmpty else {
                 return
             }
             if let client {
+                let opKey = "\(expectedSessionId):\(expectedTargetId):\(expectedDigest)"
+                let stableClientId: String = {
+                    if let existing = state.reviewForwardClientIdByOpKey[opKey], !existing.isEmpty {
+                        return existing
+                    }
+                    let fresh = SuperspaceClient.makeForwardReviewClientId()
+                    state.reviewForwardClientIdByOpKey[opKey] = fresh
+                    return fresh
+                }()
                 let captured = client.snapshotRequestContextWithHostGen()
+                let sendGen = client.beginReviewForwardSend()
                 state.reviewForwardSending = true
                 state.reviewForwardError = nil
                 state.markDirty()
@@ -2028,7 +2055,9 @@ public final class WorkspaceController {
                         sessionId: active.id,
                         info: info,
                         capturedContext: captured.context,
-                        capturedHostGen: captured.hostGen
+                        capturedHostGen: captured.hostGen,
+                        capturedSendGen: sendGen,
+                        clientId: stableClientId
                     )
                 }
             } else {
@@ -2037,24 +2066,25 @@ public final class WorkspaceController {
             }
 
         case .launchCouncil(let sessionId):
+            // Require an active, known, non-auditor session (fail closed on unknown or stale IDs).
             guard !sessionId.isEmpty,
+                  state.activeSessionId == sessionId,
+                  let known = state.sessions.first(where: { $0.id == sessionId }),
+                  (known.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false),
                   !state.councilLaunchingSessionIds.contains(sessionId) else {
-                return
-            }
-            if let known = state.sessions.first(where: { $0.id == sessionId }),
-               let reviewOf = known.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !reviewOf.isEmpty {
                 return
             }
             if let client {
                 let captured = client.snapshotRequestContextWithHostGen()
+                guard client.tryReserveCouncilLaunch(sessionId: sessionId) else { return }
                 state.councilLaunchingSessionIds.insert(sessionId)
                 state.markDirty()
                 Task {
                     _ = await client.launchCouncil(
                         sessionId: sessionId,
                         capturedContext: captured.context,
-                        capturedHostGen: captured.hostGen
+                        capturedHostGen: captured.hostGen,
+                        alreadyReserved: true
                     )
                 }
             } else {

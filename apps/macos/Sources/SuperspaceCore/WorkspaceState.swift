@@ -1464,7 +1464,7 @@ public enum HitAction {
     case openReviewForwardPanel
     case closeReviewForwardPanel
     case refreshReviewForwardInfo
-    case confirmReviewForward
+    case confirmReviewForward(sessionId: String, targetId: String, replyDigest: String, allowResume: Bool)
     case launchCouncil(sessionId: String)
 }
 
@@ -2169,16 +2169,23 @@ public final class WorkspaceState: @unchecked Sendable {
 
     // Native Two-Step Digest-Bound Forward Review Confirmation Bar state
     public var reviewForwardOpen: Bool = false
+    public var reviewForwardOpenedAt: Double = -10.0
     public var reviewForwardLoading: Bool = false
     public var reviewForwardSending: Bool = false
+    public var reviewForwardInfoStale: Bool = false
     public var reviewForwardInfo: ReviewForwardInfoModel? = nil
     public var reviewForwardError: String? = nil
     public var reviewForwardSentDigestBySession: [String: String] = [:]
+    /// Stable per-operation clientId map (`"\(sessionId):\(targetId):\(replyDigest)"`) so retries
+    /// after lost responses honor server idempotency instead of double-delivering.
+    public var reviewForwardClientIdByOpKey: [String: String] = [:]
 
     public func resetReviewForwardPanelState() {
         reviewForwardOpen = false
+        reviewForwardOpenedAt = -10.0
         reviewForwardLoading = false
         reviewForwardSending = false
+        reviewForwardInfoStale = false
         reviewForwardInfo = nil
         reviewForwardError = nil
     }

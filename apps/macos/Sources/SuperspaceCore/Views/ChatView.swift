@@ -23,15 +23,22 @@ public enum ChatView {
     }
 
     /// Computes the exact Step-2 primary CTA label matching `web/src/ReviewForwardBar.tsx`.
+    /// Truncates long builder titles independently so `& send` / `again` action verbs are never obscured.
     public static func reviewForwardPrimaryLabel(
         sending: Bool,
         info: ReviewForwardInfoModel?,
         builderTitle: String,
-        sentDigest: String?
+        sentDigest: String?,
+        maxTitleChars: Int = 34
     ) -> String {
         if sending {
             return "Sending…"
         }
+        let cleanTitle = builderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortTitle: String = {
+            guard cleanTitle.count > maxTitleChars, maxTitleChars >= 8 else { return cleanTitle }
+            return String(cleanTitle.prefix(maxTitleChars - 1)).trimmingCharacters(in: .whitespaces) + "…"
+        }()
         let needsResume = info?.needsResume ?? false
         let alreadySentCurrent: Bool = {
             guard let digest = info?.replyDigest, !digest.isEmpty else { return false }
@@ -39,12 +46,12 @@ public enum ChatView {
         }()
         if alreadySentCurrent {
             return needsResume
-                ? "Resume \(builderTitle) & send again"
-                : "Send to \(builderTitle) again"
+                ? "Resume \(shortTitle) & send again"
+                : "Send to \(shortTitle) again"
         }
         return needsResume
-            ? "Resume \(builderTitle) & send"
-            : "Send to \(builderTitle)"
+            ? "Resume \(shortTitle) & send"
+            : "Send to \(shortTitle)"
     }
 
     /// Renders the split chat thread and returns its pixel clip rect, computed max scroll offset,
@@ -364,6 +371,15 @@ public enum ChatView {
 
                 var rowY = cardY + padY
 
+                let chatDockClipRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(max(0, windowH - threadTop)))
+                let chatDockClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, max(0, windowH - threadTop) * scale)
+                func appendForwardHit(_ rect: CGRect, action: HitAction, label: String) {
+                    guard splitChatAlpha > 0.5 else { return }
+                    let clipped = rect.intersection(chatDockClipRect)
+                    guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+                }
+
                 // Header: "Forward blind findings to <builder>" + right-aligned quiet Refresh & Cancel
                 var hdrRightX = dockX + dockW - padX
                 let cancelLabel = "Cancel"
@@ -374,14 +390,11 @@ public enum ChatView {
                     x: Float(cancelRect.minX) + 5, y: rowY + 3,
                     role: .medium, sizePt: 11.2,
                     color: pal.textMuted,
-                    opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.88)
+                    opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.88),
+                    clipPx: chatDockClipPx
                 )
-                if splitChatAlpha > 0.5 && !state.reviewForwardSending {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: cancelRect,
-                        action: .closeReviewForwardPanel,
-                        accessibilityLabel: "Cancel forwarding findings"
-                    ))
+                if !state.reviewForwardSending {
+                    appendForwardHit(cancelRect, action: .closeReviewForwardPanel, label: "Cancel forwarding findings")
                 }
                 hdrRightX -= (cancelW + 4)
 
@@ -394,14 +407,11 @@ public enum ChatView {
                     x: Float(refreshRect.minX) + 5, y: rowY + 3,
                     role: .medium, sizePt: 11.2,
                     color: pal.textMuted,
-                    opacity: splitChatAlpha * (refreshDisabled ? 0.40 : 0.88)
+                    opacity: splitChatAlpha * (refreshDisabled ? 0.40 : 0.88),
+                    clipPx: chatDockClipPx
                 )
-                if splitChatAlpha > 0.5 && !refreshDisabled {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: refreshRect,
-                        action: .refreshReviewForwardInfo,
-                        accessibilityLabel: "Refresh review findings"
-                    ))
+                if !refreshDisabled {
+                    appendForwardHit(refreshRect, action: .refreshReviewForwardInfo, label: "Refresh review findings")
                 }
                 hdrRightX -= (refreshW + 8)
 
@@ -484,7 +494,7 @@ public enum ChatView {
 
                 rowY += 10
 
-                // Primary inverted monochrome confirmation CTA (disabled while loading/sending/blocked/missing digest)
+                // Primary inverted monochrome confirmation CTA (disabled while loading/sending/stale/blocked/missing digest)
                 let ctaLabel = Self.reviewForwardPrimaryLabel(
                     sending: state.reviewForwardSending,
                     info: scopedInfo,
@@ -493,6 +503,7 @@ public enum ChatView {
                 )
                 let canConfirm = !state.reviewForwardLoading
                     && !state.reviewForwardSending
+                    && !state.reviewForwardInfoStale
                     && (scopedInfo?.blockedReason == nil)
                     && (scopedInfo?.replyDigest?.isEmpty == false)
                 let measuredCtaW = Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28
@@ -508,7 +519,8 @@ public enum ChatView {
                             charsText,
                             x: dockX + padX, y: rowY + 8,
                             role: .regular, sizePt: 10.5,
-                            color: pal.textMuted, opacity: splitChatAlpha * 0.78
+                            color: pal.textMuted, opacity: splitChatAlpha * 0.78,
+                            clipPx: chatDockClipPx
                         )
                     }
                 }
@@ -517,19 +529,37 @@ public enum ChatView {
                     ctx: ctx,
                     label: ctaLabel,
                     x: ctaX, y: rowY, w: ctaW, h: actionRowH,
-                    enabled: canConfirm
+                    enabled: canConfirm,
+                    opacity: splitChatAlpha,
+                    clipPx: chatDockClipPx
                 )
-                if splitChatAlpha > 0.5 && canConfirm {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: ctaRect,
-                        action: .confirmReviewForward,
-                        accessibilityLabel: ctaLabel
-                    ))
+                if canConfirm,
+                   let info = scopedInfo,
+                   let digest = info.replyDigest, !digest.isEmpty {
+                    appendForwardHit(
+                        ctaRect,
+                        action: .confirmReviewForward(
+                            sessionId: info.sessionId,
+                            targetId: info.reviewOf,
+                            replyDigest: digest,
+                            allowResume: info.needsResume
+                        ),
+                        label: ctaLabel
+                    )
                 }
 
                 dockCursorY = cardY - 8
             } else {
                 // Collapsed Step-1 quiet borderless tonal strip (`radius: 10`, `borderWidth: 0`)
+                let chatDockClipRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(max(0, windowH - threadTop)))
+                let chatDockClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, max(0, windowH - threadTop) * scale)
+                func appendCollapsedHit(_ rect: CGRect, action: HitAction, label: String) {
+                    guard splitChatAlpha > 0.5 else { return }
+                    let clipped = rect.intersection(chatDockClipRect)
+                    guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+                }
+
                 let stripH: Float = 32
                 let stripY = dockCursorY - stripH
                 ctx.addContentBlur(
@@ -539,34 +569,31 @@ public enum ChatView {
                 ctx.addSolidRect(
                     x: dockX, y: stripY, w: dockW, h: stripH,
                     radius: 10, fill: subtleSurfaceFill, border: .zero, borderWidth: 0,
-                    opacity: splitChatAlpha
+                    opacity: splitChatAlpha, clipPx: chatDockClipPx
                 )
 
                 if sentDigest == nil {
+                    // Left-aligned trigger pill so it never overlaps the right-aligned Step-2 confirmation CTA on double-click!
+                    let triggerMaxW = min(dockW - 20, max(120, dockW * 0.58))
                     let triggerText = atlas.truncateSingleLine(
                         text: "Send findings to \(builderTitle)…",
                         role: .medium, sizePt: 11.6,
-                        maxWidthPt: CGFloat(max(40, dockW - 36))
+                        maxWidthPt: CGFloat(max(40, triggerMaxW - 20))
                     )
+                    let triggerTextW = Float(atlas.measureWidth(text: triggerText, role: .medium, sizePt: 11.6))
+                    let triggerHitW = min(dockW - 12, triggerTextW + 24)
                     ctx.drawLine(
                         triggerText,
                         x: dockX + 12, y: stripY + 8.5,
                         role: .medium, sizePt: 11.6,
-                        color: pal.textPrimary, opacity: splitChatAlpha * 0.92
+                        color: pal.textPrimary, opacity: splitChatAlpha * 0.92,
+                        clipPx: chatDockClipPx
                     )
-                    ctx.drawLine(
-                        "›",
-                        x: dockX + dockW - 18, y: stripY + 7.5,
-                        role: .medium, sizePt: 13.0,
-                        color: pal.textMuted, opacity: splitChatAlpha * 0.78
+                    appendCollapsedHit(
+                        CGRect(x: CGFloat(dockX + 4), y: CGFloat(stripY), width: CGFloat(triggerHitW), height: CGFloat(stripH)),
+                        action: .openReviewForwardPanel,
+                        label: "Send findings to \(builderTitle)"
                     )
-                    if splitChatAlpha > 0.5 {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: CGRect(x: CGFloat(dockX), y: CGFloat(stripY), width: CGFloat(dockW), height: CGFloat(stripH)),
-                            action: .openReviewForwardPanel,
-                            accessibilityLabel: "Send findings to \(builderTitle)"
-                        ))
-                    }
                 } else {
                     var rightEdge = dockX + dockW - 10
                     let againLabel = "Send again"
@@ -581,15 +608,10 @@ public enum ChatView {
                         againLabel,
                         x: Float(againRect.minX) + 5, y: stripY + 9,
                         role: .medium, sizePt: 11.0,
-                        color: pal.textSecondary, opacity: splitChatAlpha * 0.90
+                        color: pal.textSecondary, opacity: splitChatAlpha * 0.90,
+                        clipPx: chatDockClipPx
                     )
-                    if splitChatAlpha > 0.5 {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: againRect,
-                            action: .openReviewForwardPanel,
-                            accessibilityLabel: "Send findings again"
-                        ))
-                    }
+                    appendCollapsedHit(againRect, action: .openReviewForwardPanel, label: "Send findings again")
                     rightEdge -= (againW + 6)
 
                     let openMaxW = CGFloat(max(56, min(168, (rightEdge - dockX) * 0.46)))
@@ -608,21 +630,16 @@ public enum ChatView {
                     ctx.addSolidRect(
                         x: Float(openRect.minX), y: Float(openRect.minY), w: openW, h: 22,
                         radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
-                        opacity: splitChatAlpha * 0.90
+                        opacity: splitChatAlpha * 0.90, clipPx: chatDockClipPx
                     )
                     ctx.drawLine(
                         openLabel,
                         x: Float(openRect.minX) + 8, y: stripY + 9,
                         role: .medium, sizePt: 11.0,
-                        color: pal.textPrimary, opacity: splitChatAlpha * 0.94
+                        color: pal.textPrimary, opacity: splitChatAlpha * 0.94,
+                        clipPx: chatDockClipPx
                     )
-                    if splitChatAlpha > 0.5 {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: openRect,
-                            action: .selectSession(reviewOf),
-                            accessibilityLabel: "Open \(builderTitle)"
-                        ))
-                    }
+                    appendCollapsedHit(openRect, action: .selectSession(reviewOf), label: "Open \(builderTitle)")
                     rightEdge -= (openW + 8)
 
                     let sentMaxW = CGFloat(max(36, rightEdge - (dockX + 12)))

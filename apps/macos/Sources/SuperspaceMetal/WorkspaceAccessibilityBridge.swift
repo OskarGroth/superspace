@@ -706,8 +706,12 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "review-forward-close", title: explicit ?? "Cancel", approvalSnapshot: nil)
         case .refreshReviewForwardInfo:
             return ButtonDescriptor(key: "review-forward-refresh", title: explicit ?? "Refresh", approvalSnapshot: nil)
-        case .confirmReviewForward:
-            return ButtonDescriptor(key: "review-forward-confirm", title: explicit ?? "Confirm send findings", approvalSnapshot: nil)
+        case .confirmReviewForward(let sid, let tid, let digest, let resume):
+            return ButtonDescriptor(
+                key: "review-forward-confirm:\(sid):\(tid):\(digest):\(resume ? "1" : "0")",
+                title: explicit ?? "Confirm send findings",
+                approvalSnapshot: nil
+            )
         case .launchCouncil(let sid):
             return ButtonDescriptor(key: "council-launch:\(sid)", title: explicit ?? "Launch cross-model council", approvalSnapshot: nil)
         }
@@ -1011,7 +1015,8 @@ final class WorkspaceAccessibilityBridge {
         case (.openReviewForwardPanel, .openReviewForwardPanel): return true
         case (.closeReviewForwardPanel, .closeReviewForwardPanel): return true
         case (.refreshReviewForwardInfo, .refreshReviewForwardInfo): return true
-        case (.confirmReviewForward, .confirmReviewForward): return true
+        case (.confirmReviewForward(let s1, let t1, let d1, let r1), .confirmReviewForward(let s2, let t2, let d2, let r2)):
+            return s1 == s2 && t1 == t2 && d1 == d2 && r1 == r2
         case (.launchCouncil(let s1), .launchCouncil(let s2)): return s1 == s2
         default:
             return false

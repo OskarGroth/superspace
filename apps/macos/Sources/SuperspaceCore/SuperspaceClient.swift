@@ -375,6 +375,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var hostSwitchGen: UInt64 = 0
     internal var reviewForwardInfoGen: UInt64 = 0
     internal var reviewForwardSendGen: UInt64 = 0
+    internal var inFlightCouncilSessionIds: Set<String> = []
     internal var flowDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
@@ -704,6 +705,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         hostSwitchGen &+= 1
         reviewForwardInfoGen &+= 1
         reviewForwardSendGen &+= 1
+        inFlightCouncilSessionIds.removeAll()
         sessionFilesFetchGen &+= 1
         filePreviewFetchGen &+= 1
         let prevFlowTask = flowDebounceTask
@@ -760,6 +762,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.councilLaunchingSessionIds.removeAll()
             s.resetReviewForwardPanelState()
             s.reviewForwardSentDigestBySession.removeAll()
+            s.reviewForwardClientIdByOpKey.removeAll()
             s.pendingPeekOffer = nil
             s.lastAnnouncedPulseItem = nil
             s.withdrawnBannerItem = nil
@@ -1083,6 +1086,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         filePreviewFetchGen &+= 1
         reviewForwardInfoGen &+= 1
         reviewForwardSendGen &+= 1
+        inFlightCouncilSessionIds.removeAll()
         let myGen = sessionSelectionGen
         _streamedSessionId = sessionId
         _activeSessionId = sessionId
@@ -2201,6 +2205,36 @@ public final class SuperspaceClient: @unchecked Sendable {
         let verifiedSecret: String?
         let clientDeviceId: String?
         let session: URLSession
+    }
+
+    internal func beginReviewForwardInfoFetch() -> UInt64 {
+        stateLock.withLock {
+            reviewForwardInfoGen &+= 1
+            return reviewForwardInfoGen
+        }
+    }
+
+    internal func beginReviewForwardSend() -> UInt64 {
+        stateLock.withLock {
+            reviewForwardSendGen &+= 1
+            return reviewForwardSendGen
+        }
+    }
+
+    internal func tryReserveCouncilLaunch(sessionId: String) -> Bool {
+        stateLock.withLock {
+            guard !inFlightCouncilSessionIds.contains(sessionId) else { return false }
+            inFlightCouncilSessionIds.insert(sessionId)
+            return true
+        }
+    }
+
+    internal func releaseCouncilLaunch(sessionId: String, expectedHostGen: UInt64) {
+        stateLock.withLock {
+            if hostSwitchGen == expectedHostGen {
+                inFlightCouncilSessionIds.remove(sessionId)
+            }
+        }
     }
 
     internal func snapshotRequestContextWithHostGen() -> (context: AtomicRequestContext, hostGen: UInt64) {

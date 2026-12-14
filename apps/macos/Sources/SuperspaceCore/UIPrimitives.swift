@@ -43,7 +43,7 @@ public enum UIPrimitives {
 
     /// Draws a monochrome primary CTA button (`radius: 8`, `borderWidth: 0`).
     /// Dark Obsidian: crisp white pill with obsidian ink.
-    /// Nordic Daylight: crisp obsidian pill with white ink.
+    /// Light Opal: crisp obsidian pill with white ink.
     @discardableResult
     public static func drawPrimaryButton(
         ctx: RenderContext,
@@ -53,6 +53,7 @@ public enum UIPrimitives {
         w: Float,
         h: Float,
         enabled: Bool = true,
+        opacity: Float = 1.0,
         clipPx: SIMD4<Float> = .zero
     ) -> CGRect {
         let pal = ctx.pal
@@ -75,8 +76,8 @@ public enum UIPrimitives {
             )
             : pal.textMuted
 
-        let fillOpacity: Float = 1.0
-        let textOpacity: Float = enabled ? 1.0 : 0.78
+        let fillOpacity: Float = opacity
+        let textOpacity: Float = (enabled ? 1.0 : 0.78) * opacity
 
         ctx.addSolidRect(
             x: x, y: y, w: w, h: h,

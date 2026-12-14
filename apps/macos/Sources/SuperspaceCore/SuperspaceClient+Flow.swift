@@ -1289,21 +1289,19 @@ public extension SuperspaceClient {
         )
     }
 
-    /// Fetches `GET /api/sessions/:id/review-info` with an atomic host/auth snapshot, monotonic
-    /// `reviewForwardInfoGen`, and strict `currentHostSwitchGen == hostGen && state.activeSessionId == sessionId` guard.
+    /// Fetches `GET /api/sessions/:id/review-info` with a synchronously allocated `reviewForwardInfoGen`,
+    /// atomic host/auth snapshot, and strict `currentHostSwitchGen == hostGen && state.activeSessionId == sessionId` guard.
     @discardableResult
     internal func fetchReviewForwardInfo(
         sessionId: String,
         capturedContext: AtomicRequestContext,
         capturedHostGen: UInt64,
+        capturedGen: UInt64? = nil,
         preserveError: Bool = false
     ) async -> ReviewForwardInfoModel? {
         let ctx = capturedContext
         let hostGen = capturedHostGen
-        let myGen: UInt64 = stateLock.withLock {
-            reviewForwardInfoGen &+= 1
-            return reviewForwardInfoGen
-        }
+        let myGen: UInt64 = capturedGen ?? beginReviewForwardInfoFetch()
         let isStillCurrent: () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.currentHostSwitchGen == hostGen &&
@@ -1315,6 +1313,7 @@ public extension SuperspaceClient {
             DispatchQueue.main.async { [weak self] in
                 guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
                 s.reviewForwardLoading = false
+                s.reviewForwardInfoStale = true
                 s.markDirty()
             }
             return nil
@@ -1353,6 +1352,7 @@ public extension SuperspaceClient {
                         return
                     }
                     s.reviewForwardInfo = decoded
+                    s.reviewForwardInfoStale = false
                     s.reviewForwardLoading = false
                     s.markDirty()
                 }
@@ -1364,6 +1364,7 @@ public extension SuperspaceClient {
             DispatchQueue.main.async { [weak self] in
                 guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
                 s.reviewForwardLoading = false
+                s.reviewForwardInfoStale = true
                 if !preserveError {
                     s.reviewForwardError = msg
                 }
@@ -1374,6 +1375,7 @@ public extension SuperspaceClient {
             DispatchQueue.main.async { [weak self] in
                 guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
                 s.reviewForwardLoading = false
+                s.reviewForwardInfoStale = true
                 if !preserveError {
                     s.reviewForwardError = "Couldn’t reach host to load review details"
                 }
@@ -1386,31 +1388,34 @@ public extension SuperspaceClient {
     /// Confirms and sends digest-bound blind audit findings back to the original builder session via
     /// `POST /api/sessions/:id/forward-review`. Never auto-invoked without explicit human confirmation.
     @discardableResult
-    func submitForwardReview(sessionId: String, info: ReviewForwardInfoModel) async -> Bool {
+    func submitForwardReview(sessionId: String, info: ReviewForwardInfoModel, clientId: String? = nil) async -> Bool {
         let snap = snapshotRequestContextWithHostGen()
+        let sendGen = beginReviewForwardSend()
         return await submitForwardReview(
             sessionId: sessionId,
             info: info,
             capturedContext: snap.context,
-            capturedHostGen: snap.hostGen
+            capturedHostGen: snap.hostGen,
+            capturedSendGen: sendGen,
+            clientId: clientId
         )
     }
 
     /// Submits `POST /api/sessions/:id/forward-review` with `(expectedTargetId, expectedReplyDigest, allowResume, clientId)`
-    /// using an atomic host/auth snapshot, hostGen guard, and monotonic `reviewForwardSendGen`.
+    /// using an atomic host/auth snapshot, hostGen guard, synchronously allocated `reviewForwardSendGen`,
+    /// and stable per-operation `clientId` so retries honor server idempotency.
     @discardableResult
     internal func submitForwardReview(
         sessionId: String,
         info: ReviewForwardInfoModel,
         capturedContext: AtomicRequestContext,
-        capturedHostGen: UInt64
+        capturedHostGen: UInt64,
+        capturedSendGen: UInt64? = nil,
+        clientId: String? = nil
     ) async -> Bool {
         let ctx = capturedContext
         let hostGen = capturedHostGen
-        let myGen: UInt64 = stateLock.withLock {
-            reviewForwardSendGen &+= 1
-            return reviewForwardSendGen
-        }
+        let myGen: UInt64 = capturedSendGen ?? beginReviewForwardSend()
         let isStillCurrent: () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.currentHostSwitchGen == hostGen &&
@@ -1420,7 +1425,7 @@ public extension SuperspaceClient {
         guard !sessionId.isEmpty,
               info.blockedReason == nil,
               let digest = info.replyDigest, !digest.isEmpty,
-              let payload = Self.buildForwardReviewPayload(info: info),
+              let payload = Self.buildForwardReviewPayload(info: info, clientId: clientId),
               let encoded = Self.encodePathSegment(sessionId),
               let url = URL(string: "/api/sessions/\(encoded)/forward-review", relativeTo: ctx.baseURL) else {
             DispatchQueue.main.async { [weak self] in
@@ -1431,6 +1436,7 @@ public extension SuperspaceClient {
             return false
         }
 
+        let opKey = "\(sessionId):\(info.reviewOf):\(digest)"
         DispatchQueue.main.async { [weak self] in
             guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
             s.reviewForwardSending = true
@@ -1448,7 +1454,9 @@ public extension SuperspaceClient {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
                     s.reviewForwardSending = false
+                    s.reviewForwardInfoStale = false
                     s.reviewForwardSentDigestBySession[sessionId] = digest
+                    s.reviewForwardClientIdByOpKey.removeValue(forKey: opKey)
                     s.reviewForwardOpen = false
                     s.reviewForwardError = nil
                     s.composerStatusNote = "Sent findings to \(targetTitle)"
@@ -1471,10 +1479,12 @@ public extension SuperspaceClient {
                 s.markDirty()
             }
             if isStillCurrent() {
+                let infoGen = beginReviewForwardInfoFetch()
                 _ = await fetchReviewForwardInfo(
                     sessionId: sessionId,
                     capturedContext: ctx,
                     capturedHostGen: hostGen,
+                    capturedGen: infoGen,
                     preserveError: true
                 )
             }
@@ -1487,10 +1497,12 @@ public extension SuperspaceClient {
                 s.markDirty()
             }
             if isStillCurrent() {
+                let infoGen = beginReviewForwardInfoFetch()
                 _ = await fetchReviewForwardInfo(
                     sessionId: sessionId,
                     capturedContext: ctx,
                     capturedHostGen: hostGen,
+                    capturedGen: infoGen,
                     preserveError: true
                 )
             }
@@ -1502,24 +1514,33 @@ public extension SuperspaceClient {
     @discardableResult
     func launchCouncil(sessionId: String) async -> Bool {
         let snap = snapshotRequestContextWithHostGen()
+        guard tryReserveCouncilLaunch(sessionId: sessionId) else { return false }
         return await launchCouncil(
             sessionId: sessionId,
             capturedContext: snap.context,
-            capturedHostGen: snap.hostGen
+            capturedHostGen: snap.hostGen,
+            alreadyReserved: true
         )
     }
 
     /// Launches a 1-click cross-model council via `POST /api/sessions/:id/council` using a synchronously
-    /// captured host/auth snapshot + hostGen guard, deduped via `councilLaunchingSessionIds` with
+    /// captured host/auth snapshot + hostGen guard, centrally deduped via `inFlightCouncilSessionIds` with
     /// guaranteed cleanup on every exit and across host switches.
     @discardableResult
     internal func launchCouncil(
         sessionId: String,
         capturedContext: AtomicRequestContext,
-        capturedHostGen: UInt64
+        capturedHostGen: UInt64,
+        alreadyReserved: Bool = false
     ) async -> Bool {
         let ctx = capturedContext
         let hostGen = capturedHostGen
+        if !alreadyReserved {
+            guard tryReserveCouncilLaunch(sessionId: sessionId) else { return false }
+        }
+        defer {
+            releaseCouncilLaunch(sessionId: sessionId, expectedHostGen: hostGen)
+        }
         let releaseReservationOnMain: (@MainActor () -> Void) = { [weak self] in
             guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
             s.councilLaunchingSessionIds.remove(sessionId)

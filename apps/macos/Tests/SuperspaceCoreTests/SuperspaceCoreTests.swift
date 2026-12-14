@@ -11010,11 +11010,58 @@ final class SuperspaceCoreTests: XCTestCase {
             ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
             windowW: 1280, windowH: 780, composerH: 48, expClamped: 0, splitChatAlpha: 1.0
         )
+        let expectedExitedDigest = exitedTargetInfo.replyDigest ?? ""
         let resumeHit = ctx.hitRegions.first(where: {
-            if case .confirmReviewForward = $0.action { return true }
+            if case .confirmReviewForward(
+                sessionId: auditSession.id,
+                targetId: builderSession.id,
+                replyDigest: expectedExitedDigest,
+                allowResume: true
+            ) = $0.action { return true }
             return false
         })
         XCTAssertEqual(resumeHit?.accessibilityLabel, "Resume Sync worker cache invalidation & send")
+
+        // Very long builder title preserves explicit "& send" consequence verb
+        let longResumeLabel = ChatView.reviewForwardPrimaryLabel(
+            sending: false,
+            info: exitedTargetInfo,
+            builderTitle: "Very Long Multi-Agent Distributed Cache Architecture Migration Thread",
+            sentDigest: nil
+        )
+        XCTAssertTrue(longResumeLabel.hasSuffix(" & send"), "Explicit & send suffix must never be truncated away")
+
+        // Failed refresh (`reviewForwardInfoStale == true`) MUST disable primary confirm CTA
+        state.reviewForwardInfo = readyInfo
+        state.reviewForwardInfoStale = true
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = ChatView.render(
+            ctx: ctx, state: state, virtualizer: virtualizer, chatRect: chatRect,
+            windowW: 1280, windowH: 780, composerH: 48, expClamped: 0, splitChatAlpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .confirmReviewForward = $0.action { return true }
+            return false
+        }), "Stale review info after failed refresh must disable primary CTA")
+        state.reviewForwardInfoStale = false
+
+        // Preview-bound confirm rejects drifted allowResume or digest (no silent resume!)
+        let testController = WorkspaceController(state: state, selection: selection)
+        state.elapsedTime = 10.0
+        state.reviewForwardOpenedAt = 9.0
+        state.reviewForwardInfo = exitedTargetInfo
+        testController.handle(action: .confirmReviewForward(
+            sessionId: auditSession.id,
+            targetId: builderSession.id,
+            replyDigest: exitedTargetInfo.replyDigest ?? "",
+            allowResume: false // drifted vs live exitedTargetInfo.needsResume == true
+        ))
+        XCTAssertNil(state.reviewForwardError, "Drifted confirm action must be silently rejected")
+
+        // Council launch fails closed for unknown session IDs
+        testController.handle(action: .launchCouncil(sessionId: "unknown-session-id"))
+        XCTAssertTrue(state.councilLaunchingSessionIds.isEmpty)
 
         // Blocked info MUST disable primary CTA (zero .confirmReviewForward hit region)
         state.reviewForwardInfo = workingTargetInfo
