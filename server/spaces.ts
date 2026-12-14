@@ -173,11 +173,57 @@ export function validateDecisionPayload(raw: unknown): DecisionPayload {
     throw new DriveError(400, 'At most one decision option may be marked recommended.');
   }
 
+  let artifactId: string | undefined;
+  if (obj.artifactId !== undefined && obj.artifactId !== null) {
+    if (typeof obj.artifactId !== 'string') {
+      throw new DriveError(400, 'Decision artifactId must be a string.');
+    }
+    const trimmedArtId = obj.artifactId.trim();
+    if (trimmedArtId.length > 120) {
+      throw new DriveError(400, 'Decision artifactId must be 120 characters or fewer.');
+    }
+    if (trimmedArtId) artifactId = trimmedArtId;
+  }
+
+  let sessionIds: string[] | undefined;
+  if (obj.sessionIds !== undefined && obj.sessionIds !== null) {
+    if (!Array.isArray(obj.sessionIds)) {
+      throw new DriveError(400, 'Decision sessionIds must be an array of strings.');
+    }
+    if (obj.sessionIds.length > 12) {
+      throw new DriveError(400, 'Decision sessionIds may contain at most 12 entries.');
+    }
+    const seenSessions = new Set<string>();
+    const cleaned: string[] = [];
+    for (let i = 0; i < obj.sessionIds.length; i++) {
+      const rawSid = obj.sessionIds[i];
+      if (typeof rawSid !== 'string') {
+        throw new DriveError(400, `Decision sessionIds[${i}] must be a string.`);
+      }
+      const trimmedSid = rawSid.trim();
+      if (!trimmedSid) continue;
+      if (trimmedSid.length > 120) {
+        throw new DriveError(400, `Decision sessionIds[${i}] must be 120 characters or fewer.`);
+      }
+      if (!seenSessions.has(trimmedSid)) {
+        seenSessions.add(trimmedSid);
+        cleaned.push(trimmedSid);
+      }
+    }
+    if (cleaned.length > 0) sessionIds = cleaned;
+  }
+
   return {
     question,
     ...(reason ? { reason } : {}),
     options,
+    ...(artifactId ? { artifactId } : {}),
+    ...(sessionIds ? { sessionIds } : {}),
   };
+}
+
+function normalizeDecisionQuestion(question: string): string {
+  return question.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
 const SURFACE_TONE_SET = new Set<string>(SURFACE_TONES);
@@ -949,14 +995,15 @@ export class Spaces {
     let requestFeedback = false;
     let reviewState: ArtifactReviewState | null = null;
     let boundSessionId: string | null = null;
+    let decisionPayload: DecisionPayload | undefined;
 
     if (opts.kind === 'surface') {
       const payload = validateSurfacePayload(opts.surface);
       serializedContent = JSON.stringify(payload);
       boundSessionId = caller;
     } else if (opts.kind === 'decision') {
-      const payload = validateDecisionPayload(opts.decision);
-      serializedContent = JSON.stringify(payload);
+      decisionPayload = validateDecisionPayload(opts.decision);
+      serializedContent = JSON.stringify(decisionPayload);
       requestFeedback = true;
       reviewState = 'review';
       boundSessionId = caller;
@@ -1108,6 +1155,81 @@ export class Spaces {
         return { id: existing.id, title, space: space.id, revision: nextRevision, updated: true, replayed: false };
       }
 
+      if (opts.kind === 'decision' && decisionPayload) {
+        // Same-space comparison artifact linkage check: reject cross-space or missing artifactIds.
+        if (decisionPayload.artifactId) {
+          const sameSpaceArt = this.db.sql
+            .prepare(
+              `SELECT 1
+               FROM placements p
+               JOIN artifacts a ON a.id = p.artifact_id
+               WHERE p.space_id = ? AND p.artifact_id = ?
+               LIMIT 1`,
+            )
+            .get(space.id, decisionPayload.artifactId);
+          if (!sameSpaceArt) {
+            throw new DriveError(400, `Comparison artifact "${decisionPayload.artifactId}" does not exist in Space "${space.id}".`);
+          }
+        }
+
+        // Duplicate open-decision guard: if an open decision from this caller with the same normalized
+        // question already exists in this space, update/return it idempotently instead of creating a duplicate card.
+        const targetQuestion = normalizeDecisionQuestion(decisionPayload.question);
+        const openRows = this.db.sql
+          .prepare(
+            `SELECT a.id, a.title, a.content, a.revision, a.review_state
+             FROM artifacts a
+             JOIN placements p ON p.artifact_id = a.id
+             WHERE p.space_id = ?
+               AND a.kind = 'decision'
+               AND a.session_id = ?
+               AND a.review_state IN ('review', 'draft')
+             ORDER BY a.updated_at DESC`,
+          )
+          .all(space.id, caller) as Array<{
+          id: string;
+          title: string;
+          content: string | null;
+          revision: number;
+          review_state: string | null;
+        }>;
+        for (const row of openRows) {
+          let existingQ: string | undefined;
+          try {
+            const parsed = row.content ? (JSON.parse(row.content) as DecisionPayload) : undefined;
+            if (parsed?.resolvedAt !== undefined || parsed?.withdrawnAt !== undefined) continue;
+            if (typeof parsed?.question === 'string') existingQ = normalizeDecisionQuestion(parsed.question);
+          } catch {
+            continue;
+          }
+          if (existingQ !== targetQuestion) continue;
+          const prov = this.db.sql
+            .prepare('SELECT caller FROM artifact_calls WHERE artifact_id = ? ORDER BY rowid ASC LIMIT 1')
+            .get(row.id) as { caller: string } | undefined;
+          if (prov && prov.caller !== caller) continue;
+
+          const changed = row.content !== serializedContent || row.title !== title;
+          const nextRev = changed ? row.revision + 1 : row.revision;
+          if (changed) {
+            this.db.sql
+              .prepare('UPDATE artifacts SET title = ?, content = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+              .run(title, serializedContent, now, row.id);
+          }
+          this.db.sql
+            .prepare('INSERT INTO artifact_calls (call_key, caller, space_id, artifact_id, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(callKey, caller, space.id, row.id, changed ? bytes : 0, now);
+          this.db.sql.exec('COMMIT');
+          return {
+            id: row.id,
+            title: changed ? title : row.title,
+            space: space.id,
+            revision: nextRev,
+            updated: changed,
+            replayed: false,
+          };
+        }
+      }
+
       if (callerStats.n >= MAX_AGENT_ARTIFACTS_PER_SESSION) {
         throw new DriveError(429, `This session reached its limit of ${MAX_AGENT_ARTIFACTS_PER_SESSION} presented artifacts.`);
       }
@@ -1158,6 +1280,126 @@ export class Spaces {
   }
 
   /**
+   * Agent-initiated withdrawal of an open structured `decision` artifact.
+   * Atomically enforces immutable creator provenance, open-only state (`review` | `draft`),
+   * optional optimistic `expectedRevision`, and idempotency by `callId`.
+   * Terminal: withdrawn decisions cannot be reviewed or resolved later, and emit ZERO synthetic user messages.
+   */
+  withdrawDecision(input: {
+    id: string;
+    reason: string;
+    expectedRevision?: number;
+    callerSession: string;
+    callId?: string;
+  }): { artifact: Artifact; spaceIds: string[]; replayed: boolean } {
+    const id = typeof input.id === 'string' ? input.id.trim() : '';
+    if (!id) throw new DriveError(400, 'Provide the decision artifact id to withdraw.');
+    const callerSession = typeof input.callerSession === 'string' ? input.callerSession.trim() : '';
+    if (!callerSession) throw new DriveError(400, 'Missing caller session.');
+    if (typeof input.reason !== 'string') {
+      throw new DriveError(400, 'Provide a brief reason for withdrawing the decision.');
+    }
+    const trimmedReason = input.reason.replace(/\s+/g, ' ').trim();
+    if (!trimmedReason) {
+      throw new DriveError(400, 'Provide a brief reason for withdrawing the decision.');
+    }
+    const boundedReason = trimmedReason.slice(0, 400);
+    const callId = typeof input.callId === 'string' && input.callId.trim() ? input.callId.trim() : undefined;
+    const withdrawCallKey = callId ? `withdraw:${callerSession}:${callId}` : undefined;
+    const now = Date.now();
+
+    this.db.sql.exec('BEGIN IMMEDIATE');
+    try {
+      if (withdrawCallKey) {
+        const prior = this.db.sql
+          .prepare('SELECT artifact_id FROM artifact_calls WHERE call_key = ?')
+          .get(withdrawCallKey) as { artifact_id: string } | undefined;
+        if (prior && prior.artifact_id === id) {
+          const existing = this.readArtifacts([id])[0];
+          const spaceIds = (
+            this.db.sql.prepare('SELECT DISTINCT space_id FROM placements WHERE artifact_id = ?').all(id) as { space_id: string }[]
+          ).map((r) => r.space_id);
+          this.db.sql.exec('COMMIT');
+          if (!existing) throw new DriveError(404, 'Decision artifact not found.');
+          return { artifact: existing, spaceIds, replayed: true };
+        }
+      }
+
+      const existing = this.readArtifacts([id])[0];
+      if (!existing) throw new DriveError(404, 'Decision artifact not found.');
+      if (existing.kind !== 'decision') {
+        throw new DriveError(400, 'Only decision artifacts can be withdrawn.');
+      }
+
+      // Immutable creator provenance check: only the creating session may withdraw.
+      const provenance = this.db.sql
+        .prepare('SELECT caller FROM artifact_calls WHERE artifact_id = ? ORDER BY rowid ASC LIMIT 1')
+        .get(existing.id) as { caller: string } | undefined;
+      const creator = provenance?.caller ?? existing.sessionId;
+      if (!creator || creator !== callerSession) {
+        throw new DriveError(403, 'Only the session that created this decision can withdraw it.');
+      }
+
+      // Open state only: NEVER withdraw an already resolved or withdrawn decision.
+      if (existing.reviewState === 'withdrawn') {
+        throw new DriveError(409, 'Decision was already withdrawn.');
+      }
+      if (existing.reviewState !== 'review' && existing.reviewState !== 'draft') {
+        throw new DriveError(409, 'Cannot withdraw a decision that has already been resolved.');
+      }
+
+      if (input.expectedRevision !== undefined) {
+        if (!Number.isInteger(input.expectedRevision) || input.expectedRevision !== existing.revision) {
+          throw new DriveError(409, `Decision revision mismatch (expected ${input.expectedRevision}, current ${existing.revision}).`);
+        }
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = existing.content ? JSON.parse(existing.content) : undefined;
+      } catch {
+        throw new DriveError(400, 'Decision artifact content is invalid JSON.');
+      }
+      const base = validateDecisionPayload(parsed);
+      const nextPayload: DecisionPayload = {
+        ...base,
+        withdrawnAt: now,
+        withdrawnReason: boundedReason,
+        withdrawnBy: callerSession,
+      };
+      const nextContent = JSON.stringify(nextPayload);
+      assertArtifactBytes(nextContent);
+
+      this.db.sql
+        .prepare(
+          `UPDATE artifacts
+           SET content = ?, review_state = 'withdrawn', request_feedback = 0, revision = revision + 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(nextContent, now, id);
+
+      const spaceIds = (
+        this.db.sql.prepare('SELECT DISTINCT space_id FROM placements WHERE artifact_id = ?').all(id) as { space_id: string }[]
+      ).map((r) => r.space_id);
+
+      if (withdrawCallKey) {
+        this.db.sql
+          .prepare('INSERT OR IGNORE INTO artifact_calls (call_key, caller, space_id, artifact_id, bytes, created_at) VALUES (?, ?, ?, ?, 0, ?)')
+          .run(withdrawCallKey, callerSession, spaceIds[0] ?? DEFAULT_SPACE_ID, id, now);
+      }
+
+      const updated = this.readArtifacts([id])[0]!;
+      this.db.sql.exec('COMMIT');
+      return { artifact: updated, spaceIds, replayed: false };
+    } catch (err) {
+      try {
+        this.db.sql.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  /**
    * Human-authenticated review action on a reviewable `document` or `decision` artifact.
    * Enforces optimistic concurrency (`expectedRevision`) when supplied, supports idempotent
    * delivery retries via `clientId`, and returns a concise human message for `artifact.sessionId`.
@@ -1177,6 +1419,9 @@ export class Spaces {
     if (!existing) throw new DriveError(404, 'Artifact not found');
     if (existing.kind !== 'document' && existing.kind !== 'decision') {
       throw new DriveError(400, 'Only document and decision artifacts can be reviewed.');
+    }
+    if (existing.reviewState === 'withdrawn') {
+      throw new DriveError(409, 'Decision was withdrawn');
     }
 
     const spaceIds = (
@@ -1338,6 +1583,14 @@ export class Spaces {
            )`,
       )
       .run(existing.id, existing.id);
+  }
+
+  /** Lists all non-thread artifacts across all Spaces (for host-derived flow projections). */
+  listAllArtifacts(): Artifact[] {
+    const rows = this.db.sql
+      .prepare("SELECT id FROM artifacts WHERE kind != 'thread' ORDER BY updated_at DESC")
+      .all() as Array<{ id: string }>;
+    return this.readArtifacts(rows.map((r) => r.id));
   }
 
   /** Lists non-thread artifacts placed in a Space (default `main`) for agent inspection. */

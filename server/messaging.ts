@@ -37,6 +37,7 @@ import {
   PRESENT_STAGE_MODES,
   sanitizeModelId,
   WIDGET_SCOPES,
+  type Artifact,
   type BackendId,
   type Effort,
   type LiveState,
@@ -47,13 +48,16 @@ import {
   type PresenceProjection,
   type PresenceReaction,
   type PresentStageMode,
+  type SystemStatusSnapshot,
   type WidgetScope,
   type WorkspaceMutationPatch,
   type WorkspaceSlot,
 } from '../shared/types.ts';
 import { wrapAll, type Envelope, type NoticeEvent } from '../shared/envelope.ts';
+import { computeReplyDigest, type BriefStore } from './briefs.ts';
 import type { Db } from './db.ts';
 import { DriveError, type Driver } from './driver.ts';
+import { captureSystemStatus } from './flow.ts';
 import type { ToolAnswer } from './agentTools.ts';
 import { MAX_BATCHED_SUMMARY_CHARS, type BlockedMailSignal, type MissionEngine } from './missions.ts';
 import type { WidgetRegistry } from './widgets.ts';
@@ -218,6 +222,16 @@ export interface MessagingOptions {
   listBackends?: (caller: string) => Promise<Array<{ id: BackendId; label: string; ready: boolean; models: Array<{ value: string; label: string }> }>>;
   /** Optional ephemeral SSE relay for agent-requested Living Glass Companion presence (`set_presence`). */
   onPresenceEvent?: (event: PresenceEvent) => void;
+  /** Optional host handler for withdrawing an open decision artifact created by this session (`withdraw_decision`). */
+  withdrawDecision?: (
+    caller: string,
+    callId: string,
+    args: { id: string; reason: string; expectedRevision?: number },
+  ) => { artifact: Artifact; spaceIds: string[]; replayed: boolean };
+  /** Optional host provider override for read-only local host capacity (`get_system_status`). */
+  getSystemStatus?: () => SystemStatusSnapshot;
+  /** Optional committed TurnBrief store for air-gapped worker brief handoff in turn/cohort notices. */
+  briefStore?: Pick<BriefStore, 'latestForSession'>;
 }
 
 const MIN = 60_000;
@@ -253,6 +267,9 @@ export class Messaging extends EventEmitter {
   private submitBrief?: MessagingOptions['submitBrief'];
   private listBackends?: MessagingOptions['listBackends'];
   private onPresenceEvent?: MessagingOptions['onPresenceEvent'];
+  private withdrawDecision?: MessagingOptions['withdrawDecision'];
+  private getSystemStatus?: MessagingOptions['getSystemStatus'];
+  private briefStore?: MessagingOptions['briefStore'];
   private handling = new Set<string>();
   private pumping = new Set<string>();
   /** Per target: when to try delivering again after a failure, and since when it has been failing. */
@@ -312,6 +329,9 @@ export class Messaging extends EventEmitter {
     this.submitBrief = opts.submitBrief;
     this.listBackends = opts.listBackends;
     this.onPresenceEvent = opts.onPresenceEvent;
+    this.withdrawDecision = opts.withdrawDecision;
+    this.getSystemStatus = opts.getSystemStatus;
+    this.briefStore = opts.briefStore;
   }
 
   /** Plain error code if the latest mailbox write failed, for /api/health. */
@@ -1100,6 +1120,69 @@ export class Messaging extends EventEmitter {
       }
       case 'set_presence':
         return this.handleSetPresence(caller, args);
+      case 'withdraw_decision': {
+        if (!this.withdrawDecision) {
+          return { text: 'Spaces are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'withdraw_decision', 'bad arg', 'Arguments for withdraw_decision must be an object.');
+        }
+        for (const k of Object.keys(args)) {
+          if (k !== 'id' && k !== 'reason' && k !== 'expectedRevision') {
+            return this.refuse(caller, 'withdraw_decision', 'bad arg', `Unexpected argument for withdraw_decision: ${k}.`);
+          }
+        }
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) {
+          return this.refuse(caller, 'withdraw_decision', 'bad id', 'Provide the decision artifact id to withdraw.');
+        }
+        const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+        if (!reason) {
+          return this.refuse(caller, 'withdraw_decision', 'bad reason', 'Provide a brief reason for withdrawing the decision.');
+        }
+        let expectedRevision: number | undefined;
+        if (args.expectedRevision !== undefined) {
+          if (typeof args.expectedRevision !== 'number' || !Number.isInteger(args.expectedRevision) || args.expectedRevision < 1) {
+            return this.refuse(caller, 'withdraw_decision', 'bad revision', 'expectedRevision must be a positive integer.');
+          }
+          expectedRevision = args.expectedRevision;
+        }
+        try {
+          const res = this.withdrawDecision(caller, call.id, { id, reason, expectedRevision });
+          return {
+            text: res.replayed
+              ? `Decision “${res.artifact.title}” (${res.artifact.id}, rev ${res.artifact.revision}) was already withdrawn by this call.`
+              : `Withdrew decision “${res.artifact.title}” (${res.artifact.id}, rev ${res.artifact.revision}).`,
+          };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'get_system_status': {
+        if (!isPlainObj) {
+          return this.refuse(caller, 'get_system_status', 'bad arg', 'Arguments for get_system_status must be an object.');
+        }
+        const extraKeys = Object.keys(args);
+        if (extraKeys.length > 0) {
+          return this.refuse(caller, 'get_system_status', 'bad arg', `get_system_status takes no arguments (got: ${extraKeys.join(', ')}).`);
+        }
+        let activeSessions = 0;
+        let workingSessions = 0;
+        for (const sid of this.driver.ids()) {
+          if (this.hidden(sid)) continue;
+          const phase = this.driver.live(sid)?.phase;
+          if (phase && phase !== 'exited') activeSessions += 1;
+          if (phase === 'working') workingSessions += 1;
+        }
+        const status = this.getSystemStatus
+          ? this.getSystemStatus()
+          : captureSystemStatus({
+              activeSessions,
+              workingSessions,
+              activeWorktrees: this.driver.worktrees().length,
+            });
+        return { text: JSON.stringify(status, null, 2) };
+      }
       default:
         return { text: `Superspace has no tool called ${call.tool}.`, error: true };
     }
@@ -1624,7 +1707,8 @@ export class Messaging extends EventEmitter {
       if (w.since < at && (!w.cid || this.driver.delivery(target, w.cid) === 'read')) {
         this.db.sql.prepare('DELETE FROM agent_watches WHERE watcher = ? AND target = ?').run(w.watcher, w.target);
         if (w.watcher !== target && w.watcher !== parentId && this.canPersistNoticeFor(w.watcher)) {
-          this.enqueueNotice(target, w.watcher, 'turn', reply);
+          const turnSummary = this.resolveWorkerTurnSummary(target, at, reply);
+          this.enqueueNotice(target, w.watcher, 'turn', turnSummary);
           if (this.driver.has(w.watcher)) toPump.add(w.watcher);
         }
       }
@@ -2236,7 +2320,8 @@ export class Messaging extends EventEmitter {
         const seen = this.db.sql.prepare('SELECT turn_at FROM agent_seen WHERE session_id = ?').get(childId) as { turn_at: number | null } | undefined;
         const isCausalTurn = Boolean(lastTurn.at && (!preBriefWatermark || lastTurn.at > preBriefWatermark));
         if (briefRead && turnFinished && isCausalTurn && seen?.turn_at && seen.turn_at >= lastTurn.at! && this.missions!.isInActiveCohort(childId)) {
-          const settlement = this.missions!.recordCohortChildSettled(childId, oneLine(lastTurn.reply ?? 'Finished turn.', 400));
+          const turnSummary = this.resolveWorkerTurnSummary(childId, lastTurn.at, lastTurn.reply);
+          const settlement = this.missions!.recordCohortChildSettled(childId, oneLine(turnSummary ?? 'Finished turn.', 400));
           if (settlement.settledAll && settlement.batchedSummary && this.canPersistNoticeFor(caller)) {
             this.enqueueNotice(childId, caller, 'turn', settlement.batchedSummary, {
               maxChars: MAX_BATCHED_SUMMARY_CHARS,
@@ -3108,10 +3193,12 @@ export class Messaging extends EventEmitter {
             this.db.sql.prepare('DELETE FROM agent_watches WHERE watcher = ? AND target = ?').run(w.watcher, w.target);
           }
         }
+        const turnSummary = this.resolveWorkerTurnSummary(id, at, reply);
         const notify = (to: string[], event: NoticeEvent) => {
+          const text = event === 'turn' ? turnSummary : reply;
           for (const r of new Set(to)) {
             if (r !== id && this.driver.has(r)) {
-              this.enqueueNotice(id, r, event, reply);
+              this.enqueueNotice(id, r, event, text);
               toPump.add(r);
             }
           }
@@ -3179,7 +3266,7 @@ export class Messaging extends EventEmitter {
             const inCohort = !isBlocker && !settledByStop && initialBriefRead ? inActiveCohort : undefined;
             let notifyParent = Boolean(meta.parent) && !settledByStop && initialBriefRead;
             if (inCohort && meta.parent && this.missions) {
-              const settlement = this.missions.recordCohortChildSettled(id, oneLine(reply ?? 'Finished turn.', 400));
+              const settlement = this.missions.recordCohortChildSettled(id, oneLine(turnSummary ?? 'Finished turn.', 400));
               this.db.sql.prepare('DELETE FROM agent_mail WHERE to_session = ? AND id = ?').run(id, `brief:${id}`);
               this.onMissionChange?.();
               notifyParent = false;
@@ -3329,6 +3416,29 @@ export class Messaging extends EventEmitter {
       this.reconcileAbandonedCohortsForParent(id);
     }
     for (const targetId of toPump) void this.pump(targetId);
+  }
+
+  /**
+   * Air-gapped worker brief handoff: when a child session has a committed TurnBrief matching or
+   * since its latest turn, prefer that concise executive brief over raw verbose reply output.
+   * Falls back cleanly to raw reply when no matching committed brief exists.
+   */
+  private resolveWorkerTurnSummary(
+    sessionId: string,
+    turnAt: number | undefined,
+    rawReply: string | undefined,
+  ): string | undefined {
+    const brief = this.briefStore?.latestForSession(sessionId);
+    if (brief?.text) {
+      const briefAt = brief.turnAt ?? brief.createdAt;
+      const rawDigest = rawReply ? computeReplyDigest(rawReply) : undefined;
+      const matchesDigest = Boolean(brief.replyDigest && rawDigest && brief.replyDigest === rawDigest);
+      const matchesTime = turnAt === undefined || (briefAt !== undefined && briefAt >= turnAt);
+      if (matchesDigest || matchesTime) {
+        return brief.text;
+      }
+    }
+    return rawReply;
   }
 
   /** Inserts a notice inside an active SQLite transaction. */

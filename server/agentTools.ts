@@ -321,6 +321,13 @@ export const TOOL_SPECS: ToolSpec[] = [
           properties: {
             question: { type: 'string', description: 'The single decision question (max 400 chars)' },
             reason: { type: 'string', description: 'Optional brief context/rationale (max 600 chars)' },
+            artifactId: { type: 'string', description: 'Optional same-space comparison artifact id (visual, surface, document, swiftui) shown alongside the decision' },
+            sessionIds: {
+              type: 'array',
+              maxItems: 12,
+              items: { type: 'string' },
+              description: 'Optional worker session ids affected by this decision (max 12)',
+            },
             options: {
               type: 'array',
               minItems: 2,
@@ -652,6 +659,32 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'withdraw_decision',
+    description:
+      'Withdraw an open structured decision artifact that your own session previously presented (for example when it is no longer needed or superseded). Only open decisions created by your session may be withdrawn; already-resolved decisions cannot be withdrawn.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The decision artifact id to withdraw' },
+        reason: { type: 'string', description: 'Concise reason why the decision is being withdrawn (max 400 chars)' },
+        expectedRevision: { type: 'integer', minimum: 1, description: 'Optional optimistic concurrency check against the decision revision' },
+      },
+      required: ['id', 'reason'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_system_status',
+    description:
+      'Read-only snapshot of local host capacity (CPU count, 1-minute load average, load per core, memory total/free/pressure, free disk bytes, and Superspace’s own active/working session & worktree counts) to size parallel agent work safely. Never lists other OS processes.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
 ];
 
 export function superspaceTools(call: (tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolAnswer>): McpSdkServerConfigWithInstance {
@@ -842,6 +875,8 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .object({
               question: z.string().describe('The single decision question (max 400 chars)'),
               reason: z.string().optional().describe('Optional brief context/rationale (max 600 chars)'),
+              artifactId: z.string().optional().describe('Optional same-space comparison artifact id shown alongside the decision'),
+              sessionIds: z.array(z.string()).max(12).optional().describe('Optional worker session ids affected by this decision (max 12)'),
               options: z
                 .array(
                   z.object({
@@ -1077,6 +1112,23 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .describe('Optional duration in milliseconds before settling back to normal state (500–15000, default 3500; 15000 for showcase)'),
         },
         async (args, extra) => run('set_presence', args, extra),
+      ),
+      tool(
+        'withdraw_decision',
+        TOOL_SPECS.find((t) => t.name === 'withdraw_decision')!.description,
+        {
+          id: z.string().describe('The decision artifact id to withdraw'),
+          reason: z.string().describe('Concise reason why the decision is being withdrawn (max 400 chars)'),
+          expectedRevision: z.number().int().min(1).optional().describe('Optional optimistic concurrency check against the decision revision'),
+        },
+        async (args, extra) => run('withdraw_decision', args, extra),
+      ),
+      tool(
+        'get_system_status',
+        TOOL_SPECS.find((t) => t.name === 'get_system_status')!.description,
+        {},
+        async (_args, extra) => run('get_system_status', {}, extra),
+        { annotations: { readOnlyHint: true } },
       ),
     ],
   });
