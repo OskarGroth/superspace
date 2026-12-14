@@ -1454,6 +1454,8 @@ export interface FlowStream {
   goalProgress?: string;
   proof?: FlowProofRef;
   lastActivity: number;
+  /** True when this stream is a completed non-auditor workstream eligible for 1-click blind cross-model audit. */
+  canBlindAudit?: boolean;
 }
 
 export interface FlowSnoozeEntry {
@@ -1461,6 +1463,24 @@ export interface FlowSnoozeEntry {
   revision: string;
   snoozedUntil: number;
   createdAt: number;
+}
+
+export type FlowDigestHighlightKind = 'needs_you' | 'decision' | 'ready' | 'working';
+
+export interface FlowDigestHighlight {
+  id: string;
+  kind: FlowDigestHighlightKind;
+  sessionId: string;
+  projectName: string;
+  title: string;
+  summary: string;
+}
+
+export interface FlowDigest {
+  readyCount: number;
+  distinctProjects: string[];
+  highlights: FlowDigestHighlight[];
+  spokenBrief: string;
 }
 
 export interface FlowSnapshot {
@@ -1479,6 +1499,8 @@ export interface FlowSnapshot {
   workingCount: number;
   needsYouCount: number;
   openDecisionCount: number;
+  /** Host-computed calm "Since You Were Away" catch-up digest (zero LLM calls, strictly sanitized). */
+  digest?: FlowDigest;
 }
 
 // ---- Read-Only Local Host System Status (for Safe Parallel Orchestration) --------------

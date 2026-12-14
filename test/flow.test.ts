@@ -413,6 +413,95 @@ describe('deriveFlow pure host projection', () => {
     expect(snap.streams[0].state).toBe('ready');
     expect(snap.streams[0].needsYouCount).toBe(0);
     expect(snap.streams[0].openDecisionCount).toBe(1);
+    expect(snap.digest?.highlights[0]?.kind).toBe('decision');
+  });
+
+  it('computes calm FlowDigest highlights, distinctProjects, spokenBrief sanitization, and canBlindAudit eligibility', () => {
+    const now = 5_000_000;
+    const sReadyA = makeSession('s-ready-a', {
+      title: 'Refactor `cache` **layer**',
+      project: { key: 'superspace', name: 'superspace', path: '/tmp/superspace' },
+      status: 'idle',
+      backend: 'claude',
+      outcome: 'Finished cache invalidation pass',
+      lastActivity: now - 5_000,
+    });
+    const sReadyAuditor = makeSession('s-auditor', {
+      title: 'Blind audit of cache',
+      project: { key: 'superspace', name: 'superspace', path: '/tmp/superspace' },
+      status: 'idle',
+      backend: 'codex',
+      reviewOf: 's-external-root',
+      outcome: 'Audit finished',
+      lastActivity: now - 4_000,
+    });
+    const sWorking = makeSession('s-work-b', {
+      title: 'Polish iOS Simulator',
+      project: { key: 'mobile-kit', name: 'mobile-kit', path: '/tmp/mobile-kit' },
+      status: 'working',
+      backend: 'codex',
+      glance: 'Running UI test pass',
+      lastActivity: now - 2_000,
+    });
+    const sIdle = makeSession('s-idle-c', {
+      title: 'Older notes',
+      project: { key: 'alpha-docs', name: 'alpha-docs', path: '/tmp/alpha-docs' },
+      status: 'idle',
+      backend: 'claude',
+      lastActivity: now - 100_000_000,
+    });
+    const dec = makeDecisionArtifact(
+      'decision:d-digest',
+      {
+        question: 'Ship **Option A** or `Option B`?\n\u0007',
+        options: [
+          { id: 'a', label: 'Option A', recommended: true },
+          { id: 'b', label: 'Option B' },
+        ],
+      },
+      { sessionId: 's-ready-a', updatedAt: now - 3_000 },
+    );
+
+    const snap = deriveFlow({
+      sessions: [sReadyA, sReadyAuditor, sWorking, sIdle],
+      pendingBySession: new Map(),
+      artifacts: [dec],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+
+    const streamReadyA = snap.streams.find((st) => st.sessionId === 's-ready-a');
+    const streamAuditor = snap.streams.find((st) => st.sessionId === 's-auditor');
+    const streamWorking = snap.streams.find((st) => st.sessionId === 's-work-b');
+    expect(streamReadyA?.canBlindAudit).toBe(true);
+    expect(streamAuditor?.canBlindAudit).toBeUndefined();
+    expect(streamWorking?.canBlindAudit).toBeUndefined();
+
+    expect(snap.digest).toBeDefined();
+    expect(snap.digest?.distinctProjects).toEqual(['alpha-docs', 'mobile-kit', 'superspace']);
+    expect(snap.digest?.readyCount).toBe(2);
+    expect(snap.digest?.highlights.length).toBeLessThanOrEqual(3);
+    expect(snap.digest?.highlights[0]?.kind).toBe('decision');
+    expect(snap.digest?.spokenBrief).not.toMatch(/[`*#\x00-\x1f]/);
+    expect(snap.digest?.spokenBrief.length ?? 0).toBeLessThanOrEqual(280);
+    expect(snap.digest?.spokenBrief).toContain('1 open decision');
+    expect(snap.digest?.spokenBrief).toContain('ready to review');
+
+    // Decision Zero calm spokenBrief when all clear
+    const clearSnap = deriveFlow({
+      sessions: [sWorking],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+    expect(clearSnap.digest?.spokenBrief).toBe('All clear. 1 agent is working quietly.');
   });
 
   it('rolls up streams with child workers, cohorts, goals, TurnBrief preference, ephemeralStep, outcomes, and proofs', () => {

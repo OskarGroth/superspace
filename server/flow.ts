@@ -12,6 +12,8 @@ import type {
   Artifact,
   DecisionOption,
   DecisionPayload,
+  FlowDigest,
+  FlowDigestHighlight,
   FlowItem,
   FlowItemKind,
   FlowProofRef,
@@ -591,6 +593,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       };
     }
 
+    const canBlindAudit = state === 'ready' && !root.reviewOf;
+
     return {
       sessionId: root.id,
       title: root.title,
@@ -606,6 +610,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ...(goal ? { goalObjective: cleanText(goal.objective, 160), goalProgress: formatGoalProgress(goal) } : {}),
       ...(proof ? { proof } : {}),
       lastActivity,
+      ...(canBlindAudit ? { canBlindAudit: true } : {}),
     };
   });
 
@@ -617,6 +622,93 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     return a.sessionId.localeCompare(b.sessionId);
   });
 
+  // ---- Calm "Since You Were Away" Catch-Up Digest (host-derived, strictly sanitized) ----
+  const projectSet = new Set<string>();
+  for (const st of streams) {
+    const p = cleanText(st.projectName, 80);
+    if (p) projectSet.add(p);
+  }
+  const distinctProjects = Array.from(projectSet).sort((a, b) => a.localeCompare(b));
+  const readyCount = streams.filter((st) => st.state === 'ready').length;
+
+  const highlights: FlowDigestHighlight[] = [];
+  const seenHighlightKeys = new Set<string>();
+  const pushHighlight = (h: FlowDigestHighlight): void => {
+    if (highlights.length >= 3) return;
+    if (seenHighlightKeys.has(h.id)) return;
+    seenHighlightKeys.add(h.id);
+    highlights.push({
+      ...h,
+      projectName: cleanText(h.projectName, 80) || 'Workspace',
+      title: cleanText(h.title, 110) || 'Update',
+      summary: cleanText(h.summary, 160),
+    });
+  };
+
+  // 1. Host-owned runtime needs-you items first (never untrusted decisions)
+  for (const item of decisions) {
+    if (!isRuntimeNeedsYouKind(item.kind)) continue;
+    pushHighlight({
+      id: item.id,
+      kind: 'needs_you',
+      sessionId: item.sessionId,
+      projectName: item.projectName,
+      title: item.title,
+      summary: item.summary || item.sessionTitle,
+    });
+  }
+  // 2. Open structured decisions
+  for (const item of decisions) {
+    if (item.kind !== 'decision') continue;
+    pushHighlight({
+      id: item.id,
+      kind: 'decision',
+      sessionId: item.sessionId,
+      projectName: item.projectName,
+      title: item.title,
+      summary: item.summary || item.sessionTitle,
+    });
+  }
+  // 3. Ready-to-review workstreams
+  for (const st of streams) {
+    if (st.state !== 'ready') continue;
+    pushHighlight({
+      id: `stream:${st.sessionId}`,
+      kind: 'ready',
+      sessionId: st.sessionId,
+      projectName: st.projectName,
+      title: st.title,
+      summary: st.summary || 'Ready for review',
+    });
+  }
+  // 4. Active working streams if fewer than 3 highlights
+  for (const st of streams) {
+    if (st.state !== 'working') continue;
+    pushHighlight({
+      id: `stream:${st.sessionId}`,
+      kind: 'working',
+      sessionId: st.sessionId,
+      projectName: st.projectName,
+      title: st.title,
+      summary: st.ephemeralStep || st.summary || 'Working quietly',
+    });
+  }
+
+  const spokenBrief = buildSpokenDigestBrief({
+    needsYouCount,
+    openDecisionCount,
+    readyCount,
+    workingCount,
+    topHighlight: highlights[0],
+  });
+
+  const digest: FlowDigest = {
+    readyCount,
+    distinctProjects,
+    highlights,
+    spokenBrief,
+  };
+
   return {
     generatedAt: now,
     ...(focus ? { focus } : {}),
@@ -627,7 +719,53 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     workingCount,
     needsYouCount,
     openDecisionCount,
+    digest,
   };
+}
+
+function sanitizeSpokenClause(raw: string, max = 90): string {
+  const cleaned = cleanText(raw, max)
+    .replace(/[`*_#~<>[\]{}|\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned;
+}
+
+function buildSpokenDigestBrief(opts: {
+  needsYouCount: number;
+  openDecisionCount: number;
+  readyCount: number;
+  workingCount: number;
+  topHighlight?: FlowDigestHighlight;
+}): string {
+  const { needsYouCount, openDecisionCount, readyCount, workingCount, topHighlight } = opts;
+  if (needsYouCount === 0 && openDecisionCount === 0 && readyCount === 0) {
+    if (workingCount > 0) {
+      return `All clear. ${workingCount} ${workingCount === 1 ? 'agent is' : 'agents are'} working quietly.`;
+    }
+    return 'All clear. Nothing needs your attention right now.';
+  }
+  const clauses: string[] = [];
+  if (needsYouCount > 0) {
+    clauses.push(`${needsYouCount} ${needsYouCount === 1 ? 'item needs' : 'items need'} your input`);
+  }
+  if (openDecisionCount > 0) {
+    clauses.push(`${openDecisionCount} open ${openDecisionCount === 1 ? 'decision' : 'decisions'}`);
+  }
+  if (readyCount > 0) {
+    clauses.push(`${readyCount} ${readyCount === 1 ? 'workstream is' : 'workstreams are'} ready to review`);
+  }
+  if (workingCount > 0) {
+    clauses.push(`${workingCount} still working`);
+  }
+  let brief = `${clauses.join(', ')}.`;
+  if (topHighlight) {
+    const safeTitle = sanitizeSpokenClause(topHighlight.title, 80);
+    if (safeTitle) {
+      brief = `${brief} Up first: ${safeTitle}.`;
+    }
+  }
+  return cleanText(brief, 280);
 }
 
 // ---- SQLite Snooze Persistence ---------------------------------------------------------
