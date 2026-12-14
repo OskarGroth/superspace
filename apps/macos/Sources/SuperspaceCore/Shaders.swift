@@ -2730,12 +2730,12 @@ fragment float4 uiSurfaceFragment(
         // 1. Constant Liquid Glass Vessel (Smoked Obsidian in Dark <-> Tactile Solid Ceramic-Opal in Light!)
         float2 qGlass = p - 0.08 * uTilt;
         float lip = orbProfile(depth, 0.28);
-        float3 darkVessel = float3(0.014, 0.017, 0.025)
-                          + 0.042 * orbBell((qGlass.x + 0.20) / 0.62) * orbBell((qGlass.y - 0.72) / 0.30);
-        // Sculpted solid porcelain-opal 3D sphere shading (tangible matte-gloss ceramic feel, zero cloudy haze!)
         float3 sphereN = normalize(float3(qGlass.x, qGlass.y, max(0.08, z)));
         float3 studioL = normalize(float3(-0.42, 0.62, 0.66));
         float ndl = saturate(dot(sphereN, studioL));
+        float3 darkVessel = mix(float3(0.011, 0.013, 0.020), float3(0.036, 0.042, 0.056), pow(ndl, 1.35))
+                          + 0.048 * orbBell((qGlass.x + 0.20) / 0.60) * orbBell((qGlass.y - 0.72) / 0.28);
+        // Sculpted solid porcelain-opal 3D sphere shading (tangible matte-gloss ceramic feel, zero cloudy haze!)
         float3 opalVessel = mix(float3(0.79, 0.815, 0.86), float3(0.968, 0.972, 0.982), pow(ndl, 0.78));
         // Subtle lower bounce light for physical studio sphere grounding
         opalVessel += float3(0.045, 0.048, 0.055) * smoothstep(0.15, 0.92, -qGlass.y) * (0.4 + 0.6 * z);
@@ -2766,13 +2766,13 @@ fragment float4 uiSurfaceFragment(
         float3 clearGlass = mix(darkVessel, opalVessel, uDay);
 
         float bowl = smoothstep(-0.10, 0.96, -qGlass.y + 0.08 * z);
-        float liveRefract = mix(0.62, 0.66, uDay) * smoothstep(22.0, 76.0, sizePx);
-        float bowlVis = 1.0 - 0.48 * liveRefract;
-        clearGlass += bowl * F.pearlBowl * bowlVis * mix(0.15, 0.02, uDay)
+        float liveRefract = mix(0.32, 0.36, uDay) * smoothstep(22.0, 76.0, sizePx);
+        float bowlVis = 1.0 - 0.35 * liveRefract;
+        clearGlass += bowl * F.pearlBowl * bowlVis * mix(0.14, 0.02, uDay)
                     * (0.58 + 0.42 * z + 0.14 * orbBell(qGlass.x / 0.55)) * float3(0.92, 0.95, 1.0);
 
-        // Live atmospheric backdrop color field: seamlessly animates the interior & rim with the
-        // real living backdrop behind Ari (Void, Fold, Caustics, Horizon, Aurora, Twilight, Midnight, Dawn)
+        // Live atmospheric backdrop color field: seamlessly animates the obsidian/opal rim & subtle
+        // subsurface tint with the live backdrop while keeping the sphere core solid & tangible
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
         float2 centerUV = clamp((in.rect.xy + halfSize) * in.invRes, float2(0.001), float2(0.999));
         float2 envStepY = float2(0.0, radPx * 0.48 * in.invRes.y);
@@ -2804,45 +2804,48 @@ fragment float4 uiSurfaceFragment(
             float bgLum = dot(bg, float3(0.2126, 0.7152, 0.0722));
             // Guard Light Opal against zeroed fallback textures so floating orbs stay luminous porcelain
             lightRefractSafe = smoothstep(0.04, 0.20, max(bgLum, envLum));
-            float clarityMask = mix(0.64, 0.88, bowl) * (0.78 + 0.22 * z);
-            float3 bgDarkRefract = clamp(bg * (1.06 + 0.16 * bowl) + envAbsorb * (0.085 + 0.08 * bowl) + 0.04 * fr, 0.0, 1.0);
-            float3 bgLightRefract = clamp(mix(opalVessel, mix(bg, envAbsorb, 0.18) * 0.96 + float3(0.025), lightRefractSafe), 0.0, 1.0);
+            // Beer-Lambert thickness profile: solid opaque obsidian/opal core, crisp optical refraction in the curved outer shell
+            float edgeLens = smoothstep(0.42, 0.96, r);
+            float clarityMask = mix(0.18, 0.92, saturate(edgeLens * 0.80 + lip * 0.65)) * mix(0.76, 1.0, bowl);
+            float3 bgDarkRefract = clamp(bg * (0.86 + 0.22 * edgeLens) + envAbsorb * (0.04 + 0.06 * bowl) + 0.04 * fr, 0.0, 1.0);
+            float3 bgLightRefract = clamp(mix(opalVessel, mix(bg, envAbsorb, 0.16) * 0.96 + float3(0.028), lightRefractSafe), 0.0, 1.0);
             refractedTarget = mix(bgDarkRefract, bgLightRefract, uDay);
             clearGlass = mix(clearGlass, refractedTarget, liveRefract * clarityMask * mix(1.0, lightRefractSafe, uDay));
         }
-        // Subtle atmospheric body absorption at all sizes (including compact 20pt/34pt medallions)
+        // Restrained subsurface atmospheric absorption (stronger near curved rim & lower bowl, solid in center)
         float eyeQuiet = F.fillGlow * (1.0 - smoothstep(0.02, 0.24, min(F.d1, F.d2)));
         float envLightSafe = smoothstep(0.04, 0.20, envLum);
-        clearGlass += envAbsorb * (1.0 - uDay) * (0.11 + 0.09 * bowl) * (0.45 + 0.55 * z) * (1.0 - 0.65 * eyeQuiet);
+        float shellMask = mix(0.35, 1.0, smoothstep(0.35, 0.95, r));
+        clearGlass += envAbsorb * (1.0 - uDay) * (0.045 + 0.055 * bowl) * shellMask * (1.0 - 0.72 * eyeQuiet);
         clearGlass = mix(
             clearGlass,
             clamp(envAbsorb * 0.94 + float3(0.06), 0.0, 1.0),
-            uDay * envLightSafe * (0.14 + 0.10 * bowl) * saturate(0.35 + envChroma * 2.2) * (1.0 - 0.55 * eyeQuiet)
+            uDay * envLightSafe * (0.08 + 0.07 * bowl) * shellMask * saturate(0.30 + envChroma * 2.2) * (1.0 - 0.65 * eyeQuiet)
         );
 
         clearGlass += mix(0.048, 0.022, uDay) * orbBell((qGlass.y + 0.82) / 0.13) * orbBell(qGlass.x / 0.46);
         float softbox = orbBell((z - 0.44 - 0.12 * n.x - 0.07 * uTilt.y) / 0.036);
         clearGlass += mix(0.14, 0.16, uDay) * (1.0 + 0.22 * heroLOD) * softbox * orbPwr(n.y, 11.0) * orbBell((n.x + 0.22 - 0.22 * uTilt.x) / 0.40);
-        // Environmental Fresnel rim bounce: smoked obsidian & crystalline opal both pick up live room atmosphere
-        clearGlass += envAbsorb * fr * (1.0 - uDay) * (0.14 + 0.10 * liveRefract) * (0.35 + 0.65 * (key + kick));
+        // Environmental Fresnel rim bounce: polished obsidian & porcelain opal edges catch live room atmosphere
+        clearGlass += envAbsorb * fr * (1.0 - uDay) * (0.16 + 0.12 * liveRefract) * (0.35 + 0.65 * (key + kick));
         clearGlass = mix(clearGlass, clamp(envAbsorb * 0.90 + float3(0.10), 0.0, 1.0), uDay * envLightSafe * fr * saturate(envChroma * 2.0) * 0.18);
-        clearGlass += fr * mix(0.09, -0.065, uDay) * (0.35 + 0.65 * (key + kick + abs(n.y) * 0.45));
+        clearGlass += fr * mix(0.10, -0.065, uDay) * (0.35 + 0.65 * (key + kick + abs(n.y) * 0.45));
 
-        float3 darkDomeObsidian = float3(0.012, 0.014, 0.020)
-                                + 0.065 * orbBell((p.x + 0.20) / 0.65) * orbBell((p.y - 0.66) / 0.34);
+        float3 darkDomeObsidian = mix(float3(0.010, 0.012, 0.018), float3(0.028, 0.033, 0.044), pow(ndl, 1.35))
+                                + 0.058 * orbBell((p.x + 0.20) / 0.65) * orbBell((p.y - 0.66) / 0.34);
         // In Light Opal, upper hemisphere is a clean sculpted cool-porcelain shade (zero dark mud, zero glow!)
         float3 darkDomeOpal = mix(float3(0.81, 0.835, 0.88), float3(0.92, 0.932, 0.955), pow(ndl, 0.85));
-        // Transmit live atmospheric refraction through the dome while preserving crisp contrast directly behind Ari's eyes
-        float domeTrans = 1.0 - 0.72 * eyeQuiet;
+        // Keep the inner obsidian/opal dome substantially opaque with a whisper of live atmospheric transmission
+        float domeTrans = 1.0 - 0.78 * eyeQuiet;
         darkDomeObsidian = mix(
-            darkDomeObsidian + envAbsorb * (0.14 + 0.10 * z) * domeTrans,
-            clamp(refractedTarget * 0.76 + envAbsorb * 0.12, 0.0, 1.0),
-            0.44 * liveRefract * domeTrans
+            darkDomeObsidian + envAbsorb * (0.045 + 0.035 * (1.0 - z)) * domeTrans,
+            clamp(refractedTarget * 0.56 + envAbsorb * 0.08, 0.0, 1.0),
+            0.16 * liveRefract * domeTrans
         );
         darkDomeOpal = mix(
-            mix(darkDomeOpal, clamp(envAbsorb * 0.92 + float3(0.08), 0.0, 1.0), 0.18 * envLightSafe * saturate(0.35 + envChroma * 2.0) * domeTrans),
+            mix(darkDomeOpal, clamp(envAbsorb * 0.94 + float3(0.06), 0.0, 1.0), 0.10 * envLightSafe * saturate(0.30 + envChroma * 2.0) * domeTrans),
             clamp(refractedTarget * 0.94 + float3(0.04), 0.0, 1.0),
-            0.46 * liveRefract * lightRefractSafe * domeTrans
+            0.18 * liveRefract * lightRefractSafe * domeTrans
         );
         if (vesselFinish == 1) {
             darkDomeObsidian = mix(darkDomeObsidian, float3(0.14, 0.155, 0.18), 0.55);
