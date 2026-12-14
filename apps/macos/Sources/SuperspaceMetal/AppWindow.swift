@@ -75,6 +75,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var windowCloseObserver: NSObjectProtocol?
     private var windowOcclusionObserver: NSObjectProtocol?
     private var windowScreenObserver: NSObjectProtocol?
+    private var windowMoveObserver: NSObjectProtocol?
     private var windowWillStartLiveResizeObserver: NSObjectProtocol?
     private var windowDidEndLiveResizeObserver: NSObjectProtocol?
     private var caretBlinkTimer: Timer?
@@ -2592,6 +2593,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             NotificationCenter.default.removeObserver(scr)
             windowScreenObserver = nil
         }
+        if let mv = windowMoveObserver {
+            NotificationCenter.default.removeObserver(mv)
+            windowMoveObserver = nil
+        }
         if let startResize = windowWillStartLiveResizeObserver {
             NotificationCenter.default.removeObserver(startResize)
             windowWillStartLiveResizeObserver = nil
@@ -2698,7 +2703,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.startDisplayLink()
             self.preSizeOSRForTargetLayout(immediate: true)
             self.syncAppWindowTargetSize()
+            self.invalidateIMECoordinatesIfComposing()
             self.state.markDirty()
+        }
+
+        windowMoveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            self?.invalidateIMECoordinatesIfComposing()
         }
 
         windowWillStartLiveResizeObserver = NotificationCenter.default.addObserver(
@@ -2811,6 +2825,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         endLiveResize()
     }
 
+    private func invalidateIMECoordinatesIfComposing() {
+        guard hasMarkedText() else { return }
+        inputContext?.invalidateCharacterCoordinates()
+    }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         if window != nil {
@@ -2821,6 +2840,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             preSizeOSRForTargetLayout(immediate: true)
             syncAppWindowTargetSize()
+            invalidateIMECoordinatesIfComposing()
             state.markDirty()
             requestRender()
         }
@@ -2834,6 +2854,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if sizeChanged && !inHarnessMode && window != nil && newSize.width >= 1 && newSize.height >= 1 {
             needsSynchronousResizeDraw = true
             needsDisplay = true
+        }
+        if sizeChanged {
+            invalidateIMECoordinatesIfComposing()
         }
         let resizingLive = isWindowLiveResizing || inLiveResize
         preSizeOSRForTargetLayout(immediate: !resizingLive)
@@ -2890,6 +2913,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let scr = windowScreenObserver {
             NotificationCenter.default.removeObserver(scr)
             windowScreenObserver = nil
+        }
+        if let mv = windowMoveObserver {
+            NotificationCenter.default.removeObserver(mv)
+            windowMoveObserver = nil
         }
         if let startResize = windowWillStartLiveResizeObserver {
             NotificationCenter.default.removeObserver(startResize)
@@ -4465,7 +4492,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
            layout.totalHeightPt > Float(scene.composerRectPt.height) + 1 {
             let delta = -Float(event.scrollingDeltaY) * Float(scrollScale)
             let maxScroll = max(0, layout.totalHeightPt - Float(scene.composerRectPt.height))
-            state.composerEditor.scrollY = max(0, min(maxScroll, state.composerEditor.scrollY + delta))
+            let nextScroll = max(0, min(maxScroll, state.composerEditor.scrollY + delta))
+            if abs(nextScroll - state.composerEditor.scrollY) > 0.01 {
+                state.composerEditor.scrollY = nextScroll
+                invalidateIMECoordinatesIfComposing()
+            }
             state.markDirty()
             return
         }
