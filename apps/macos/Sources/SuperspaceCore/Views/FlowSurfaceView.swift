@@ -172,6 +172,48 @@ public enum FlowSurfaceView {
             }
         }
 
+        // Quiet borderless `Brief` Catch-Up toggle pill (rendered ONLY when host digest has highlights)
+        let digestHighlights = state.effectiveFlowSnapshot?.digest?.highlights ?? []
+        if !digestHighlights.isEmpty {
+            let briefOpen = state.flowCatchUpExpanded
+            let briefLabel = "Brief"
+            let briefRole: FontRole = briefOpen ? .medium : .regular
+            let briefTextW = Float(atlas.measureWidth(text: briefLabel, role: briefRole, sizePt: 11.5))
+            let briefW: Float = briefTextW + 20.0
+            let briefH: Float = 26
+            let briefAnchorX = (followX >= leftX + 48) ? followX : segX
+            let briefX = briefAnchorX - briefW - 8
+            let briefY = headerY + 4
+            if briefX >= leftX + 46 {
+                let briefRect = CGRect(x: CGFloat(briefX), y: CGFloat(briefY), width: CGFloat(briefW), height: CGFloat(briefH))
+                let isHoveringBrief = state.hoverPointPt.map { briefRect.contains($0) } ?? false
+                let briefFill: SIMD4<Float> = briefOpen
+                    ? mixColor(SIMD4<Float>(1, 1, 1, isHoveringBrief ? 0.19 : 0.15), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringBrief ? 0.15 : 0.115), pal.light)
+                    : mixColor(SIMD4<Float>(1, 1, 1, isHoveringBrief ? 0.095 : 0.055), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringBrief ? 0.080 : 0.045), pal.light)
+                ctx.addSolidRect(
+                    x: briefX, y: briefY, w: briefW, h: briefH,
+                    radius: briefH * 0.5, fill: briefFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clip
+                )
+                ctx.drawLine(
+                    briefLabel,
+                    x: briefX + 10, y: briefY + 6.0,
+                    role: briefRole, sizePt: 11.5,
+                    color: briefOpen ? pal.textPrimary : pal.textMuted,
+                    opacity: alpha * (briefOpen ? 0.96 : 0.84),
+                    clipPx: clip
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: briefRect,
+                        action: .toggleFlowCatchUp,
+                        accessibilityLabel: briefOpen ? "Hide Catch-Up Brief" : "Show Catch-Up Brief"
+                    ))
+                }
+            }
+        }
+
         let bodyTopY = headerY + headerH + 8
         let bodyH = max(60, fh - (topOffset + headerH + 8))
         let bodyClip = SIMD4<Float>(fx * scale, bodyTopY * scale, fw * scale, bodyH * scale)
@@ -217,6 +259,25 @@ public enum FlowSurfaceView {
         var cursorY: Float = 6
 
         func drawY(_ cy: Float) -> Float { bodyTopY + cy - scrollVP.scrollOffset }
+
+        // Optional expanded Calm Catch-Up Brief card (renders cleanly in Focus, Decision Zero, and Overview)
+        if state.flowCatchUpExpanded,
+           let digest = snapshot.digest,
+           !digest.highlights.isEmpty {
+            let briefCardH = renderCatchUpBriefCard(
+                ctx: ctx,
+                state: state,
+                digest: digest,
+                x: leftX,
+                y: drawY(cursorY),
+                width: contentW,
+                alpha: alpha,
+                clipPx: bodyClip,
+                hitClipRect: bodyViewportRect,
+                canHit: canHit
+            )
+            cursorY += briefCardH + 14
+        }
 
         switch state.flowDisplayMode {
         case .focus:
@@ -362,10 +423,58 @@ public enum FlowSurfaceView {
             }
 
         case .overview:
-            let needsYou = snapshot.streams.filter { $0.state == .needsYou }
-            let working = snapshot.streams.filter { $0.state == .working }
-            let ready = snapshot.streams.filter { $0.state == .ready }
-            let idle = snapshot.streams.filter { $0.state == .idle }
+            let distinctProjects = snapshot.digest?.distinctProjects ?? []
+            let activeProject = state.resolvedFlowProjectFilter(in: snapshot)
+
+            // Quiet borderless horizontal project filter chips — ONLY when > 1 distinct project exists
+            if distinctProjects.count > 1 {
+                let chipH: Float = 24
+                let chipGap: Float = 6
+                var cx = leftX
+                var chipRowY = cursorY
+                let filterItems: [(label: String, value: String?)] =
+                    [("All", nil)] + distinctProjects.map { ($0, $0) }
+                for item in filterItems {
+                    let isSelected = (item.value == activeProject)
+                    let role: FontRole = isSelected ? .semibold : .medium
+                    let estW = min(contentW, max(24, Float(atlas.measureWidth(text: item.label, role: role, sizePt: 11.5)) + 20))
+                    if cx > leftX && (cx + estW) > (leftX + contentW) {
+                        cx = leftX
+                        chipRowY += chipH + 6
+                    }
+                    let chipRect = UIPrimitives.drawQuietChip(
+                        ctx: ctx,
+                        label: item.label,
+                        x: cx,
+                        y: drawY(chipRowY),
+                        maxW: max(36, (leftX + contentW) - cx),
+                        selected: isSelected,
+                        amberAccent: false,
+                        clipPx: bodyClip
+                    )
+                    appendBodyHit(
+                        chipRect,
+                        action: .selectFlowProjectFilter(item.value),
+                        label: item.value == nil ? "Filter: All projects" : "Filter: \(item.label)"
+                    )
+                    cx += Float(chipRect.width) + chipGap
+                }
+                cursorY = chipRowY + chipH + 14
+            }
+
+            let visibleStreams: [FlowStreamModel] = {
+                guard let proj = activeProject else { return snapshot.streams }
+                return snapshot.streams.filter { $0.projectName == proj }
+            }()
+            let visibleOutcomes: [FlowItemModel] = {
+                guard let proj = activeProject else { return snapshot.outcomes }
+                return snapshot.outcomes.filter { $0.projectName == proj }
+            }()
+
+            let needsYou = visibleStreams.filter { $0.state == .needsYou }
+            let working = visibleStreams.filter { $0.state == .working }
+            let ready = visibleStreams.filter { $0.state == .ready }
+            let idle = visibleStreams.filter { $0.state == .idle }
 
             var lanes: [(title: String, state: FlowStreamState, items: [FlowStreamModel])] = []
             if !needsYou.isEmpty { lanes.append(("Needs you", .needsYou, needsYou)) }
@@ -373,9 +482,9 @@ public enum FlowSurfaceView {
             if !ready.isEmpty { lanes.append(("Ready to review", .ready, ready)) }
             if lanes.isEmpty && !idle.isEmpty { lanes.append(("Recent", .idle, idle)) }
 
-            if lanes.isEmpty {
-                let emptyY = drawY(max(36, (bodyH - 48) * 0.34))
-                let msg = "All clear"
+            if lanes.isEmpty && visibleOutcomes.isEmpty {
+                let emptyY = drawY(max(cursorY + 24, (bodyH - 48) * 0.34))
+                let msg = activeProject.map { "All clear in \($0)" } ?? "All clear"
                 let mw = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 14.5))
                 ctx.drawLine(msg, x: leftX + max(0, (contentW - mw) * 0.5), y: emptyY, role: .medium, sizePt: 14.5, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: bodyClip)
                 cursorY += 120
@@ -387,6 +496,36 @@ public enum FlowSurfaceView {
                         title: lane.title,
                         laneState: lane.state,
                         streams: lane.items,
+                        x: leftX,
+                        y: drawY(cursorY),
+                        width: contentW,
+                        alpha: alpha,
+                        clipPx: bodyClip,
+                        hitClipRect: bodyViewportRect,
+                        canHit: canHit
+                    )
+                    cursorY += laneH + 16
+                }
+                if lanes.isEmpty && !visibleOutcomes.isEmpty {
+                    let outcomeStreams = visibleOutcomes.map { out in
+                        FlowStreamModel(
+                            sessionId: out.sessionId,
+                            title: out.title.isEmpty ? out.sessionTitle : out.title,
+                            projectName: out.projectName,
+                            backend: out.backend,
+                            state: .ready,
+                            summary: out.summary,
+                            proof: out.proof,
+                            lastActivity: out.createdAt,
+                            canBlindAudit: false
+                        )
+                    }
+                    let laneH = renderOverviewLane(
+                        ctx: ctx,
+                        state: state,
+                        title: "Ready to review",
+                        laneState: .ready,
+                        streams: outcomeStreams,
                         x: leftX,
                         y: drawY(cursorY),
                         width: contentW,
@@ -711,11 +850,18 @@ public enum FlowSurfaceView {
                 )
             }
 
-            // Right-aligned quiet actions: "Peek" (when proof != nil) and "Open"
+            // Right-aligned quiet actions: "Peek" (when proof != nil), "Blind audit" (ready & canBlindAudit), and "Open"
+            let showBlindAudit = (laneState == .ready && stream.canBlindAudit)
+            let isAuditing = showBlindAudit && state.blindAuditLaunchingSessionIds.contains(stream.sessionId)
+            let auditLabel = isAuditing ? "Auditing…" : "Blind audit"
             let openW: Float = 52
+            let auditW: Float = showBlindAudit
+                ? max(78, Float(atlas.measureWidth(text: auditLabel, role: .medium, sizePt: 12.0)) + 20)
+                : 0
             let peekW: Float = stream.proof != nil ? 52 : 0
-            let actionsGap: Float = stream.proof != nil ? 6 : 0
-            let actionsTotalW = openW + peekW + actionsGap
+            var actionsTotalW: Float = openW
+            if showBlindAudit { actionsTotalW += auditW + 6 }
+            if stream.proof != nil { actionsTotalW += peekW + 6 }
             let actionsStartX = x + width - 12 - actionsTotalW
 
             // Row selection hit region (registered first so trailing action buttons take precedence in reverse hit order)
@@ -783,7 +929,7 @@ public enum FlowSurfaceView {
                 color: pal.textMuted, opacity: alpha * 0.88, clipPx: clipPx
             )
 
-            // Quiet "Peek" + "Open" buttons
+            // Quiet "Peek" + "Blind audit" + "Open" buttons
             var ax = actionsStartX
             let ay = ry + (rowH - 26) * 0.5
             if let proof = stream.proof {
@@ -793,7 +939,22 @@ public enum FlowSurfaceView {
                     tone: .neutral, clipPx: clipPx
                 )
                 appendHit(pRect, action: .peekFlowProof(proof), label: "Peek \(proof.label)")
-                ax += peekW + actionsGap
+                ax += peekW + 6
+            }
+            if showBlindAudit {
+                let aRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx, label: auditLabel,
+                    x: ax, y: ay, w: auditW, h: 26,
+                    tone: isAuditing ? .subtle : .neutral, clipPx: clipPx
+                )
+                if !isAuditing {
+                    appendHit(
+                        aRect,
+                        action: .launchFlowBlindAudit(sessionId: stream.sessionId, sourceBackend: stream.backend),
+                        label: "Blind audit \(stream.title)"
+                    )
+                }
+                ax += auditW + 6
             }
             let oRect = UIPrimitives.drawQuietButton(
                 ctx: ctx, label: "Open",
@@ -805,5 +966,156 @@ public enum FlowSurfaceView {
 
         cy += groupH
         return cy - y
+    }
+
+    // MARK: - Calm Catch-Up Brief Card
+
+    private static func renderCatchUpBriefCard(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        digest: FlowDigestModel,
+        x: Float,
+        y: Float,
+        width: Float,
+        alpha: Float,
+        clipPx: SIMD4<Float>,
+        hitClipRect: CGRect,
+        canHit: Bool
+    ) -> Float {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let visibleHighlights = Array(digest.highlights.prefix(3))
+        guard !visibleHighlights.isEmpty else { return 0 }
+
+        func appendHit(_ rect: CGRect, action: HitAction, label: String) {
+            guard canHit else { return }
+            let clipped = rect.intersection(hitClipRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
+
+        let headerH: Float = 38
+        let rowH: Float = 48
+        let totalH = headerH + Float(visibleHighlights.count) * rowH
+
+        UIPrimitives.drawSettingsGroup(
+            ctx: ctx,
+            x: x, y: y, w: width, h: totalH,
+            radius: 12, opacity: alpha, clipPx: clipPx
+        )
+
+        // Header row: "Catch-up brief" + quiet borderless "Speak brief" button
+        let speakLabel = "Speak brief"
+        let speakW = min(max(82, Float(atlas.measureWidth(text: speakLabel, role: .medium, sizePt: 11.8)) + 20), max(82, width * 0.42))
+        let speakX = x + width - 10 - speakW
+        let speakY = y + (headerH - 24) * 0.5
+        let speakRect = UIPrimitives.drawQuietButton(
+            ctx: ctx,
+            label: speakLabel,
+            x: speakX, y: speakY, w: speakW, h: 24,
+            tone: .neutral, clipPx: clipPx
+        )
+        appendHit(speakRect, action: .speakFlowCatchUp, label: "Speak brief")
+
+        let titleStr: String = {
+            if digest.readyCount > 0 {
+                return "Catch-up brief · \(digest.readyCount) ready"
+            }
+            return "Catch-up brief"
+        }()
+        let fittedHeader = atlas.truncateSingleLine(
+            text: titleStr,
+            role: .semibold,
+            sizePt: 12.2,
+            maxWidthPt: CGFloat(max(40, speakX - x - 24))
+        )
+        ctx.drawLine(
+            fittedHeader,
+            x: x + 14, y: y + 11.5,
+            role: .semibold, sizePt: 12.2,
+            color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx
+        )
+
+        let hoverFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.055),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.048),
+            pal.light
+        )
+
+        for (idx, h) in visibleHighlights.enumerated() {
+            let ry = y + headerH + Float(idx) * rowH
+            UIPrimitives.drawSettingsRowDivider(
+                ctx: ctx, x: x, y: ry, w: width,
+                insetX: 14, opacity: alpha, clipPx: clipPx
+            )
+
+            let rowRect = CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(rowH))
+            if let hp = state.hoverPointPt, rowRect.contains(hp) {
+                let r: Float = (idx == visibleHighlights.count - 1) ? 10 : 6
+                ctx.addSolidRect(
+                    x: x + 3, y: ry + 2, w: max(4, width - 6), h: max(4, rowH - 4),
+                    radius: r, fill: hoverFill, border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clipPx
+                )
+            }
+
+            let dotColor: SIMD4<Float> = {
+                switch h.kind {
+                case "needs_you": return pal.warnAmber
+                case "ready": return pal.goodGreen
+                case "decision": return pal.textSecondary
+                default: return pal.textMuted
+                }
+            }()
+            ctx.addSolidRect(
+                x: x + 14, y: ry + 13.5, w: 6, h: 6,
+                radius: 3, fill: dotColor, opacity: alpha * 0.92, clipPx: clipPx
+            )
+
+            let textX = x + 28
+            let projText = h.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let projW: Float = projText.isEmpty ? 0 : (Float(atlas.measureWidth(text: projText, role: .regular, sizePt: 11.0)) + 10)
+            let titleMaxW = CGFloat(max(40, (x + width - 14) - textX - projW))
+            let fittedTitle = atlas.truncateSingleLine(
+                text: h.title.isEmpty ? "Update" : h.title,
+                role: .medium, sizePt: 12.5, maxWidthPt: titleMaxW
+            )
+            ctx.drawLine(
+                fittedTitle,
+                x: textX, y: ry + 8.5,
+                role: .medium, sizePt: 12.5,
+                color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx
+            )
+            if !projText.isEmpty {
+                let actualProjW = Float(atlas.measureWidth(text: projText, role: .regular, sizePt: 11.0))
+                ctx.drawLine(
+                    projText,
+                    x: x + width - 14 - actualProjW, y: ry + 9.5,
+                    role: .regular, sizePt: 11.0,
+                    color: pal.textMuted, opacity: alpha * 0.78, clipPx: clipPx
+                )
+            }
+
+            let sumText = h.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sumText.isEmpty {
+                let fittedSum = atlas.truncateSingleLine(
+                    text: sumText,
+                    role: .regular, sizePt: 11.3,
+                    maxWidthPt: CGFloat(max(40, (x + width - 14) - textX))
+                )
+                ctx.drawLine(
+                    fittedSum,
+                    x: textX, y: ry + 26.5,
+                    role: .regular, sizePt: 11.3,
+                    color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx
+                )
+            }
+
+            if !h.sessionId.isEmpty {
+                appendHit(rowRect, action: .selectSession(h.sessionId), label: "Open \(h.title)")
+            }
+        }
+
+        return totalH
     }
 }

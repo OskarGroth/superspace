@@ -238,6 +238,7 @@ public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
     public let goalProgress: String?
     public let proof: FlowProofRefModel?
     public let lastActivity: Double
+    public let canBlindAudit: Bool
 
     public init(
         sessionId: String,
@@ -254,7 +255,8 @@ public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
         goalObjective: String? = nil,
         goalProgress: String? = nil,
         proof: FlowProofRefModel? = nil,
-        lastActivity: Double = 0
+        lastActivity: Double = 0,
+        canBlindAudit: Bool = false
     ) {
         self.sessionId = sessionId
         self.title = title
@@ -271,12 +273,13 @@ public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
         self.goalProgress = goalProgress
         self.proof = proof
         self.lastActivity = lastActivity
+        self.canBlindAudit = canBlindAudit
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionId, title, projectName, backend, state, summary, ephemeralStep
         case workerCount, activeWorkers, needsYouCount, openDecisionCount
-        case goalObjective, goalProgress, proof, lastActivity
+        case goalObjective, goalProgress, proof, lastActivity, canBlindAudit
     }
 
     public init(from decoder: Decoder) throws {
@@ -296,6 +299,77 @@ public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
         self.goalProgress = try c.decodeIfPresent(String.self, forKey: .goalProgress)
         self.proof = try c.decodeIfPresent(FlowProofRefModel.self, forKey: .proof)
         self.lastActivity = try c.decodeIfPresent(Double.self, forKey: .lastActivity) ?? 0
+        self.canBlindAudit = try c.decodeIfPresent(Bool.self, forKey: .canBlindAudit) ?? false
+    }
+}
+
+public struct FlowDigestHighlightModel: Identifiable, Equatable, Sendable, Codable {
+    public let id: String
+    public let kind: String
+    public let sessionId: String
+    public let projectName: String
+    public let title: String
+    public let summary: String
+
+    public init(
+        id: String,
+        kind: String,
+        sessionId: String,
+        projectName: String,
+        title: String,
+        summary: String
+    ) {
+        self.id = id
+        self.kind = kind
+        self.sessionId = sessionId
+        self.projectName = projectName
+        self.title = title
+        self.summary = summary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, sessionId, projectName, title, summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "working"
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? ""
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+    }
+}
+
+public struct FlowDigestModel: Equatable, Sendable, Codable {
+    public let readyCount: Int
+    public let distinctProjects: [String]
+    public let highlights: [FlowDigestHighlightModel]
+    public let spokenBrief: String
+
+    public init(
+        readyCount: Int = 0,
+        distinctProjects: [String] = [],
+        highlights: [FlowDigestHighlightModel] = [],
+        spokenBrief: String = ""
+    ) {
+        self.readyCount = readyCount
+        self.distinctProjects = distinctProjects
+        self.highlights = highlights
+        self.spokenBrief = spokenBrief
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case readyCount, distinctProjects, highlights, spokenBrief
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.readyCount = try c.decodeIfPresent(Int.self, forKey: .readyCount) ?? 0
+        self.distinctProjects = try c.decodeIfPresent([String].self, forKey: .distinctProjects) ?? []
+        self.highlights = try c.decodeIfPresent([FlowDigestHighlightModel].self, forKey: .highlights) ?? []
+        self.spokenBrief = try c.decodeIfPresent(String.self, forKey: .spokenBrief) ?? ""
     }
 }
 
@@ -309,6 +383,7 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
     public let workingCount: Int
     public let needsYouCount: Int
     public let openDecisionCount: Int
+    public let digest: FlowDigestModel?
 
     public init(
         generatedAt: Double,
@@ -319,7 +394,8 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
         outcomes: [FlowItemModel] = [],
         workingCount: Int = 0,
         needsYouCount: Int = 0,
-        openDecisionCount: Int = 0
+        openDecisionCount: Int = 0,
+        digest: FlowDigestModel? = nil
     ) {
         self.generatedAt = generatedAt
         self.focus = focus
@@ -330,11 +406,12 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
         self.workingCount = workingCount
         self.needsYouCount = needsYouCount
         self.openDecisionCount = openDecisionCount
+        self.digest = digest
     }
 
     private enum CodingKeys: String, CodingKey {
         case generatedAt, focus, decisions, snoozed, streams, outcomes
-        case workingCount, needsYouCount, openDecisionCount
+        case workingCount, needsYouCount, openDecisionCount, digest
     }
 
     public init(from decoder: Decoder) throws {
@@ -348,6 +425,7 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
         self.workingCount = try c.decodeIfPresent(Int.self, forKey: .workingCount) ?? 0
         self.needsYouCount = try c.decodeIfPresent(Int.self, forKey: .needsYouCount) ?? 0
         self.openDecisionCount = try c.decodeIfPresent(Int.self, forKey: .openDecisionCount) ?? 0
+        self.digest = try c.decodeIfPresent(FlowDigestModel.self, forKey: .digest)
     }
 }
 
@@ -661,9 +739,34 @@ public extension SuperspaceClient {
                     label: "Shader diff",
                     sessionId: "demo-flow-ios"
                 ),
-                lastActivity: 1_760_000_060_000
+                lastActivity: 1_760_000_060_000,
+                canBlindAudit: true
             )
         ]
+
+        let digest = FlowDigestModel(
+            readyCount: 1,
+            distinctProjects: ["superspace"],
+            highlights: [
+                FlowDigestHighlightModel(
+                    id: decisionItem.id,
+                    kind: "decision",
+                    sessionId: decisionItem.sessionId,
+                    projectName: decisionItem.projectName,
+                    title: decisionItem.title,
+                    summary: decisionItem.summary
+                ),
+                FlowDigestHighlightModel(
+                    id: "stream:demo-flow-ios",
+                    kind: "ready",
+                    sessionId: "demo-flow-ios",
+                    projectName: "superspace",
+                    title: "Metal shader precision audit",
+                    summary: "Ready to review — 2 files changed, all 120Hz frame budgets green."
+                )
+            ],
+            spokenBrief: "1 open decision and 1 stream ready to review. Top item: Choose cache invalidation strategy."
+        )
 
         return FlowSnapshotModel(
             generatedAt: 1_760_000_120_000,
@@ -674,7 +777,8 @@ public extension SuperspaceClient {
             outcomes: [],
             workingCount: 2,
             needsYouCount: 1,
-            openDecisionCount: 1
+            openDecisionCount: 1,
+            digest: digest
         )
     }
 
@@ -996,6 +1100,98 @@ public extension SuperspaceClient {
                     s.documentReviewSubmittingKey = nil
                 }
                 s.composerStatusNote = "Could not reach host to submit review"
+                s.composerStatusExpiry = s.elapsedTime + 3.0
+                s.markDirty()
+            }
+            return false
+        }
+    }
+
+    /// Selects a contrasting model family for a 1-click blind cross-model audit (`claude` -> `codex`,
+    /// `codex` -> `claude`, `antigravity` -> `codex`, default `codex`).
+    static func contrastingAuditBackend(for sourceBackend: String?) -> String {
+        switch sourceBackend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude": return "codex"
+        case "codex": return "claude"
+        case "antigravity": return "codex"
+        default: return "codex"
+        }
+    }
+
+    static func displayAuditBackendLabel(_ backend: String) -> String {
+        switch backend.lowercased() {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "antigravity", "gemini": return "Gemini"
+        default: return backend.prefix(1).uppercased() + backend.dropFirst()
+        }
+    }
+
+    /// Generates a unique per-click client id matching server `clientIdOf` (`/^[\\w-]{8,64}$/`).
+    static func makeBlindAuditClientId() -> String {
+        "native-audit-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+    }
+
+    /// Launches a 1-click blind cross-model audit via `POST /api/sessions/:id/review` using an atomic
+    /// host/auth snapshot (`Origin` + pairing key), contrasting backend, and unique per-click `clientId`.
+    @discardableResult
+    func launchBlindAudit(sessionId: String, sourceBackend: String?) async -> Bool {
+        let ctx = snapshotRequestContext()
+        guard !sessionId.isEmpty,
+              let encoded = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encoded)/review", relativeTo: ctx.baseURL) else {
+            return false
+        }
+        let targetBackend = Self.contrastingAuditBackend(for: sourceBackend)
+        let targetLabel = Self.displayAuditBackendLabel(targetBackend)
+        let clientId = Self.makeBlindAuditClientId()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.originString == ctx.origin, let s = self.state else { return }
+            s.blindAuditLaunchingSessionIds.insert(sessionId)
+            s.markDirty()
+        }
+
+        let req = Self.makeAuthenticatedPost(
+            url: url,
+            body: [
+                "backend": targetBackend,
+                "clientId": clientId
+            ],
+            context: ctx
+        )
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if code >= 200 && code < 300 {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.originString == ctx.origin, let s = self.state else { return }
+                    s.blindAuditLaunchingSessionIds.remove(sessionId)
+                    s.composerStatusNote = "Blind audit started with \(targetLabel)"
+                    s.composerStatusExpiry = s.elapsedTime + 3.0
+                    s.markDirty()
+                }
+                _ = await fetchFlowSnapshot()
+                return true
+            }
+            let errMsg = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.originString == ctx.origin, let s = self.state else { return }
+                s.blindAuditLaunchingSessionIds.remove(sessionId)
+                s.composerStatusNote = (errMsg?.isEmpty == false)
+                    ? errMsg!
+                    : "Could not start blind audit (HTTP \(code))"
+                s.composerStatusExpiry = s.elapsedTime + 3.2
+                s.markDirty()
+            }
+            _ = await fetchFlowSnapshot()
+            return false
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.originString == ctx.origin, let s = self.state else { return }
+                s.blindAuditLaunchingSessionIds.remove(sessionId)
+                s.composerStatusNote = "Could not reach host to start blind audit"
                 s.composerStatusExpiry = s.elapsedTime + 3.0
                 s.markDirty()
             }

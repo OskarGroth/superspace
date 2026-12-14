@@ -1292,6 +1292,12 @@ public enum HitAction {
     case dismissPendingPeekOffer
     case closeFlowSlot
     case toggleFlowShowSnoozed
+    case toggleFlowCatchUp
+    case speakFlowCatchUp
+    case selectFlowProjectFilter(String?)
+    case launchFlowBlindAudit(sessionId: String, sourceBackend: String?)
+    case voiceModeOpenFlowItem(sessionId: String, itemId: String)
+    case voiceModeNextFlowItem
 
     // Follow Living Proof & Living Companion Orb Quick-Actions Popover
     case toggleFollowProof
@@ -1870,6 +1876,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onStopSpeaking: (() -> Void)?
     public var onAuditionVoicePersona: ((VoiceReplyPersona) -> Void)?
     public var onTriggerVoicePulse: ((String) -> Void)?
+    /// Read-only spoken brief callback used by Flow Catch-Up `Speak brief` (falls back to `onTriggerVoicePulse`).
+    public var onSpeakVoicePulse: ((String) -> Void)?
     public var settingsOpen: Bool = false
     public var selectedSettingsCategory: SettingsCategory = .general
     public var settingsSearchQuery: String = ""
@@ -1997,6 +2005,9 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Compact Apple Liquid Glass quick-actions popover anchored beside the Companion Orb.
     public var showOrbQuickMenu: Bool = false
     public var flowShowSnoozed: Bool = false
+    public var flowCatchUpExpanded: Bool = false
+    public var flowSelectedProjectFilter: String? = nil
+    public var blindAuditLaunchingSessionIds: Set<String> = []
     public var flowScrollY: Double = 0
     public var flowMaxScrollY: Double = 0
     public var flowScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
@@ -4840,6 +4851,24 @@ public final class WorkspaceState: @unchecked Sendable {
         return nil
     }
 
+    /// Current focused Flow item resolved strictly by stable item ID (`selectedFlowItemId`).
+    public var currentFocusedFlowItem: FlowItemModel? {
+        guard let snap = effectiveFlowSnapshot else { return nil }
+        return resolvedFocusedFlowItem(in: snap)
+    }
+
+    /// Returns the active Overview project filter ONLY when multiple distinct projects exist
+    /// and the selected filter is still present; otherwise auto-falls back to `nil` (`All`).
+    public func resolvedFlowProjectFilter(in snapshot: FlowSnapshotModel) -> String? {
+        let projects = snapshot.digest?.distinctProjects ?? []
+        guard projects.count > 1,
+              let selected = flowSelectedProjectFilter,
+              projects.contains(selected) else {
+            return nil
+        }
+        return selected
+    }
+
     /// Resolves the active Focus item strictly by stable item ID (`selectedFlowItemId`),
     /// falling back to `snapshot.focus ?? snapshot.decisions.first`. Never indexes by list position!
     public func resolvedFocusedFlowItem(in snapshot: FlowSnapshotModel) -> FlowItemModel? {
@@ -4869,14 +4898,18 @@ public final class WorkspaceState: @unchecked Sendable {
             }
             return []
         case .overview:
-            let needsYou = snapshot.streams.filter { $0.state == .needsYou }
-            let working = snapshot.streams.filter { $0.state == .working }
-            let ready = snapshot.streams.filter { $0.state == .ready }
+            let activeProject = resolvedFlowProjectFilter(in: snapshot)
+            let visibleStreams = activeProject.map { proj in
+                snapshot.streams.filter { $0.projectName == proj }
+            } ?? snapshot.streams
+            let needsYou = visibleStreams.filter { $0.state == .needsYou }
+            let working = visibleStreams.filter { $0.state == .working }
+            let ready = visibleStreams.filter { $0.state == .ready }
             let ordered = needsYou + working + ready
             if !ordered.isEmpty {
                 return ordered.map(\.sessionId)
             }
-            return snapshot.streams.map(\.sessionId)
+            return visibleStreams.map(\.sessionId)
         }
     }
 
@@ -4891,9 +4924,17 @@ public final class WorkspaceState: @unchecked Sendable {
 
         flowSnapshot = next
 
+        // Auto-reset Overview project filter back to "All" when <= 1 project exists or the selected project disappeared.
+        if let selProject = flowSelectedProjectFilter {
+            let distinct = next.digest?.distinctProjects ?? []
+            if distinct.count <= 1 || !distinct.contains(selProject) {
+                flowSelectedProjectFilter = nil
+            }
+        }
+
         let nextDecisionIds = Set(next.decisions.map(\.id))
         let nextSnoozedIds = Set(next.snoozed.map(\.id))
-        let nextStreamIds = Set(next.streams.map(\.sessionId))
+        let nextStreamIds = Set(navigableFlowIds(in: next))
 
         if flowDisplayMode == .overview {
             if let sel = selectedFlowItemId, nextStreamIds.contains(sel) {
