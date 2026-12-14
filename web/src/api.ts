@@ -1,3 +1,4 @@
+import type { FlowSnapshot, FlowSnoozeEntry } from '../../shared/types.ts';
 import { key, unpaired } from './state/key.ts';
 
 /** Headers every change carries: JSON, and this browser's key. */
@@ -19,6 +20,42 @@ export async function post<T = { ok: true }>(path: string, body: unknown = {}): 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(data?.error ?? `Request failed (${res.status})`, res.status);
   return data as T;
+}
+
+/** DELETEs a resource on the host with pairing-key auth; throws ApiError on failure. */
+export async function del<T = { ok: true }>(path: string): Promise<T> {
+  const res = await fetch(path, { method: 'DELETE', headers: postHeaders() });
+  if (res.status === 401) unpaired.set(true);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(data?.error ?? `Request failed (${res.status})`, res.status);
+  return data as T;
+}
+
+/** Fetches the disposable host-derived Adaptive Flow snapshot (`GET /api/flow`). */
+export async function fetchFlow(signal?: AbortSignal): Promise<FlowSnapshot> {
+  const res = await fetch('/api/flow', { cache: 'no-store', ...(signal ? { signal } : {}) });
+  if (res.status === 401) unpaired.set(true);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(data?.error ?? `Could not load flow (${res.status})`, res.status);
+  return data as FlowSnapshot;
+}
+
+/** Snoozes an actionable Flow item non-destructively (`POST /api/flow/snooze` with pairing key). */
+export async function snoozeFlowItem(
+  itemId: string,
+  revision: string,
+  durationMs?: number,
+): Promise<{ ok: true; snooze: FlowSnoozeEntry }> {
+  return post<{ ok: true; snooze: FlowSnoozeEntry }>('/api/flow/snooze', {
+    itemId,
+    revision,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  });
+}
+
+/** Restores a snoozed Flow item immediately (`DELETE /api/flow/snooze/:itemId` with pairing key). */
+export async function unsnoozeFlowItem(itemId: string): Promise<{ ok: true }> {
+  return del<{ ok: true }>(`/api/flow/snooze/${encodeURIComponent(itemId)}`);
 }
 
 export const sessionPath = (id: string, action: string) => `/api/sessions/${encodeURIComponent(id)}/${action}`;

@@ -45,12 +45,19 @@ export interface WorkspaceUpdateEvent {
   spaceId?: string;
 }
 
+export interface FlowUpdateEvent {
+  seq: number;
+  at?: number;
+  reason?: 'sse' | 'wake' | 'reconnect';
+}
+
 export const sessions = new Store<SessionsState>({ connected: true, snapshotSeq: 0 });
 export const spaceUpdates = new Store<SpaceUpdateEvent>({ seq: 0 });
 export const previewUpdates = new Store<PreviewUpdateEvent>({ seq: 0 });
 export const missionUpdates = new Store<MissionUpdateEvent>({ seq: 0 });
 export const widgetUpdates = new Store<WidgetUpdateEvent>({ seq: 0 });
 export const workspaceUpdates = new Store<WorkspaceUpdateEvent>({ seq: 0 });
+export const flowUpdates = new Store<FlowUpdateEvent>({ seq: 0 });
 
 const previewChannel =
   typeof BroadcastChannel === 'function' ? new BroadcastChannel('superspace.preview') : undefined;
@@ -112,7 +119,11 @@ export function followSessions(): () => void {
       goal: (ev: { sessionId?: string; goal?: GoalRecord | null }) => applyGoalEvent(ev),
       // Live ephemeral Living Glass Companion presence updates (`set_presence` MCP -> SSE `presence`).
       presence: (ev: unknown) => applyPresenceEvent(ev),
+      // Live host-derived Adaptive Flow updates (pending approvals, decisions, snoozes, briefs, goals).
+      flow: (ev?: { at?: number }) =>
+        flowUpdates.update((cur) => ({ seq: cur.seq + 1, at: ev?.at ?? Date.now(), reason: 'sse' })),
     },
     (connected) => sessions.update((s) => (s.connected === connected ? s : { ...s, connected })),
+    () => flowUpdates.update((cur) => ({ seq: cur.seq + 1, at: Date.now(), reason: 'wake' })),
   );
 }
