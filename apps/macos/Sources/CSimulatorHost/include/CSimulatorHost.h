@@ -27,6 +27,18 @@ SSSimHandle * _Nullable ss_sim_open(
     bool * _Nonnull shouldFallbackScreenCapture
 );
 
+/// Extended open supporting attach-only mode (`allowBoot == false` fails closed if the simulator is not already booted).
+SSSimHandle * _Nullable ss_sim_open_with_options(
+    const char * _Nonnull udid,
+    const char * _Nonnull developerDir,
+    bool allowBoot,
+    SSSimFrameDirtyCallback _Nullable dirtyCallback,
+    void * _Nullable dirtyContext,
+    char * _Nonnull errBuf,
+    size_t errBufSize,
+    bool * _Nonnull shouldFallbackScreenCapture
+);
+
 /// Returns a retained `IOSurfaceRef` for the simulator's current primary display framebuffer
 /// (preferring `maskedFramebufferSurface` for native iPhone corners & Dynamic Island, falling back
 /// to `framebufferSurface`). Caller must release with `CFRelease`.
@@ -47,6 +59,21 @@ bool ss_sim_send_button(SSSimHandle * _Nonnull handle, const char * _Nonnull but
 
 /// Updates simulator UI appearance (`isLight == true` -> Light, `false` -> Dark) directly via CoreSimulator XPC.
 bool ss_sim_set_appearance(SSSimHandle * _Nonnull handle, bool isLight);
+
+/// Queries logical screen dimensions in points and scale factor for the attached simulator.
+/// Falls back to the current IOSurface dimensions when deviceType metrics are unavailable.
+bool ss_sim_get_screen_metrics(
+    SSSimHandle * _Nonnull handle,
+    double * _Nonnull widthPt,
+    double * _Nonnull heightPt,
+    double * _Nonnull scale
+);
+
+/// Copies the CoreSimulator device name (e.g. "iPhone 16 Pro") into `buf` (NUL-terminated).
+bool ss_sim_copy_device_name(SSSimHandle * _Nonnull handle, char * _Nonnull buf, size_t bufSize);
+
+/// Returns the PID of a running Simulator.app / DeviceHub.app process, or 0 if running purely headless.
+int32_t ss_sim_find_simulator_app_pid(void);
 
 /// Unregisters display callbacks and releases all CoreSimulator / SimulatorKit handles cleanly.
 void ss_sim_close(SSSimHandle * _Nullable handle);

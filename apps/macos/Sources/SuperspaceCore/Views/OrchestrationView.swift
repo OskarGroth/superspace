@@ -11,6 +11,147 @@ import simd
 /// 4. Focused node readout + scrollable chronological Coordination Stream.
 public enum OrchestrationView {
 
+    public struct EventInspectorReadout: Equatable, Sendable {
+        public let kindLabel: String
+        public let lineage: String
+        public let timestamp: String
+        public let label: String
+        public let summary: String
+    }
+
+    /// Formats an orchestration handoff/coordination event strictly as plain text (never HTML)
+    /// for the borderless Constellation Event Inspector card.
+    public static func plainTextInspectorReadout(
+        for event: OrchestrationEventModel,
+        nodes: [OrchestrationNodeModel]
+    ) -> EventInspectorReadout {
+        func cleanPlain(_ raw: String) -> String {
+            raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func nodeTitle(_ sid: String?) -> String? {
+            guard let sid, !sid.isEmpty else { return nil }
+            if let found = nodes.first(where: { $0.id == sid }), !found.title.isEmpty {
+                return found.title
+            }
+            return sid
+        }
+        let fromTitle = nodeTitle(event.fromSession)
+        let toTitle = nodeTitle(event.toSession)
+        let lineage: String
+        if let f = fromTitle, let t = toTitle {
+            lineage = "\(f) → \(t)"
+        } else if let t = toTitle {
+            lineage = t
+        } else if let f = fromTitle {
+            lineage = f
+        } else {
+            lineage = "Constellation"
+        }
+
+        let kindLabel: String
+        switch event.kind {
+        case "spawn": kindLabel = "Spawn"
+        case "message": kindLabel = "Handoff"
+        case "cohort_settled": kindLabel = "Cohort settled"
+        case "audit_started": kindLabel = "Audit started"
+        case "audit_verdict": kindLabel = "Audit verdict"
+        case "needs_you": kindLabel = "Needs you"
+        case "goal_status": kindLabel = "Goal"
+        case "stopped": kindLabel = "Stopped"
+        default: kindLabel = "Event"
+        }
+
+        return EventInspectorReadout(
+            kindLabel: kindLabel,
+            lineage: lineage,
+            timestamp: formatClock(event.at),
+            label: cleanPlain(event.label),
+            summary: cleanPlain(event.summary)
+        )
+    }
+
+    /// Returns a concise 1-line live telemetry whisper (status/tool + quiet elapsed duration)
+    /// strictly while a node is actively working (`status == "working"`).
+    /// Returns `nil` for settled/idle/done nodes so settled orbs never animate or clutter the canvas.
+    public static func liveNodeTelemetryWhisper(
+        node: OrchestrationNodeModel,
+        status: String,
+        note: String?,
+        state: WorkspaceState,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000.0
+    ) -> String? {
+        guard status == "working" else { return nil }
+
+        let primaryNote: String? = {
+            if let n = note?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+                return n
+            }
+            if let n = node.statusNote?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+                return n
+            }
+            if node.id == state.activeSessionId {
+                if let tool = state.liveActiveTools.last {
+                    if let s = tool.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                        return s
+                    }
+                    return tool.name
+                }
+                if let f = state.liveFocus?.trimmingCharacters(in: .whitespacesAndNewlines), !f.isEmpty {
+                    return f
+                }
+            }
+            return nil
+        }()
+
+        var elapsedPart: String? = nil
+        if state.orchestrationReplayStep == nil {
+            let anchorMs: Double = {
+                if node.id == state.activeSessionId, let turnStart = state.liveTurnStartedAt, turnStart > 0 {
+                    return turnStart < 1_000_000_000_000 ? turnStart * 1000.0 : turnStart
+                }
+                if node.createdAt > 1_000_000_000_000 {
+                    return node.createdAt
+                }
+                if node.lastActivity > 1_000_000_000_000 {
+                    return node.lastActivity
+                }
+                return 0
+            }()
+            if anchorMs > 1_000_000_000_000 && nowMs >= anchorMs && (nowMs - anchorMs) < 86_400_000 {
+                elapsedPart = formatElapsed(seconds: Int((nowMs - anchorMs) / 1000.0))
+            } else if node.lastActivity > node.createdAt && node.createdAt > 0 {
+                elapsedPart = formatElapsed(seconds: max(1, Int((node.lastActivity - node.createdAt) / 1000.0)))
+            }
+        }
+
+        if let whisper = primaryNote, let elapsed = elapsedPart {
+            return "\(whisper) · \(elapsed)"
+        }
+        if let whisper = primaryNote {
+            return whisper
+        }
+        if let elapsed = elapsedPart {
+            return "Working · \(elapsed)"
+        }
+        return "Working…"
+    }
+
+    private static func formatElapsed(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        if clamped < 60 { return "\(clamped)s" }
+        let mins = clamped / 60
+        let rem = clamped % 60
+        if mins < 60 {
+            return rem == 0 ? "\(mins)m" : "\(mins)m \(rem)s"
+        }
+        let hrs = mins / 60
+        let remMins = mins % 60
+        return remMins == 0 ? "\(hrs)h" : "\(hrs)h \(remMins)m"
+    }
+
     public struct NodeLayout: Equatable {
         public let nodeId: String
         public let centerPt: CGPoint
@@ -45,8 +186,8 @@ public enum OrchestrationView {
         let hasAuditors = !auditors.isEmpty
 
         let padX: Float = max(48, min(72, w * 0.14))
-        let topPad: Float = 36
-        let bottomPad: Float = 48 // leaves clean breathing room for centered 2-line orb labels
+        let topPad: Float = 34
+        let bottomPad: Float = 56 // leaves clean breathing room for orb labels + live working whisper
         let usableH = max(48, h - topPad - bottomPad)
 
         let orchX: Float = (!hasWorkers && !hasAuditors) ? (ox + w * 0.5) : (ox + padX)
@@ -232,6 +373,13 @@ public enum OrchestrationView {
         let ah = Float(rectPt.height)
         let clipPx = SIMD4<Float>(ax * scale, ay * scale, aw * scale, ah * scale)
 
+        func appendClippedHit(_ rect: CGRect, clipTo clipRect: CGRect, action: HitAction, label: String? = nil) {
+            guard alpha > 0.5 else { return }
+            let clipped = rect.intersection(clipRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
+
         // Subtle wash strictly when morphing into fullscreen (never a boxed pane in Split Mode).
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.88
@@ -239,7 +387,7 @@ public enum OrchestrationView {
             ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
-        let contentW = min(max(220, aw - 32), 780)
+        let contentW = min(max(120, aw - 44), min(max(120, aw), 880))
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : 10
         var curY = ay + topOffset
@@ -266,15 +414,58 @@ public enum OrchestrationView {
         let closeFill = mixColor(SIMD4<Float>(1, 1, 1, 0.07), SIMD4<Float>(0.07, 0.07, 0.08, 0.06), pal.light)
         ctx.addSolidRect(x: closeX, y: closeY, w: closeSize, h: closeSize, radius: closeSize * 0.5, fill: closeFill, opacity: alpha, clipPx: clipPx)
         ctx.drawLine("×", x: closeX + 7.5, y: closeY + 2.5, role: .medium, sizePt: 14, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
-        if alpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(
-                rectPt: CGRect(x: CGFloat(closeX - 2), y: CGFloat(closeY - 2), width: CGFloat(closeSize + 4), height: CGFloat(closeSize + 4)),
-                action: .closeOrchestrationSlot,
-                accessibilityLabel: "Close Constellation"
-            ))
-        }
+        appendClippedHit(
+            CGRect(x: CGFloat(closeX - 2), y: CGFloat(closeY - 2), width: CGFloat(closeSize + 4), height: CGFloat(closeSize + 4)),
+            clipTo: rectPt,
+            action: .closeOrchestrationSlot,
+            label: "Close Constellation"
+        )
 
         ctx.drawLine("Constellation", x: leftX, y: curY + 3, role: .semibold, sizePt: 15, color: pal.textPrimary, opacity: alpha, clipPx: clipPx)
+        let titleW = Float(atlas.measureWidth(text: "Constellation", role: .semibold, sizePt: 15))
+        let headerLeftMinX = leftX + titleW + 12
+        var headerRightX = closeX - 10
+
+        // Quiet borderless 1-click Cross-Model Council pill — visible ONLY on active non-review sessions
+        if let activeSess = state.activeSession,
+           (activeSess.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
+            let isLaunching = state.councilLaunchingSessionIds.contains(activeSess.id)
+            let councilLabel = isLaunching ? "Launching…" : "Council"
+            let councilTextW = Float(atlas.measureWidth(text: councilLabel, role: .medium, sizePt: 11.0))
+            let councilW = councilTextW + 20
+            let councilX = headerRightX - councilW
+            if councilX >= headerLeftMinX {
+                let councilY = curY + 2
+                let councilH: Float = 24
+                let councilFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, isLaunching ? 0.045 : 0.072),
+                    SIMD4<Float>(0.07, 0.07, 0.08, isLaunching ? 0.042 : 0.062),
+                    pal.light
+                )
+                ctx.addSolidRect(
+                    x: councilX, y: councilY, w: councilW, h: councilH,
+                    radius: 12, fill: councilFill, border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clipPx
+                )
+                ctx.drawLine(
+                    councilLabel,
+                    x: councilX + 10, y: councilY + 5.5,
+                    role: .medium, sizePt: 11.0,
+                    color: isLaunching ? pal.textMuted : pal.textPrimary,
+                    opacity: alpha * (isLaunching ? 0.80 : 0.92),
+                    clipPx: clipPx
+                )
+                if !isLaunching {
+                    appendClippedHit(
+                        CGRect(x: CGFloat(councilX), y: CGFloat(councilY), width: CGFloat(councilW), height: CGFloat(councilH)),
+                        clipTo: rectPt,
+                        action: .launchCouncil(sessionId: activeSess.id),
+                        label: "Launch cross-model council"
+                    )
+                }
+                headerRightX = councilX - 10
+            }
+        }
 
         guard let snap = snapshot else {
             curY += headerH + 28
@@ -297,7 +488,7 @@ public enum OrchestrationView {
             return 0
         }
 
-        // Right-aligned live summary text beside close button
+        // Right-aligned live summary text beside Council / close button (cleanly clipped so it never crowds title)
         let statusLine: String
         let statusColor: SIMD4<Float>
         if state.orchestrationReplayStep != nil {
@@ -314,8 +505,16 @@ public enum OrchestrationView {
             statusLine = "\(snap.nodes.count) agents · idle"
             statusColor = pal.textMuted
         }
-        let statusW = Float(atlas.measureWidth(text: statusLine, role: .medium, sizePt: 11.5))
-        ctx.drawLine(statusLine, x: closeX - statusW - 12, y: curY + 6, role: .medium, sizePt: 11.5, color: statusColor, opacity: alpha * 0.90, clipPx: clipPx)
+        let statusAvailW = headerRightX - headerLeftMinX
+        if statusAvailW >= 48 {
+            let fittedStatus = atlas.truncateSingleLine(
+                text: statusLine,
+                role: .medium, sizePt: 11.5,
+                maxWidthPt: CGFloat(statusAvailW)
+            )
+            let statusW = Float(atlas.measureWidth(text: fittedStatus, role: .medium, sizePt: 11.5))
+            ctx.drawLine(fittedStatus, x: headerRightX - statusW, y: curY + 6, role: .medium, sizePt: 11.5, color: statusColor, opacity: alpha * 0.90, clipPx: clipPx)
+        }
         curY += headerH
 
         // Optional compact Goal strip (zero ALL-CAPS, borderless flat tonal actions)
@@ -334,13 +533,12 @@ public enum OrchestrationView {
                     ctx: ctx, label: "Stop", x: goalRightX - stopW, y: curY + 4, w: stopW, h: 24,
                     tone: .danger, clipPx: clipPx
                 )
-                if alpha > 0.5 {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: stopRect,
-                        action: .orchestrationGoalAction(goalId: goal.id, action: "stop", expectedRevision: goal.revision),
-                        accessibilityLabel: "Stop Goal"
-                    ))
-                }
+                appendClippedHit(
+                    stopRect,
+                    clipTo: rectPt,
+                    action: .orchestrationGoalAction(goalId: goal.id, action: "stop", expectedRevision: goal.revision),
+                    label: "Stop Goal"
+                )
                 goalRightX -= (stopW + 6)
 
                 let toggleLabel = isGoalRunning ? "Pause" : "Resume"
@@ -350,13 +548,12 @@ public enum OrchestrationView {
                     ctx: ctx, label: toggleLabel, x: goalRightX - toggleW, y: curY + 4, w: toggleW, h: 24,
                     tone: .neutral, clipPx: clipPx
                 )
-                if alpha > 0.5 {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: toggleRect,
-                        action: .orchestrationGoalAction(goalId: goal.id, action: toggleAction, expectedRevision: goal.revision),
-                        accessibilityLabel: "\(toggleLabel) Goal"
-                    ))
-                }
+                appendClippedHit(
+                    toggleRect,
+                    clipTo: rectPt,
+                    action: .orchestrationGoalAction(goalId: goal.id, action: toggleAction, expectedRevision: goal.revision),
+                    label: "\(toggleLabel) Goal"
+                )
                 goalRightX -= (toggleW + 10)
             }
 
@@ -439,20 +636,64 @@ public enum OrchestrationView {
             }
         }
 
-        // Whisper handoff caption pill at midpoint of active replay/handoff edge
-        if let ev = activeEv, let fId = ev.fromSession, let tId = ev.toSession,
-           let a = posById[fId], let b = posById[tId], contentW >= 320 {
-            let ctrl = controlPoint(from: a.centerPt, to: b.centerPt, isReturn: fId == snap.nodes.last?.id && tId == snap.rootSessionId)
-            let mid = evalQuadratic(p0: a.centerPt, p1: ctrl, p2: b.centerPt, t: 0.5)
-            let capText = atlas.truncateSingleLine(text: ev.label, role: .medium, sizePt: 10.5, maxWidthPt: 170)
-            let capW = Float(atlas.measureWidth(text: capText, role: .medium, sizePt: 10.5)) + 16
-            let capH: Float = 20
-            let capX = max(leftX + 4, min(leftX + contentW - capW - 4, Float(mid.x) - capW * 0.5))
-            let capY = max(curY + 4, Float(mid.y) - 22)
-            let capBg = mixColor(SIMD4<Float>(0.08, 0.09, 0.12, 0.84), SIMD4<Float>(0.97, 0.98, 0.99, 0.90), pal.light)
-            let capInk: SIMD4<Float> = (ev.kind == "needs_you" || ev.stateHint == "needs_you") ? pal.warnAmber : pal.textSecondary
-            ctx.addSolidRect(x: capX, y: capY, w: capW, h: capH, radius: 10, fill: capBg, opacity: alpha, clipPx: clipPx)
-            ctx.drawLine(capText, x: capX + 8, y: capY + 3.5, role: .medium, sizePt: 10.5, color: capInk, opacity: alpha, clipPx: clipPx)
+        // Clickable whisper handoff caption pills at agent-to-agent edge midpoints
+        if contentW >= 280 {
+            var drawnPillRects: [CGRect] = []
+
+            func drawEdgePill(ev: OrchestrationEventModel, fId: String, tId: String, isPrimary: Bool, extraCount: Int = 1) {
+                guard let a = posById[fId], let b = posById[tId] else { return }
+                let ctrl = controlPoint(from: a.centerPt, to: b.centerPt, isReturn: fId == snap.nodes.last?.id && tId == snap.rootSessionId)
+                let mid = evalQuadratic(p0: a.centerPt, p1: ctrl, p2: b.centerPt, t: 0.5)
+                let rawLabel = (extraCount > 1 && !isPrimary) ? "\(ev.label) · \(extraCount)" : ev.label
+                let maxCapW: CGFloat = isPrimary ? 170 : 126
+                let capText = atlas.truncateSingleLine(text: rawLabel, role: .medium, sizePt: 10.5, maxWidthPt: maxCapW)
+                let capW = Float(atlas.measureWidth(text: capText, role: .medium, sizePt: 10.5)) + 16
+                let capH: Float = 20
+                let capX = max(leftX + 4, min(leftX + contentW - capW - 4, Float(mid.x) - capW * 0.5))
+                let capY = max(curY + 4, min(curY + canvasH - capH - 4, Float(mid.y) - (isPrimary ? 22 : 10)))
+                let pillRect = CGRect(x: CGFloat(capX), y: CGFloat(capY), width: CGFloat(capW), height: CGFloat(capH))
+
+                // Avoid overlapping previously drawn edge midpoint pills
+                if drawnPillRects.contains(where: { $0.insetBy(dx: -4, dy: -3).intersects(pillRect) }) {
+                    return
+                }
+                drawnPillRects.append(pillRect)
+
+                let isInspected = (state.selectedOrchestrationEventId == ev.id)
+                let capBg: SIMD4<Float>
+                if isInspected {
+                    capBg = mixColor(SIMD4<Float>(1, 1, 1, 0.16), SIMD4<Float>(0.09, 0.10, 0.12, 0.14), pal.light)
+                } else if isPrimary {
+                    capBg = mixColor(SIMD4<Float>(0.08, 0.09, 0.12, 0.84), SIMD4<Float>(0.97, 0.98, 0.99, 0.90), pal.light)
+                } else {
+                    capBg = mixColor(SIMD4<Float>(0.08, 0.09, 0.12, 0.64), SIMD4<Float>(0.96, 0.97, 0.99, 0.76), pal.light)
+                }
+                let isNeedsYouEv = (ev.kind == "needs_you" || ev.stateHint == "needs_you")
+                let capInk: SIMD4<Float> = isNeedsYouEv
+                    ? pal.warnAmber
+                    : (isInspected ? pal.textPrimary : pal.textSecondary)
+                ctx.addSolidRect(x: capX, y: capY, w: capW, h: capH, radius: 10, fill: capBg, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+                ctx.drawLine(capText, x: capX + 8, y: capY + 3.5, role: .medium, sizePt: 10.5, color: capInk, opacity: alpha * (isPrimary || isInspected ? 1.0 : 0.82), clipPx: clipPx)
+
+                appendClippedHit(
+                    pillRect.insetBy(dx: -2, dy: -2),
+                    clipTo: rectPt,
+                    action: .selectOrchestrationEvent(ev.id),
+                    label: "Inspect handoff: \(ev.label)"
+                )
+            }
+
+            if let ev = activeEv, let fId = ev.fromSession, let tId = ev.toSession {
+                drawEdgePill(ev: ev, fId: fId, tId: tId, isPrimary: true)
+            }
+            for edge in snap.edges {
+                if let ev = snap.events.last(where: {
+                    ($0.fromSession == edge.from && $0.toSession == edge.to) ||
+                    ($0.fromSession == edge.to && $0.toSession == edge.from)
+                }) {
+                    drawEdgePill(ev: ev, fId: edge.from, tId: edge.to, isPrimary: false, extraCount: edge.count)
+                }
+            }
         }
 
         // Draw Real GPU Glassen Refractive Orbs + sentence-case captions
@@ -527,18 +768,32 @@ public enum OrchestrationView {
                 opacity: alpha * 0.88, clipPx: clipPx
             )
 
-            if alpha > 0.5 {
-                let hitPad: Float = 8
-                let hitW = (r + hitPad) * 2
-                let hitTop = cy - r - hitPad
-                let hitH = (r + hitPad) * 2 + 16
-                let hitAction: HitAction = isSelected ? .openOrchestrationThread(node.id) : .selectOrchestrationNode(node.id)
-                ctx.hitRegions.append(HitRegion(
-                    rectPt: CGRect(x: CGFloat(cx - r - hitPad), y: CGFloat(hitTop), width: CGFloat(hitW), height: CGFloat(hitH)),
-                    action: hitAction,
-                    accessibilityLabel: "\(node.title) (\(node.backendDisplay))"
-                ))
+            // Concise 1-line live telemetry whisper directly beneath actively working orbs only
+            if let liveWhisper = liveNodeTelemetryWhisper(node: node, status: st, note: frame.notes[node.id], state: state) {
+                let whisperMaxW = CGFloat(min(156, max(84, contentW * 0.30)))
+                let whisperStr = atlas.truncateSingleLine(text: liveWhisper, role: .regular, sizePt: 9.5, maxWidthPt: whisperMaxW)
+                let whisperW = Float(atlas.measureWidth(text: whisperStr, role: .regular, sizePt: 9.5))
+                let whisperX = max(leftX + 2, min(leftX + contentW - whisperW - 2, cx - whisperW * 0.5))
+                let whisperCol = mixColor(SIMD4<Float>(1, 1, 1, 0.64), SIMD4<Float>(0.10, 0.11, 0.14, 0.64), pal.light)
+                ctx.drawLine(
+                    whisperStr, x: whisperX, y: titleY + 27.0,
+                    role: .regular, sizePt: 9.5,
+                    color: whisperCol,
+                    opacity: alpha * 0.92, clipPx: clipPx
+                )
             }
+
+            let hitPad: Float = 8
+            let hitW = (r + hitPad) * 2
+            let hitTop = cy - r - hitPad
+            let hitH = (r + hitPad) * 2 + 16
+            let hitAction: HitAction = isSelected ? .openOrchestrationThread(node.id) : .selectOrchestrationNode(node.id)
+            appendClippedHit(
+                CGRect(x: CGFloat(cx - r - hitPad), y: CGFloat(hitTop), width: CGFloat(hitW), height: CGFloat(hitH)),
+                clipTo: rectPt,
+                action: hitAction,
+                label: "\(node.title) (\(node.backendDisplay))"
+            )
         }
         curY += canvasH + 4
 
@@ -552,8 +807,8 @@ public enum OrchestrationView {
             ctx: ctx, label: playLabel, x: leftX, y: curY + 3, w: playW, h: 24,
             tone: .neutral, clipPx: clipPx
         )
-        if alpha > 0.5 && !snap.events.isEmpty {
-            ctx.hitRegions.append(HitRegion(rectPt: playRect, action: .toggleOrchestrationReplayPlay, accessibilityLabel: playLabel))
+        if !snap.events.isEmpty {
+            appendClippedHit(playRect, clipTo: rectPt, action: .toggleOrchestrationReplayPlay, label: playLabel)
         }
 
         var scrubLeftX = leftX + playW + 8
@@ -563,9 +818,7 @@ public enum OrchestrationView {
                 ctx: ctx, label: "Live", x: scrubLeftX, y: curY + 3, w: liveW, h: 24,
                 tone: .subtle, clipPx: clipPx
             )
-            if alpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: liveRect, action: .setOrchestrationReplayStep(nil), accessibilityLabel: "Return to live"))
-            }
+            appendClippedHit(liveRect, clipTo: rectPt, action: .setOrchestrationReplayStep(nil), label: "Return to live")
             scrubLeftX += liveW + 8
         }
 
@@ -612,134 +865,250 @@ public enum OrchestrationView {
                     x: tx - dotR, y: trackY + 1.0 - dotR, w: dotR * 2, h: dotR * 2,
                     radius: dotR, fill: dotCol, opacity: alpha * (isCurrent ? 1.0 : 0.72), clipPx: clipPx
                 )
-                if alpha > 0.5 {
-                    let hitX = trackX + Float(i) * segW
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: CGRect(x: CGFloat(hitX), y: CGFloat(curY + 2), width: CGFloat(max(8, segW)), height: 26),
-                        action: .setOrchestrationReplayStep(i),
-                        accessibilityLabel: "Step \(i + 1): \(ev.label)"
-                    ))
-                }
+                let hitX = trackX + Float(i) * segW
+                appendClippedHit(
+                    CGRect(x: CGFloat(hitX), y: CGFloat(curY + 2), width: CGFloat(max(8, segW)), height: 26),
+                    clipTo: rectPt,
+                    action: .setOrchestrationReplayStep(i),
+                    label: "Step \(i + 1): \(ev.label)"
+                )
             }
         }
         curY += scrubH + 6
 
-        // 4. Focused Node Readout + `Open thread` quiet CTA (separated by whisper hairline)
+        // Whisper hairline separating Constellation Canvas + Scrubber from the scrollable lower observation body
         let sepCol = mixColor(SIMD4<Float>(1, 1, 1, 0.08), SIMD4<Float>(0.07, 0.08, 0.11, 0.09), pal.light)
         ctx.addSolidRect(x: leftX, y: curY, w: contentW, h: 1, radius: 0, fill: sepCol, opacity: alpha, clipPx: clipPx)
-        curY += 10
+        curY += 8
 
+        // 4. Scrollable Lower Observation Body (Focused Node + Inline Child Approval + Plain-Text Event Inspector + Coordination Stream)
+        let bodyTop = curY
+        let bodyBottom = ay + ah - 10
+        let bodyH = max(48, bodyBottom - bodyTop)
+        let rawBodyRect = CGRect(x: CGFloat(leftX), y: CGFloat(bodyTop), width: CGFloat(contentW), height: CGFloat(bodyH))
+        let bodyViewportRect = rawBodyRect.intersection(rectPt)
+        let bodyClipPx = SIMD4<Float>(
+            Float(bodyViewportRect.minX) * scale,
+            Float(bodyViewportRect.minY) * scale,
+            Float(max(0, bodyViewportRect.width)) * scale,
+            Float(max(0, bodyViewportRect.height)) * scale
+        )
+        let prevMaxScroll = max(0.0, state.orchestrationMaxScrollY)
+        let scrollY = Float(max(0.0, prevMaxScroll > 0 ? min(prevMaxScroll, state.orchestrationScrollY) : state.orchestrationScrollY))
+        var bodyY = bodyTop - scrollY
+
+        // 4A. Focused Node Readout + Inline Approval / Review CTA
         if let focused = snap.nodes.first(where: { $0.id == selectedId }) ?? snap.nodes.first {
             let focusH: Float = 44
-            ctx.addContentBlur(x: leftX - 4, y: curY - 4, w: contentW + 8, h: focusH + 6, radius: 12, falloff: 14, opacity: alpha * 0.88, clipPx: clipPx)
             let fSt = frame.statuses[focused.id] ?? focused.status
-            let fDot: SIMD4<Float> = (fSt == "needs_you") ? pal.warnAmber : (fSt == "error" ? pal.badRose : (fSt == "working" ? pal.textPrimary : pal.textMuted))
-            ctx.addSolidRect(x: leftX, y: curY + 5, w: 7, h: 7, radius: 3.5, fill: fDot, opacity: alpha, clipPx: clipPx)
+            let focusedMatchesActiveSession = (state.activeSessionId != nil && focused.id == state.activeSessionId)
+            let focusedNeedsAttention = (fSt == "needs_you") || (state.sessions.first(where: { $0.id == focused.id })?.needsAttention == true)
 
-            let openW: Float = 94
-            let openBtnX = leftX + contentW - openW
-            if focused.id != state.activeSessionId {
-                let openRect = UIPrimitives.drawQuietButton(
-                    ctx: ctx, label: "Open thread", x: openBtnX, y: curY + 2, w: openW, h: 24,
-                    tone: .neutral, clipPx: clipPx
-                )
-                if alpha > 0.5 {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: openRect,
-                        action: .openOrchestrationThread(focused.id),
-                        accessibilityLabel: "Open thread for \(focused.title)"
-                    ))
+            if bodyY + focusH >= bodyTop - 6 && bodyY <= bodyBottom + 6 {
+                ctx.addContentBlur(x: leftX - 4, y: bodyY - 4, w: contentW + 8, h: focusH + 6, radius: 12, falloff: 14, opacity: alpha * 0.88, clipPx: bodyClipPx)
+                let fDot: SIMD4<Float> = (fSt == "needs_you") ? pal.warnAmber : (fSt == "error" ? pal.badRose : (fSt == "working" ? pal.textPrimary : pal.textMuted))
+                ctx.addSolidRect(x: leftX, y: bodyY + 5, w: 7, h: 7, radius: 3.5, fill: fDot, opacity: alpha, clipPx: bodyClipPx)
+
+                let ctaRightLimitX: Float
+                if !focusedMatchesActiveSession {
+                    if focusedNeedsAttention {
+                        let reviewW: Float = 122
+                        let reviewX = leftX + contentW - reviewW
+                        let reviewRect = UIPrimitives.drawPrimaryButton(
+                            ctx: ctx, label: "Review in thread", x: reviewX, y: bodyY + 1, w: reviewW, h: 26,
+                            enabled: true, clipPx: bodyClipPx
+                        )
+                        appendClippedHit(
+                            reviewRect,
+                            clipTo: bodyViewportRect,
+                            action: .openOrchestrationThread(focused.id),
+                            label: "Review in thread for \(focused.title)"
+                        )
+                        ctaRightLimitX = reviewX
+                    } else {
+                        let openW: Float = 94
+                        let openBtnX = leftX + contentW - openW
+                        let openRect = UIPrimitives.drawQuietButton(
+                            ctx: ctx, label: "Open thread", x: openBtnX, y: bodyY + 2, w: openW, h: 24,
+                            tone: .neutral, clipPx: bodyClipPx
+                        )
+                        appendClippedHit(
+                            openRect,
+                            clipTo: bodyViewportRect,
+                            action: .openOrchestrationThread(focused.id),
+                            label: "Open thread for \(focused.title)"
+                        )
+                        ctaRightLimitX = openBtnX
+                    }
+                } else {
+                    let hereStr = "Active thread"
+                    let hw = Float(atlas.measureWidth(text: hereStr, role: .regular, sizePt: 11))
+                    ctx.drawLine(hereStr, x: leftX + contentW - hw, y: bodyY + 6, role: .regular, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.78, clipPx: bodyClipPx)
+                    ctaRightLimitX = leftX + contentW - hw
                 }
-            } else {
-                let hereStr = "Active thread"
-                let hw = Float(atlas.measureWidth(text: hereStr, role: .regular, sizePt: 11))
-                ctx.drawLine(hereStr, x: leftX + contentW - hw, y: curY + 6, role: .regular, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.78, clipPx: clipPx)
+
+                let headMaxW = CGFloat(max(80, ctaRightLimitX - (leftX + 16) - 8))
+                let stateWord = humanStatusLabel(fSt)
+                let headLine = atlas.truncateSingleLine(
+                    text: "\(focused.title) · \(focused.roleDisplay) · \(stateWord)",
+                    role: .semibold, sizePt: 12.5, maxWidthPt: headMaxW
+                )
+                ctx.drawLine(headLine, x: leftX + 14, y: bodyY + 1, role: .semibold, sizePt: 12.5, color: pal.textPrimary, opacity: alpha, clipPx: bodyClipPx)
+
+                let noteText = frame.notes[focused.id] ?? focused.statusNote ?? "\(focused.backendDisplay) · ready"
+                let noteStr = atlas.truncateSingleLine(text: noteText, role: .regular, sizePt: 11.5, maxWidthPt: CGFloat(max(80, contentW - 18)))
+                ctx.drawLine(noteStr, x: leftX + 14, y: bodyY + 21, role: .regular, sizePt: 11.5, color: pal.textSecondary, opacity: alpha * 0.88, clipPx: bodyClipPx)
             }
+            bodyY += focusH + 6
 
-            let headMaxW = CGFloat(max(80, openBtnX - (leftX + 16) - 8))
-            let stateWord = humanStatusLabel(fSt)
-            let headLine = atlas.truncateSingleLine(
-                text: "\(focused.title) · \(focused.roleDisplay) · \(stateWord)",
-                role: .semibold, sizePt: 12.5, maxWidthPt: headMaxW
-            )
-            ctx.drawLine(headLine, x: leftX + 14, y: curY + 1, role: .semibold, sizePt: 12.5, color: pal.textPrimary, opacity: alpha, clipPx: clipPx)
-
-            let noteText = frame.notes[focused.id] ?? focused.statusNote ?? "\(focused.backendDisplay) · ready"
-            let noteStr = atlas.truncateSingleLine(text: noteText, role: .regular, sizePt: 11.5, maxWidthPt: CGFloat(max(80, contentW - 18)))
-            ctx.drawLine(noteStr, x: leftX + 14, y: curY + 21, role: .regular, sizePt: 11.5, color: pal.textSecondary, opacity: alpha * 0.88, clipPx: clipPx)
-            curY += focusH + 6
+            // 4B. Inline Approval Resolution strictly when focused node matches active session AND has an exact live PendingRequestModel
+            if focusedMatchesActiveSession, let liveReq = state.pendingRequests.first {
+                let inlineH = ApprovalCardView.renderInline(
+                    ctx: ctx,
+                    req: liveReq,
+                    state: state,
+                    x: leftX,
+                    y: bodyY,
+                    width: contentW,
+                    alpha: alpha,
+                    clipPx: bodyClipPx,
+                    hitClipRect: bodyViewportRect,
+                    interactive: alpha > 0.5
+                )
+                bodyY += inlineH + 10
+            }
         }
 
-        // 5. Scrollable Unified Coordination Stream
-        let streamTop = curY
-        let streamBottom = ay + ah - 10
-        let streamH = max(48, streamBottom - streamTop)
-        let streamClipPx = SIMD4<Float>(leftX * scale, streamTop * scale, contentW * scale, streamH * scale)
+        // 4C. Plain-Text Handoff Event Inspector Card (strictly plain text, never HTML)
+        if let selEvId = state.selectedOrchestrationEventId,
+           let inspectedEv = snap.events.first(where: { $0.id == selEvId }) {
+            let readout = plainTextInspectorReadout(for: inspectedEv, nodes: snap.nodes)
+            let padX: Float = 14
+            let innerW = max(80, contentW - padX * 2)
+            let labelLines = readout.label.isEmpty
+                ? []
+                : atlas.wrapLines(text: readout.label, role: .semibold, sizePt: 12.0, maxWidthPt: CGFloat(innerW), maxLines: 3)
+            let summaryLines = readout.summary.isEmpty
+                ? []
+                : atlas.wrapLines(text: readout.summary, role: .regular, sizePt: 11.5, maxWidthPt: CGFloat(innerW), maxLines: 8)
+            let cardH: Float = 36 + Float(labelLines.count) * 17 + (summaryLines.isEmpty ? 0 : (4 + Float(summaryLines.count) * 16.5)) + 12
 
+            if bodyY + cardH >= bodyTop - 6 && bodyY <= bodyBottom + 6 {
+                ctx.addContentBlur(x: leftX - 4, y: bodyY - 2, w: contentW + 8, h: cardH + 4, radius: 12, falloff: 12, opacity: alpha * 0.86, clipPx: bodyClipPx)
+                UIPrimitives.drawSettingsGroup(
+                    ctx: ctx,
+                    x: leftX, y: bodyY, w: contentW, h: cardH,
+                    radius: 12, opacity: alpha, clipPx: bodyClipPx
+                )
+
+                let closeSz: Float = 20
+                let closeBtnX = leftX + contentW - padX - closeSz
+                let closeBtnY = bodyY + 10
+                let dismissFill = mixColor(SIMD4<Float>(1, 1, 1, 0.08), SIMD4<Float>(0.07, 0.07, 0.08, 0.07), pal.light)
+                ctx.addSolidRect(x: closeBtnX, y: closeBtnY, w: closeSz, h: closeSz, radius: closeSz * 0.5, fill: dismissFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: bodyClipPx)
+                ctx.drawLine("×", x: closeBtnX + 6.2, y: closeBtnY + 1.5, role: .medium, sizePt: 13, color: pal.textSecondary, opacity: alpha, clipPx: bodyClipPx)
+                appendClippedHit(
+                    CGRect(x: CGFloat(closeBtnX - 2), y: CGFloat(closeBtnY - 2), width: CGFloat(closeSz + 4), height: CGFloat(closeSz + 4)),
+                    clipTo: bodyViewportRect,
+                    action: .selectOrchestrationEvent(nil),
+                    label: "Close event inspector"
+                )
+
+                let tsW = Float(atlas.measureWidth(text: readout.timestamp, role: .mono, sizePt: 10.2))
+                let tsX = closeBtnX - tsW - 8
+                ctx.drawLine(readout.timestamp, x: tsX, y: bodyY + 13.5, role: .mono, sizePt: 10.2, color: pal.textMuted, opacity: alpha * 0.82, clipPx: bodyClipPx)
+
+                let metaStr = atlas.truncateSingleLine(
+                    text: "\(readout.kindLabel) · \(readout.lineage)",
+                    role: .medium, sizePt: 11.2, maxWidthPt: CGFloat(max(60, tsX - (leftX + padX) - 8))
+                )
+                let metaCol: SIMD4<Float> = (inspectedEv.kind == "needs_you" || inspectedEv.stateHint == "needs_you") ? pal.warnAmber : pal.textMuted
+                ctx.drawLine(metaStr, x: leftX + padX, y: bodyY + 12.5, role: .medium, sizePt: 11.2, color: metaCol, opacity: alpha * 0.94, clipPx: bodyClipPx)
+
+                var iy = bodyY + 34
+                for ln in labelLines {
+                    ctx.drawLine(ln, x: leftX + padX, y: iy, role: .semibold, sizePt: 12.0, color: pal.textPrimary, opacity: alpha, clipPx: bodyClipPx)
+                    iy += 17
+                }
+                if !summaryLines.isEmpty {
+                    iy += 4
+                    for ln in summaryLines {
+                        ctx.drawLine(ln, x: leftX + padX, y: iy, role: .regular, sizePt: 11.5, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: bodyClipPx)
+                        iy += 16.5
+                    }
+                }
+            }
+            bodyY += cardH + 10
+        }
+
+        // 5. Unified Coordination Stream (inside the same scrollable lower body viewport)
         let rowH: Float = 44
         let rowGap: Float = 4
-        let totalStreamH = Float(snap.events.count) * (rowH + rowGap)
-        let maxScroll = max(0.0, Double(totalStreamH - streamH + 8))
-        let scrollY = Float(max(0.0, min(maxScroll, state.orchestrationScrollY)))
 
         if snap.events.isEmpty {
             ctx.drawLine(
                 "No handoff events recorded yet — new delegations and reviews appear here live.",
-                x: leftX, y: streamTop + 8,
-                role: .regular, sizePt: 11.5, color: pal.textMuted, opacity: alpha * 0.82, clipPx: streamClipPx
+                x: leftX, y: bodyY + 6,
+                role: .regular, sizePt: 11.5, color: pal.textMuted, opacity: alpha * 0.82, clipPx: bodyClipPx
             )
-            return 0
-        }
+            bodyY += 28
+        } else {
+            let activeStepIdx = state.orchestrationReplayStep ?? (snap.events.count - 1)
+            let selectedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.105), SIMD4<Float>(0.07, 0.08, 0.11, 0.095), pal.light)
+            let activeRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.068), SIMD4<Float>(0.07, 0.08, 0.11, 0.065), pal.light)
+            let normalRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.026), SIMD4<Float>(0.07, 0.08, 0.11, 0.025), pal.light)
 
-        let activeStepIdx = state.orchestrationReplayStep ?? (snap.events.count - 1)
-        let activeRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.068), SIMD4<Float>(0.07, 0.08, 0.11, 0.065), pal.light)
-        let normalRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.026), SIMD4<Float>(0.07, 0.08, 0.11, 0.025), pal.light)
+            for (i, ev) in snap.events.enumerated() {
+                let ry = bodyY
+                if ry + rowH >= bodyTop - 4 && ry <= bodyBottom + 4 {
+                    let isInspected = (state.selectedOrchestrationEventId == ev.id)
+                    let isActive = (i == activeStepIdx)
+                    ctx.addContentBlur(x: leftX, y: ry, w: contentW, h: rowH, radius: 10, falloff: 10, opacity: alpha * 0.82, clipPx: bodyClipPx)
+                    ctx.addSolidRect(
+                        x: leftX, y: ry, w: contentW, h: rowH, radius: 10,
+                        fill: isInspected ? selectedRowFill : (isActive ? activeRowFill : normalRowFill),
+                        border: .zero, borderWidth: 0,
+                        opacity: alpha, clipPx: bodyClipPx
+                    )
 
-        for (i, ev) in snap.events.enumerated() {
-            let ry = streamTop + Float(i) * (rowH + rowGap) - scrollY
-            if ry + rowH < streamTop - 4 || ry > streamBottom + 4 { continue }
+                    let numStr = String(format: "%02d", i + 1)
+                    let dotCol: SIMD4<Float> = (ev.kind == "needs_you")
+                        ? pal.warnAmber
+                        : (ev.kind == "audit_verdict" && ev.stateHint == "done" ? pal.goodGreen : ((isActive || isInspected) ? pal.textPrimary : pal.textMuted))
+                    ctx.drawLine(numStr, x: leftX + 10, y: ry + 7, role: .mono, sizePt: 10.5, color: dotCol, opacity: alpha * 0.90, clipPx: bodyClipPx)
 
-            let isActive = (i == activeStepIdx)
-            ctx.addContentBlur(x: leftX, y: ry, w: contentW, h: rowH, radius: 10, falloff: 10, opacity: alpha * 0.82, clipPx: streamClipPx)
-            ctx.addSolidRect(
-                x: leftX, y: ry, w: contentW, h: rowH, radius: 10,
-                fill: isActive ? activeRowFill : normalRowFill,
-                opacity: alpha, clipPx: streamClipPx
-            )
+                    let timeStr = formatClock(ev.at)
+                    let timeW = Float(atlas.measureWidth(text: timeStr, role: .mono, sizePt: 10))
+                    ctx.drawLine(timeStr, x: leftX + contentW - timeW - 10, y: ry + 7.5, role: .mono, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.78, clipPx: bodyClipPx)
 
-            let numStr = String(format: "%02d", i + 1)
-            let dotCol: SIMD4<Float> = (ev.kind == "needs_you")
-                ? pal.warnAmber
-                : (ev.kind == "audit_verdict" && ev.stateHint == "done" ? pal.goodGreen : (isActive ? pal.textPrimary : pal.textMuted))
-            ctx.drawLine(numStr, x: leftX + 10, y: ry + 7, role: .mono, sizePt: 10.5, color: dotCol, opacity: alpha * 0.90, clipPx: streamClipPx)
+                    let labelMaxW = CGFloat(max(80, contentW - timeW - 52))
+                    let labelStr = atlas.truncateSingleLine(text: ev.label, role: .medium, sizePt: 12, maxWidthPt: labelMaxW)
+                    ctx.drawLine(labelStr, x: leftX + 34, y: ry + 6.5, role: .medium, sizePt: 12, color: pal.textPrimary, opacity: alpha * ((isActive || isInspected) ? 1.0 : 0.90), clipPx: bodyClipPx)
 
-            let timeStr = formatClock(ev.at)
-            let timeW = Float(atlas.measureWidth(text: timeStr, role: .mono, sizePt: 10))
-            ctx.drawLine(timeStr, x: leftX + contentW - timeW - 10, y: ry + 7.5, role: .mono, sizePt: 10, color: pal.textMuted, opacity: alpha * 0.78, clipPx: streamClipPx)
+                    let sumStr = atlas.truncateSingleLine(text: ev.summary, role: .regular, sizePt: 11, maxWidthPt: CGFloat(max(80, contentW - 44)))
+                    ctx.drawLine(sumStr, x: leftX + 34, y: ry + 23.5, role: .regular, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.88, clipPx: bodyClipPx)
 
-            let labelMaxW = CGFloat(max(80, contentW - timeW - 52))
-            let labelStr = atlas.truncateSingleLine(text: ev.label, role: .medium, sizePt: 12, maxWidthPt: labelMaxW)
-            ctx.drawLine(labelStr, x: leftX + 34, y: ry + 6.5, role: .medium, sizePt: 12, color: pal.textPrimary, opacity: alpha * (isActive ? 1.0 : 0.90), clipPx: streamClipPx)
-
-            let sumStr = atlas.truncateSingleLine(text: ev.summary, role: .regular, sizePt: 11, maxWidthPt: CGFloat(max(80, contentW - 44)))
-            ctx.drawLine(sumStr, x: leftX + 34, y: ry + 23.5, role: .regular, sizePt: 11, color: pal.textMuted, opacity: alpha * 0.88, clipPx: streamClipPx)
-
-            if alpha > 0.5 && ry >= streamTop - 2 && ry + rowH <= streamBottom + 2 {
-                ctx.hitRegions.append(HitRegion(
-                    rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(ry), width: CGFloat(contentW), height: CGFloat(rowH)),
-                    action: .setOrchestrationReplayStep(i),
-                    accessibilityLabel: "Jump to step \(i + 1): \(ev.label)"
-                ))
+                    appendClippedHit(
+                        CGRect(x: CGFloat(leftX), y: CGFloat(ry), width: CGFloat(contentW), height: CGFloat(rowH)),
+                        clipTo: bodyViewportRect,
+                        action: .selectOrchestrationEvent(ev.id),
+                        label: "Inspect step \(i + 1): \(ev.label)"
+                    )
+                }
+                bodyY += rowH + rowGap
             }
         }
 
+        let totalBodyH = (bodyY + scrollY) - bodyTop
+        let maxScroll = max(0.0, Double(totalBodyH - bodyH + 8))
+
         if maxScroll > 2 {
-            let frac = Float(scrollY) / Float(maxScroll)
+            let frac = Float(min(maxScroll, Double(scrollY))) / Float(maxScroll)
             UIPrimitives.drawOverlayScrollbar(
                 ctx: ctx,
-                viewportX: leftX, viewportY: streamTop, viewportW: contentW, viewportH: streamH,
+                viewportX: leftX, viewportY: bodyTop, viewportW: min(aw - 4, contentW + 14), viewportH: bodyH,
                 maxScroll: Float(maxScroll), scrollFraction: frac,
-                activityAlpha: alpha * 0.55, clipPx: streamClipPx
+                activityAlpha: alpha * 0.55, clipPx: clipPx
             )
         }
 

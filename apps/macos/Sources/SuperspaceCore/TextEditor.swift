@@ -182,6 +182,16 @@ public struct TextEditorState {
         setText("", selectEnd: true, recordUndo: false)
     }
 
+    /// Replaces text and discards all undo/redo history (used on session/host switches so prior
+    /// session drafts or pinned repository code can never be recovered across sessions via Undo).
+    public mutating func reset(text newText: String = "") {
+        undoStack.removeAll(keepingCapacity: false)
+        redoStack.removeAll(keepingCapacity: false)
+        lastCoalescedInsertTime = 0
+        lastCoalescedWasWordChar = false
+        setText(newText, selectEnd: true, recordUndo: false)
+    }
+
     public mutating func setSelection(utf16Range: Range<Int>, anchor: Int? = nil) {
         let lo = snappedUTF16(min(utf16Range.lowerBound, utf16Range.upperBound))
         let hi = snappedUTF16(max(utf16Range.lowerBound, utf16Range.upperBound))

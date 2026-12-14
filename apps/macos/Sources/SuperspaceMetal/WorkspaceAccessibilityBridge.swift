@@ -14,6 +14,7 @@ final class WorkspaceAccessibilityBridge {
         case pairHost
         case commandPalette
         case settings
+        case orbQuickMenu
     }
 
     struct ApprovalSnapshot: Equatable {
@@ -42,6 +43,7 @@ final class WorkspaceAccessibilityBridge {
         if host.state.pairHostSheet.isOpen { return .pairHost }
         if host.renderer.commandPalette.isOpen { return .commandPalette }
         if host.state.settingsOpen { return .settings }
+        if host.state.showOrbQuickMenu { return .orbQuickMenu }
         return .none
     }
 
@@ -97,11 +99,22 @@ final class WorkspaceAccessibilityBridge {
         case .commandPalette:
             if case .executePaletteItem = action { return true }
             if case .toggleCommandPalette = action { return true }
+            if case .exitPaletteActionPanel = action { return true }
             return false
         case .settings:
             if case .settingsSurfaceAction = action { return true }
             if case .closeSettings = action { return true }
             return false
+        case .orbQuickMenu:
+            switch action {
+            case .toggleSlot(.flow), .enterVoiceMode, .toggleFollowProof, .cycleOrbVesselFinish, .openCompanionSettings:
+                return true
+            case .dismissOrbQuickMenu:
+                // Exclude full-window backdrop scrim so it never swallows popover rows
+                return !(rectPt.width >= windowBounds.width * 0.85 && rectPt.height >= windowBounds.height * 0.85)
+            default:
+                return false
+            }
         case .none:
             switch action {
             case .modalSheetAction:
@@ -370,6 +383,24 @@ final class WorkspaceAccessibilityBridge {
         switch action {
         case .artifactArea, .focusSlot, .startResizeDivider, .focusComposer, .focusTerminal:
             return nil
+        case .copyTerminalBlockOutput(let blockId):
+            return ButtonDescriptor(key: "term-copy:\(blockId)", title: explicit ?? "Copy command output", approvalSnapshot: nil)
+        case .askAgentTerminalBlock(let blockId):
+            return ButtonDescriptor(key: "term-ask:\(blockId)", title: explicit ?? "Ask agent about command", approvalSnapshot: nil)
+        case .toggleDiffFilesExpanded:
+            return ButtonDescriptor(key: "diff-files-expand:\(sid)", title: explicit ?? "Toggle all changed files", approvalSnapshot: nil)
+        case .toggleDiffFileReviewed(let path):
+            return ButtonDescriptor(key: "diff-review:\(sid):\(path)", title: explicit ?? "Toggle reviewed for \(path)", approvalSnapshot: nil)
+        case .stepDiffHunk(let dir):
+            return ButtonDescriptor(key: "diff-hunk-step:\(dir >= 0 ? "next" : "prev")", title: explicit ?? (dir >= 0 ? "Next diff hunk" : "Previous diff hunk"), approvalSnapshot: nil)
+        case .jumpToNextUnreviewedDiffFile:
+            return ButtonDescriptor(key: "diff-next-unreviewed:\(sid)", title: explicit ?? "Next unreviewed file", approvalSnapshot: nil)
+        case .askAgentDiffHunk(let path, let hunkIndex):
+            return ButtonDescriptor(key: "diff-ask:\(sid):\(path):\(hunkIndex)", title: explicit ?? "Ask agent about diff hunk", approvalSnapshot: nil)
+        case .stageClipboardContext:
+            return ButtonDescriptor(key: "ambient-clipboard", title: explicit ?? "Stage clipboard context", approvalSnapshot: nil)
+        case .snapFrontmostExternalApp:
+            return ButtonDescriptor(key: "ambient-snap-app", title: explicit ?? "Snap frontmost app window", approvalSnapshot: nil)
         case .selectSession(let targetSid):
             let title = explicit ?? (state.sessions.first(where: { $0.id == targetSid })?.title ?? "Session")
             return ButtonDescriptor(key: "session:\(targetSid)", title: "Session: \(title)", approvalSnapshot: nil)
@@ -489,6 +520,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "voice-mode-peek", title: explicit ?? (state.voiceModePeekVisible ? "Hide Stage" : "Show Stage"), approvalSnapshot: nil)
         case .voiceModeCyclePersona:
             return ButtonDescriptor(key: "voice-mode-persona", title: explicit ?? "Voice: \(state.voiceReplyPersona.displayName)", approvalSnapshot: nil)
+        case .triggerVoicePulse:
+            return ButtonDescriptor(key: "voice-pulse", title: explicit ?? "Voice Pulse", approvalSnapshot: nil)
         case .toggleSettings:
             return ButtonDescriptor(key: "toggle-settings", title: explicit ?? "Settings", approvalSnapshot: nil)
         case .closeSettings:
@@ -513,6 +546,12 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "toggle-autotuck", title: explicit ?? "Toggle Auto-Tuck", approvalSnapshot: nil)
         case .toggleCommandPalette:
             return ButtonDescriptor(key: "toggle-palette", title: explicit ?? "Command Palette", approvalSnapshot: nil)
+        case .exitPaletteActionPanel:
+            return ButtonDescriptor(key: "palette-back", title: explicit ?? "Back to Palette Results", approvalSnapshot: nil)
+        case .toggleSidebarSubtree(let rootId):
+            return ButtonDescriptor(key: "sidebar-subtree:\(rootId)", title: explicit ?? "Toggle Worker Subtree", approvalSnapshot: nil)
+        case .toggleSidebarArtifactsExpanded:
+            return ButtonDescriptor(key: "sidebar-artifacts-expand", title: explicit ?? (state.sidebarArtifactsExpanded ? "Show Fewer Artifacts" : "Show More Artifacts"), approvalSnapshot: nil)
         case .selectAppWindow(let wid):
             return ButtonDescriptor(key: "appwin:\(wid)", title: explicit ?? "Select App Window", approvalSnapshot: nil)
         case .refreshAppWindows:
@@ -523,10 +562,18 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "focus-captured-app", title: explicit ?? "Focus Captured App", approvalSnapshot: nil)
         case .clearSelectedAppWindow:
             return ButtonDescriptor(key: "clear-appwin", title: explicit ?? "Clear Captured Window", approvalSnapshot: nil)
+        case .snapCapturedAppWindowToChat:
+            return ButtonDescriptor(key: "snap-appwin", title: explicit ?? "Snap Window to Chat", approvalSnapshot: nil)
+        case .focusAppWindowFilter:
+            return ButtonDescriptor(key: "filter-appwin", title: explicit ?? "Filter Open Windows", approvalSnapshot: nil)
+        case .clearAppWindowFilter:
+            return ButtonDescriptor(key: "clear-filter-appwin", title: explicit ?? "Clear Window Filter", approvalSnapshot: nil)
         case .undoArtifactRevision(let aid, let rev, _):
             return ButtonDescriptor(key: "undo-artifact:\(aid):\(rev)", title: explicit ?? "Undo Artifact Change", approvalSnapshot: nil)
         case .selectOrchestrationNode(let nid):
             return ButtonDescriptor(key: "constellation-node:\(nid)", title: explicit ?? "Select Agent Node", approvalSnapshot: nil)
+        case .selectOrchestrationEvent(let eid):
+            return ButtonDescriptor(key: "constellation-event:\(eid ?? "close")", title: explicit ?? (eid == nil ? "Close Event Inspector" : "Inspect Handoff Event"), approvalSnapshot: nil)
         case .openOrchestrationThread(let sid):
             return ButtonDescriptor(key: "constellation-open:\(sid)", title: explicit ?? "Open Agent Thread", approvalSnapshot: nil)
         case .setOrchestrationReplayStep(let step):
@@ -569,8 +616,120 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "swiftui-sim-shot:\(udid)", title: explicit ?? "Attach Simulator Screenshot", approvalSnapshot: nil)
         case .swiftuiSimulatorButton(let name):
             return ButtonDescriptor(key: "swiftui-sim-btn:\(name)", title: explicit ?? "Simulator \(name.capitalized) Button", approvalSnapshot: nil)
+        case .swiftuiSimulatorToggleAppearance:
+            return ButtonDescriptor(key: "swiftui-sim-appearance", title: explicit ?? "Toggle Simulator Appearance", approvalSnapshot: nil)
+        case .swiftuiGrantSimAccess(let sid, let udid):
+            return ButtonDescriptor(key: "swiftui-sim-grant:\(sid):\(udid)", title: explicit ?? "Allow Agent Simulator Access", approvalSnapshot: nil)
+        case .swiftuiRevokeSimGrant(let gid):
+            return ButtonDescriptor(key: "swiftui-sim-revoke:\(gid)", title: explicit ?? "Revoke Agent Simulator Access", approvalSnapshot: nil)
+        case .swiftuiRefreshMacAppTargets:
+            return ButtonDescriptor(key: "swiftui-macapp-scan", title: explicit ?? "Scan SwiftPM Mac Apps", approvalSnapshot: nil)
+        case .swiftuiSelectMacAppTarget(let tid):
+            return ButtonDescriptor(key: "swiftui-macapp-target:\(tid)", title: explicit ?? "Select SwiftPM Mac App Target", approvalSnapshot: nil)
+        case .buildAndRunMacApp(let pkg, let name):
+            return ButtonDescriptor(key: "swiftui-macapp-run:\(pkg):\(name)", title: explicit ?? "Build & Run \(name)", approvalSnapshot: nil)
+        case .stopMacApp:
+            return ButtonDescriptor(key: "swiftui-macapp-stop", title: explicit ?? "Stop Mac App", approvalSnapshot: nil)
         case .swiftuiSendDiagnosticsToAgent:
             return ButtonDescriptor(key: "swiftui-send-error", title: explicit ?? "Send Build Error to Agent", approvalSnapshot: nil)
+        case .setFlowDisplayMode(let mode):
+            return ButtonDescriptor(key: "flow-mode:\(mode.rawValue)", title: explicit ?? "Flow \(mode.label)", approvalSnapshot: nil)
+        case .selectFlowItem(let itemId):
+            return ButtonDescriptor(key: "flow-item:\(itemId)", title: explicit ?? "Select Flow Item", approvalSnapshot: nil)
+        case .snoozeFlowItem(let itemId, _, _):
+            return ButtonDescriptor(key: "flow-snooze:\(itemId)", title: explicit ?? "Snooze 15m", approvalSnapshot: nil)
+        case .unsnoozeFlowItem(let itemId):
+            return ButtonDescriptor(key: "flow-unsnooze:\(itemId)", title: explicit ?? "Unsnooze", approvalSnapshot: nil)
+        case .peekFlowProof(let proof):
+            return ButtonDescriptor(key: "flow-peek:\(proof.kind.rawValue):\(proof.sessionId):\(proof.artifactId ?? "")", title: explicit ?? "Peek \(proof.label)", approvalSnapshot: nil)
+        case .selectDecisionOption(let aid, let oid):
+            return ButtonDescriptor(key: "decision-opt:\(aid):\(oid)", title: explicit ?? "Select Decision Option", approvalSnapshot: nil)
+        case .submitDecisionChoice(let aid, let oid, let rev):
+            return ButtonDescriptor(key: "decision-submit:\(aid):\(oid):\(rev)", title: explicit ?? "Confirm choice", approvalSnapshot: nil)
+        case .peekComparisonArtifact(let aid):
+            return ButtonDescriptor(key: "decision-peek:\(aid)", title: explicit ?? "Peek comparison", approvalSnapshot: nil)
+        case .acceptPendingPeekOffer:
+            return ButtonDescriptor(key: "peek-offer-accept", title: explicit ?? "Peek New Artifact", approvalSnapshot: nil)
+        case .dismissPendingPeekOffer:
+            return ButtonDescriptor(key: "peek-offer-dismiss", title: explicit ?? "Dismiss Peek Offer", approvalSnapshot: nil)
+        case .closeFlowSlot:
+            return ButtonDescriptor(key: "flow-close", title: explicit ?? "Close Flow", approvalSnapshot: nil)
+        case .toggleFlowShowSnoozed:
+            return ButtonDescriptor(key: "flow-toggle-snoozed", title: explicit ?? "Toggle Snoozed Items", approvalSnapshot: nil)
+        case .toggleFlowCatchUp:
+            return ButtonDescriptor(key: "flow-toggle-catchup", title: explicit ?? "Catch-Up Brief", approvalSnapshot: nil)
+        case .speakFlowCatchUp:
+            return ButtonDescriptor(key: "flow-speak-catchup", title: explicit ?? "Speak brief", approvalSnapshot: nil)
+        case .selectFlowProjectFilter(let proj):
+            return ButtonDescriptor(key: "flow-project-filter:\(proj ?? "all")", title: explicit ?? (proj ?? "All"), approvalSnapshot: nil)
+        case .launchFlowBlindAudit(let sid, _):
+            return ButtonDescriptor(key: "flow-blind-audit:\(sid)", title: explicit ?? "Blind audit", approvalSnapshot: nil)
+        case .voiceModeOpenFlowItem(let sid, let itemId):
+            return ButtonDescriptor(key: "voice-flow-open:\(sid):\(itemId)", title: explicit ?? "Open", approvalSnapshot: nil)
+        case .voiceModeNextFlowItem:
+            return ButtonDescriptor(key: "voice-flow-next", title: explicit ?? "Next", approvalSnapshot: nil)
+        case .toggleFollowProof:
+            return ButtonDescriptor(key: "follow-proof-toggle", title: explicit ?? (state.followProofEnabled ? "Follow Living Proof On" : "Follow Living Proof"), approvalSnapshot: nil)
+        case .toggleOrbQuickMenu:
+            return ButtonDescriptor(key: "orb-quick-menu-toggle", title: explicit ?? "Companion Quick Actions", approvalSnapshot: nil)
+        case .dismissOrbQuickMenu:
+            return ButtonDescriptor(key: "orb-quick-menu-dismiss", title: explicit ?? "Dismiss Companion Quick Actions", approvalSnapshot: nil)
+        case .cycleOrbVesselFinish:
+            return ButtonDescriptor(key: "orb-vessel-cycle", title: explicit ?? "Vessel · \(state.companionVesselFinish.label)", approvalSnapshot: nil)
+        case .openCompanionSettings:
+            return ButtonDescriptor(key: "orb-companion-settings", title: explicit ?? "Companion Settings", approvalSnapshot: nil)
+        case .openWorkspaceFile(let path):
+            return ButtonDescriptor(key: "open-file-\(path)", title: explicit ?? "Open \(path)", approvalSnapshot: nil)
+        case .openWorkspaceFileAtLine(let path, let line):
+            return ButtonDescriptor(key: "open-file-\(path)-\(line)", title: explicit ?? "Open \(path) line \(line)", approvalSnapshot: nil)
+        case .askAgentFileViewer(let s, let e):
+            return ButtonDescriptor(key: "file-ask-agent-\(s)-\(e)", title: explicit ?? "Ask agent", approvalSnapshot: nil)
+        case .closeFileViewer:
+            return ButtonDescriptor(key: "file-viewer-close", title: explicit ?? "Close file viewer", approvalSnapshot: nil)
+        case .submitDocumentReview(let artId, let act, let rev):
+            return ButtonDescriptor(key: "doc-review-\(artId)-\(act)-\(rev)", title: explicit ?? (act == "approve" ? "Proceed" : "Send feedback"), approvalSnapshot: nil)
+        case .openDocumentReviewFeedback(let artId, let rev):
+            return ButtonDescriptor(key: "doc-review-open-\(artId)-\(rev)", title: explicit ?? "Request changes", approvalSnapshot: nil)
+        case .cancelDocumentReviewFeedback:
+            return ButtonDescriptor(key: "doc-review-cancel", title: explicit ?? "Cancel", approvalSnapshot: nil)
+        case .focusDocumentReviewNote:
+            return ButtonDescriptor(key: "doc-review-note", title: explicit ?? "Feedback note", approvalSnapshot: nil)
+        case .retryDocumentReviewDelivery(let artId, let rev):
+            return ButtonDescriptor(key: "doc-review-retry-\(artId)-\(rev)", title: explicit ?? "Retry delivery", approvalSnapshot: nil)
+        case .setWebPreviewViewportMode(let mode):
+            return ButtonDescriptor(key: "web-viewport-\(mode.rawValue)", title: explicit ?? "\(mode.label) viewport", approvalSnapshot: nil)
+        case .snapWebPreviewToChat:
+            return ButtonDescriptor(key: "web-snap-to-chat", title: explicit ?? "Snap to Chat", approvalSnapshot: nil)
+        case .snapSwiftUIPreviewToChat:
+            return ButtonDescriptor(key: "swiftui-snap-to-chat", title: explicit ?? "Snap to Chat", approvalSnapshot: nil)
+        case .openReviewForwardPanel:
+            return ButtonDescriptor(key: "review-forward-open", title: explicit ?? "Send findings", approvalSnapshot: nil)
+        case .closeReviewForwardPanel:
+            return ButtonDescriptor(key: "review-forward-close", title: explicit ?? "Cancel", approvalSnapshot: nil)
+        case .refreshReviewForwardInfo:
+            return ButtonDescriptor(key: "review-forward-refresh", title: explicit ?? "Refresh", approvalSnapshot: nil)
+        case .confirmReviewForward(let sid, let tid, let digest, let resume):
+            return ButtonDescriptor(
+                key: "review-forward-confirm:\(sid):\(tid):\(digest):\(resume ? "1" : "0")",
+                title: explicit ?? "Confirm send findings",
+                approvalSnapshot: nil
+            )
+        case .launchCouncil(let sid):
+            return ButtonDescriptor(key: "council-launch:\(sid)", title: explicit ?? "Launch cross-model council", approvalSnapshot: nil)
+        case .toggleReviewLinePin(let sid, let source, let path, let lineSide, let lineNumber, _):
+            let safePath = ReviewPinModel.sanitizeInline(path, maxChars: 120)
+            let sideTag = source == .diff ? (lineSide == "+" ? " added" : (lineSide == "-" ? " removed" : " context")) : ""
+            return ButtonDescriptor(
+                key: "review-pin:\(sid):\(source.rawValue):\(path):\(lineSide):\(lineNumber)",
+                title: explicit ?? "Pin \(safePath)\(sideTag) line \(lineNumber)",
+                approvalSnapshot: nil
+            )
+        case .insertReviewPinsToDraft:
+            return ButtonDescriptor(key: "review-pins-insert", title: explicit ?? "Insert pinned lines into draft", approvalSnapshot: nil)
+        case .clearReviewPins:
+            return ButtonDescriptor(key: "review-pins-clear", title: explicit ?? "Clear pinned review lines", approvalSnapshot: nil)
+        case .swiftuiCycleAppearanceOverride:
+            return ButtonDescriptor(key: "swiftui-appearance-cycle", title: explicit ?? "Cycle preview appearance", approvalSnapshot: nil)
         }
     }
 
@@ -633,6 +792,7 @@ final class WorkspaceAccessibilityBridge {
         case .refreshDiffs: return "Refresh Changes"
         case .activatePreviewPort(let port): return "Preview Port \(port)"
         case .openSettings: return "Open Settings"
+        case .openSettingsCategory(let cat): return "Settings · \(cat.label)"
         case .toggleVoice: return "Toggle Voice"
         case .toggleVoiceMode: return "Voice Mode"
         case .retryOutbox: return "Retry Outbox"
@@ -640,41 +800,74 @@ final class WorkspaceAccessibilityBridge {
         case .toggleOSPlane: return "Toggle OS Space Mode"
         case .toggleAppWindowSlot: return "Toggle Live App Window"
         case .captureAppWindow(let wid): return "Capture App Window \(wid)"
+        case .focusAppWindow(let wid): return "Focus App Window \(wid)"
         case .requestBlindReview(let backend): return "Request Blind Review (\(backend))"
+        case .requestSessionBlindReview(_, let backend): return "Ask \(backend.capitalized) Blind Review"
+        case .openSessionDiffs: return "Peek Changes / Diffs"
+        case .openSessionConstellation: return "Open Constellation"
+        case .archiveSession: return "Archive Session"
+        case .openArtifactFullscreen: return "Open Artifact in Fullscreen"
         case .requestCrossModelHandoff(let backend): return "Handoff to \(backend)"
         case .forkActiveSession: return "Fork Active Session"
         case .undoArtifactChange(_, let rev, _): return "Undo Artifact Change (Rev \(rev))"
+        case .openWorkspaceFile(let path): return "Open File \(path)"
+        case .launchCouncil: return "Launch cross-model council"
         }
     }
 
     private func describeSettingsAction(_ act: SettingsSurfaceAction, state: WorkspaceState) -> String {
         switch act {
+        case .selectSettingsCategory(let cat):
+            return cat == state.selectedSettingsCategory
+                ? "Settings Category: \(cat.label) (Selected)"
+                : "Settings Category: \(cat.label)"
+        case .focusSettingsSearch: return "Search Settings"
+        case .clearSettingsSearch: return "Clear Settings Search"
         case .setLightMode(let light): return light ? "Light Theme" : "Dark Theme"
+        case .selectCompanionPreset(let preset):
+            let active = LivingOrbPreset.matching(
+                vessel: state.companionVesselFinish,
+                idleStyle: state.companionIdleStyle,
+                expressivity: state.companionExpressivity,
+                eyeColor: state.companionEyeColor
+            ) == preset
+            return active
+                ? "Companion Preset: \(preset.label) (Selected)"
+                : "Companion Preset: \(preset.label)"
         case .setCompanionEyeColor(let color):
             return color == state.companionEyeColor
                 ? "Companion Eyes: \(color.label) (Selected)"
                 : "Companion Eyes: \(color.label)"
-        case .setPresentationMode(let mode): return "Window Style: \(mode.rawValue)"
+        case .setCompanionVesselFinish(let finish):
+            return finish == state.companionVesselFinish
+                ? "Companion Vessel Finish: \(finish.label) (Selected)"
+                : "Companion Vessel Finish: \(finish.label)"
+        case .setCompanionExpressivity(let expr):
+            return "Companion Expressivity: \(expr.label)"
+        case .setCompanionIdleStyle(let style):
+            return "Companion Idle Style: \(style.label)"
+        case .setPresentationMode(let mode): return "Presentation Mode: \(mode.label)"
         case .toggleSpaceSummon: return "Toggle OS Space Summon"
-        case .toggleAmbientAutoTuck: return "Toggle Ambient Auto-Tuck"
-        case .toggleFiveFingerSpaceGesture: return "Toggle Five-Finger Space Gesture"
-        case .setBackdropStyle(let style): return "Backdrop Style: \(style.rawValue)"
-        case .setBackdropEnvironment(let env): return "Backdrop Palette: \(env.rawValue)"
+        case .toggleAmbientAutoTuck: return "Auto-tuck Floating Orb"
+        case .toggleFiveFingerSpaceGesture: return "5-finger Exposé"
+        case .setBackdropStyle(let style): return "Backdrop Atmosphere: \(style.label)"
+        case .setBackdropEnvironment(let env): return "Backdrop Palette: \(env.label)"
         case .customizeBackdropWithAgent: return "Customize Backdrop with Agent"
         case .resetBackdropDefaults: return "Reset Backdrop Defaults"
-        case .setPermissionMode(let mode): return "Default Permission Mode: \(permissionModeLabel(mode))"
-        case .setVoiceHoldToTalk(let hold): return hold ? "Voice Mode: Hold to Talk" : "Voice Mode: Toggle"
+        case .setPermissionMode(let mode): return "Active Session Mode: \(permissionModeLabel(mode))"
+        case .setVoiceHoldToTalk(let hold): return hold ? "Enable Hold to Talk" : "Disable Hold to Talk"
         case .setVoiceWakePhrase(let phrase): return phrase.map { "Wake Phrase: \($0)" } ?? "Disable Wake Phrase"
-        case .setVoiceAutoSend(let auto): return auto ? "Enable Voice Auto-Send" : "Disable Voice Auto-Send"
-        case .setVoiceReplyMode(let mode): return "Voice Reply Mode: \(mode.rawValue)"
-        case .setVoiceReplyPersona(let persona): return "Voice Persona: \(persona.rawValue)"
-        case .openPairing: return "Pair Host"
+        case .setVoiceAutoSend(let auto): return auto ? "Enable Auto-send After Speaking" : "Disable Auto-send After Speaking"
+        case .setVoiceReplyMode(let mode): return "Spoken Replies: \(mode.rawValue)"
+        case .setVoiceReplyPersona(let persona): return "Voice Persona: \(persona.displayName)"
+        case .auditionVoicePersona(let persona): return "Audition Voice: \(persona.displayName)"
+        case .openPairing: return "Pair / Switch Host"
         case .toggleSlot(let kind): return "Toggle \(kind.label)"
         case .toggleFullscreen: return "Toggle Fullscreen"
         case .toggleVoice: return "Toggle Voice"
-        case .toggleHud: return "Toggle Telemetry HUD"
-        case .loadStressTest: return "Load Chat Stress Test"
-        case .shutdownOSR: return "Stop Chromium Preview"
+        case .toggleHud: return "Toggle 120Hz HUD"
+        case .loadStressTest: return "Load Stress Test (200t)"
+        case .shutdownOSR: return "Sleep Chromium OSR"
         case .closeSettingsSlot: return "Close Settings"
         }
     }
@@ -715,6 +908,8 @@ final class WorkspaceAccessibilityBridge {
         case (.activatePreviewPort(let a), .activatePreviewPort(let b)): return a == b
         case (.triggerSurfaceAction(let a1, let l1), .triggerSurfaceAction(let a2, let l2)): return a1 == a2 && l1 == l2
         case (.focusTerminal, .focusTerminal): return true
+        case (.copyTerminalBlockOutput(let a), .copyTerminalBlockOutput(let b)): return a == b
+        case (.askAgentTerminalBlock(let a), .askAgentTerminalBlock(let b)): return a == b
         case (.copyText(let a), .copyText(let b)): return a == b
         case (.copyTextWithBadge(let t1, let b1), .copyTextWithBadge(let t2, let b2)): return t1 == t2 && b1 == b2
         case (.scrollToLatest, .scrollToLatest): return true
@@ -737,6 +932,7 @@ final class WorkspaceAccessibilityBridge {
         case (.voiceModeToggleCaptions, .voiceModeToggleCaptions): return true
         case (.voiceModeTogglePeek, .voiceModeTogglePeek): return true
         case (.voiceModeCyclePersona, .voiceModeCyclePersona): return true
+        case (.triggerVoicePulse, .triggerVoicePulse): return true
         case (.toggleSettings, .toggleSettings): return true
         case (.closeSettings, .closeSettings): return true
         case (.shutdownOSR, .shutdownOSR): return true
@@ -749,11 +945,25 @@ final class WorkspaceAccessibilityBridge {
         case (.toggleSpaceSummon, .toggleSpaceSummon): return true
         case (.toggleAmbientAutoTuck, .toggleAmbientAutoTuck): return true
         case (.toggleCommandPalette, .toggleCommandPalette): return true
+        case (.exitPaletteActionPanel, .exitPaletteActionPanel): return true
+        case (.toggleSidebarSubtree(let a), .toggleSidebarSubtree(let b)): return a == b
+        case (.toggleSidebarArtifactsExpanded, .toggleSidebarArtifactsExpanded): return true
+        case (.selectOrchestrationNode(let a), .selectOrchestrationNode(let b)): return a == b
+        case (.selectOrchestrationEvent(let a), .selectOrchestrationEvent(let b)): return a == b
+        case (.openOrchestrationThread(let a), .openOrchestrationThread(let b)): return a == b
+        case (.setOrchestrationReplayStep(let a), .setOrchestrationReplayStep(let b)): return a == b
+        case (.toggleOrchestrationReplayPlay, .toggleOrchestrationReplayPlay): return true
+        case (.orchestrationGoalAction(let g1, let a1, let r1), .orchestrationGoalAction(let g2, let a2, let r2)):
+            return g1 == g2 && a1 == a2 && r1 == r2
+        case (.closeOrchestrationSlot, .closeOrchestrationSlot): return true
         case (.selectAppWindow(let a), .selectAppWindow(let b)): return a == b
         case (.refreshAppWindows, .refreshAppWindows): return true
         case (.requestScreenCapturePermission, .requestScreenCapturePermission): return true
         case (.focusCapturedApp, .focusCapturedApp): return true
         case (.clearSelectedAppWindow, .clearSelectedAppWindow): return true
+        case (.snapCapturedAppWindowToChat, .snapCapturedAppWindowToChat): return true
+        case (.focusAppWindowFilter, .focusAppWindowFilter): return true
+        case (.clearAppWindowFilter, .clearAppWindowFilter): return true
         case (.undoArtifactRevision(let a1, let r1, let e1), .undoArtifactRevision(let a2, let r2, let e2)):
             return a1 == a2 && r1 == r2 && e1 == e2
         case (.swiftuiSetMode(let a), .swiftuiSetMode(let b)): return a == b
@@ -770,7 +980,66 @@ final class WorkspaceAccessibilityBridge {
         case (.swiftuiClearSelectedSimulator, .swiftuiClearSelectedSimulator): return true
         case (.swiftuiCaptureSimulatorScreenshot(let a), .swiftuiCaptureSimulatorScreenshot(let b)): return a == b
         case (.swiftuiSimulatorButton(let a), .swiftuiSimulatorButton(let b)): return a == b
+        case (.swiftuiSimulatorToggleAppearance, .swiftuiSimulatorToggleAppearance): return true
+        case (.swiftuiGrantSimAccess(let s1, let u1), .swiftuiGrantSimAccess(let s2, let u2)): return s1 == s2 && u1 == u2
+        case (.swiftuiRevokeSimGrant(let a), .swiftuiRevokeSimGrant(let b)): return a == b
+        case (.swiftuiRefreshMacAppTargets, .swiftuiRefreshMacAppTargets): return true
+        case (.swiftuiSelectMacAppTarget(let a), .swiftuiSelectMacAppTarget(let b)): return a == b
+        case (.buildAndRunMacApp(let p1, let n1), .buildAndRunMacApp(let p2, let n2)): return p1 == p2 && n1 == n2
+        case (.stopMacApp, .stopMacApp): return true
         case (.swiftuiSendDiagnosticsToAgent, .swiftuiSendDiagnosticsToAgent): return true
+        case (.setFlowDisplayMode(let a), .setFlowDisplayMode(let b)): return a == b
+        case (.selectFlowItem(let a), .selectFlowItem(let b)): return a == b
+        case (.snoozeFlowItem(let a1, let r1, let d1), .snoozeFlowItem(let a2, let r2, let d2)):
+            return a1 == a2 && r1 == r2 && d1 == d2
+        case (.unsnoozeFlowItem(let a), .unsnoozeFlowItem(let b)): return a == b
+        case (.peekFlowProof(let a), .peekFlowProof(let b)): return a == b
+        case (.selectDecisionOption(let a1, let o1), .selectDecisionOption(let a2, let o2)):
+            return a1 == a2 && o1 == o2
+        case (.submitDecisionChoice(let a1, let o1, let r1), .submitDecisionChoice(let a2, let o2, let r2)):
+            return a1 == a2 && o1 == o2 && r1 == r2
+        case (.peekComparisonArtifact(let a), .peekComparisonArtifact(let b)): return a == b
+        case (.acceptPendingPeekOffer, .acceptPendingPeekOffer): return true
+        case (.dismissPendingPeekOffer, .dismissPendingPeekOffer): return true
+        case (.closeFlowSlot, .closeFlowSlot): return true
+        case (.toggleFlowShowSnoozed, .toggleFlowShowSnoozed): return true
+        case (.toggleFlowCatchUp, .toggleFlowCatchUp): return true
+        case (.speakFlowCatchUp, .speakFlowCatchUp): return true
+        case (.selectFlowProjectFilter(let a), .selectFlowProjectFilter(let b)): return a == b
+        case (.launchFlowBlindAudit(let s1, let b1), .launchFlowBlindAudit(let s2, let b2)): return s1 == s2 && b1 == b2
+        case (.voiceModeOpenFlowItem(let s1, let i1), .voiceModeOpenFlowItem(let s2, let i2)): return s1 == s2 && i1 == i2
+        case (.voiceModeNextFlowItem, .voiceModeNextFlowItem): return true
+        case (.toggleFollowProof, .toggleFollowProof): return true
+        case (.toggleOrbQuickMenu, .toggleOrbQuickMenu): return true
+        case (.dismissOrbQuickMenu, .dismissOrbQuickMenu): return true
+        case (.cycleOrbVesselFinish, .cycleOrbVesselFinish): return true
+        case (.openCompanionSettings, .openCompanionSettings): return true
+        case (.openWorkspaceFile(let a), .openWorkspaceFile(let b)): return a == b
+        case (.openWorkspaceFileAtLine(let p1, let l1), .openWorkspaceFileAtLine(let p2, let l2)): return p1 == p2 && l1 == l2
+        case (.askAgentFileViewer(let s1, let e1), .askAgentFileViewer(let s2, let e2)): return s1 == s2 && e1 == e2
+        case (.closeFileViewer, .closeFileViewer): return true
+        case (.submitDocumentReview(let a1, let c1, let r1), .submitDocumentReview(let a2, let c2, let r2)):
+            return a1 == a2 && c1 == c2 && r1 == r2
+        case (.openDocumentReviewFeedback(let a1, let r1), .openDocumentReviewFeedback(let a2, let r2)):
+            return a1 == a2 && r1 == r2
+        case (.cancelDocumentReviewFeedback, .cancelDocumentReviewFeedback): return true
+        case (.focusDocumentReviewNote, .focusDocumentReviewNote): return true
+        case (.retryDocumentReviewDelivery(let a1, let r1), .retryDocumentReviewDelivery(let a2, let r2)):
+            return a1 == a2 && r1 == r2
+        case (.setWebPreviewViewportMode(let a), .setWebPreviewViewportMode(let b)): return a == b
+        case (.snapWebPreviewToChat, .snapWebPreviewToChat): return true
+        case (.snapSwiftUIPreviewToChat, .snapSwiftUIPreviewToChat): return true
+        case (.openReviewForwardPanel, .openReviewForwardPanel): return true
+        case (.closeReviewForwardPanel, .closeReviewForwardPanel): return true
+        case (.refreshReviewForwardInfo, .refreshReviewForwardInfo): return true
+        case (.confirmReviewForward(let s1, let t1, let d1, let r1), .confirmReviewForward(let s2, let t2, let d2, let r2)):
+            return s1 == s2 && t1 == t2 && d1 == d2 && r1 == r2
+        case (.launchCouncil(let s1), .launchCouncil(let s2)): return s1 == s2
+        case (.toggleReviewLinePin(let sid1, let src1, let p1, let side1, let ln1, _), .toggleReviewLinePin(let sid2, let src2, let p2, let side2, let ln2, _)):
+            return sid1 == sid2 && src1 == src2 && p1 == p2 && side1 == side2 && ln1 == ln2
+        case (.insertReviewPinsToDraft, .insertReviewPinsToDraft): return true
+        case (.clearReviewPins, .clearReviewPins): return true
+        case (.swiftuiCycleAppearanceOverride, .swiftuiCycleAppearanceOverride): return true
         default:
             return false
         }

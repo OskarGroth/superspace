@@ -44,6 +44,29 @@ public enum VoiceReplyPersona: String, Codable, Equatable, Sendable {
     }
 }
 
+/// Normalized `[0...1]` screen-space anchor for the draggable Ambient Floating Orb / Capsule.
+public struct AmbientAnchorPoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x.isFinite ? max(0.0, min(1.0, x)) : 0.5
+        self.y = y.isFinite ? max(0.0, min(1.0, y)) : 0.92
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case x
+        case y
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawX = try container.decode(Double.self, forKey: .x)
+        let rawY = try container.decode(Double.self, forKey: .y)
+        self.init(x: rawX, y: rawY)
+    }
+}
+
 public struct AppPreferences: Codable, Equatable, Sendable {
     public var presentationMode: WindowPresentationMode
     public var ambientAutoTuck: Bool
@@ -59,7 +82,11 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var backdropEnvironment: BackdropEnvironment?
     public var ambientAnchorNormX: Double?
     public var ambientAnchorNormY: Double?
+    public var ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint]?
     public var companionEyeColor: LivingOrbEyeColor
+    public var companionVesselFinish: LivingOrbVesselFinish
+    public var companionExpressivity: LivingOrbExpressivity
+    public var companionIdleStyle: LivingOrbIdleStyle
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -70,13 +97,17 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         voiceHoldToTalkEnabled: Bool = true,
         fiveFingerSpaceGesture: Bool = true,
         voiceReplyMode: VoiceReplyMode = .voiceTurns,
-        voiceReplyPersona: VoiceReplyPersona = .jarvis,
+        voiceReplyPersona: VoiceReplyPersona = .ari,
         lightMode: Bool = false,
-        backdropStyle: BackdropStyle = .contours,
+        backdropStyle: BackdropStyle = .void,
         backdropEnvironment: BackdropEnvironment? = nil,
         ambientAnchorNormX: Double? = nil,
         ambientAnchorNormY: Double? = nil,
-        companionEyeColor: LivingOrbEyeColor = .glacier
+        ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint]? = nil,
+        companionEyeColor: LivingOrbEyeColor = .glacier,
+        companionVesselFinish: LivingOrbVesselFinish = .obsidian,
+        companionExpressivity: LivingOrbExpressivity = .balanced,
+        companionIdleStyle: LivingOrbIdleStyle = .eyes
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -92,7 +123,21 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.backdropEnvironment = backdropEnvironment
         self.ambientAnchorNormX = ambientAnchorNormX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.ambientAnchorNormY = ambientAnchorNormY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
+        if let rawPositions = ambientOrbPositionsByDisplay {
+            var sanitized: [String: AmbientAnchorPoint] = [:]
+            for (k, pt) in rawPositions {
+                let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedKey.isEmpty else { continue }
+                sanitized[trimmedKey] = AmbientAnchorPoint(x: pt.x, y: pt.y)
+            }
+            self.ambientOrbPositionsByDisplay = sanitized.isEmpty ? nil : sanitized
+        } else {
+            self.ambientOrbPositionsByDisplay = nil
+        }
         self.companionEyeColor = companionEyeColor
+        self.companionVesselFinish = companionVesselFinish
+        self.companionExpressivity = companionExpressivity
+        self.companionIdleStyle = companionIdleStyle
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -110,7 +155,11 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case backdropEnvironment
         case ambientAnchorNormX
         case ambientAnchorNormY
+        case ambientOrbPositionsByDisplay
         case companionEyeColor
+        case companionVesselFinish
+        case companionExpressivity
+        case companionIdleStyle
     }
 
     public init(from decoder: Decoder) throws {
@@ -125,15 +174,29 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.voiceHoldToTalkEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceHoldToTalkEnabled) ?? true
         self.fiveFingerSpaceGesture = try container.decodeIfPresent(Bool.self, forKey: .fiveFingerSpaceGesture) ?? true
         self.voiceReplyMode = try container.decodeIfPresent(VoiceReplyMode.self, forKey: .voiceReplyMode) ?? .voiceTurns
-        self.voiceReplyPersona = try container.decodeIfPresent(VoiceReplyPersona.self, forKey: .voiceReplyPersona) ?? .jarvis
+        self.voiceReplyPersona = try container.decodeIfPresent(VoiceReplyPersona.self, forKey: .voiceReplyPersona) ?? .ari
         self.lightMode = try container.decodeIfPresent(Bool.self, forKey: .lightMode) ?? false
-        self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .contours
+        self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .void
         self.backdropEnvironment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .backdropEnvironment)
         let rawAX = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormX)
         let rawAY = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormY)
         self.ambientAnchorNormX = rawAX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
         self.ambientAnchorNormY = rawAY.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
+        if let rawPositions = try container.decodeIfPresent([String: AmbientAnchorPoint].self, forKey: .ambientOrbPositionsByDisplay) {
+            var sanitized: [String: AmbientAnchorPoint] = [:]
+            for (k, pt) in rawPositions {
+                let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedKey.isEmpty else { continue }
+                sanitized[trimmedKey] = AmbientAnchorPoint(x: pt.x, y: pt.y)
+            }
+            self.ambientOrbPositionsByDisplay = sanitized.isEmpty ? nil : sanitized
+        } else {
+            self.ambientOrbPositionsByDisplay = nil
+        }
         self.companionEyeColor = try container.decodeIfPresent(LivingOrbEyeColor.self, forKey: .companionEyeColor) ?? .glacier
+        self.companionVesselFinish = try container.decodeIfPresent(LivingOrbVesselFinish.self, forKey: .companionVesselFinish) ?? .obsidian
+        self.companionExpressivity = try container.decodeIfPresent(LivingOrbExpressivity.self, forKey: .companionExpressivity) ?? .balanced
+        self.companionIdleStyle = try container.decodeIfPresent(LivingOrbIdleStyle.self, forKey: .companionIdleStyle) ?? .eyes
     }
 
     public static var defaultFileURL: URL {
@@ -231,6 +294,7 @@ public enum ArtifactSceneMode: Int, CaseIterable, Sendable {
 // MARK: - Multi-Slot Living Canvas
 
 public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
+    case flow
     case diffs
     case terminal
     case surface
@@ -240,9 +304,15 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     case appWindow
     case orchestration
     case swiftui
+    case fileViewer
+
+    public var isStandaloneCanvasPosture: Bool {
+        self == .flow || self == .settings || self == .orchestration
+    }
 
     public var label: String {
         switch self {
+        case .flow: return "Flow"
         case .diffs: return "Changes"
         case .terminal: return "Terminal"
         case .surface: return "Surface"
@@ -252,11 +322,13 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .appWindow: return "App"
         case .orchestration: return "Constellation"
         case .swiftui: return "SwiftUI"
+        case .fileViewer: return "File"
         }
     }
 
     public var shortLabel: String {
         switch self {
+        case .flow: return "Flow"
         case .diffs: return "Changes"
         case .terminal: return "Terminal"
         case .surface: return "Surface"
@@ -266,13 +338,298 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .appWindow: return "App"
         case .orchestration: return "Constellation"
         case .swiftui: return "SwiftUI"
+        case .fileViewer: return "File"
         }
     }
 
     public var isBoundedViewport: Bool {
         switch self {
         case .terminal, .web, .shader, .appWindow, .swiftui: return true
-        case .diffs, .surface, .settings, .orchestration: return false
+        case .flow, .diffs, .surface, .settings, .orchestration, .fileViewer: return false
+        }
+    }
+}
+
+/// Responsive viewport preset for the Live Web Preview (`.web`) companion slot.
+public enum WebPreviewViewportMode: String, CaseIterable, Equatable, Sendable {
+    case desktop
+    case iphone
+
+    public static let iPhoneViewportWidthPt: CGFloat = 390
+
+    public var label: String {
+        switch self {
+        case .desktop: return "Desktop"
+        case .iphone: return "iPhone"
+        }
+    }
+}
+
+/// Read-only workspace file preview model populated by `GET /api/sessions/:id/file?meta=1`.
+public struct FilePreviewModel: Equatable, Sendable {
+    public let path: String
+    public let name: String
+    public let kind: String
+    public let mime: String
+    public let language: String
+    public let size: Int
+    public let truncated: Bool
+    public let lines: [String]
+    public let error: String?
+
+    public init(
+        path: String,
+        name: String? = nil,
+        kind: String,
+        mime: String = "text/plain",
+        language: String? = nil,
+        size: Int = 0,
+        truncated: Bool = false,
+        lines: [String] = [],
+        error: String? = nil
+    ) {
+        self.path = path
+        self.name = (name?.isEmpty == false) ? name! : (path as NSString).lastPathComponent
+        self.kind = kind
+        self.mime = mime
+        let ext = (path as NSString).pathExtension.lowercased()
+        if let explicitLang = language?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitLang.isEmpty {
+            self.language = explicitLang.lowercased()
+        } else if !ext.isEmpty {
+            self.language = ext
+        } else if kind == "html" || kind == "svg" || kind == "mermaid" {
+            self.language = kind
+        } else {
+            self.language = "text"
+        }
+        self.size = max(0, size)
+        self.truncated = truncated
+        self.lines = lines
+        self.error = error
+    }
+
+    public var isInlineTextKind: Bool {
+        kind == "code" || kind == "html" || kind == "svg" || kind == "mermaid"
+    }
+}
+
+/// Authoritative host snapshot returned by `GET /api/sessions/:id/review-info` for
+/// two-step human confirmation before forwarding blind second-opinion findings to the builder session.
+public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
+    public let sessionId: String
+    public let reviewOf: String
+    public let replyDigest: String?
+    public let replyPreview: String?
+    public let replyChars: Int
+    public let auditorPhase: String
+    public let targetExists: Bool
+    public let targetArchived: Bool
+    public let targetTitle: String
+    public let targetPhase: String
+    public let targetPendingCount: Int
+
+    public init(
+        sessionId: String,
+        reviewOf: String,
+        replyDigest: String? = nil,
+        replyPreview: String? = nil,
+        replyChars: Int = 0,
+        auditorPhase: String = "idle",
+        targetExists: Bool = true,
+        targetArchived: Bool = false,
+        targetTitle: String = "Original session",
+        targetPhase: String = "idle",
+        targetPendingCount: Int = 0
+    ) {
+        self.sessionId = sessionId
+        self.reviewOf = reviewOf
+        let trimmedDigest = replyDigest?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.replyDigest = (trimmedDigest?.isEmpty == false) ? trimmedDigest : nil
+        let trimmedPreview = replyPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.replyPreview = (trimmedPreview?.isEmpty == false) ? replyPreview : nil
+        self.replyChars = max(0, replyChars)
+        self.auditorPhase = auditorPhase
+        self.targetExists = targetExists
+        self.targetArchived = targetArchived
+        self.targetTitle = targetTitle
+        self.targetPhase = targetPhase
+        self.targetPendingCount = max(0, targetPendingCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId
+        case reviewOf
+        case replyDigest
+        case replyPreview
+        case replyChars
+        case auditorPhase
+        case targetExists
+        case targetArchived
+        case targetTitle
+        case targetPhase
+        case targetPendingCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let sid = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        let reviewOf = try c.decode(String.self, forKey: .reviewOf)
+        let replyDigest = try c.decodeIfPresent(String.self, forKey: .replyDigest)
+        let replyPreview = try c.decodeIfPresent(String.self, forKey: .replyPreview)
+        let replyChars = try c.decodeIfPresent(Int.self, forKey: .replyChars) ?? 0
+        let auditorPhase = try c.decodeIfPresent(String.self, forKey: .auditorPhase) ?? "exited"
+        let targetExists = try c.decodeIfPresent(Bool.self, forKey: .targetExists) ?? false
+        let targetArchived = try c.decodeIfPresent(Bool.self, forKey: .targetArchived) ?? false
+        let targetTitle = try c.decodeIfPresent(String.self, forKey: .targetTitle) ?? "Original session"
+        let targetPhase = try c.decodeIfPresent(String.self, forKey: .targetPhase) ?? "exited"
+        let targetPendingCount = try c.decodeIfPresent(Int.self, forKey: .targetPendingCount) ?? 0
+        self.init(
+            sessionId: sid,
+            reviewOf: reviewOf,
+            replyDigest: replyDigest,
+            replyPreview: replyPreview,
+            replyChars: replyChars,
+            auditorPhase: auditorPhase,
+            targetExists: targetExists,
+            targetArchived: targetArchived,
+            targetTitle: targetTitle,
+            targetPhase: targetPhase,
+            targetPendingCount: targetPendingCount
+        )
+    }
+
+    /// Decodes a host `GET /api/sessions/:id/review-info` JSON payload and binds it to `sessionId`.
+    public static func decode(from data: Data, sessionId: String) -> ReviewForwardInfoModel? {
+        guard let raw = try? JSONDecoder().decode(ReviewForwardInfoModel.self, from: data) else {
+            return nil
+        }
+        let resolvedSessionId = sessionId.isEmpty ? raw.sessionId : sessionId
+        return ReviewForwardInfoModel(
+            sessionId: resolvedSessionId,
+            reviewOf: raw.reviewOf,
+            replyDigest: raw.replyDigest,
+            replyPreview: raw.replyPreview,
+            replyChars: raw.replyChars,
+            auditorPhase: raw.auditorPhase,
+            targetExists: raw.targetExists,
+            targetArchived: raw.targetArchived,
+            targetTitle: raw.targetTitle,
+            targetPhase: raw.targetPhase,
+            targetPendingCount: raw.targetPendingCount
+        )
+    }
+
+    /// Exact parity with `web/src/ReviewForwardBar.tsx:122-135`.
+    public var blockedReason: String? {
+        if (replyDigest?.isEmpty != false) || (replyPreview?.isEmpty != false) {
+            return "No completed findings to forward yet."
+        }
+        if !targetExists {
+            return "The original session no longer exists."
+        }
+        if targetArchived {
+            return "The original session is archived — unarchive it before sending."
+        }
+        if targetPhase == "working" || targetPhase == "starting" {
+            return "Wait for the original session to finish its current turn first."
+        }
+        if targetPendingCount > 0 {
+            return "Answer open prompts in the original session before sending findings."
+        }
+        return nil
+    }
+
+    /// True when the builder session has exited and requires explicit `"Resume <builder> & send"` consent.
+    public var needsResume: Bool {
+        targetPhase == "exited"
+    }
+
+    /// Single-line cleaned target session title for UI labels.
+    public var cleanTargetTitle: String {
+        let collapsed = targetTitle
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return collapsed.isEmpty ? "original session" : collapsed
+    }
+}
+
+/// Scoped retry state when a document/plan review persisted on the host (`200`) but
+/// session delivery returned `delivered == false`. Strictly scoped to `(artifactId, revision)`.
+public struct DocumentReviewPendingRetry: Equatable, Sendable {
+    public let artifactId: String
+    public let revision: Int
+    public let action: String
+    public let note: String?
+    public let clientId: String
+    public let errorMessage: String?
+
+    public init(
+        artifactId: String,
+        revision: Int,
+        action: String,
+        note: String? = nil,
+        clientId: String,
+        errorMessage: String? = nil
+    ) {
+        self.artifactId = artifactId
+        self.revision = revision
+        self.action = action
+        self.note = note
+        self.clientId = clientId
+        self.errorMessage = errorMessage
+    }
+}
+
+public enum FlowDisplayMode: String, CaseIterable, Equatable, Sendable {
+    case focus
+    case overview
+
+    public var label: String {
+        switch self {
+        case .focus: return "Focus"
+        case .overview: return "Overview"
+        }
+    }
+}
+
+/// Proof arrival kinds for opt-in "Follow Living Proof" adaptive choreography,
+/// ordered by deterministic visual priority (`swiftuiPreview`/`macApp` > `simulator` > `artifact` > `diffs`).
+public enum ProofSignalKind: String, CaseIterable, Equatable, Sendable {
+    case swiftuiPreview
+    case macApp
+    case simulator
+    case artifact
+    case diffs
+
+    /// Deterministic priority rank (`swiftuiPreview`/`macApp`: 4 > `simulator`: 3 > `artifact`: 2 > `diffs`: 1).
+    public var priorityRank: Int {
+        switch self {
+        case .swiftuiPreview, .macApp: return 4
+        case .simulator: return 3
+        case .artifact: return 2
+        case .diffs: return 1
+        }
+    }
+
+    /// Canonical `pendingPeekOffer.kind` tag when Follow mode is OFF.
+    public var pendingOfferKind: String {
+        switch self {
+        case .swiftuiPreview: return "swiftui"
+        case .macApp: return "macApp"
+        case .simulator: return "simulator"
+        case .artifact: return "surface"
+        case .diffs: return "diffs"
+        }
+    }
+
+    public static func fromPendingOfferKind(_ raw: String) -> ProofSignalKind {
+        switch raw.lowercased() {
+        case "swiftui": return .swiftuiPreview
+        case "macapp": return .macApp
+        case "simulator": return .simulator
+        case "diffs", "diff": return .diffs
+        default: return .artifact
         }
     }
 }
@@ -428,6 +785,51 @@ public struct SessionChangesModel: Equatable, Sendable {
         self.branch = branch
         self.files = files
         self.note = note
+    }
+}
+
+/// Deterministic FNV-1a 64-bit content hash for changed diff files so reviewed state
+/// automatically invalidates whenever an agent modifies a file again.
+public enum DiffFileHash {
+    private static let fnvOffsetBasis: UInt64 = 14_695_981_039_346_656_037
+    private static let fnvPrime: UInt64 = 1_099_511_628_211
+
+    private static func update(_ hash: inout UInt64, string: String) {
+        for byte in string.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* fnvPrime
+        }
+        hash ^= 0
+        hash = hash &* fnvPrime
+    }
+
+    /// True iff this diff file has verifiable content loaded (never binary or unloaded on-demand placeholders).
+    public static func hasVerifiableContent(for file: ChangedFileModel) -> Bool {
+        if file.binary { return false }
+        if !file.hunks.isEmpty { return true }
+        return file.added == 0 && file.removed == 0
+    }
+
+    public static func contentHash(for file: ChangedFileModel) -> String {
+        var h = fnvOffsetBasis
+        update(&h, string: file.path)
+        update(&h, string: file.oldPath ?? "")
+        update(&h, string: file.status)
+        update(&h, string: file.binary ? "1" : "0")
+        update(&h, string: "\(file.added)")
+        update(&h, string: "\(file.removed)")
+        for hunk in file.hunks {
+            update(&h, string: "@@ -\(hunk.oldStart),\(hunk.oldLines) +\(hunk.newStart),\(hunk.newLines) @@")
+            for line in hunk.lines {
+                update(&h, string: line)
+            }
+        }
+        return String(format: "%016llx", h)
+    }
+
+    public static func reviewKey(sessionId: String?, filePath: String) -> String {
+        let sid = (sessionId?.isEmpty == false) ? sessionId! : "local"
+        return "\(sid)::\(filePath)"
     }
 }
 
@@ -607,6 +1009,11 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
     public let appearance: String? // "system" | "custom"
     public let revision: Int
     public let previousRevision: Int?
+    public let reviewState: String? // "draft" | "review" | "approved" | "changes_requested" | "withdrawn"
+    public let requestFeedback: Bool
+    public let reviewNote: String?
+    public let reviewClientId: String?
+    public let reviewPendingDelivery: Bool
 
     public init(
         id: String,
@@ -619,7 +1026,12 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         interactive: Bool = false,
         appearance: String? = nil,
         revision: Int = 1,
-        previousRevision: Int? = nil
+        previousRevision: Int? = nil,
+        reviewState: String? = nil,
+        requestFeedback: Bool = false,
+        reviewNote: String? = nil,
+        reviewClientId: String? = nil,
+        reviewPendingDelivery: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -632,6 +1044,11 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         self.appearance = appearance
         self.revision = revision
         self.previousRevision = previousRevision
+        self.reviewState = reviewState
+        self.requestFeedback = requestFeedback
+        self.reviewNote = reviewNote
+        self.reviewClientId = reviewClientId
+        self.reviewPendingDelivery = reviewPendingDelivery
     }
 }
 
@@ -908,6 +1325,13 @@ public enum HitAction {
     case submitQuestionAnswers(requestId: String, revision: String?, ended: Bool)
     case selectDiffFile(String)
     case refreshDiffs
+    case toggleDiffFilesExpanded
+    case toggleDiffFileReviewed(String)
+    case stepDiffHunk(Int)
+    case jumpToNextUnreviewedDiffFile
+    case askAgentDiffHunk(filePath: String, hunkIndex: Int)
+    case stageClipboardContext
+    case snapFrontmostExternalApp
     case cyclePermissionMode
     case interruptTurn
     case promptNewSession
@@ -915,6 +1339,8 @@ public enum HitAction {
     case activatePreviewPort(Int)
     case triggerSurfaceAction(action: String, label: String)
     case focusTerminal
+    case copyTerminalBlockOutput(UInt64)
+    case askAgentTerminalBlock(UInt64)
     case copyText(String)
     case copyTextWithBadge(text: String, badgeId: String)
     case scrollToLatest
@@ -939,6 +1365,7 @@ public enum HitAction {
     case voiceModeToggleCaptions
     case voiceModeTogglePeek
     case voiceModeCyclePersona
+    case triggerVoicePulse
     case toggleSettings
     case closeSettings
     case shutdownOSR
@@ -951,6 +1378,9 @@ public enum HitAction {
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
     case toggleCommandPalette
+    case exitPaletteActionPanel
+    case toggleSidebarSubtree(String)
+    case toggleSidebarArtifactsExpanded
 
     // Live macOS App Window Capture actions
     case selectAppWindow(UInt32)
@@ -958,9 +1388,13 @@ public enum HitAction {
     case requestScreenCapturePermission
     case focusCapturedApp
     case clearSelectedAppWindow
+    case snapCapturedAppWindowToChat
+    case focusAppWindowFilter
+    case clearAppWindowFilter
 
     // Constellation (Multi-Agent Orchestration) actions
     case selectOrchestrationNode(String)
+    case selectOrchestrationEvent(String?)
     case openOrchestrationThread(String)
     case setOrchestrationReplayStep(Int?)
     case toggleOrchestrationReplayPlay
@@ -981,7 +1415,241 @@ public enum HitAction {
     case swiftuiClearSelectedSimulator
     case swiftuiCaptureSimulatorScreenshot(String)
     case swiftuiSimulatorButton(String)
+    case swiftuiSimulatorToggleAppearance
+    case swiftuiGrantSimAccess(sessionId: String, udid: String)
+    case swiftuiRevokeSimGrant(grantId: String)
+    case swiftuiRefreshMacAppTargets
+    case swiftuiSelectMacAppTarget(String)
+    case buildAndRunMacApp(packageDir: String, targetName: String)
+    case stopMacApp
     case swiftuiSendDiagnosticsToAgent
+
+    // Adaptive Flow Surface, Interactive Decision Cards & Non-Destructive Peek Offer actions
+    case setFlowDisplayMode(FlowDisplayMode)
+    case selectFlowItem(String)
+    case snoozeFlowItem(itemId: String, revision: String, durationMs: Int)
+    case unsnoozeFlowItem(String)
+    case peekFlowProof(FlowProofRefModel)
+    case selectDecisionOption(artifactId: String, optionId: String)
+    case submitDecisionChoice(artifactId: String, optionId: String, expectedRevision: Int)
+    case peekComparisonArtifact(String)
+    case acceptPendingPeekOffer
+    case dismissPendingPeekOffer
+    case closeFlowSlot
+    case toggleFlowShowSnoozed
+    case toggleFlowCatchUp
+    case speakFlowCatchUp
+    case selectFlowProjectFilter(String?)
+    case launchFlowBlindAudit(sessionId: String, sourceBackend: String?)
+    case voiceModeOpenFlowItem(sessionId: String, itemId: String)
+    case voiceModeNextFlowItem
+
+    // Follow Living Proof & Living Companion Orb Quick-Actions Popover
+    case toggleFollowProof
+    case toggleOrbQuickMenu
+    case dismissOrbQuickMenu
+    case cycleOrbVesselFinish
+    case openCompanionSettings
+
+    // Quick File Viewer, Document Review Bar & Responsive Web Preview actions
+    case openWorkspaceFile(String)
+    case openWorkspaceFileAtLine(path: String, line: Int)
+    case askAgentFileViewer(startLine: Int, endLine: Int)
+    case closeFileViewer
+    case submitDocumentReview(artifactId: String, action: String, expectedRevision: Int)
+    case openDocumentReviewFeedback(artifactId: String, revision: Int)
+    case cancelDocumentReviewFeedback
+    case focusDocumentReviewNote
+    case retryDocumentReviewDelivery(artifactId: String, revision: Int)
+    case setWebPreviewViewportMode(WebPreviewViewportMode)
+    case snapWebPreviewToChat
+    case snapSwiftUIPreviewToChat
+
+    // Native Two-Step Forward Review Bar & 1-Click Cross-Model Council
+    case openReviewForwardPanel
+    case closeReviewForwardPanel
+    case refreshReviewForwardInfo
+    case confirmReviewForward(sessionId: String, targetId: String, replyDigest: String, allowResume: Bool)
+    case launchCouncil(sessionId: String)
+
+    // Multi-Line Gutter Review Pinning & Batched Draft Tray (`DiffsView` + `FileViewerView`)
+    case toggleReviewLinePin(sessionId: String, source: ReviewPinModel.Source, path: String, lineSide: String, lineNumber: Int, snippet: String)
+    case insertReviewPinsToDraft
+    case clearReviewPins
+    case swiftuiCycleAppearanceOverride
+}
+
+public enum SwiftUIPreviewAppearanceMode: String, Codable, Equatable, CaseIterable, Sendable {
+    case match
+    case dark
+    case light
+
+    public var label: String {
+        switch self {
+        case .match: return "Match"
+        case .dark: return "Dark"
+        case .light: return "Light"
+        }
+    }
+
+    /// Smart 1-click cycle: from `.match`, jumps immediately to the OPPOSITE of the workspace theme
+    /// so click 1 always produces an instant visible preview change with zero no-op clicks.
+    public func next(workspaceIsLight: Bool) -> SwiftUIPreviewAppearanceMode {
+        switch self {
+        case .match:
+            return workspaceIsLight ? .dark : .light
+        case .light:
+            return workspaceIsLight ? .match : .dark
+        case .dark:
+            return workspaceIsLight ? .light : .match
+        }
+    }
+}
+
+// MARK: - Multi-Line Review Pinning Models
+
+public enum ReviewPinToggleResult: Equatable, Sendable {
+    case pinned
+    case unpinned
+    case capacityReached
+    case invalid
+}
+
+public struct ReviewPinModel: Identifiable, Equatable, Hashable, Sendable {
+    public enum Source: String, Equatable, Hashable, Sendable {
+        case diff
+        case file
+    }
+
+    public let id: String
+    public let source: Source
+    /// Exact original source path for collision-free identity.
+    public let rawPath: String
+    /// Display- and Markdown-safe sanitized path.
+    public let path: String
+    public let lineNumber: Int
+    public let lineSide: String
+    public let snippet: String
+
+    public static let maxSnippetChars: Int = 140
+    public static let maxPinsPerSession: Int = 20
+    public static let maxDraftChars: Int = 4_000
+
+    public init(source: Source, path: String, lineSide: String, lineNumber: Int, snippet: String) {
+        self.source = source
+        self.rawPath = path
+        let cleanPath = Self.sanitizeInline(path, maxChars: 240)
+        let cleanSide: String = {
+            switch lineSide {
+            case "+", "-", " ", "L": return lineSide
+            default: return source == .file ? "L" : " "
+            }
+        }()
+        self.path = cleanPath
+        self.lineSide = cleanSide
+        self.lineNumber = max(1, lineNumber)
+        self.snippet = Self.sanitizeInline(snippet, maxChars: Self.maxSnippetChars)
+        self.id = Self.makeId(source: source, rawPath: path, lineSide: cleanSide, lineNumber: self.lineNumber)
+    }
+
+    public static func makeId(source: Source, rawPath: String, lineSide: String, lineNumber: Int) -> String {
+        "\(source.rawValue)|\(rawPath)|\(lineSide)|\(lineNumber)"
+    }
+
+    /// Single-pass O(n) inline sanitizer with strict Unicode scalar AND UTF-8 byte budgets.
+    /// Strips C0/C1 controls (including U+009B CSI) and Bidi overrides, normalizes newlines/tabs
+    /// and U+2028/U+2029 line/paragraph separators into single spaces, and neutralizes backticks
+    /// so untrusted file paths or source lines can never escape Markdown inline code spans.
+    public static func sanitizeInline(_ raw: String, maxChars: Int = maxSnippetChars) -> String {
+        guard maxChars > 0 else { return "" }
+        let maxBytes = maxChars * 4
+        var out = ""
+        out.reserveCapacity(min(raw.utf8.count, maxBytes))
+        var scalarCount = 0
+        var byteCount = 0
+        var lastWasSpace = true
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            // Collapse ASCII whitespace, NBSP, and Unicode line/paragraph separators (U+2028/U+2029)
+            if v == 0x09 || v == 0x0A || v == 0x0D || v == 0x20 || v == 0x00A0 || v == 0x2028 || v == 0x2029 {
+                if !lastWasSpace {
+                    if scalarCount + 1 > maxChars || byteCount + 1 > maxBytes { break }
+                    out.append(" ")
+                    scalarCount += 1
+                    byteCount += 1
+                    lastWasSpace = true
+                }
+                continue
+            }
+            // Strip C0, DEL, C1 (including 0x009B CSI), and Unicode Bidi controls
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)
+                || v == 0x061C || (v >= 0x200E && v <= 0x200F)
+                || (v >= 0x202A && v <= 0x202E)
+                || (v >= 0x2066 && v <= 0x2069) {
+                continue
+            }
+            // Neutralize backticks so untrusted code cannot close inline code spans
+            let emitted: UnicodeScalar = (v == 0x60) ? UnicodeScalar(0x27)! : scalar
+            let emittedBytes = emitted.utf8.count
+            if scalarCount + 1 > maxChars || byteCount + emittedBytes > maxBytes {
+                break
+            }
+            out.unicodeScalars.append(emitted)
+            scalarCount += 1
+            byteCount += emittedBytes
+            lastWasSpace = false
+        }
+        return out.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Formats a bounded (`<= 4,000` char) structured Markdown review note list, ALWAYS reserving
+    /// truncation marker space before appending each complete bullet so closing backticks are never
+    /// sliced. Returns both the formatted draft and the exact count of pins included.
+    public static func formatDraftWithCount(pins: [ReviewPinModel]) -> (draft: String, insertedCount: Int) {
+        guard !pins.isEmpty else { return ("", 0) }
+        let header = "Review notes:"
+        let truncationMarker = "\n… (truncated)"
+        var result = header
+        var inserted = 0
+        for (idx, pin) in pins.enumerated() {
+            let safePath = pin.path.isEmpty ? sanitizeInline(pin.rawPath, maxChars: 240) : pin.path
+            guard !safePath.isEmpty else { continue }
+            let safeSnippet = sanitizeInline(pin.snippet, maxChars: maxSnippetChars)
+            let sideTag: String
+            if pin.source == .diff {
+                if pin.lineSide == "+" {
+                    sideTag = " (added)"
+                } else if pin.lineSide == "-" {
+                    sideTag = " (removed)"
+                } else {
+                    sideTag = ""
+                }
+            } else {
+                sideTag = ""
+            }
+            let bullet = safeSnippet.isEmpty
+                ? "\n- `\(safePath):L\(pin.lineNumber)`\(sideTag)"
+                : "\n- `\(safePath):L\(pin.lineNumber)`\(sideTag): `\(safeSnippet)`"
+            let hasMoreAfter = (idx + 1) < pins.count
+            let needed = bullet.count + (hasMoreAfter ? truncationMarker.count : 0)
+            if result.count + needed <= maxDraftChars {
+                result += bullet
+                inserted += 1
+            } else {
+                if inserted > 0 && result.count + truncationMarker.count <= maxDraftChars {
+                    result += truncationMarker
+                }
+                break
+            }
+        }
+        guard inserted > 0 else { return ("", 0) }
+        return (result, inserted)
+    }
+
+    /// Convenience wrapper returning only the formatted draft string.
+    public static func formatDraft(pins: [ReviewPinModel]) -> String {
+        formatDraftWithCount(pins: pins).draft
+    }
 }
 
 // MARK: - Multi-Agent Constellation Models
@@ -1180,6 +1848,7 @@ public enum FocusTarget: Equatable, Sendable {
     case none
     case composer
     case terminal
+    case diffs
     case webPreview
     case swiftuiPreview
     case commandPalette
@@ -1187,6 +1856,7 @@ public enum FocusTarget: Equatable, Sendable {
     case newSessionSheet
     case pairHostSheet
     case settings
+    case documentReviewNote
 }
 
 /// GPU slot geometry computed during CPU scene layout for Pass 0B web IOSurface / shader rendering.
@@ -1218,6 +1888,7 @@ public struct RenderScene {
     public let modalPromptRectPt: CGRect?
     public let commandPaletteRectPt: CGRect
     public let settingsSheetRectPt: CGRect
+    public let orbQuickMenuRectPt: CGRect?
     public let webSlotRectPt: CGRect?
     public let terminalSlotRectPt: CGRect?
     public let diffsSlotRectPt: CGRect?
@@ -1225,9 +1896,11 @@ public struct RenderScene {
     public let appWindowSlotRectPt: CGRect?
     public let appWindowSlotOpacity: Float
     public let orchestrationSlotRectPt: CGRect?
+    public let flowSlotRectPt: CGRect?
     public let swiftuiSlotRectPt: CGRect?
     public let swiftuiTextureViewportRectPt: CGRect?
     public let swiftuiExpectedRunKey: String?
+    public let fileViewerSlotRectPt: CGRect?
     public let slotRectsPt: [CGRect]
     public let activeArtifactRectPt: CGRect
     public let chatColumnRectPt: CGRect
@@ -1250,7 +1923,9 @@ public struct RenderScene {
     public let sidebarMaxScrollY: Double?
     public let appWindowMaxScrollY: Double?
     public let orchestrationMaxScrollY: Double?
+    public let flowMaxScrollY: Double?
     public let swiftuiMaxScrollY: Double?
+    public let fileViewerMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
     public let backdropAlpha: Float
@@ -1277,6 +1952,7 @@ public struct RenderScene {
         modalPromptRectPt: CGRect?,
         commandPaletteRectPt: CGRect = .zero,
         settingsSheetRectPt: CGRect = .zero,
+        orbQuickMenuRectPt: CGRect? = nil,
         webSlotRectPt: CGRect?,
         terminalSlotRectPt: CGRect?,
         diffsSlotRectPt: CGRect?,
@@ -1284,9 +1960,11 @@ public struct RenderScene {
         appWindowSlotRectPt: CGRect? = nil,
         appWindowSlotOpacity: Float = 0,
         orchestrationSlotRectPt: CGRect? = nil,
+        flowSlotRectPt: CGRect? = nil,
         swiftuiSlotRectPt: CGRect? = nil,
         swiftuiTextureViewportRectPt: CGRect? = nil,
         swiftuiExpectedRunKey: String? = nil,
+        fileViewerSlotRectPt: CGRect? = nil,
         slotRectsPt: [CGRect],
         activeArtifactRectPt: CGRect,
         chatColumnRectPt: CGRect,
@@ -1309,7 +1987,9 @@ public struct RenderScene {
         sidebarMaxScrollY: Double? = nil,
         appWindowMaxScrollY: Double? = nil,
         orchestrationMaxScrollY: Double? = nil,
+        flowMaxScrollY: Double? = nil,
         swiftuiMaxScrollY: Double? = nil,
+        fileViewerMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
         backdropAlpha: Float = 1.0,
@@ -1335,6 +2015,7 @@ public struct RenderScene {
         self.modalPromptRectPt = modalPromptRectPt
         self.commandPaletteRectPt = commandPaletteRectPt
         self.settingsSheetRectPt = settingsSheetRectPt
+        self.orbQuickMenuRectPt = orbQuickMenuRectPt
         self.webSlotRectPt = webSlotRectPt
         self.terminalSlotRectPt = terminalSlotRectPt
         self.diffsSlotRectPt = diffsSlotRectPt
@@ -1342,9 +2023,11 @@ public struct RenderScene {
         self.appWindowSlotRectPt = appWindowSlotRectPt
         self.appWindowSlotOpacity = appWindowSlotOpacity
         self.orchestrationSlotRectPt = orchestrationSlotRectPt
+        self.flowSlotRectPt = flowSlotRectPt
         self.swiftuiSlotRectPt = swiftuiSlotRectPt
         self.swiftuiTextureViewportRectPt = swiftuiTextureViewportRectPt
         self.swiftuiExpectedRunKey = swiftuiExpectedRunKey
+        self.fileViewerSlotRectPt = fileViewerSlotRectPt
         self.slotRectsPt = slotRectsPt
         self.activeArtifactRectPt = activeArtifactRectPt
         self.chatColumnRectPt = chatColumnRectPt
@@ -1367,7 +2050,9 @@ public struct RenderScene {
         self.sidebarMaxScrollY = sidebarMaxScrollY
         self.appWindowMaxScrollY = appWindowMaxScrollY
         self.orchestrationMaxScrollY = orchestrationMaxScrollY
+        self.flowMaxScrollY = flowMaxScrollY
         self.swiftuiMaxScrollY = swiftuiMaxScrollY
+        self.fileViewerMaxScrollY = fileViewerMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
         self.backdropAlpha = backdropAlpha
@@ -1456,6 +2141,36 @@ public final class WorkspaceState: @unchecked Sendable {
                 recentMoodArc.removeAll(keepingCapacity: true)
                 lastAffectSource = nil
                 lastAffectLatencyMs = 0
+                // Session-isolate composer draft & undo history so pinned repository snippets
+                // from session A can never leak into session B (even via Cmd+Z undo).
+                if let prevSid = oldValue, !prevSid.isEmpty {
+                    let prevText = composerEditor.text
+                    if prevText.isEmpty {
+                        composerDraftBySession.removeValue(forKey: prevSid)
+                        composerDraftContainsRepoCodeBySession.removeValue(forKey: prevSid)
+                    } else {
+                        composerDraftBySession[prevSid] = prevText
+                        composerDraftContainsRepoCodeBySession[prevSid] = composerContainsRepoCode
+                    }
+                    if pendingAttachments.isEmpty {
+                        pendingAttachmentsBySession.removeValue(forKey: prevSid)
+                    } else {
+                        pendingAttachmentsBySession[prevSid] = pendingAttachments
+                    }
+                }
+                if let nextSid = activeSessionId, !nextSid.isEmpty {
+                    let restored = composerDraftBySession[nextSid] ?? ""
+                    composerEditor.reset(text: restored)
+                    composerContainsRepoCode = restored.isEmpty ? false : (composerDraftContainsRepoCodeBySession[nextSid] ?? false)
+                    pendingAttachments = pendingAttachmentsBySession[nextSid] ?? []
+                } else {
+                    composerEditor.reset(text: "")
+                    composerContainsRepoCode = false
+                    pendingAttachments = []
+                }
+                resetReviewForwardPanelState()
+                fileViewerHighlightPath = nil
+                fileViewerHighlightLine = nil
                 onSwiftUISessionChanged?()
             }
         }
@@ -1467,7 +2182,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var loadingEarlier: Bool = false
     public var entries: [ChatEntry] = []
     public var livePartialText: String? = nil
-    public var livePhase: String = "idle"
+    public var livePhase: String = "idle" {
+        didSet {
+            if livePhase == "working" || livePhase == "starting" {
+                resetReviewForwardPanelState()
+            }
+        }
+    }
     public var livePendingCount: Int = 0
     public var activeToolNames: [String] = []
     public var liveFocus: String? = nil
@@ -1497,7 +2218,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var voiceAutoSend: Bool = true
     public var voiceHoldToTalkEnabled: Bool = true
     public var voiceReplyMode: VoiceReplyMode = .voiceTurns
-    public var voiceReplyPersona: VoiceReplyPersona = .jarvis
+    public var voiceReplyPersona: VoiceReplyPersona = .ari
     public var isSpeakingReply: Bool = false
     public var speakingEntryId: String? = nil
     public var speakingAudioLevel: Float = 0.0
@@ -1522,10 +2243,25 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onVoicePreferencesChanged: (() -> Void)?
     public var onSpeakEntry: ((String, String) -> Void)?
     public var onStopSpeaking: (() -> Void)?
+    public var onAuditionVoicePersona: ((VoiceReplyPersona) -> Void)?
+    public var onTriggerVoicePulse: ((String) -> Void)?
+    /// Read-only spoken brief callback used by Flow Catch-Up `Speak brief` (falls back to `onTriggerVoicePulse`).
+    public var onSpeakVoicePulse: ((String) -> Void)?
+    /// Exact Companion Decision target visibly rendered on screen in the latest Voice Mode frame (nil when hidden/peeked/collapsed).
+    public var lastVoiceModeVisibleDecisionTarget: VoiceModeCompanionTarget? = nil
+    /// True when the split/centered Chat column is visibly rendered (false in fullscreen or standalone Flow/Settings/Constellation postures).
+    public var isChatVisible: Bool = true
     public var settingsOpen: Bool = false
+    public var selectedSettingsCategory: SettingsCategory = .general
+    public var settingsSearchQuery: String = ""
+    public var settingsSearchFocused: Bool = false
+    /// Most recent pointer coordinate in flipped window points (nil when pointer leaves window), used for hover highlights.
+    public var hoverPointPt: CGPoint? = nil
     public var newSessionSheet = NewSessionSheetState()
     public var pairHostSheet = PairHostSheetState()
     public var pendingAttachments: [PendingAttachment] = []
+    /// Per-session staged attachment isolation so screenshots never leak across sessions or hosts.
+    public var pendingAttachmentsBySession: [String: [PendingAttachment]] = [:]
     public var activeResizeDivider: String? = nil
     public var hoverResizeDivider: String? = nil
     public var modalPromptRectPt: CGRect? = nil
@@ -1551,19 +2287,215 @@ public final class WorkspaceState: @unchecked Sendable {
     public var activePermissionMode: String = "default"
     public var sessionChanges: SessionChangesModel? = nil
     public var selectedDiffFilePath: String? = nil
+    public var diffFilesExpanded: Bool = false
+    public var activeDiffHunkIndex: Int = 0
+    /// Content-hash-keyed diff review memory (`"\(sessionId)::\(filePath)" -> fnv1aHexHash`).
+    public var reviewedDiffFiles: [String: String] = [:]
+    /// Session-scoped multi-line review pins shared across `DiffsView` and `FileViewerView`.
+    public var reviewPinsBySession: [String: [ReviewPinModel]] = [:]
+    /// Per-session composer draft isolation (cleared on host switch).
+    public var composerDraftBySession: [String: String] = [:]
+    /// Tracks whether a session's composer draft includes untrusted repository code excerpts/pins
+    /// so the native app-window intent matcher is strictly disabled on submission.
+    public var composerDraftContainsRepoCodeBySession: [String: Bool] = [:]
+    public var composerContainsRepoCode: Bool = false
     public var diffScrollY: Double = 0
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
 
+    // Quick File Switcher (`⌘P`) & Pure-Metal File Viewer (`.fileViewer`)
+    public var sessionFiles: [String] = []
+    public var sessionFilesSessionId: String? = nil
+    public var filePreview: FilePreviewModel? = nil
+    public var filePreviewLoadingPath: String? = nil
+    public var fileViewerHighlightPath: String? = nil
+    public var fileViewerHighlightLine: Int? = nil
+    public var fileViewerScrollY: Double = 0
+    public var fileViewerMaxScrollY: Double = 0
+    public var fileViewerScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+    public var fileViewerScrollActivityTime: Double = -10.0
+
+    // Native Document & Plan Review Bar (`NativeSurfaceView`)
+    public var documentReviewFeedbackOpenForKey: String? = nil
+    public var documentReviewNoteEditor = TextEditorState()
+    public var documentReviewSubmittingKey: String? = nil
+    public var documentReviewRetryBanner: DocumentReviewPendingRetry? = nil
+
+    // Responsive Web Preview (`Desktop` / `iPhone` 390pt) + Snap to Chat
+    public var webPreviewViewportMode: WebPreviewViewportMode = .desktop
+    public var onSnapWebPreviewToChat: (() -> Void)?
+    public var onSnapSwiftUIPreviewToChat: (() -> Void)?
+
+    public var diffsSlotFocused: Bool {
+        get { focusTarget == .diffs }
+        set {
+            if newValue {
+                focusTarget = .diffs
+            } else if focusTarget == .diffs {
+                focusTarget = .none
+            }
+        }
+    }
+
+    public func resolvedSessionChanges() -> SessionChangesModel? {
+        let allowDemoFallback = demoMode || (activeSessionId?.hasPrefix("offline-") == true)
+        return sessionChanges ?? (allowDemoFallback ? Self.offlineSyntheticChanges : nil)
+    }
+
+    public func diffReviewKey(for filePath: String) -> String {
+        let sid = activeSessionId ?? sessions.first?.id
+        return DiffFileHash.reviewKey(sessionId: sid, filePath: filePath)
+    }
+
+    public var pendingDiffSelectLastHunkPath: String? = nil
+
+    public func isDiffFileReviewed(_ file: ChangedFileModel) -> Bool {
+        guard DiffFileHash.hasVerifiableContent(for: file) else { return false }
+        let key = diffReviewKey(for: file.path)
+        guard let stored = reviewedDiffFiles[key] else { return false }
+        return stored == DiffFileHash.contentHash(for: file)
+    }
+
+    public func reviewedDiffFileCount(in changes: SessionChangesModel) -> Int {
+        changes.files.reduce(0) { $0 + (isDiffFileReviewed($1) ? 1 : 0) }
+    }
+
+    public var activeReviewPinSessionKey: String? {
+        if let sid = activeSessionId, !sid.isEmpty {
+            return sid
+        }
+        return demoMode ? sessions.first?.id : nil
+    }
+
+    public var currentReviewPins: [ReviewPinModel] {
+        guard let sid = activeReviewPinSessionKey else { return [] }
+        return reviewPinsBySession[sid] ?? []
+    }
+
+    public func isReviewLinePinned(
+        source: ReviewPinModel.Source,
+        path: String,
+        lineSide: String,
+        lineNumber: Int
+    ) -> Bool {
+        guard lineNumber >= 1, let sid = activeReviewPinSessionKey else { return false }
+        let id = ReviewPinModel.makeId(source: source, rawPath: path, lineSide: lineSide, lineNumber: lineNumber)
+        return reviewPinsBySession[sid]?.contains(where: { $0.id == id }) ?? false
+    }
+
+    @discardableResult
+    public func toggleReviewPin(
+        source: ReviewPinModel.Source,
+        path: String,
+        lineSide: String,
+        lineNumber: Int,
+        snippet: String
+    ) -> ReviewPinToggleResult {
+        guard lineNumber >= 1,
+              let sid = activeReviewPinSessionKey else {
+            return .invalid
+        }
+        let pin = ReviewPinModel(source: source, path: path, lineSide: lineSide, lineNumber: lineNumber, snippet: snippet)
+        guard !pin.path.isEmpty else { return .invalid }
+        var list = reviewPinsBySession[sid] ?? []
+        if let existingIdx = list.firstIndex(where: { $0.id == pin.id }) {
+            list.remove(at: existingIdx)
+            if list.isEmpty {
+                reviewPinsBySession.removeValue(forKey: sid)
+            } else {
+                reviewPinsBySession[sid] = list
+            }
+            return .unpinned
+        }
+        if list.count >= ReviewPinModel.maxPinsPerSession {
+            return .capacityReached
+        }
+        list.append(pin)
+        reviewPinsBySession[sid] = list
+        return .pinned
+    }
+
+    public func clearCurrentReviewPins() {
+        guard let sid = activeReviewPinSessionKey else { return }
+        reviewPinsBySession.removeValue(forKey: sid)
+    }
+
+    public func dropInsertedReviewPins(count: Int) {
+        guard count > 0, let sid = activeReviewPinSessionKey else { return }
+        guard var list = reviewPinsBySession[sid], !list.isEmpty else { return }
+        if count >= list.count {
+            reviewPinsBySession.removeValue(forKey: sid)
+        } else {
+            list.removeFirst(count)
+            reviewPinsBySession[sid] = list
+        }
+    }
+
     // Constellation (Multi-Agent Orchestration) state
     public var orchestrationSnapshot: OrchestrationSnapshotModel? = nil
     public var selectedOrchestrationNodeId: String? = nil
+    public var selectedOrchestrationEventId: String? = nil
     public var orchestrationReplayStep: Int? = nil // nil = Live; 0..<events.count = scrubbing historical step
     public var orchestrationReplayPlaying: Bool = false
     public var orchestrationReplayAdvanceAt: Double = 0
     public var orchestrationScrollY: Double = 0
     public var orchestrationMaxScrollY: Double = 0
     public var orchestrationScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+
+    // Lineage Sidebar collapsible subtrees & expandable Artifacts state
+    public var collapsedSidebarRootIds: Set<String> = []
+    public var sidebarArtifactsExpanded: Bool = false
+
+    // Adaptive Flow Surface & Interactive Decision Card state (stable-ID cursor, never list index!)
+    public var flowSnapshot: FlowSnapshotModel? = nil
+    public var flowDisplayMode: FlowDisplayMode = .focus
+    public var selectedFlowItemId: String? = nil
+    public var selectedDecisionOptions: [String: String] = [:] // artifactId -> optionId
+    public var withdrawnBannerItem: (id: String, title: String, shownAt: Double)? = nil
+    public var pendingPeekOffer: (artifactId: String, title: String, kind: String)? = nil
+    /// Strictly opt-in "Follow Living Proof" adaptive choreography toggle (OFF by default).
+    public var followProofEnabled: Bool = false
+    /// Deduplication key, priority rank, and arrival time for the most recently handled proof signal.
+    public var lastFollowedProofKey: String? = nil
+    public var lastFollowedProofPriority: Int = 0
+    public var lastFollowedProofTime: Double = -100
+    /// Compact Apple Liquid Glass quick-actions popover anchored beside the Companion Orb.
+    public var showOrbQuickMenu: Bool = false
+    public var flowShowSnoozed: Bool = false
+    public var flowCatchUpExpanded: Bool = false
+    public var flowSelectedProjectFilter: String? = nil
+    public var blindAuditLaunchingSessionIds: Set<String> = []
+    public var councilLaunchingSessionIds: Set<String> = []
+
+    // Native Two-Step Digest-Bound Forward Review Confirmation Bar state
+    public var reviewForwardOpen: Bool = false
+    public var reviewForwardOpenedAt: Double = -10.0
+    public var reviewForwardLoading: Bool = false
+    public var reviewForwardSending: Bool = false
+    public var reviewForwardInfoStale: Bool = false
+    public var reviewForwardInfo: ReviewForwardInfoModel? = nil
+    public var reviewForwardError: String? = nil
+    public var reviewForwardSentDigestBySession: [String: String] = [:]
+    /// Stable per-operation clientId map (`"\(sessionId):\(targetId):\(replyDigest)"`) so retries
+    /// after lost responses honor server idempotency instead of double-delivering.
+    public var reviewForwardClientIdByOpKey: [String: String] = [:]
+
+    public func resetReviewForwardPanelState() {
+        reviewForwardOpen = false
+        reviewForwardOpenedAt = -10.0
+        reviewForwardLoading = false
+        reviewForwardSending = false
+        reviewForwardInfoStale = false
+        reviewForwardInfo = nil
+        reviewForwardError = nil
+    }
+    public var flowScrollY: Double = 0
+    public var flowMaxScrollY: Double = 0
+    public var flowScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+    public var flowScrollActivityTime: Double = -10
+    public var flowBannerSpring = Spring1D.apple(response: 0.30, dampingFraction: 0.88, initial: 0.0)
+    /// Stable Flow item IDs explicitly acted on locally so local snooze/submit advances cleanly without flashing "Resolved by worker".
+    public var recentlyActedFlowItemIds: Set<String> = []
 
     // Native SwiftUI Preview & Embedded iOS Simulator state
     public struct ApprovedSwiftUIRevision: Equatable, Sendable {
@@ -1590,9 +2522,58 @@ public final class WorkspaceState: @unchecked Sendable {
     public var swiftuiIsRemoteHost: Bool = false
     public var swiftuiSimulators: [SimulatorDeviceInfo] = []
     public var selectedSimulatorUDID: String? = nil
+    public var simulatorAppearanceLight: Bool? = nil
+    /// Live appearance override for SwiftUI Artifacts and `#Previews` (`.match` follows workspace theme).
+    public var swiftuiAppearanceOverride: SwiftUIPreviewAppearanceMode = .match
+
+    /// Effective Dark/Light appearance sent to `SwiftUIPreviewBridge` without clobbering user overrides.
+    /// Simulator uses its own independent `simulatorAppearanceLight ?? lightModeTarget` so toolbar and device always agree.
+    public var effectiveSwiftUIPreviewLightMode: Bool {
+        if swiftuiPreviewMode == .simulator {
+            return simulatorAppearanceLight ?? lightModeTarget
+        }
+        switch swiftuiAppearanceOverride {
+        case .match: return lightModeTarget
+        case .dark: return false
+        case .light: return true
+        }
+    }
+    /// Active host-owned human Simulator grants (`GET /api/swiftui/simulators/grants`).
+    public var simGrants: [SimGrantModel] = []
+    /// Discovered local SwiftPM `.executableTarget` items for the active session's cwd (never auto-executed).
+    public var swiftpmExecutableTargets: [SwiftPMExecutableTarget] = []
+    public var selectedMacAppTargetId: String? = nil
+    public var macAppBuildPhase: SwiftUIBuildPhase = .idle
+    public var macAppRunningPID: Int32? = nil
+    public var macAppStatusNote: String = ""
+    public var macAppBuildDiagnostics: [SwiftUICompileDiagnostic] = []
+    public var macAppRawErrorOutput: String = ""
     public var swiftuiBuildPhase: SwiftUIBuildPhase = .idle
     public var swiftuiScrollY: Double = 0
     public var swiftuiMaxScrollY: Double = 0
+
+    /// Returns the active, unrevoked, non-expired human Simulator grant for the given UDID & session (if any).
+    public func activeSimGrant(
+        for udid: String,
+        sessionId: String? = nil,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000.0
+    ) -> SimGrantModel? {
+        guard let sid = sessionId ?? activeSessionId, !sid.isEmpty, !udid.isEmpty else { return nil }
+        return simGrants.first {
+            $0.sessionId == sid &&
+            $0.udid.caseInsensitiveCompare(udid) == .orderedSame &&
+            $0.isActive(nowMs: nowMs)
+        }
+    }
+
+    /// Currently selected SwiftPM executable target in `.macApp` mode (defaults to the first discovered target).
+    public var selectedMacAppTarget: SwiftPMExecutableTarget? {
+        if let selId = selectedMacAppTargetId,
+           let match = swiftpmExecutableTargets.first(where: { $0.id == selId }) {
+            return match
+        }
+        return swiftpmExecutableTargets.first
+    }
     /// Fired whenever `.swiftui` leaves `companionSlots` so the host stops helper/capture processes immediately.
     public var onSwiftUISlotClosed: (() -> Void)?
     /// Fired whenever `activeSessionId` changes so any live workspace `#Preview` is stopped centrally.
@@ -1689,6 +2670,9 @@ public final class WorkspaceState: @unchecked Sendable {
         case .simulator:
             guard let udid = selectedSimulatorUDID else { return nil }
             return SwiftUISourceExtractor.simulatorRunKey(udid: udid)
+        case .macApp:
+            guard macAppBuildPhase == .running, let target = selectedMacAppTarget else { return nil }
+            return SwiftUISourceExtractor.macAppRunKey(packageDir: target.packageDir, targetName: target.name)
         }
     }
     public var terminalScrollLines: Int = 0
@@ -1725,6 +2709,9 @@ public final class WorkspaceState: @unchecked Sendable {
                         focusTarget = .none
                     }
                     onSwiftUISlotClosed?()
+                }
+                if oldValue.contains(.appWindow) && !companionSlots.contains(.appWindow) {
+                    appWindowFilterFocused = false
                 }
             }
         }
@@ -1823,6 +2810,47 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Normalized `[0...1]` desktop anchor center for the draggable Ambient Floating Orb / Capsule (`nil` = default bottom-center).
     public var ambientAnchorNormX: Double? = nil
     public var ambientAnchorNormY: Double? = nil
+    /// Opaque stable display identifier populated by the macOS shell (zero AppKit in `SuperspaceCore`).
+    public var activeDisplayKey: String = ""
+    /// Per-display normalized anchor map (`displayKey -> AmbientAnchorPoint`), persisted in `AppPreferences`.
+    public var ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint] = [:]
+
+    /// Commits a normalized `[0...1]` orb anchor for the active display (if known) and live state.
+    public func commitAmbientAnchor(normX: Double, normY: Double) {
+        let pt = AmbientAnchorPoint(x: normX, y: normY)
+        ambientAnchorNormX = pt.x
+        ambientAnchorNormY = pt.y
+        let key = activeDisplayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty {
+            ambientOrbPositionsByDisplay[key] = pt
+        }
+    }
+
+    /// Updates `activeDisplayKey` and restores that display's saved ambient orb anchor (if any).
+    public func setActiveDisplayKey(_ rawKey: String) {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != activeDisplayKey else { return }
+        let previousKey = activeDisplayKey
+        activeDisplayKey = trimmed
+        if let saved = ambientOrbPositionsByDisplay[trimmed] {
+            ambientAnchorNormX = saved.x
+            ambientAnchorNormY = saved.y
+            markDirty()
+        } else if previousKey.isEmpty && ambientOrbPositionsByDisplay.isEmpty,
+                  let legacyX = ambientAnchorNormX,
+                  let legacyY = ambientAnchorNormY {
+            // Preserve legacy single-display preference on first launch after upgrade AND seed the per-display map
+            // so switching Display A -> Display B -> Display A retains Display A's original anchor.
+            let pt = AmbientAnchorPoint(x: legacyX, y: legacyY)
+            ambientAnchorNormX = pt.x
+            ambientAnchorNormY = pt.y
+            ambientOrbPositionsByDisplay[trimmed] = pt
+        } else {
+            ambientAnchorNormX = nil
+            ambientAnchorNormY = nil
+            markDirty()
+        }
+    }
     /// True while the user is actively dragging the collapsed Ambient Floating Orb / Capsule across the screen.
     public var isDraggingAmbientCapsule: Bool = false
     /// Last rendered Sky Orb center and diameter in flipped window points (used for 3D pointer gaze & directional pokes).
@@ -1873,12 +2901,45 @@ public final class WorkspaceState: @unchecked Sendable {
     public let skyOrbAnimator = LivingOrbAnimator()
     /// User-chosen Companion eye color palette (persisted in `AppPreferences`, mirrored to `skyOrbAnimator.eyeColor`).
     public private(set) var companionEyeColor: LivingOrbEyeColor = .glacier
+    /// User-chosen Living Glass Orb optical vessel material finish (persisted in `AppPreferences`, mirrored to `skyOrbAnimator.vesselFinish`).
+    public private(set) var companionVesselFinish: LivingOrbVesselFinish = .obsidian
+    /// Controls how lively or restrained autonomous companion emotes and hover micro-pokes are.
+    public var companionExpressivity: LivingOrbExpressivity = .balanced {
+        didSet {
+            skyOrbAnimator.expressivity = companionExpressivity
+        }
+    }
+    /// Controls the calm resting projection displayed when agents are idle.
+    public var companionIdleStyle: LivingOrbIdleStyle = .eyes
 
     public func setCompanionEyeColor(_ color: LivingOrbEyeColor, triggerFeedback: Bool = false) {
         companionEyeColor = color
         skyOrbAnimator.eyeColor = color
         if triggerFeedback && skyOrbAnimator.projB == .eyes && !isCompanionOrbProtected {
             skyOrbAnimator.triggerAnticipationBlink()
+        }
+        markDirty()
+    }
+
+    public func setCompanionVesselFinish(_ finish: LivingOrbVesselFinish) {
+        companionVesselFinish = finish
+        skyOrbAnimator.vesselFinish = finish
+        markDirty()
+    }
+
+    public func applyCompanionPreset(_ preset: LivingOrbPreset, triggerFeedback: Bool = true) {
+        companionVesselFinish = preset.vesselFinish
+        skyOrbAnimator.vesselFinish = preset.vesselFinish
+        companionIdleStyle = preset.idleStyle
+        companionExpressivity = preset.expressivity
+        companionEyeColor = preset.eyeColor
+        skyOrbAnimator.eyeColor = preset.eyeColor
+        if triggerFeedback && !isCompanionOrbProtected {
+            skyOrbAnimator.triggerDecisionZeroPulse(expressivity: preset.expressivity)
+            if preset.idleStyle == .eyes || skyOrbAnimator.projB == .eyes {
+                skyOrbAnimator.applyHoverPerk(normX: 0.35)
+                skyOrbAnimator.triggerAnticipationBlink()
+            }
         }
         markDirty()
     }
@@ -2001,6 +3062,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var selectedAppWindowID: UInt32? = nil
     public var capturedAppWindow: CapturedAppWindowInfo? = nil
     public var appWindowPermissionGranted: Bool = true
+    public var appWindowFilterQuery: String = ""
+    public var appWindowFilterFocused: Bool = false
     public var appWindowScrollY: Float = 0
     public var appWindowMaxScrollY: Float = 0
     public var hasAppWindowSlotOpen: Bool { companionSlots.contains(.appWindow) }
@@ -2009,6 +3072,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onRequestScreenCapturePermission: (() -> Void)?
     public var onFocusCapturedApp: (() -> Void)?
     public var onStopAppWindowCapture: (() -> Void)?
+    public var onSnapCapturedAppWindow: (() -> Void)?
 
     // Frame telemetry (for live HUD & benchmark report)
     public var lastFrameIntervalMs: Double = 8.33
@@ -2056,6 +3120,8 @@ public final class WorkspaceState: @unchecked Sendable {
         if let maxDiff = scene.diffMaxScrollY {
             diffMaxScrollY = maxDiff
             diffScrollY = max(0, min(diffMaxScrollY, diffScrollY))
+            if diffScrollSpring.target > diffMaxScrollY { diffScrollSpring.target = diffMaxScrollY }
+            if diffScrollSpring.position > diffMaxScrollY { diffScrollSpring.snap(to: diffMaxScrollY) }
         }
         if let maxSettings = scene.settingsMaxScrollY {
             settingsMaxScrollY = maxSettings
@@ -2073,9 +3139,19 @@ public final class WorkspaceState: @unchecked Sendable {
             orchestrationMaxScrollY = maxOrch
             orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollY))
         }
+        if let maxFlow = scene.flowMaxScrollY {
+            flowMaxScrollY = maxFlow
+            flowScrollY = max(0, min(flowMaxScrollY, flowScrollY))
+        }
         if let maxSwiftUI = scene.swiftuiMaxScrollY {
             swiftuiMaxScrollY = maxSwiftUI
             swiftuiScrollY = max(0, min(swiftuiMaxScrollY, swiftuiScrollY))
+        }
+        if let maxFileViewer = scene.fileViewerMaxScrollY {
+            fileViewerMaxScrollY = maxFileViewer
+            fileViewerScrollY = max(0, min(fileViewerMaxScrollY, fileViewerScrollY))
+            if fileViewerScrollSpring.target > fileViewerMaxScrollY { fileViewerScrollSpring.target = fileViewerMaxScrollY }
+            if fileViewerScrollSpring.position > fileViewerMaxScrollY { fileViewerScrollSpring.snap(to: fileViewerMaxScrollY) }
         }
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll
@@ -2204,7 +3280,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if !sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .vivid
             }
-        case .diffs, .terminal, .settings, .appWindow, .orchestration, .swiftui:
+        case .flow, .diffs, .terminal, .settings, .appWindow, .orchestration, .swiftui, .fileViewer:
             if sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .nativeSurface
             }
@@ -2252,9 +3328,12 @@ public final class WorkspaceState: @unchecked Sendable {
         scrollSpring.isSettled &&
         artifactScrollSpring.isSettled &&
         diffScrollSpring.isSettled &&
+        fileViewerScrollSpring.isSettled &&
         settingsScrollSpring.isSettled &&
         sidebarScrollSpring.isSettled &&
         orchestrationScrollSpring.isSettled &&
+        flowScrollSpring.isSettled &&
+        flowBannerSpring.isSettled &&
         sidebarHandleYSpring.isSettled &&
         chatHandleYSpring.isSettled &&
         sidebarHandleFocusSpring.isSettled &&
@@ -2310,7 +3389,11 @@ public final class WorkspaceState: @unchecked Sendable {
             if voiceRecording && !voiceModeMuted {
                 return (.listening, voiceAudioLevel)
             }
-            return (.eyes, 0)
+            switch companionIdleStyle {
+            case .eyes: return (.eyes, 0)
+            case .horizon: return (.calm, 0)
+            case .eclipse: return (.lunarEclipse, 0)
+            }
         }
         if voiceRecording {
             return (.listening, voiceAudioLevel)
@@ -2330,9 +3413,16 @@ public final class WorkspaceState: @unchecked Sendable {
             return resolveWorkingOrbState(promptOverride: nil)
         }
         if ambientPointerHovering || heroCompanionVisible {
-            return (.eyes, 0)
+            switch companionIdleStyle {
+            case .eyes: return (.eyes, 0)
+            case .horizon: return (.calm, 0)
+            case .eclipse: return (.lunarEclipse, 0)
+            }
         }
-        return (.calm, 0)
+        switch companionIdleStyle {
+        case .eyes, .horizon: return (.calm, 0)
+        case .eclipse: return (.lunarEclipse, 0)
+        }
     }
 
     private func resolveWorkingOrbState(promptOverride: String?) -> (projection: LivingOrbProjection, audioLevel: Float) {
@@ -2486,6 +3576,9 @@ public final class WorkspaceState: @unchecked Sendable {
     @discardableResult
     public func triggerSkyOrbReaction(_ reaction: LivingOrbReaction) -> Bool {
         invalidatePendingAffect()
+        if companionExpressivity == .quiet && !reaction.isProtectedShowcase {
+            return false
+        }
         let canPlayReaction = !skyOrbAnimator.isShowcaseRunning
             && !skyOrbAnimator.hasSyncedSpeechCue
             && livePendingCount == 0
@@ -2585,6 +3678,32 @@ public final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
+    /// Glances briefly right toward newly arrived proof/artifacts with a subtle completion nod,
+    /// then settles cleanly back to center and 0Hz idle suspension.
+    public func triggerProofReadyGlance(duration: Double = 1.6) {
+        guard !isCompanionOrbProtected else { return }
+        triggerStageGlance(normX: 0.64, normY: 0.08, duration: duration)
+        if companionExpressivity != .quiet && skyOrbAnimator.projB == .eyes && !skyOrbAnimator.hasActiveChoreography {
+            skyOrbAnimator.applyCuriousHeadCock(direction: 0.7)
+        }
+    }
+
+    /// Warm serene breathe envelope (`<= 1.2s`) when Flow transitions into Decision Zero ("All clear").
+    public func triggerDecisionZeroPulse() {
+        guard !isCompanionOrbProtected else { return }
+        skyOrbAnimator.expressivity = companionExpressivity
+        skyOrbAnimator.triggerDecisionZeroPulse(expressivity: companionExpressivity)
+        markDirty()
+    }
+
+    /// Gentle empathetic micro-dip envelope (`<= 1.2s`) when a command or build enters an error state.
+    public func triggerErrorWince() {
+        guard !isCompanionOrbProtected else { return }
+        skyOrbAnimator.expressivity = companionExpressivity
+        skyOrbAnimator.triggerErrorWince(expressivity: companionExpressivity)
+        markDirty()
+    }
+
     /// Converts a pointer-originated window coordinate (flipped AppKit Y) into a normalized
     /// `[-1, 1]` offset (`+Y` up) relative to the last rendered Sky Orb center and diameter.
     public func normalizedOrbPokeOffset(forPointerPoint pt: CGPoint) -> CGPoint? {
@@ -2609,6 +3728,16 @@ public final class WorkspaceState: @unchecked Sendable {
 
         if isCompanionOrbProtected {
             resetPokeCombo()
+            markDirty()
+            return skyOrbAnimator.emoteB
+        }
+
+        // In Quiet expressivity mode, keep tactile recoil subtle without unsolicited playful emotes
+        if companionExpressivity == .quiet {
+            resetPokeCombo()
+            if skyOrbAnimator.projB == .eyes {
+                skyOrbAnimator.triggerAnticipationBlink()
+            }
             markDirty()
             return skyOrbAnimator.emoteB
         }
@@ -2682,6 +3811,7 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Non-blocking, zero cloud, strictly presentation-only; invalidates stale work immediately before throttling.
     public func evaluateAffect(text: String, trigger: LivingOrbAffectTrigger) {
         invalidatePendingAffect()
+        guard companionExpressivity != .quiet else { return }
         guard !voiceRecording, !isSpeakingReply, livePendingCount == 0, pendingRequests.isEmpty else { return }
         guard !skyOrbAnimator.isShowcaseRunning, !skyOrbAnimator.hasSyncedSpeechCue else { return }
         let expectedSessionId = activeSessionId
@@ -2699,6 +3829,9 @@ public final class WorkspaceState: @unchecked Sendable {
 
     /// Applies an ephemeral on-device affect cue if no higher-priority runtime state or explicit agent cue is active.
     public func applyLocalAffectDirective(_ directive: LivingOrbAffectDirective) {
+        if companionExpressivity == .quiet {
+            return
+        }
         if livePendingCount > 0 || !pendingRequests.isEmpty || voiceRecording || isSpeakingReply {
             return
         }
@@ -2784,7 +3917,8 @@ public final class WorkspaceState: @unchecked Sendable {
         }
         let changedEnd = newU.count - suff
         let insertedAtCaret = pos > pref && pos <= changedEnd && newU[pos - 1] == 0x3F
-        if skyOrbAnimator.projB == .eyes && !skyOrbAnimator.hasActiveChoreography
+        if companionExpressivity != .quiet
+            && skyOrbAnimator.projB == .eyes && !skyOrbAnimator.hasActiveChoreography
             && insertedAtCaret && (uptime - lastQuestionCockUptime) >= 1.2 {
             lastQuestionCockUptime = uptime
             skyOrbAnimator.applyCuriousHeadCock(direction: 1.0)
@@ -2835,6 +3969,10 @@ public final class WorkspaceState: @unchecked Sendable {
         if isCompanionOrbProtected {
             return
         }
+        if companionExpressivity == .quiet {
+            skyOrbAnimator.setLookTarget(x: normX, y: normY)
+            return
+        }
         if enteredNearOrb
             && skyOrbAnimator.projB == .eyes
             && !skyOrbAnimator.hasActiveChoreography {
@@ -2862,7 +4000,11 @@ public final class WorkspaceState: @unchecked Sendable {
             backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil,
             ambientAnchorNormX: ambientAnchorNormX,
             ambientAnchorNormY: ambientAnchorNormY,
-            companionEyeColor: companionEyeColor
+            ambientOrbPositionsByDisplay: ambientOrbPositionsByDisplay.isEmpty ? nil : ambientOrbPositionsByDisplay,
+            companionEyeColor: companionEyeColor,
+            companionVesselFinish: companionVesselFinish,
+            companionExpressivity: companionExpressivity,
+            companionIdleStyle: companionIdleStyle
         )
     }
 
@@ -2870,13 +4012,16 @@ public final class WorkspaceState: @unchecked Sendable {
     public var canSuspendTo0Hz: Bool {
         if !allSpringsSettled { return false }
         if livePhase == "working" || livePhase == "starting" { return false }
-        if companionSlots.contains(.swiftui) && swiftuiBuildPhase == .compiling { return false }
+        if companionSlots.contains(.swiftui) && (swiftuiBuildPhase == .compiling || macAppBuildPhase == .compiling) { return false }
         // Keep 120Hz active for the live coral audio-reactive ring during active recording
         // or while the monumental Voice Mode companion orb is breathing on stage;
         // `.standbyWake` runs off-GPU on the audio thread and intentionally allows 0Hz idle suspension.
         if voiceRecording || voiceModeActive || isSpeakingReply { return false }
         if newSessionSheet.isOpen || pairHostSheet.isOpen { return false }
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
+            return false
+        }
+        if withdrawnBannerItem != nil {
             return false
         }
         if copiedBadgeId != nil && elapsedTime < copiedBadgeExpiry {
@@ -2909,11 +4054,11 @@ public final class WorkspaceState: @unchecked Sendable {
         if companionSlots.contains(.shader) && sceneMode.isContinuouslyAnimatedShader {
             return false
         }
-        // Keep 120Hz alive while Constellation is open AND has live motion (working/needs-you orbs or active replay);
-        // suspend cleanly to 0Hz idle when all orbs are settled and replay is paused!
+        // Keep 120Hz alive while Constellation is open AND has live motion (actively working orbs or active replay);
+        // suspend cleanly to 0Hz idle once springs/replay/orb motion settle — never spin 120Hz purely for static needsYouCount!
         if companionSlots.contains(.orchestration) {
             if orchestrationReplayPlaying { return false }
-            if let snap = orchestrationSnapshot, (snap.activeCount > 0 || snap.needsYouCount > 0) {
+            if let snap = orchestrationSnapshot, snap.activeCount > 0 {
                 return false
             }
         }
@@ -3027,9 +4172,71 @@ public final class WorkspaceState: @unchecked Sendable {
            let targetId = autoPresentArtifactId, !targetId.isEmpty,
            let art = parsed.first(where: { $0.id == targetId }),
            BackdropConfig.parse(fromArtifact: art) == nil {
+            // Focus ownership & safety invariant (P1-1): NEVER hijack blocking runtime approvals, Settings,
+            // modal sheets, Voice Mode, or Orb Quick Menu when an artifact snapshot arrives!
+            let hasProtectedOverlay = !pendingRequests.isEmpty
+                || livePendingCount > 0
+                || settingsOpen
+                || companionSlots.contains(.settings)
+                || newSessionSheet.isOpen
+                || pairHostSheet.isOpen
+                || voiceModeActive
+                || showOrbQuickMenu
+            if hasProtectedOverlay {
+                if let existing = pendingPeekOffer,
+                   ProofSignalKind.fromPendingOfferKind(existing.kind).priorityRank > ProofSignalKind.fromPendingOfferKind(art.kind).priorityRank {
+                    markDirty()
+                    return
+                }
+                pendingPeekOffer = (artifactId: art.id, title: art.title, kind: art.kind)
+                markDirty()
+                return
+            }
+
+            let isShowingScratchpad = (
+                prevSelected == nil ||
+                prevSelected?.id == Self.defaultNativeSurface.id ||
+                prevSelected?.title.lowercased().contains("scratchpad") == true
+            )
+            // Focus ownership invariant: when both companion slots are already occupied and the
+            // incoming artifact needs a different slot kind, NEVER clobber `companionSlots[0]`!
+            // Surface a quiet dismissible Peek pill (`pendingPeekOffer`) instead.
+            let targetSlotKind: CompanionSlotKind? = {
+                if art.kind == "swiftui" { return .swiftui }
+                if art.kind == "visual" || art.kind == "preview" { return .web }
+                if art.kind == "surface" || art.kind == "document" || art.kind == "decision" { return .surface }
+                return nil
+            }()
+            // Focus ownership invariant: NEVER silently clobber an occupied slot or a user's currently open
+            // non-scratchpad artifact when a different background artifact arrives — offer a quiet Peek pill instead.
+            if let needed = targetSlotKind {
+                let isSameArtifact = (selectedArtifactId == art.id) || (needed == .swiftui && selectedSwiftUIArtifactId == art.id)
+                let slotAlreadyOccupiedByOtherContent: Bool = {
+                    guard companionSlots.contains(needed), !isSameArtifact else { return false }
+                    if needed == .surface && isShowingScratchpad { return false }
+                    return true
+                }()
+                let canReplaceScratchpad = (needed == .web && companionSlots.contains(.surface) && isShowingScratchpad)
+                let wouldOverflowSlots = !companionSlots.contains(needed) && companionSlots.count >= 2 && !canReplaceScratchpad
+                if wouldOverflowSlots || slotAlreadyOccupiedByOtherContent {
+                    if let existing = pendingPeekOffer,
+                       ProofSignalKind.fromPendingOfferKind(existing.kind).priorityRank > ProofSignalKind.fromPendingOfferKind(art.kind).priorityRank {
+                        markDirty()
+                        return
+                    }
+                    pendingPeekOffer = (artifactId: art.id, title: art.title, kind: art.kind)
+                    triggerProofReadyGlance()
+                    markDirty()
+                    return
+                }
+            }
+
             selectedArtifactId = art.id
-            // Glance subtly rightward toward the newly materialized artifact on the open stage
-            triggerStageGlance(normX: 0.68, normY: 0.08, duration: 2.2)
+            if pendingPeekOffer?.artifactId == art.id {
+                pendingPeekOffer = nil
+            }
+            // Finite proof-ready glance + completion nod toward the newly materialized artifact
+            triggerProofReadyGlance()
             if undoableArtifactEdit?.artifactId != art.id {
                 undoableArtifactEdit = nil
             }
@@ -3044,22 +4251,14 @@ public final class WorkspaceState: @unchecked Sendable {
                     if companionSlots.isEmpty {
                         companionSlots = [.swiftui]
                         activeFullscreenSlotIndex = 0
-                    } else if companionSlots.count < 2 {
+                    } else {
                         companionSlots.append(.swiftui)
                         activeFullscreenSlotIndex = companionSlots.count - 1
-                    } else {
-                        companionSlots[0] = .swiftui
-                        activeFullscreenSlotIndex = 0
                     }
                 } else if let idx = companionSlots.firstIndex(of: .swiftui) {
                     activeFullscreenSlotIndex = idx
                 }
             } else if art.kind == "visual" || art.kind == "preview" {
-                let isShowingScratchpad = (
-                    prevSelected == nil ||
-                    prevSelected?.id == Self.defaultNativeSurface.id ||
-                    prevSelected?.title.lowercased().contains("scratchpad") == true
-                )
                 if !companionSlots.contains(.web) {
                     if companionSlots.isEmpty || (companionSlots == [.surface] && isShowingScratchpad) {
                         companionSlots = [.web]
@@ -3067,12 +4266,9 @@ public final class WorkspaceState: @unchecked Sendable {
                     } else if let surfIdx = companionSlots.firstIndex(of: .surface), isShowingScratchpad {
                         companionSlots[surfIdx] = .web
                         activeFullscreenSlotIndex = surfIdx
-                    } else if companionSlots.count < 2 {
+                    } else {
                         companionSlots.append(.web)
                         activeFullscreenSlotIndex = companionSlots.count - 1
-                    } else {
-                        companionSlots[0] = .web
-                        activeFullscreenSlotIndex = 0
                     }
                 } else if let webIdx = companionSlots.firstIndex(of: .web) {
                     activeFullscreenSlotIndex = webIdx
@@ -3087,12 +4283,9 @@ public final class WorkspaceState: @unchecked Sendable {
                     if companionSlots.isEmpty {
                         companionSlots = [.surface]
                         activeFullscreenSlotIndex = 0
-                    } else if companionSlots.count < 2 {
+                    } else {
                         companionSlots.append(.surface)
                         activeFullscreenSlotIndex = companionSlots.count - 1
-                    } else {
-                        companionSlots[0] = .surface
-                        activeFullscreenSlotIndex = 0
                     }
                 } else if let surfIdx = companionSlots.firstIndex(of: .surface) {
                     activeFullscreenSlotIndex = surfIdx
@@ -3408,9 +4601,23 @@ public final class WorkspaceState: @unchecked Sendable {
         scrollSpring.step(dt: dt)
         artifactScrollSpring.step(dt: dt)
         diffScrollSpring.step(dt: dt)
+        fileViewerScrollSpring.step(dt: dt)
         settingsScrollSpring.step(dt: dt)
         sidebarScrollSpring.step(dt: dt)
         orchestrationScrollSpring.step(dt: dt)
+        flowScrollSpring.step(dt: dt)
+        if let banner = withdrawnBannerItem {
+            if elapsedTime - banner.shownAt >= 2.4 && flowBannerSpring.target > 0.5 {
+                flowBannerSpring.animate(to: 0.0)
+            }
+            flowBannerSpring.step(dt: dt)
+            if flowBannerSpring.target < 0.1 && flowBannerSpring.position < 0.02 && flowBannerSpring.isSettled {
+                withdrawnBannerItem = nil
+                flowBannerSpring.snap(to: 0.0)
+            }
+        } else {
+            flowBannerSpring.step(dt: dt)
+        }
         if orchestrationReplayPlaying, let snap = orchestrationSnapshot, !snap.events.isEmpty {
             if elapsedTime >= orchestrationReplayAdvanceAt {
                 let current = orchestrationReplayStep ?? -1
@@ -3521,9 +4728,11 @@ public final class WorkspaceState: @unchecked Sendable {
         threadScrollY = max(0, min(threadMaxScrollY, scrollSpring.position))
         artifactScrollY = max(0, min(artifactMaxScrollY, artifactScrollSpring.position))
         diffScrollY = max(0, min(diffMaxScrollY, diffScrollSpring.position))
+        fileViewerScrollY = max(0, min(fileViewerMaxScrollY, fileViewerScrollSpring.position))
         settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollSpring.position))
         sidebarScrollY = max(0, min(sidebarMaxScrollY, sidebarScrollSpring.position))
         orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollSpring.position))
+        flowScrollY = max(0, min(flowMaxScrollY, flowScrollSpring.position))
     }
 
     /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck.
@@ -4071,4 +5280,213 @@ public final class WorkspaceState: @unchecked Sendable {
             needsYouCount: 1
         )
     }()
+
+    // MARK: - Adaptive Flow Surface State Helpers
+
+    public var effectiveFlowSnapshot: FlowSnapshotModel? {
+        flowSnapshot ?? (demoMode ? SuperspaceClient.demoFlowSnapshot : nil)
+    }
+
+    /// Host-owned runtime needs-you count ONLY (never merges agent-authored structured decisions into amber attention).
+    public var flowNeedsYouCount: Int {
+        if let snap = effectiveFlowSnapshot {
+            return snap.needsYouCount
+        }
+        let sessionWaiting = sessions.filter { $0.needsAttention }.count
+        return max(sessionWaiting, pendingRequests.count)
+    }
+
+    /// Composes a concise spoken Ari Voice Pulse briefing from the host-owned Flow snapshot
+    /// (or falls back cleanly to live session/request counts when Flow has not hydrated yet).
+    public func composeVoicePulseBrief() -> String {
+        if let snap = effectiveFlowSnapshot {
+            return snap.composeVoicePulseBrief()
+        }
+        let workingStreams = sessions.filter { $0.status == "working" }.map { s in
+            FlowStreamModel(
+                sessionId: s.id,
+                title: s.title,
+                projectName: s.projectName,
+                backend: s.backend,
+                state: .working,
+                summary: s.glance ?? s.agentNote ?? "",
+                ephemeralStep: s.glance
+            )
+        }
+        let syntheticFocus: FlowItemModel? = pendingRequests.first.map { req in
+            FlowItemModel(
+                id: "req:\(req.requestId)",
+                kind: req.kind == "plan" ? .plan : (req.kind == "question" ? .question : .approval),
+                sessionId: activeSessionId ?? "",
+                sessionTitle: activeSession?.title ?? "Session",
+                projectName: activeSession?.projectName ?? "Superspace",
+                backend: activeSession?.backend,
+                revision: req.revision ?? "1",
+                title: ApprovalCardView.formattedHeaderTitle(for: req),
+                summary: req.description ?? req.inputSummary,
+                createdAt: 0,
+                defaultToNo: req.defaultToNo,
+                requestId: req.requestId
+            )
+        }
+        let fallback = FlowSnapshotModel(
+            generatedAt: 0,
+            focus: syntheticFocus,
+            decisions: syntheticFocus.map { [$0] } ?? [],
+            snoozed: [],
+            streams: workingStreams,
+            outcomes: [],
+            workingCount: workingStreams.count,
+            needsYouCount: flowNeedsYouCount,
+            openDecisionCount: 0
+        )
+        return fallback.composeVoicePulseBrief()
+    }
+
+    /// Companion slot kind opened specifically as a Flow proof peek so Escape only closes Flow-owned proof slots.
+    public var flowPeekedSlotKind: CompanionSlotKind? = nil
+
+    /// Exact item announced by the most recent Ari Voice Pulse briefing so follow-up commands
+    /// (`show proof`, `snooze`, `open thread`) bind strictly to what Ari announced and never silently retarget!
+    public var lastAnnouncedPulseItem: (id: String, sessionId: String, revision: String, proof: FlowProofRefModel?)? = nil
+
+    /// Dedicated focus-only callback for focusing a running macOS app window WITHOUT starting screen capture.
+    public var onFocusAppWindowOnly: ((UInt32) -> Void)?
+
+    public func resolvedSpaceArtifact(id: String) -> SpaceArtifact? {
+        if let found = spaceArtifacts.first(where: { $0.id == id }) {
+            return found
+        }
+        if demoMode {
+            if id == SuperspaceClient.demoDecisionArtifactId {
+                return SuperspaceClient.demoDecisionArtifact
+            }
+            if id == SuperspaceClient.demoComparisonArtifactId {
+                return SuperspaceClient.demoComparisonArtifact
+            }
+        }
+        return nil
+    }
+
+    /// Current focused Flow item resolved strictly by stable item ID (`selectedFlowItemId`).
+    public var currentFocusedFlowItem: FlowItemModel? {
+        guard let snap = effectiveFlowSnapshot else { return nil }
+        return resolvedFocusedFlowItem(in: snap)
+    }
+
+    /// Returns the active Overview project filter ONLY when multiple distinct projects exist
+    /// and the selected filter is still present; otherwise auto-falls back to `nil` (`All`).
+    public func resolvedFlowProjectFilter(in snapshot: FlowSnapshotModel) -> String? {
+        let projects = snapshot.digest?.distinctProjects ?? []
+        guard projects.count > 1,
+              let selected = flowSelectedProjectFilter,
+              projects.contains(selected) else {
+            return nil
+        }
+        return selected
+    }
+
+    /// Resolves the active Focus item strictly by stable item ID (`selectedFlowItemId`),
+    /// falling back to `snapshot.focus ?? snapshot.decisions.first`. Never indexes by list position!
+    public func resolvedFocusedFlowItem(in snapshot: FlowSnapshotModel) -> FlowItemModel? {
+        if let selId = selectedFlowItemId {
+            if let match = snapshot.decisions.first(where: { $0.id == selId }) {
+                return match
+            }
+            if flowShowSnoozed, let snoozedMatch = snapshot.snoozed.first(where: { $0.id == selId }) {
+                return snoozedMatch
+            }
+        }
+        if let focus = snapshot.focus, snapshot.decisions.contains(where: { $0.id == focus.id }) {
+            return focus
+        }
+        return snapshot.decisions.first
+    }
+
+    /// Ordered stable IDs currently navigable via `J`/`K` in the active Flow mode.
+    public func navigableFlowIds(in snapshot: FlowSnapshotModel) -> [String] {
+        switch flowDisplayMode {
+        case .focus:
+            if !snapshot.decisions.isEmpty {
+                return snapshot.decisions.map(\.id)
+            }
+            if flowShowSnoozed {
+                return snapshot.snoozed.map(\.id)
+            }
+            return []
+        case .overview:
+            let activeProject = resolvedFlowProjectFilter(in: snapshot)
+            let visibleStreams = activeProject.map { proj in
+                snapshot.streams.filter { $0.projectName == proj }
+            } ?? snapshot.streams
+            let needsYou = visibleStreams.filter { $0.state == .needsYou }
+            let working = visibleStreams.filter { $0.state == .working }
+            let ready = visibleStreams.filter { $0.state == .ready }
+            let ordered = needsYou + working + ready
+            if !ordered.isEmpty {
+                return ordered.map(\.sessionId)
+            }
+            return visibleStreams.map(\.sessionId)
+        }
+    }
+
+    /// Applies a refreshed `FlowSnapshotModel` while preserving stable-ID selection across removals,
+    /// and surfacing a calm dissolving `"Resolved by worker"` whisper when the focused item is withdrawn.
+    public func applyFlowSnapshot(_ next: FlowSnapshotModel) {
+        let prevSnap = flowSnapshot
+        let prevFocusedItem: FlowItemModel? = {
+            guard let prev = prevSnap else { return nil }
+            return resolvedFocusedFlowItem(in: prev)
+        }()
+
+        flowSnapshot = next
+
+        // Auto-reset Overview project filter back to "All" when <= 1 project exists or the selected project disappeared.
+        if let selProject = flowSelectedProjectFilter {
+            let distinct = next.digest?.distinctProjects ?? []
+            if distinct.count <= 1 || !distinct.contains(selProject) {
+                flowSelectedProjectFilter = nil
+            }
+        }
+
+        let nextDecisionIds = Set(next.decisions.map(\.id))
+        let nextSnoozedIds = Set(next.snoozed.map(\.id))
+        let nextStreamIds = Set(navigableFlowIds(in: next))
+
+        if flowDisplayMode == .overview {
+            if let sel = selectedFlowItemId, nextStreamIds.contains(sel) {
+                // Keep exact stable stream ID selected across reorders/removals.
+            } else {
+                selectedFlowItemId = navigableFlowIds(in: next).first
+            }
+        } else {
+            if let sel = selectedFlowItemId,
+               nextDecisionIds.contains(sel) || (flowShowSnoozed && nextSnoozedIds.contains(sel)) {
+                // Stable-ID survival: keep cursor pinned to the exact same item even when earlier items disappear.
+            } else {
+                if let prevItem = prevFocusedItem,
+                   prevItem.kind == .decision,
+                   !nextDecisionIds.contains(prevItem.id),
+                   !nextSnoozedIds.contains(prevItem.id),
+                   !recentlyActedFlowItemIds.contains(prevItem.id),
+                   let artId = prevItem.artifactId,
+                   let art = resolvedSpaceArtifact(id: artId),
+                   art.reviewState == "withdrawn" || (DecisionPayloadModel.parse(from: art.content)?.withdrawnAt != nil) {
+                    withdrawnBannerItem = (id: prevItem.id, title: prevItem.title, shownAt: elapsedTime)
+                    flowBannerSpring.snap(to: 0.05)
+                    flowBannerSpring.animate(to: 1.0)
+                }
+                selectedFlowItemId = next.focus?.id ?? next.decisions.first?.id
+            }
+        }
+
+        // Prune acted IDs that have settled out of the active decisions list.
+        recentlyActedFlowItemIds = recentlyActedFlowItemIds.filter { nextDecisionIds.contains($0) }
+
+        // Warm serene Decision Zero pulse when Flow transitions cleanly from pending decisions to All clear
+        if let prev = prevSnap, !prev.decisions.isEmpty, next.decisions.isEmpty {
+            triggerDecisionZeroPulse()
+        }
+        markDirty()
+    }
 }

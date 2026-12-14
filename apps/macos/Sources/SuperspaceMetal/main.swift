@@ -124,6 +124,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
             wsState.ambientAnchorNormX = savedPrefs.ambientAnchorNormX
             wsState.ambientAnchorNormY = savedPrefs.ambientAnchorNormY
+            wsState.ambientOrbPositionsByDisplay = savedPrefs.ambientOrbPositionsByDisplay ?? [:]
             wsState.fiveFingerSpaceGesture = savedPrefs.fiveFingerSpaceGesture
             wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
             wsState.wakePhrase = savedPrefs.wakePhrase
@@ -133,6 +134,9 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.voiceReplyPersona = savedPrefs.voiceReplyPersona
             wsState.setLightMode(savedPrefs.lightMode, immediate: true)
             wsState.setCompanionEyeColor(savedPrefs.companionEyeColor)
+            wsState.setCompanionVesselFinish(savedPrefs.companionVesselFinish)
+            wsState.companionExpressivity = savedPrefs.companionExpressivity
+            wsState.companionIdleStyle = savedPrefs.companionIdleStyle
             wsState.backdropConfig.style = savedPrefs.backdropStyle
             if let savedEnv = savedPrefs.backdropEnvironment {
                 wsState.backdropConfig.environment = savedEnv

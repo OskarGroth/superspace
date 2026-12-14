@@ -128,6 +128,199 @@ public enum LivingOrbEyeColor: Int, CaseIterable, Codable, Equatable, Sendable {
     }
 }
 
+/// User-customizable Living Glass Orb optical vessel material finish
+/// (packed in bits `9..10` of `fillColor.x`; `0` = Obsidian default, 100% backwards-compatible).
+public enum LivingOrbVesselFinish: Int, CaseIterable, Codable, Equatable, Sendable {
+    case obsidian = 0
+    case mercury = 1
+    case quartz = 2
+    case bronze = 3
+
+    public var id: String {
+        switch self {
+        case .obsidian: return "obsidian"
+        case .mercury: return "mercury"
+        case .quartz: return "quartz"
+        case .bronze: return "bronze"
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .obsidian: return "Obsidian"
+        case .mercury: return "Mercury"
+        case .quartz: return "Quartz"
+        case .bronze: return "Bronze"
+        }
+    }
+
+    /// Quiet studio swatch color used by Settings UI material pills.
+    public var swatchColor: SIMD4<Float> {
+        switch self {
+        case .obsidian: return SIMD4<Float>(0.18, 0.19, 0.22, 1.0)
+        case .mercury:  return SIMD4<Float>(0.76, 0.79, 0.84, 1.0)
+        case .quartz:   return SIMD4<Float>(0.88, 0.90, 0.94, 1.0)
+        case .bronze:   return SIMD4<Float>(0.58, 0.48, 0.39, 1.0)
+        }
+    }
+
+    public init?(name: String) {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "obsidian", "default", "dark": self = .obsidian
+        case "mercury", "silver", "chrome": self = .mercury
+        case "quartz", "crystal", "frost": self = .quartz
+        case "bronze", "titanium", "warm": self = .bronze
+        default: return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let str = try? single.decode(String.self), let parsed = LivingOrbVesselFinish(name: str) {
+            self = parsed
+            return
+        }
+        if let raw = try? single.decode(Int.self), let parsed = LivingOrbVesselFinish(rawValue: raw) {
+            self = parsed
+            return
+        }
+        self = .obsidian
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var single = encoder.singleValueContainer()
+        try single.encode(id)
+    }
+}
+
+/// Controls how lively or restrained the Companion's autonomous emotes and micro-reactions are.
+public enum LivingOrbExpressivity: String, CaseIterable, Codable, Equatable, Sendable {
+    case quiet
+    case balanced
+    case playful
+
+    public var label: String {
+        switch self {
+        case .quiet: return "Quiet"
+        case .balanced: return "Balanced"
+        case .playful: return "Playful"
+        }
+    }
+
+    /// Finite micro-presence envelope amplitude multiplier (`Quiet: 0.35x`, `Balanced: 1.0x`, `Playful: 1.35x`).
+    public var envelopeScale: Float {
+        switch self {
+        case .quiet: return 0.35
+        case .balanced: return 1.0
+        case .playful: return 1.35
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let raw = try? single.decode(String.self),
+           let parsed = LivingOrbExpressivity(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            self = parsed
+            return
+        }
+        self = .balanced
+    }
+}
+
+/// Controls the calm resting projection displayed inside the Living Glass Orb when agents are idle.
+public enum LivingOrbIdleStyle: String, CaseIterable, Codable, Equatable, Sendable {
+    case eyes
+    case horizon
+    case eclipse
+
+    public var label: String {
+        switch self {
+        case .eyes: return "Eyes"
+        case .horizon: return "Horizon"
+        case .eclipse: return "Eclipse"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let raw = try? single.decode(String.self),
+           let parsed = LivingOrbIdleStyle(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            self = parsed
+            return
+        }
+        self = .eyes
+    }
+}
+
+/// Curated 1-click Superspace Companion Orb studio presets combining vessel finish,
+/// resting idle projection, expressivity, and studio cabochon eye tint.
+public enum LivingOrbPreset: String, CaseIterable, Equatable, Sendable {
+    case obsidianCalm
+    case mercuryPlayful
+    case quartzMinimal
+    case bronzeStudio
+
+    public var label: String {
+        switch self {
+        case .obsidianCalm: return "Obsidian Calm"
+        case .mercuryPlayful: return "Mercury Playful"
+        case .quartzMinimal: return "Quartz Minimal"
+        case .bronzeStudio: return "Bronze Studio"
+        }
+    }
+
+    public var vesselFinish: LivingOrbVesselFinish {
+        switch self {
+        case .obsidianCalm: return .obsidian
+        case .mercuryPlayful: return .mercury
+        case .quartzMinimal: return .quartz
+        case .bronzeStudio: return .bronze
+        }
+    }
+
+    public var idleStyle: LivingOrbIdleStyle {
+        switch self {
+        case .obsidianCalm: return .horizon
+        case .mercuryPlayful: return .eyes
+        case .quartzMinimal: return .eclipse
+        case .bronzeStudio: return .eyes
+        }
+    }
+
+    public var expressivity: LivingOrbExpressivity {
+        switch self {
+        case .obsidianCalm: return .quiet
+        case .mercuryPlayful: return .playful
+        case .quartzMinimal: return .quiet
+        case .bronzeStudio: return .balanced
+        }
+    }
+
+    public var eyeColor: LivingOrbEyeColor {
+        switch self {
+        case .obsidianCalm: return .glacier
+        case .mercuryPlayful: return .cobalt
+        case .quartzMinimal: return .frost
+        case .bronzeStudio: return .amber
+        }
+    }
+
+    /// Returns the curated preset matching all four Companion attributes, or `nil` for custom blends.
+    public static func matching(
+        vessel: LivingOrbVesselFinish,
+        idleStyle: LivingOrbIdleStyle,
+        expressivity: LivingOrbExpressivity,
+        eyeColor: LivingOrbEyeColor
+    ) -> LivingOrbPreset? {
+        allCases.first {
+            $0.vesselFinish == vessel
+                && $0.idleStyle == idleStyle
+                && $0.expressivity == expressivity
+                && $0.eyeColor == eyeColor
+        }
+    }
+}
+
 /// A single timed beat inside a multi-beat Superspace Companion reaction choreography.
 public struct LivingOrbBeat: Equatable, Sendable {
     public var projection: LivingOrbProjection
@@ -924,6 +1117,7 @@ public struct LivingOrbParams: Equatable, Sendable {
     public var audioLevel: Float       // 0..1 live voice/audio amplitude
     public var eyeSquash: Float        // 0.68..1.32 area-preserving Pixar squash-and-stretch (1.0 = neutral)
     public var eyeColor: LivingOrbEyeColor // 0..6 user-customizable Companion eye color palette (0 = Glacier)
+    public var vesselFinish: LivingOrbVesselFinish // 0..3 optical vessel material finish (0 = Obsidian)
 
     public init(
         projA: LivingOrbProjection = .calm,
@@ -940,7 +1134,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         eyeGazeY: Float = 0,
         audioLevel: Float = 0,
         eyeSquash: Float = 1.0,
-        eyeColor: LivingOrbEyeColor = .glacier
+        eyeColor: LivingOrbEyeColor = .glacier,
+        vesselFinish: LivingOrbVesselFinish = .obsidian
     ) {
         self.projA = projA
         self.projB = projB
@@ -957,6 +1152,7 @@ public struct LivingOrbParams: Equatable, Sendable {
         self.audioLevel = audioLevel
         self.eyeSquash = eyeSquash
         self.eyeColor = eyeColor
+        self.vesselFinish = vesselFinish
     }
 
     /// Convenience static configuration for a settled projection (no active morph).
@@ -970,7 +1166,8 @@ public struct LivingOrbParams: Equatable, Sendable {
         eyeGaze: SIMD2<Float> = .zero,
         audioLevel: Float = 0,
         eyeSquash: Float = 1.0,
-        eyeColor: LivingOrbEyeColor = .glacier
+        eyeColor: LivingOrbEyeColor = .glacier,
+        vesselFinish: LivingOrbVesselFinish = .obsidian
     ) -> LivingOrbParams {
         LivingOrbParams(
             projA: projection,
@@ -987,17 +1184,19 @@ public struct LivingOrbParams: Equatable, Sendable {
             eyeGazeY: eyeGaze.y,
             audioLevel: audioLevel,
             eyeSquash: eyeSquash,
-            eyeColor: eyeColor
+            eyeColor: eyeColor,
+            vesselFinish: vesselFinish
         )
     }
 
-    /// Packs `projA` (bits 0..3), `eyeColor` (bits 4..7), and an explicit payload-presence marker (bit 8 = 256)
-    /// into a single exact integer float (`256..511`). Eliminates zero-valued payload ambiguity (`projA == .calm`,
-    /// `morph == 0`, `eyeColor == .glacier`) while legacy callers emitting `fillColor.x == 0` still fall back cleanly.
+    /// Packs `projA` (bits 0..3), `eyeColor` (bits 4..7), explicit payload-presence marker (bit 8 = 256),
+    /// and `vesselFinish` (bits 9..10) into a single exact integer float (`256..2047`).
+    /// Eliminates zero-valued payload ambiguity while keeping Obsidian (`0`) 100% backwards-compatible.
     public var packedProjAAndEyeColor: Float {
         let p = max(0, min(15, projA.rawValue))
         let c = max(0, min(15, eyeColor.rawValue))
-        return Float(256 | p | (c << 4))
+        let v = max(0, min(3, vesselFinish.rawValue))
+        return Float(256 | p | (c << 4) | (v << 9))
     }
 
     /// Packs exact integer `emoteA` (bits 0..3), `emoteB` (bits 4..7), 6-bit quantized `eyeSquash`
@@ -1030,7 +1229,17 @@ public final class LivingOrbAnimator {
     public private(set) var emoteA: LivingOrbEmote = .curious
     public private(set) var emoteB: LivingOrbEmote = .curious
     public var eyeColor: LivingOrbEyeColor = .glacier
+    public var vesselFinish: LivingOrbVesselFinish = .obsidian
+    public var expressivity: LivingOrbExpressivity = .balanced
     public private(set) var emoteMorph: Float = 1.0
+
+    // Finite micro-presence envelopes (strictly <= 1.2s, decaying cleanly to 0 for 0Hz idle suspension)
+    public private(set) var decisionZeroPulseRemaining: Float = 0
+    public private(set) var decisionZeroPulseDuration: Float = 0
+    private var decisionZeroPulseScale: Float = 1.0
+    public private(set) var errorWinceRemaining: Float = 0
+    public private(set) var errorWinceDuration: Float = 0
+    private var errorWinceScale: Float = 1.0
 
     public private(set) var headYaw: Float = 0
     public private(set) var headPitch: Float = 0
@@ -1296,10 +1505,58 @@ public final class LivingOrbAnimator {
         squashVel = max(-5.0, min(5.0, squashVel + 0.55))
     }
 
-    /// True when all choreography beats, SDF morphs, emote blends, head springs, squash spring, and blink impulses
+    /// Warm serene breathe envelope (`<= 1.2s`) when Flow reaches Decision Zero ("All clear").
+    /// Amplitude scales by `expressivity` (`.quiet`: 0.35x, `.balanced`: 1.0x, `.playful`: 1.35x)
+    /// and decays strictly to 0 so `isAnimating` returns `false` and 0Hz idle suspension stays intact.
+    public func triggerDecisionZeroPulse(expressivity overrideExpressivity: LivingOrbExpressivity? = nil) {
+        let scale = (overrideExpressivity ?? expressivity).envelopeScale
+        let duration: Float = 1.05
+        decisionZeroPulseDuration = duration
+        decisionZeroPulseRemaining = duration
+        decisionZeroPulseScale = scale
+        pitchVel = max(-3.5, min(3.5, pitchVel + 0.55 * scale))
+        squashVel = max(-5.0, min(5.0, squashVel + 0.95 * scale))
+    }
+
+    /// Gentle empathetic micro-dip envelope (`<= 1.2s`) when a command or build enters an error state.
+    /// Amplitude scales by `expressivity` (`.quiet`: 0.35x, `.balanced`: 1.0x, `.playful`: 1.35x)
+    /// and decays strictly to 0 so `isAnimating` returns `false` and 0Hz idle suspension stays intact.
+    public func triggerErrorWince(expressivity overrideExpressivity: LivingOrbExpressivity? = nil) {
+        let scale = (overrideExpressivity ?? expressivity).envelopeScale
+        let duration: Float = 0.85
+        errorWinceDuration = duration
+        errorWinceRemaining = duration
+        errorWinceScale = scale
+        pitchVel = max(-3.5, min(3.5, pitchVel - 0.95 * scale))
+        rollVel = max(-3.5, min(3.5, rollVel + 0.65 * scale))
+        squashVel = max(-5.0, min(5.0, squashVel - 1.35 * scale))
+        triggerAnticipationBlink()
+    }
+
+    /// Current `[0...1]` normalized Decision Zero breathe envelope amplitude (0 when settled).
+    public var decisionZeroPulseLevel: Float {
+        guard decisionZeroPulseRemaining > 0.001, decisionZeroPulseDuration > 0.001 else { return 0 }
+        let u = max(0.0, min(1.0, 1.0 - (decisionZeroPulseRemaining / decisionZeroPulseDuration)))
+        return sin(u * Float.pi) * decisionZeroPulseScale
+    }
+
+    /// Current `[0...1]` normalized Error Wince micro-dip envelope amplitude (0 when settled).
+    public var errorWinceLevel: Float {
+        guard errorWinceRemaining > 0.001, errorWinceDuration > 0.001 else { return 0 }
+        let u = max(0.0, min(1.0, 1.0 - (errorWinceRemaining / errorWinceDuration)))
+        return sin(u * Float.pi) * errorWinceScale
+    }
+
+    /// True while any morph, choreography, finite micro-presence envelope, blink, or physical spring is active.
+    public var isAnimating: Bool {
+        !isSettled
+    }
+
+    /// True when all choreography beats, SDF morphs, emote blends, finite envelopes, head springs, squash spring, and blink impulses
     /// have settled so the native compositor can suspend cleanly to 0Hz idle.
     public var isSettled: Bool {
         if hasActiveChoreography { return false }
+        if decisionZeroPulseRemaining > 0.001 || errorWinceRemaining > 0.001 { return false }
         if projA != projB && morph < 0.999 { return false }
         if emoteA != emoteB && emoteMorph < 0.999 { return false }
         if blinkTimer > 0.001 || blink > 0.004 || pendingDoubleBlinkDelay > 0.001 { return false }
@@ -1318,12 +1575,14 @@ public final class LivingOrbAnimator {
 
     /// Advances choreography beats, SDF morphing, 2nd-order head/gaze springs, and biological blinks.
     public func step(dt rawDt: Double, audioLevel: Float = 0) {
-        let dt = Float(max(0.0, min(rawDt, 1.0 / 24.0)))
+        guard rawDt.isFinite && rawDt > 0 else { return }
+        let wallDt = Float(rawDt)
+        let dt = Float(min(rawDt, 1.0 / 24.0))
         guard dt > 0 else { return }
 
         // 0. Advance active choreography beat queue
         if activeBeat != nil {
-            activeBeatRemaining -= dt
+            activeBeatRemaining -= wallDt
             if activeBeatRemaining <= 0 {
                 if !beatQueue.isEmpty {
                     let nextBeat = beatQueue.removeFirst()
@@ -1359,18 +1618,38 @@ public final class LivingOrbAnimator {
             }
         }
 
+        // 2B. Advance finite micro-presence envelopes using real wall-clock `wallDt` (NOT physics-clamped `dt`)
+        // so envelopes strictly complete within their <= 1.2s budget even under dropped/15fps frames!
+        if decisionZeroPulseRemaining > 0 {
+            decisionZeroPulseRemaining = max(0, decisionZeroPulseRemaining - wallDt)
+            if decisionZeroPulseRemaining <= 0.0005 {
+                decisionZeroPulseRemaining = 0
+                decisionZeroPulseDuration = 0
+            }
+        }
+        if errorWinceRemaining > 0 {
+            errorWinceRemaining = max(0, errorWinceRemaining - wallDt)
+            if errorWinceRemaining <= 0.0005 {
+                errorWinceRemaining = 0
+                errorWinceDuration = 0
+            }
+        }
+
         // 3. 2nd-order spring physics: fast gaze lead (k=185) ahead of 3D head turn (k=68)
+        let dzEnv = decisionZeroPulseLevel
+        let ewEnv = errorWinceLevel
         let (effLookX, effLookY) = effectiveLookTarget
         let tgtYaw = effLookX * 0.42
-        let tgtPitch = effLookY * 0.28
-        let tgtRoll = desiredRoll(for: emoteB) + effLookX * 0.06
+        let tgtPitch = effLookY * 0.28 + dzEnv * 0.045 - ewEnv * 0.075
+        let tgtRoll = desiredRoll(for: emoteB) + effLookX * 0.06 + ewEnv * 0.055
+        let tgtSquash = max(0.75, min(1.25, 1.0 + dzEnv * 0.055 - ewEnv * 0.065))
         stepSpring(pos: &headYaw, vel: &yawVel, target: tgtYaw, k: 68.0, d: 13.5, dt: dt)
         stepSpring(pos: &headPitch, vel: &pitchVel, target: tgtPitch, k: 68.0, d: 13.5, dt: dt)
         stepSpring(pos: &headRoll, vel: &rollVel, target: tgtRoll, k: 54.0, d: 12.0, dt: dt)
 
         stepSpring(pos: &eyeGazeX, vel: &gazeVelX, target: effLookX, k: 185.0, d: 21.0, dt: dt)
         stepSpring(pos: &eyeGazeY, vel: &gazeVelY, target: effLookY, k: 185.0, d: 21.0, dt: dt)
-        stepSpring(pos: &eyeSquash, vel: &squashVel, target: 1.0, k: 215.0, d: 14.5, dt: dt)
+        stepSpring(pos: &eyeSquash, vel: &squashVel, target: tgtSquash, k: 215.0, d: 14.5, dt: dt)
         eyeSquash = max(0.70, min(1.30, eyeSquash))
 
         // 4. Organic biological dual-lid blink cycle with occasional Pixar double-blink (active while Eyes visible)
@@ -1442,7 +1721,8 @@ public final class LivingOrbAnimator {
             eyeGazeY: eyeGazeY,
             audioLevel: audioLevel,
             eyeSquash: eyeSquash,
-            eyeColor: eyeColor
+            eyeColor: eyeColor,
+            vesselFinish: vesselFinish
         )
     }
 

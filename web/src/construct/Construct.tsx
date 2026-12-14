@@ -21,9 +21,10 @@ import { PairBanner } from '../PairBanner.tsx';
 import { Import } from '../Import.tsx';
 import { formatArtifactIntentMessage } from '../sandbox.ts';
 import { plainTitle } from '../format.ts';
+import { closeFlow, flowStore, refreshFlow } from '../state/flow.ts';
 import { outboxFor } from '../state/outbox.ts';
 import { initPushListener } from '../state/push.ts';
-import { missionUpdates, spaceUpdates, widgetUpdates, workspaceUpdates } from '../state/sessions.ts';
+import { flowUpdates, missionUpdates, spaceUpdates, widgetUpdates, workspaceUpdates } from '../state/sessions.ts';
 import { backgroundStore } from '../theme.ts';
 import { construct } from './store.ts';
 import type { SurfaceMissionContext, SurfaceWidgetContext } from './ArtifactSurface.tsx';
@@ -55,6 +56,8 @@ export function Construct(props: ConstructProps) {
   const missionEv = fromStore(missionUpdates);
   const widgetEv = fromStore(widgetUpdates);
   const workspaceEv = fromStore(workspaceUpdates);
+  const flowEv = fromStore(flowUpdates);
+  const flowState = fromStore(flowStore);
   const backgroundStyle = fromStore(backgroundStore);
 
   const [viewport, setViewport] = createSignal({ w: window.innerWidth, h: window.innerHeight });
@@ -350,6 +353,14 @@ export function Construct(props: ConstructProps) {
     },
   );
 
+  // Live refresh of Adaptive Flow on initial load, SSE `flow` events, wake re-sync, and reconnect snapshots.
+  createEffect(
+    () => [flowEv().seq, props.snapshotSeq, spaceState().artifacts] as const,
+    () => {
+      void refreshFlow(artifactById());
+    },
+  );
+
   // Revalidate on SSE reconnect snapshots.
   createEffect(
     () => props.snapshotSeq,
@@ -500,6 +511,7 @@ export function Construct(props: ConstructProps) {
         if (props.importOpen) props.onCloseImport?.();
         else if (settingsOpen()) setSettingsOpen(false);
         else if (summonMode() !== 'closed') setSummonMode('closed');
+        else if (flowState().open) closeFlow();
       }
     };
     const stopDesktopCommands = desktopBridge()?.onCommand((cmd: DesktopCommand) => {

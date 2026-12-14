@@ -20,6 +20,59 @@ public enum SkyOverlayView {
         }
         return raw
     }
+
+    /// Whisper-quiet 1-line status caption surfaced inside the expanded Ambient Floating Sky pill when idle.
+    public static func ambientStatusCaption(for state: WorkspaceState) -> (text: String, isNeedsYou: Bool) {
+        let needsYou = state.flowNeedsYouCount
+        if needsYou > 0 {
+            return ("\(needsYou) needs you · Open Flow", true)
+        }
+        let workingCount: Int = {
+            if let snap = state.effectiveFlowSnapshot {
+                return snap.workingCount
+            }
+            let sessionWorking = state.sessions.filter { $0.status == "working" }.count
+            if state.livePhase == "working" || state.livePhase == "starting" {
+                return max(1, sessionWorking)
+            }
+            return sessionWorking
+        }()
+        if workingCount > 0 {
+            return ("\(workingCount) working", false)
+        }
+        return ("\(state.voiceReplyPersona.displayName) ready", false)
+    }
+
+    /// Pure hover micro-whisper for the Sky Capsule Companion Orb derived strictly from trusted
+    /// host-owned runtime counts (never untrusted agent titles or arbitrary prompt text) and the
+    /// actual click action available in the current layout mode.
+    public static func orbHoverWhisper(
+        state: WorkspaceState,
+        actionHint: String = "Quick actions"
+    ) -> (text: String, isNeedsYou: Bool) {
+        let needsYouCount = state.flowNeedsYouCount
+        if needsYouCount > 0 {
+            return ("\(needsYouCount) needs you · \(actionHint)", true)
+        }
+        let openDecisionCount = state.effectiveFlowSnapshot?.openDecisionCount ?? 0
+        if openDecisionCount > 0 {
+            return ("\(openDecisionCount) open \(openDecisionCount == 1 ? "decision" : "decisions") · \(actionHint)", false)
+        }
+        let workingCount: Int = {
+            if let snap = state.effectiveFlowSnapshot {
+                return snap.workingCount
+            }
+            let sessionWorking = state.sessions.filter { $0.status == "working" }.count
+            if state.livePhase == "working" || state.livePhase == "starting" {
+                return max(1, sessionWorking)
+            }
+            return sessionWorking
+        }()
+        if workingCount > 0 {
+            return ("\(workingCount) \(workingCount == 1 ? "agent" : "agents") working · \(actionHint)", false)
+        }
+        return ("All clear · \(actionHint)", false)
+    }
     /// Tail-fits `text` to `maxWidthPt` so the newest spoken words remain visible inside the composer capsule.
     private static func tailFitText(
         _ text: String,
@@ -229,7 +282,9 @@ public enum SkyOverlayView {
         ambientPillExpand: Float = 1.0,
         topInset: Float = 0.0,
         useNativeOverlayComposer: Bool,
-        imageCache: ChatImageTextureCache? = nil
+        imageCache: ChatImageTextureCache? = nil,
+        isCommandPaletteOpen: Bool = false,
+        hideCapsule: Bool = false
     ) -> ComposerRenderOutput {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -424,8 +479,8 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // 6. Calm surface toggles (`Changes` / `Terminal` / `App`) on the right — pure typography + micro-light underline
-                let rightSurfaces: [CompanionSlotKind] = [.appWindow, .terminal, .diffs]
+                // 6. Calm surface toggles (`Flow` / `Changes` / `Terminal` / `App`) on the right — pure typography + micro-light underline
+                let rightSurfaces: [CompanionSlotKind] = [.appWindow, .terminal, .diffs, .flow]
                 rx -= 4
                 for kind in rightSurfaces {
                     let isActive = slots.contains(kind)
@@ -436,26 +491,37 @@ public enum SkyOverlayView {
                         }
                         return kind.shortLabel
                     }()
+                    let showFlowDot = (kind == .flow && state.flowNeedsYouCount > 0)
+                    let dotExtraW: Float = showFlowDot ? 10.0 : 0.0
                     let w = Float(atlas.measureWidth(text: label, role: role, sizePt: 12.0))
-                    if rx - 20 - w <= notchMaxX { break }
-                    rx -= (20 + w)
+                    let totalW = w + dotExtraW
+                    if rx - 20 - totalW <= notchMaxX { break }
+                    rx -= (20 + totalW)
+                    var labelX = rx
+                    if showFlowDot {
+                        ctx.addSolidRect(
+                            x: rx, y: rowMidY - 2.5, w: 5.0, h: 5.0,
+                            radius: 2.5, fill: pal.warnAmber, opacity: easeAlpha * 0.94
+                        )
+                        labelX += dotExtraW
+                    }
                     ctx.drawLine(
                         label,
-                        x: rx, y: textY,
+                        x: labelX, y: textY,
                         role: role, sizePt: 12.0,
                         color: isActive ? activeTextCol : quietTextCol,
-                        opacity: easeAlpha * (isActive ? 0.96 : 0.52)
+                        opacity: easeAlpha * (isActive ? 0.96 : mixFloat(0.56, 0.76, light))
                     )
                     if isActive {
                         let barW: Float = 10
                         ctx.addSolidRect(
-                            x: rx + (w - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
+                            x: labelX + (w - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
                             radius: 0.75, fill: lightBarCol, opacity: easeAlpha
                         )
                     }
                     if canHit {
                         ctx.hitRegions.append(HitRegion(
-                            rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(w + 16), height: CGFloat(hitH)),
+                            rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(totalW + 16), height: CGFloat(hitH)),
                             action: .toggleSlot(kind)
                         ))
                     }
@@ -525,49 +591,145 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // When Live Web Preview (`.web`) is open, surface detected dev ports cleanly inside the
+                // When Live Web Preview (`.web`) is open, surface detected dev ports, borderless responsive
+                // viewport switcher (`Desktop | iPhone`), and 1-click `Snap to Chat` cleanly inside the
                 // hover-revealed top ribbon (never floating on top of or clipping the webpage itself!).
-                if webSlotRectPt != nil && webSlotOpacity > 0.3 && !state.previewStatus.ports.isEmpty {
-                    let filteredPorts = state.previewStatus.ports.filter {
-                        !$0.command.localizedCaseInsensitiveContains("ControlCenter")
+                // Reserve width for viewport + snapshot controls FIRST so optional dev port labels never crowd them out.
+                if webSlotRectPt != nil && webSlotOpacity > 0.3 {
+                    let modes: [WebPreviewViewportMode] = [.desktop, .iphone]
+                    let segPadX: Float = 9.0
+                    let segWidths: [Float] = modes.map { mode in
+                        Float(atlas.measureWidth(text: mode.label, role: .medium, sizePt: 11.2)) + segPadX * 2
                     }
-                    let portsToShow = filteredPorts.isEmpty ? state.previewStatus.ports : filteredPorts
-                    for p in portsToShow.prefix(3) {
-                        let isAct = state.previewStatus.activePort == p.port
-                        let lbl = ":\(p.port) \(p.command)"
-                        let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 11.0, maxWidthPt: 110)
-                        let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 11.0))
-                        if lx + pw > leftMaxX { break }
-                        ctx.drawLine(
-                            shortLbl,
-                            x: lx, y: textY + 0.5,
-                            role: .monoMedium, sizePt: 11.0,
-                            color: isAct ? pal.goodGreen : quietTextCol,
-                            opacity: easeAlpha * (isAct ? 0.96 : 0.62)
-                        )
-                        if isAct {
-                            let barW: Float = 10
-                            ctx.addSolidRect(
-                                x: lx + (pw - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
-                                radius: 0.75, fill: pal.goodGreen, opacity: easeAlpha * 0.90
-                            )
+                    let trackPad: Float = 2.0
+                    let trackW: Float = segWidths.reduce(0, +) + trackPad * 2
+                    let snapLabel = "Snap to Chat"
+                    let snapTextW = Float(atlas.measureWidth(text: snapLabel, role: .medium, sizePt: 11.2))
+                    let snapW = snapTextW + 18.0
+                    let reservedControlsW = trackW + 10.0 + snapW + 12.0
+                    let portsMaxX = leftMaxX - reservedControlsW
+
+                    if !state.previewStatus.ports.isEmpty {
+                        let filteredPorts = state.previewStatus.ports.filter {
+                            !$0.command.localizedCaseInsensitiveContains("ControlCenter")
                         }
+                        let portsToShow = filteredPorts.isEmpty ? state.previewStatus.ports : filteredPorts
+                        for p in portsToShow.prefix(3) {
+                            let isAct = state.previewStatus.activePort == p.port
+                            let lbl = ":\(p.port) \(p.command)"
+                            let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 11.0, maxWidthPt: 110)
+                            let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 11.0))
+                            if lx + pw > portsMaxX { break }
+                            ctx.drawLine(
+                                shortLbl,
+                                x: lx, y: textY + 0.5,
+                                role: .monoMedium, sizePt: 11.0,
+                                color: isAct ? pal.goodGreen : quietTextCol,
+                                opacity: easeAlpha * (isAct ? 0.96 : 0.62)
+                            )
+                            if isAct {
+                                let barW: Float = 10
+                                ctx.addSolidRect(
+                                    x: lx + (pw - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
+                                    radius: 0.75, fill: pal.goodGreen, opacity: easeAlpha * 0.90
+                                )
+                            }
+                            if canHit {
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: CGRect(x: CGFloat(lx - 6), y: 0, width: CGFloat(pw + 12), height: CGFloat(hitH)),
+                                    action: .activatePreviewPort(p.port)
+                                ))
+                            }
+                            lx += pw + 16
+                        }
+                    }
+
+                    // Compact borderless `Desktop | iPhone` responsive viewport toggle
+                    let trackH: Float = 22.0
+                    let trackY: Float = rowMidY - trackH * 0.5
+                    let trackFill = mixColor(
+                        SIMD4<Float>(1, 1, 1, 0.065),
+                        SIMD4<Float>(0.07, 0.07, 0.08, 0.060),
+                        light
+                    )
+                    let activeSegFill = mixColor(
+                        SIMD4<Float>(1, 1, 1, 0.16),
+                        SIMD4<Float>(1, 1, 1, 0.88),
+                        light
+                    )
+                    if lx + trackW <= leftMaxX {
+                        ctx.addSolidRect(
+                            x: lx, y: trackY, w: trackW, h: trackH,
+                            radius: trackH * 0.5, fill: trackFill,
+                            border: .zero, borderWidth: 0,
+                            opacity: easeAlpha
+                        )
+                        var segX = lx + trackPad
+                        for (idx, mode) in modes.enumerated() {
+                            let sw = segWidths[idx]
+                            let isSelected = (state.webPreviewViewportMode == mode)
+                            let segRect = CGRect(x: CGFloat(segX), y: CGFloat(trackY + trackPad), width: CGFloat(sw), height: CGFloat(trackH - trackPad * 2))
+                            if isSelected {
+                                ctx.addSolidRect(
+                                    x: segX, y: trackY + trackPad, w: sw, h: trackH - trackPad * 2,
+                                    radius: (trackH - trackPad * 2) * 0.5, fill: activeSegFill,
+                                    border: .zero, borderWidth: 0,
+                                    opacity: easeAlpha
+                                )
+                            }
+                            ctx.drawLine(
+                                mode.label,
+                                x: segX + segPadX, y: trackY + 4.2,
+                                role: isSelected ? .medium : .regular, sizePt: 11.2,
+                                color: isSelected ? activeTextCol : quietTextCol,
+                                opacity: easeAlpha * (isSelected ? 0.96 : 0.72)
+                            )
+                            if canHit {
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: CGRect(x: segRect.minX, y: 0, width: segRect.width, height: CGFloat(hitH)),
+                                    action: .setWebPreviewViewportMode(mode),
+                                    accessibilityLabel: "\(mode.label) viewport"
+                                ))
+                            }
+                            segX += sw
+                        }
+                        lx += trackW + 10
+                    }
+
+                    // Quiet borderless `Snap to Chat` pill (single-shot IOSurface PNG capture -> pending attachments, NEVER auto-sends)
+                    let snapH: Float = 22.0
+                    let snapY: Float = rowMidY - snapH * 0.5
+                    if lx + snapW <= leftMaxX {
+                        ctx.addSolidRect(
+                            x: lx, y: snapY, w: snapW, h: snapH,
+                            radius: snapH * 0.5, fill: trackFill,
+                            border: .zero, borderWidth: 0,
+                            opacity: easeAlpha
+                        )
+                        ctx.drawLine(
+                            snapLabel,
+                            x: lx + 9.0, y: snapY + 4.2,
+                            role: .medium, sizePt: 11.2,
+                            color: activeTextCol, opacity: easeAlpha * 0.90
+                        )
                         if canHit {
                             ctx.hitRegions.append(HitRegion(
-                                rectPt: CGRect(x: CGFloat(lx - 6), y: 0, width: CGFloat(pw + 12), height: CGFloat(hitH)),
-                                action: .activatePreviewPort(p.port)
+                                rectPt: CGRect(x: CGFloat(lx - 4), y: 0, width: CGFloat(snapW + 8), height: CGFloat(hitH)),
+                                action: .snapWebPreviewToChat,
+                                accessibilityLabel: "Snap web preview to chat"
                             ))
                         }
-                        lx += pw + 16
+                        lx += snapW + 14
                     }
                 }
 
                 // When a live macOS app window (`.appWindow`) is actively streaming, surface quiet
-                // borderless `Switch` and `Focus` controls inside the hover top ribbon (zero chrome over app pixels!).
+                // borderless `Switch`, `Focus`, and `Snap to Chat` controls inside the hover top ribbon (zero chrome over app pixels!).
                 if appWindowSlotRectPt != nil && appWindowSlotOpacity > 0.3 && state.capturedAppWindow != nil {
                     let appActions: [(label: String, action: HitAction)] = [
                         ("Switch", .clearSelectedAppWindow),
-                        ("Focus", .focusCapturedApp)
+                        ("Focus", .focusCapturedApp),
+                        ("Snap to Chat", .snapCapturedAppWindowToChat)
                     ]
                     for item in appActions {
                         let aw = Float(atlas.measureWidth(text: item.label, role: .medium, sizePt: 12.0))
@@ -754,7 +916,7 @@ public enum SkyOverlayView {
         var computedDesiredHeightPt: CGFloat = 44
         var computedClampedScrollY: Float = 0
         var computedComposerLayout: TextEditorLayout? = nil
-        do {
+        if !hideCapsule {
             let cx = Float(capsuleRect.minX)
             let cy = Float(capsuleRect.minY)
             let cw = Float(capsuleRect.width)
@@ -862,21 +1024,93 @@ public enum SkyOverlayView {
                     opacity: voiceHandoffAlpha
                 )
             }
+            var orbHitRect: CGRect? = nil
             if ownsOrb {
                 if ambientBlend > 0.5 {
                     let summonHitRect = (ambientPillExpand < 0.4)
                         ? capsuleRect.insetBy(dx: -4, dy: -4)
                         : orbRect.insetBy(dx: -6, dy: -6)
+                    orbHitRect = summonHitRect
                     ctx.hitRegions.append(HitRegion(
                         rectPt: summonHitRect,
                         action: state.voiceModeActive ? .voiceModeOrbTap : .toggleSpaceSummon
                     ))
                 } else if expClamped > 0.5 {
-                    ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -4, dy: -4), action: .toggleSkyCards))
+                    let fsHitRect = orbRect.insetBy(dx: -4, dy: -4)
+                    orbHitRect = fsHitRect
+                    ctx.hitRegions.append(HitRegion(rectPt: fsHitRect, action: .toggleSkyCards))
                 } else if !hasApprovalCard {
                     let pokePad: CGFloat = (flightT > 0.4) ? 6 : 4
-                    ctx.hitRegions.append(HitRegion(rectPt: orbRect.insetBy(dx: -pokePad, dy: -pokePad), action: .tapCompanionOrb))
+                    let pokeHitRect = orbRect.insetBy(dx: -pokePad, dy: -pokePad)
+                    orbHitRect = pokeHitRect
+                    ctx.hitRegions.append(HitRegion(rectPt: pokeHitRect, action: .tapCompanionOrb))
                 }
+            }
+
+            // Functional Hover Micro-Whisper directly above the Sky Capsule Companion Orb
+            // (zero permanent badge, zero continuous animation — 0Hz idle preserved!).
+            if ownsOrb,
+               voiceHandoffAlpha > 0.5,
+               let hoverPt = state.hoverPointPt,
+               let activeOrbHitRect = orbHitRect,
+               activeOrbHitRect.contains(hoverPt),
+               !state.showOrbQuickMenu,
+               !state.voiceModeActive,
+               !state.newSessionSheet.isOpen,
+               !state.pairHostSheet.isOpen,
+               !isCommandPaletteOpen {
+                let actionHint: String = {
+                    if ambientBlend > 0.5 { return "Open Space" }
+                    if expClamped > 0.5 { return "Toggle cards" }
+                    return "Quick actions"
+                }()
+                let whisper = Self.orbHoverWhisper(state: state, actionHint: actionHint)
+                let padX: Float = 10.0
+                let dotSize: Float = 5.5
+                let dotGap: Float = 6.0
+                let dotReserve: Float = whisper.isNeedsYou ? (dotSize + dotGap) : 0.0
+                let maxPillW = min(max(60, windowW - 24), 320)
+                let maxTextW = max(24, maxPillW - padX * 2 - dotReserve)
+                let fitted = atlas.truncateSingleLine(
+                    text: whisper.text,
+                    role: .medium,
+                    sizePt: 11.0,
+                    maxWidthPt: CGFloat(maxTextW)
+                )
+                let textW = Float(atlas.measureWidth(text: fitted, role: .medium, sizePt: 11.0))
+                let pillW = min(maxPillW, textW + padX * 2 + dotReserve)
+                let pillH: Float = 24
+                let pillX = max(12, min(max(12, windowW - pillW - 12), Float(orbRect.midX) - pillW * 0.5))
+                // Reserve vertical clearance above pending attachment chips when staged above the capsule.
+                let hasStagedChips = !state.pendingAttachments.isEmpty && (ambientBlend <= 0.5)
+                let anchorTopY = min(Float(orbRect.minY), Float(capsuleRect.minY))
+                let pillY = max(12, anchorTopY - (hasStagedChips ? 66.0 : 32.0))
+                let whisperAlpha = 0.96 * voiceHandoffAlpha
+
+                ctx.addShadowRect(
+                    x: pillX, y: pillY + 3, w: pillW, h: pillH,
+                    radius: 12, spread: 12,
+                    opacity: mixFloat(0.24, 0.12, light) * voiceHandoffAlpha
+                )
+                ctx.addSkyGlassRect(
+                    x: pillX, y: pillY, w: pillW, h: pillH,
+                    radius: 12, fill: pal.glassFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: whisperAlpha, glassStrength: 1.0
+                )
+                if whisper.isNeedsYou {
+                    ctx.addSolidRect(
+                        x: pillX + padX, y: pillY + (pillH - dotSize) * 0.5,
+                        w: dotSize, h: dotSize, radius: dotSize * 0.5,
+                        fill: pal.warnAmber, opacity: 0.95 * voiceHandoffAlpha
+                    )
+                }
+                ctx.drawLine(
+                    fitted,
+                    x: pillX + padX + dotReserve, y: pillY + 5.0,
+                    role: .medium, sizePt: 11.0,
+                    color: pal.skyTextPrimary, opacity: 0.94 * voiceHandoffAlpha
+                )
             }
 
             let pillContentReveal = (ambientBlend > 0.05) ? smoothstep(0.32, 0.88, ambientPillExpand) : 1.0
@@ -997,6 +1231,48 @@ public enum SkyOverlayView {
                     }
                 }
 
+                // Expanded Ambient Floating Sky quick context chips (`Clipboard` & `Snap app` — borderless, clipped, never auto-sends)
+                if ambientBlend > 0.5 {
+                    let capsuleClipPx = SIMD4<Float>(cx * scale, cy * scale, cw * scale, ch * scale)
+                    let ambientChips: [(label: String, action: HitAction, axLabel: String)] = [
+                        ("Snap app", .snapFrontmostExternalApp, "Snap frontmost app window"),
+                        ("Clipboard", .stageClipboardContext, "Stage clipboard context")
+                    ]
+                    for chip in ambientChips {
+                        let chipW = Float(atlas.measureWidth(text: chip.label, role: .medium, sizePt: 10.5)) + 16
+                        if rightEdge - chipW <= cx + 150 { break }
+                        let chipRect = CGRect(
+                            x: CGFloat(rightEdge - chipW),
+                            y: CGFloat(cy + ch - 33),
+                            width: CGFloat(chipW),
+                            height: 22
+                        )
+                        ctx.addSolidRect(
+                            x: Float(chipRect.minX), y: Float(chipRect.minY), w: chipW, h: 22,
+                            radius: 11, fill: microBg, border: .zero, borderWidth: 0,
+                            opacity: 0.92 * pillContentReveal, clipPx: capsuleClipPx
+                        )
+                        ctx.drawLine(
+                            chip.label,
+                            x: Float(chipRect.minX) + 8, y: Float(chipRect.minY) + 4,
+                            role: .medium, sizePt: 10.5,
+                            color: pal.skyTextPrimary, opacity: 0.92 * pillContentReveal,
+                            clipPx: capsuleClipPx
+                        )
+                        if pillContentReveal > 0.5 {
+                            let clipped = chipRect.intersection(capsuleRect)
+                            if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: clipped,
+                                    action: chip.action,
+                                    accessibilityLabel: chip.axLabel
+                                ))
+                            }
+                        }
+                        rightEdge -= (chipW + 6)
+                    }
+                }
+
                 // Quiet borderless Voice Mic toggle (subtle coral halo while recording; whisper-quiet dot when wake-word standby is armed)
                 let micW: Float = 24
                 let micRect = CGRect(x: CGFloat(rightEdge - micW), y: CGFloat(cy + ch - 33), width: CGFloat(micW), height: 22)
@@ -1077,6 +1353,16 @@ public enum SkyOverlayView {
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespaces)
                 let hasLiveVoiceTranscript = state.voiceRecording && (!liveFinal.isEmpty || !liveVolatile.isEmpty)
+
+                let isAmbientIdleWhisper = (
+                    ambientBlend > 0.5
+                    && !state.voiceModeActive
+                    && !hasDraft
+                    && !state.voiceRecording
+                    && !state.composerFocused
+                    && (state.composerStatusNote == nil || state.elapsedTime >= state.composerStatusExpiry)
+                )
+                let ambientWhisper = isAmbientIdleWhisper ? ambientStatusCaption(for: state) : nil
 
                 if hasLiveVoiceTranscript {
                     let vpX = Float(inputRectPt.minX)
@@ -1168,6 +1454,69 @@ public enum SkyOverlayView {
                     computedClampedScrollY = 0
                     computedComposerLayout = nil
                     computedDesiredHeightPt = 44
+                } else if let whisper = ambientWhisper, whisper.isNeedsYou {
+                    // Ambient Floating Sky whisper-quiet needs-you status caption (clicking opens `.flow` cleanly)
+                    let vpX = Float(inputRectPt.minX)
+                    let vpY = Float(inputRectPt.minY)
+                    let vpW = max(32, Float(inputRectPt.width))
+                    let vpH = max(18.5, Float(inputRectPt.height))
+                    let whisperClip = SIMD4<Float>(
+                        (vpX - 2) * scale,
+                        (vpY - 2) * scale,
+                        (vpW + 4) * scale,
+                        (vpH + 4) * scale
+                    )
+                    let dotSize: Float = 5.0
+                    let dotY = cy + (ch - dotSize) * 0.5
+                    ctx.addSolidRect(
+                        x: vpX,
+                        y: dotY,
+                        w: dotSize,
+                        h: dotSize,
+                        radius: dotSize * 0.5,
+                        fill: pal.warnAmber,
+                        opacity: 0.94 * pillContentReveal,
+                        clipPx: whisperClip
+                    )
+                    let textX = vpX + dotSize + 7.0
+                    let maxTextW = CGFloat(max(24, vpW - (dotSize + 9.0)))
+                    let fitted = atlas.truncateSingleLine(
+                        text: whisper.text,
+                        role: .medium,
+                        sizePt: 12.6,
+                        maxWidthPt: maxTextW
+                    )
+                    let textW = Float(atlas.measureWidth(text: fitted, role: .medium, sizePt: 12.6))
+                    ctx.drawLine(
+                        fitted,
+                        x: textX,
+                        y: cy + (ch - 15.2) * 0.5,
+                        role: .medium,
+                        sizePt: 12.6,
+                        color: pal.skyTextPrimary,
+                        opacity: 0.90 * pillContentReveal,
+                        clipPx: whisperClip
+                    )
+                    if pillContentReveal > 0.5 {
+                        let hitW = min(vpW + 8, (textX - vpX) + textW + 10)
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: CGRect(x: CGFloat(vpX - 4), y: CGFloat(cy), width: CGFloat(hitW), height: CGFloat(ch)),
+                            action: .toggleSlot(.flow),
+                            accessibilityLabel: whisper.text
+                        ))
+                        let remX = vpX - 4 + hitW
+                        let remW = (vpX + vpW + 4) - remX
+                        if remW > 20 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(remX), y: CGFloat(cy), width: CGFloat(remW), height: CGFloat(ch)),
+                                action: .focusComposer
+                            ))
+                        }
+                    }
+                    computedCaretRectPt = .zero
+                    computedClampedScrollY = 0
+                    computedComposerLayout = nil
+                    computedDesiredHeightPt = 44
                 } else {
                     let placeholder: String
                     if state.voiceModeActive && ambientBlend > 0.5 {
@@ -1184,6 +1533,8 @@ public enum SkyOverlayView {
                         placeholder = "Listening… speak your prompt"
                     } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
                         placeholder = note
+                    } else if let whisper = ambientWhisper {
+                        placeholder = whisper.text
                     } else {
                         let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
                         let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
@@ -1216,11 +1567,49 @@ public enum SkyOverlayView {
                         : min(124, max(44, CGFloat(editorResult.layout.totalHeightPt) + 25.5))
                 }
 
-                if pillContentReveal > 0.5 {
+                if pillContentReveal > 0.5 && !(ambientWhisper?.isNeedsYou ?? false) {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(inputLeft - 4), y: CGFloat(cy), width: CGFloat(inputMaxW + 8), height: CGFloat(ch)),
                         action: .focusComposer
                     ))
+                }
+
+                // Surface transient status/permission whispers (e.g. Screen Recording denial or "Snapped Safari")
+                // above the capsule whenever the composer already holds a draft so feedback is NEVER hidden!
+                if !state.composerEditor.isEmpty,
+                   let statusNote = state.composerStatusNote,
+                   !statusNote.isEmpty,
+                   state.elapsedTime < state.composerStatusExpiry,
+                   pillContentReveal > 0.5 {
+                    let noteText = atlas.truncateSingleLine(
+                        text: statusNote,
+                        role: .medium,
+                        sizePt: 11.0,
+                        maxWidthPt: CGFloat(max(80, cw - 36))
+                    )
+                    let noteW = Float(atlas.measureWidth(text: noteText, role: .medium, sizePt: 11.0)) + 20
+                    let noteH: Float = 22
+                    let noteX = cx + (cw - noteW) * 0.5
+                    let noteY = max(8, cy - noteH - 8)
+                    let toastFill = mixColor(
+                        SIMD4<Float>(0.10, 0.11, 0.14, 0.90),
+                        SIMD4<Float>(0.96, 0.96, 0.98, 0.94),
+                        light
+                    )
+                    ctx.addSolidRect(
+                        x: noteX, y: noteY, w: noteW, h: noteH, radius: 11,
+                        fill: toastFill, border: .zero, borderWidth: 0,
+                        opacity: pillContentReveal
+                    )
+                    ctx.drawLine(
+                        noteText,
+                        x: noteX + 10,
+                        y: noteY + 4.5,
+                        role: .medium,
+                        sizePt: 11.0,
+                        color: pal.textSecondary,
+                        opacity: pillContentReveal
+                    )
                 }
             }
         }
@@ -1299,5 +1688,244 @@ public enum SkyOverlayView {
             clampedScrollY: computedClampedScrollY,
             layout: computedComposerLayout
         )
+    }
+
+    // MARK: - Living Companion Orb Quick-Actions Popover
+
+    /// Renders a compact Apple Liquid Glass (`mode == 1`, `borderWidth: 0` interior rows) quick-actions popover
+    /// anchored beside the Living Companion Orb, strictly clamped inside the window viewport (`inset 12pt`)
+    /// with a full-viewport click-absorbing backdrop so clicks never pass through to chat or artifacts underneath.
+    @discardableResult
+    public static func renderOrbQuickMenu(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        capsuleRect: CGRect,
+        windowW: Float,
+        windowH: Float,
+        workspaceAlpha: Float
+    ) -> CGRect {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let scale = ctx.scale
+        let light = ctx.light
+
+        let prevLayer = ctx.activeLayer
+        ctx.activeLayer = .skyTop
+        defer { ctx.activeLayer = prevLayer }
+
+        let inset: Float = min(12.0, max(4.0, min(windowW, windowH) * 0.06))
+        let maxAvailW = max(80.0, windowW - inset * 2.0)
+        let maxAvailH = max(80.0, windowH - inset * 2.0)
+        let popW: Float = min(232.0, maxAvailW)
+        let rowCount: Int = 5
+        let padY: Float = min(6.0, max(2.0, maxAvailH * 0.04))
+        let rowH: Float = min(32.0, max(16.0, (maxAvailH - padY * 2.0) / Float(rowCount)))
+        let popH: Float = min(maxAvailH, padY * 2.0 + Float(rowCount) * rowH)
+
+        let orbCenter = state.lastSkyOrbCenterPt ?? CGPoint(x: capsuleRect.minX + 22, y: capsuleRect.midY)
+        let orbSize = max(20.0, state.lastSkyOrbSizePt)
+        let orbRadius = orbSize * 0.5
+
+        let desiredX: Float
+        let desiredY: Float
+        if orbSize > 48.0 {
+            // Hero Companion Orb: anchor cleanly beside right edge (flip left if overflowing)
+            let rightCandidate = Float(orbCenter.x) + orbRadius + 14.0
+            if rightCandidate + popW <= windowW - inset {
+                desiredX = rightCandidate
+            } else {
+                desiredX = Float(orbCenter.x) - orbRadius - 14.0 - popW
+            }
+            desiredY = Float(orbCenter.y) - popH * 0.5
+        } else {
+            // Sky Capsule Orb: anchor cleanly above the orb & capsule left edge
+            desiredX = Float(orbCenter.x) - 16.0
+            desiredY = Float(capsuleRect.minY) - popH - 10.0
+        }
+
+        let maxX = max(inset, windowW - popW - inset)
+        let maxY = max(inset, windowH - popH - inset)
+        let popX = max(inset, min(maxX, desiredX))
+        let popY = max(inset, min(maxY, desiredY))
+        let popRect = CGRect(x: CGFloat(popX), y: CGFloat(popY), width: CGFloat(popW), height: CGFloat(popH))
+        let popClip = SIMD4<Float>(popX * scale, popY * scale, popW * scale, popH * scale)
+
+        // 1. Click-absorbing full-viewport backdrop hit region (dismisses popover on click-outside; blocks pass-through!)
+        ctx.hitRegions.append(HitRegion(
+            rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
+            action: .dismissOrbQuickMenu,
+            accessibilityLabel: "Dismiss Companion quick actions"
+        ))
+
+        // 2. Apple Liquid Glass (`mode == 1`) popover shell with soft ambient lift shadow
+        ctx.addShadowRect(
+            x: popX, y: popY + 7, w: popW, h: popH,
+            radius: 14, spread: 24, opacity: mixFloat(0.32, 0.14, light) * workspaceAlpha
+        )
+        ctx.addSkyGlassRect(
+            x: popX, y: popY, w: popW, h: popH,
+            radius: 14,
+            fill: pal.glassFill,
+            border: pal.glassBorder,
+            borderWidth: 1.0,
+            opacity: 0.98 * workspaceAlpha,
+            glassStrength: 1.0
+        )
+
+        enum RowTrailing {
+            case none
+            case flowBadge(count: Int, needsYou: Bool)
+            case quietText(String)
+            case toggleBadge(on: Bool)
+            case swatch(SIMD4<Float>)
+        }
+
+        let flowNeedsYou = state.flowNeedsYouCount
+        let flowTrailing: RowTrailing = {
+            if flowNeedsYou > 0 {
+                return .flowBadge(count: flowNeedsYou, needsYou: true)
+            }
+            if let snap = state.effectiveFlowSnapshot, !snap.decisions.isEmpty {
+                return .flowBadge(count: snap.decisions.count, needsYou: false)
+            }
+            return .none
+        }()
+
+        let rows: [(label: String, trailing: RowTrailing, action: HitAction, axLabel: String)] = [
+            ("Flow", flowTrailing, .toggleSlot(.flow), "Open Flow"),
+            ("Voice", .quietText(state.voiceReplyPersona.displayName), .enterVoiceMode, "Start Voice Mode"),
+            ("Follow", .toggleBadge(on: state.followProofEnabled), .toggleFollowProof, state.followProofEnabled ? "Follow On" : "Follow Off"),
+            ("Vessel · \(state.companionVesselFinish.label)", .swatch(state.companionVesselFinish.swatchColor), .cycleOrbVesselFinish, "Cycle Orb Vessel Finish"),
+            ("Companion settings", .none, .openCompanionSettings, "Open Companion Settings")
+        ]
+
+        let hoverFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.095),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.075),
+            light
+        )
+        let onPillFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.145),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.11),
+            light
+        )
+
+        for (idx, row) in rows.enumerated() {
+            let ry = popY + padY + Float(idx) * rowH
+            let rowRect = CGRect(
+                x: CGFloat(popX + 6),
+                y: CGFloat(ry),
+                width: CGFloat(max(40, popW - 12)),
+                height: CGFloat(rowH)
+            )
+            let isHovered = state.hoverPointPt.map { rowRect.contains($0) } ?? false
+            if isHovered {
+                ctx.addSolidRect(
+                    x: Float(rowRect.minX), y: Float(rowRect.minY) + 1,
+                    w: Float(rowRect.width), h: rowH - 2,
+                    radius: 8, fill: hoverFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: workspaceAlpha, clipPx: popClip
+                )
+            }
+
+            // Right-aligned quiet indicator
+            var rightReserve: Float = 14
+            switch row.trailing {
+            case .none:
+                break
+            case .flowBadge(let count, let needsYou):
+                let countStr = "\(count)"
+                let countW = Float(atlas.measureWidth(text: countStr, role: .medium, sizePt: 11.2))
+                let countX = popX + popW - 14 - countW
+                ctx.drawLine(
+                    countStr,
+                    x: countX, y: ry + 9.0,
+                    role: .medium, sizePt: 11.2,
+                    color: pal.skyTextMuted, opacity: 0.88 * workspaceAlpha, clipPx: popClip
+                )
+                rightReserve += countW + 8
+                if needsYou {
+                    let dotSz: Float = 5.5
+                    ctx.addSolidRect(
+                        x: countX - dotSz - 6.0, y: ry + (rowH - dotSz) * 0.5,
+                        w: dotSz, h: dotSz, radius: dotSz * 0.5,
+                        fill: pal.warnAmber, opacity: 0.94 * workspaceAlpha, clipPx: popClip
+                    )
+                    rightReserve += dotSz + 8
+                }
+            case .quietText(let text):
+                let tw = Float(atlas.measureWidth(text: text, role: .regular, sizePt: 11.2))
+                ctx.drawLine(
+                    text,
+                    x: popX + popW - 14 - tw, y: ry + 9.0,
+                    role: .regular, sizePt: 11.2,
+                    color: pal.skyTextMuted, opacity: 0.78 * workspaceAlpha, clipPx: popClip
+                )
+                rightReserve += tw + 8
+            case .toggleBadge(let isOn):
+                let badgeStr = isOn ? "On" : "Off"
+                let role: FontRole = isOn ? .medium : .regular
+                let bw = Float(atlas.measureWidth(text: badgeStr, role: role, sizePt: 11.0))
+                if isOn {
+                    let pillW = bw + 12
+                    let pillH: Float = 18
+                    let px = popX + popW - 12 - pillW
+                    let py = ry + (rowH - pillH) * 0.5
+                    ctx.addSolidRect(
+                        x: px, y: py, w: pillW, h: pillH,
+                        radius: 9, fill: onPillFill,
+                        border: .zero, borderWidth: 0,
+                        opacity: workspaceAlpha, clipPx: popClip
+                    )
+                    ctx.drawLine(
+                        badgeStr,
+                        x: px + 6, y: py + 2.5,
+                        role: role, sizePt: 11.0,
+                        color: pal.skyTextPrimary, opacity: 0.95 * workspaceAlpha, clipPx: popClip
+                    )
+                    rightReserve += pillW + 8
+                } else {
+                    ctx.drawLine(
+                        badgeStr,
+                        x: popX + popW - 14 - bw, y: ry + 9.0,
+                        role: role, sizePt: 11.0,
+                        color: pal.skyTextMuted, opacity: 0.72 * workspaceAlpha, clipPx: popClip
+                    )
+                    rightReserve += bw + 8
+                }
+            case .swatch(let col):
+                let sz: Float = 8.0
+                ctx.addSolidRect(
+                    x: popX + popW - 14 - sz, y: ry + (rowH - sz) * 0.5,
+                    w: sz, h: sz, radius: sz * 0.5,
+                    fill: col, border: .zero, borderWidth: 0,
+                    opacity: 0.94 * workspaceAlpha, clipPx: popClip
+                )
+                rightReserve += sz + 10
+            }
+
+            let labelMaxW = CGFloat(max(40, popW - 22 - rightReserve))
+            let fittedLabel = atlas.truncateSingleLine(
+                text: row.label,
+                role: .medium,
+                sizePt: 12.5,
+                maxWidthPt: labelMaxW
+            )
+            ctx.drawLine(
+                fittedLabel,
+                x: popX + 14, y: ry + 8.5,
+                role: .medium, sizePt: 12.5,
+                color: pal.skyTextPrimary, opacity: 0.96 * workspaceAlpha, clipPx: popClip
+            )
+
+            ctx.hitRegions.append(HitRegion(
+                rectPt: rowRect,
+                action: row.action,
+                accessibilityLabel: row.axLabel
+            ))
+        }
+
+        return popRect
     }
 }

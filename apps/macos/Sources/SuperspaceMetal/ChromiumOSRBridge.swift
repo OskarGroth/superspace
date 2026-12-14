@@ -1,4 +1,7 @@
 import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import Metal
 import IOSurface
 import Darwin
@@ -407,6 +410,91 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         textureLock.lock()
         defer { textureLock.unlock() }
         return _latestSizePx
+    }
+
+    /// Explicit 1-click single-shot snapshot of the current Chromium IOSurface GPU frame as in-memory PNG bytes.
+    /// Zero background capture, zero polling, and zero disk writes; called strictly on explicit user `Snap to Chat`.
+    func captureCurrentFramePNG() -> Data? {
+        let srcTex: MTLTexture? = textureLock.withLock { _latestTexture }
+        guard let srcTex else { return nil }
+        let width = srcTex.width
+        let height = srcTex.height
+        guard width > 0, height > 0 else { return nil }
+
+        let stagingDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        stagingDesc.usage = [.shaderRead]
+        stagingDesc.storageMode = .shared
+        guard let stagingTex = device.makeTexture(descriptor: stagingDesc),
+              let cmdBuf = commandQueue.makeCommandBuffer(),
+              let blit = cmdBuf.makeBlitCommandEncoder() else {
+            return nil
+        }
+
+        blit.copy(
+            from: srcTex,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: width, height: height, depth: 1),
+            to: stagingTex,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+        )
+        blit.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        guard cmdBuf.status == .completed else { return nil }
+
+        let bytesPerRow = width * 4
+        var pixelData = Data(count: bytesPerRow * height)
+        pixelData.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            stagingTex.getBytes(
+                base,
+                bytesPerRow: bytesPerRow,
+                from: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0
+            )
+        }
+
+        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )
+        guard let cgImage = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     var frameCount: UInt64 {
@@ -1440,12 +1528,13 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
             _inFlightResizeSentAt = 0
         }
         let scaleChanged = _desiredScale > 0 && _lastRequestedScale > 0 && abs(_desiredScale - _lastRequestedScale) >= 0.05
+        let exactMatched = (_desiredSizePt.0 == _lastRequestedSizePt.0 && _desiredSizePt.1 == _lastRequestedSizePt.1)
         let desiredQ = (
             Self.quantizeDragDimension(_desiredSizePt.0, minVal: Self.minViewportWidthPt, maxVal: Self.maxViewportWidthPt),
             Self.quantizeDragDimension(_desiredSizePt.1, minVal: Self.minViewportHeightPt, maxVal: Self.maxViewportHeightPt)
         )
         let needsUpdate = (_desiredSizePt.0 >= Self.minViewportWidthPt && _desiredSizePt.1 >= Self.minViewportHeightPt) &&
-            (desiredQ.0 != _lastRequestedSizePt.0 || desiredQ.1 != _lastRequestedSizePt.1 || scaleChanged)
+            (scaleChanged || (!exactMatched && (desiredQ.0 != _lastRequestedSizePt.0 || desiredQ.1 != _lastRequestedSizePt.1)))
 
         if needsUpdate && _inFlightResizeSeq == 0 {
             let now = CFAbsoluteTimeGetCurrent()
@@ -1502,6 +1591,11 @@ final class ChromiumOSRBridge: WebTextureProvider, @unchecked Sendable {
         }
 
         let scaleChanged = _desiredScale > 0 && _lastRequestedScale > 0 && abs(_desiredScale - _lastRequestedScale) >= 0.05
+        let exactMatched = (exactW == _lastRequestedSizePt.0 && exactH == _lastRequestedSizePt.1)
+        if !scaleChanged && exactMatched {
+            stateLock.unlock()
+            return
+        }
         let targetW = settleExact ? exactW : Self.quantizeDragDimension(exactW, minVal: Self.minViewportWidthPt, maxVal: Self.maxViewportWidthPt)
         let targetH = settleExact ? exactH : Self.quantizeDragDimension(exactH, minVal: Self.minViewportHeightPt, maxVal: Self.maxViewportHeightPt)
 

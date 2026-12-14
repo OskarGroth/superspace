@@ -2110,6 +2110,7 @@ fragment float4 uiSurfaceFragment(
         bool hasMorphPayload = hasExplicitPayload || (in.params0.y > 0.0001) || (in.fillColor.x > 0.0001) || (in.fillColor.y > 0.0001);
         int projA = hasMorphPayload ? clamp(projPacked & 15, 0, 12) : projB;
         int eyeColorIdx = hasMorphPayload ? clamp((projPacked >> 4) & 15, 0, 6) : 0;
+        int vesselFinish = hasMorphPayload ? ((projPacked >> 9) & 3) : 0;
         float uMorph = hasMorphPayload ? saturate(in.params0.y) : 1.0;
 
         float packedEmote = max(0.0, in.fillColor.y);
@@ -2184,6 +2185,30 @@ fragment float4 uiSurfaceFragment(
         float3 opalVessel = mix(float3(0.79, 0.815, 0.86), float3(0.968, 0.972, 0.982), pow(ndl, 0.78));
         // Subtle lower bounce light for physical studio sphere grounding
         opalVessel += float3(0.045, 0.048, 0.055) * smoothstep(0.15, 0.92, -qGlass.y) * (0.4 + 0.6 * z);
+        // Optional sculptural vessel finish modulation (0 = Obsidian bit-for-bit untouched!)
+        if (vesselFinish == 1) {
+            // 1 (Mercury): liquid-silver chrome luster & crisp metallic specular highlight
+            float chromeBand = orbBell((qGlass.y - 0.16 + 0.18 * qGlass.x) / 0.34);
+            float metalSpec = pow(ndl, 2.4);
+            darkVessel = mix(float3(0.078, 0.084, 0.098), float3(0.245, 0.265, 0.300), 0.44 * chromeBand + 0.56 * metalSpec)
+                       + 0.095 * orbBell((qGlass.x + 0.20) / 0.54) * orbBell((qGlass.y - 0.72) / 0.26);
+            opalVessel = mix(float3(0.70, 0.73, 0.78), float3(0.975, 0.982, 0.996), pow(ndl, 0.92))
+                       + float3(0.055, 0.062, 0.072) * chromeBand * (0.45 + 0.55 * z);
+        } else if (vesselFinish == 2) {
+            // 2 (Quartz): airy frosted crystalline luminance & delicate milky refraction
+            float milky = 0.56 + 0.44 * z;
+            darkVessel = mix(float3(0.072, 0.080, 0.098), float3(0.168, 0.184, 0.214), milky * (0.52 + 0.48 * ndl))
+                       + 0.075 * orbBell((qGlass.x + 0.16) / 0.68) * orbBell((qGlass.y - 0.68) / 0.34);
+            opalVessel = mix(float3(0.86, 0.885, 0.922), float3(0.992, 0.995, 1.00), pow(ndl, 0.68))
+                       + float3(0.042, 0.046, 0.056) * (1.0 - r * 0.45);
+        } else if (vesselFinish == 3) {
+            // 3 (Bronze): warm sculptural brushed-bronze titanium tone (monochrome-compatible, never bright orange)
+            float brushSheen = 0.40 + 0.60 * pow(ndl, 1.15);
+            darkVessel = mix(float3(0.048, 0.041, 0.036), float3(0.142, 0.118, 0.096), brushSheen)
+                       + float3(0.052, 0.043, 0.035) * orbBell((qGlass.x + 0.20) / 0.60) * orbBell((qGlass.y - 0.72) / 0.30);
+            opalVessel = mix(float3(0.755, 0.722, 0.682), float3(0.938, 0.916, 0.886), pow(ndl, 0.80))
+                       + float3(0.040, 0.034, 0.028) * smoothstep(0.15, 0.92, -qGlass.y) * (0.4 + 0.6 * z);
+        }
         float3 clearGlass = mix(darkVessel, opalVessel, uDay);
 
         float bowl = smoothstep(-0.10, 0.96, -qGlass.y + 0.08 * z);
@@ -2232,6 +2257,16 @@ fragment float4 uiSurfaceFragment(
                                 + 0.065 * orbBell((p.x + 0.20) / 0.65) * orbBell((p.y - 0.66) / 0.34);
         // In Light Opal, upper hemisphere is a clean sculpted cool-porcelain shade (zero dark mud, zero glow!)
         float3 darkDomeOpal = mix(float3(0.81, 0.835, 0.88), float3(0.92, 0.932, 0.955), pow(ndl, 0.85));
+        if (vesselFinish == 1) {
+            darkDomeObsidian = mix(darkDomeObsidian, float3(0.14, 0.155, 0.18), 0.55);
+            darkDomeOpal = mix(darkDomeOpal, float3(0.86, 0.885, 0.93), 0.42);
+        } else if (vesselFinish == 2) {
+            darkDomeObsidian = mix(darkDomeObsidian, float3(0.13, 0.145, 0.175), 0.50);
+            darkDomeOpal = mix(darkDomeOpal, float3(0.94, 0.955, 0.98), 0.55);
+        } else if (vesselFinish == 3) {
+            darkDomeObsidian = mix(darkDomeObsidian, float3(0.11, 0.092, 0.076), 0.58);
+            darkDomeOpal = mix(darkDomeOpal, float3(0.87, 0.84, 0.80), 0.50);
+        }
         float3 darkDome = mix(darkDomeObsidian, darkDomeOpal, uDay);
         float3 col = mix(clearGlass, darkDome, F.darkSide * (1.0 - F.solid));
 
@@ -2526,6 +2561,19 @@ fragment float4 uiSurfaceFragment(
         float opalRim = smoothstep(0.86, 0.995, r) * (0.16 + 0.14 * orbPwr(max(0.0, -n.y), 1.4));
         col = mix(col, col * float3(0.75, 0.78, 0.85), uDay * opalRim);
         col += 0.30 * orbBell((depth - 0.012) / bevel) * orbPwr(dot(n, keyDir), 90.0);
+        if (vesselFinish == 1) {
+            // Crisp liquid-silver specular rim catchlight
+            float metalRim = orbBell((depth - 0.014) / max(bevel, 0.014)) * (0.24 * key + 0.18 * kick + 0.22 * fr);
+            col += float3(0.92, 0.96, 1.00) * metalRim * mix(0.68, 0.32, uDay);
+        } else if (vesselFinish == 2) {
+            // Delicate frosted crystalline edge refraction glow
+            float quartzRim = smoothstep(0.74, 0.98, r) * (0.12 + 0.14 * key);
+            col += float3(0.95, 0.97, 1.00) * quartzRim * mix(0.45, 0.22, uDay);
+        } else if (vesselFinish == 3) {
+            // Subtle brushed titanium-bronze directional rim sheen
+            float bronzeRim = orbBell((depth - 0.014) / max(bevel, 0.014)) * (0.20 * key + 0.14 * kick);
+            col += float3(0.92, 0.82, 0.70) * bronzeRim * mix(0.55, 0.24, uDay);
+        }
         col *= 1.0 - uDay * (0.20 + 0.10 * small) * smoothstep(0.955, 1.0, r);
 
         col += (ignDither(in.pixelPos) - 0.5) * (1.2 / 255.0);

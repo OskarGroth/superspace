@@ -40,6 +40,51 @@ public struct TermCell: Equatable, Sendable {
 
 public typealias TerminalCell = TermCell
 
+/// Semantic command block tracked via FinalTerm / Ghostty `OSC 133` prompt markers
+/// and enriched with the latest `OSC 7` working directory.
+public struct TerminalCommandBlock: Equatable, Sendable {
+    /// Monotonic identifier unique within the emulator lifetime.
+    public let id: UInt64
+    /// Absolute row index where `OSC 133;A` (prompt start) arrived.
+    public let promptAbsRow: Int
+    /// Absolute row index where `OSC 133;B` (user command input start) arrived.
+    public var commandAbsRow: Int?
+    /// Absolute row index where `OSC 133;C` (command execution / output start) arrived.
+    public var outputAbsRow: Int?
+    /// Absolute row index where `OSC 133;D[;exitCode]` (command completion) arrived.
+    public var endAbsRow: Int?
+    /// Exclusive column index where `OSC 133;D` arrived (> 0 means `endAbsRow` contains trailing output).
+    public var endCol: Int
+    /// Exit status reported by `OSC 133;D;<code>`, or `nil` while running / omitted.
+    public var exitCode: Int?
+    /// Working directory captured from the latest `OSC 7;file://...` sequence.
+    public var cwd: String?
+    /// Plain command text extracted between `commandAbsRow` (or `promptAbsRow`) and `outputAbsRow`.
+    public var commandText: String
+
+    public init(
+        id: UInt64,
+        promptAbsRow: Int,
+        commandAbsRow: Int? = nil,
+        outputAbsRow: Int? = nil,
+        endAbsRow: Int? = nil,
+        endCol: Int = 0,
+        exitCode: Int? = nil,
+        cwd: String? = nil,
+        commandText: String = ""
+    ) {
+        self.id = id
+        self.promptAbsRow = promptAbsRow
+        self.commandAbsRow = commandAbsRow
+        self.outputAbsRow = outputAbsRow
+        self.endAbsRow = endAbsRow
+        self.endCol = endCol
+        self.exitCode = exitCode
+        self.cwd = cwd
+        self.commandText = commandText
+    }
+}
+
 /// Immutable thread-safe snapshot of the terminal state for 120Hz Metal rendering.
 public struct TerminalSnapshot: Sendable {
     public let cols: Int
@@ -54,6 +99,12 @@ public struct TerminalSnapshot: Sendable {
     public let title: String
     /// Number of scrollback lines preceding the active screen in `lines`.
     public let scrollbackCount: Int
+    /// Monotonic absolute row index corresponding to `lines[0]`.
+    public let baseAbsRow: Int
+    /// Semantic `OSC 133` command blocks retained for the primary screen (empty in alternate screen).
+    public let commandBlocks: [TerminalCommandBlock]
+    /// Latest `OSC 7` working directory reported by the shell, if any.
+    public let currentWorkingDirectory: String?
 
     public init(
         cols: Int,
@@ -63,7 +114,10 @@ public struct TerminalSnapshot: Sendable {
         cursorCol: Int,
         cursorVisible: Bool,
         title: String,
-        scrollbackCount: Int
+        scrollbackCount: Int,
+        baseAbsRow: Int = 0,
+        commandBlocks: [TerminalCommandBlock] = [],
+        currentWorkingDirectory: String? = nil
     ) {
         self.cols = cols
         self.rows = rows
@@ -73,6 +127,9 @@ public struct TerminalSnapshot: Sendable {
         self.cursorVisible = cursorVisible
         self.title = title
         self.scrollbackCount = scrollbackCount
+        self.baseAbsRow = baseAbsRow
+        self.commandBlocks = commandBlocks
+        self.currentWorkingDirectory = currentWorkingDirectory
     }
 }
 
@@ -90,15 +147,20 @@ private struct ScrollbackRing {
         self.storage.reserveCapacity(self.capacity)
     }
 
-    mutating func append(_ line: [TermCell]) {
-        guard capacity > 0 else { return }
+    /// Appends a line into the bounded scrollback ring.
+    /// Returns `true` if an oldest line was evicted (including when `capacity == 0`).
+    @discardableResult
+    mutating func append(_ line: [TermCell]) -> Bool {
+        guard capacity > 0 else { return true }
         if storage.count < capacity {
             storage.append(line)
             count = storage.count
+            return false
         } else {
             storage[head] = line
             head = (head + 1) % capacity
             count = capacity
+            return true
         }
     }
 
@@ -194,12 +256,26 @@ public final class TerminalEmulator: @unchecked Sendable {
         var savedCursor: SavedCursor
     }
 
+    private struct BlockColumnSpan {
+        var commandStartCol: Int?
+        var outputStartCol: Int = 0
+        var endCol: Int = 0
+    }
+
+    private static let maxRetainedCommandBlocks = 100
+
     private let lock = NSLock()
 
     private var cols: Int
     private var rows: Int
     private var screen: [[TermCell]]
     private var scrollback: ScrollbackRing
+    /// Monotonic count of lines evicted from the front of `scrollback` so `absRow` stays O(1) and invariant.
+    private var totalScrolledOffLines: Int = 0
+    private var nextCommandBlockId: UInt64 = 1
+    private var commandBlocksStorage: [TerminalCommandBlock] = []
+    private var blockColMetadata: [UInt64: BlockColumnSpan] = [:]
+    private var currentWorkingDirectoryState: String? = nil
 
     private var cursorRow: Int = 0
     private var cursorCol: Int = 0
@@ -269,6 +345,18 @@ public final class TerminalEmulator: @unchecked Sendable {
         return windowTitle
     }
 
+    public var currentWorkingDirectory: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentWorkingDirectoryState
+    }
+
+    public var commandBlocks: [TerminalCommandBlock] {
+        lock.lock()
+        defer { lock.unlock() }
+        return isAlternateScreen ? [] : commandBlocksStorage
+    }
+
     public var gridSize: (cols: Int, rows: Int) {
         lock.lock()
         defer { lock.unlock() }
@@ -298,11 +386,12 @@ public final class TerminalEmulator: @unchecked Sendable {
         )
 
         if var saved = savedPrimary {
+            // Preserve primary-screen scrollback & monotonic absRow accounting even when resizing on alt-screen.
             saved.screen = resizeBufferLocked(
                 saved.screen,
                 newCols: targetCols,
                 newRows: targetRows,
-                pushToScrollback: false,
+                pushToScrollback: true,
                 cursorRow: &saved.cursorRow
             )
             saved.cursorRow = min(max(0, saved.cursorRow), targetRows - 1)
@@ -357,8 +446,111 @@ public final class TerminalEmulator: @unchecked Sendable {
             cursorCol: cursorCol,
             cursorVisible: cursorVisible,
             title: windowTitle,
-            scrollbackCount: sbLines.count
+            scrollbackCount: sbLines.count,
+            baseAbsRow: isAlternateScreen ? 0 : totalScrolledOffLines,
+            commandBlocks: isAlternateScreen ? [] : commandBlocksStorage,
+            currentWorkingDirectory: currentWorkingDirectoryState
         )
+    }
+
+    /// Extracts trimmed plain text between `outputAbsRow` and `endAbsRow` for a semantic `OSC 133` block,
+    /// stripping trailing whitespace and capping to the trailing `maxLines` lines.
+    public func extractCommandOutput(blockId: UInt64, maxLines: Int = 120) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return extractCommandOutputLocked(blockId: blockId, maxLines: maxLines)
+    }
+
+    /// Computes the target `terminalScrollLines` offset to jump to the previous (`direction < 0`, `⌘↑`)
+    /// or next (`direction > 0`, `⌘↓`) semantic `OSC 133` prompt relative to `fromCurrentScrollLines`.
+    public func adjacentPromptScrollOffset(fromCurrentScrollLines: Int, direction: Int) -> Int? {
+        guard direction != 0 else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard !isAlternateScreen, !commandBlocksStorage.isEmpty else { return nil }
+        let sbCount = scrollback.count
+        guard sbCount > 0 else { return nil }
+
+        let clampedCurrent = max(0, min(sbCount, fromCurrentScrollLines))
+        let screenTopAbsRow = totalScrolledOffLines + sbCount
+        let oldestRetained = totalScrolledOffLines
+
+        var best: Int? = nil
+        for block in commandBlocksStorage {
+            guard block.promptAbsRow >= oldestRetained else { continue }
+            let targetScroll = max(0, min(sbCount, screenTopAbsRow - block.promptAbsRow))
+            if direction < 0 {
+                // Previous (older) prompt -> strictly larger scrollLines, closest to current
+                if targetScroll > clampedCurrent {
+                    if let existing = best {
+                        if targetScroll < existing { best = targetScroll }
+                    } else {
+                        best = targetScroll
+                    }
+                }
+            } else {
+                // Next (newer) prompt -> strictly smaller scrollLines, closest to current
+                if targetScroll < clampedCurrent {
+                    if let existing = best {
+                        if targetScroll > existing { best = targetScroll }
+                    } else {
+                        best = targetScroll
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    /// Formats a concise fenced Markdown draft for the Sky Capsule composer (`Ask agent`),
+    /// containing the command, exit code, optional working directory, and bounded output tail (`<= 80` lines / `4,000` chars).
+    public func formatAskAgentDraft(blockId: UInt64) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard !isAlternateScreen,
+              let block = commandBlocksStorage.first(where: { $0.id == blockId }) else {
+            return nil
+        }
+
+        let maxOutputLines = 80
+        let maxOutputChars = 4_000
+        let rawOutput = extractCommandOutputLocked(blockId: blockId, maxLines: maxOutputLines) ?? ""
+        let boundedOutput: String
+        if rawOutput.count > maxOutputChars {
+            let tail = String(rawOutput.suffix(maxOutputChars - 2))
+            if let firstNL = tail.firstIndex(of: "\n"),
+               tail.distance(from: tail.startIndex, to: firstNL) < 200 {
+                boundedOutput = "…\n" + String(tail[tail.index(after: firstNL)...])
+            } else {
+                boundedOutput = "…" + String(rawOutput.suffix(maxOutputChars - 1))
+            }
+        } else {
+            boundedOutput = rawOutput
+        }
+
+        var headerParts: [String] = ["Terminal command"]
+        if let code = block.exitCode {
+            headerParts.append("(exit \(code))")
+        } else if block.outputAbsRow != nil {
+            headerParts.append("(running)")
+        }
+        if let cwd = block.cwd, !cwd.isEmpty {
+            headerParts.append("in \(Self.safeMarkdownInlineCode(cwd))")
+        }
+
+        var sections: [String] = [headerParts.joined(separator: " ") + ":"]
+        let cmd = block.commandText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cmd.isEmpty {
+            let cmdFence = Self.safeMarkdownFence(for: cmd)
+            sections.append("\(cmdFence)sh\n\(cmd)\n\(cmdFence)")
+        }
+        if !boundedOutput.isEmpty {
+            let outFence = Self.safeMarkdownFence(for: boundedOutput)
+            sections.append("\(outFence)text\n\(boundedOutput)\n\(outFence)")
+        }
+        return sections.joined(separator: "\n\n")
     }
 
     /// Extracts trimmed plain text for rows `[startRow ... endRow]` across scrollback + active screen.
@@ -412,6 +604,10 @@ public final class TerminalEmulator: @unchecked Sendable {
         scrollTop = 0
         scrollBottom = rows - 1
         scrollback.removeAll()
+        totalScrolledOffLines = 0
+        commandBlocksStorage.removeAll(keepingCapacity: true)
+        blockColMetadata.removeAll(keepingCapacity: true)
+        currentWorkingDirectoryState = nil
         screen = (0..<rows).map { _ in blankRowLocked() }
         windowTitle = ""
         parserState = .ground
@@ -473,8 +669,15 @@ public final class TerminalEmulator: @unchecked Sendable {
             if remaining > 0 {
                 let topDrop = min(remaining, result.count - newRows)
                 if pushToScrollback {
+                    var evictedAny = false
                     for i in 0..<topDrop {
-                        scrollback.append(result[i])
+                        if scrollback.append(result[i]) {
+                            totalScrolledOffLines += 1
+                            evictedAny = true
+                        }
+                    }
+                    if evictedAny {
+                        pruneEvictedCommandBlocksLocked()
                     }
                 }
                 result.removeFirst(topDrop)
@@ -806,7 +1009,11 @@ public final class TerminalEmulator: @unchecked Sendable {
                 targetCol = nil
             }
             if let col = targetCol, col >= 0 && col < cols {
-                screen[cursorRow][col].char.unicodeScalars.append(scalar)
+                // Bound combining scalars per cell so malicious PTY streams cannot inflate memory or stall snapshots.
+                let existing = screen[cursorRow][col].char
+                if existing.unicodeScalars.count < 8 && existing.utf8.count < 32 {
+                    screen[cursorRow][col].char.unicodeScalars.append(scalar)
+                }
             }
             return
         }
@@ -889,8 +1096,15 @@ public final class TerminalEmulator: @unchecked Sendable {
         let n = min(max(1, count), regionHeight)
 
         if !isAlternateScreen && top == 0 && bottom == rows - 1 {
+            var evictedAny = false
             for i in 0..<n {
-                scrollback.append(screen[i])
+                if scrollback.append(screen[i]) {
+                    totalScrolledOffLines += 1
+                    evictedAny = true
+                }
+            }
+            if evictedAny {
+                pruneEvictedCommandBlocksLocked()
             }
         }
 
@@ -1158,6 +1372,13 @@ public final class TerminalEmulator: @unchecked Sendable {
                     screen[r] = Array(repeating: blank, count: cols)
                 }
             }
+            if !isAlternateScreen {
+                let firstFullyErasedAbs = totalScrolledOffLines + scrollback.count + (cursorCol == 0 ? cursorRow : cursorRow + 1)
+                let screenEndAbs = totalScrolledOffLines + scrollback.count + rows
+                if firstFullyErasedAbs < screenEndAbs {
+                    invalidateCommandBlocksIntersectingLocked(startAbs: firstFullyErasedAbs, endAbsExclusive: screenEndAbs)
+                }
+            }
         case 1: // Start of display to cursor (inclusive)
             if cursorRow > 0 {
                 for r in 0..<cursorRow {
@@ -1171,12 +1392,26 @@ public final class TerminalEmulator: @unchecked Sendable {
                     screen[cursorRow][c] = blank
                 }
             }
+            if !isAlternateScreen {
+                let screenStartAbs = totalScrolledOffLines + scrollback.count
+                let erasedEndAbs = screenStartAbs + cursorRow + 1
+                invalidateCommandBlocksIntersectingLocked(startAbs: screenStartAbs, endAbsExclusive: erasedEndAbs)
+            }
         case 2: // Entire display
             for r in 0..<rows {
                 screen[r] = Array(repeating: blank, count: cols)
             }
+            if !isAlternateScreen {
+                let screenStartAbs = totalScrolledOffLines + scrollback.count
+                invalidateCommandBlocksIntersectingLocked(startAbs: screenStartAbs, endAbsExclusive: screenStartAbs + rows)
+            }
         case 3: // Clear scrollback buffer (and display for clean Cmd+K / `clear`)
+            let dropped = scrollback.count
             scrollback.removeAll()
+            if dropped > 0 {
+                totalScrolledOffLines += dropped
+                pruneEvictedCommandBlocksLocked()
+            }
         default:
             break
         }
@@ -1410,17 +1645,473 @@ public final class TerminalEmulator: @unchecked Sendable {
         return SIMD4<Float>(gray, gray, gray, 1.0)
     }
 
-    // MARK: - OSC Execution
+    // MARK: - OSC Execution (`OSC 0/2`, `OSC 7`, `OSC 133`)
 
     private func executeOSCLocked() {
         guard !oscBuffer.isEmpty else { return }
         if let semiIdx = oscBuffer.firstIndex(of: 0x3B) { // ';'
             let cmdStr = String(decoding: oscBuffer[..<semiIdx], as: UTF8.self)
             let payloadStart = oscBuffer.index(after: semiIdx)
-            if cmdStr == "0" || cmdStr == "2" {
-                windowTitle = String(decoding: oscBuffer[payloadStart...], as: UTF8.self)
+            let payloadBytes = Array(oscBuffer[payloadStart...])
+            switch cmdStr {
+            case "0", "2":
+                windowTitle = String(decoding: payloadBytes, as: UTF8.self)
+            case "7":
+                handleOSC7Locked(payloadBytes)
+            case "133":
+                if let payload = String(bytes: payloadBytes, encoding: .utf8) {
+                    handleOSC133Locked(payload)
+                }
+            default:
+                break
             }
         }
         oscBuffer.removeAll(keepingCapacity: true)
+    }
+
+    private func currentAbsRowLocked() -> Int {
+        totalScrolledOffLines + scrollback.count + cursorRow
+    }
+
+    private func effectiveCursorColLocked() -> Int {
+        pendingWrap ? cols : cursorCol
+    }
+
+    private func handleOSC7Locked(_ payloadBytes: [UInt8]) {
+        guard !isAlternateScreen else { return }
+        guard let decoded = Self.decodeOSC7WorkingDirectory(bytes: payloadBytes) else { return }
+        currentWorkingDirectoryState = decoded
+    }
+
+    private static func decodeOSC7WorkingDirectory(bytes rawBytes: [UInt8]) -> String? {
+        guard !rawBytes.isEmpty, rawBytes.count <= 4096 else { return nil }
+        guard let rawStr = String(bytes: rawBytes, encoding: .utf8) else { return nil }
+        let trimmed = rawStr.trimmingCharacters(in: CharacterSet.newlines)
+        guard trimmed.count >= 8 else { return nil }
+        let lowerPrefix = trimmed.prefix(7).lowercased()
+        guard lowerPrefix == "file://" else { return nil }
+
+        let afterScheme = trimmed.dropFirst(7)
+        guard let slashIdx = afterScheme.firstIndex(of: "/") else { return nil }
+        let rawPath = String(afterScheme[slashIdx...])
+
+        // Strictly validate every `%XX` escape and reject malformed escapes or invalid UTF-8 bytes.
+        var decodedBytes: [UInt8] = []
+        decodedBytes.reserveCapacity(rawPath.utf8.count)
+        let utf8 = Array(rawPath.utf8)
+        var i = 0
+        while i < utf8.count {
+            let b = utf8[i]
+            if b == 0x25 { // '%'
+                guard i + 2 < utf8.count,
+                      let hi = Self.hexNibble(utf8[i + 1]),
+                      let lo = Self.hexNibble(utf8[i + 2]) else {
+                    return nil
+                }
+                decodedBytes.append((hi << 4) | lo)
+                i += 3
+            } else {
+                decodedBytes.append(b)
+                i += 1
+            }
+        }
+
+        guard let candidatePath = String(bytes: decodedBytes, encoding: .utf8),
+              candidatePath.hasPrefix("/") else {
+            return nil
+        }
+
+        // Reject C0 controls, DEL, C1 controls (0x80..0x9F), and BiDi directional overrides/isolates.
+        for scalar in candidatePath.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) { return nil }
+            if v == 0x061C || v == 0x200E || v == 0x200F
+                || (v >= 0x202A && v <= 0x202E)
+                || (v >= 0x2066 && v <= 0x2069) {
+                return nil
+            }
+        }
+        return candidatePath
+    }
+
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    private func invalidateCommandBlocksIntersectingLocked(startAbs: Int, endAbsExclusive: Int) {
+        guard !commandBlocksStorage.isEmpty, startAbs < endAbsExclusive else { return }
+        let beforeCount = commandBlocksStorage.count
+        var kept: [TerminalCommandBlock] = []
+        kept.reserveCapacity(commandBlocksStorage.count)
+
+        for var block in commandBlocksStorage {
+            if block.promptAbsRow >= startAbs && block.promptAbsRow < endAbsExclusive {
+                // Entire block started in the erased screen region -> drop it so new output never steals attribution.
+                continue
+            }
+            if block.promptAbsRow < startAbs {
+                // Block started above erased region (e.g. in scrollback). If it extended into the erased rows,
+                // clamp its end cleanly to `startAbs` so erased/overwritten screen rows are never attributed to it.
+                let blockEnd = block.endAbsRow ?? endAbsExclusive
+                if blockEnd > startAbs {
+                    block.endAbsRow = startAbs
+                    block.endCol = 0
+                    var meta = blockColMetadata[block.id] ?? BlockColumnSpan()
+                    meta.endCol = 0
+                    blockColMetadata[block.id] = meta
+                }
+            }
+            kept.append(block)
+        }
+
+        commandBlocksStorage = kept
+        if kept.count != beforeCount {
+            let liveIds = Set(kept.map(\.id))
+            blockColMetadata = blockColMetadata.filter { liveIds.contains($0.key) }
+        }
+    }
+
+    private static let maxCommandTextBytes = 2_048
+    private static let maxExtractedOutputBytes = 32_768
+
+    private func handleOSC133Locked(_ payload: String) {
+        guard !isAlternateScreen else { return }
+        let parts = payload.split(separator: ";", omittingEmptySubsequences: false)
+        guard let kindSub = parts.first, !kindSub.isEmpty else { return }
+        let kind = String(kindSub)
+        let absRow = currentAbsRowLocked()
+        let effCol = effectiveCursorColLocked()
+
+        switch kind {
+        case "A":
+            if let lastIdx = commandBlocksStorage.indices.last,
+               commandBlocksStorage[lastIdx].endAbsRow == nil {
+                if commandBlocksStorage[lastIdx].promptAbsRow == absRow
+                    && commandBlocksStorage[lastIdx].outputAbsRow == nil {
+                    // Prompt redrawn in-place (e.g. SIGWINCH or duplicate A): update cleanly without duplicating blocks.
+                    commandBlocksStorage[lastIdx].commandAbsRow = nil
+                    commandBlocksStorage[lastIdx].commandText = ""
+                    commandBlocksStorage[lastIdx].cwd = currentWorkingDirectoryState
+                    blockColMetadata[commandBlocksStorage[lastIdx].id] = BlockColumnSpan()
+                    return
+                }
+                let prevEnd = max(
+                    commandBlocksStorage[lastIdx].outputAbsRow ?? commandBlocksStorage[lastIdx].promptAbsRow,
+                    absRow
+                )
+                commandBlocksStorage[lastIdx].endAbsRow = prevEnd
+                commandBlocksStorage[lastIdx].endCol = 0
+                var meta = blockColMetadata[commandBlocksStorage[lastIdx].id] ?? BlockColumnSpan()
+                meta.endCol = 0
+                blockColMetadata[commandBlocksStorage[lastIdx].id] = meta
+            }
+
+            let blockId = nextCommandBlockId
+            nextCommandBlockId &+= 1
+            let block = TerminalCommandBlock(
+                id: blockId,
+                promptAbsRow: absRow,
+                cwd: currentWorkingDirectoryState
+            )
+            commandBlocksStorage.append(block)
+            blockColMetadata[blockId] = BlockColumnSpan()
+            capCommandBlocksLocked()
+
+        case "B":
+            if commandBlocksStorage.isEmpty
+                || commandBlocksStorage.last?.outputAbsRow != nil
+                || commandBlocksStorage.last?.endAbsRow != nil {
+                let blockId = nextCommandBlockId
+                nextCommandBlockId &+= 1
+                commandBlocksStorage.append(
+                    TerminalCommandBlock(
+                        id: blockId,
+                        promptAbsRow: absRow,
+                        cwd: currentWorkingDirectoryState
+                    )
+                )
+                blockColMetadata[blockId] = BlockColumnSpan()
+                capCommandBlocksLocked()
+            }
+            guard let lastIdx = commandBlocksStorage.indices.last else { return }
+            commandBlocksStorage[lastIdx].commandAbsRow = absRow
+            if commandBlocksStorage[lastIdx].cwd == nil {
+                commandBlocksStorage[lastIdx].cwd = currentWorkingDirectoryState
+            }
+            let blockId = commandBlocksStorage[lastIdx].id
+            var meta = blockColMetadata[blockId] ?? BlockColumnSpan()
+            meta.commandStartCol = effCol
+            blockColMetadata[blockId] = meta
+
+        case "C":
+            if commandBlocksStorage.isEmpty || commandBlocksStorage.last?.endAbsRow != nil {
+                let blockId = nextCommandBlockId
+                nextCommandBlockId &+= 1
+                commandBlocksStorage.append(
+                    TerminalCommandBlock(
+                        id: blockId,
+                        promptAbsRow: absRow,
+                        cwd: currentWorkingDirectoryState
+                    )
+                )
+                blockColMetadata[blockId] = BlockColumnSpan()
+                capCommandBlocksLocked()
+            }
+            guard let lastIdx = commandBlocksStorage.indices.last else { return }
+            // Ignore duplicate `OSC 133;C` markers on an already-executing command to prevent repeated extraction DoS.
+            if commandBlocksStorage[lastIdx].outputAbsRow != nil {
+                return
+            }
+            let blockId = commandBlocksStorage[lastIdx].id
+            var meta = blockColMetadata[blockId] ?? BlockColumnSpan()
+            let cmdText = extractCommandTextLocked(
+                block: commandBlocksStorage[lastIdx],
+                span: meta,
+                upToAbsRow: absRow,
+                upToCol: effCol
+            )
+            commandBlocksStorage[lastIdx].outputAbsRow = absRow
+            commandBlocksStorage[lastIdx].commandText = cmdText
+            if commandBlocksStorage[lastIdx].cwd == nil {
+                commandBlocksStorage[lastIdx].cwd = currentWorkingDirectoryState
+            }
+            meta.outputStartCol = effCol
+            blockColMetadata[blockId] = meta
+
+        case "D":
+            guard let lastIdx = commandBlocksStorage.indices.last else { return }
+            if commandBlocksStorage[lastIdx].endAbsRow != nil { return }
+            let blockId = commandBlocksStorage[lastIdx].id
+            var meta = blockColMetadata[blockId] ?? BlockColumnSpan()
+            if commandBlocksStorage[lastIdx].commandText.isEmpty && commandBlocksStorage[lastIdx].outputAbsRow == nil {
+                commandBlocksStorage[lastIdx].commandText = extractCommandTextLocked(
+                    block: commandBlocksStorage[lastIdx],
+                    span: meta,
+                    upToAbsRow: absRow,
+                    upToCol: effCol
+                )
+            }
+            commandBlocksStorage[lastIdx].endAbsRow = absRow
+            commandBlocksStorage[lastIdx].endCol = effCol
+            if parts.count >= 2 {
+                let codeToken = parts[1].trimmingCharacters(in: .whitespaces)
+                if let parsed = Int(codeToken) {
+                    commandBlocksStorage[lastIdx].exitCode = parsed
+                }
+            }
+            meta.endCol = effCol
+            blockColMetadata[blockId] = meta
+
+        default:
+            break
+        }
+    }
+
+    private func capCommandBlocksLocked() {
+        let excess = commandBlocksStorage.count - Self.maxRetainedCommandBlocks
+        guard excess > 0 else { return }
+        for i in 0..<excess {
+            blockColMetadata.removeValue(forKey: commandBlocksStorage[i].id)
+        }
+        commandBlocksStorage.removeFirst(excess)
+    }
+
+    private func pruneEvictedCommandBlocksLocked() {
+        guard !commandBlocksStorage.isEmpty else { return }
+        let oldest = totalScrolledOffLines
+        let newestId = commandBlocksStorage.last?.id
+        let beforeCount = commandBlocksStorage.count
+        commandBlocksStorage.removeAll { block in
+            if block.endAbsRow == nil && block.id == newestId {
+                return false
+            }
+            let span = blockColMetadata[block.id]
+            let lastOwnedRow: Int
+            if let endRow = block.endAbsRow {
+                let effectiveEndCol = max(block.endCol, span?.endCol ?? 0)
+                lastOwnedRow = (effectiveEndCol == 0 && endRow > block.promptAbsRow) ? (endRow - 1) : endRow
+            } else {
+                lastOwnedRow = block.outputAbsRow ?? block.commandAbsRow ?? block.promptAbsRow
+            }
+            return lastOwnedRow < oldest
+        }
+        if commandBlocksStorage.count != beforeCount {
+            let liveIds = Set(commandBlocksStorage.map(\.id))
+            blockColMetadata = blockColMetadata.filter { liveIds.contains($0.key) }
+        }
+    }
+
+    private func rowCellsLocked(absRow: Int) -> [TermCell]? {
+        guard !isAlternateScreen else { return nil }
+        let localIdx = absRow - totalScrolledOffLines
+        guard localIdx >= 0 else { return nil }
+        let sbCount = scrollback.count
+        if localIdx < sbCount {
+            return scrollback.line(at: localIdx)
+        }
+        let screenIdx = localIdx - sbCount
+        guard screenIdx >= 0 && screenIdx < screen.count else { return nil }
+        return screen[screenIdx]
+    }
+
+    private func lineTextLocked(absRow: Int, startCol: Int = 0, endCol: Int? = nil, maxBytes: Int = 8_192) -> String? {
+        guard let rowCells = rowCellsLocked(absRow: absRow) else { return nil }
+        let lo = max(0, min(startCol, rowCells.count))
+        let hi = max(lo, min(endCol ?? rowCells.count, rowCells.count))
+        var lineStr = ""
+        lineStr.reserveCapacity(min(maxBytes, hi - lo))
+        var byteCount = 0
+        for col in lo..<hi {
+            let cell = rowCells[col]
+            if cell.isContinuation { continue }
+            let cellBytes = cell.char.utf8.count
+            if byteCount + cellBytes > maxBytes { break }
+            lineStr.append(cell.char)
+            byteCount += cellBytes
+        }
+        while lineStr.last == " " {
+            lineStr.removeLast()
+        }
+        return lineStr
+    }
+
+    private func extractCommandTextLocked(
+        block: TerminalCommandBlock,
+        span: BlockColumnSpan,
+        upToAbsRow: Int,
+        upToCol: Int
+    ) -> String {
+        let startRow = block.commandAbsRow ?? block.promptAbsRow
+        let startCol = block.commandAbsRow != nil ? (span.commandStartCol ?? 0) : 0
+        let minAbs = totalScrolledOffLines
+
+        if upToAbsRow <= startRow {
+            let endColLimit: Int? = (upToAbsRow == startRow && upToCol > startCol) ? upToCol : nil
+            let single = lineTextLocked(
+                absRow: startRow,
+                startCol: startCol,
+                endCol: endColLimit,
+                maxBytes: Self.maxCommandTextBytes
+            ) ?? ""
+            return single.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let clampedStart = max(minAbs, startRow)
+        // Include partial final row `upToAbsRow` whenever `OSC 133;C` arrived before `\r\n` (`upToCol > 0`).
+        let lastRowInclusive = upToCol > 0 ? upToAbsRow : (upToAbsRow - 1)
+        guard clampedStart <= lastRowInclusive else { return "" }
+
+        var lines: [String] = []
+        var totalBytes = 0
+        for row in clampedStart...lastRowInclusive {
+            if totalBytes >= Self.maxCommandTextBytes { break }
+            let colOffset = (row == startRow) ? startCol : 0
+            let colLimit: Int? = (row == upToAbsRow && upToCol > 0) ? upToCol : nil
+            let remaining = Self.maxCommandTextBytes - totalBytes
+            if let text = lineTextLocked(absRow: row, startCol: colOffset, endCol: colLimit, maxBytes: remaining) {
+                lines.append(text)
+                totalBytes += text.utf8.count + 1
+            }
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func extractCommandOutputLocked(blockId: UInt64, maxLines: Int) -> String? {
+        guard !isAlternateScreen,
+              let block = commandBlocksStorage.first(where: { $0.id == blockId }) else {
+            return nil
+        }
+        guard let outputStartAbs = block.outputAbsRow else {
+            return nil
+        }
+
+        let span = blockColMetadata[blockId] ?? BlockColumnSpan()
+        let minAbs = totalScrolledOffLines
+        let maxAbsExclusive = totalScrolledOffLines + scrollback.count + screen.count
+        let clampedStart = max(minAbs, outputStartAbs)
+
+        let endExclusive: Int
+        let inclusiveEndCol: Int?
+        if let endAbs = block.endAbsRow {
+            let effectiveEndCol = max(block.endCol, span.endCol)
+            if effectiveEndCol > 0 {
+                endExclusive = min(maxAbsExclusive, endAbs + 1)
+                inclusiveEndCol = effectiveEndCol
+            } else {
+                endExclusive = min(maxAbsExclusive, endAbs)
+                inclusiveEndCol = nil
+            }
+        } else {
+            endExclusive = min(maxAbsExclusive, currentAbsRowLocked() + 1)
+            inclusiveEndCol = nil
+        }
+
+        guard clampedStart < endExclusive else { return "" }
+
+        // Extract backwards with early termination on `maxLines` and `maxExtractedOutputBytes` so massive scrollback
+        // ranges can never exhaust memory or stall the emulator lock.
+        let lineCap = maxLines > 0 ? maxLines : Int.max
+        var reversedLines: [String] = []
+        reversedLines.reserveCapacity(min(lineCap, endExclusive - clampedStart))
+        var seenNonEmpty = false
+        var totalBytes = 0
+
+        for row in stride(from: endExclusive - 1, through: clampedStart, by: -1) {
+            if reversedLines.count >= lineCap || totalBytes >= Self.maxExtractedOutputBytes {
+                break
+            }
+            let colStart = (row == outputStartAbs) ? span.outputStartCol : 0
+            let colEnd: Int? = (row == endExclusive - 1) ? inclusiveEndCol : nil
+            let remainingBytes = max(1, Self.maxExtractedOutputBytes - totalBytes)
+            let line = lineTextLocked(absRow: row, startCol: colStart, endCol: colEnd, maxBytes: remainingBytes) ?? ""
+            if row == outputStartAbs && span.outputStartCol > 0 && line.isEmpty {
+                // `OSC 133;C` emitted before `\r\n` on the command line leaves an empty remainder before output starts.
+                continue
+            }
+            if !seenNonEmpty {
+                if line.isEmpty { continue }
+                seenNonEmpty = true
+            }
+            reversedLines.append(line)
+            totalBytes += line.utf8.count + 1
+        }
+
+        reversedLines.reverse()
+        return reversedLines.joined(separator: "\n")
+    }
+
+    private static func safeMarkdownInlineCode(_ text: String) -> String {
+        var maxRun = 0
+        var run = 0
+        for ch in text {
+            if ch == "`" {
+                run += 1
+                if run > maxRun { maxRun = run }
+            } else {
+                run = 0
+            }
+        }
+        let ticks = String(repeating: "`", count: maxRun + 1)
+        let needsSpace = text.hasPrefix("`") || text.hasSuffix("`")
+        return needsSpace ? "\(ticks) \(text) \(ticks)" : "\(ticks)\(text)\(ticks)"
+    }
+
+    private static func safeMarkdownFence(for text: String) -> String {
+        var maxRun = 0
+        var run = 0
+        for ch in text {
+            if ch == "`" {
+                run += 1
+                if run > maxRun { maxRun = run }
+            } else {
+                run = 0
+            }
+        }
+        return String(repeating: "`", count: max(3, maxRun + 1))
     }
 }

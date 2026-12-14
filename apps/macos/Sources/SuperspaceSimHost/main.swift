@@ -1,4 +1,5 @@
 import Foundation
+import ApplicationServices
 import CoreGraphics
 import ImageIO
 import IOSurface
@@ -24,6 +25,8 @@ final class HeadlessSimulatorRunner {
     private let serviceName: String
     private let authToken: [UInt8]
     private let frameStreamMode: Bool
+    private let controlOnlyMode: Bool
+    private let noBootMode: Bool
     private var appearanceMode: String
 
     private var simHandle: OpaquePointer?
@@ -48,6 +51,8 @@ final class HeadlessSimulatorRunner {
         serviceName: String,
         authToken: [UInt8],
         frameStreamMode: Bool,
+        controlOnlyMode: Bool,
+        noBootMode: Bool = false,
         appearanceMode: String
     ) {
         self.udid = udid
@@ -55,6 +60,8 @@ final class HeadlessSimulatorRunner {
         self.serviceName = serviceName
         self.authToken = authToken
         self.frameStreamMode = frameStreamMode
+        self.controlOnlyMode = controlOnlyMode
+        self.noBootMode = noBootMode
         self.appearanceMode = appearanceMode
     }
 
@@ -83,7 +90,8 @@ final class HeadlessSimulatorRunner {
             let runner = Unmanaged<HeadlessSimulatorRunner>.fromOpaque(ctx).takeUnretainedValue()
             runner.markDirty()
         }
-        guard let h = ss_sim_open(udid, developerDir, dirtyCb, selfPtr, &errBuf, errBuf.count, &shouldFallback) else {
+        let allowBoot = !(noBootMode || controlOnlyMode)
+        guard let h = ss_sim_open_with_options(udid, developerDir, allowBoot, dirtyCb, selfPtr, &errBuf, errBuf.count, &shouldFallback) else {
             let msg = String(cString: errBuf)
             var payload: [String: Any] = ["type": "error", "message": msg.isEmpty ? "Failed to attach headless Simulator" : msg]
             if shouldFallback {
@@ -93,11 +101,15 @@ final class HeadlessSimulatorRunner {
             return false
         }
         simHandle = h
-        _ = ss_sim_set_appearance(h, appearanceMode == "light")
+        if !controlOnlyMode {
+            _ = ss_sim_set_appearance(h, appearanceMode == "light")
+            startPumpTimer()
+        }
         startStdinReader()
-        startPumpTimer()
         emitJSON(["type": "ready"])
-        markDirty()
+        if !controlOnlyMode {
+            markDirty()
+        }
         return true
     }
 
@@ -373,9 +385,233 @@ final class HeadlessSimulatorRunner {
             name.withCString { cStr in
                 _ = ss_sim_send_button(h, cStr)
             }
+        case "snapshot":
+            let requestId = obj["requestId"] as? String
+            emitSnapshot(handle: h, requestId: requestId)
         default:
             break
         }
+    }
+
+    private func emitSnapshot(handle: OpaquePointer, requestId: String?) {
+        var widthPt: Double = 393.0
+        var heightPt: Double = 852.0
+        var scale: Double = 3.0
+        _ = ss_sim_get_screen_metrics(handle, &widthPt, &heightPt, &scale)
+
+        var nameBuf = [CChar](repeating: 0, count: 256)
+        let deviceName: String? = ss_sim_copy_device_name(handle, &nameBuf, nameBuf.count)
+            ? String(cString: nameBuf)
+            : nil
+
+        let (elements, truncated) = captureAXSnapshotElements(
+            deviceName: deviceName,
+            widthPt: widthPt,
+            heightPt: heightPt
+        )
+
+        var payload: [String: Any] = [
+            "type": "snapshot",
+            "snapshotId": "snap-\(UUID().uuidString.lowercased().prefix(12))",
+            "udid": udid,
+            "capturedAt": Int(Date().timeIntervalSince1970 * 1000.0),
+            "widthPt": widthPt,
+            "heightPt": heightPt,
+            "elements": elements,
+            "truncated": truncated
+        ]
+        if let deviceName, !deviceName.isEmpty {
+            payload["deviceName"] = deviceName
+        }
+        if let requestId, !requestId.isEmpty {
+            payload["requestId"] = requestId
+        }
+        emitJSON(payload)
+    }
+
+    private func captureAXSnapshotElements(
+        deviceName: String?,
+        widthPt: Double,
+        heightPt: Double
+    ) -> ([[String: Any]], Bool) {
+        guard AXIsProcessTrusted() else { return ([], false) }
+        let simPid = ss_sim_find_simulator_app_pid()
+        guard simPid > 0 else { return ([], false) }
+
+        let appEl = AXUIElementCreateApplication(pid_t(simPid))
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement],
+              !windows.isEmpty else {
+            return ([], false)
+        }
+
+        // Match ONLY a Simulator window verified to belong to this exact device (UDID match, or unique deviceName match).
+        // Fail closed when ambiguous — NEVER blindly fall back to `windows.count == 1`!
+        let targetWindow: AXUIElement? = {
+            if let exactUdid = windows.first(where: { (axStringAttr($0, kAXTitleAttribute) ?? "").localizedCaseInsensitiveContains(udid) }) {
+                return exactUdid
+            }
+            guard let deviceName, !deviceName.isEmpty else { return nil }
+            let nameMatches = windows.filter { win in
+                let title = axStringAttr(win, kAXTitleAttribute) ?? ""
+                return title.localizedCaseInsensitiveContains(deviceName)
+            }
+            return nameMatches.count == 1 ? nameMatches[0] : nil
+        }()
+        guard let rootWin = targetWindow,
+              let winFrame = axFrame(rootWin),
+              winFrame.width > 10, winFrame.height > 10 else {
+            return ([], false)
+        }
+
+        // Iterative bounded DFS over AX tree (never touches pasteboard; redacts AXSecureTextField).
+        let maxDepth = 16
+        let maxElements = 120
+        var stack: [(AXUIElement, Int)] = [(rootWin, 0)]
+        var out: [[String: Any]] = []
+        var truncated = false
+        var refCounter = 0
+
+        while let (el, depth) = stack.popLast() {
+            if out.count >= maxElements {
+                truncated = true
+                break
+            }
+            if depth > 0 {
+                let role = axStringAttr(el, kAXRoleAttribute) ?? "AXUnknown"
+                let subrole = axStringAttr(el, kAXSubroleAttribute) ?? ""
+                let title = axStringAttr(el, kAXTitleAttribute)
+                let desc = axStringAttr(el, kAXDescriptionAttribute)
+                let label = [title, desc].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+                let rawValue = axValueString(el)
+                let enabled = axBoolAttr(el, kAXEnabledAttribute) ?? true
+                let isSecure = isSecureAXElement(role: role, subrole: subrole, label: label)
+
+                if let elFrame = axFrame(el), elFrame.width >= 1, elFrame.height >= 1 {
+                    let hasSemanticInfo = (label != nil) || (rawValue != nil) || isSecure || isInteractiveAXRole(role)
+                    if hasSemanticInfo {
+                        refCounter += 1
+                        let relX = max(0.0, min(widthPt, (Double(elFrame.origin.x - winFrame.origin.x) / Double(winFrame.width)) * widthPt))
+                        let relY = max(0.0, min(heightPt, (Double(elFrame.origin.y - winFrame.origin.y) / Double(winFrame.height)) * heightPt))
+                        let relW = max(1.0, min(widthPt, (Double(elFrame.width) / Double(winFrame.width)) * widthPt))
+                        let relH = max(1.0, min(heightPt, (Double(elFrame.height) / Double(winFrame.height)) * heightPt))
+
+                        var item: [String: Any] = [
+                            "ref": "e\(refCounter)",
+                            "role": role,
+                            "enabled": enabled,
+                            "frame": [
+                                "x": (relX * 10.0).rounded() / 10.0,
+                                "y": (relY * 10.0).rounded() / 10.0,
+                                "w": (relW * 10.0).rounded() / 10.0,
+                                "h": (relH * 10.0).rounded() / 10.0
+                            ]
+                        ]
+                        if isSecure {
+                            item["secure"] = true
+                            item["label"] = "[redacted]"
+                            item["value"] = "[redacted]"
+                        } else {
+                            if let label {
+                                item["label"] = String(label.prefix(120))
+                            }
+                            if let rawValue, !rawValue.isEmpty {
+                                item["value"] = String(rawValue.prefix(200))
+                            }
+                        }
+                        out.append(item)
+                    }
+                }
+                // Never walk descendants of a secure field so nested password glyphs/labels cannot leak.
+                if isSecure {
+                    continue
+                }
+            }
+
+            if depth < maxDepth {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for child in children.reversed() {
+                        stack.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+        return (out, truncated)
+    }
+
+    private func isSecureAXElement(role: String, subrole: String, label: String?) -> Bool {
+        if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+            return true
+        }
+        let lowerRole = role.lowercased()
+        let lowerSub = subrole.lowercased()
+        if lowerRole.contains("secure") || lowerSub.contains("secure") {
+            return true
+        }
+        if let label {
+            let lowerLabel = label.lowercased()
+            if lowerLabel.contains("password") || lowerLabel.contains("passcode") || lowerLabel.contains("secret key") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isInteractiveAXRole(_ role: String) -> Bool {
+        switch role {
+        case "AXButton", "AXTextField", "AXSecureTextField", "AXTextArea", "AXCheckBox",
+             "AXRadioButton", "AXPopUpButton", "AXSlider", "AXSwitch", "AXLink",
+             "AXTab", "AXMenuItem", "AXCell":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func axStringAttr(_ el: AXUIElement, _ attr: String) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    private func axValueString(_ el: AXUIElement) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &ref) == .success, let val = ref else {
+            return nil
+        }
+        if let s = val as? String { return s }
+        if let n = val as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private func axBoolAttr(_ el: AXUIElement, _ attr: String) -> Bool? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success else { return nil }
+        if let b = ref as? Bool { return b }
+        if let n = ref as? NSNumber { return n.boolValue }
+        return nil
+    }
+
+    private func axFrame(_ el: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef, let sizeVal = sizeRef,
+              CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
     }
 }
 
@@ -417,6 +653,8 @@ var developerDir = ""
 var serviceName = ""
 var tokenHex = ""
 var frameStreamMode = false
+var controlOnlyMode = false
+var noBootMode = false
 var appearanceMode = "dark"
 
 let args = CommandLine.arguments
@@ -428,6 +666,8 @@ while i < args.count {
     else if a == "--service", i + 1 < args.count { serviceName = args[i + 1]; i += 2 }
     else if a == "--token", i + 1 < args.count { tokenHex = args[i + 1]; i += 2 }
     else if a == "--frame-stream" { frameStreamMode = true; i += 1 }
+    else if a == "--control-only" { controlOnlyMode = true; i += 1 }
+    else if a == "--no-boot" { noBootMode = true; i += 1 }
     else if a == "--appearance", i + 1 < args.count { appearanceMode = args[i + 1]; i += 2 }
     else { i += 1 }
 }
@@ -437,7 +677,7 @@ if developerDir.isEmpty {
 }
 
 let token: [UInt8]
-if frameStreamMode {
+if frameStreamMode || controlOnlyMode {
     guard !udid.isEmpty else {
         fputs("{\"type\":\"error\",\"message\":\"Missing required --udid argument.\"}\n", stdout)
         fflush(stdout)
@@ -459,6 +699,8 @@ let runner = HeadlessSimulatorRunner(
     serviceName: serviceName,
     authToken: token,
     frameStreamMode: frameStreamMode,
+    controlOnlyMode: controlOnlyMode,
+    noBootMode: noBootMode,
     appearanceMode: appearanceMode
 )
 

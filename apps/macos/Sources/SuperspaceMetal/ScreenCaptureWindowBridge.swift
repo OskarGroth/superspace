@@ -5,6 +5,9 @@ import IOSurface
 import CoreVideo
 import CoreMedia
 import CoreGraphics
+import CoreImage
+import ImageIO
+import UniformTypeIdentifiers
 import ScreenCaptureKit
 import ApplicationServices
 import SuperspaceCore
@@ -74,6 +77,7 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
     ]
 
     private let device: MTLDevice
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let lock = NSLock()
     private let sampleQueue = DispatchQueue(label: "dev.superspace.screencapture.sample", qos: .userInteractive)
     private let resizeQueue = DispatchQueue(label: "dev.superspace.screencapture.resize", qos: .userInitiated)
@@ -313,7 +317,154 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
         return (infos, byID)
     }
 
-    // MARK: - Zero-Copy 60Hz SCStream Capture Lifecycle
+    // MARK: - Zero-Copy 120Hz SCStream Capture Lifecycle
+
+    /// Encodes the currently captured live `CVPixelBuffer` to in-memory PNG bytes (thread-safe, zero disk I/O).
+    func captureCurrentFramePNG() -> Data? {
+        let pixelBuffer: CVPixelBuffer? = lock.withLock {
+            _retainedPixelBuffer
+        }
+        guard let pixelBuffer else { return nil }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        guard let cgImage = ciContext.createCGImage(ciImage, from: extent) else { return nil }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            data,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
+    /// Enumerates `SCShareableContent` and attaches strictly to a window whose
+    /// `owningApplication?.processID == pid` (NEVER falls back to fuzzy app-name or bundle matching).
+    func startCaptureForPID(
+        _ pid: pid_t,
+        targetSizePt: CGSize = CGSize(width: 800, height: 600),
+        scale: CGFloat = 2.0,
+        retries: Int = 20,
+        completion: ((CapturedAppWindowInfo?) -> Void)? = nil
+    ) {
+        guard pid > 0 else {
+            DispatchQueue.main.async { completion?(nil) }
+            return
+        }
+        let maxAttempts = max(1, retries)
+        let safeTarget = CGSize(width: max(200, targetSizePt.width), height: max(160, targetSizePt.height))
+        let safeScale = max(1.0, min(3.0, scale))
+
+        let (generation, previousStream) = lock.withLock { () -> (UInt64, SCStream?) in
+            _captureGeneration &+= 1
+            let prev = _stream
+            _stream = nil
+            _activeSCWindow = nil
+            _isCapturing = false
+            _capturedWindow = nil
+            _latestTexture = nil
+            _retainedPixelBuffer = nil
+            _lastTargetSizePt = safeTarget
+            _lastScale = safeScale
+            _statusNote = "Waiting for window (PID \(pid))…"
+            return (_captureGeneration, prev)
+        }
+        notifyStateChangedOnMain()
+
+        Task { [weak self] in
+            guard let self else { return }
+            if let old = previousStream {
+                try? await old.stopCapture()
+            }
+
+            for attempt in 0..<maxAttempts {
+                let stillCurrent = self.lock.withLock { self._captureGeneration == generation }
+                guard stillCurrent else {
+                    DispatchQueue.main.async { completion?(nil) }
+                    return
+                }
+                // Stop retrying immediately if the launched child process already exited.
+                if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
+                    self.lock.withLock {
+                        if self._captureGeneration == generation {
+                            self._statusNote = "Process (PID \(pid)) exited before opening a window"
+                        }
+                    }
+                    self.notifyStateChangedOnMain()
+                    DispatchQueue.main.async { completion?(nil) }
+                    return
+                }
+
+                if let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) {
+                    // STRICT PID-EXACT FILTER: ONLY windows whose `owningApplication?.processID == pid`!
+                    let exactMatches = content.windows.filter { win in
+                        win.windowLayer == 0 &&
+                        win.owningApplication?.processID == pid &&
+                        win.frame.width >= 60 &&
+                        win.frame.height >= 60
+                    }
+                    if let best = exactMatches.max(by: { lhs, rhs in
+                        if lhs.isOnScreen != rhs.isOnScreen {
+                            return !lhs.isOnScreen && rhs.isOnScreen
+                        }
+                        return (lhs.frame.width * lhs.frame.height) < (rhs.frame.width * rhs.frame.height)
+                    }) {
+                        let app = best.owningApplication
+                        let info = CapturedAppWindowInfo(
+                            windowID: best.windowID,
+                            pid: pid,
+                            appName: app?.applicationName ?? "Mac App",
+                            bundleID: app?.bundleIdentifier ?? "",
+                            windowTitle: (best.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                            widthPt: Double(best.frame.width),
+                            heightPt: Double(best.frame.height)
+                        )
+                        let canStart = self.lock.withLock { () -> Bool in
+                            guard self._captureGeneration == generation else { return false }
+                            self._cachedWindowsByID[best.windowID] = best
+                            if !self._cachedWindowInfos.contains(where: { $0.windowID == best.windowID }) {
+                                self._cachedWindowInfos.insert(info, at: 0)
+                            }
+                            self._permissionGranted = true
+                            return true
+                        }
+                        guard canStart else {
+                            DispatchQueue.main.async { completion?(nil) }
+                            return
+                        }
+                        self.startCapture(
+                            windowID: best.windowID,
+                            targetSizePt: safeTarget,
+                            scale: safeScale,
+                            completion: completion
+                        )
+                        return
+                    }
+                }
+
+                if attempt + 1 < maxAttempts {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
+            }
+
+            let granted = CGPreflightScreenCaptureAccess()
+            self.lock.withLock {
+                if self._captureGeneration == generation {
+                    self._permissionGranted = granted
+                    self._statusNote = granted
+                        ? "No capturable window opened for PID \(pid)"
+                        : "Screen Recording permission required"
+                }
+            }
+            self.notifyStateChangedOnMain()
+            DispatchQueue.main.async { completion?(nil) }
+        }
+    }
 
     func startCapture(
         windowID: UInt32,
@@ -897,7 +1048,7 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
         config.scalesToFit = true
         config.backgroundColor = obsidianBackgroundColor
         config.queueDepth = 3
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
         config.width = widthPx
         config.height = heightPx
         return config
@@ -1149,5 +1300,169 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
             names.append(name)
         }
         return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    // MARK: - Explicit 1-Click Single-Shot External App Window Snapshot (Zero Background Capture)
+
+    enum SnapExternalWindowError: Error, LocalizedError {
+        case permissionDenied
+        case noExternalWindow
+        case captureFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .permissionDenied:
+                return "Allow Screen Recording in System Settings to snap apps"
+            case .noExternalWindow:
+                return "No external app window found on screen"
+            case .captureFailed(let reason):
+                return reason.isEmpty ? "Could not snap app window" : reason
+            }
+        }
+    }
+
+    /// Captures a single still PNG of the frontmost non-Superspace macOS app window on explicit user click.
+    /// Never runs in the background, excludes Superspace and system overlays, and never crashes if Screen Recording is denied.
+    func captureFrontmostExternalWindowPNG(
+        preferredPID: pid_t? = nil,
+        completion: @escaping (Result<(appName: String, pngData: Data), SnapExternalWindowError>) -> Void
+    ) {
+        guard CGPreflightScreenCaptureAccess() else {
+            DispatchQueue.main.async {
+                completion(.failure(.permissionDenied))
+            }
+            return
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ownBundleID = Bundle.main.bundleIdentifier?.lowercased()
+        let activeExternalPID: pid_t? = {
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != ownPID,
+               front.bundleIdentifier?.lowercased() != ownBundleID {
+                return front.processIdentifier
+            }
+            if let preferredPID, preferredPID != ownPID {
+                return preferredPID
+            }
+            return nil
+        }()
+
+        // Determine exact front-to-back on-screen z-order of external normal windows (`layer == 0`)
+        var zOrderedWindowIDs: [UInt32] = []
+        if let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for entry in rawList {
+                let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+                guard layer == 0 else { continue }
+                let pid = pid_t((entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+                guard pid > 0, pid != ownPID else { continue }
+                let ownerName = ((entry[kCGWindowOwnerName as String] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if Self.excludedAppNames.contains(ownerName) { continue }
+                if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                   bounds.width >= 120, bounds.height >= 80,
+                   let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value {
+                    zOrderedWindowIDs.append(wid)
+                }
+            }
+        }
+
+        Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                var validByID: [UInt32: SCWindow] = [:]
+                var validList: [SCWindow] = []
+
+                for win in content.windows {
+                    guard win.windowLayer == 0, win.isOnScreen else { continue }
+                    guard let app = win.owningApplication else { continue }
+                    guard app.processID != ownPID else { continue }
+                    let appName = app.applicationName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !appName.isEmpty else { continue }
+                    if Self.excludedAppNames.contains(appName.lowercased()) { continue }
+                    let lowerBundle = app.bundleIdentifier.lowercased()
+                    if let ownBundleID, !ownBundleID.isEmpty, lowerBundle == ownBundleID { continue }
+                    if lowerBundle == "sh.superspace.app" || lowerBundle == "dev.superspace.app" || lowerBundle == "dev.superspace.metal" { continue }
+                    guard win.frame.width >= 120, win.frame.height >= 80 else { continue }
+                    validByID[win.windowID] = win
+                    validList.append(win)
+                }
+
+                // Strictly bind capture to the exact intended frontmost external application (`activeExternalPID`).
+                // Fail closed when that target has no eligible on-screen standard window — NEVER fall back to
+                // an unrelated background application's private window.
+                var chosen: SCWindow? = nil
+                if let targetPID = activeExternalPID {
+                    for wid in zOrderedWindowIDs {
+                        if let win = validByID[wid], win.owningApplication?.processID == targetPID {
+                            chosen = win
+                            break
+                        }
+                    }
+                    if chosen == nil {
+                        chosen = validList
+                            .filter { $0.owningApplication?.processID == targetPID }
+                            .max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
+                    }
+                }
+
+                guard let targetWindow = chosen else {
+                    DispatchQueue.main.async {
+                        completion(.failure(.noExternalWindow))
+                    }
+                    return
+                }
+
+                let appName = targetWindow.owningApplication?.applicationName
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? "App"
+                let filter = SCContentFilter(desktopIndependentWindow: targetWindow)
+                let config = SCStreamConfiguration()
+                let maxDim: CGFloat = 1920
+                let scale: CGFloat = 2.0
+                var pxW = max(2, targetWindow.frame.width * scale)
+                var pxH = max(2, targetWindow.frame.height * scale)
+                let longest = max(pxW, pxH)
+                if longest > maxDim {
+                    let ratio = maxDim / longest
+                    pxW *= ratio
+                    pxH *= ratio
+                }
+                config.width = max(2, Int(pxW.rounded()) & ~1)
+                config.height = max(2, Int(pxH.rounded()) & ~1)
+                config.showsCursor = false
+                config.scalesToFit = true
+
+                let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                let pngBuf = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(pngBuf, UTType.png.identifier as CFString, 1, nil) else {
+                    DispatchQueue.main.async {
+                        completion(.failure(.captureFailed("Could not encode snapshot PNG")))
+                    }
+                    return
+                }
+                CGImageDestinationAddImage(dest, cgImage, nil)
+                guard CGImageDestinationFinalize(dest) else {
+                    DispatchQueue.main.async {
+                        completion(.failure(.captureFailed("Could not finalize snapshot PNG")))
+                    }
+                    return
+                }
+                let pngData = pngBuf as Data
+                DispatchQueue.main.async {
+                    completion(.success((appName: appName, pngData: pngData)))
+                }
+            } catch {
+                let granted = CGPreflightScreenCaptureAccess()
+                DispatchQueue.main.async {
+                    if !granted {
+                        completion(.failure(.permissionDenied))
+                    } else {
+                        completion(.failure(.captureFailed("Could not snap app window")))
+                    }
+                }
+            }
+        }
     }
 }

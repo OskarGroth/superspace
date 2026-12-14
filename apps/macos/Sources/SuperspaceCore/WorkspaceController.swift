@@ -42,6 +42,9 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func stopSwiftUIPreview()
     func captureSwiftUISimulatorScreenshot(_ udid: String)
     func sendSwiftUISimulatorButton(_ name: String)
+    func setSwiftUISimulatorAppearance(lightMode: Bool)
+    func buildAndRunMacApp(packageDir: String, targetName: String)
+    func stopMacApp()
     func sendSwiftUIDiagnosticsToAgent()
 }
 
@@ -68,7 +71,29 @@ public extension WorkspaceHostDelegate {
     func refreshLocalSwiftUISimulators() {}
     func stopSwiftUIPreview() {}
     func captureSwiftUISimulatorScreenshot(_ udid: String) {}
+    func sendSwiftUISimulatorButton(_ name: String) {}
+    func setSwiftUISimulatorAppearance(lightMode: Bool) {}
+    func buildAndRunMacApp(packageDir: String, targetName: String) {}
+    func stopMacApp() {}
     func sendSwiftUIDiagnosticsToAgent() {}
+}
+
+/// Keyboard navigation commands routed to the Adaptive Flow Surface when open and no text input is focused.
+public enum FlowKeyCommand: Equatable, Sendable {
+    case nextItem
+    case prevItem
+    case peekProof
+    case snooze
+    case openThread
+    case escape
+}
+
+/// Keyboard navigation commands routed to the Changes / Diffs surface when focused
+/// and no text editor, search input, or modal sheet is active.
+public enum DiffsKeyCommand: Equatable, Sendable {
+    case nextHunk
+    case prevHunk
+    case nextUnreviewedFile
 }
 
 /// Single canonical action & focus coordinator for the Superspace native workspace.
@@ -83,9 +108,14 @@ public final class WorkspaceController {
     public let selection: NativeTextSelectionController
     public let commandPalette: CommandPaletteController
     public let chatVirtualizer: ChatVirtualizer?
+    public weak var terminalProvider: TerminalSurfaceProvider?
     public weak var hostDelegate: WorkspaceHostDelegate?
     /// Optional override for local UI preferences persistence (defaults to `AppPreferences.defaultFileURL`).
     public var preferencesURL: URL? = nil
+    /// Explicit 1-click ambient context pull: reads clipboard image or text into composer/attachments (NEVER auto-sends).
+    public var onStageClipboardContext: (() -> Void)?
+    /// Explicit 1-click ambient context pull: captures a single still PNG of the frontmost external macOS app (NEVER auto-sends).
+    public var onSnapFrontmostExternalApp: (() -> Void)?
 
     private var lastNotifiedTerminalGrid: (cols: Int, rows: Int) = (0, 0)
     private var lastChatViewportHeightPt: Float = 0
@@ -102,6 +132,7 @@ public final class WorkspaceController {
         selection: NativeTextSelectionController = NativeTextSelectionController(),
         commandPalette: CommandPaletteController = CommandPaletteController(),
         chatVirtualizer: ChatVirtualizer? = nil,
+        terminalProvider: TerminalSurfaceProvider? = nil,
         hostDelegate: WorkspaceHostDelegate? = nil
     ) {
         self.state = state
@@ -109,10 +140,26 @@ public final class WorkspaceController {
         self.selection = selection
         self.commandPalette = commandPalette
         self.chatVirtualizer = chatVirtualizer
+        self.terminalProvider = terminalProvider
         self.hostDelegate = hostDelegate
     }
 
     // MARK: - Active Session Helper
+
+    /// Jumps the terminal scrollback to the previous (`direction < 0`, `⌘↑`) or next (`direction > 0`, `⌘↓`)
+    /// semantic `OSC 133` prompt boundary. Returns `true` if the scroll offset changed.
+    @discardableResult
+    public func jumpTerminalPrompt(direction: Int) -> Bool {
+        guard let nextScroll = terminalProvider?.adjacentPromptScrollOffset(
+            fromCurrentScrollLines: state.terminalScrollLines,
+            direction: direction
+        ), nextScroll != state.terminalScrollLines else {
+            return false
+        }
+        state.terminalScrollLines = nextScroll
+        state.markDirty()
+        return true
+    }
 
     private var activeSessionId: String? {
         state.activeSessionId ?? state.sessions.first?.id
@@ -127,8 +174,16 @@ public final class WorkspaceController {
         if target != .commandPalette && commandPalette.isOpen {
             commandPalette.close()
         }
-        if target != .settings && state.settingsOpen {
-            state.settingsOpen = false
+        if target != .settings {
+            if state.settingsOpen {
+                state.settingsOpen = false
+            }
+            if state.settingsSearchFocused {
+                state.settingsSearchFocused = false
+            }
+        }
+        if state.appWindowFilterFocused {
+            state.appWindowFilterFocused = false
         }
         if target != .newSessionSheet && state.newSessionSheet.isOpen {
             state.newSessionSheet.isOpen = false
@@ -138,6 +193,9 @@ public final class WorkspaceController {
         }
         if target != .findBar && selection.searchOpen {
             clearFindBarState()
+        }
+        if state.showOrbQuickMenu {
+            state.showOrbQuickMenu = false
         }
 
         // Update focus target BEFORE calling `blurComposer()` so any AppKit `resignFirstResponder`
@@ -159,10 +217,15 @@ public final class WorkspaceController {
             }
             hostDelegate?.syncTerminalLifecycle()
             hostDelegate?.makeWorkspaceFirstResponder()
+        case .diffs:
+            if let dIdx = state.companionSlots.firstIndex(of: .diffs) {
+                state.activeFullscreenSlotIndex = dIdx
+            }
+            hostDelegate?.makeWorkspaceFirstResponder()
         case .webPreview, .swiftuiPreview:
             selection.clearSelection()
             hostDelegate?.makeWorkspaceFirstResponder()
-        case .commandPalette, .findBar, .newSessionSheet, .pairHostSheet, .settings:
+        case .commandPalette, .findBar, .newSessionSheet, .pairHostSheet, .settings, .documentReviewNote:
             hostDelegate?.makeWorkspaceFirstResponder()
         case .none:
             break
@@ -295,6 +358,63 @@ public final class WorkspaceController {
         }
     }
 
+    /// Cycles smoothly across visible root sessions in exact Sidebar lineage order
+    /// (`direction`: `-1` previous, `+1` next), resolving nested workers/auditors recursively with cycle protection.
+    @discardableResult
+    public func stepRootSession(direction: Int) -> Bool {
+        let orderedRows = SidebarView.orderedLineageRows(from: state.sessions, collapsedRootIds: [])
+        let roots = orderedRows.filter { $0.depth == 0 }.map { $0.session }
+        guard roots.count > 1 else { return false }
+        let byId = Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) })
+        let step = direction < 0 ? -1 : 1
+        let activeRootId: String? = {
+            guard var cur = state.activeSession else { return nil }
+            var seen = Set<String>([cur.id])
+            while let pid = cur.parentOrReviewId,
+                  pid != cur.id,
+                  let parent = byId[pid],
+                  seen.insert(pid).inserted {
+                cur = parent
+            }
+            return cur.id
+        }()
+        let curIdx = activeRootId.flatMap { id in roots.firstIndex(where: { $0.id == id }) } ?? 0
+        let nextIdx = ((curIdx + step) % roots.count + roots.count) % roots.count
+        let target = roots[nextIdx]
+        guard target.id != state.activeSessionId else { return false }
+        handle(action: .selectSession(target.id))
+        return true
+    }
+
+    /// Opens the `⌘P` Quick File Picker inside the Liquid Glass Command Palette.
+    /// Guarded by caller against active modal sheets / Voice Mode; toggles closed if already open in file mode.
+    public func openFilePicker() {
+        if commandPalette.isOpen && commandPalette.isFileMode {
+            setFocus(.none)
+            return
+        }
+        setFocus(.commandPalette)
+        commandPalette.openFilePicker(state: state)
+        if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
+            let gen = client.beginSessionFilesFetch()
+            Task { _ = await client.fetchSessionFiles(sessionId: sid, query: "", generation: gen) }
+        }
+        state.markDirty()
+    }
+
+    /// Updates the root Command Palette query and triggers debounced server file search when applicable.
+    public func updateCommandPaletteQuery(_ query: String) {
+        commandPalette.updateQuery(query, state: state)
+        if commandPalette.isFileMode,
+           let client,
+           let sid = activeSessionId,
+           !sid.isEmpty,
+           !sid.hasPrefix("offline-") {
+            client.scheduleSessionFilesFetch(sessionId: sid, query: query)
+        }
+        state.markDirty()
+    }
+
     public func toggleSettingsSheet() {
         state.settingsOpen = false
         if state.companionSlots.contains(.settings) {
@@ -305,6 +425,8 @@ public final class WorkspaceController {
     }
 
     private func openSettingsSlot() {
+        pauseFollowIfUserNavigated(reason: "settings")
+        state.showOrbQuickMenu = false
         state.settingsOpen = false
         setFocus(.settings)
         let hadWeb = state.hasWebSlotOpen
@@ -351,8 +473,20 @@ public final class WorkspaceController {
         hostDelegate?.syncTerminalLifecycle()
     }
 
+    public func focusSettingsSearch() {
+        if !state.companionSlots.contains(.settings) {
+            openSettingsSlot()
+        }
+        setFocus(.settings)
+        state.settingsSearchFocused = true
+        state.markDirty()
+    }
+
     private func closeSettingsSlot() {
+        pauseFollowIfUserNavigated(reason: "closeSettings")
         state.settingsOpen = false
+        state.settingsSearchFocused = false
+        state.settingsSearchQuery = ""
         let hadWeb = state.hasWebSlotOpen
         state.companionSlots.removeAll { $0 == .settings }
         if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
@@ -398,31 +532,13 @@ public final class WorkspaceController {
     public func handle(action: HitAction) {
         switch action {
         case .selectSession(let sid):
-            setFocus(.none)
-            selection.clearSelection()
-            chatVirtualizer?.resetForSessionChange(sessionId: sid)
-            if sid == StressTestFixtures.sessionId {
-                executePaletteCommand(.loadChatStressTest)
-                return
-            }
-            if let client {
-                client.selectSession(sid)
-            } else {
-                state.activeSessionId = sid
-                if let matched = state.sessions.first(where: { $0.id == sid }), !matched.cwd.isEmpty {
-                    state.activeSessionCwd = matched.cwd
-                }
-            }
-            hostDelegate?.resetTerminalSession()
-            state.swiftuiProjectPreviews = []
-            state.selectedSwiftUIProjectPreviewId = nil
-            state.swiftuiPendingPackageBuildPreviewId = nil
-            if state.swiftuiPreviewMode == .projectPreview {
-                hostDelegate?.stopSwiftUIPreview()
-            }
-            state.markDirty()
+            selectSessionInternal(sid, dismissStandalonePostures: true)
 
         case .selectArtifact(let aid):
+            if aid != state.selectedArtifactId {
+                pauseFollowIfUserNavigated(reason: "selectArtifact")
+            }
+            state.showOrbQuickMenu = false
             setFocus(.none)
             state.selectArtifact(aid)
             hostDelegate?.syncOSRLifecycle()
@@ -445,6 +561,8 @@ public final class WorkspaceController {
             setFocus(.composer)
 
         case .selectScene(let mode):
+            pauseFollowIfUserNavigated(reason: "selectScene")
+            state.showOrbQuickMenu = false
             setFocus(.none)
             state.selectScene(mode)
             hostDelegate?.syncOSRLifecycle()
@@ -472,13 +590,59 @@ public final class WorkspaceController {
             hostDelegate?.submitComposer()
 
         case .toggleSlot(let kind):
+            pauseFollowIfUserNavigated(reason: "toggleSlot:\(kind.rawValue)")
+            state.showOrbQuickMenu = false
             if state.focusTarget == .composer {
                 setFocus(.none)
             }
             let hadAppWindow = state.hasAppWindowSlotOpen
-            state.toggleCompanionSlot(kind)
-            if kind == .diffs, let sid = activeSessionId {
-                client?.fetchChanges(sessionId: sid)
+            let openingFlowFromCollapsedAmbient = (
+                kind == .flow
+                && state.presentationMode == .osPlane
+                && !state.isSummonedTarget
+            )
+            if openingFlowFromCollapsedAmbient {
+                if !state.companionSlots.contains(.flow) {
+                    state.toggleCompanionSlot(.flow)
+                }
+                if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
+                    state.activeFullscreenSlotIndex = flowIdx
+                }
+                state.toggleSpaceSummon()
+                hostDelegate?.syncPresentationMode(summoning: true)
+            } else {
+                state.toggleCompanionSlot(kind)
+            }
+            // Clear stale Settings / Diffs focus whenever those slots leave the stage
+            if !state.companionSlots.contains(.settings) {
+                state.settingsSearchFocused = false
+                if state.focusTarget == .settings {
+                    setFocus(.none)
+                }
+            }
+            if !state.companionSlots.contains(.diffs) && state.focusTarget == .diffs {
+                setFocus(.none)
+            }
+            // Clear stale Flow proof ownership whenever that slot leaves the layout
+            if let peeked = state.flowPeekedSlotKind, !state.companionSlots.contains(peeked) {
+                state.flowPeekedSlotKind = nil
+            }
+            if kind == .flow {
+                if state.companionSlots.contains(.flow) {
+                    if let snap = state.effectiveFlowSnapshot, state.selectedFlowItemId == nil {
+                        state.selectedFlowItemId = state.navigableFlowIds(in: snap).first
+                    }
+                    if let client {
+                        Task { _ = await client.fetchFlowSnapshot() }
+                    }
+                }
+            } else if kind == .diffs {
+                if state.companionSlots.contains(.diffs) {
+                    setFocus(.diffs)
+                    if let sid = activeSessionId {
+                        client?.fetchChanges(sessionId: sid)
+                    }
+                }
             } else if kind == .orchestration, state.companionSlots.contains(.orchestration), let sid = activeSessionId {
                 client?.fetchOrchestration(sessionId: sid)
             } else if kind == .swiftui {
@@ -565,9 +729,14 @@ public final class WorkspaceController {
             )
 
         case .selectDiffFile(let path):
+            pauseFollowIfUserNavigated(reason: "selectDiffFile")
             state.selectedDiffFilePath = path
+            state.activeDiffHunkIndex = 0
             state.diffScrollSpring.snap(to: 0)
             state.diffScrollY = 0
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
             if let sid = activeSessionId,
                let file = state.sessionChanges?.files.first(where: { $0.path == path }),
                file.hunks.isEmpty && !file.binary {
@@ -576,9 +745,56 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .refreshDiffs:
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
             if let sid = activeSessionId {
                 client?.fetchChanges(sessionId: sid)
             }
+
+        case .toggleDiffFilesExpanded:
+            state.diffFilesExpanded.toggle()
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
+            state.markDirty()
+
+        case .toggleDiffFileReviewed(let path):
+            toggleDiffFileReviewed(path: path)
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
+
+        case .stepDiffHunk(let direction):
+            stepDiffHunk(direction: direction)
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
+
+        case .jumpToNextUnreviewedDiffFile:
+            jumpToNextUnreviewedDiffFile()
+            if state.companionSlots.contains(.diffs) {
+                setFocus(.diffs)
+            }
+
+        case .askAgentDiffHunk(let filePath, let hunkIndex):
+            // Strictly draft-only: populate composer with capped fenced diff excerpt & focus `.composer` — NEVER auto-send!
+            guard let changes = state.resolvedSessionChanges(),
+                  let file = changes.files.first(where: { $0.path == filePath }),
+                  hunkIndex >= 0, hunkIndex < file.hunks.count else {
+                return
+            }
+            let draft = DiffsView.formatAskAgentHunkDraft(filePath: file.path, hunk: file.hunks[hunkIndex])
+            state.composerEditor.setText(draft, selectEnd: true, recordUndo: true)
+            state.composerContainsRepoCode = true
+            setFocus(.composer)
+            state.markDirty()
+
+        case .stageClipboardContext:
+            onStageClipboardContext?()
+
+        case .snapFrontmostExternalApp:
+            onSnapFrontmostExternalApp?()
 
         case .cyclePermissionMode:
             let nextMode = Self.nextSafePermissionMode(after: state.activePermissionMode)
@@ -617,6 +833,33 @@ public final class WorkspaceController {
 
         case .focusTerminal:
             setFocus(.terminal)
+
+        case .copyTerminalBlockOutput(let blockId):
+            if let output = terminalProvider?.extractCommandOutput(blockId: blockId, maxLines: 120), !output.isEmpty {
+                hostDelegate?.copyToClipboard(output)
+                state.composerStatusNote = "Copied output"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+                state.markDirty()
+            } else if let block = terminalProvider?.snapshot().commandBlocks.first(where: { $0.id == blockId }),
+                      !block.commandText.isEmpty {
+                hostDelegate?.copyToClipboard(block.commandText)
+                state.composerStatusNote = "Copied output"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+                state.markDirty()
+            } else {
+                state.composerStatusNote = "No output to copy"
+                state.composerStatusExpiry = state.elapsedTime + 2.0
+                state.markDirty()
+            }
+
+        case .askAgentTerminalBlock(let blockId):
+            // Strictly draft-only: populate composer and focus it — NEVER auto-send!
+            guard let draft = terminalProvider?.formatAskAgentDraft(blockId: blockId), !draft.isEmpty else {
+                return
+            }
+            state.composerEditor.setText(draft, selectEnd: true, recordUndo: true)
+            setFocus(.composer)
+            state.markDirty()
 
         case .copyText(let str):
             hostDelegate?.copyToClipboard(str)
@@ -703,6 +946,7 @@ public final class WorkspaceController {
             hostDelegate?.toggleVoiceRecording()
 
         case .enterVoiceMode:
+            state.showOrbQuickMenu = false
             state.voiceModeActive = true
             state.voiceModeMuted = false
             state.voiceModePeekVisible = false
@@ -740,7 +984,14 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .voiceModeTogglePeek:
-            if state.hasPeekableCompanionSlot {
+            if !state.voiceModePeekVisible, state.pendingPeekOffer != nil {
+                handle(action: .acceptPendingPeekOffer)
+                if state.hasPeekableCompanionSlot {
+                    state.voiceModePeekVisible = true
+                    state.syncVoiceModePeekSpring()
+                }
+                state.markDirty()
+            } else if state.hasPeekableCompanionSlot {
                 state.voiceModePeekVisible.toggle()
                 if !state.voiceModePeekVisible {
                     setFocus(.none)
@@ -757,6 +1008,14 @@ public final class WorkspaceController {
             state.onVoicePreferencesChanged?()
             state.composerStatusNote = "Voice: \(state.voiceReplyPersona.displayName)"
             state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+
+        case .triggerVoicePulse:
+            let brief = state.composeVoicePulseBrief()
+            state.voiceModeLastSpokenText = brief
+            state.composerStatusNote = "Voice Pulse"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.onTriggerVoicePulse?(brief)
             state.markDirty()
 
         case .toggleSettings:
@@ -800,6 +1059,7 @@ public final class WorkspaceController {
             hostDelegate?.syncPresentationMode(summoning: summoning)
 
         case .toggleSpaceSummon:
+            state.showOrbQuickMenu = false
             let willSummon = (state.presentationMode == .window) || !state.isSummonedTarget
             let prevMode = state.presentationMode
             state.toggleSpaceSummon()
@@ -817,10 +1077,28 @@ public final class WorkspaceController {
         case .toggleCommandPalette:
             toggleCommandPalette()
 
+        case .exitPaletteActionPanel:
+            if commandPalette.exitActionPanel() {
+                state.markDirty()
+            }
+
+        case .toggleSidebarSubtree(let rootId):
+            if state.collapsedSidebarRootIds.contains(rootId) {
+                state.collapsedSidebarRootIds.remove(rootId)
+            } else {
+                state.collapsedSidebarRootIds.insert(rootId)
+            }
+            state.markDirty()
+
+        case .toggleSidebarArtifactsExpanded:
+            state.sidebarArtifactsExpanded.toggle()
+            state.markDirty()
+
         case .selectAppWindow(let windowID):
             if state.focusTarget == .composer {
                 setFocus(.none)
             }
+            state.appWindowFilterFocused = false
             openAppWindowSlotIfNeeded()
             state.selectedAppWindowID = windowID
             if let matched = state.availableAppWindows.first(where: { $0.windowID == windowID }) {
@@ -849,7 +1127,23 @@ public final class WorkspaceController {
             state.onRefreshAppWindows?()
             state.markDirty()
 
+        case .snapCapturedAppWindowToChat:
+            state.onSnapCapturedAppWindow?()
+            state.markDirty()
+
+        case .focusAppWindowFilter:
+            setFocus(.none)
+            state.appWindowFilterFocused = true
+            hostDelegate?.makeWorkspaceFirstResponder()
+            state.markDirty()
+
+        case .clearAppWindowFilter:
+            state.appWindowFilterQuery = ""
+            state.appWindowScrollY = 0
+            state.markDirty()
+
         case .focusSlot(let idx):
+            pauseFollowIfUserNavigated(reason: "focusSlot")
             if idx >= 0 && idx < state.companionSlots.count {
                 state.activeFullscreenSlotIndex = idx
                 state.markDirty()
@@ -857,6 +1151,17 @@ public final class WorkspaceController {
 
         case .selectOrchestrationNode(let nodeId):
             state.selectedOrchestrationNodeId = nodeId
+            state.markDirty()
+
+        case .selectOrchestrationEvent(let eventId):
+            state.selectedOrchestrationEventId = eventId
+            if let eid = eventId,
+               let snap = state.orchestrationSnapshot ?? (state.demoMode ? WorkspaceState.demoOrchestrationSnapshot : nil),
+               let ev = snap.events.first(where: { $0.id == eid }) {
+                if let focus = ev.toSession ?? ev.fromSession {
+                    state.selectedOrchestrationNodeId = focus
+                }
+            }
             state.markDirty()
 
         case .openOrchestrationThread(let sessionId):
@@ -904,6 +1209,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .closeOrchestrationSlot:
+            pauseFollowIfUserNavigated(reason: "closeOrchestration")
             state.companionSlots.removeAll { $0 == .orchestration }
             state.orchestrationReplayPlaying = false
             if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
@@ -913,6 +1219,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .swiftuiSetMode(let mode):
+            pauseFollowIfUserNavigated(reason: "swiftuiSetMode")
             let changed = (state.swiftuiPreviewMode != mode)
             if changed {
                 if state.focusTarget == .swiftuiPreview {
@@ -927,6 +1234,11 @@ public final class WorkspaceController {
                 client?.fetchSwiftUIPreviews(sessionId: sid)
             } else if mode == .simulator {
                 hostDelegate?.refreshLocalSwiftUISimulators()
+                if let client {
+                    Task { _ = await client.fetchSimGrants() }
+                }
+            } else if mode == .macApp {
+                refreshMacAppExecutableTargets()
             }
             state.markDirty()
 
@@ -1021,12 +1333,18 @@ public final class WorkspaceController {
 
         case .swiftuiRefreshSimulators:
             hostDelegate?.refreshLocalSwiftUISimulators()
+            if let client {
+                Task { _ = await client.fetchSimGrants() }
+            }
             state.markDirty()
 
         case .swiftuiSelectSimulator(let udid):
             state.selectedSimulatorUDID = udid
             state.swiftuiPreviewMode = .simulator
             hostDelegate?.selectSwiftUISimulator(udid)
+            if let client {
+                Task { _ = await client.fetchSimGrants() }
+            }
             state.markDirty()
 
         case .swiftuiClearSelectedSimulator:
@@ -1042,8 +1360,800 @@ public final class WorkspaceController {
             hostDelegate?.sendSwiftUISimulatorButton(name)
             state.markDirty()
 
+        case .swiftuiSimulatorToggleAppearance:
+            let nextLight = !(state.simulatorAppearanceLight ?? state.lightModeTarget)
+            state.simulatorAppearanceLight = nextLight
+            hostDelegate?.setSwiftUISimulatorAppearance(lightMode: nextLight)
+            state.markDirty()
+
+        case .swiftuiGrantSimAccess(let sessionId, let udid):
+            guard !sessionId.isEmpty, !udid.isEmpty else {
+                state.markDirty()
+                return
+            }
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                Task {
+                    _ = await client.grantSimAccess(
+                        sessionId: sessionId,
+                        udid: udid,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
+            } else {
+                let nowMs = Date().timeIntervalSince1970 * 1000.0
+                let devName = state.swiftuiSimulators.first(where: { $0.udid.caseInsensitiveCompare(udid) == .orderedSame })?.name
+                let localGrant = SimGrantModel(
+                    id: "local-grant-\(UUID().uuidString.prefix(8))",
+                    sessionId: sessionId,
+                    udid: udid,
+                    deviceName: devName,
+                    grantedBy: "human",
+                    createdAt: nowMs,
+                    expiresAt: nowMs + 900_000,
+                    revokedAt: nil
+                )
+                state.simGrants.removeAll { $0.sessionId == sessionId && $0.udid.caseInsensitiveCompare(udid) == .orderedSame }
+                state.simGrants.append(localGrant)
+                state.composerStatusNote = "Agent granted Simulator access for 15m"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+            }
+            state.markDirty()
+
+        case .swiftuiRevokeSimGrant(let grantId):
+            if let client {
+                // Keep grant visible until host confirms DELETE 2xx (never falsely display revoked on network failure!)
+                state.composerStatusNote = "Revoking Simulator access…"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+                let captured = client.snapshotRequestContextWithHostGen()
+                Task {
+                    _ = await client.revokeSimGrant(
+                        grantId: grantId,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
+            } else {
+                state.simGrants.removeAll { $0.id == grantId }
+                state.composerStatusNote = "Simulator access revoked"
+                state.composerStatusExpiry = state.elapsedTime + 2.6
+            }
+            state.markDirty()
+
+        case .swiftuiRefreshMacAppTargets:
+            refreshMacAppExecutableTargets()
+            state.markDirty()
+
+        case .swiftuiSelectMacAppTarget(let targetId):
+            if state.swiftpmExecutableTargets.contains(where: { $0.id == targetId }) {
+                if state.selectedMacAppTargetId != targetId {
+                    hostDelegate?.stopMacApp()
+                    state.selectedMacAppTargetId = targetId
+                    state.macAppBuildPhase = .idle
+                    state.macAppRunningPID = nil
+                    state.macAppStatusNote = ""
+                    state.macAppBuildDiagnostics = []
+                    state.macAppRawErrorOutput = ""
+                }
+            }
+            state.markDirty()
+
+        case .buildAndRunMacApp(let packageDir, let targetName):
+            guard SwiftPMExecutableScanner.isValidTargetName(targetName) else {
+                state.markDirty()
+                return
+            }
+            // Fail closed: require exact membership in currently discovered local targets AND local loopback host.
+            let host = state.hostURL.host?.lowercased() ?? ""
+            let isLocalHost = (host == "localhost" || host == "127.0.0.1" || host == "::1")
+            guard isLocalHost,
+                  let match = state.swiftpmExecutableTargets.first(where: { $0.packageDir == packageDir && $0.name == targetName }) else {
+                state.macAppBuildPhase = .error
+                state.macAppStatusNote = isLocalHost ? "Target not found in active local workspace" : "Mac App runner is local-host only"
+                state.triggerErrorWince()
+                state.markDirty()
+                return
+            }
+            state.selectedMacAppTargetId = match.id
+            state.swiftuiPreviewMode = .macApp
+            state.macAppBuildPhase = .compiling
+            state.macAppRunningPID = nil
+            state.macAppStatusNote = "Building \(targetName)…"
+            state.macAppBuildDiagnostics = []
+            state.macAppRawErrorOutput = ""
+            hostDelegate?.buildAndRunMacApp(packageDir: packageDir, targetName: targetName)
+            state.markDirty()
+
+        case .stopMacApp:
+            hostDelegate?.stopMacApp()
+            state.macAppBuildPhase = .idle
+            state.macAppRunningPID = nil
+            state.macAppStatusNote = ""
+            state.markDirty()
+
         case .swiftuiSendDiagnosticsToAgent:
             hostDelegate?.sendSwiftUIDiagnosticsToAgent()
+            state.markDirty()
+
+        case .setFlowDisplayMode(let mode):
+            if state.flowDisplayMode != mode {
+                state.flowDisplayMode = mode
+                state.flowScrollSpring.snap(to: 0)
+                state.flowScrollY = 0
+                if let snap = state.effectiveFlowSnapshot {
+                    let ids = state.navigableFlowIds(in: snap)
+                    if let cur = state.selectedFlowItemId, ids.contains(cur) {
+                        // Keep stable ID
+                    } else {
+                        state.selectedFlowItemId = ids.first
+                    }
+                }
+                state.markDirty()
+            }
+
+        case .selectFlowItem(let itemId):
+            state.selectedFlowItemId = itemId
+            state.markDirty()
+
+        case .snoozeFlowItem(let itemId, let revision, let durationMs):
+            state.recentlyActedFlowItemIds.insert(itemId)
+            optimisticallySnoozeFlowItem(itemId: itemId, durationMs: durationMs)
+            state.composerStatusNote = "Snoozed for 15m"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.markDirty()
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                Task {
+                    _ = await client.snoozeFlowItem(
+                        itemId: itemId,
+                        revision: revision,
+                        durationMs: durationMs,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
+            }
+
+        case .unsnoozeFlowItem(let itemId):
+            optimisticallyUnsnoozeFlowItem(itemId: itemId)
+            state.markDirty()
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                Task {
+                    _ = await client.unsnoozeFlowItem(
+                        itemId: itemId,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
+            }
+
+        case .peekFlowProof(let proof):
+            pauseFollowIfUserNavigated(reason: "peekFlowProof")
+            peekFlowProof(proof)
+
+        case .selectDecisionOption(let artifactId, let optionId):
+            state.selectedDecisionOptions[artifactId] = optionId
+            state.markDirty()
+
+        case .submitDecisionChoice(let artifactId, let optionId, let expectedRevision):
+            state.recentlyActedFlowItemIds.insert("dec:\(artifactId)")
+            state.selectedDecisionOptions["\(artifactId)#\(expectedRevision)"] = optionId
+            if client == nil || (state.demoMode && !state.connected) {
+                optimisticallyResolveDecision(artifactId: artifactId, optionId: optionId)
+                state.composerStatusNote = "Choice confirmed"
+                state.composerStatusExpiry = state.elapsedTime + 2.2
+                state.markDirty()
+            } else if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                let targetState = state
+                Task { [weak targetState] in
+                    let ok = await client.submitDecisionChoice(
+                        artifactId: artifactId,
+                        optionId: optionId,
+                        expectedRevision: expectedRevision,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                    if ok {
+                        DispatchQueue.main.async {
+                            guard let targetState else { return }
+                            targetState.composerStatusNote = "Choice confirmed"
+                            targetState.composerStatusExpiry = targetState.elapsedTime + 2.2
+                            targetState.markDirty()
+                        }
+                    }
+                }
+            }
+
+        case .peekComparisonArtifact(let artifactId):
+            pauseFollowIfUserNavigated(reason: "peekComparisonArtifact")
+            let kind = state.resolvedSpaceArtifact(id: artifactId)?.kind
+            let proof = FlowProofRefModel(
+                kind: .artifact,
+                label: "Comparison",
+                sessionId: activeSessionId ?? "",
+                artifactId: artifactId,
+                artifactKind: kind
+            )
+            peekFlowProof(proof)
+
+        case .acceptPendingPeekOffer:
+            pauseFollowIfUserNavigated(reason: "acceptPeekOffer")
+            guard let offer = state.pendingPeekOffer else { return }
+            state.pendingPeekOffer = nil
+            let normalizedOfferKind = offer.kind.lowercased()
+            if normalizedOfferKind == "diffs" {
+                openProofSlotBesideFlow(.diffs)
+                if let sid = activeSessionId {
+                    client?.fetchChanges(sessionId: sid)
+                }
+                state.markDirty()
+            } else if normalizedOfferKind == "simulator" {
+                state.swiftuiPreviewMode = .simulator
+                openProofSlotBesideFlow(.swiftui)
+                hostDelegate?.refreshLocalSwiftUISimulators()
+                state.markDirty()
+            } else if normalizedOfferKind == "macapp" {
+                state.swiftuiPreviewMode = .macApp
+                openProofSlotBesideFlow(.swiftui)
+                state.markDirty()
+            } else if normalizedOfferKind == "swiftui" && offer.artifactId.isEmpty {
+                if state.swiftuiPreviewMode == .macApp || state.swiftuiPreviewMode == .simulator {
+                    state.swiftuiPreviewMode = .projectPreview
+                }
+                openProofSlotBesideFlow(.swiftui)
+                state.markDirty()
+            } else if state.companionSlots.contains(.flow) {
+                let proof = FlowProofRefModel(
+                    kind: offer.kind == "swiftui" ? .swiftui : .artifact,
+                    label: offer.title,
+                    sessionId: activeSessionId ?? "",
+                    artifactId: offer.artifactId,
+                    artifactKind: offer.kind
+                )
+                peekFlowProof(proof)
+            } else {
+                let hadAppWindow = state.hasAppWindowSlotOpen
+                state.selectArtifact(offer.artifactId)
+                if hadAppWindow && !state.hasAppWindowSlotOpen {
+                    state.selectedAppWindowID = nil
+                    state.capturedAppWindow = nil
+                    state.onStopAppWindowCapture?()
+                }
+                hostDelegate?.syncOSRLifecycle()
+                state.markDirty()
+            }
+
+        case .dismissPendingPeekOffer:
+            state.pendingPeekOffer = nil
+            state.markDirty()
+
+        case .closeFlowSlot:
+            pauseFollowIfUserNavigated(reason: "closeFlow")
+            closeFlowSlot()
+
+        case .toggleFlowShowSnoozed:
+            state.flowShowSnoozed.toggle()
+            state.markDirty()
+
+        case .toggleFlowCatchUp:
+            state.flowCatchUpExpanded.toggle()
+            state.markDirty()
+
+        case .speakFlowCatchUp:
+            // Speak strictly from trusted host-owned counts & templates (never untrusted agent titles).
+            let brief = Self.composeTrustedSpokenCatchUpBrief(snapshot: state.effectiveFlowSnapshot)
+            state.voiceModeLastSpokenText = brief
+            state.composerStatusNote = "Speaking brief"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            if let speak = state.onSpeakVoicePulse {
+                speak(brief)
+            } else {
+                state.onTriggerVoicePulse?(brief)
+            }
+            state.markDirty()
+
+        case .selectFlowProjectFilter(let project):
+            state.flowSelectedProjectFilter = project
+            state.flowScrollSpring.snap(to: 0)
+            state.flowScrollY = 0
+            if let snap = state.effectiveFlowSnapshot, state.flowDisplayMode == .overview {
+                let ids = state.navigableFlowIds(in: snap)
+                if let cur = state.selectedFlowItemId, ids.contains(cur) {
+                    // Keep stable ID within filtered view
+                } else {
+                    state.selectedFlowItemId = ids.first
+                }
+            }
+            state.markDirty()
+
+        case .launchFlowBlindAudit(let sessionId, let sourceBackend):
+            guard !sessionId.isEmpty,
+                  !state.blindAuditLaunchingSessionIds.contains(sessionId) else {
+                return
+            }
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                state.blindAuditLaunchingSessionIds.insert(sessionId)
+                state.markDirty()
+                Task {
+                    _ = await client.launchBlindAudit(
+                        sessionId: sessionId,
+                        sourceBackend: sourceBackend,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
+            } else {
+                let targetLabel = SuperspaceClient.displayAuditBackendLabel(
+                    SuperspaceClient.contrastingAuditBackend(for: sourceBackend)
+                )
+                state.composerStatusNote = "Blind audit with \(targetLabel) requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
+        case .voiceModeOpenFlowItem(let sessionId, let itemId):
+            handle(action: .exitVoiceMode)
+            if !sessionId.isEmpty {
+                handle(action: .selectSession(sessionId))
+            }
+            if !itemId.isEmpty {
+                state.selectedFlowItemId = itemId
+                if let snap = state.effectiveFlowSnapshot,
+                   snap.decisions.contains(where: { $0.id == itemId }) {
+                    state.flowDisplayMode = .focus
+                    if !state.companionSlots.contains(.flow) {
+                        state.toggleCompanionSlot(.flow)
+                        hostDelegate?.syncOSRLifecycle()
+                        hostDelegate?.syncTerminalLifecycle()
+                    }
+                }
+            }
+            state.markDirty()
+
+        case .voiceModeNextFlowItem:
+            guard let snap = state.effectiveFlowSnapshot else { return }
+            let eligible = snap.decisions.filter { $0.kind == .decision || $0.kind == .outcome }
+            guard eligible.count > 1 else { return }
+            let currentId = state.currentFocusedFlowItem?.id ?? state.selectedFlowItemId
+            let curIdx = currentId.flatMap { id in eligible.firstIndex(where: { $0.id == id }) } ?? 0
+            let nextIdx = (curIdx + 1) % eligible.count
+            state.selectedFlowItemId = eligible[nextIdx].id
+            state.markDirty()
+
+        case .toggleFollowProof:
+            state.followProofEnabled.toggle()
+            state.lastFollowedProofKey = nil
+            state.composerStatusNote = state.followProofEnabled ? "Follow on" : "Follow off"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.markDirty()
+
+        case .toggleOrbQuickMenu:
+            if !state.voiceModeActive
+                && !state.newSessionSheet.isOpen
+                && !state.pairHostSheet.isOpen
+                && !commandPalette.isOpen {
+                state.showOrbQuickMenu.toggle()
+                state.markDirty()
+            }
+
+        case .dismissOrbQuickMenu:
+            if state.showOrbQuickMenu {
+                state.showOrbQuickMenu = false
+                state.markDirty()
+            }
+
+        case .cycleOrbVesselFinish:
+            let all = LivingOrbVesselFinish.allCases
+            let idx = all.firstIndex(of: state.companionVesselFinish) ?? 0
+            let next = all[(idx + 1) % all.count]
+            state.setCompanionVesselFinish(next)
+            state.currentPreferences.save(to: preferencesURL)
+            state.composerStatusNote = "Vessel · \(next.label)"
+            state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+
+        case .openCompanionSettings:
+            state.showOrbQuickMenu = false
+            executePaletteCommand(.openSettingsCategory(.companion))
+
+        case .openWorkspaceFile(let path):
+            openWorkspaceFileImpl(path: path, jumpToLine: nil)
+
+        case .openWorkspaceFileAtLine(let path, let line):
+            openWorkspaceFileImpl(path: path, jumpToLine: max(1, line))
+
+        case .askAgentFileViewer(let startLine, let endLine):
+            // Strictly draft-only: stages bounded fenced Markdown excerpt (<= 80 lines, <= 4,000 chars)
+            // into `state.composerEditor` and focuses `.composer` — NEVER auto-sends!
+            guard let preview = state.filePreview,
+                  preview.error == nil,
+                  preview.isInlineTextKind,
+                  !preview.lines.isEmpty else {
+                return
+            }
+            let draft = FileViewerView.formatAskAgentExcerpt(
+                filePath: preview.path,
+                language: preview.language,
+                lines: preview.lines,
+                startLine: startLine,
+                endLine: endLine
+            )
+            state.composerEditor.setText(draft, selectEnd: true, recordUndo: true)
+            state.composerContainsRepoCode = true
+            setFocus(.composer)
+            state.markDirty()
+
+        case .closeFileViewer:
+            pauseFollowIfUserNavigated(reason: "closeFileViewer")
+            let hadWeb = state.hasWebSlotOpen
+            state.companionSlots.removeAll { $0 == .fileViewer }
+            if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
+                state.expansionSpring.animate(to: 0.0)
+            }
+            state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+            if hadWeb != state.hasWebSlotOpen {
+                state.onWebContentChanged?()
+            }
+            hostDelegate?.syncOSRLifecycle()
+            hostDelegate?.syncTerminalLifecycle()
+            state.markDirty()
+
+        case .openDocumentReviewFeedback(let artifactId, let revision):
+            let key = "\(artifactId)#\(revision)"
+            if state.documentReviewFeedbackOpenForKey == key {
+                state.documentReviewFeedbackOpenForKey = nil
+                if state.focusTarget == .documentReviewNote {
+                    setFocus(.none)
+                }
+            } else {
+                state.documentReviewFeedbackOpenForKey = key
+                state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                setFocus(.documentReviewNote)
+            }
+            state.markDirty()
+
+        case .cancelDocumentReviewFeedback:
+            state.documentReviewFeedbackOpenForKey = nil
+            state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+            if state.focusTarget == .documentReviewNote {
+                setFocus(.none)
+            }
+            state.markDirty()
+
+        case .focusDocumentReviewNote:
+            setFocus(.documentReviewNote)
+
+        case .submitDocumentReview(let artifactId, let action, let expectedRevision):
+            let normalizedAction = (action == "request_changes" || action == "changes_requested")
+                ? "changes_requested"
+                : "approve"
+            // Verify artifact is still active and at expectedRevision when present in current snapshot
+            if let currentArt = state.spaceArtifacts.first(where: { $0.id == artifactId }),
+               currentArt.reviewState == "withdrawn" || currentArt.revision != expectedRevision {
+                if state.documentReviewFeedbackOpenForKey == "\(artifactId)#\(expectedRevision)" {
+                    state.documentReviewFeedbackOpenForKey = nil
+                    if state.focusTarget == .documentReviewNote {
+                        setFocus(.none)
+                    }
+                }
+                state.composerStatusNote = (currentArt.reviewState == "withdrawn")
+                    ? "Document withdrawn"
+                    : "Document updated — refreshing"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+                return
+            }
+            let noteText: String? = (normalizedAction == "changes_requested")
+                ? state.documentReviewNoteEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            if normalizedAction == "changes_requested" && (noteText?.isEmpty != false) {
+                state.composerStatusNote = "Add a brief note describing the requested changes"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                setFocus(.documentReviewNote)
+                state.markDirty()
+                return
+            }
+            if let noteText, noteText.utf16.count > SuperspaceClient.maxDocumentReviewNoteUTF16 {
+                state.composerStatusNote = "Feedback exceeds 2,000 characters (\(noteText.utf16.count)/2,000)"
+                state.composerStatusExpiry = state.elapsedTime + 3.2
+                setFocus(.documentReviewNote)
+                state.markDirty()
+                return
+            }
+            if state.focusTarget == .documentReviewNote {
+                setFocus(.none)
+            }
+            if let client {
+                Task {
+                    _ = await client.submitDocumentReview(
+                        artifactId: artifactId,
+                        action: normalizedAction,
+                        note: noteText,
+                        expectedRevision: expectedRevision
+                    )
+                }
+            } else {
+                if state.documentReviewFeedbackOpenForKey == "\(artifactId)#\(expectedRevision)" {
+                    state.documentReviewFeedbackOpenForKey = nil
+                    state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                }
+                state.composerStatusNote = (normalizedAction == "approve")
+                    ? "Review requires live host"
+                    : "Feedback requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
+        case .retryDocumentReviewDelivery(let artifactId, let revision):
+            // Revalidate against the live artifact snapshot before dispatching any retry so an older
+            // pending banner can never re-apply a stale action onto a newer revision.
+            let currentArt = state.spaceArtifacts.first(where: { $0.id == artifactId })
+            if let currentArt,
+               currentArt.reviewState == "withdrawn" || currentArt.revision != revision || !currentArt.reviewPendingDelivery {
+                if state.documentReviewRetryBanner?.artifactId == artifactId {
+                    state.documentReviewRetryBanner = nil
+                }
+                state.composerStatusNote = "Document updated — refresh to review"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+                return
+            }
+            let retryAction: String
+            let retryNote: String?
+            let retryClientId: String?
+            if let banner = state.documentReviewRetryBanner,
+               banner.artifactId == artifactId,
+               banner.revision == revision,
+               (currentArt?.reviewClientId == nil || currentArt?.reviewClientId == banner.clientId) {
+                retryAction = banner.action
+                retryNote = banner.note
+                retryClientId = banner.clientId
+            } else if let currentArt,
+                      currentArt.revision == revision,
+                      currentArt.reviewPendingDelivery,
+                      let cid = currentArt.reviewClientId, !cid.isEmpty {
+                retryAction = (currentArt.reviewState == "changes_requested") ? "changes_requested" : "approve"
+                retryNote = currentArt.reviewNote
+                retryClientId = cid
+            } else {
+                if state.documentReviewRetryBanner?.artifactId == artifactId {
+                    state.documentReviewRetryBanner = nil
+                    state.markDirty()
+                }
+                return
+            }
+            if let client {
+                Task {
+                    _ = await client.submitDocumentReview(
+                        artifactId: artifactId,
+                        action: retryAction,
+                        note: retryNote,
+                        expectedRevision: revision,
+                        retryClientId: retryClientId
+                    )
+                }
+            }
+
+        case .setWebPreviewViewportMode(let mode):
+            guard state.webPreviewViewportMode != mode else { return }
+            state.webPreviewViewportMode = mode
+            state.composerStatusNote = "Preview · \(mode.label)"
+            state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+            hostDelegate?.syncOSRLifecycle()
+
+        case .snapWebPreviewToChat:
+            state.onSnapWebPreviewToChat?()
+
+        case .snapSwiftUIPreviewToChat:
+            state.onSnapSwiftUIPreviewToChat?()
+
+        case .openReviewForwardPanel:
+            guard let active = state.activeSession,
+                  let reviewOf = active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !reviewOf.isEmpty,
+                  state.livePhase != "working",
+                  state.livePhase != "starting" else {
+                return
+            }
+            state.reviewForwardOpen = true
+            state.reviewForwardOpenedAt = state.elapsedTime
+            state.reviewForwardError = nil
+            state.reviewForwardInfoStale = false
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                let infoGen = client.beginReviewForwardInfoFetch()
+                state.reviewForwardLoading = true
+                state.markDirty()
+                Task {
+                    _ = await client.fetchReviewForwardInfo(
+                        sessionId: active.id,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen,
+                        capturedGen: infoGen,
+                        preserveError: false
+                    )
+                }
+            } else {
+                state.markDirty()
+            }
+
+        case .closeReviewForwardPanel:
+            guard !state.reviewForwardSending else { return }
+            client?.invalidateReviewForwardGenerations()
+            state.reviewForwardOpen = false
+            state.reviewForwardLoading = false
+            state.reviewForwardInfoStale = false
+            state.reviewForwardError = nil
+            state.markDirty()
+
+        case .refreshReviewForwardInfo:
+            guard !state.reviewForwardLoading,
+                  !state.reviewForwardSending,
+                  let active = state.activeSession,
+                  let reviewOf = active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !reviewOf.isEmpty else {
+                return
+            }
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                let infoGen = client.beginReviewForwardInfoFetch()
+                state.reviewForwardLoading = true
+                state.reviewForwardError = nil
+                state.markDirty()
+                Task {
+                    _ = await client.fetchReviewForwardInfo(
+                        sessionId: active.id,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen,
+                        capturedGen: infoGen,
+                        preserveError: false
+                    )
+                }
+            } else {
+                state.markDirty()
+            }
+
+        case .confirmReviewForward(let expectedSessionId, let expectedTargetId, let expectedDigest, let expectedAllowResume):
+            // Guard against accidental double-click immediately after opening the Step-2 panel
+            // AND strictly verify that every preview-bound field still matches the live authoritative info.
+            guard (state.elapsedTime - state.reviewForwardOpenedAt) >= 0.35 || state.reviewForwardOpenedAt < 0 else {
+                return
+            }
+            guard state.reviewForwardOpen,
+                  !state.reviewForwardLoading,
+                  !state.reviewForwardSending,
+                  !state.reviewForwardInfoStale,
+                  let active = state.activeSession,
+                  active.id == expectedSessionId,
+                  let info = state.reviewForwardInfo,
+                  info.sessionId == expectedSessionId,
+                  info.reviewOf == expectedTargetId,
+                  info.replyDigest == expectedDigest,
+                  info.needsResume == expectedAllowResume,
+                  info.blockedReason == nil,
+                  !expectedDigest.isEmpty else {
+                return
+            }
+            if let client {
+                let opKey = "\(expectedSessionId):\(expectedTargetId):\(expectedDigest)"
+                let stableClientId: String = {
+                    if let existing = state.reviewForwardClientIdByOpKey[opKey], !existing.isEmpty {
+                        return existing
+                    }
+                    let fresh = SuperspaceClient.makeForwardReviewClientId()
+                    state.reviewForwardClientIdByOpKey[opKey] = fresh
+                    return fresh
+                }()
+                let captured = client.snapshotRequestContextWithHostGen()
+                let sendGen = client.beginReviewForwardSend()
+                state.reviewForwardSending = true
+                state.reviewForwardError = nil
+                state.markDirty()
+                Task {
+                    _ = await client.submitForwardReview(
+                        sessionId: active.id,
+                        info: info,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen,
+                        capturedSendGen: sendGen,
+                        clientId: stableClientId
+                    )
+                }
+            } else {
+                state.reviewForwardError = "Forwarding findings requires a live host connection."
+                state.markDirty()
+            }
+
+        case .launchCouncil(let sessionId):
+            // Require an active, known, non-auditor session (fail closed on unknown or stale IDs).
+            guard !sessionId.isEmpty,
+                  state.activeSessionId == sessionId,
+                  let known = state.sessions.first(where: { $0.id == sessionId }),
+                  (known.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false),
+                  !state.councilLaunchingSessionIds.contains(sessionId) else {
+                return
+            }
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                guard client.tryReserveCouncilLaunch(sessionId: sessionId) else { return }
+                state.councilLaunchingSessionIds.insert(sessionId)
+                state.markDirty()
+                Task {
+                    _ = await client.launchCouncil(
+                        sessionId: sessionId,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen,
+                        alreadyReserved: true
+                    )
+                }
+            } else {
+                state.composerStatusNote = "Cross-model council requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
+        case .toggleReviewLinePin(let sessionId, let source, let path, let lineSide, let lineNumber, let snippet):
+            guard !sessionId.isEmpty, state.activeReviewPinSessionKey == sessionId else { return }
+            let res = state.toggleReviewPin(
+                source: source,
+                path: path,
+                lineSide: lineSide,
+                lineNumber: lineNumber,
+                snippet: snippet
+            )
+            if res == .capacityReached {
+                state.composerStatusNote = "Pin limit reached (\(ReviewPinModel.maxPinsPerSession) lines)"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
+            }
+            state.markDirty()
+
+        case .insertReviewPinsToDraft:
+            // Strictly draft-only: stages formatted Markdown review references into composer
+            // and focuses `.composer` — NEVER auto-sends! Retains any pins omitted by the 4,000-char cap.
+            let pins = state.currentReviewPins
+            guard !pins.isEmpty else { return }
+            let formatted = ReviewPinModel.formatDraftWithCount(pins: pins)
+            guard formatted.insertedCount > 0, !formatted.draft.isEmpty else { return }
+            let existing = state.composerEditor.text
+            let combined: String
+            if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                combined = formatted.draft
+            } else if existing.hasSuffix("\n") {
+                combined = existing + "\n" + formatted.draft
+            } else {
+                combined = existing + "\n\n" + formatted.draft
+            }
+            state.composerEditor.setText(combined, selectEnd: true, recordUndo: true)
+            state.composerContainsRepoCode = true
+            state.dropInsertedReviewPins(count: formatted.insertedCount)
+            let remaining = state.currentReviewPins.count
+            if remaining > 0 {
+                state.composerStatusNote = "Inserted \(formatted.insertedCount) pinned lines (\(remaining) kept)"
+            } else {
+                state.composerStatusNote = "Inserted \(formatted.insertedCount) pinned \(formatted.insertedCount == 1 ? "line" : "lines") into draft"
+            }
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            setFocus(.composer)
+            state.markDirty()
+
+        case .clearReviewPins:
+            guard !state.currentReviewPins.isEmpty else { return }
+            state.clearCurrentReviewPins()
+            state.markDirty()
+
+        case .swiftuiCycleAppearanceOverride:
+            state.swiftuiAppearanceOverride = state.swiftuiAppearanceOverride.next(workspaceIsLight: state.lightModeTarget)
+            hostDelegate?.setSwiftUISimulatorAppearance(lightMode: state.effectiveSwiftUIPreviewLightMode)
+            let modeDesc = state.swiftuiAppearanceOverride == .match
+                ? "Preview appearance: Match workspace"
+                : "Preview appearance: \(state.swiftuiAppearanceOverride.label)"
+            state.composerStatusNote = modeDesc
+            state.composerStatusExpiry = state.elapsedTime + 2.2
             state.markDirty()
 
         case .artifactArea:
@@ -1053,6 +2163,23 @@ public final class WorkspaceController {
 
     private func handleSettingsSurfaceAction(_ action: SettingsSurfaceAction) {
         switch action {
+        case .selectSettingsCategory(let category):
+            state.selectedSettingsCategory = category
+            state.settingsSearchQuery = ""
+            state.settingsSearchFocused = false
+            state.settingsScrollSpring.snap(to: 0)
+            state.settingsScrollY = 0
+            state.markDirty()
+
+        case .focusSettingsSearch:
+            focusSettingsSearch()
+
+        case .clearSettingsSearch:
+            state.settingsSearchQuery = ""
+            state.settingsScrollSpring.snap(to: 0)
+            state.settingsScrollY = 0
+            state.markDirty()
+
         case .setLightMode(let light):
             state.setLightMode(light)
             state.currentPreferences.save(to: preferencesURL)
@@ -1060,9 +2187,30 @@ public final class WorkspaceController {
                 hostDelegate?.syncWebContent()
             }
 
+        case .selectCompanionPreset(let preset):
+            state.applyCompanionPreset(preset, triggerFeedback: true)
+            state.currentPreferences.save(to: preferencesURL)
+            state.composerStatusNote = "Preset · \(preset.label)"
+            state.composerStatusExpiry = state.elapsedTime + 2.4
+            state.markDirty()
+
         case .setCompanionEyeColor(let color):
             state.setCompanionEyeColor(color, triggerFeedback: true)
             state.currentPreferences.save(to: preferencesURL)
+
+        case .setCompanionVesselFinish(let finish):
+            state.setCompanionVesselFinish(finish)
+            state.currentPreferences.save(to: preferencesURL)
+
+        case .setCompanionExpressivity(let expressivity):
+            state.companionExpressivity = expressivity
+            state.currentPreferences.save(to: preferencesURL)
+            state.markDirty()
+
+        case .setCompanionIdleStyle(let style):
+            state.companionIdleStyle = style
+            state.currentPreferences.save(to: preferencesURL)
+            state.markDirty()
 
         case .setPresentationMode(let mode):
             handle(action: .setPresentationMode(mode))
@@ -1116,12 +2264,14 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .setPermissionMode(let mode):
-            state.activePermissionMode = mode
-            if let sid = activeSessionId {
-                client?.setPermissionMode(sessionId: sid, mode: mode)
+            if let sid = activeSessionId, let client {
+                // Keep UI honest: wait for host HTTP 2xx ack before updating `activePermissionMode` so rejected changes never stick
+                client.setPermissionMode(sessionId: sid, mode: mode)
+            } else {
+                state.activePermissionMode = mode
+                state.composerStatusNote = "Mode: \(permissionModeLabel(mode))"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
             }
-            state.composerStatusNote = "Mode: \(permissionModeLabel(mode))"
-            state.composerStatusExpiry = state.elapsedTime + 2.5
             state.markDirty()
 
         case .setVoiceHoldToTalk(let enabled):
@@ -1160,6 +2310,15 @@ public final class WorkspaceController {
             state.voiceReplyPersona = persona
             state.currentPreferences.save(to: preferencesURL)
             state.onVoicePreferencesChanged?()
+            state.markDirty()
+
+        case .auditionVoicePersona(let persona):
+            state.voiceReplyPersona = persona
+            state.currentPreferences.save(to: preferencesURL)
+            state.onVoicePreferencesChanged?()
+            state.composerStatusNote = "Auditioning \(persona.displayName)…"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.onAuditionVoicePersona?(persona)
             state.markDirty()
 
         case .openPairing:
@@ -1239,6 +2398,21 @@ public final class WorkspaceController {
             } else {
                 setFocus(.settings)
             }
+        case .openSettingsCategory(let category):
+            state.selectedSettingsCategory = category
+            state.settingsSearchQuery = ""
+            state.settingsSearchFocused = false
+            if !state.companionSlots.contains(.settings) {
+                openSettingsSlot()
+            } else {
+                if let idx = state.companionSlots.firstIndex(of: .settings) {
+                    state.activeFullscreenSlotIndex = idx
+                }
+                setFocus(.settings)
+                state.settingsScrollSpring.snap(to: 0)
+                state.settingsScrollY = 0
+                state.markDirty()
+            }
         case .toggleVoice:
             handle(action: .toggleVoice)
         case .toggleVoiceMode:
@@ -1252,6 +2426,70 @@ public final class WorkspaceController {
             handle(action: .toggleSlot(.appWindow))
         case .captureAppWindow(let windowID):
             handle(action: .selectAppWindow(windowID))
+        case .focusAppWindow(let windowID):
+            // Dedicated focus-only path: NEVER silently start screen capture or clobber companion slots!
+            if windowID > 0 {
+                if let focusOnly = state.onFocusAppWindowOnly {
+                    focusOnly(windowID)
+                } else {
+                    handle(action: .focusCapturedApp)
+                }
+            } else {
+                handle(action: .focusCapturedApp)
+            }
+        case .requestSessionBlindReview(let sid, let backend):
+            if state.activeSessionId != sid {
+                handle(action: .selectSession(sid))
+            }
+            if let client, !sid.isEmpty {
+                client.requestBlindReview(sessionId: sid, targetBackend: backend)
+            } else {
+                state.composerStatusNote = "Blind second opinion (\(backend)) requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+        case .openSessionDiffs(let sid):
+            if state.activeSessionId != sid {
+                handle(action: .selectSession(sid))
+            }
+            if !state.companionSlots.contains(.diffs) {
+                handle(action: .toggleSlot(.diffs))
+            } else {
+                if let idx = state.companionSlots.firstIndex(of: .diffs) {
+                    state.activeFullscreenSlotIndex = idx
+                }
+                client?.fetchChanges(sessionId: sid)
+                state.markDirty()
+            }
+        case .openSessionConstellation(let sid):
+            if state.activeSessionId != sid {
+                handle(action: .selectSession(sid))
+            }
+            if !state.companionSlots.contains(.orchestration) {
+                handle(action: .toggleSlot(.orchestration))
+            } else {
+                if let idx = state.companionSlots.firstIndex(of: .orchestration) {
+                    state.activeFullscreenSlotIndex = idx
+                }
+                client?.fetchOrchestration(sessionId: sid)
+                state.markDirty()
+            }
+        case .archiveSession(let sid):
+            if let client, !sid.isEmpty {
+                client.archiveSession(sessionId: sid)
+            } else {
+                state.sessions.removeAll { $0.id == sid }
+                if state.activeSessionId == sid {
+                    state.activeSessionId = state.sessions.first?.id
+                }
+                state.markDirty()
+            }
+        case .openArtifactFullscreen(let aid):
+            handle(action: .selectArtifact(aid))
+            if !state.isFullscreenTarget {
+                state.setFullscreen(true)
+            }
+            state.markDirty()
         case .loadChatStressTest:
             let payload = StressTestFixtures.makeHeavyChatThread(turnCount: 200)
             commandPalette.close()
@@ -1346,14 +2584,1110 @@ public final class WorkspaceController {
                 state.composerStatusExpiry = state.elapsedTime + 2.8
                 state.markDirty()
             }
+
+        case .openWorkspaceFile(let path):
+            handle(action: .openWorkspaceFile(path))
+
+        case .launchCouncil(let sessionId):
+            handle(action: .launchCouncil(sessionId: sessionId))
+        }
+    }
+
+    private func openWorkspaceFileImpl(path: String, jumpToLine: Int?) {
+        guard !path.isEmpty,
+              !path.contains("\n"),
+              !path.contains("\r"),
+              !path.contains("\0") else { return }
+        pauseFollowIfUserNavigated(reason: "openWorkspaceFile")
+        state.showOrbQuickMenu = false
+        setFocus(.none)
+        let hadWeb = state.hasWebSlotOpen
+        let hadAppWindow = state.hasAppWindowSlotOpen
+        if !state.companionSlots.contains(.fileViewer) {
+            if state.companionSlots.count < 2 {
+                state.companionSlots.append(.fileViewer)
+            } else {
+                state.companionSlots[1] = .fileViewer
+            }
+        }
+        if let idx = state.companionSlots.firstIndex(of: .fileViewer) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        let alreadyLoadedSameFile = (state.filePreview?.path == path && state.filePreview?.error == nil)
+        state.filePreviewLoadingPath = path
+        if !alreadyLoadedSameFile {
+            state.filePreview = nil
+        }
+        if let line = jumpToLine, line >= 1 {
+            state.fileViewerHighlightPath = path
+            state.fileViewerHighlightLine = line
+            let targetY = max(0.0, Double(line - 4) * Double(FileViewerView.lineHeightPt))
+            state.fileViewerScrollSpring.snap(to: targetY)
+            state.fileViewerScrollY = targetY
+        } else {
+            state.fileViewerHighlightPath = nil
+            state.fileViewerHighlightLine = nil
+            state.fileViewerScrollSpring.snap(to: 0)
+            state.fileViewerScrollY = 0
+        }
+        if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
+            let captured = client.snapshotRequestContextWithHostGen()
+            let gen = client.beginFilePreviewFetch()
+            Task {
+                _ = await client.fetchFilePreview(
+                    sessionId: sid,
+                    path: path,
+                    generation: gen,
+                    jumpToLine: jumpToLine,
+                    capturedContext: captured.context,
+                    capturedHostGen: captured.hostGen
+                )
+            }
+        }
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        if hadAppWindow && !state.hasAppWindowSlotOpen {
+            state.onStopAppWindowCapture?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+        state.markDirty()
+    }
+
+    /// Dispatches a strictly safe Ari Voice Pulse navigation/triage command.
+    /// HARD SECURITY INVARIANT: Never approves, denies, or resolves runtime approvals or decisions.
+    /// Follow-ups bind strictly to `lastAnnouncedPulseItem` (revalidated against current snapshot) so
+    /// background updates never silently retarget snooze/peek/open onto the wrong item!
+    @discardableResult
+    public func handleVoicePulseCommand(_ command: VoicePulseCommand) -> Bool {
+        func resolvePulseTarget(in snap: FlowSnapshotModel, includeOutcomes: Bool) -> FlowItemModel? {
+            if let announced = state.lastAnnouncedPulseItem {
+                if let exact = snap.decisions.first(where: { $0.id == announced.id && $0.revision == announced.revision }) {
+                    return exact
+                }
+                if includeOutcomes,
+                   let exactOut = snap.outcomes.first(where: { $0.id == announced.id && $0.revision == announced.revision }) {
+                    return exactOut
+                }
+                // Announced target disappeared/changed — fail safe rather than silently acting on a different item!
+                return nil
+            }
+            if let focused = state.resolvedFocusedFlowItem(in: snap) ?? snap.focus ?? snap.decisions.first {
+                return focused
+            }
+            return includeOutcomes ? snap.outcomes.first : nil
+        }
+
+        switch command {
+        case .briefMe:
+            if let snap = state.effectiveFlowSnapshot {
+                let announcedItem = snap.focus ?? snap.decisions.first ?? snap.outcomes.first
+                state.lastAnnouncedPulseItem = announcedItem.map {
+                    (id: $0.id, sessionId: $0.sessionId, revision: $0.revision, proof: $0.proof)
+                }
+            } else {
+                state.lastAnnouncedPulseItem = nil
+            }
+            handle(action: .triggerVoicePulse)
+            return true
+
+        case .peekProof:
+            if let snap = state.effectiveFlowSnapshot,
+               let item = resolvePulseTarget(in: snap, includeOutcomes: true),
+               let proof = item.proof {
+                handle(action: .peekFlowProof(proof))
+                if state.voiceModeActive && state.hasPeekableCompanionSlot {
+                    state.voiceModePeekVisible = true
+                    state.syncVoiceModePeekSpring()
+                }
+                state.markDirty()
+                return true
+            }
+            if state.lastAnnouncedPulseItem == nil, state.pendingPeekOffer != nil {
+                handle(action: .acceptPendingPeekOffer)
+                if state.voiceModeActive && state.hasPeekableCompanionSlot {
+                    state.voiceModePeekVisible = true
+                    state.syncVoiceModePeekSpring()
+                }
+                state.markDirty()
+                return true
+            }
+            if state.hasPeekableCompanionSlot {
+                if state.voiceModeActive {
+                    state.voiceModePeekVisible = true
+                    state.syncVoiceModePeekSpring()
+                }
+                state.markDirty()
+                return true
+            }
+            return false
+
+        case .snoozeCurrent:
+            if let snap = state.effectiveFlowSnapshot,
+               let item = resolvePulseTarget(in: snap, includeOutcomes: false),
+               item.snoozedUntil == nil {
+                state.lastAnnouncedPulseItem = nil
+                handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
+                return true
+            }
+            return false
+
+        case .openCurrentThread:
+            if let snap = state.effectiveFlowSnapshot,
+               let item = resolvePulseTarget(in: snap, includeOutcomes: true),
+               !item.sessionId.isEmpty {
+                state.lastAnnouncedPulseItem = nil
+                handle(action: .selectSession(item.sessionId))
+                if state.voiceModeActive {
+                    handle(action: .exitVoiceMode)
+                }
+                state.markDirty()
+                return true
+            }
+            return false
         }
     }
 
     /// Dispatches a companion orb tap with an optional pointer-originated normalized offset (`[-1, 1]`, `+Y` up).
-    /// Accessibility / keyboard activation passes `nil` so it never inherits an unrelated pointer position.
+    /// Preserves tactile 3D poke physics + haptic, and toggles the compact Companion Orb quick-actions popover
+    /// when invoked in the main workspace (never in Voice Mode, collapsed Ambient Sky, or behind modal sheets).
     public func handleTapCompanionOrb(atNormalizedOffset offset: CGPoint? = nil) {
         _ = state.pokeCompanionOrb(atNormalizedOffset: offset)
         hostDelegate?.performCompanionHaptic()
+        let inCollapsedAmbient = (state.presentationMode == .osPlane && !state.isSummonedTarget)
+        if !state.voiceModeActive
+            && !inCollapsedAmbient
+            && !state.newSessionSheet.isOpen
+            && !state.pairHostSheet.isOpen
+            && !commandPalette.isOpen {
+            state.showOrbQuickMenu.toggle()
+        }
         state.markDirty()
+    }
+
+    // MARK: - Opt-In "Follow Living Proof" Adaptive Choreography & Focus-Ownership Auto-Detach
+
+    /// Immediately pauses opt-in Follow mode whenever the user manually navigates, switches sessions/artifacts,
+    /// opens Settings/Flow/Constellation/Diffs/Terminal, or dismisses a companion slot. Superspace never fights the user.
+    public func pauseFollowIfUserNavigated(reason: String? = nil) {
+        guard state.followProofEnabled else { return }
+        _ = reason
+        state.followProofEnabled = false
+        state.composerStatusNote = "Follow paused"
+        state.composerStatusExpiry = state.elapsedTime + 2.2
+        state.markDirty()
+    }
+
+    /// Surfaces a companion proof slot for Follow Living Proof without triggering manual-navigation auto-detach,
+    /// preserving `.flow` beside the proof if `.flow` is open and tearing down stale capture cleanly.
+    private func surfaceFollowProofSlot(_ targetSlot: CompanionSlotKind) {
+        let hadWeb = state.hasWebSlotOpen
+        let hadAppWindow = state.companionSlots.contains(.appWindow)
+        if state.companionSlots.contains(.flow) {
+            if targetSlot != .flow {
+                state.companionSlots = [.flow, targetSlot]
+                state.activeFullscreenSlotIndex = 1
+            }
+        } else if !state.companionSlots.contains(targetSlot) {
+            if state.companionSlots.count < 2 {
+                state.companionSlots.append(targetSlot)
+                state.activeFullscreenSlotIndex = state.companionSlots.count - 1
+            } else {
+                state.companionSlots[1] = targetSlot
+                state.activeFullscreenSlotIndex = 1
+            }
+        } else if let idx = state.companionSlots.firstIndex(of: targetSlot) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        if hadAppWindow && !state.companionSlots.contains(.appWindow) {
+            state.selectedAppWindowID = nil
+            state.capturedAppWindow = nil
+            state.onStopAppWindowCapture?()
+        }
+        if targetSlot == .web {
+            state.sceneMode = .webOSR
+        } else if targetSlot == .surface {
+            state.sceneMode = .nativeSurface
+        }
+        // Clear foreign-viewport keyboard focus whenever automatic Follow swaps content so typed keys never hit swapped targets.
+        if state.focusTarget == .webPreview || state.focusTarget == .terminal || state.focusTarget == .swiftuiPreview {
+            setFocus(.composer)
+        }
+        if hadWeb != state.hasWebSlotOpen || targetSlot == .web {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+    }
+
+    /// Handles a newly arrived living proof signal (`.swiftuiPreview`, `.macApp`, `.simulator`, `.artifact`, `.diffs`).
+    /// - Strictly rejects cross-session mismatched signals before updating any offers, dedupe keys, or slots.
+    /// - Uses revision-aware identities and enforces priority so lower-priority refreshes don't displace fresh higher-priority proof.
+    /// - When `followProofEnabled == false`: NEVER steals focus or mutates occupied slots; populates `pendingPeekOffer`
+    ///   (without downgrading an already-shown higher-priority offer).
+    /// - When `followProofEnabled == true`: respects blocking runtime approvals and open modal sheets/Voice Mode,
+    ///   otherwise smoothly surfaces the matching companion proof slot, whispers `"Following · <label>"`, and glances the orb.
+    /// Returns `true` if Follow actively surfaced the proof slot, `false` otherwise.
+    @discardableResult
+    public func onProofSignalArrived(
+        kind: ProofSignalKind,
+        label: String,
+        artifactId: String? = nil,
+        sessionId: String? = nil,
+        revisionKey: String? = nil
+    ) -> Bool {
+        // Strict cross-session ownership validation (P1-2): reject mismatched signals before mutating anything!
+        if let incomingSid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !incomingSid.isEmpty,
+           let activeSid = state.activeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeSid.isEmpty,
+           incomingSid != activeSid {
+            return false
+        }
+
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayLabel = trimmedLabel.isEmpty ? kind.rawValue : trimmedLabel
+        let effectiveSession = sessionId ?? state.activeSessionId ?? ""
+
+        let resolvedArtifact = (artifactId?.isEmpty == false) ? state.resolvedSpaceArtifact(id: artifactId!) : nil
+        let resolvedArtifactKind = resolvedArtifact?.kind
+        let effectiveRevision: String = {
+            if let rev = revisionKey, !rev.isEmpty { return rev }
+            if let art = resolvedArtifact { return "rev:\(art.revision)" }
+            return displayLabel
+        }()
+        let stableKey = "\(kind.rawValue)|\(effectiveSession)|\(artifactId ?? "")|\(effectiveRevision)"
+
+        // Deduplicate identical repeated updates so we never churn slots or whispers.
+        if state.lastFollowedProofKey == stableKey {
+            return false
+        }
+
+        // Follow OFF: strictly non-destructive — NEVER steal focus or mutate companionSlots!
+        if !state.followProofEnabled {
+            if let existing = state.pendingPeekOffer {
+                let existingPriority = ProofSignalKind.fromPendingOfferKind(existing.kind).priorityRank
+                if existingPriority > kind.priorityRank {
+                    return false
+                }
+            }
+            let offerKind: String = (kind == .artifact)
+                ? (resolvedArtifactKind ?? kind.pendingOfferKind)
+                : kind.pendingOfferKind
+            state.pendingPeekOffer = (artifactId: artifactId ?? "", title: displayLabel, kind: offerKind)
+            state.lastFollowedProofKey = stableKey
+            state.markDirty()
+            return false
+        }
+
+        // Follow ON safety guard: NEVER hijack focus from a blocking runtime approval or open modal/sheet/Voice Mode!
+        let hasBlockingRuntimeApproval = !state.pendingRequests.isEmpty || state.livePendingCount > 0
+        let hasOpenModalOrSheet = commandPalette.isOpen
+            || state.settingsOpen
+            || state.companionSlots.contains(.settings)
+            || state.newSessionSheet.isOpen
+            || state.pairHostSheet.isOpen
+            || state.voiceModeActive
+            || state.showOrbQuickMenu
+        if hasBlockingRuntimeApproval || hasOpenModalOrSheet {
+            return false
+        }
+
+        // Priority hold: do not let a lower-priority background diffs refresh immediately stomp
+        // a freshly surfaced higher-priority proof (SwiftUI Preview / Mac App / Simulator / Artifact) within 10 seconds.
+        if kind == .diffs && kind.priorityRank < state.lastFollowedProofPriority,
+           (state.elapsedTime - state.lastFollowedProofTime) < 10.0 {
+            return false
+        }
+
+        state.lastFollowedProofKey = stableKey
+        state.lastFollowedProofPriority = kind.priorityRank
+        state.lastFollowedProofTime = state.elapsedTime
+        if state.pendingPeekOffer != nil {
+            state.pendingPeekOffer = nil
+        }
+
+        switch kind {
+        case .swiftuiPreview:
+            if let aid = artifactId, !aid.isEmpty {
+                state.selectedSwiftUIArtifactId = aid
+                state.swiftuiPreviewMode = .artifact
+            } else if state.swiftuiPreviewMode == .macApp || state.swiftuiPreviewMode == .simulator {
+                state.swiftuiPreviewMode = .projectPreview
+            }
+            surfaceFollowProofSlot(.swiftui)
+
+        case .macApp:
+            state.swiftuiPreviewMode = .macApp
+            surfaceFollowProofSlot(.swiftui)
+
+        case .simulator:
+            state.swiftuiPreviewMode = .simulator
+            surfaceFollowProofSlot(.swiftui)
+
+        case .artifact:
+            if let aid = artifactId, !aid.isEmpty {
+                state.selectedArtifactId = aid
+                state.artifactScrollSpring.snap(to: 0)
+                state.artifactScrollY = 0
+                if resolvedArtifactKind == "visual" || resolvedArtifactKind == "preview" {
+                    surfaceFollowProofSlot(.web)
+                } else if resolvedArtifactKind == "swiftui" {
+                    state.selectedSwiftUIArtifactId = aid
+                    state.swiftuiPreviewMode = .artifact
+                    surfaceFollowProofSlot(.swiftui)
+                } else {
+                    surfaceFollowProofSlot(.surface)
+                }
+            } else {
+                surfaceFollowProofSlot(.surface)
+            }
+
+        case .diffs:
+            surfaceFollowProofSlot(.diffs)
+        }
+
+        state.composerStatusNote = "Following · \(displayLabel)"
+        state.composerStatusExpiry = state.elapsedTime + 2.6
+        state.triggerProofReadyGlance()
+        state.markDirty()
+        return true
+    }
+
+    /// Updates `swiftuiBuildPhase` and triggers a finite empathetic orb wince on transition into `.error`,
+    /// or a Follow Living Proof arrival signal on transition into `.ready`.
+    public func notifySwiftUIBuildPhaseChanged(_ nextPhase: SwiftUIBuildPhase) {
+        let prevPhase = state.swiftuiBuildPhase
+        state.swiftuiBuildPhase = nextPhase
+        if nextPhase == .error && prevPhase != .error {
+            state.triggerErrorWince()
+        } else if nextPhase == .running && prevPhase != .running
+            && (state.followProofEnabled || !state.companionSlots.contains(.swiftui)) {
+            switch state.swiftuiPreviewMode {
+            case .simulator:
+                onProofSignalArrived(
+                    kind: .simulator,
+                    label: "iOS Simulator",
+                    sessionId: state.activeSessionId,
+                    revisionKey: "sim:\(state.selectedSimulatorUDID ?? "default"):\(Int(state.elapsedTime * 10))"
+                )
+            case .projectPreview:
+                // Never fall back to an unrelated SwiftUI artifact when a Project #Preview just completed!
+                let projItem = state.swiftuiProjectPreviews.first(where: { $0.id == state.selectedSwiftUIProjectPreviewId })
+                onProofSignalArrived(
+                    kind: .swiftuiPreview,
+                    label: projItem?.title ?? "SwiftUI Preview",
+                    artifactId: nil,
+                    sessionId: state.activeSessionId,
+                    revisionKey: "proj:\(state.selectedSwiftUIProjectPreviewId ?? "default"):\(Int(state.elapsedTime * 10))"
+                )
+            case .artifact:
+                let art = state.activeSwiftUIArtifact
+                onProofSignalArrived(
+                    kind: .swiftuiPreview,
+                    label: art?.title ?? "SwiftUI Preview",
+                    artifactId: art?.id,
+                    sessionId: art?.sessionId ?? state.activeSessionId,
+                    revisionKey: art.map { "rev:\($0.revision)" }
+                )
+            case .macApp:
+                let title = state.selectedMacAppTarget?.name ?? "Mac App"
+                onProofSignalArrived(
+                    kind: .macApp,
+                    label: title,
+                    sessionId: state.activeSessionId,
+                    revisionKey: "macapp:\(state.selectedMacAppTargetId ?? title):\(Int(state.elapsedTime * 10))"
+                )
+            }
+        }
+        state.markDirty()
+    }
+
+    /// Updates `macAppBuildPhase` and triggers a finite empathetic orb wince on transition into `.error`,
+    /// or a Follow Living Proof arrival signal on transition into `.ready`.
+    public func notifyMacAppBuildPhaseChanged(_ nextPhase: SwiftUIBuildPhase) {
+        let prevPhase = state.macAppBuildPhase
+        state.macAppBuildPhase = nextPhase
+        if nextPhase == .error && prevPhase != .error {
+            state.triggerErrorWince()
+        } else if nextPhase == .running && prevPhase != .running
+            && (state.followProofEnabled || !state.companionSlots.contains(.swiftui)) {
+            let title = state.selectedMacAppTarget?.name ?? "Mac App"
+            onProofSignalArrived(kind: .macApp, label: title, sessionId: state.activeSessionId)
+        }
+        state.markDirty()
+    }
+
+    // MARK: - Adaptive Flow Surface Helpers & Keyboard Velocity
+
+    private func closeFlowSlot() {
+        let hadWeb = state.hasWebSlotOpen
+        state.companionSlots.removeAll { $0 == .flow }
+        if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
+            state.setFullscreen(false)
+        }
+        state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+        state.markDirty()
+    }
+
+    private func selectSessionInternal(_ sid: String, dismissStandalonePostures: Bool) {
+        if sid != state.activeSessionId {
+            pauseFollowIfUserNavigated(reason: "selectSession")
+        }
+        if dismissStandalonePostures,
+           state.companionSlots.contains(where: { $0.isStandaloneCanvasPosture }) {
+            state.companionSlots.removeAll { $0.isStandaloneCanvasPosture }
+            if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
+                state.expansionSpring.target = 0.0
+            }
+            state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+        }
+        state.showOrbQuickMenu = false
+        setFocus(.none)
+        selection.clearSelection()
+        chatVirtualizer?.resetForSessionChange(sessionId: sid)
+        if sid == StressTestFixtures.sessionId {
+            executePaletteCommand(.loadChatStressTest)
+            return
+        }
+        if let client {
+            client.selectSession(sid)
+        } else {
+            state.activeSessionId = sid
+            if let matched = state.sessions.first(where: { $0.id == sid }), !matched.cwd.isEmpty {
+                state.activeSessionCwd = matched.cwd
+            }
+        }
+        hostDelegate?.resetTerminalSession()
+        state.swiftuiProjectPreviews = []
+        state.selectedSwiftUIProjectPreviewId = nil
+        state.swiftuiPendingPackageBuildPreviewId = nil
+        if state.swiftuiPreviewMode == .projectPreview {
+            hostDelegate?.stopSwiftUIPreview()
+        }
+        state.markDirty()
+    }
+
+    /// Opens a proof companion slot beside `.flow` without ever clobbering `.flow`,
+    /// tracking Flow-owned proof slots explicitly and tearing down `.appWindow` capture if replaced.
+    private func openProofSlotBesideFlow(_ targetSlot: CompanionSlotKind) {
+        let hadWeb = state.hasWebSlotOpen
+        let hadAppWindow = state.companionSlots.contains(.appWindow)
+        if state.companionSlots.contains(.flow) {
+            if targetSlot == .flow { return }
+            let alreadyHadTarget = state.companionSlots.contains(targetSlot)
+            state.companionSlots = [.flow, targetSlot]
+            state.activeFullscreenSlotIndex = 1
+            if !alreadyHadTarget {
+                state.flowPeekedSlotKind = targetSlot
+            }
+        } else if !state.companionSlots.contains(targetSlot) {
+            if state.companionSlots.count < 2 {
+                state.companionSlots.append(targetSlot)
+                state.activeFullscreenSlotIndex = state.companionSlots.count - 1
+            } else {
+                state.companionSlots[1] = targetSlot
+                state.activeFullscreenSlotIndex = 1
+            }
+            state.flowPeekedSlotKind = targetSlot
+        } else if let idx = state.companionSlots.firstIndex(of: targetSlot) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        if hadAppWindow && !state.companionSlots.contains(.appWindow) {
+            state.selectedAppWindowID = nil
+            state.capturedAppWindow = nil
+            state.onStopAppWindowCapture?()
+        }
+        if targetSlot == .web {
+            state.sceneMode = .webOSR
+        } else if targetSlot == .surface {
+            state.sceneMode = .nativeSurface
+        }
+        if hadWeb != state.hasWebSlotOpen || targetSlot == .web {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+    }
+
+    private func peekFlowProof(_ proof: FlowProofRefModel) {
+        if state.focusTarget == .composer {
+            setFocus(.none)
+        }
+        // For cross-session proofs whose backing view binds to the active session, switch cleanly first
+        // without dismissing `.flow` so Flow + Peeked Proof stay side-by-side.
+        if (proof.kind == .diffs || proof.kind == .constellation || proof.kind == .swiftui),
+           !proof.sessionId.isEmpty,
+           proof.sessionId != activeSessionId {
+            selectSessionInternal(proof.sessionId, dismissStandalonePostures: false)
+        }
+        switch proof.kind {
+        case .diffs:
+            openProofSlotBesideFlow(.diffs)
+            if !proof.sessionId.isEmpty {
+                client?.fetchChanges(sessionId: proof.sessionId)
+            }
+        case .artifact:
+            if let aid = proof.artifactId, !aid.isEmpty {
+                // Ensure demo artifact is materialized in spaceArtifacts when peeking in demo mode
+                if state.demoMode,
+                   !state.spaceArtifacts.contains(where: { $0.id == aid }),
+                   let demoArt = state.resolvedSpaceArtifact(id: aid) {
+                    state.spaceArtifacts.append(demoArt)
+                }
+                state.selectedArtifactId = aid
+                state.artifactScrollSpring.snap(to: 0)
+                state.artifactScrollY = 0
+                let kind = proof.artifactKind ?? state.resolvedSpaceArtifact(id: aid)?.kind
+                if kind == "visual" || kind == "preview" {
+                    openProofSlotBesideFlow(.web)
+                } else if kind == "swiftui" {
+                    state.selectedSwiftUIArtifactId = aid
+                    state.swiftuiPreviewMode = .artifact
+                    openProofSlotBesideFlow(.swiftui)
+                } else {
+                    openProofSlotBesideFlow(.surface)
+                }
+            } else {
+                openProofSlotBesideFlow(.surface)
+            }
+        case .swiftui:
+            if let aid = proof.artifactId, !aid.isEmpty {
+                state.selectedSwiftUIArtifactId = aid
+                state.swiftuiPreviewMode = .artifact
+            } else {
+                state.swiftuiPreviewMode = .projectPreview
+                if !proof.sessionId.isEmpty {
+                    client?.fetchSwiftUIPreviews(sessionId: proof.sessionId)
+                }
+            }
+            openProofSlotBesideFlow(.swiftui)
+        case .simulator:
+            state.swiftuiPreviewMode = .simulator
+            openProofSlotBesideFlow(.swiftui)
+            hostDelegate?.refreshLocalSwiftUISimulators()
+        case .preview:
+            openProofSlotBesideFlow(.web)
+            if let port = proof.port, port > 0 {
+                handle(action: .activatePreviewPort(port))
+            }
+        case .constellation:
+            openProofSlotBesideFlow(.orchestration)
+            if !proof.sessionId.isEmpty {
+                client?.fetchOrchestration(sessionId: proof.sessionId)
+            }
+        }
+        state.markDirty()
+    }
+
+    private func optimisticallySnoozeFlowItem(itemId: String, durationMs: Int) {
+        guard let snap = state.effectiveFlowSnapshot else { return }
+        guard let idx = snap.decisions.firstIndex(where: { $0.id == itemId }) else { return }
+        var nextDecisions = snap.decisions
+        let removed = nextDecisions.remove(at: idx)
+        let snoozedCopy = FlowItemModel(
+            id: removed.id,
+            kind: removed.kind,
+            sessionId: removed.sessionId,
+            sessionTitle: removed.sessionTitle,
+            projectName: removed.projectName,
+            backend: removed.backend,
+            revision: removed.revision,
+            title: removed.title,
+            summary: removed.summary,
+            createdAt: removed.createdAt,
+            defaultToNo: removed.defaultToNo,
+            requestId: removed.requestId,
+            artifactId: removed.artifactId,
+            proof: removed.proof,
+            snoozedUntil: Date().timeIntervalSince1970 * 1000.0 + Double(durationMs)
+        )
+        var nextSnoozed = snap.snoozed.filter { $0.id != itemId }
+        nextSnoozed.insert(snoozedCopy, at: 0)
+        let runtimeNeedsCount = nextDecisions.filter {
+            $0.kind == .approval || $0.kind == .plan || $0.kind == .question || $0.kind == .hold
+        }.count
+        let updated = FlowSnapshotModel(
+            generatedAt: snap.generatedAt,
+            focus: nextDecisions.first,
+            decisions: nextDecisions,
+            snoozed: nextSnoozed,
+            streams: snap.streams,
+            outcomes: snap.outcomes,
+            workingCount: snap.workingCount,
+            needsYouCount: runtimeNeedsCount,
+            openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+            digest: snap.digest
+        )
+        state.flowSnapshot = updated
+        if state.selectedFlowItemId == itemId || state.selectedFlowItemId == nil {
+            state.selectedFlowItemId = nextDecisions.first?.id
+        }
+        if !snap.decisions.isEmpty && nextDecisions.isEmpty {
+            state.triggerDecisionZeroPulse()
+        }
+    }
+
+    private func optimisticallyUnsnoozeFlowItem(itemId: String) {
+        guard let snap = state.effectiveFlowSnapshot else { return }
+        guard let idx = snap.snoozed.firstIndex(where: { $0.id == itemId }) else { return }
+        var nextSnoozed = snap.snoozed
+        let restored = nextSnoozed.remove(at: idx)
+        let activeCopy = FlowItemModel(
+            id: restored.id,
+            kind: restored.kind,
+            sessionId: restored.sessionId,
+            sessionTitle: restored.sessionTitle,
+            projectName: restored.projectName,
+            backend: restored.backend,
+            revision: restored.revision,
+            title: restored.title,
+            summary: restored.summary,
+            createdAt: restored.createdAt,
+            defaultToNo: restored.defaultToNo,
+            requestId: restored.requestId,
+            artifactId: restored.artifactId,
+            proof: restored.proof,
+            snoozedUntil: nil
+        )
+        var nextDecisions = snap.decisions.filter { $0.id != itemId }
+        nextDecisions.insert(activeCopy, at: 0)
+        let runtimeNeedsCount = nextDecisions.filter {
+            $0.kind == .approval || $0.kind == .plan || $0.kind == .question || $0.kind == .hold
+        }.count
+        let updated = FlowSnapshotModel(
+            generatedAt: snap.generatedAt,
+            focus: nextDecisions.first,
+            decisions: nextDecisions,
+            snoozed: nextSnoozed,
+            streams: snap.streams,
+            outcomes: snap.outcomes,
+            workingCount: snap.workingCount,
+            needsYouCount: runtimeNeedsCount,
+            openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+            digest: snap.digest
+        )
+        state.flowSnapshot = updated
+        state.selectedFlowItemId = activeCopy.id
+    }
+
+    private func optimisticallyResolveDecision(artifactId: String, optionId: String) {
+        if let existing = state.resolvedSpaceArtifact(id: artifactId),
+           let payload = DecisionPayloadModel.parse(from: existing.content) {
+            let resolvedPayload = DecisionPayloadModel(
+                question: payload.question,
+                reason: payload.reason,
+                options: payload.options,
+                artifactId: payload.artifactId,
+                sessionIds: payload.sessionIds,
+                selectedOptionId: optionId,
+                customNote: payload.customNote,
+                resolvedAt: Date().timeIntervalSince1970 * 1000.0,
+                resolvedBy: "human",
+                withdrawnAt: nil,
+                withdrawnReason: nil,
+                withdrawnBy: nil
+            )
+            if let encoded = try? JSONEncoder().encode(resolvedPayload),
+               let jsonStr = String(data: encoded, encoding: .utf8) {
+                let updatedArt = SpaceArtifact(
+                    id: existing.id,
+                    kind: existing.kind,
+                    title: existing.title,
+                    content: jsonStr,
+                    sessionId: existing.sessionId,
+                    updatedAt: Date().timeIntervalSince1970 * 1000.0,
+                    surfacePayload: nil,
+                    interactive: existing.interactive,
+                    appearance: existing.appearance,
+                    revision: existing.revision + 1,
+                    previousRevision: existing.revision,
+                    reviewState: "approved"
+                )
+                if let idx = state.spaceArtifacts.firstIndex(where: { $0.id == artifactId }) {
+                    state.spaceArtifacts[idx] = updatedArt
+                } else {
+                    state.spaceArtifacts.append(updatedArt)
+                }
+            }
+        }
+        if let snap = state.effectiveFlowSnapshot {
+            let itemId = "dec:\(artifactId)"
+            let nextDecisions = snap.decisions.filter { $0.id != itemId && $0.artifactId != artifactId }
+            let runtimeNeedsCount = nextDecisions.filter {
+                $0.kind == .approval || $0.kind == .plan || $0.kind == .question || $0.kind == .hold
+            }.count
+            let updated = FlowSnapshotModel(
+                generatedAt: snap.generatedAt,
+                focus: nextDecisions.first,
+                decisions: nextDecisions,
+                snoozed: snap.snoozed,
+                streams: snap.streams,
+                outcomes: snap.outcomes,
+                workingCount: snap.workingCount,
+                needsYouCount: runtimeNeedsCount,
+                openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+                digest: snap.digest
+            )
+            state.flowSnapshot = updated
+            if state.selectedFlowItemId == itemId {
+                state.selectedFlowItemId = nextDecisions.first?.id
+            }
+            if !snap.decisions.isEmpty && nextDecisions.isEmpty {
+                state.triggerDecisionZeroPulse()
+            }
+        }
+    }
+
+    /// Composes a calm spoken catch-up brief strictly from trusted host-owned counts & templates.
+    /// Never interpolates untrusted agent-authored decision questions, session titles, or prose.
+    public static func composeTrustedSpokenCatchUpBrief(snapshot: FlowSnapshotModel?) -> String {
+        guard let snap = snapshot else {
+            return "All clear. Nothing needs your attention right now."
+        }
+        let readyCount = snap.digest?.readyCount ?? snap.streams.filter { $0.state == .ready }.count
+        let needs = snap.needsYouCount
+        let decisions = snap.openDecisionCount
+        let working = snap.workingCount
+        if needs == 0 && decisions == 0 && readyCount == 0 {
+            if working > 0 {
+                return "All clear. \(working) \(working == 1 ? "agent is" : "agents are") working quietly."
+            }
+            return "All clear. Nothing needs your attention right now."
+        }
+        var clauses: [String] = []
+        if needs > 0 {
+            clauses.append("\(needs) \(needs == 1 ? "item needs" : "items need") your input")
+        }
+        if decisions > 0 {
+            clauses.append("\(decisions) open \(decisions == 1 ? "decision" : "decisions")")
+        }
+        if readyCount > 0 {
+            clauses.append("\(readyCount) \(readyCount == 1 ? "workstream is" : "workstreams are") ready to review")
+        }
+        if working > 0 {
+            clauses.append("\(working) still working")
+        }
+        return "\(clauses.joined(separator: ", ")). Review details on screen when ready."
+    }
+
+    /// Keyboard velocity handler for Adaptive Flow Surface (`J`/`↓`, `K`/`↑`, `Space`, `H`, `Return`, `Esc`).
+    /// Active ONLY when `.flow` slot is open and neither composer, command palette, find bar,
+    /// modal sheet, nor bounded foreign viewport is focused.
+    /// Consumes recognized Flow shortcuts while Flow owns keyboard navigation so unavailable actions
+    /// never fall through to submit an unrelated composer draft or type characters into the composer.
+    @discardableResult
+    public func handleFlowKeyCommand(_ command: FlowKeyCommand) -> Bool {
+        guard state.companionSlots.contains(.flow) else { return false }
+        guard state.focusTarget == .none,
+              !commandPalette.isOpen,
+              !state.newSessionSheet.isOpen,
+              !state.pairHostSheet.isOpen,
+              !selection.searchOpen,
+              !state.voiceModeActive else {
+            return false
+        }
+
+        switch command {
+        case .escape:
+            // Close ONLY a Flow-owned peeked proof slot first (never remove unrelated user-opened slots!),
+            // then close Flow itself.
+            if let peeked = state.flowPeekedSlotKind,
+               peeked != .flow,
+               state.companionSlots.contains(peeked) {
+                let hadWeb = state.hasWebSlotOpen
+                let hadAppWindow = (peeked == .appWindow)
+                state.companionSlots.removeAll { $0 == peeked }
+                state.flowPeekedSlotKind = nil
+                state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+                if hadAppWindow {
+                    state.selectedAppWindowID = nil
+                    state.capturedAppWindow = nil
+                    state.onStopAppWindowCapture?()
+                }
+                if hadWeb != state.hasWebSlotOpen {
+                    state.onWebContentChanged?()
+                }
+                hostDelegate?.syncOSRLifecycle()
+                hostDelegate?.syncTerminalLifecycle()
+                state.markDirty()
+            } else {
+                state.flowPeekedSlotKind = nil
+                closeFlowSlot()
+            }
+            return true
+
+        case .nextItem, .prevItem:
+            guard let snap = state.effectiveFlowSnapshot else { return true }
+            let ids = state.navigableFlowIds(in: snap)
+            guard !ids.isEmpty else { return true }
+            let delta = (command == .nextItem) ? 1 : -1
+            if let cur = state.selectedFlowItemId, let idx = ids.firstIndex(of: cur) {
+                let nextIdx = (idx + delta + ids.count) % ids.count
+                state.selectedFlowItemId = ids[nextIdx]
+            } else {
+                state.selectedFlowItemId = (delta > 0) ? ids.first : ids.last
+            }
+            state.markDirty()
+            return true
+
+        case .peekProof:
+            guard let snap = state.effectiveFlowSnapshot else { return true }
+            if state.flowDisplayMode == .overview {
+                let sid = state.selectedFlowItemId ?? state.navigableFlowIds(in: snap).first
+                if let stream = snap.streams.first(where: { $0.sessionId == sid }),
+                   let proof = stream.proof {
+                    handle(action: .peekFlowProof(proof))
+                }
+            } else {
+                if let item = state.resolvedFocusedFlowItem(in: snap), let proof = item.proof {
+                    handle(action: .peekFlowProof(proof))
+                }
+            }
+            return true
+
+        case .snooze:
+            guard let snap = state.effectiveFlowSnapshot else { return true }
+            if state.flowDisplayMode == .focus,
+               let item = state.resolvedFocusedFlowItem(in: snap),
+               item.snoozedUntil == nil {
+                handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
+            }
+            return true
+
+        case .openThread:
+            guard let snap = state.effectiveFlowSnapshot else { return true }
+            if state.flowDisplayMode == .overview {
+                if let sid = state.selectedFlowItemId ?? state.navigableFlowIds(in: snap).first, !sid.isEmpty {
+                    handle(action: .selectSession(sid))
+                }
+            } else {
+                if let item = state.resolvedFocusedFlowItem(in: snap), !item.sessionId.isEmpty {
+                    handle(action: .selectSession(item.sessionId))
+                }
+            }
+            return true
+        }
+    }
+
+    // MARK: - Multi-File Diff Review Velocity (`]` / `[` / `N` + Content-Hash Reviewed State)
+
+    /// Toggles the content-hash-keyed reviewed marker for `path`.
+    /// Returns `true` if the file is now marked reviewed, `false` if unmarked.
+    @discardableResult
+    public func toggleDiffFileReviewed(path: String) -> Bool {
+        guard let changes = state.resolvedSessionChanges(),
+              let file = changes.files.first(where: { $0.path == path }) else {
+            return false
+        }
+        guard DiffFileHash.hasVerifiableContent(for: file) else {
+            if !file.binary, let sid = activeSessionId {
+                client?.fetchChanges(sessionId: sid, file: file.path)
+                state.composerStatusNote = "Loading diff before marking reviewed…"
+                state.composerStatusExpiry = state.elapsedTime + 2.2
+            } else {
+                state.composerStatusNote = "Binary diffs cannot be hash-verified as reviewed"
+                state.composerStatusExpiry = state.elapsedTime + 2.4
+            }
+            state.markDirty()
+            return false
+        }
+        let key = state.diffReviewKey(for: file.path)
+        let currentHash = DiffFileHash.contentHash(for: file)
+        let nowReviewed: Bool
+        if state.reviewedDiffFiles[key] == currentHash {
+            state.reviewedDiffFiles.removeValue(forKey: key)
+            nowReviewed = false
+        } else {
+            state.reviewedDiffFiles[key] = currentHash
+            nowReviewed = true
+        }
+        state.markDirty()
+        return nowReviewed
+    }
+
+    /// Steps smoothly through diff hunks (`+1` next, `-1` prev), automatically crossing into
+    /// the next or previous changed file at file boundaries and scrolling `diffScrollY` directly to the hunk.
+    @discardableResult
+    public func stepDiffHunk(direction: Int) -> Bool {
+        guard let changes = state.resolvedSessionChanges(), !changes.files.isEmpty else {
+            return false
+        }
+        let dir = (direction >= 0) ? 1 : -1
+        let selectedPath = state.selectedDiffFilePath ?? changes.files.first?.path
+        let currentIdx = selectedPath.flatMap { sel in
+            changes.files.firstIndex(where: { $0.path == sel })
+        } ?? 0
+        let currentFile = changes.files[currentIdx]
+        let clampedCurHunk = currentFile.hunks.isEmpty
+            ? 0
+            : max(0, min(state.activeDiffHunkIndex, currentFile.hunks.count - 1))
+
+        let targetFileIdx: Int
+        let targetHunkIdx: Int
+        let switchedFile: Bool
+
+        if dir > 0 {
+            if !currentFile.hunks.isEmpty && clampedCurHunk + 1 < currentFile.hunks.count {
+                targetFileIdx = currentIdx
+                targetHunkIdx = clampedCurHunk + 1
+                switchedFile = false
+            } else {
+                targetFileIdx = (currentIdx + 1) % changes.files.count
+                targetHunkIdx = 0
+                switchedFile = (targetFileIdx != currentIdx)
+            }
+        } else {
+            if !currentFile.hunks.isEmpty && clampedCurHunk - 1 >= 0 {
+                targetFileIdx = currentIdx
+                targetHunkIdx = clampedCurHunk - 1
+                switchedFile = false
+            } else {
+                targetFileIdx = (currentIdx - 1 + changes.files.count) % changes.files.count
+                let prevFile = changes.files[targetFileIdx]
+                targetHunkIdx = max(0, prevFile.hunks.count - 1)
+                switchedFile = (targetFileIdx != currentIdx)
+            }
+        }
+
+        let targetFile = changes.files[targetFileIdx]
+        state.selectedDiffFilePath = targetFile.path
+        state.activeDiffHunkIndex = targetHunkIdx
+        let needsLazyLoad = targetFile.hunks.isEmpty && !targetFile.binary
+        state.pendingDiffSelectLastHunkPath = (switchedFile && dir < 0 && needsLazyLoad) ? targetFile.path : nil
+
+        let rawTargetY = Double(DiffsView.hunkContentOffsetY(in: targetFile, hunkIndex: targetHunkIdx))
+        if switchedFile {
+            state.diffScrollSpring.snap(to: rawTargetY)
+            state.diffScrollY = rawTargetY
+            if let sid = activeSessionId, needsLazyLoad {
+                client?.fetchChanges(sessionId: sid, file: targetFile.path)
+            }
+        } else {
+            let clampedY = state.diffMaxScrollY > 0 ? min(state.diffMaxScrollY, rawTargetY) : rawTargetY
+            state.diffScrollSpring.animate(to: clampedY)
+            state.diffScrollY = clampedY
+        }
+        state.diffScrollActivityTime = state.elapsedTime
+        state.markDirty()
+        return true
+    }
+
+    /// Jumps straight to the next file whose content hash is not yet marked reviewed (wrapping around).
+    /// Shows a calm `"All changed files reviewed"` status note if none remain.
+    @discardableResult
+    public func jumpToNextUnreviewedDiffFile() -> Bool {
+        guard let changes = state.resolvedSessionChanges(), !changes.files.isEmpty else {
+            return false
+        }
+        let count = changes.files.count
+        let currentIdx = state.selectedDiffFilePath.flatMap { sel in
+            changes.files.firstIndex(where: { $0.path == sel })
+        }
+
+        for step in 1...count {
+            let idx = currentIdx.map { ($0 + step) % count } ?? ((step - 1) % count)
+            let candidate = changes.files[idx]
+            if !state.isDiffFileReviewed(candidate) {
+                state.selectedDiffFilePath = candidate.path
+                state.activeDiffHunkIndex = 0
+                state.diffScrollSpring.snap(to: 0)
+                state.diffScrollY = 0
+                state.diffScrollActivityTime = state.elapsedTime
+                if let sid = activeSessionId, candidate.hunks.isEmpty && !candidate.binary {
+                    client?.fetchChanges(sessionId: sid, file: candidate.path)
+                }
+                state.markDirty()
+                return true
+            }
+        }
+
+        state.composerStatusNote = "All changed files reviewed"
+        state.composerStatusExpiry = state.elapsedTime + 2.8
+        state.markDirty()
+        return false
+    }
+
+    /// Keyboard velocity handler for Changes / Diffs (`]` next hunk, `[` prev hunk, `n` next unreviewed file).
+    /// Active ONLY when `.diffs` is open & focused and NO text editor, search input, or modal sheet is active.
+    @discardableResult
+    public func handleDiffsKeyCommand(_ command: DiffsKeyCommand) -> Bool {
+        guard state.companionSlots.contains(.diffs),
+              state.focusTarget == .diffs,
+              !commandPalette.isOpen,
+              !state.newSessionSheet.isOpen,
+              !state.pairHostSheet.isOpen,
+              !selection.searchOpen,
+              !state.settingsSearchFocused,
+              !state.appWindowFilterFocused,
+              !state.voiceModeActive else {
+            return false
+        }
+        switch command {
+        case .nextHunk:
+            return stepDiffHunk(direction: 1)
+        case .prevHunk:
+            return stepDiffHunk(direction: -1)
+        case .nextUnreviewedFile:
+            _ = jumpToNextUnreviewedDiffFile()
+            return true
+        }
+    }
+
+    // MARK: - Ambient Context Staging (Strictly Draft-Only — Never Auto-Sends)
+
+    public static let maxClipboardTextChars: Int = 8_000
+
+    /// Stages text pulled from the macOS clipboard into `state.composerEditor` (strictly capped to `<= 8,000` chars)
+    /// and focuses `.composer` — NEVER auto-sends!
+    @discardableResult
+    public func stageClipboardText(_ rawText: String) -> Bool {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            state.composerStatusNote = "Clipboard is empty"
+            state.composerStatusExpiry = state.elapsedTime + 2.4
+            state.markDirty()
+            return false
+        }
+        let wasTruncated = trimmed.count > Self.maxClipboardTextChars
+        let staged = wasTruncated ? String(trimmed.prefix(Self.maxClipboardTextChars)) : trimmed
+        let existing = state.composerEditor.text
+        let nextText: String
+        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            nextText = staged
+        } else {
+            let sep = existing.hasSuffix("\n") ? "\n" : "\n\n"
+            nextText = existing + sep + staged
+        }
+        state.composerEditor.setText(nextText, selectEnd: true, recordUndo: true)
+        state.ambientPointerHovering = true
+        state.syncAmbientPillSpring()
+        state.composerStatusNote = wasTruncated
+            ? "Clipboard staged (truncated to 8,000 chars)"
+            : "Clipboard text staged"
+        state.composerStatusExpiry = state.elapsedTime + 2.8
+        setFocus(.composer)
+        state.markDirty()
+        return true
+    }
+
+    // MARK: - SwiftPM Mac App Read-Only Target Discovery (Never Auto-Builds or Auto-Runs)
+
+    public func refreshMacAppExecutableTargets() {
+        let cwd = state.activeSessionCwd ?? state.activeSession?.cwd ?? ""
+        let targets = SwiftPMExecutableScanner.scanExecutableTargets(in: cwd)
+        state.swiftpmExecutableTargets = targets
+        if let cur = state.selectedMacAppTargetId,
+           !targets.contains(where: { $0.id == cur }) {
+            state.selectedMacAppTargetId = targets.first?.id
+        } else if state.selectedMacAppTargetId == nil {
+            state.selectedMacAppTargetId = targets.first?.id
+        }
     }
 }

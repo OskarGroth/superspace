@@ -58,11 +58,11 @@ public enum SwiftUIPreviewSlotView {
         let visibleRectPt = CGRect(x: CGFloat(sx), y: CGFloat(sy), width: CGFloat(sw), height: CGFloat(sh))
         let slotClip = SIMD4<Float>(sx * scale, sy * scale, sw * scale, sh * scale)
 
-        func appendHit(_ rect: CGRect, action: HitAction, bounds: CGRect = visibleRectPt) {
+        func appendHit(_ rect: CGRect, action: HitAction, bounds: CGRect = visibleRectPt, accessibilityLabel: String? = nil) {
             guard interactive, alpha > 0.45 else { return }
             let clipped = rect.intersection(bounds).intersection(visibleRectPt)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: accessibilityLabel))
         }
 
         let padX: Float = 16
@@ -83,10 +83,10 @@ public enum SwiftUIPreviewSlotView {
 
         // MARK: - Top Whisper Control Strip
         var lx = sx + padX
-        let compactTabs = sw < 380
+        let compactTabs = sw < 430
         let modes: [(SwiftUIPreviewMode, String)] = compactTabs
-            ? [(.artifact, "UI"), (.projectPreview, "#Prev"), (.simulator, "Sim")]
-            : [(.artifact, "Artifact"), (.projectPreview, "#Previews"), (.simulator, "Simulator")]
+            ? [(.artifact, "UI"), (.projectPreview, "#Prev"), (.simulator, "Sim"), (.macApp, "Mac")]
+            : [(.artifact, "Artifact"), (.projectPreview, "#Previews"), (.simulator, "Simulator"), (.macApp, "Mac App")]
         for (mode, label) in modes {
             let isSel = (state.swiftuiPreviewMode == mode)
             let tw = Float(atlas.measureWidth(text: label, role: .medium, sizePt: 11.5))
@@ -116,7 +116,7 @@ public enum SwiftUIPreviewSlotView {
 
         // Right-side contextual pills (laid out right-to-left)
         var rx = sx + sw - padX
-        func drawRightPill(_ label: String, primary: Bool = false, active: Bool = false, action: HitAction) {
+        func drawRightPill(_ label: String, primary: Bool = false, active: Bool = false, action: HitAction, accessibilityLabel: String? = nil) {
             let role: FontRole = primary ? .semibold : .medium
             let fontSize: CGFloat = primary ? 11.5 : 11.0
             let tw = Float(atlas.measureWidth(text: label, role: role, sizePt: fontSize))
@@ -127,7 +127,7 @@ public enum SwiftUIPreviewSlotView {
             guard px >= lx + 8 else { return }
             if primary {
                 let r = UIPrimitives.drawPrimaryButton(ctx: ctx, label: label, x: px, y: py, w: pw, h: ph, enabled: true, clipPx: slotClip)
-                appendHit(r, action: action)
+                appendHit(r, action: action, accessibilityLabel: accessibilityLabel)
             } else {
                 ctx.addSolidRect(
                     x: px, y: py, w: pw, h: ph,
@@ -144,7 +144,7 @@ public enum SwiftUIPreviewSlotView {
                     opacity: alpha * 0.92,
                     clipPx: slotClip
                 )
-                appendHit(CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pw), height: CGFloat(ph)), action: action)
+                appendHit(CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pw), height: CGFloat(ph)), action: action, accessibilityLabel: accessibilityLabel)
             }
             rx = px - 6
         }
@@ -170,6 +170,12 @@ public enum SwiftUIPreviewSlotView {
                     : .swiftuiApproveAndRun(artifactId: art.id, revision: art.revision, contentDigest: digest)
                 drawRightPill(runLabel, primary: !isApproved || !hasLiveTex, action: runAction)
                 drawRightPill(state.swiftuiShowSource ? "Preview" : "Code", active: state.swiftuiShowSource, action: .swiftuiToggleShowSource)
+                if isApproved && !state.swiftuiShowSource && phase == .running && hasLiveTex {
+                    drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap SwiftUI preview to chat")
+                    let isOverridden = state.swiftuiAppearanceOverride != .match
+                    let appLabel = isOverridden ? state.swiftuiAppearanceOverride.label : (state.lightModeTarget ? "Light" : "Dark")
+                    drawRightPill(appLabel, active: isOverridden, action: .swiftuiCycleAppearanceOverride, accessibilityLabel: "Preview appearance: \(state.swiftuiAppearanceOverride.label)")
+                }
                 if let undo = state.undoableArtifactEdit, undo.artifactId == art.id {
                     drawRightPill("Undo", active: false, action: .undoArtifactRevision(artifactId: undo.artifactId, targetRevision: undo.previousRevision, expectedRevision: undo.currentRevision))
                 }
@@ -181,18 +187,36 @@ public enum SwiftUIPreviewSlotView {
                 if let expKey = expectedKey {
                     drawRightPill(phase == .compiling ? "Building…" : "Rebuild", active: false, action: .swiftuiRetryBuild(runKey: expKey))
                 }
+                if phase == .running && hasLiveTex {
+                    drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap SwiftUI preview to chat")
+                    let isOverridden = state.swiftuiAppearanceOverride != .match
+                    let appLabel = isOverridden ? state.swiftuiAppearanceOverride.label : (state.lightModeTarget ? "Light" : "Dark")
+                    drawRightPill(appLabel, active: isOverridden, action: .swiftuiCycleAppearanceOverride, accessibilityLabel: "Preview appearance: \(state.swiftuiAppearanceOverride.label)")
+                }
             } else {
                 drawRightPill("Scan", active: false, action: .swiftuiRefreshProjectPreviews)
             }
         case .simulator:
             if let simId = state.selectedSimulatorUDID, !simId.isEmpty {
                 drawRightPill("Devices", active: false, action: .swiftuiClearSelectedSimulator)
-                if hasLiveTex && provider?.isSimulatorStreaming == true {
-                    drawRightPill("Attach PNG", active: false, action: .swiftuiCaptureSimulatorScreenshot(simId))
-                    drawRightPill("Home", active: false, action: .swiftuiSimulatorButton("home"))
-                }
             } else {
                 drawRightPill("Refresh", active: false, action: .swiftuiRefreshSimulators)
+            }
+        case .macApp:
+            if let target = state.selectedMacAppTarget {
+                if state.macAppBuildPhase == .running || state.macAppBuildPhase == .compiling {
+                    drawRightPill("Stop", active: false, action: .stopMacApp)
+                    if state.macAppBuildPhase == .running {
+                        drawRightPill("Rebuild", active: false, action: .buildAndRunMacApp(packageDir: target.packageDir, targetName: target.name))
+                    }
+                    if state.macAppBuildPhase == .running && hasLiveTex {
+                        drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap Mac App preview to chat")
+                    }
+                } else {
+                    drawRightPill("Scan", active: false, action: .swiftuiRefreshMacAppTargets)
+                }
+            } else {
+                drawRightPill("Scan", active: false, action: .swiftuiRefreshMacAppTargets)
             }
         }
 
@@ -385,21 +409,48 @@ public enum SwiftUIPreviewSlotView {
 
         case .simulator:
             if let simId = state.selectedSimulatorUDID, !simId.isEmpty {
+                let toolbarH = renderSimulatorToolbar(
+                    ctx: ctx,
+                    state: state,
+                    simId: simId,
+                    bodyRect: bodyRectPt,
+                    clip: bodyClip,
+                    alpha: alpha,
+                    appendHit: appendBodyHit
+                )
+                let simBodyTop = bodyTop + toolbarH + 6
+                let simBodyH = max(48, bodyH - toolbarH - 6)
+                let simBodyRect = CGRect(
+                    x: CGFloat(bodyX),
+                    y: CGFloat(simBodyTop),
+                    width: CGFloat(bodyW),
+                    height: CGFloat(simBodyH)
+                )
+                let simBodyClip = SIMD4<Float>(bodyX * scale, simBodyTop * scale, bodyW * scale, simBodyH * scale)
+                let appendSimBodyHit: (CGRect, HitAction) -> Void = { rect, action in
+                    appendHit(rect, action: action, bounds: simBodyRect)
+                }
+
                 if providerMatchesRun && provider?.isSimulatorStreaming == true && hasLiveTex, let expKey = expectedKey {
                     let statusH: Float = 22
-                    let vpRect = CGRect(x: CGFloat(bodyX), y: CGFloat(bodyTop + 4), width: CGFloat(bodyW), height: CGFloat(max(48, bodyH - statusH - 6)))
+                    let vpRect = CGRect(
+                        x: CGFloat(bodyX),
+                        y: CGFloat(simBodyTop + 4),
+                        width: CGFloat(bodyW),
+                        height: CGFloat(max(48, simBodyH - statusH - 6))
+                    )
                     let fittedVp = fitTextureViewport(vpRect, texture: provider?.latestTexture, preserveAspect: true)
                     ctx.addSolidRect(
                         x: Float(fittedVp.minX) - 1, y: Float(fittedVp.minY) - 1,
                         w: Float(fittedVp.width) + 2, h: Float(fittedVp.height) + 2,
                         radius: 22, fill: .zero, border: pal.hairlineColor, borderWidth: 1.0,
-                        opacity: alpha * 0.9, clipPx: bodyClip
+                        opacity: alpha * 0.9, clipPx: simBodyClip
                     )
                     ctx.drawLine(
                         atlas.truncateSingleLine(text: provider?.statusNote ?? "Live Simulator", role: .regular, sizePt: 11.0, maxWidthPt: CGFloat(bodyW)),
                         x: bodyX + 2, y: Float(vpRect.maxY) + 6,
                         role: .regular, sizePt: 11.0,
-                        color: pal.textMuted, opacity: alpha * 0.85, clipPx: bodyClip
+                        color: pal.textMuted, opacity: alpha * 0.85, clipPx: simBodyClip
                     )
                     return SwiftUIPreviewSlotRenderResult(maxScrollY: 0, textureViewportRectPt: fittedVp, expectedRunKey: expKey)
                 }
@@ -412,7 +463,7 @@ public enum SwiftUIPreviewSlotView {
                         primaryAction: .swiftuiSelectSimulator(simId),
                         secondaryLabel: "Choose Device",
                         secondaryAction: .swiftuiClearSelectedSimulator,
-                        bodyRect: bodyRectPt, clip: bodyClip, alpha: alpha, appendHit: appendBodyHit
+                        bodyRect: simBodyRect, clip: simBodyClip, alpha: alpha, appendHit: appendSimBodyHit
                     )
                 }
                 if providerMatchesRun && phase == .compiling {
@@ -421,7 +472,7 @@ public enum SwiftUIPreviewSlotView {
                         title: "Connecting iOS Simulator…",
                         detail: provider?.statusNote ?? "Booting device and attaching live GPU capture",
                         elapsedTime: state.elapsedTime,
-                        bodyRect: bodyRectPt, clip: bodyClip, alpha: alpha
+                        bodyRect: simBodyRect, clip: simBodyClip, alpha: alpha
                     )
                 }
                 // Stopped/reopened Simulator selection: show explicit Reconnect / Choose Device instead of spinning forever
@@ -434,7 +485,7 @@ public enum SwiftUIPreviewSlotView {
                     primaryAction: .swiftuiSelectSimulator(simId),
                     secondaryLabel: "Choose Device",
                     secondaryAction: .swiftuiClearSelectedSimulator,
-                    bodyRect: bodyRectPt, clip: bodyClip, alpha: alpha, appendHit: appendBodyHit
+                    bodyRect: simBodyRect, clip: simBodyClip, alpha: alpha, appendHit: appendSimBodyHit
                 )
             }
 
@@ -443,6 +494,20 @@ public enum SwiftUIPreviewSlotView {
                 simulators: state.swiftuiSimulators,
                 bodyRect: bodyRectPt, clip: bodyClip, scrollY: Float(state.swiftuiScrollY),
                 alpha: alpha, appendHit: appendBodyHit
+            )
+
+        case .macApp:
+            return renderMacAppMode(
+                ctx: ctx,
+                state: state,
+                provider: provider,
+                expectedKey: expectedKey,
+                hasLiveTex: hasLiveTex,
+                bodyRect: bodyRectPt,
+                clip: bodyClip,
+                scrollY: Float(state.swiftuiScrollY),
+                alpha: alpha,
+                appendHit: appendBodyHit
             )
         }
     }
@@ -821,6 +886,398 @@ public enum SwiftUIPreviewSlotView {
             }
             y += rowH + gap
         }
+        return SwiftUIPreviewSlotRenderResult(maxScrollY: maxScroll, textureViewportRectPt: nil)
+    }
+
+    // MARK: - Simulator Toolbar (Appearance, Home, Lock, Attach PNG, & Human Grant Toggle)
+
+    private static func renderSimulatorToolbar(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        simId: String,
+        bodyRect: CGRect,
+        clip: SIMD4<Float>,
+        alpha: Float,
+        appendHit: (CGRect, HitAction) -> Void
+    ) -> Float {
+        let atlas = ctx.atlas
+        let bx = Float(bodyRect.minX)
+        let by = Float(bodyRect.minY) + 4
+        let bw = Float(bodyRect.width)
+
+        let simLight = state.simulatorAppearanceLight ?? state.lightModeTarget
+        let appearanceLabel = simLight ? "Light" : "Dark"
+
+        struct ToolbarItem {
+            let label: String
+            let tone: ButtonTone
+            let action: HitAction
+        }
+
+        var items: [ToolbarItem] = [
+            ToolbarItem(label: appearanceLabel, tone: .neutral, action: .swiftuiSimulatorToggleAppearance),
+            ToolbarItem(label: "Home", tone: .neutral, action: .swiftuiSimulatorButton("home")),
+            ToolbarItem(label: "Lock", tone: .neutral, action: .swiftuiSimulatorButton("lock")),
+            ToolbarItem(label: "Attach PNG", tone: .neutral, action: .swiftuiCaptureSimulatorScreenshot(simId))
+        ]
+
+        if let sid = state.activeSessionId, !sid.isEmpty {
+            if let grant = state.activeSimGrant(for: simId, sessionId: sid) {
+                let mins = grant.remainingMinutes()
+                let grantLabel = bw >= 340
+                    ? "Agent granted · \(mins)m · Revoke"
+                    : "Agent granted · Revoke"
+                items.append(ToolbarItem(
+                    label: grantLabel,
+                    tone: .neutral,
+                    action: .swiftuiRevokeSimGrant(grantId: grant.id)
+                ))
+            } else {
+                items.append(ToolbarItem(
+                    label: "Allow agent · 15m",
+                    tone: .neutral,
+                    action: .swiftuiGrantSimAccess(sessionId: sid, udid: simId)
+                ))
+            }
+        }
+
+        let btnH: Float = 26
+        let gapX: Float = 6
+        let gapY: Float = 6
+        var cx = bx
+        var cy = by
+        let maxX = bx + bw
+
+        for item in items {
+            let tw = Float(atlas.measureWidth(text: item.label, role: .medium, sizePt: 11.5))
+            let btnW = min(bw, max(44, tw + 20))
+            if cx > bx && cx + btnW > maxX + 0.5 {
+                cx = bx
+                cy += btnH + gapY
+            }
+            let rect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: item.label,
+                x: cx,
+                y: cy,
+                w: btnW,
+                h: btnH,
+                tone: item.tone,
+                clipPx: clip
+            )
+            appendHit(rect, item.action)
+            cx += btnW + gapX
+        }
+
+        let totalH = (cy + btnH) - Float(bodyRect.minY) + 4
+        ctx.addSolidRect(
+            x: bx, y: Float(bodyRect.minY) + totalH, w: bw, h: 0.75,
+            radius: 0, fill: ctx.pal.hairlineColor, opacity: alpha * 0.45, clipPx: clip
+        )
+        return totalH + 2
+    }
+
+    // MARK: - Live Mac App Mode (Explicit Human-Authorized PID-Exact Capture)
+
+    private static func renderMacAppMode(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        provider: SwiftUIPreviewTextureProvider?,
+        expectedKey: String?,
+        hasLiveTex: Bool,
+        bodyRect: CGRect,
+        clip: SIMD4<Float>,
+        scrollY: Float,
+        alpha: Float,
+        appendHit: (CGRect, HitAction) -> Void
+    ) -> SwiftUIPreviewSlotRenderResult {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let light = ctx.light
+        let bx = Float(bodyRect.minX)
+        let by = Float(bodyRect.minY)
+        let bw = Float(bodyRect.width)
+        let bh = Float(bodyRect.height)
+
+        let targets = state.swiftpmExecutableTargets
+        guard let selectedTarget = state.selectedMacAppTarget else {
+            return renderEmptyState(
+                ctx: ctx, pal: pal, atlas: atlas,
+                title: "No SwiftPM Mac Apps Found",
+                body: "No executable targets were detected in Package.swift for this session's folder. Scan again after adding an .executableTarget.",
+                primaryLabel: "Scan Workspace",
+                primaryAction: .swiftuiRefreshMacAppTargets,
+                secondaryLabel: nil,
+                secondaryAction: nil,
+                bodyRect: bodyRect, clip: clip, alpha: alpha, appendHit: appendHit
+            )
+        }
+
+        // 1. Build failure -> diagnostics panel with "Send Error to Agent" + "Rebuild"
+        if state.macAppBuildPhase == .error {
+            let statusNote = state.macAppStatusNote.isEmpty ? "SwiftPM build failed" : state.macAppStatusNote
+            let diags = state.macAppBuildDiagnostics.isEmpty && !state.macAppRawErrorOutput.isEmpty
+                ? [SwiftUICompileDiagnostic(line: 1, column: 1, severity: "error", message: state.macAppRawErrorOutput)]
+                : state.macAppBuildDiagnostics
+            return renderDiagnosticsView(
+                ctx: ctx, pal: pal, atlas: atlas, light: light,
+                title: selectedTarget.name,
+                statusNote: statusNote,
+                diagnostics: diags,
+                retryAction: .buildAndRunMacApp(packageDir: selectedTarget.packageDir, targetName: selectedTarget.name),
+                bodyRect: bodyRect, clip: clip, scrollY: scrollY,
+                alpha: alpha, appendHit: appendHit
+            )
+        }
+
+        // 2. Compiling state -> calm progress + Cancel button
+        if state.macAppBuildPhase == .compiling {
+            let result = renderCompilingState(
+                ctx: ctx, pal: pal, atlas: atlas,
+                title: "Building \(selectedTarget.name)…",
+                detail: state.macAppStatusNote.isEmpty
+                    ? "Running swift build for \(selectedTarget.name)"
+                    : state.macAppStatusNote,
+                elapsedTime: state.elapsedTime,
+                bodyRect: bodyRect, clip: clip, alpha: alpha
+            )
+            let cancelW: Float = 84
+            let cancelY = by + bh * 0.44 + 54
+            let cancelRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: "Stop",
+                x: bx + (bw - cancelW) * 0.5,
+                y: cancelY,
+                w: cancelW,
+                h: 28,
+                tone: .neutral,
+                clipPx: clip
+            )
+            appendHit(cancelRect, .stopMacApp)
+            return result
+        }
+
+        // 3. Running state -> bounded 120Hz live Mac app viewport (or waiting-for-window state)
+        if state.macAppBuildPhase == .running {
+            if hasLiveTex, let expKey = expectedKey {
+                let statusH: Float = 22
+                let vpRect = CGRect(
+                    x: CGFloat(bx),
+                    y: CGFloat(by + 4),
+                    width: CGFloat(bw),
+                    height: CGFloat(max(48, bh - statusH - 6))
+                )
+                let fittedVp = fitTextureViewport(vpRect, texture: provider?.latestTexture, preserveAspect: true)
+                ctx.addSolidRect(
+                    x: Float(fittedVp.minX) - 1, y: Float(fittedVp.minY) - 1,
+                    w: Float(fittedVp.width) + 2, h: Float(fittedVp.height) + 2,
+                    radius: 13, fill: .zero, border: pal.hairlineColor, borderWidth: 1.0,
+                    opacity: alpha * 0.9, clipPx: clip
+                )
+                let pidTag = state.macAppRunningPID.map { "PID \($0)" } ?? "Live"
+                let statusText = state.macAppStatusNote.isEmpty
+                    ? "\(selectedTarget.name) · \(pidTag) · 120Hz"
+                    : "\(selectedTarget.name) · \(pidTag) · \(state.macAppStatusNote)"
+                ctx.drawLine(
+                    atlas.truncateSingleLine(text: statusText, role: .regular, sizePt: 11.0, maxWidthPt: CGFloat(bw)),
+                    x: bx + 2, y: Float(vpRect.maxY) + 6,
+                    role: .regular, sizePt: 11.0,
+                    color: pal.textMuted, opacity: alpha * 0.85, clipPx: clip
+                )
+                return SwiftUIPreviewSlotRenderResult(maxScrollY: 0, textureViewportRectPt: fittedVp, expectedRunKey: expKey)
+            }
+
+            let pidNote = state.macAppRunningPID.map { "PID \($0)" } ?? "starting"
+            let detail = state.macAppStatusNote.isEmpty
+                ? "Launched \(selectedTarget.name) (\(pidNote)) — attaching exact process window…"
+                : state.macAppStatusNote
+            return renderEmptyState(
+                ctx: ctx, pal: pal, atlas: atlas,
+                title: "\(selectedTarget.name) running",
+                body: detail,
+                primaryLabel: "Rebuild",
+                primaryAction: .buildAndRunMacApp(packageDir: selectedTarget.packageDir, targetName: selectedTarget.name),
+                secondaryLabel: "Stop",
+                secondaryAction: .stopMacApp,
+                bodyRect: bodyRect, clip: clip, alpha: alpha, appendHit: appendHit
+            )
+        }
+
+        // 4. Default Idle / Explicit Human Authorization Gate (NEVER auto-runs!)
+        let contentW = min(bw, 520)
+        let leftX = bx + (bw - contentW) * 0.5
+        let clampedScroll = max(0, scrollY)
+        var cursorY: Float = by + 10 - clampedScroll
+
+        // Optional selectable target list when multiple SwiftPM executable targets exist
+        if targets.count > 1 {
+            UIPrimitives.drawFieldLabel(
+                ctx: ctx,
+                text: "Executable targets",
+                x: leftX + 2,
+                y: cursorY,
+                opacity: alpha,
+                clipPx: clip
+            )
+            cursorY += 20
+
+            let rowH: Float = 44
+            let groupH = Float(targets.count) * rowH
+            UIPrimitives.drawSettingsGroup(
+                ctx: ctx,
+                x: leftX, y: cursorY, w: contentW, h: groupH,
+                radius: 12, opacity: alpha, clipPx: clip
+            )
+
+            let activeRowFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.085),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.075),
+                light
+            )
+
+            for (idx, target) in targets.enumerated() {
+                let rowY = cursorY + Float(idx) * rowH
+                let isSelected = (target.id == selectedTarget.id)
+                if rowY + rowH >= by && rowY <= by + bh {
+                    if isSelected {
+                        ctx.addSolidRect(
+                            x: leftX + 4, y: rowY + 3, w: contentW - 8, h: rowH - 6,
+                            radius: 9, fill: activeRowFill, border: .zero, borderWidth: 0,
+                            opacity: alpha, clipPx: clip
+                        )
+                    }
+                    let pkgRel = target.displayPackageFolder(relativeTo: state.activeSessionCwd)
+                    let nameFit = atlas.truncateSingleLine(
+                        text: target.name,
+                        role: isSelected ? .semibold : .medium,
+                        sizePt: 12.8,
+                        maxWidthPt: CGFloat(max(60, contentW - 92))
+                    )
+                    ctx.drawLine(
+                        nameFit,
+                        x: leftX + 14, y: rowY + 7,
+                        role: isSelected ? .semibold : .medium,
+                        sizePt: 12.8,
+                        color: pal.textPrimary,
+                        opacity: alpha * (isSelected ? 0.98 : 0.88),
+                        clipPx: clip
+                    )
+                    let folderFit = atlas.truncateSingleLine(
+                        text: pkgRel,
+                        role: .mono,
+                        sizePt: 10.5,
+                        maxWidthPt: CGFloat(max(60, contentW - 92))
+                    )
+                    ctx.drawLine(
+                        folderFit,
+                        x: leftX + 14, y: rowY + 25,
+                        role: .mono,
+                        sizePt: 10.5,
+                        color: pal.textMuted,
+                        opacity: alpha * 0.82,
+                        clipPx: clip
+                    )
+                    if isSelected {
+                        let checkStr = "Selected"
+                        let cw = Float(atlas.measureWidth(text: checkStr, role: .medium, sizePt: 10.8))
+                        ctx.drawLine(
+                            checkStr,
+                            x: leftX + contentW - 14 - cw, y: rowY + 15,
+                            role: .medium, sizePt: 10.8,
+                            color: pal.textSecondary, opacity: alpha * 0.88, clipPx: clip
+                        )
+                    }
+                    appendHit(
+                        CGRect(x: CGFloat(leftX), y: CGFloat(rowY), width: CGFloat(contentW), height: CGFloat(rowH)),
+                        .swiftuiSelectMacAppTarget(target.id)
+                    )
+                }
+                if idx + 1 < targets.count {
+                    UIPrimitives.drawSettingsRowDivider(
+                        ctx: ctx,
+                        x: leftX, y: rowY + rowH - 0.5, w: contentW,
+                        insetX: 14, opacity: alpha, clipPx: clip
+                    )
+                }
+            }
+            cursorY += groupH + 14
+        }
+
+        // Explicit Human Authorization Card
+        let pkgFolder = selectedTarget.displayPackageFolder(relativeTo: state.activeSessionCwd)
+        let noteText = "Builds and runs this local Swift package on your Mac. Review code before running."
+        let cardInnerW = max(120, contentW - 32)
+        let noteLines = atlas.wrapLines(
+            text: noteText,
+            role: .regular,
+            sizePt: 12.2,
+            maxWidthPt: CGFloat(cardInnerW),
+            maxLines: 4
+        )
+        let cardH: Float = 18 + 20 + 18 + 10 + Float(max(1, noteLines.count)) * 17.5 + 18 + 32 + 18
+
+        UIPrimitives.drawSettingsGroup(
+            ctx: ctx,
+            x: leftX, y: cursorY, w: contentW, h: cardH,
+            radius: 12, opacity: alpha, clipPx: clip
+        )
+
+        var y = cursorY + 16
+        let titleFit = atlas.truncateSingleLine(
+            text: selectedTarget.name,
+            role: .semibold,
+            sizePt: 15.0,
+            maxWidthPt: CGFloat(cardInnerW)
+        )
+        ctx.drawLine(
+            titleFit,
+            x: leftX + 16, y: y,
+            role: .semibold, sizePt: 15.0,
+            color: pal.textPrimary, opacity: alpha, clipPx: clip
+        )
+        y += 22
+
+        let folderFit = atlas.truncateSingleLine(
+            text: pkgFolder,
+            role: .mono,
+            sizePt: 11.0,
+            maxWidthPt: CGFloat(cardInnerW)
+        )
+        ctx.drawLine(
+            folderFit,
+            x: leftX + 16, y: y,
+            role: .mono, sizePt: 11.0,
+            color: pal.textMuted, opacity: alpha * 0.86, clipPx: clip
+        )
+        y += 22
+
+        for line in noteLines {
+            ctx.drawLine(
+                line,
+                x: leftX + 16, y: y,
+                role: .regular, sizePt: 12.2,
+                color: pal.textSecondary, opacity: alpha * 0.90, clipPx: clip
+            )
+            y += 17.5
+        }
+        y += 16
+
+        let runLabel = "Build & Run"
+        let runW = min(cardInnerW, max(126, Float(atlas.measureWidth(text: runLabel, role: .semibold, sizePt: 12.0)) + 32))
+        let runRect = UIPrimitives.drawPrimaryButton(
+            ctx: ctx,
+            label: runLabel,
+            x: leftX + 16,
+            y: y,
+            w: runW,
+            h: 32,
+            enabled: true,
+            clipPx: clip
+        )
+        appendHit(runRect, .buildAndRunMacApp(packageDir: selectedTarget.packageDir, targetName: selectedTarget.name))
+
+        let totalContentH = (cursorY + cardH + 16) - (by - clampedScroll)
+        let maxScroll = max(0, Double(totalContentH - bh))
         return SwiftUIPreviewSlotRenderResult(maxScrollY: maxScroll, textureViewportRectPt: nil)
     }
 }

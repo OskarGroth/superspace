@@ -14,6 +14,7 @@ import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'so
 import type {
   Artifact,
   ArtifactIntent,
+  FlowProofRef,
   Placement,
   SessionSummary,
   WorkspaceEnvironment,
@@ -50,7 +51,9 @@ import {
   immersiveStore,
   pickImmersibleSlot,
 } from '../state/immersive.ts';
-import { closeTriage, openTriage, triageStore } from '../state/triage.ts';
+import { closeFlow, flowStore, openFlow } from '../state/flow.ts';
+import { closeTriage, triageStore } from '../state/triage.ts';
+import { FlowSurface } from './FlowSurface.tsx';
 import { ImmersiveLayer } from './ImmersiveLayer.tsx';
 import { TriageQueue } from './TriageQueue.tsx';
 import {
@@ -80,6 +83,7 @@ import { UserMenu } from './UserMenu.tsx';
 import {
   ColumnsIcon,
   GitDiffIcon,
+  LayersIcon,
   PanelLeftIcon,
   PlusIcon,
   SearchIcon,
@@ -177,8 +181,11 @@ export function OrbitalStage(props: OrbitalStageProps) {
   const expandedState = fromStore(railGroupsStore);
   const focusState = fromStore(stageFocusStore);
   const triageState = fromStore(triageStore);
+  const flowState = fromStore(flowStore);
   const bgStyle = fromStore(backgroundStore);
   const triageOpen = createMemo(() => triageState().open);
+  const flowOpen = createMemo(() => flowState().open);
+  const flowNeedsYouCount = createMemo(() => flowState().snapshot?.needsYouCount ?? 0);
 
   onSettled(() => {
     const onDocKeyDown = (e: KeyboardEvent) => {
@@ -431,6 +438,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
     const slot0 = effectiveSlots()[0];
     if (slot0?.kind === 'thread' && slot0.sessionId) return slot0.sessionId;
     if (slot0?.artifactId) {
+      if (slot0.artifactId.startsWith('thread:')) return slot0.artifactId.slice('thread:'.length);
       const a = props.artifacts.get(slot0.artifactId);
       if (a?.sessionId) return a.sessionId;
     }
@@ -440,9 +448,17 @@ export function OrbitalStage(props: OrbitalStageProps) {
   const activeQuickFile = createMemo<QuickFileState | undefined>(() => {
     const qf = quickFile();
     if (!qf) return undefined;
+    const visibleThreadSessions = new Set<string>();
     const activeSid = primarySessionId();
-    // Scope ephemeral Quick File preview strictly to the session that opened it.
-    if (activeSid && qf.sessionId !== activeSid) return undefined;
+    if (activeSid) visibleThreadSessions.add(activeSid);
+    for (const s of effectiveSlots()) {
+      if (s.kind === 'thread') {
+        if (s.sessionId) visibleThreadSessions.add(s.sessionId);
+        else if (s.artifactId?.startsWith('thread:')) visibleThreadSessions.add(s.artifactId.slice('thread:'.length));
+      }
+    }
+    // Scope ephemeral Quick File preview to any currently displayed thread session.
+    if (visibleThreadSessions.size > 0 && !visibleThreadSessions.has(qf.sessionId)) return undefined;
     return qf;
   });
 
@@ -500,18 +516,21 @@ export function OrbitalStage(props: OrbitalStageProps) {
 
   const activeTransient = createMemo(() => (solved().capacity === 1 ? focusState().transientSlot : undefined));
 
-  // Clear stale transient inspection whenever the stage widens past capacity 1 or Triage opens.
+  // Clear stale transient inspection whenever the stage widens past capacity 1 or Triage/Flow opens.
   createEffect(
-    () => ({ cap: solved().capacity, triage: triageOpen() }),
-    ({ cap, triage }) => {
-      if (cap > 1 || triage) clearTransientSlot();
+    () => ({ cap: solved().capacity, triage: triageOpen(), flow: flowOpen() }),
+    ({ cap, triage, flow }) => {
+      if (cap > 1 || triage || flow) clearTransientSlot();
     },
   );
 
   const diffSessionId = createMemo(() => {
     const slots = effectiveSlots();
     for (const s of slots) {
-      if (s.kind === 'thread' && s.sessionId) return s.sessionId;
+      if (s.kind === 'thread') {
+        if (s.sessionId) return s.sessionId;
+        if (s.artifactId?.startsWith('thread:')) return s.artifactId.slice('thread:'.length);
+      }
     }
     const cur = activeItem()?.artifact;
     if (cur?.sessionId) return cur.sessionId;
@@ -622,6 +641,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
   };
 
   const focusSession = (sessionId: string) => {
+    closeFlow();
     closeTriage();
     clearTransientSlot();
     setQuickFile(undefined);
@@ -640,11 +660,68 @@ export function OrbitalStage(props: OrbitalStageProps) {
     }
   };
 
+  const handleOpenArtifact = (artifactId: string) => {
+    closeFlow();
+    closeTriage();
+    const targetItem = orbitalItems().find((i) => i.artifact.id === artifactId);
+    if (targetItem) {
+      const slot = buildSlotForItem(targetItem);
+      // Peek strictly without mutating durable WorkspaceSpec / Undo history or evicting companions.
+      if (solved().capacity === 1) {
+        setTransientSlot(slot);
+      } else {
+        enterImmersive(slot);
+      }
+      return;
+    }
+    const art = props.artifacts.get(artifactId);
+    if (!art) return;
+    const slot: WorkspaceSlot = {
+      id: sanitizeSlotSlug(art.id),
+      kind: art.kind === 'preview' ? 'preview' : art.kind === 'diff' ? 'changes' : 'artifact',
+      title: art.title,
+      artifactId: art.id,
+      ...(art.sessionId ? { sessionId: art.sessionId } : {}),
+    };
+    if (solved().capacity === 1) {
+      setTransientSlot(slot);
+    } else {
+      enterImmersive(slot);
+    }
+  };
+
+  const handlePeekProof = (proof: FlowProofRef) => {
+    closeFlow();
+    closeTriage();
+    if (proof.kind === 'diffs' && proof.sessionId) {
+      const slot: WorkspaceSlot = {
+        id: 'changes',
+        kind: 'changes',
+        title: proof.label || 'Changes',
+        sessionId: proof.sessionId,
+      };
+      if (solved().capacity === 1) {
+        setTransientSlot(slot);
+      } else {
+        enterImmersive(slot);
+      }
+      return;
+    }
+    if (proof.artifactId) {
+      handleOpenArtifact(proof.artifactId);
+      return;
+    }
+    if (proof.sessionId) {
+      focusSession(proof.sessionId);
+    }
+  };
+
   /**
    * Clicking an item in the left rail swaps ONLY the Primary Focus (slot 0) without
    * disturbing pinned Mission Board, Changes, Terminal, or other stack surfaces!
    */
   const handleSelectPlacement = (placementId: string) => {
+    closeFlow();
     closeTriage();
     clearTransientSlot();
     setQuickFile(undefined);
@@ -1083,18 +1160,19 @@ export function OrbitalStage(props: OrbitalStageProps) {
                   <span class="orbital-rail-label">Needs you</span>
                   <button
                     type="button"
-                    class={['orbital-rail-triage-btn', { 'is-active': triageOpen() }]}
-                    title="Open focused Needs You triage queue"
+                    class={['orbital-rail-triage-btn', { 'is-active': flowOpen() || triageOpen() }]}
+                    title="Open Adaptive Flow"
                     onClick={() => {
-                      if (triageOpen()) {
+                      if (flowOpen() || triageOpen()) {
+                        closeFlow();
                         closeTriage();
                       } else {
-                        openTriage([...props.sessions.values()]);
+                        openFlow('focus');
                         closePhoneRailIfOpen();
                       }
                     }}
                   >
-                    {triageOpen() ? 'Close' : 'Triage'}
+                    {flowOpen() || triageOpen() ? 'Close' : 'Flow'}
                   </button>
                 </div>
                 <For each={railTree().waiting}>{(node) => renderRootNode(node, true)}</For>
@@ -1120,8 +1198,24 @@ export function OrbitalStage(props: OrbitalStageProps) {
         </aside>
       </Show>
 
-      {/* Main Workspace Area (or Transient Triage Queue) */}
+      {/* Main Workspace Area (or Transient Adaptive Flow / Triage Queue) */}
       <div class="orbital-workspace">
+        <Show
+          when={!flowOpen()}
+          fallback={
+            <FlowSurface
+              sessions={props.sessions}
+              artifacts={props.artifacts}
+              now={props.now}
+              connected={props.connected}
+              snapshotSeq={props.snapshotSeq ?? 0}
+              onOpenThread={(sessionId) => focusSession(sessionId)}
+              onPeekProof={handlePeekProof}
+              onOpenArtifact={handleOpenArtifact}
+              onClose={() => closeFlow()}
+            />
+          }
+        >
         <Show
           when={!triageOpen()}
           fallback={
@@ -1157,9 +1251,9 @@ export function OrbitalStage(props: OrbitalStageProps) {
                 <button
                   type="button"
                   class="orbital-triage-pill"
-                  title={`Open Needs You triage (${railTree().waiting.length} waiting)`}
+                  title={`Open Adaptive Flow (${railTree().waiting.length} waiting)`}
                   aria-label={`Needs you, ${railTree().waiting.length} ${railTree().waiting.length === 1 ? 'session' : 'sessions'} waiting`}
-                  onClick={() => openTriage([...props.sessions.values()])}
+                  onClick={() => openFlow('focus')}
                 >
                   <span class="orbital-triage-dot" aria-hidden="true" />
                   <span class="orbital-triage-label">Needs you</span>
@@ -1188,6 +1282,24 @@ export function OrbitalStage(props: OrbitalStageProps) {
             />
           </div>
           <div class="orbital-topbar-right">
+            <button
+              type="button"
+              class={['orbital-tool-btn', { 'is-active': flowOpen() }]}
+              title="Open Adaptive Flow"
+              aria-label="Open Adaptive Flow"
+              onClick={() => {
+                if (flowOpen()) closeFlow();
+                else openFlow('focus');
+              }}
+            >
+              <Show
+                when={flowNeedsYouCount() > 0}
+                fallback={<LayersIcon size={13} />}
+              >
+                <span class="orbital-triage-dot" aria-hidden="true" />
+              </Show>
+              <span class="orbital-tool-label">Flow</span>
+            </button>
             <Show when={Boolean(diffSessionId())}>
               <button
                 type="button"
@@ -1262,6 +1374,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
               fallbackSessionId={diffSessionId()}
               onSelectSession={focusSession}
               onOpenCompanionSession={handleOpenCompanionSession}
+              onPeekArtifact={handleOpenArtifact}
               onReturnToThread={activeTransient() ? () => clearTransientSlot() : undefined}
               onUpdateContent={(artId, content) => props.onUpdateContent(artId, content)}
               onTogglePin={handleTogglePin}
@@ -1275,6 +1388,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
             />
           </Show>
         </div>
+        </Show>
         </Show>
       </div>
 

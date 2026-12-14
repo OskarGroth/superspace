@@ -6,6 +6,20 @@ import simd
 /// Rendered inside the `.appWindow` companion slot ONLY when `appWindowProvider?.latestTexture == nil`
 /// (permission prompt, connecting status, or window picker list). Strictly AppKit-free.
 public enum AppWindowSlotView {
+    /// Filters open macOS windows case-insensitively across app name, window title, and bundle ID.
+    public static func filteredWindows(
+        from windows: [CapturedAppWindowInfo],
+        query: String
+    ) -> [CapturedAppWindowInfo] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return windows }
+        return windows.filter { win in
+            win.appName.localizedCaseInsensitiveContains(trimmed)
+                || win.windowTitle.localizedCaseInsensitiveContains(trimmed)
+                || win.bundleID.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
     @discardableResult
     public static func render(
         ctx: RenderContext,
@@ -208,113 +222,251 @@ public enum AppWindowSlotView {
             y += 18
             let switchLabel = "Switch App"
             let switchW = max(96, Float(atlas.measureWidth(text: switchLabel, role: .medium, sizePt: 12)) + 26)
-            let switchRect = UIPrimitives.drawQuietButton(
-                ctx: ctx,
-                label: switchLabel,
-                x: centerX - switchW * 0.5,
-                y: y,
-                w: switchW,
-                h: btnH,
-                tone: .neutral,
-                clipPx: slotClip
-            )
-            appendHit(switchRect, action: .clearSelectedAppWindow)
+            if state.capturedAppWindow != nil {
+                let snapLabel = "Snap to Chat"
+                let snapW = max(108, Float(atlas.measureWidth(text: snapLabel, role: .medium, sizePt: 12)) + 26)
+                let totalBtnsW = switchW + 8 + snapW
+                if totalBtnsW <= blockW {
+                    let bxStart = centerX - totalBtnsW * 0.5
+                    let switchRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx,
+                        label: switchLabel,
+                        x: bxStart,
+                        y: y,
+                        w: switchW,
+                        h: btnH,
+                        tone: .neutral,
+                        clipPx: slotClip
+                    )
+                    appendHit(switchRect, action: .clearSelectedAppWindow)
+                    let snapRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx,
+                        label: snapLabel,
+                        x: bxStart + switchW + 8,
+                        y: y,
+                        w: snapW,
+                        h: btnH,
+                        tone: .neutral,
+                        clipPx: slotClip
+                    )
+                    appendHit(snapRect, action: .snapCapturedAppWindowToChat)
+                } else {
+                    let switchRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx,
+                        label: switchLabel,
+                        x: centerX - switchW * 0.5,
+                        y: y,
+                        w: switchW,
+                        h: btnH,
+                        tone: .neutral,
+                        clipPx: slotClip
+                    )
+                    appendHit(switchRect, action: .clearSelectedAppWindow)
+                    let snapRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx,
+                        label: snapLabel,
+                        x: centerX - snapW * 0.5,
+                        y: y + btnH + 8,
+                        w: snapW,
+                        h: btnH,
+                        tone: .neutral,
+                        clipPx: slotClip
+                    )
+                    appendHit(snapRect, action: .snapCapturedAppWindowToChat)
+                }
+            } else {
+                let switchRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: switchLabel,
+                    x: centerX - switchW * 0.5,
+                    y: y,
+                    w: switchW,
+                    h: btnH,
+                    tone: .neutral,
+                    clipPx: slotClip
+                )
+                appendHit(switchRect, action: .clearSelectedAppWindow)
+            }
             return 0
         }
 
-        // MARK: State 3 — Live macOS App Picker List (Open-Canvas Gestalt List)
+        // MARK: State 3 — Searchable Grouped Live macOS App Picker (Open-Canvas Gestalt List)
         let contentW = min(max(200, aw - 44), 560)
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = 16
 
-        var scrollVP = FlexLayout.ScrollViewport(
-            contentHeight: 0,
-            viewportHeight: ah,
-            scrollOffset: max(0, state.appWindowScrollY)
+        // Pinned header + recessed search filter well so scrolling rows NEVER bleed over search controls
+        let headerY = ay + topOffset
+        let refreshLabel = "Refresh"
+        let refreshW = max(68, Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 12)) + 22)
+        let refreshH: Float = 28
+        let refreshX = leftX + contentW - refreshW
+        let refreshY = headerY + 2
+        let titleMaxW = CGFloat(max(60, refreshX - leftX - 12))
+
+        ctx.addContentBlur(
+            x: leftX - 8,
+            y: headerY - 4,
+            w: contentW + 16,
+            h: 82,
+            radius: 14,
+            falloff: 24,
+            opacity: alpha
         )
 
-        func drawY(_ cy: Float) -> Float {
-            ay + cy - scrollVP.scrollOffset
-        }
+        ctx.drawLine(
+            atlas.truncateSingleLine(text: "Live macOS Apps", role: .semibold, sizePt: 17, maxWidthPt: titleMaxW),
+            x: leftX,
+            y: headerY + 4,
+            role: .semibold,
+            sizePt: 17,
+            color: pal.textPrimary,
+            opacity: alpha,
+            clipPx: slotClip
+        )
 
-        var blurInstanceIndex: Int? = nil
-        if alpha > 0.01 && (contentW + 16) > 4 {
-            let initialBlurH = max(80, ah - topOffset - 12)
-            if initialBlurH > 4 {
-                blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
-                ctx.addContentBlur(
-                    x: leftX - 8,
-                    y: ay + topOffset - 4,
-                    w: contentW + 16,
-                    h: initialBlurH,
-                    radius: 16,
-                    falloff: 28,
-                    opacity: alpha
-                )
-            }
-        }
+        let refreshRect = UIPrimitives.drawQuietButton(
+            ctx: ctx,
+            label: refreshLabel,
+            x: refreshX,
+            y: refreshY,
+            w: refreshW,
+            h: refreshH,
+            tone: .neutral,
+            clipPx: slotClip
+        )
+        appendHit(refreshRect, action: .refreshAppWindows)
 
-        var cursorY: Float = topOffset
+        // Quiet recessed search filter well (`Filter windows…`)
+        let searchY = headerY + 40
+        let searchH: Float = 32
+        let searchRect = CGRect(x: CGFloat(leftX), y: CGFloat(searchY), width: CGFloat(contentW), height: CGFloat(searchH))
+        UIPrimitives.drawTextWell(
+            ctx: ctx,
+            x: leftX,
+            y: searchY,
+            w: contentW,
+            h: searchH,
+            focused: state.appWindowFilterFocused,
+            radius: 10,
+            clipPx: slotClip
+        )
 
-        // Header: "Live macOS Apps" + borderless "Refresh" button
-        do {
-            let blockH: Float = 36
-            if scrollVP.isVisible(y: cursorY, height: blockH) {
-                let y = drawY(cursorY)
-                let refreshLabel = "Refresh"
-                let refreshW = max(68, Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 12)) + 22)
-                let refreshH: Float = 28
-                let refreshX = leftX + contentW - refreshW
-                let refreshY = y + 2
-                let titleMaxW = CGFloat(max(60, refreshX - leftX - 12))
-
-                ctx.drawLine(
-                    atlas.truncateSingleLine(text: "Live macOS Apps", role: .semibold, sizePt: 17, maxWidthPt: titleMaxW),
-                    x: leftX,
-                    y: y + 4,
-                    role: .semibold,
-                    sizePt: 17,
-                    color: pal.textPrimary,
-                    opacity: alpha,
-                    clipPx: slotClip
-                )
-
-                let refreshRect = UIPrimitives.drawQuietButton(
-                    ctx: ctx,
-                    label: refreshLabel,
-                    x: refreshX,
-                    y: refreshY,
-                    w: refreshW,
-                    h: refreshH,
-                    tone: .neutral,
-                    clipPx: slotClip
-                )
-                appendHit(refreshRect, action: .refreshAppWindows)
-            }
-            cursorY += 44
-        }
-
-        // Whisper hairline separator
-        if scrollVP.isVisible(y: cursorY, height: 2) {
+        let query = state.appWindowFilterQuery
+        let hasQuery = !query.isEmpty
+        let clearBtnW: Float = hasQuery ? 24 : 0
+        let searchTextX = leftX + 12
+        let searchTextMaxW = CGFloat(max(40, contentW - 24 - clearBtnW - (hasQuery ? 6 : 0)))
+        let searchDisplay = hasQuery ? query : "Filter windows…"
+        let fittedSearch = atlas.truncateSingleLine(
+            text: searchDisplay,
+            role: .regular,
+            sizePt: 12.2,
+            maxWidthPt: searchTextMaxW
+        )
+        ctx.drawLine(
+            fittedSearch,
+            x: searchTextX,
+            y: searchY + 8.5,
+            role: .regular,
+            sizePt: 12.2,
+            color: hasQuery ? pal.textPrimary : pal.textMuted,
+            opacity: alpha * (hasQuery ? 0.96 : 0.78),
+            clipPx: slotClip
+        )
+        if state.appWindowFilterFocused && state.caretBlinkVisible {
+            let caretOffset: Float = hasQuery
+                ? Float(atlas.measureWidth(text: fittedSearch, role: .regular, sizePt: 12.2)) + 1.5
+                : 0
             ctx.addSolidRect(
-                x: leftX,
-                y: drawY(cursorY),
-                w: contentW,
-                h: 0.75,
-                radius: 0,
-                fill: pal.hairlineColor,
-                opacity: alpha * 0.65,
+                x: min(leftX + contentW - clearBtnW - 10, searchTextX + caretOffset),
+                y: searchY + 8,
+                w: 1.5,
+                h: 16,
+                radius: 0.75,
+                fill: pal.textPrimary,
+                opacity: alpha * 0.90,
                 clipPx: slotClip
             )
         }
-        cursorY += 14
+        appendHit(searchRect, action: .focusAppWindowFilter)
 
-        if state.availableAppWindows.isEmpty {
-            let emptyText = "No capturable app windows found — open an app and tap Refresh"
+        if hasQuery {
+            let clearX = leftX + contentW - clearBtnW - 6
+            let clearY = searchY + (searchH - 22) * 0.5
+            let clearRect = CGRect(x: CGFloat(clearX), y: CGFloat(clearY), width: CGFloat(clearBtnW), height: 22)
+            let clearBg = mixColor(SIMD4<Float>(1, 1, 1, 0.08), SIMD4<Float>(0.07, 0.07, 0.08, 0.07), pal.light)
+            ctx.addSolidRect(
+                x: clearX, y: clearY, w: clearBtnW, h: 22,
+                radius: 11, fill: clearBg, border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: slotClip
+            )
+            let xGlyphW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 12.5))
+            ctx.drawLine(
+                "×",
+                x: clearX + (clearBtnW - xGlyphW) * 0.5,
+                y: clearY + 3,
+                role: .medium,
+                sizePt: 12.5,
+                color: pal.textMuted,
+                opacity: alpha * 0.92,
+                clipPx: slotClip
+            )
+            appendHit(clearRect, action: .clearAppWindowFilter)
+        }
+
+        // Whisper hairline below search well
+        let dividerY = searchY + searchH + 10
+        ctx.addSolidRect(
+            x: leftX,
+            y: dividerY,
+            w: contentW,
+            h: 0.75,
+            radius: 0,
+            fill: pal.hairlineColor,
+            opacity: alpha * 0.55,
+            clipPx: slotClip
+        )
+
+        // Scrollable list viewport strictly below the pinned header & search well
+        let listTop = dividerY + 10
+        let listH = max(48, (ay + ah) - listTop - 8)
+        let listVisibleRectPt = CGRect(
+            x: CGFloat(ax),
+            y: CGFloat(listTop),
+            width: CGFloat(aw),
+            height: CGFloat(listH)
+        ).intersection(visibleRectPt)
+        let listClip = SIMD4<Float>(ax * scale, listTop * scale, aw * scale, listH * scale)
+
+        func appendListHit(_ rect: CGRect, action: HitAction) {
+            guard alpha > 0.25 else { return }
+            let clipped = rect.intersection(listVisibleRectPt)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action))
+        }
+
+        var scrollVP = FlexLayout.ScrollViewport(
+            contentHeight: 0,
+            viewportHeight: listH,
+            scrollOffset: max(0, state.appWindowScrollY)
+        )
+
+        func drawListY(_ cy: Float) -> Float {
+            listTop + cy - scrollVP.scrollOffset
+        }
+
+        let filtered = Self.filteredWindows(from: state.availableAppWindows, query: query)
+        var cursorY: Float = 2
+
+        if filtered.isEmpty {
+            let emptyText = state.availableAppWindows.isEmpty
+                ? "No capturable app windows found — open an app and tap Refresh"
+                : "No open windows match “\(query)”"
             let emptyLines = atlas.wrapLines(text: emptyText, role: .regular, sizePt: 12.5, maxWidthPt: CGFloat(contentW), maxLines: 3)
             let emptyH = Float(max(1, emptyLines.count)) * 18.0 + 12
             if scrollVP.isVisible(y: cursorY, height: emptyH) {
-                var ey = drawY(cursorY) + 6
+                var ey = drawListY(cursorY) + 6
                 for line in emptyLines {
                     ctx.drawLine(
                         line,
@@ -324,38 +476,61 @@ public enum AppWindowSlotView {
                         sizePt: 12.5,
                         color: pal.textMuted,
                         opacity: alpha * 0.86,
-                        clipPx: slotClip
+                        clipPx: listClip
                     )
                     ey += 18.0
                 }
             }
             cursorY += emptyH + 8
         } else {
-            let rowFill = mixColor(
-                SIMD4<Float>(1, 1, 1, 0.048),
-                SIMD4<Float>(0.07, 0.07, 0.08, 0.045),
-                pal.light
+            let countLabel = filtered.count == 1 ? "1 open window" : "\(filtered.count) open windows"
+            if scrollVP.isVisible(y: cursorY, height: 18) {
+                UIPrimitives.drawFieldLabel(
+                    ctx: ctx,
+                    text: countLabel,
+                    x: leftX + 2,
+                    y: drawListY(cursorY),
+                    opacity: alpha,
+                    clipPx: listClip
+                )
+            }
+            cursorY += 20
+
+            let rowH: Float = 54
+            let groupH = Float(filtered.count) * rowH
+            let groupTopY = drawListY(cursorY)
+
+            // Hug the grouped windows card with optical ContentBlurLayer
+            let visibleGroupTop = max(listTop, groupTopY)
+            let visibleGroupBottom = min(listTop + listH, groupTopY + groupH)
+            if visibleGroupBottom - visibleGroupTop > 4 {
+                ctx.addContentBlur(
+                    x: leftX - 6,
+                    y: visibleGroupTop - 2,
+                    w: contentW + 12,
+                    h: (visibleGroupBottom - visibleGroupTop) + 4,
+                    radius: 14,
+                    falloff: 24,
+                    opacity: alpha
+                )
+            }
+
+            UIPrimitives.drawSettingsGroup(
+                ctx: ctx,
+                x: leftX,
+                y: groupTopY,
+                w: contentW,
+                h: groupH,
+                radius: 12,
+                opacity: alpha,
+                clipPx: listClip
             )
-            let rowH: Float = 52
-            let rowGap: Float = 6
 
-            for win in state.availableAppWindows {
-                if scrollVP.isVisible(y: cursorY, height: rowH) {
-                    let y = drawY(cursorY)
+            for (idx, win) in filtered.enumerated() {
+                let rowCursorY = cursorY + Float(idx) * rowH
+                if scrollVP.isVisible(y: rowCursorY, height: rowH) {
+                    let y = drawListY(rowCursorY)
                     let rowRect = CGRect(x: CGFloat(leftX), y: CGFloat(y), width: CGFloat(contentW), height: CGFloat(rowH))
-
-                    ctx.addSolidRect(
-                        x: leftX,
-                        y: y,
-                        w: contentW,
-                        h: rowH,
-                        radius: 10,
-                        fill: rowFill,
-                        border: .zero,
-                        borderWidth: 0,
-                        opacity: alpha,
-                        clipPx: slotClip
-                    )
 
                     let dimsStr = "\(Int(max(0, win.widthPt).rounded()))×\(Int(max(0, win.heightPt).rounded()))"
                     let dimsW = Float(atlas.measureWidth(text: dimsStr, role: .mono, sizePt: 10.8))
@@ -368,7 +543,7 @@ public enum AppWindowSlotView {
                         sizePt: 10.8,
                         color: pal.textMuted,
                         opacity: alpha * 0.78,
-                        clipPx: slotClip
+                        clipPx: listClip
                     )
 
                     let nameMaxW = CGFloat(max(40, dimsX - (leftX + 14) - 10))
@@ -386,7 +561,7 @@ public enum AppWindowSlotView {
                         sizePt: 13.0,
                         color: pal.textPrimary,
                         opacity: alpha * 0.96,
-                        clipPx: slotClip
+                        clipPx: listClip
                     )
 
                     let trimmedTitle = win.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -413,25 +588,30 @@ public enum AppWindowSlotView {
                         sizePt: 11.5,
                         color: pal.textMuted,
                         opacity: alpha * 0.84,
-                        clipPx: slotClip
+                        clipPx: listClip
                     )
 
-                    appendHit(rowRect, action: .selectAppWindow(win.windowID))
+                    appendListHit(rowRect, action: .selectAppWindow(win.windowID))
                 }
-                cursorY += rowH + rowGap
+                if idx + 1 < filtered.count {
+                    let divY = drawListY(rowCursorY + rowH - 0.5)
+                    if divY >= listTop && divY <= listTop + listH {
+                        UIPrimitives.drawSettingsRowDivider(
+                            ctx: ctx,
+                            x: leftX,
+                            y: divY,
+                            w: contentW,
+                            insetX: 14,
+                            opacity: alpha,
+                            clipPx: listClip
+                        )
+                    }
+                }
             }
+            cursorY += groupH + 12
         }
 
-        // Tighten ContentBlurLayer to hug the exact drawn picker content height
-        if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-            let blurTop = ay + max(0, topOffset - 4 - scrollVP.scrollOffset)
-            let blurBottom = min(ay + ah - 12, ay + cursorY + 6 - scrollVP.scrollOffset)
-            let visibleContentH = max(60, blurBottom - blurTop)
-            ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.y = blurTop * scale
-            ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = visibleContentH * scale
-        }
-
-        scrollVP.contentHeight = cursorY + 20
+        scrollVP.contentHeight = cursorY + 12
         return Double(scrollVP.maxOffset)
     }
 }

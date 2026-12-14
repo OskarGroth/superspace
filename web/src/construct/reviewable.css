@@ -25,10 +25,9 @@
 }
 
 .decision-kicker {
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
   color: var(--muted);
 }
 
@@ -237,6 +236,35 @@
   line-height: 1.45;
 }
 
+.decision-withdrawn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--fill);
+}
+
+.decision-withdrawn-title {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--text);
+}
+
+.decision-withdrawn-reason {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--muted);
+}
+
+.decision-peek-btn {
+  margin-left: auto;
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
 .decision-error {
   padding: 8px 11px;
   border-radius: 9px;
@@ -325,6 +353,11 @@
 .review-pill.changes {
   background: color-mix(in srgb, var(--needs-you) 18%, transparent);
   color: var(--text);
+}
+
+.review-pill.withdrawn {
+  background: var(--pill);
+  color: var(--muted);
 }
 
 /* ---- Document Artifact Review Bar (docked calm bottom bar) ---- */

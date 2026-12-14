@@ -8,6 +8,7 @@ public enum SwiftUIPreviewMode: String, CaseIterable, Equatable, Sendable {
     case artifact
     case projectPreview
     case simulator
+    case macApp
 }
 
 /// Detected platform hint for a discovered SwiftUI `#Preview` / `PreviewProvider` file.
@@ -206,6 +207,10 @@ public enum SwiftUISourceExtractor {
 
     public static func simulatorRunKey(udid: String) -> String {
         "sim:\(udid)"
+    }
+
+    public static func macAppRunKey(packageDir: String, targetName: String) -> String {
+        "macapp:\(packageDir)|\(targetName)"
     }
 
     /// Validates a Swift identifier (module or struct name) before interpolating into generated Swift source.

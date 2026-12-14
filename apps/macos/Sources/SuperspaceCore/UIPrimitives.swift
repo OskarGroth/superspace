@@ -43,7 +43,7 @@ public enum UIPrimitives {
 
     /// Draws a monochrome primary CTA button (`radius: 8`, `borderWidth: 0`).
     /// Dark Obsidian: crisp white pill with obsidian ink.
-    /// Nordic Daylight: crisp obsidian pill with white ink.
+    /// Light Opal: crisp obsidian pill with white ink.
     @discardableResult
     public static func drawPrimaryButton(
         ctx: RenderContext,
@@ -53,22 +53,31 @@ public enum UIPrimitives {
         w: Float,
         h: Float,
         enabled: Bool = true,
+        opacity: Float = 1.0,
         clipPx: SIMD4<Float> = .zero
     ) -> CGRect {
         let pal = ctx.pal
-        let fill = mixColor(
-            SIMD4<Float>(0.96, 0.96, 0.97, 0.97),
-            SIMD4<Float>(0.09, 0.09, 0.10, 0.95),
-            pal.light
-        )
-        let ink = mixColor(
-            SIMD4<Float>(0.05, 0.05, 0.06, 0.98),
-            SIMD4<Float>(0.98, 0.98, 0.99, 0.98),
-            pal.light
-        )
+        let fill = enabled
+            ? mixColor(
+                SIMD4<Float>(0.96, 0.96, 0.97, 0.97),
+                SIMD4<Float>(0.09, 0.09, 0.10, 0.95),
+                pal.light
+            )
+            : mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.11),
+                SIMD4<Float>(0.07, 0.07, 0.09, 0.09),
+                pal.light
+            )
+        let ink = enabled
+            ? mixColor(
+                SIMD4<Float>(0.05, 0.05, 0.06, 0.98),
+                SIMD4<Float>(0.98, 0.98, 0.99, 0.98),
+                pal.light
+            )
+            : pal.textMuted
 
-        let fillOpacity: Float = enabled ? 1.0 : 0.36
-        let textOpacity: Float = enabled ? 1.0 : 0.56
+        let fillOpacity: Float = opacity
+        let textOpacity: Float = (enabled ? 1.0 : 0.78) * opacity
 
         ctx.addSolidRect(
             x: x, y: y, w: w, h: h,
@@ -361,12 +370,14 @@ public enum UIPrimitives {
         y: Float,
         maxW: Float,
         opacity: Float = 1.0,
-        clipPx: SIMD4<Float> = .zero
+        clipPx: SIMD4<Float> = .zero,
+        singularUnit: String = "line",
+        pluralUnit: String = "lines"
     ) -> CGRect {
         let pal = ctx.pal
         let label = isExpanded
             ? "Show less"
-            : "Show more · \(hiddenLineCount) \(hiddenLineCount == 1 ? "line" : "lines")"
+            : "Show more · \(hiddenLineCount) \(hiddenLineCount == 1 ? singularUnit : pluralUnit)"
         let sizePt: CGFloat = 10.8
         let role: FontRole = .medium
         let padX: Float = 8
@@ -437,10 +448,14 @@ public enum UIPrimitives {
         } else if selected {
             fill = mixColor(
                 SIMD4<Float>(1, 1, 1, 0.14),
-                SIMD4<Float>(1, 1, 1, 0.92),
+                SIMD4<Float>(0.08, 0.085, 0.095, 0.90),
                 pal.light
             )
-            ink = pal.skyTextPrimary
+            ink = mixColor(
+                pal.skyTextPrimary,
+                SIMD4<Float>(0.98, 0.985, 0.995, 1.0),
+                pal.light
+            )
             inkOpacity = 1.0
         } else {
             fill = mixColor(
@@ -634,5 +649,470 @@ public enum UIPrimitives {
             border: .zero, borderWidth: 0,
             opacity: activityAlpha, clipPx: clipPx
         )
+    }
+
+    // MARK: - Structured Settings & Adaptive Flow Primitives
+
+    /// Draws an Apple-quiet monochrome toggle switch (`36×20pt` pill, `borderWidth: 0`).
+    /// Dark Obsidian: crisp white track with obsidian thumb when on; quiet translucent track when off.
+    /// Light Opal: crisp obsidian track with white thumb when on; quiet graphite wash when off.
+    @discardableResult
+    public static func drawToggleSwitch(
+        ctx: RenderContext,
+        isOn: Bool,
+        x: Float,
+        y: Float,
+        w: Float = 36,
+        h: Float = 20,
+        hovered: Bool = false,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) -> CGRect {
+        let pal = ctx.pal
+        let radius = h * 0.5
+        let trackFill: SIMD4<Float>
+        if isOn {
+            trackFill = mixColor(
+                SIMD4<Float>(0.94, 0.95, 0.97, hovered ? 1.0 : 0.92),
+                SIMD4<Float>(0.11, 0.11, 0.13, hovered ? 0.98 : 0.90),
+                pal.light
+            )
+        } else {
+            trackFill = mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, hovered ? 0.18 : 0.12),
+                SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.16 : 0.11),
+                pal.light
+            )
+        }
+        ctx.addSolidRect(
+            x: x, y: y, w: w, h: h,
+            radius: radius,
+            fill: trackFill,
+            border: .zero,
+            borderWidth: 0,
+            opacity: opacity,
+            clipPx: clipPx
+        )
+
+        let inset: Float = 2.5
+        let knobSize = max(8, h - inset * 2)
+        let knobX = isOn ? (x + w - inset - knobSize) : (x + inset)
+        let knobY = y + inset
+        let knobFill: SIMD4<Float>
+        if isOn {
+            knobFill = mixColor(
+                SIMD4<Float>(0.06, 0.06, 0.08, 0.98),
+                SIMD4<Float>(0.99, 0.99, 1.00, 0.99),
+                pal.light
+            )
+        } else {
+            knobFill = mixColor(
+                SIMD4<Float>(0.94, 0.95, 0.97, 0.88),
+                SIMD4<Float>(1.00, 1.00, 1.00, 0.95),
+                pal.light
+            )
+        }
+        ctx.addSolidRect(
+            x: knobX, y: knobY, w: knobSize, h: knobSize,
+            radius: knobSize * 0.5,
+            fill: knobFill,
+            border: .zero,
+            borderWidth: 0,
+            opacity: opacity,
+            clipPx: clipPx
+        )
+
+        return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+    }
+
+    /// Draws a borderless Gestalt flat tonal group container (`radius: 12`, `borderWidth: 0`)
+    /// used to visually group related rows in Settings, Flow, and Inspectors.
+    public static func drawSettingsGroup(
+        ctx: RenderContext,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        radius: Float = 12,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        guard w > 4, h > 4, opacity > 0.005 else { return }
+        let pal = ctx.pal
+        let fill = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.038),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.036),
+            pal.light
+        )
+        ctx.addSolidRect(
+            x: x, y: y, w: w, h: h,
+            radius: radius,
+            fill: fill,
+            border: .zero,
+            borderWidth: 0,
+            opacity: opacity,
+            clipPx: clipPx
+        )
+    }
+
+    /// Draws a quiet inset `0.5pt` divider hairline between rows inside a grouped tonal card.
+    public static func drawSettingsRowDivider(
+        ctx: RenderContext,
+        x: Float,
+        y: Float,
+        w: Float,
+        insetX: Float = 14,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) {
+        let lineW = max(0, w - insetX * 2)
+        guard lineW > 4, opacity > 0.005 else { return }
+        ctx.addSolidRect(
+            x: x + insetX,
+            y: y,
+            w: lineW,
+            h: 0.5,
+            radius: 0,
+            fill: ctx.pal.hairlineColor,
+            opacity: opacity * 0.72,
+            clipPx: clipPx
+        )
+    }
+
+    /// Layout result for `drawSettingRow`: trailing control rect and total row height (adapts to stacked mode on narrow slots).
+    public struct SettingRowLayout: Equatable, Sendable {
+        public let rowRect: CGRect
+        public let controlRect: CGRect
+        public let totalHeight: Float
+        public let isStacked: Bool
+    }
+
+    /// Measures a structured setting row (horizontal when `w >= 340` and enough label room exists,
+    /// otherwise cleanly stacked below the title+subtitle so narrow companion slots never clip).
+    public static func measureSettingRow(
+        hasSubtitle: Bool,
+        w: Float,
+        trailingWidth: Float,
+        trailingHeight: Float = 28
+    ) -> (height: Float, isStacked: Bool) {
+        let padX: Float = 14
+        let innerW = max(120, w - padX * 2)
+        let stacked = (w < 340) || (trailingWidth > innerW * 0.56)
+        let textH: Float = hasSubtitle ? 34 : 18
+        if stacked {
+            let h = 11 + textH + 8 + trailingHeight + 11
+            return (h, true)
+        } else {
+            let h = max(46, max(textH, trailingHeight) + 20)
+            return (h, false)
+        }
+    }
+
+    /// Draws a structured two-column setting row (sentence-case title + optional 1-line muted consequence subtitle
+    /// on the left, returning the exact right-aligned or stacked rect for the caller's trailing control).
+    @discardableResult
+    public static func drawSettingRow(
+        ctx: RenderContext,
+        title: String,
+        subtitle: String? = nil,
+        x: Float,
+        y: Float,
+        w: Float,
+        trailingWidth: Float,
+        trailingHeight: Float = 28,
+        hovered: Bool = false,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) -> SettingRowLayout {
+        let pal = ctx.pal
+        let padX: Float = 14
+        let hasSub = (subtitle?.isEmpty == false)
+        let measured = measureSettingRow(
+            hasSubtitle: hasSub,
+            w: w,
+            trailingWidth: trailingWidth,
+            trailingHeight: trailingHeight
+        )
+        let h = measured.height
+        let isStacked = measured.isStacked
+
+        if hovered {
+            let hoverFill = mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.036),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.036),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: x + 2, y: y + 1, w: max(4, w - 4), h: max(4, h - 2),
+                radius: 9, fill: hoverFill,
+                border: .zero, borderWidth: 0,
+                opacity: opacity, clipPx: clipPx
+            )
+        }
+
+        let labelMaxW: Float = isStacked
+            ? max(60, w - padX * 2)
+            : max(60, w - padX * 2 - trailingWidth - 14)
+
+        let textBlockH: Float = hasSub ? 34 : 16
+        let textTopY: Float = isStacked ? (y + 11) : (y + (h - textBlockH) * 0.5)
+
+        let fittedTitle = ctx.atlas.truncateSingleLine(
+            text: title,
+            role: .medium,
+            sizePt: 12.6,
+            maxWidthPt: CGFloat(labelMaxW)
+        )
+        ctx.drawLine(
+            fittedTitle,
+            x: x + padX,
+            y: textTopY,
+            role: .medium,
+            sizePt: 12.6,
+            color: pal.textPrimary,
+            opacity: opacity * 0.96,
+            clipPx: clipPx
+        )
+
+        if let subtitle, !subtitle.isEmpty {
+            let fittedSub = ctx.atlas.truncateSingleLine(
+                text: subtitle,
+                role: .regular,
+                sizePt: 11.1,
+                maxWidthPt: CGFloat(labelMaxW)
+            )
+            ctx.drawLine(
+                fittedSub,
+                x: x + padX,
+                y: textTopY + 18,
+                role: .regular,
+                sizePt: 11.1,
+                color: pal.textMuted,
+                opacity: opacity * mixFloat(0.90, 0.96, pal.light),
+                clipPx: clipPx
+            )
+        }
+
+        let controlX: Float
+        let controlY: Float
+        let controlW: Float
+        if isStacked {
+            controlX = x + padX
+            controlY = y + 11 + textBlockH + 8
+            controlW = min(trailingWidth, max(60, w - padX * 2))
+        } else {
+            controlW = min(trailingWidth, max(40, w - padX * 2 - 72))
+            controlX = x + w - padX - controlW
+            controlY = y + (h - trailingHeight) * 0.5
+        }
+
+        return SettingRowLayout(
+            rowRect: CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h)),
+            controlRect: CGRect(x: CGFloat(controlX), y: CGFloat(controlY), width: CGFloat(controlW), height: CGFloat(trailingHeight)),
+            totalHeight: h,
+            isStacked: isStacked
+        )
+    }
+
+    /// Draws a quiet borderless navigation item for Settings category rails or Adaptive Flow lanes.
+    @discardableResult
+    public static func drawCategoryRailItem(
+        ctx: RenderContext,
+        label: String,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float = 28,
+        selected: Bool,
+        badgeText: String? = nil,
+        amberBadge: Bool = false,
+        hovered: Bool = false,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) -> CGRect {
+        let pal = ctx.pal
+        if selected {
+            let fill = mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.105),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.085),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: x, y: y, w: w, h: h,
+                radius: 8, fill: fill,
+                border: .zero, borderWidth: 0,
+                opacity: opacity, clipPx: clipPx
+            )
+        } else if hovered {
+            let fill = mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.048),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.045),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: x, y: y, w: w, h: h,
+                radius: 8, fill: fill,
+                border: .zero, borderWidth: 0,
+                opacity: opacity, clipPx: clipPx
+            )
+        }
+
+        var rightBudget = w - 20
+        if let badgeText, !badgeText.isEmpty {
+            let bw = Float(ctx.atlas.measureWidth(text: badgeText, role: .medium, sizePt: 10.5))
+            let bx = x + w - 10 - bw
+            let by = y + (h - 12.6) * 0.5
+            let bColor = amberBadge ? pal.warnAmber : pal.textMuted
+            ctx.drawLine(
+                badgeText,
+                x: bx, y: by,
+                role: .medium, sizePt: 10.5,
+                color: bColor,
+                opacity: opacity * (amberBadge ? 0.96 : 0.80),
+                clipPx: clipPx
+            )
+            rightBudget = max(24, w - 20 - bw - 8)
+        }
+
+        let role: FontRole = selected ? .semibold : .medium
+        let fitted = ctx.atlas.truncateSingleLine(
+            text: label,
+            role: role,
+            sizePt: 12.2,
+            maxWidthPt: CGFloat(rightBudget)
+        )
+        ctx.drawLine(
+            fitted,
+            x: x + 10,
+            y: y + (h - 14.6) * 0.5,
+            role: role,
+            sizePt: 12.2,
+            color: selected ? pal.textPrimary : pal.textSecondary,
+            opacity: opacity * (selected ? 0.98 : 0.86),
+            clipPx: clipPx
+        )
+        return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+    }
+
+    /// Calm, single-row borderless Review Pin Tray shared by `DiffsView` and `FileViewerView`.
+    /// Appears ONLY when the active session has >= 1 pinned lines; strictly draft-only insertion.
+    public static func drawReviewPinTray(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float = 34,
+        bounds: CGRect,
+        alpha: Float,
+        clipPx: SIMD4<Float>
+    ) {
+        let pins = state.currentReviewPins
+        guard !pins.isEmpty, alpha > 0.01, w >= 120, h >= 26 else { return }
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+
+        let trayFill = mixColor(
+            SIMD4<Float>(0.11, 0.115, 0.125, 0.92),
+            SIMD4<Float>(0.935, 0.938, 0.948, 0.94),
+            pal.light
+        )
+        let subtleFill = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.072),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.064),
+            pal.light
+        )
+
+        ctx.addSolidRect(
+            x: x, y: y, w: w, h: h,
+            radius: 11, fill: trayFill,
+            border: .zero, borderWidth: 0,
+            opacity: alpha, clipPx: clipPx
+        )
+
+        func appendHit(_ rect: CGRect, action: HitAction, label: String) {
+            guard alpha > 0.5 else { return }
+            let clipped = rect.intersection(bounds)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
+
+        let btnH: Float = 24
+        let btnY = y + (h - btnH) * 0.5
+        var rightCursor = x + w - 6
+
+        // Primary monochrome CTA: `Insert into draft` (compact on narrow slots; measured at 12pt to match drawPrimaryButton)
+        let insertLabel = w < 210 ? "Insert" : (w < 300 ? "Insert draft" : "Insert into draft")
+        let desiredInsertW = Float(atlas.measureWidth(text: insertLabel, role: .semibold, sizePt: 12)) + 24
+        let insertW = min(max(62, desiredInsertW), max(62, w - 16))
+        let insertX = rightCursor - insertW
+        let insertRect = drawPrimaryButton(
+            ctx: ctx,
+            label: insertLabel,
+            x: insertX, y: btnY, w: insertW, h: btnH,
+            enabled: true, opacity: alpha, clipPx: clipPx
+        )
+        appendHit(insertRect, action: .insertReviewPinsToDraft, label: "Insert \(pins.count) pinned review \(pins.count == 1 ? "line" : "lines") into draft")
+        rightCursor = insertX - 6
+
+        // Quiet borderless `Clear` button (stays accessible down to ~150pt widths)
+        let clearLabel = "Clear"
+        let clearW = Float(atlas.measureWidth(text: clearLabel, role: .medium, sizePt: 11)) + 16
+        if rightCursor - clearW >= x + 28 {
+            let clearX = rightCursor - clearW
+            let clearRect = CGRect(x: CGFloat(clearX), y: CGFloat(btnY), width: CGFloat(clearW), height: CGFloat(btnH))
+            ctx.addSolidRect(
+                x: clearX, y: btnY, w: clearW, h: btnH,
+                radius: 8, fill: subtleFill,
+                border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            ctx.drawLine(
+                clearLabel,
+                x: clearX + 8, y: btnY + (btnH - 13.0) * 0.5,
+                role: .medium, sizePt: 11,
+                color: pal.textSecondary, opacity: alpha * 0.94, clipPx: clipPx
+            )
+            appendHit(clearRect, action: .clearReviewPins, label: "Clear pinned review lines")
+            rightCursor = clearX - 8
+        }
+
+        // Left: crisp 5pt pin accent dot + quiet count whisper (strictly bounded by rightCursor — zero overlap!)
+        let dotSz: Float = 5.5
+        let dotX = x + 10
+        let dotY = y + (h - dotSz) * 0.5
+        if dotX + dotSz + 4 <= rightCursor {
+            ctx.addSolidRect(
+                x: dotX, y: dotY, w: dotSz, h: dotSz,
+                radius: dotSz * 0.5, fill: pal.accentBlue,
+                border: .zero, borderWidth: 0,
+                opacity: alpha * 0.92, clipPx: clipPx
+            )
+        }
+
+        let textX = dotX + dotSz + 7
+        let availableTextW = rightCursor - textX
+        if availableTextW >= 18 {
+            let distinctFiles = Set(pins.map { $0.rawPath }).count
+            let summaryText: String
+            if availableTextW < 64 {
+                summaryText = "\(pins.count)"
+            } else if distinctFiles > 1 {
+                summaryText = "\(pins.count) lines pinned · \(distinctFiles) files"
+            } else {
+                summaryText = "\(pins.count) \(pins.count == 1 ? "line" : "lines") pinned"
+            }
+            let fittedSummary = atlas.truncateSingleLine(
+                text: summaryText,
+                role: .medium, sizePt: 11.4,
+                maxWidthPt: CGFloat(availableTextW)
+            )
+            ctx.drawLine(
+                fittedSummary,
+                x: textX, y: y + (h - 13.6) * 0.5,
+                role: .medium, sizePt: 11.4,
+                color: pal.textPrimary, opacity: alpha * 0.92, clipPx: clipPx
+            )
+        }
     }
 }

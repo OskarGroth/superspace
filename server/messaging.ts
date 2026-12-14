@@ -36,7 +36,9 @@ import {
   PRESENCE_REACTIONS,
   PRESENT_STAGE_MODES,
   sanitizeModelId,
+  VISUAL_ASPECT_RATIOS,
   WIDGET_SCOPES,
+  type Artifact,
   type BackendId,
   type Effort,
   type LiveState,
@@ -47,13 +49,19 @@ import {
   type PresenceProjection,
   type PresenceReaction,
   type PresentStageMode,
+  type SystemStatusSnapshot,
+  type VisualAspectRatio,
+  type VisualLintWarning,
   type WidgetScope,
   type WorkspaceMutationPatch,
   type WorkspaceSlot,
 } from '../shared/types.ts';
+import type { SimAgentController } from './simHost.ts';
 import { wrapAll, type Envelope, type NoticeEvent } from '../shared/envelope.ts';
+import { computeReplyDigest, type BriefStore } from './briefs.ts';
 import type { Db } from './db.ts';
 import { DriveError, type Driver } from './driver.ts';
+import { captureSystemStatus } from './flow.ts';
 import type { ToolAnswer } from './agentTools.ts';
 import { MAX_BATCHED_SUMMARY_CHARS, type BlockedMailSignal, type MissionEngine } from './missions.ts';
 import type { WidgetRegistry } from './widgets.ts';
@@ -125,6 +133,7 @@ export interface MessagingOptions {
       content?: string;
       interactive?: boolean;
       appearance?: 'system' | 'custom';
+      aspectRatio?: VisualAspectRatio;
       space?: string;
       requestFeedback?: boolean;
       decision?: unknown;
@@ -132,7 +141,16 @@ export interface MessagingOptions {
       file?: unknown;
       surface?: unknown;
     },
-  ) => { id: string; title: string; space: string; revision?: number; updated?: boolean; replayed?: boolean };
+  ) => {
+    id: string;
+    title: string;
+    space: string;
+    revision?: number;
+    updated?: boolean;
+    replayed?: boolean;
+    aspectRatio?: VisualAspectRatio;
+    lintWarnings?: VisualLintWarning[];
+  };
   /** Optional host handler for listing Space artifacts (`list_artifacts`, read-only). */
   listArtifacts?: (space?: string) => Array<{
     id: string;
@@ -173,9 +191,20 @@ export interface MessagingOptions {
       title?: string;
       interactive?: boolean;
       appearance?: 'system' | 'custom';
+      aspectRatio?: VisualAspectRatio;
       space?: string;
     },
-  ) => { id: string; title: string; kind: string; spaceIds: string[]; revision: number; applied: number; replayed: boolean };
+  ) => {
+    id: string;
+    title: string;
+    kind: string;
+    spaceIds: string[];
+    revision: number;
+    applied: number;
+    replayed: boolean;
+    aspectRatio?: VisualAspectRatio;
+    lintWarnings?: VisualLintWarning[];
+  };
   /** Optional host-owned Mission Reliability Engine (tasks, cohort settlement, tool-loop guard). */
   missions?: MissionEngine;
   /** Optional hook called when an agent updates mission tasks or cohorts (for SSE broadcast). */
@@ -218,6 +247,18 @@ export interface MessagingOptions {
   listBackends?: (caller: string) => Promise<Array<{ id: BackendId; label: string; ready: boolean; models: Array<{ value: string; label: string }> }>>;
   /** Optional ephemeral SSE relay for agent-requested Living Glass Companion presence (`set_presence`). */
   onPresenceEvent?: (event: PresenceEvent) => void;
+  /** Optional host handler for withdrawing an open decision artifact created by this session (`withdraw_decision`). */
+  withdrawDecision?: (
+    caller: string,
+    callId: string,
+    args: { id: string; reason: string; expectedRevision?: number },
+  ) => { artifact: Artifact; spaceIds: string[]; replayed: boolean };
+  /** Optional host provider override for read-only local host capacity (`get_system_status`). */
+  getSystemStatus?: () => SystemStatusSnapshot;
+  /** Optional committed TurnBrief store for air-gapped worker brief handoff in turn/cohort notices. */
+  briefStore?: Pick<BriefStore, 'latestForSession'>;
+  /** Optional host-grant-gated embodied iOS Simulator agent controller. */
+  simAgent?: SimAgentController;
 }
 
 const MIN = 60_000;
@@ -253,6 +294,10 @@ export class Messaging extends EventEmitter {
   private submitBrief?: MessagingOptions['submitBrief'];
   private listBackends?: MessagingOptions['listBackends'];
   private onPresenceEvent?: MessagingOptions['onPresenceEvent'];
+  private withdrawDecision?: MessagingOptions['withdrawDecision'];
+  private getSystemStatus?: MessagingOptions['getSystemStatus'];
+  private briefStore?: MessagingOptions['briefStore'];
+  private simAgent?: SimAgentController;
   private handling = new Set<string>();
   private pumping = new Set<string>();
   /** Per target: when to try delivering again after a failure, and since when it has been failing. */
@@ -312,6 +357,10 @@ export class Messaging extends EventEmitter {
     this.submitBrief = opts.submitBrief;
     this.listBackends = opts.listBackends;
     this.onPresenceEvent = opts.onPresenceEvent;
+    this.withdrawDecision = opts.withdrawDecision;
+    this.getSystemStatus = opts.getSystemStatus;
+    this.briefStore = opts.briefStore;
+    this.simAgent = opts.simAgent;
   }
 
   /** Plain error code if the latest mailbox write failed, for /api/health. */
@@ -954,6 +1003,13 @@ export class Messaging extends EventEmitter {
           }
           if (kind === 'visual') appearance = args.appearance;
         }
+        let aspectRatio: VisualAspectRatio | undefined;
+        if (args.aspectRatio !== undefined) {
+          if (typeof args.aspectRatio !== 'string' || !(VISUAL_ASPECT_RATIOS as readonly string[]).includes(args.aspectRatio)) {
+            return { text: `aspectRatio must be one of: ${VISUAL_ASPECT_RATIOS.join(', ')}.`, error: true };
+          }
+          if (kind === 'visual') aspectRatio = args.aspectRatio as VisualAspectRatio;
+        }
         const requestFeedback = args.requestFeedback === true ? true : undefined;
         const decision = kind === 'decision' ? args.decision : undefined;
         const preview = kind === 'preview' ? args.preview : undefined;
@@ -968,6 +1024,7 @@ export class Messaging extends EventEmitter {
             content,
             interactive,
             appearance,
+            aspectRatio,
             space,
             requestFeedback,
             decision,
@@ -987,7 +1044,11 @@ export class Messaging extends EventEmitter {
                 : `; stage=${stage} skipped because existing slots are pinned`;
           }
           const undoNote = res.updated ? ' (Stage Undo restores slot layout; artifact content remains at rev ' + rev + '.)' : '';
-          return { text: `${verb} ${kind} “${res.title}” (${res.id}, rev ${rev}) in Space ${res.space}${stageNote}.${undoNote}` };
+          const lintNote =
+            res.lintWarnings && res.lintWarnings.length > 0
+              ? `\nSandbox lint warnings (advisory):\n${res.lintWarnings.map((w) => `- [${w.code}] ${w.message}`).join('\n')}`
+              : '';
+          return { text: `${verb} ${kind} “${res.title}” (${res.id}, rev ${rev}) in Space ${res.space}${stageNote}.${undoNote}${lintNote}` };
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }
@@ -1046,11 +1107,22 @@ export class Messaging extends EventEmitter {
           }
           appearance = args.appearance;
         }
+        let aspectRatio: VisualAspectRatio | undefined;
+        if (args.aspectRatio !== undefined) {
+          if (typeof args.aspectRatio !== 'string' || !(VISUAL_ASPECT_RATIOS as readonly string[]).includes(args.aspectRatio)) {
+            return { text: `aspectRatio must be one of: ${VISUAL_ASPECT_RATIOS.join(', ')}.`, error: true };
+          }
+          aspectRatio = args.aspectRatio as VisualAspectRatio;
+        }
         const space = typeof args.space === 'string' && /^[\w-]{1,64}$/.test(args.space) ? args.space : undefined;
         try {
-          const res = this.patchArtifact(caller, key, { id, edits, title, interactive, appearance, space });
+          const res = this.patchArtifact(caller, key, { id, edits, title, interactive, appearance, aspectRatio, space });
+          const lintNote =
+            res.lintWarnings && res.lintWarnings.length > 0
+              ? `\nSandbox lint warnings (advisory):\n${res.lintWarnings.map((w) => `- [${w.code}] ${w.message}`).join('\n')}`
+              : '';
           return {
-            text: `Patched ${res.kind} “${res.title}” (${res.id}, rev ${res.revision}, ${res.applied} edit${res.applied === 1 ? '' : 's'} applied). Prior revision saved for 1-click Undo.`,
+            text: `Patched ${res.kind} “${res.title}” (${res.id}, rev ${res.revision}, ${res.applied} edit${res.applied === 1 ? '' : 's'} applied). Prior revision saved for 1-click Undo.${lintNote}`,
           };
         } catch (err) {
           return { text: (err as Error).message, error: true };
@@ -1100,6 +1172,139 @@ export class Messaging extends EventEmitter {
       }
       case 'set_presence':
         return this.handleSetPresence(caller, args);
+      case 'withdraw_decision': {
+        if (!this.withdrawDecision) {
+          return { text: 'Spaces are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'withdraw_decision', 'bad arg', 'Arguments for withdraw_decision must be an object.');
+        }
+        for (const k of Object.keys(args)) {
+          if (k !== 'id' && k !== 'reason' && k !== 'expectedRevision') {
+            return this.refuse(caller, 'withdraw_decision', 'bad arg', `Unexpected argument for withdraw_decision: ${k}.`);
+          }
+        }
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) {
+          return this.refuse(caller, 'withdraw_decision', 'bad id', 'Provide the decision artifact id to withdraw.');
+        }
+        const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+        if (!reason) {
+          return this.refuse(caller, 'withdraw_decision', 'bad reason', 'Provide a brief reason for withdrawing the decision.');
+        }
+        let expectedRevision: number | undefined;
+        if (args.expectedRevision !== undefined) {
+          if (typeof args.expectedRevision !== 'number' || !Number.isInteger(args.expectedRevision) || args.expectedRevision < 1) {
+            return this.refuse(caller, 'withdraw_decision', 'bad revision', 'expectedRevision must be a positive integer.');
+          }
+          expectedRevision = args.expectedRevision;
+        }
+        try {
+          const res = this.withdrawDecision(caller, call.id, { id, reason, expectedRevision });
+          return {
+            text: res.replayed
+              ? `Decision “${res.artifact.title}” (${res.artifact.id}, rev ${res.artifact.revision}) was already withdrawn by this call.`
+              : `Withdrew decision “${res.artifact.title}” (${res.artifact.id}, rev ${res.artifact.revision}).`,
+          };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'get_system_status': {
+        if (!isPlainObj) {
+          return this.refuse(caller, 'get_system_status', 'bad arg', 'Arguments for get_system_status must be an object.');
+        }
+        const extraKeys = Object.keys(args);
+        if (extraKeys.length > 0) {
+          return this.refuse(caller, 'get_system_status', 'bad arg', `get_system_status takes no arguments (got: ${extraKeys.join(', ')}).`);
+        }
+        let activeSessions = 0;
+        let workingSessions = 0;
+        for (const sid of this.driver.ids()) {
+          if (this.hidden(sid)) continue;
+          const phase = this.driver.live(sid)?.phase;
+          if (phase && phase !== 'exited') activeSessions += 1;
+          if (phase === 'working') workingSessions += 1;
+        }
+        const status = this.getSystemStatus
+          ? this.getSystemStatus()
+          : captureSystemStatus({
+              activeSessions,
+              workingSessions,
+              activeWorktrees: this.driver.worktrees().length,
+            });
+        return { text: JSON.stringify(status, null, 2) };
+      }
+      case 'ios_simulator_list': {
+        if (!this.simAgent) {
+          return { text: 'iOS Simulator tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'ios_simulator_list', 'bad arg', 'Arguments for ios_simulator_list must be an object.');
+        }
+        const extraKeys = Object.keys(args);
+        if (extraKeys.length > 0) {
+          return this.refuse(caller, 'ios_simulator_list', 'bad arg', `ios_simulator_list takes no arguments (got: ${extraKeys.join(', ')}).`);
+        }
+        try {
+          const result = await this.simAgent.list(caller);
+          return { text: JSON.stringify(result, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'ios_simulator_snapshot': {
+        if (!this.simAgent) {
+          return { text: 'iOS Simulator tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'ios_simulator_snapshot', 'bad arg', 'Arguments for ios_simulator_snapshot must be an object.');
+        }
+        const udid = typeof args.udid === 'string' ? args.udid.trim() : '';
+        if (!udid) {
+          return { text: 'Provide a valid iOS Simulator udid.', error: true };
+        }
+        try {
+          const snap = await this.simAgent.snapshot(caller, udid);
+          return { text: JSON.stringify(snap, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'ios_simulator_screenshot': {
+        if (!this.simAgent) {
+          return { text: 'iOS Simulator tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'ios_simulator_screenshot', 'bad arg', 'Arguments for ios_simulator_screenshot must be an object.');
+        }
+        const udid = typeof args.udid === 'string' ? args.udid.trim() : '';
+        if (!udid) {
+          return { text: 'Provide a valid iOS Simulator udid.', error: true };
+        }
+        try {
+          const shot = await this.simAgent.screenshot(caller, udid);
+          return { text: JSON.stringify(shot, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'ios_simulator_act': {
+        if (!this.simAgent) {
+          return { text: 'iOS Simulator tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'ios_simulator_act', 'bad arg', 'Arguments for ios_simulator_act must be an object.');
+        }
+        const udid = typeof args.udid === 'string' ? args.udid.trim() : '';
+        const snapshotId = typeof args.snapshotId === 'string' ? args.snapshotId.trim() : undefined;
+        try {
+          const res = await this.simAgent.act(caller, { udid, snapshotId, actions: args.actions });
+          return { text: JSON.stringify(res, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
       default:
         return { text: `Superspace has no tool called ${call.tool}.`, error: true };
     }
@@ -1624,7 +1829,8 @@ export class Messaging extends EventEmitter {
       if (w.since < at && (!w.cid || this.driver.delivery(target, w.cid) === 'read')) {
         this.db.sql.prepare('DELETE FROM agent_watches WHERE watcher = ? AND target = ?').run(w.watcher, w.target);
         if (w.watcher !== target && w.watcher !== parentId && this.canPersistNoticeFor(w.watcher)) {
-          this.enqueueNotice(target, w.watcher, 'turn', reply);
+          const turnSummary = this.resolveWorkerTurnSummary(target, at, reply);
+          this.enqueueNotice(target, w.watcher, 'turn', turnSummary);
           if (this.driver.has(w.watcher)) toPump.add(w.watcher);
         }
       }
@@ -2236,7 +2442,8 @@ export class Messaging extends EventEmitter {
         const seen = this.db.sql.prepare('SELECT turn_at FROM agent_seen WHERE session_id = ?').get(childId) as { turn_at: number | null } | undefined;
         const isCausalTurn = Boolean(lastTurn.at && (!preBriefWatermark || lastTurn.at > preBriefWatermark));
         if (briefRead && turnFinished && isCausalTurn && seen?.turn_at && seen.turn_at >= lastTurn.at! && this.missions!.isInActiveCohort(childId)) {
-          const settlement = this.missions!.recordCohortChildSettled(childId, oneLine(lastTurn.reply ?? 'Finished turn.', 400));
+          const turnSummary = this.resolveWorkerTurnSummary(childId, lastTurn.at, lastTurn.reply);
+          const settlement = this.missions!.recordCohortChildSettled(childId, oneLine(turnSummary ?? 'Finished turn.', 400));
           if (settlement.settledAll && settlement.batchedSummary && this.canPersistNoticeFor(caller)) {
             this.enqueueNotice(childId, caller, 'turn', settlement.batchedSummary, {
               maxChars: MAX_BATCHED_SUMMARY_CHARS,
@@ -3108,10 +3315,12 @@ export class Messaging extends EventEmitter {
             this.db.sql.prepare('DELETE FROM agent_watches WHERE watcher = ? AND target = ?').run(w.watcher, w.target);
           }
         }
+        const turnSummary = this.resolveWorkerTurnSummary(id, at, reply);
         const notify = (to: string[], event: NoticeEvent) => {
+          const text = event === 'turn' ? turnSummary : reply;
           for (const r of new Set(to)) {
             if (r !== id && this.driver.has(r)) {
-              this.enqueueNotice(id, r, event, reply);
+              this.enqueueNotice(id, r, event, text);
               toPump.add(r);
             }
           }
@@ -3179,7 +3388,7 @@ export class Messaging extends EventEmitter {
             const inCohort = !isBlocker && !settledByStop && initialBriefRead ? inActiveCohort : undefined;
             let notifyParent = Boolean(meta.parent) && !settledByStop && initialBriefRead;
             if (inCohort && meta.parent && this.missions) {
-              const settlement = this.missions.recordCohortChildSettled(id, oneLine(reply ?? 'Finished turn.', 400));
+              const settlement = this.missions.recordCohortChildSettled(id, oneLine(turnSummary ?? 'Finished turn.', 400));
               this.db.sql.prepare('DELETE FROM agent_mail WHERE to_session = ? AND id = ?').run(id, `brief:${id}`);
               this.onMissionChange?.();
               notifyParent = false;
@@ -3329,6 +3538,34 @@ export class Messaging extends EventEmitter {
       this.reconcileAbandonedCohortsForParent(id);
     }
     for (const targetId of toPump) void this.pump(targetId);
+  }
+
+  /**
+   * Air-gapped worker brief handoff: when a child session has a committed TurnBrief matching or
+   * since its latest turn, prefer that concise executive brief over raw verbose reply output.
+   * Falls back cleanly to raw reply when no matching committed brief exists.
+   */
+  private resolveWorkerTurnSummary(
+    sessionId: string,
+    turnAt: number | undefined,
+    rawReply: string | undefined,
+  ): string | undefined {
+    const brief = this.briefStore?.latestForSession(sessionId);
+    if (brief?.text) {
+      const briefAt = brief.turnAt ?? brief.createdAt;
+      const rawDigest = rawReply ? computeReplyDigest(rawReply) : undefined;
+      const matchesDigest = Boolean(brief.replyDigest && rawDigest && brief.replyDigest === rawDigest);
+      if (turnAt !== undefined) {
+        // Require the committed brief to belong to this turn (never let an older turn's identical "Done" digest override turnAt).
+        const matchesTime = briefAt !== undefined && briefAt >= turnAt;
+        if (matchesTime && (!brief.replyDigest || !rawDigest || matchesDigest)) {
+          return brief.text;
+        }
+      } else if (matchesDigest) {
+        return brief.text;
+      }
+    }
+    return rawReply;
   }
 
   /** Inserts a notice inside an active SQLite transaction. */

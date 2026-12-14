@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CryptoKit
 import ImageIO
+import UniformTypeIdentifiers
 import Metal
 import IOSurface
 import ScreenCaptureKit
@@ -193,6 +194,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     // MARK: - Core State
 
     private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue?
     private let lock = NSLock()
     /// Serializes tracked compile process registration, launch, and cancellation so a cancel can never
     /// race between setting `activeCompileProc` and calling `proc.run()`.
@@ -253,6 +255,8 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     private var _latestTexture: MTLTexture?
     private var _retainedIOSurface: IOSurface?
     private var _retainedCVMetalTexture: CVMetalTexture?
+    private var _frameLeaseCountsByGen: [UInt64: Int] = [:]
+    private var _deferredFrameAckRunByGen: [UInt64: HelperRun] = [:]
     private var _latestHelperFrameGen: UInt64 = 0
     private var _textureRunKey: String? = nil
     private var _buildPhase: SwiftUIBuildPhase = .idle
@@ -276,25 +280,47 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     private var activeSimName: String = ""
     private var simStreamGen: UInt64 = 0
 
+    /// Strictly human-authorized, PID-exact local SwiftPM Mac App runner.
+    let liveMacAppRunner: LiveMacAppRunner
+
     var onFrameAvailable: (() -> Void)?
     var onStateChanged: (() -> Void)?
 
     // MARK: - SwiftUIPreviewTextureProvider
 
-    var latestTexture: MTLTexture? { lock.withLock { _latestTexture } }
+    var latestTexture: MTLTexture? {
+        if let macTex = liveMacAppRunner.latestTexture, liveMacAppRunner.activeRunKey != nil {
+            return macTex
+        }
+        return lock.withLock { _latestTexture }
+    }
     var buildPhase: SwiftUIBuildPhase { lock.withLock { _buildPhase } }
-    var activeRunKey: String? { lock.withLock { _activeRunKey } }
-    var textureRunKey: String? { lock.withLock { _textureRunKey } }
+    var activeRunKey: String? {
+        if let macKey = liveMacAppRunner.activeRunKey {
+            return macKey
+        }
+        return lock.withLock { _activeRunKey }
+    }
+    var textureRunKey: String? {
+        if let macTexKey = liveMacAppRunner.textureRunKey {
+            return macTexKey
+        }
+        return lock.withLock { _textureRunKey }
+    }
     var statusNote: String { lock.withLock { _statusNote } }
     var diagnostics: [SwiftUICompileDiagnostic] { lock.withLock { _diagnostics } }
     var frameCount: UInt64 { lock.withLock { _frameCount } }
     var compileDurationMs: Int { lock.withLock { _compileDurationMs } }
     var isSimulatorStreaming: Bool { lock.withLock { _isSimulatorStreaming } }
 
-    /// Acquires the live texture (if `textureRunKey == expectedRunKey`) and returns a GPU-completion
-    /// callback that keeps the backing `IOSurface`/`CVMetalTexture` alive until Metal finishes sampling
-    /// and only then acknowledges `frameGen` to the isolated helper for safe buffer recycling.
+    /// Acquires the live texture (if `textureRunKey == expectedRunKey`) and returns a reference-counted
+    /// GPU-completion callback that keeps the backing `IOSurface`/`CVMetalTexture` alive until ALL GPU
+    /// consumers (renderer + any active PNG snapshot readback) finish, and only then acknowledges `frameGen`
+    /// to the isolated helper for safe buffer recycling.
     func acquireFrameForGPU(expectedRunKey: String) -> (texture: MTLTexture, onGPUComplete: @Sendable () -> Void)? {
+        if liveMacAppRunner.textureRunKey == expectedRunKey, let macTex = liveMacAppRunner.latestTexture {
+            return (macTex, {})
+        }
         struct RetainedOwners: @unchecked Sendable {
             let ioSurface: IOSurface?
             let cvTexture: CVMetalTexture?
@@ -303,30 +329,51 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         }
         let acquired: (MTLTexture, RetainedOwners)? = lock.withLock {
             guard _textureRunKey == expectedRunKey, let tex = _latestTexture else { return nil }
+            let run = (activeRun?.runKey == expectedRunKey) ? activeRun : nil
+            let gen = _latestHelperFrameGen
+            if gen > 0, let run {
+                _frameLeaseCountsByGen[gen, default: 0] += 1
+                _deferredFrameAckRunByGen[gen] = run
+            }
             let owners = RetainedOwners(
                 ioSurface: _retainedIOSurface,
                 cvTexture: _retainedCVMetalTexture,
-                run: (activeRun?.runKey == expectedRunKey) ? activeRun : nil,
-                frameGen: _latestHelperFrameGen
+                run: run,
+                frameGen: gen
             )
             return (tex, owners)
         }
         guard let (tex, owners) = acquired else { return nil }
-        return (tex, {
-            _ = owners.ioSurface
-            _ = owners.cvTexture
-            if owners.frameGen > 0, let run = owners.run {
-                run.enqueueCommand(["type": "frameAck", "gen": owners.frameGen])
+        return (tex, { [weak self] in
+            withExtendedLifetime(owners) {
+                guard let self, owners.frameGen > 0 else { return }
+                let runToAck: HelperRun? = self.lock.withLock {
+                    let cur = self._frameLeaseCountsByGen[owners.frameGen] ?? 0
+                    if cur <= 1 {
+                        self._frameLeaseCountsByGen.removeValue(forKey: owners.frameGen)
+                        return self._deferredFrameAckRunByGen.removeValue(forKey: owners.frameGen) ?? owners.run
+                    }
+                    self._frameLeaseCountsByGen[owners.frameGen] = cur - 1
+                    return nil
+                }
+                if let runToAck {
+                    runToAck.enqueueCommand(["type": "frameAck", "gen": owners.frameGen])
+                }
             }
         })
     }
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, commandQueue: MTLCommandQueue? = nil) {
         self.device = device
+        self.commandQueue = commandQueue ?? device.makeCommandQueue()
+        self.liveMacAppRunner = LiveMacAppRunner(device: device)
         super.init()
         var cache: CVMetalTextureCache?
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
         self.simTextureCache = cache
+        self.liveMacAppRunner.onFrameAvailable = { [weak self] in
+            self?.onFrameAvailable?()
+        }
     }
 
     deinit {
@@ -358,6 +405,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         oldRemote?.stop()
         cancelActiveCompileProcess()
         stopSimulatorStream()
+        liveMacAppRunner.stop()
         notifyStateChanged()
     }
 
@@ -386,10 +434,11 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             ]
             run?.enqueueCommand(payload)
             remote?.sendInput(payload)
+            liveMacAppRunner.updateViewport(sizePt: CGSize(width: clampedW, height: clampedH), scale: clampedScale)
         }
     }
 
-    func updateAppearance(lightMode: Bool) {
+    func updateAppearance(lightMode: Bool, force: Bool = false) {
         let (changed, run, remote, simUdid, gen) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?, String?, UInt64) in
             let diff = (lastLightMode != lightMode)
             lastLightMode = lightMode
@@ -397,7 +446,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
             let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey) ? activeRemoteRun : nil
             return (diff, matchingRun, matchingRemote, _isSimulatorStreaming ? activeSimUDID : nil, activeGen)
         }
-        guard changed else { return }
+        guard changed || force else { return }
         let payload: [String: Any] = ["type": "appearance", "mode": lightMode ? "light" : "dark"]
         run?.enqueueCommand(payload)
         remote?.sendInput(payload)
@@ -444,6 +493,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         oldRemote?.stop()
         cancelActiveCompileProcess()
         stopSimulatorStream()
+        liveMacAppRunner.stop()
         notifyStateChanged()
     }
 
@@ -1451,6 +1501,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         oldRemote?.stop()
         cancelActiveCompileProcess()
         stopSimulatorStream()
+        liveMacAppRunner.stop()
         notifyStateChanged()
 
         compileQueue.async { [weak self] in
@@ -1741,6 +1792,7 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         oldRemote?.stop()
         cancelActiveCompileProcess()
         stopSimulatorStream()
+        liveMacAppRunner.stop()
         notifyStateChanged()
 
         client.startRemoteSimulatorStream(
@@ -2111,6 +2163,154 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
         }
     }
 
+    /// Explicit 1-click single-shot snapshot of the current SwiftUI Preview / Mac App / Simulator GPU frame
+    /// strictly bound to `expectedRunKey` and `buildPhase == .running` as in-memory PNG bytes.
+    /// Uses a reference-counted GPU frame lease + `withExtendedLifetime` so the helper cannot recycle the
+    /// backing `IOSurface` until staging blit completion. Zero background capture, zero polling, zero disk writes.
+    func captureCurrentPreviewPNG(expectedRunKey: String? = nil) -> Data? {
+        if let expectedRunKey,
+           liveMacAppRunner.activeRunKey == expectedRunKey,
+           liveMacAppRunner.buildPhase == .running {
+            return liveMacAppRunner.captureCurrentFramePNG()
+        }
+        if expectedRunKey == nil,
+           liveMacAppRunner.activeRunKey != nil,
+           liveMacAppRunner.buildPhase == .running {
+            return liveMacAppRunner.captureCurrentFramePNG()
+        }
+
+        struct LeaseOwners {
+            let texture: MTLTexture
+            let ioSurface: IOSurface?
+            let cvTexture: CVMetalTexture?
+            let run: HelperRun?
+            let frameGen: UInt64
+        }
+
+        let leased: LeaseOwners? = lock.withLock {
+            guard _buildPhase == .running else { return nil }
+            if let expectedRunKey {
+                guard _activeRunKey == expectedRunKey, _textureRunKey == expectedRunKey else { return nil }
+            }
+            guard let tex = _latestTexture else { return nil }
+            let run = (activeRun?.runKey == _textureRunKey) ? activeRun : nil
+            let gen = _latestHelperFrameGen
+            if gen > 0, let run {
+                _frameLeaseCountsByGen[gen, default: 0] += 1
+                _deferredFrameAckRunByGen[gen] = run
+            }
+            return LeaseOwners(
+                texture: tex,
+                ioSurface: _retainedIOSurface,
+                cvTexture: _retainedCVMetalTexture,
+                run: run,
+                frameGen: gen
+            )
+        }
+        guard let leased else { return nil }
+        defer {
+            if leased.frameGen > 0 {
+                let runToAck: HelperRun? = lock.withLock {
+                    let cur = _frameLeaseCountsByGen[leased.frameGen] ?? 0
+                    if cur <= 1 {
+                        _frameLeaseCountsByGen.removeValue(forKey: leased.frameGen)
+                        return _deferredFrameAckRunByGen.removeValue(forKey: leased.frameGen) ?? leased.run
+                    }
+                    _frameLeaseCountsByGen[leased.frameGen] = cur - 1
+                    return nil
+                }
+                if let runToAck {
+                    runToAck.enqueueCommand(["type": "frameAck", "gen": leased.frameGen])
+                }
+            }
+        }
+
+        guard let commandQueue else { return nil }
+        let srcTex = leased.texture
+        let width = srcTex.width
+        let height = srcTex.height
+        guard width > 0, height > 0 else { return nil }
+        guard srcTex.pixelFormat == .bgra8Unorm || srcTex.pixelFormat == .bgra8Unorm_srgb else { return nil }
+
+        let stagingDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: srcTex.pixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        stagingDesc.usage = [.shaderRead]
+        stagingDesc.storageMode = .shared
+        guard let stagingTex = device.makeTexture(descriptor: stagingDesc),
+              let cmdBuf = commandQueue.makeCommandBuffer(),
+              let blit = cmdBuf.makeBlitCommandEncoder() else {
+            return nil
+        }
+
+        let completed: Bool = withExtendedLifetime(leased) {
+            blit.copy(
+                from: srcTex,
+                sourceSlice: 0,
+                sourceLevel: 0,
+                sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                sourceSize: MTLSize(width: width, height: height, depth: 1),
+                to: stagingTex,
+                destinationSlice: 0,
+                destinationLevel: 0,
+                destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+            )
+            blit.endEncoding()
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            return cmdBuf.status == .completed
+        }
+        guard completed else { return nil }
+
+        let bytesPerRow = width * 4
+        var pixelData = Data(count: bytesPerRow * height)
+        pixelData.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            stagingTex.getBytes(
+                base,
+                bytesPerRow: bytesPerRow,
+                from: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0
+            )
+        }
+
+        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )
+        guard let cgImage = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
     func captureSimulatorScreenshot(udid: String, completion: @escaping (Data?) -> Void) {
         guard Self.isValidUUID(udid) else {
             DispatchQueue.main.async { completion(nil) }
@@ -2148,6 +2348,12 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     }
 
     func sendMouse(type: String, normalizedX: CGFloat, normalizedY: CGFloat, clickCount: Int = 1, button: Int = 0) {
+        if liveMacAppRunner.buildPhase == .running, liveMacAppRunner.activeRunKey != nil {
+            if type == "mouseDown" {
+                liveMacAppRunner.forwardClick(normalizedX: normalizedX, normalizedY: normalizedY, doubleClick: clickCount >= 2)
+            }
+            return
+        }
         let (isSim, run, remote, sz) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?, CGSize) in
             let matchingRun = (activeRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRun : nil
             let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRemoteRun : nil
@@ -2197,6 +2403,10 @@ final class SwiftUIPreviewBridge: NSObject, SwiftUIPreviewTextureProvider, SCStr
     }
 
     func sendScroll(normalizedX: CGFloat, normalizedY: CGFloat, dx: CGFloat, dy: CGFloat) {
+        if liveMacAppRunner.buildPhase == .running, liveMacAppRunner.activeRunKey != nil {
+            liveMacAppRunner.forwardScroll(normalizedX: normalizedX, normalizedY: normalizedY, deltaY: dy)
+            return
+        }
         let (isSim, run, remote, sz) = lock.withLock { () -> (Bool, HelperRun?, RemoteHostRun?, CGSize) in
             let matchingRun = (activeRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRun : nil
             let matchingRemote = (activeRemoteRun?.runKey == _activeRunKey && _textureRunKey == _activeRunKey) ? activeRemoteRun : nil

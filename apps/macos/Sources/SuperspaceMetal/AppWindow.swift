@@ -49,6 +49,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var lastMagnification: CGFloat = 0
     private var pinchActive: Bool = false
     private var osrMouseDownActive: Bool = false
+    private var swiftuiSnapInFlight: Bool = false
     private var osrPressedButton: String = "left"
     private var lastOsrMousePt: (x: Double, y: Double) = (0, 0)
     private var textSelectionDragging: Bool = false
@@ -120,6 +121,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var voiceModeInterruptedHeardExcerpt: (sessionId: String, text: String)? = nil
     private var voiceModeLastTTSEndedAt: CFAbsoluteTime = 0
     private var voiceModeApprovalTarget: (sessionId: String, requestId: String, revision: String?)? = nil
+    private var voiceModeDecisionTargetAtSpeechStart: VoiceModeCompanionTarget? = nil
     private var voiceModeStreamTurnGen: UInt64 = 0
     private var prevLivePhaseForVoiceMode: String = "idle"
     private var announcedPendingRequestIds: Set<String> = []
@@ -158,6 +160,28 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var ambientDragCenterOffset: CGPoint = .zero
     private var ambientDragDeferredAction: HitAction? = nil
     private var ambientDragFocusComposerOnTap: Bool = false
+    private var ambientSnapGeneration: UInt64 = 0
+
+    private var hasBlockingModalOpen: Bool {
+        renderer.commandPalette.isOpen
+            || state.settingsOpen
+            || state.newSessionSheet.isOpen
+            || state.pairHostSheet.isOpen
+            || state.voiceModeActive
+    }
+
+    private func isAmbientExplicitActionButton(hit: HitRegion?, capsuleRect capRect: CGRect) -> Bool {
+        guard let hit else { return false }
+        switch hit.action {
+        case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
+             .removePendingAttachment, .toggleSlot, .stageClipboardContext, .snapFrontmostExternalApp:
+            return true
+        case .toggleSpaceSummon:
+            return state.ambientPillSpring.position >= 0.45 && hit.rectPt.midX > capRect.minX + 64
+        default:
+            return false
+        }
+    }
 
     private var isCollapsedAmbientSky: Bool {
         state.presentationMode == .osPlane && state.spaceSummonSpring.position < 0.15
@@ -193,7 +217,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         self.osrBridge = osr
         let appBridge = ScreenCaptureWindowBridge(device: device)
         self.appWindowBridge = appBridge
-        let swBridge = SwiftUIPreviewBridge(device: device)
+        let swBridge = SwiftUIPreviewBridge(device: device, commandQueue: queue)
         self.swiftuiBridge = swBridge
         let metalRenderer = try MetalRenderer(
             device: device,
@@ -211,7 +235,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             client: client,
             selection: metalRenderer.selection,
             commandPalette: metalRenderer.commandPalette,
-            chatVirtualizer: metalRenderer.chatVirtualizer
+            chatVirtualizer: metalRenderer.chatVirtualizer,
+            terminalProvider: self.terminalPTY
         )
         super.init(frame: frame)
         self.controller.hostDelegate = self
@@ -384,18 +409,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         swiftuiBridge.onStateChanged = { [weak self] in
             guard let self else { return }
-            self.state.swiftuiBuildPhase = self.swiftuiBridge.buildPhase
-            self.state.markDirty()
+            self.controller.notifySwiftUIBuildPhaseChanged(self.swiftuiBridge.buildPhase)
+            self.requestRender()
+        }
+        swiftuiBridge.liveMacAppRunner.onStateChanged = { [weak self] phase, pid, note, diags, rawErr in
+            guard let self else { return }
+            self.state.macAppRunningPID = pid
+            self.state.macAppStatusNote = note
+            self.state.macAppBuildDiagnostics = diags
+            self.state.macAppRawErrorOutput = rawErr
+            self.controller.notifyMacAppBuildPhaseChanged(phase)
             self.requestRender()
         }
         state.swiftuiIsRemoteHost = client.isTailnetHost
         state.onSwiftUISlotClosed = { [weak self] in
-            self?.swiftuiBridge.stopAll(clearTexture: false)
+            guard let self else { return }
+            self.swiftuiBridge.stopAll(clearTexture: false)
+            self.state.macAppBuildPhase = .idle
+            self.state.macAppRunningPID = nil
         }
         state.onSwiftUISessionChanged = { [weak self] in
             guard let self else { return }
-            if self.state.swiftuiPreviewMode == .projectPreview {
+            if self.state.swiftuiPreviewMode == .projectPreview || self.state.swiftuiPreviewMode == .macApp {
                 self.swiftuiBridge.stopAll(clearTexture: true)
+                self.state.macAppBuildPhase = .idle
+                self.state.macAppRunningPID = nil
             }
         }
         client.onSpaceArtifactsUpdated = { [weak self] autoPresentId in
@@ -414,6 +452,33 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.state.markDirty()
                 self.requestRender()
             }
+            // Opt-in Follow Living Proof: smoothly follow newly presented artifacts without clobbering when OFF.
+            if self.state.followProofEnabled,
+               let aid = autoPresentId, !aid.isEmpty,
+               let art = self.state.resolvedSpaceArtifact(id: aid) {
+                let kind: ProofSignalKind = (art.kind == "swiftui") ? .swiftuiPreview : .artifact
+                self.controller.onProofSignalArrived(
+                    kind: kind,
+                    label: art.title,
+                    artifactId: art.id,
+                    sessionId: art.sessionId,
+                    revisionKey: "rev:\(art.revision)"
+                )
+                self.requestRender()
+            }
+        }
+        client.onSessionChangesUpdated = { [weak self] sid, changes in
+            guard let self else { return }
+            guard self.state.followProofEnabled, !changes.files.isEmpty else { return }
+            let noun = changes.files.count == 1 ? "changed file" : "changed files"
+            let diffSig = changes.files.map { "\($0.path):\($0.added):\($0.removed)" }.joined(separator: ",")
+            self.controller.onProofSignalArrived(
+                kind: .diffs,
+                label: "\(changes.files.count) \(noun)",
+                sessionId: sid,
+                revisionKey: "diffs:\(diffSig)"
+            )
+            self.requestRender()
         }
         state.onRefreshAppWindows = { [weak self] in
             guard let self else { return }
@@ -442,6 +507,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        state.onFocusAppWindowOnly = { [weak self] windowID in
+            guard let self else { return }
+            if let info = self.state.availableAppWindows.first(where: { $0.windowID == windowID }),
+               let app = NSRunningApplication(processIdentifier: info.pid) {
+                app.activate(options: [])
+            }
+        }
         state.onRequestScreenCapturePermission = { [weak self] in
             guard let self else { return }
             self.appWindowBridge.requestPermission()
@@ -469,6 +541,300 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.selectedAppWindowID = nil
             self.state.markDirty()
             self.requestRender()
+        }
+        state.onSnapWebPreviewToChat = { [weak self] in
+            guard let self else { return }
+            let initiatingSessionId = self.state.activeSessionId
+            let initiatingHostOrigin = self.client.originString
+            let bridge = self.osrBridge
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let png = bridge.captureCurrentFramePNG()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    // Session & host guard: never stage a snapshot into a switched session or different host.
+                    guard self.state.activeSessionId == initiatingSessionId,
+                          self.client.originString == initiatingHostOrigin else {
+                        return
+                    }
+                    guard let png, !png.isEmpty else {
+                        self.state.composerStatusNote = "No live web preview frame available"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                        self.state.markDirty()
+                        self.requestRender()
+                        return
+                    }
+                    let suffix = (self.state.webPreviewViewportMode == .iphone) ? "iphone" : "desktop"
+                    let fileName = "web-preview-\(suffix).png"
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: png,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.state.pendingAttachments.append(att)
+                        if att.isImage {
+                            self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                        }
+                        self.state.composerStatusNote = "Snapped Web Preview"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                        self.controller.setFocus(.composer)
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                    }
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
+        }
+        state.onSnapSwiftUIPreviewToChat = { [weak self] in
+            guard let self else { return }
+            guard !self.swiftuiSnapInFlight else { return }
+            let expectedRunKey = self.state.expectedSwiftUIRunKey
+            guard let expectedRunKey,
+                  self.swiftuiBridge.buildPhase == .running,
+                  self.swiftuiBridge.activeRunKey == expectedRunKey else {
+                self.state.composerStatusNote = "No live SwiftUI preview frame available"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                self.state.markDirty()
+                self.requestRender()
+                return
+            }
+            let initiatingSessionId = self.state.activeSessionId
+            let initiatingHostOrigin = self.client.originString
+            let previewMode = self.state.swiftuiPreviewMode
+            let bridge = self.swiftuiBridge
+            self.swiftuiSnapInFlight = true
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let png = bridge.captureCurrentPreviewPNG(expectedRunKey: expectedRunKey)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.swiftuiSnapInFlight = false
+                    // Session, host, and preview identity guard: never stage a snapshot into a switched session,
+                    // different host, or superseded/failed preview run.
+                    guard self.state.activeSessionId == initiatingSessionId,
+                          self.client.originString == initiatingHostOrigin,
+                          self.state.expectedSwiftUIRunKey == expectedRunKey,
+                          self.swiftuiBridge.buildPhase == .running else {
+                        return
+                    }
+                    guard let png, !png.isEmpty else {
+                        self.state.composerStatusNote = "No live SwiftUI preview frame available"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                        self.state.markDirty()
+                        self.requestRender()
+                        return
+                    }
+                    let fileName: String = {
+                        switch previewMode {
+                        case .projectPreview: return "swiftui-preview.png"
+                        case .artifact: return "swiftui-artifact.png"
+                        case .macApp: return "mac-app-preview.png"
+                        case .simulator: return "simulator-preview.png"
+                        }
+                    }()
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: png,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.state.pendingAttachments.append(att)
+                        if att.isImage {
+                            self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                        }
+                        self.state.composerStatusNote = "Snapped SwiftUI Preview"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                        // Preserve newer modal/palette/voice focus if the user opened one while capture ran.
+                        let modalOwnsFocus = self.state.newSessionSheet.isOpen
+                            || self.state.pairHostSheet.isOpen
+                            || self.renderer.commandPalette.isOpen
+                            || self.state.voiceModeActive
+                            || self.state.showOrbQuickMenu
+                        if !modalOwnsFocus {
+                            self.controller.setFocus(.composer)
+                        }
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                    }
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
+        }
+        client.onSessionFilesUpdated = { [weak self] in
+            guard let self else { return }
+            if self.renderer.commandPalette.isOpen && self.renderer.commandPalette.isFileMode {
+                self.renderer.commandPalette.updateQuery(self.renderer.commandPalette.query, state: self.state)
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+        state.onSnapCapturedAppWindow = { [weak self] in
+            guard let self else { return }
+            let rawApp = self.state.capturedAppWindow?.appName ?? "window"
+            let initSessionId = self.state.activeSessionId
+            let initOrigin = self.client.originString
+            let bridge = self.appWindowBridge
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let png = bridge.captureCurrentFramePNG()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    // Never stage a delayed capture into a different session or host!
+                    guard self.state.activeSessionId == initSessionId,
+                          self.client.originString == initOrigin else {
+                        return
+                    }
+                    guard let png, !png.isEmpty else {
+                        self.state.composerStatusNote = "No live window frame available"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                        self.state.markDirty()
+                        self.requestRender()
+                        return
+                    }
+                    let safeBase = rawApp
+                        .lowercased()
+                        .replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                    let fileName = (safeBase.isEmpty ? "window" : safeBase) + "-snapshot.png"
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: png,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.state.pendingAttachments.append(att)
+                        if att.isImage {
+                            self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                        }
+                        self.state.composerStatusNote = "Window snapshot attached"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                        self.controller.setFocus(.composer)
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                    }
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
+        }
+        controller.onStageClipboardContext = { [weak self] in
+            guard let self else { return }
+            let pb = NSPasteboard.general
+            // Strict image-or-text extraction ONLY for Ambient Clipboard (explicitly ignores copied Finder file URLs
+            // so a copied 20 MiB PDF or large file never bypasses the 8,000-char text staging cap!).
+            var rawImageData: Data? = nil
+            var imageMime = "image/png"
+            var imageExt = "png"
+            if let png = pb.data(forType: .png), !png.isEmpty {
+                rawImageData = png
+            } else if let tiff = pb.data(forType: .tiff), !tiff.isEmpty,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let converted = rep.representation(using: .png, properties: [:]) {
+                rawImageData = converted
+            } else if let jpeg = pb.data(forType: NSPasteboard.PasteboardType("public.jpeg")), !jpeg.isEmpty {
+                rawImageData = jpeg
+                imageMime = "image/jpeg"
+                imageExt = "jpg"
+            }
+
+            if let imgData = rawImageData {
+                let res = AttachmentValidator.validateAndCreate(
+                    name: "clipboard.\(imageExt)",
+                    mimeType: imageMime,
+                    data: imgData,
+                    existing: self.state.pendingAttachments
+                )
+                switch res {
+                case .success(let att):
+                    self.addPendingAttachments([att], error: nil)
+                    self.state.ambientPointerHovering = true
+                    self.state.syncAmbientPillSpring()
+                    self.state.composerStatusNote = "Staged clipboard image"
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                    if !self.hasBlockingModalOpen {
+                        self.controller.setFocus(.composer)
+                    }
+                case .failure(let err):
+                    self.state.composerStatusNote = err.localizedDescription
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                    self.state.markDirty()
+                }
+                self.requestRender()
+                return
+            }
+
+            // Ignore pure Finder file URL pastes (which also put filenames on `.string` in some apps) unless plain text exists without file URLs.
+            let hasFileURL = (pb.types?.contains(.fileURL) == true)
+            if !hasFileURL, let text = pb.string(forType: .string) {
+                _ = self.controller.stageClipboardText(text)
+            } else if hasFileURL {
+                self.state.composerStatusNote = "Copy text or an image (drag files into chat to attach)"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                self.state.markDirty()
+            } else {
+                self.state.composerStatusNote = "Clipboard is empty"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
+                self.state.markDirty()
+            }
+            self.requestRender()
+        }
+        controller.onSnapFrontmostExternalApp = { [weak self] in
+            guard let self else { return }
+            self.ambientSnapGeneration &+= 1
+            let snapGen = self.ambientSnapGeneration
+            let initiatingSessionId = self.state.activeSessionId
+            let initiatingHostURL = self.state.hostURL
+            let preferredPID = self.spaceSurfaceController.lastExternalFrontmostPID
+            self.appWindowBridge.captureFrontmostExternalWindowPNG(preferredPID: preferredPID) { [weak self] result in
+                guard let self else { return }
+                // Discard stale async completions if session, host, or a newer snap superseded this request.
+                guard self.ambientSnapGeneration == snapGen,
+                      self.state.activeSessionId == initiatingSessionId,
+                      self.state.hostURL == initiatingHostURL else {
+                    return
+                }
+                switch result {
+                case .success(let payload):
+                    let safeBase = payload.appName
+                        .lowercased()
+                        .replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                    let fileName = (safeBase.isEmpty ? "app" : safeBase) + "-snap.png"
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: payload.pngData,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.state.pendingAttachments.append(att)
+                        if att.isImage {
+                            self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                        }
+                        self.state.ambientPointerHovering = true
+                        self.state.syncAmbientPillSpring()
+                        self.state.composerStatusNote = "Snapped \(payload.appName)"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                        if !self.hasBlockingModalOpen {
+                            self.controller.setFocus(.composer)
+                        }
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                    }
+                case .failure(let err):
+                    self.state.composerStatusNote = err.localizedDescription
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.6
+                }
+                self.state.markDirty()
+                self.requestRender()
+            }
         }
         terminalPTY.onOutput = { [weak self] in
             self?.requestRender()
@@ -621,6 +987,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.onStopSpeaking = { [weak self] in
             self?.voiceOutput.stop(fadeMs: 25)
         }
+        state.onAuditionVoicePersona = { [weak self] persona in
+            guard let self, !self.inHarnessMode else { return }
+            let sample = "Hi, I'm \(persona.displayName). Ready when you are."
+            self.voiceOutput.speak(
+                text: sample,
+                entryId: "audition-\(persona.rawValue)",
+                voice: persona,
+                sanitize: false,
+                summaryMode: false,
+                using: self.client
+            )
+        }
+        state.onTriggerVoicePulse = { [weak self] brief in
+            guard let self, !self.inHarnessMode else { return }
+            let trimmed = brief.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            self.voiceOutput.speak(
+                text: trimmed,
+                entryId: "voice-pulse-\(Int(Date().timeIntervalSince1970 * 1000))",
+                voice: self.state.voiceReplyPersona,
+                sanitize: false,
+                summaryMode: false,
+                using: self.client
+            )
+        }
         voiceOutput.onSpeakingStateChanged = { [weak self] isSpeaking, entryId, spokenText in
             guard let self else { return }
             self.state.isSpeakingReply = isSpeaking
@@ -744,8 +1135,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let attachments = state.pendingAttachments
         guard !payload.isEmpty || !attachments.isEmpty else { return }
 
-        if attachments.isEmpty && handleAppWindowIntentIfMatched(for: payload) {
+        // Never allow untrusted repository snippets / review drafts to trigger native app actions.
+        let hasStructuredRepoDraft = state.composerContainsRepoCode
+            || payload.contains("Review notes:\n- `")
+            || payload.contains("```")
+        if attachments.isEmpty && !hasStructuredRepoDraft && handleAppWindowIntentIfMatched(for: payload) {
             state.composerEditor.clear()
+            state.composerContainsRepoCode = false
             state.composerHeightPt = 44
             resetCaretBlinkTimer()
             state.markDirty()
@@ -770,6 +1166,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             renderer.imageCache.remove(forKey: "pending/\(att.id)")
         }
         state.composerEditor.clear()
+        state.composerContainsRepoCode = false
         state.composerHeightPt = 44
         resetCaretBlinkTimer()
         state.markDirty()
@@ -1272,6 +1669,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         voiceModeFallbackSpeakWorkItem?.cancel()
         voiceModeFallbackSpeakWorkItem = nil
         voiceModeUtteranceSessionId = state.activeSessionId
+        voiceModeDecisionTargetAtSpeechStart = state.lastVoiceModeVisibleDecisionTarget
         if let sid = state.activeSessionId, let pending = state.pendingRequests.first {
             voiceModeApprovalTarget = (sessionId: sid, requestId: pending.requestId, revision: pending.revision)
         } else {
@@ -1287,12 +1685,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             voiceOutput.stop(fadeMs: 20)
         }
         state.voiceModeLastSpokenText = nil
-        // Never cancel an actionable approval/question card when the user speaks aloud while reading it!
-        if state.pendingRequests.isEmpty && state.livePendingCount == 0,
-           (state.livePhase == "working" || state.livePhase == "starting"),
-           let sid = state.activeSessionId, !sid.isEmpty {
-            interruptOngoingVoiceModeTurn(sessionId: sid)
-        }
+        // Defer server-side session interruption until speech is classified as a replacement prompt
+        // (so Voice Pulse read-only commands like "brief me" or "show proof" NEVER kill a working agent!).
         state.markDirty()
         requestRender()
     }
@@ -1677,6 +2071,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if let udid = state.selectedSimulatorUDID {
                 selectSwiftUISimulator(udid)
             }
+        case .macApp:
+            // Strict human-authorization gate: Mac App targets ONLY build/run via explicit `.buildAndRunMacApp` clicks.
+            break
         }
     }
 
@@ -1911,6 +2308,28 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         swiftuiBridge.sendSimulatorButton(name)
     }
 
+    func setSwiftUISimulatorAppearance(lightMode: Bool) {
+        swiftuiBridge.updateAppearance(lightMode: lightMode, force: true)
+    }
+
+    func buildAndRunMacApp(packageDir: String, targetName: String) {
+        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+        let sizePt = renderer.lastScene?.swiftuiTextureViewportRectPt?.size
+            ?? renderer.lastScene?.swiftuiSlotRectPt?.size
+            ?? CGSize(width: max(480, bounds.width * 0.48), height: max(360, bounds.height - 96))
+        swiftuiBridge.liveMacAppRunner.buildAndRun(
+            packageDir: packageDir,
+            targetName: targetName,
+            workspaceRoot: state.activeSessionCwd,
+            targetSizePt: sizePt,
+            scale: scale
+        )
+    }
+
+    func stopMacApp() {
+        swiftuiBridge.liveMacAppRunner.stop()
+    }
+
     func stopSwiftUIPreview() {
         swiftuiBridge.stopAll(clearTexture: true)
     }
@@ -1938,6 +2357,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             ) {
             case .success(let att):
                 self.state.pendingAttachments.append(att)
+                if att.isImage {
+                    self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                }
                 self.state.composerStatusNote = "Attached \(devName) frame to composer"
                 self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
                 self.controller.setFocus(.composer)
@@ -1955,19 +2377,30 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     func sendSwiftUIDiagnosticsToAgent() {
-        let diags = swiftuiBridge.diagnostics
+        let diags: [SwiftUICompileDiagnostic]
+        let fallbackNote: String
         let targetTitle: String
         switch state.swiftuiPreviewMode {
         case .artifact:
+            diags = swiftuiBridge.diagnostics
+            fallbackNote = swiftuiBridge.statusNote
             targetTitle = state.activeSwiftUIArtifact?.title ?? "SwiftUI Artifact"
         case .projectPreview:
+            diags = swiftuiBridge.diagnostics
+            fallbackNote = swiftuiBridge.statusNote
             targetTitle = state.swiftuiProjectPreviews.first(where: { $0.id == state.selectedSwiftUIProjectPreviewId })?.title ?? "SwiftUI Preview"
         case .simulator:
+            diags = swiftuiBridge.diagnostics
+            fallbackNote = swiftuiBridge.statusNote
             targetTitle = state.swiftuiSimulators.first(where: { $0.udid == state.selectedSimulatorUDID })?.name ?? "iOS Simulator"
+        case .macApp:
+            diags = state.macAppBuildDiagnostics
+            fallbackNote = state.macAppRawErrorOutput.isEmpty ? state.macAppStatusNote : state.macAppRawErrorOutput
+            targetTitle = state.selectedMacAppTarget?.name ?? "Mac App"
         }
         let lines = diags.prefix(6).map { "Line \($0.line):\($0.column) [\($0.severity)]: \($0.message)" }
-        let body = lines.isEmpty ? swiftuiBridge.statusNote : lines.joined(separator: "\n")
-        let prompt = "Fix this SwiftUI build error in \(targetTitle):\n```\n\(body)\n```"
+        let body = lines.isEmpty ? fallbackNote : lines.joined(separator: "\n")
+        let prompt = "Fix this Swift build error in \(targetTitle):\n```\n\(body)\n```"
         prefillComposer(prompt)
     }
 
@@ -1976,7 +2409,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let vp = renderer.lastScene?.swiftuiTextureViewportRectPt ?? renderer.lastScene?.swiftuiSlotRectPt {
             swiftuiBridge.updateViewport(sizePt: vp.size, scale: scale)
         }
-        swiftuiBridge.updateAppearance(lightMode: state.lightModeTarget)
+        swiftuiBridge.updateAppearance(lightMode: state.effectiveSwiftUIPreviewLightMode)
     }
 
     func selectPreviewURL(_ url: URL) {
@@ -2163,6 +2596,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self, !self.inHarnessMode else { return }
             self.controller.handle(action: .toggleSpaceSummon)
         }
+        if let displayKey = SpaceSurfaceController.displayKey(for: win.screen ?? NSScreen.main) {
+            state.setActiveDisplayKey(displayKey)
+        }
 
         // Strictly on-demand: do NOT eagerly boot Chromium OSR or PTY unless those slots are open!
         syncOSRLifecycle()
@@ -2200,7 +2636,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             object: win,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.window != nil else { return }
+            guard let self, let currentWindow = self.window else { return }
+            if let displayKey = SpaceSurfaceController.displayKey(for: currentWindow.screen ?? NSScreen.main) {
+                self.state.setActiveDisplayKey(displayKey)
+            }
             self.startDisplayLink()
             self.preSizeOSRForTargetLayout(immediate: true)
             self.syncAppWindowTargetSize()
@@ -2343,6 +2782,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         voiceOutput.stop(fadeMs: 0)
         voiceRecorder.cancel()
         osrBridge.stopForProcessExit()
+        swiftuiBridge.stopAll(clearTexture: true)
         appWindowBridge.stopCapture()
         terminalPTY.stop()
         remoteTerminal?.stop()
@@ -2429,7 +2869,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// Enables Frame-0 Target-Size Pre-Sizing so Chromium reflows asynchronously during the ~250ms
     /// spring flight instead of waiting ~1s for `expansionSpring.isSettled`.
     private func targetWebSlotSizePt() -> CGSize? {
-        targetSlotSizePt(for: .web)
+        guard let raw = targetSlotSizePt(for: .web) else { return nil }
+        if state.webPreviewViewportMode == .iphone {
+            return CGSize(
+                width: min(WebPreviewViewportMode.iPhoneViewportWidthPt, raw.width),
+                height: raw.height
+            )
+        }
+        return raw
     }
 
     private func targetAppWindowSlotSizePt() -> CGSize? {
@@ -2545,7 +2992,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         switch cmd {
         case .activatePreviewPort:
             userRequestedPreviewPort = true
-        case .selectArtifact(let aid):
+        case .selectArtifact(let aid), .openArtifactFullscreen(let aid):
             if let art = state.spaceArtifacts.first(where: { $0.id == aid }),
                (art.kind == "visual" || art.kind == "preview") {
                 userRequestedPreviewPort = false
@@ -3064,6 +3511,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     override func mouseMoved(with event: NSEvent) {
         state.noteUserInput()
         let pt = convert(event.locationInWindow, from: nil)
+        state.hoverPointPt = pt
         requestRender()
 
         state.updateSkyOrbPointer(at: pt)
@@ -3077,17 +3525,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                       let capRect = renderer.lastScene?.capsuleRectPt,
                       capRect.insetBy(dx: -4, dy: -4).contains(pt) {
                 let hit = topHitRegion(at: pt)
-                let isExplicitActionButton: Bool = {
-                    guard let hit else { return false }
-                    switch hit.action {
-                    case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute, .removePendingAttachment:
-                        return true
-                    case .toggleSpaceSummon:
-                        return state.ambientPillSpring.position >= 0.45 && hit.rectPt.midX > capRect.minX + 64
-                    default:
-                        return false
-                    }
-                }()
+                let isExplicitActionButton = isAmbientExplicitActionButton(hit: hit, capsuleRect: capRect)
                 if isExplicitActionButton {
                     NSCursor.arrow.set()
                 } else if let hit, case .focusComposer = hit.action, !state.voiceModeActive, !state.composerEditor.isEmpty {
@@ -3123,11 +3561,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseExited(with event: NSEvent) {
+        let hadHover = (state.hoverPointPt != nil)
+        state.hoverPointPt = nil
         state.updateSkyOrbPointer(at: nil)
         updateVisionMenuBarHover(at: nil)
         updateFloatingResizeHandles(at: nil, dragging: activeResizeDivider)
         if activeResizeDivider == nil {
             NSCursor.arrow.set()
+        }
+        if hadHover {
+            state.markDirty()
+            requestRender()
         }
     }
 
@@ -3153,8 +3597,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let maxCenterY = max(minCenterY, H - max(edgePad, CGFloat(state.safeArea.bottom) + 12) - capSize.height * 0.5)
                 let desiredCenterX = max(minCenterX, min(maxCenterX, pt.x - ambientDragCenterOffset.x))
                 let desiredCenterY = max(minCenterY, min(maxCenterY, pt.y - ambientDragCenterOffset.y))
-                state.ambientAnchorNormX = Double(desiredCenterX / W)
-                state.ambientAnchorNormY = Double(desiredCenterY / H)
+                state.commitAmbientAnchor(normX: Double(desiredCenterX / W), normY: Double(desiredCenterY / H))
                 state.markDirty()
                 requestRender()
             }
@@ -3253,18 +3696,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
            let capRect = renderer.lastScene?.capsuleRectPt,
            capRect.insetBy(dx: -8, dy: -8).contains(pt) {
             let region = topHitRegion(at: pt)
-            let isExplicitButton: Bool = {
-                guard let region else { return false }
-                switch region.action {
-                case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
-                     .removePendingAttachment:
-                    return true
-                case .toggleSpaceSummon:
-                    return state.ambientPillSpring.position >= 0.45 && region.rectPt.midX > capRect.minX + 64
-                default:
-                    return false
-                }
-            }()
+            let isExplicitButton = isAmbientExplicitActionButton(hit: region, capsuleRect: capRect)
             let isEditingExistingDraft: Bool = {
                 guard let region, case .focusComposer = region.action else { return false }
                 return !state.voiceModeActive && !state.composerEditor.isEmpty
@@ -3296,11 +3728,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         if let region = topHitRegion(at: pt) {
-            // While `⌘K` Command Palette is open, only allow executing a palette item or clicking inside the card
+            // While `⌘K` Command Palette is open, allow executing palette items, breadcrumb back, or dismissing outside
             if renderer.commandPalette.isOpen {
                 if case .executePaletteItem(let cmd) = region.action {
                     updatePreviewIntent(forPaletteCommand: cmd)
                     controller.executePaletteCommand(cmd)
+                    return
+                }
+                if case .exitPaletteActionPanel = region.action {
+                    controller.handle(action: .exitPaletteActionPanel)
                     return
                 }
                 if !paletteRect.contains(pt) {
@@ -3388,7 +3824,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Check native text selection in Chat / Diffs
         if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-            controller.setFocus(.none)
+            if let diffRect = renderer.lastScene?.diffsSlotRectPt, diffRect.contains(pt) {
+                controller.setFocus(.diffs)
+            } else {
+                controller.setFocus(.none)
+            }
             textSelectionDragging = renderer.selection.isDragging
             textSelectionPointerDownPt = pt
             textSelectionDidMove = false
@@ -3409,6 +3849,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.activeFullscreenSlotIndex = idx
             let kind = state.companionSlots[idx]
             if kind == .web, let webRect = webSlotRectPt() {
+                guard webRect.contains(pt) else {
+                    controller.setFocus(.none)
+                    return
+                }
                 controller.setFocus(.webPreview)
                 if state.presentationMode == .window && pt.y < 36 && state.expansionSpring.position > 0.5 && event.clickCount == 1 {
                     window?.performDrag(with: event)
@@ -3452,8 +3896,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
             if kind == .diffs {
+                controller.setFocus(.diffs)
                 if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-                    controller.setFocus(.none)
                     textSelectionDragging = renderer.selection.isDragging
                     textSelectionPointerDownPt = pt
                     textSelectionDidMove = false
@@ -3461,6 +3905,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     window?.makeFirstResponder(self)
                     return
                 }
+                if event.clickCount == 2 {
+                    controller.handle(action: .toggleFullscreen)
+                }
+                return
             }
         }
         controller.setFocus(.none)
@@ -3480,13 +3928,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             window?.performDrag(with: event)
             return
         }
+        if let appRect = renderer.lastScene?.approvalCardRectPt, appRect.contains(pt) {
+            return
+        }
         if let hitSlot = slotKindAndRect(at: pt) {
             state.activeFullscreenSlotIndex = hitSlot.index
             if hitSlot.kind == .web {
+                guard let webRect = webSlotRectPt(), webRect.contains(pt) else {
+                    controller.setFocus(.none)
+                    return
+                }
                 controller.setFocus(.webPreview)
                 osrMouseDownActive = true
                 osrPressedButton = "left"
-                let rel = clampedOSRPoint(for: pt, in: hitSlot.rect)
+                let rel = clampedOSRPoint(for: pt, in: webRect)
                 lastOsrMousePt = rel
                 osrBridge.sendMouseDown(
                     xPt: rel.x,
@@ -3518,8 +3973,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
             if hitSlot.kind == .diffs {
+                controller.setFocus(.diffs)
                 if renderer.selection.beginSelection(at: pt, clickCount: event.clickCount, atlas: renderer.atlas) {
-                    controller.setFocus(.none)
                     textSelectionDragging = renderer.selection.isDragging
                     textSelectionPointerDownPt = pt
                     textSelectionDidMove = false
@@ -3527,6 +3982,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     window?.makeFirstResponder(self)
                     return
                 }
+                if event.clickCount == 2 {
+                    controller.handle(action: .toggleFullscreen)
+                }
+                return
             }
         }
         controller.setFocus(.none)
@@ -3655,6 +4114,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             default:
                 break
             }
+        }
+        if state.showOrbQuickMenu {
+            controller.handle(action: .dismissOrbQuickMenu)
+            return
         }
         if state.expansionSpring.position < 0.5,
            !state.newSessionSheet.isOpen,
@@ -3834,11 +4297,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
+        if state.showOrbQuickMenu {
+            return
+        }
         // Route scroll wheel to the exact hovered companion slot
         if let hit = slotKindAndRect(at: pt) {
             switch hit.kind {
             case .web:
-                let rel = clampedOSRPoint(for: pt, in: hit.rect)
+                guard let webRect = renderer.lastScene?.webSlotRectPt, webRect.contains(pt) else {
+                    return
+                }
+                let rel = clampedOSRPoint(for: pt, in: webRect)
                 osrBridge.sendMouseWheel(
                     xPt: rel.x,
                     yPt: rel.y,
@@ -3848,10 +4317,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 )
                 return
 
+            case .flow:
+                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                applyScrollDelta(delta, precise: isPrecise, spring: &state.flowScrollSpring, currentValue: &state.flowScrollY, maxScroll: state.flowMaxScrollY)
+                state.flowScrollActivityTime = state.elapsedTime
+                return
+
             case .diffs:
                 let delta = -Double(event.scrollingDeltaY) * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.diffScrollSpring, currentValue: &state.diffScrollY, maxScroll: state.diffMaxScrollY)
                 state.diffScrollActivityTime = state.elapsedTime
+                return
+
+            case .fileViewer:
+                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                applyScrollDelta(delta, precise: isPrecise, spring: &state.fileViewerScrollSpring, currentValue: &state.fileViewerScrollY, maxScroll: state.fileViewerMaxScrollY)
+                state.fileViewerScrollActivityTime = state.elapsedTime
                 return
 
             case .surface:
@@ -3921,6 +4402,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         // Route scroll wheel to the Lineage Sidebar when hovering left of the chat column
+        if state.showOrbQuickMenu {
+            controller.handle(action: .dismissOrbQuickMenu)
+            return
+        }
         if state.expansionSpring.position < 0.5,
            let scene = renderer.lastScene,
            pt.x >= 0 && pt.x < CGFloat(scene.sidebarWidthPt) {
@@ -3950,6 +4435,26 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private func handleGlobalCommandShortcut(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard flags.contains(.command) else { return false }
+
+        // Ghostty-style `⌘↑` / `⌘↓` semantic prompt navigation when Terminal slot is focused
+        if state.terminalFocused
+            && state.companionSlots.contains(.terminal)
+            && !state.newSessionSheet.isOpen
+            && !state.pairHostSheet.isOpen
+            && !renderer.commandPalette.isOpen
+            && !flags.contains(.shift)
+            && !flags.contains(.option)
+            && !flags.contains(.control) {
+            if event.keyCode == 126 { // ⌘↑ previous semantic prompt
+                controller.jumpTerminalPrompt(direction: -1)
+                return true
+            }
+            if event.keyCode == 125 { // ⌘↓ next semantic prompt
+                controller.jumpTerminalPrompt(direction: 1)
+                return true
+            }
+        }
+
         let chars = (event.charactersIgnoringModifiers ?? "").lowercased()
 
         switch chars {
@@ -3966,10 +4471,43 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.handle(action: .toggleVoice)
             return true
         case "k":
-            controller.toggleCommandPalette()
+            if controller.commandPalette.isOpen {
+                if controller.commandPalette.isInActionPanel {
+                    _ = controller.commandPalette.exitActionPanel()
+                    state.markDirty()
+                } else if controller.commandPalette.enterActionPanel() {
+                    state.markDirty()
+                } else {
+                    controller.toggleCommandPalette()
+                }
+            } else {
+                controller.toggleCommandPalette()
+            }
+            return true
+        case "f" where flags.contains(.shift):
+            guard !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !renderer.commandPalette.isOpen,
+                  !state.settingsOpen,
+                  !state.companionSlots.contains(.settings),
+                  !state.voiceModeActive else {
+                return false
+            }
+            controller.handle(action: .toggleFollowProof)
             return true
         case "f":
-            controller.toggleFindBar()
+            // Never steal ⌘F from active modals or an already-open thread Find bar
+            if !state.newSessionSheet.isOpen
+                && !state.pairHostSheet.isOpen
+                && !renderer.commandPalette.isOpen
+                && !renderer.selection.searchOpen
+                && state.companionSlots.contains(.settings)
+                && !state.composerFocused
+                && !state.terminalFocused {
+                controller.focusSettingsSearch()
+            } else if state.isChatVisible {
+                controller.toggleFindBar()
+            }
             return true
         case "g" where renderer.selection.searchOpen:
             if flags.contains(.shift) {
@@ -3991,6 +4529,58 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 controller.setFocus(.terminal)
             }
             return true
+        case "1":
+            guard !controller.commandPalette.isOpen,
+                  !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive else {
+                return false
+            }
+            controller.handle(action: .toggleSlot(.flow))
+            return true
+        case "2":
+            guard !controller.commandPalette.isOpen,
+                  !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive,
+                  !state.terminalFocused,
+                  !state.webSlotFocused,
+                  state.focusTarget != .swiftuiPreview,
+                  state.focusTarget != .findBar,
+                  state.focusTarget != .documentReviewNote,
+                  !state.settingsSearchFocused else {
+                return false
+            }
+            controller.handle(action: .toggleSlot(.orchestration))
+            return true
+        case "[" where flags.contains(.shift), "{" where flags.contains(.shift):
+            guard !controller.commandPalette.isOpen,
+                  !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive,
+                  !state.terminalFocused,
+                  !state.webSlotFocused,
+                  state.focusTarget != .swiftuiPreview,
+                  state.focusTarget != .findBar,
+                  state.focusTarget != .documentReviewNote,
+                  !state.settingsSearchFocused else {
+                return false
+            }
+            return controller.stepRootSession(direction: -1)
+        case "]" where flags.contains(.shift), "}" where flags.contains(.shift):
+            guard !controller.commandPalette.isOpen,
+                  !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive,
+                  !state.terminalFocused,
+                  !state.webSlotFocused,
+                  state.focusTarget != .swiftuiPreview,
+                  state.focusTarget != .findBar,
+                  state.focusTarget != .documentReviewNote,
+                  !state.settingsSearchFocused else {
+                return false
+            }
+            return controller.stepRootSession(direction: 1)
         case "d":
             controller.handle(action: .toggleSlot(.diffs))
             return true
@@ -4004,7 +4594,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.handle(action: .toggleSlot(.swiftui))
             return true
         case "p":
-            controller.openPairHostSheet()
+            guard !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive else {
+                return false
+            }
+            controller.openFilePicker()
             return true
         case "q":
             NSApp.terminate(nil)
@@ -4619,107 +5214,61 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         // Safe hands-free voice approval / multiple-choice selection when a host-owned request is pending in Voice Mode.
         // Security invariants:
         // 1. Validate exact session AND exact `(requestId, revision)` captured when the user started speaking.
-        // 2. Refuse `.allowOnce` / `.selectOption` during TTS playback or within its 650ms acoustic tail (zero self-approval!).
-        // 3. NEVER grant `.allowAlways` or bypass `defaultToNo` by voice.
-        if state.voiceModeActive, let pendingReq = state.pendingRequests.first {
-            let capturedSid = voiceModeUtteranceSessionId ?? state.activeSessionId
-            let boundTarget = voiceModeApprovalTarget
+        // Directly resolve non-privileged Voice Mode Decision Cards by voice ("option 1", "choose recommended", "snooze", "next decision").
+        // Security invariants:
+        // 1. Strictly gated on zero pending runtime approvals so privileged approvals are never touched by voice.
+        // 2. Strictly bound to the EXACT decision target (id, artifactId, artifactRevision) captured visibly at speech onset
+        //    AND still visibly rendered now — mid-utterance decision switches or withdrawals fail closed.
+        if state.voiceModeActive,
+           state.pendingRequests.isEmpty && state.livePendingCount == 0,
+           let onsetTarget = voiceModeDecisionTargetAtSpeechStart,
+           let currentVisible = state.lastVoiceModeVisibleDecisionTarget,
+           onsetTarget.id == currentVisible.id,
+           onsetTarget.artifactId == currentVisible.artifactId,
+           onsetTarget.artifactRevision == currentVisible.artifactRevision,
+           let decisionAction = VoiceModeView.matchSpokenDecisionCommand(transcript: trimmed, target: onsetTarget) {
+            voiceModeDecisionTargetAtSpeechStart = nil
+            voiceOutput.stop(fadeMs: 20)
+            controller.handle(action: decisionAction)
+            if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
+                scheduleVoiceModeAutoResume(delay: 0.25)
+            }
+            state.markDirty()
+            requestRender()
+            return
+        }
+        voiceModeDecisionTargetAtSpeechStart = nil
+
+        // Safe Voice Pulse hands-free navigation/triage commands ("brief me", "show proof", "snooze", "open thread").
+        // HARD SECURITY INVARIANT: Voice Pulse commands NEVER approve, deny, or resolve runtime approvals or decisions.
+        if state.voiceModeActive, let pulseCmd = VoicePulseCommand.parse(trimmed) {
+            voiceOutput.stop(fadeMs: 20)
+            _ = controller.handleVoicePulseCommand(pulseCmd)
+            requestRender()
+            return
+        }
+
+        // HARD SECURITY INVARIANT: While a runtime approval/question/plan request is pending in Voice Mode,
+        // NEVER execute approval automatically by voice — keep the visual approval card visible and require an explicit human tap!
+        if state.voiceModeActive, state.pendingRequests.first != nil {
             voiceModeApprovalTarget = nil
+            state.composerStatusNote = "Tap Allow or Deny on screen to confirm"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+            state.markDirty()
+            requestRender()
+            return
+        }
 
-            guard let activeSid = state.activeSessionId, capturedSid == activeSid else {
-                state.composerStatusNote = "Session changed — confirm on screen"
-                state.composerStatusExpiry = state.elapsedTime + 2.4
-                state.markDirty()
-                requestRender()
-                return
+        if state.voiceModeActive && VoicePulseCommand.isDisallowedApprovalUtterance(trimmed) && state.flowNeedsYouCount > 0 {
+            if !state.companionSlots.contains(.flow) {
+                controller.handle(action: .toggleSlot(.flow))
             }
-            guard let target = boundTarget,
-                  target.sessionId == activeSid,
-                  target.requestId == pendingReq.requestId,
-                  target.revision == pendingReq.revision else {
-                state.composerStatusNote = "New request arrived — please confirm again"
-                state.composerStatusExpiry = state.elapsedTime + 2.5
-                state.markDirty()
-                requestRender()
-                return
+            if state.hasPeekableCompanionSlot {
+                state.voiceModePeekVisible = true
+                state.syncVoiceModePeekSpring()
             }
-
-            let firstQ = pendingReq.questions.first
-            let optLabels = firstQ?.options.map(\.label) ?? []
-            if let decision = VoiceApprovalCommandMatcher.match(
-                transcript: trimmed,
-                requestKind: pendingReq.kind,
-                defaultToNo: pendingReq.defaultToNo,
-                questionOptions: optLabels
-            ) {
-                let inTTSGuardWindow = voiceOutput.isSpeaking || (CFAbsoluteTimeGetCurrent() < voiceModeLastTTSEndedAt + 0.65)
-                switch decision {
-                case .allowOnce:
-                    guard !inTTSGuardWindow else {
-                        state.composerStatusNote = "Wait for speech to finish, then say allow once"
-                        state.composerStatusExpiry = state.elapsedTime + 2.5
-                        state.markDirty()
-                        requestRender()
-                        return
-                    }
-                    // Strictly single-action allow (`remember: nil`) — NEVER `.allowAlways` by voice!
-                    controller.handle(action: .approveRequest(
-                        requestId: pendingReq.requestId,
-                        remember: nil,
-                        mode: nil,
-                        revision: pendingReq.revision,
-                        ended: pendingReq.ended
-                    ))
-                    state.composerStatusNote = "Allowed once by voice"
-                    state.composerStatusExpiry = state.elapsedTime + 2.4
-                case .deny:
-                    voiceOutput.stop(fadeMs: 20)
-                    controller.handle(action: .denyRequest(
-                        requestId: pendingReq.requestId,
-                        cancel: false,
-                        revision: pendingReq.revision,
-                        ended: pendingReq.ended
-                    ))
-                    state.composerStatusNote = "Denied by voice"
-                    state.composerStatusExpiry = state.elapsedTime + 2.4
-                case .selectOption(_, let label):
-                    guard !inTTSGuardWindow else {
-                        state.composerStatusNote = "Wait for speech to finish, then choose an option"
-                        state.composerStatusExpiry = state.elapsedTime + 2.5
-                        state.markDirty()
-                        requestRender()
-                        return
-                    }
-                    if let q = firstQ {
-                        controller.handle(action: .selectQuestionOption(
-                            requestId: pendingReq.requestId,
-                            question: q.question,
-                            option: label,
-                            revision: pendingReq.revision,
-                            ended: pendingReq.ended
-                        ))
-                        if pendingReq.questions.count == 1 {
-                            controller.handle(action: .submitQuestionAnswers(
-                                requestId: pendingReq.requestId,
-                                revision: pendingReq.revision,
-                                ended: pendingReq.ended
-                            ))
-                        }
-                        state.composerStatusNote = "Selected “\(label)” by voice"
-                        state.composerStatusExpiry = state.elapsedTime + 2.4
-                    }
-                case .requiresClickToApprove:
-                    state.composerStatusNote = "Sensitive action — click Allow to confirm, or say deny"
-                    state.composerStatusExpiry = state.elapsedTime + 3.0
-                }
-                state.markDirty()
-                requestRender()
-                return
-            }
-            state.composerStatusNote = pendingReq.defaultToNo
-                ? "Click Allow to confirm, or say deny"
-                : "Say “allow once” or “deny”"
-            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.composerStatusNote = "Tap Allow on screen to confirm"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
             state.markDirty()
             requestRender()
             return
@@ -4834,9 +5383,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         let existingTrimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // P0 privacy guard: NEVER auto-send voice dictation when staged screenshots/clipboard attachments exist!
         let shouldAutoSend = autoSendEligible
             && state.voiceAutoSend
             && existingTrimmed.isEmpty
+            && state.pendingAttachments.isEmpty
             && state.pendingRequests.isEmpty
 
         if shouldAutoSend {
@@ -5007,6 +5558,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         } else if renderer.selection.hasSelection {
             renderer.selection.clearSelection()
             state.markDirty()
+        } else if controller.handleFlowKeyCommand(.escape) {
+            return
         } else if state.presentationMode == .osPlane && state.isSummonedTarget {
             controller.handle(action: .toggleSpaceSummon)
         }
@@ -5147,11 +5700,144 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     // MARK: - Keyboard Dispatch (Search, Selection, Terminal PTY, Web OSR, Composer)
 
+    /// Returns the live `(artifactId, revision)` target when the inline Document Review feedback editor
+    /// is actively focused and still backed by a visible, non-withdrawn document artifact at that exact revision.
+    /// Automatically clears stale focus if the surface closed, artifact changed, revision bumped, or was withdrawn.
+    private func activeDocumentReviewNoteTarget() -> (artifactId: String, revision: Int)? {
+        guard state.focusTarget == .documentReviewNote else { return nil }
+        guard !state.newSessionSheet.isOpen,
+              !state.pairHostSheet.isOpen,
+              !renderer.commandPalette.isOpen,
+              !state.voiceModeActive,
+              !state.showOrbQuickMenu,
+              state.companionSlots.contains(.surface),
+              let openKey = state.documentReviewFeedbackOpenForKey else {
+            controller.setFocus(.none)
+            return nil
+        }
+        let parts = openKey.split(separator: "#", maxSplits: 1)
+        guard parts.count == 2, let rev = Int(parts[1]) else {
+            state.documentReviewFeedbackOpenForKey = nil
+            controller.setFocus(.none)
+            return nil
+        }
+        let artId = String(parts[0])
+        if let activeArt = state.selectedArtifact ?? state.spaceArtifacts.first(where: { $0.id == artId }) {
+            guard activeArt.id == artId,
+                  activeArt.kind == "document",
+                  activeArt.reviewState != "withdrawn",
+                  activeArt.revision == rev else {
+                state.documentReviewFeedbackOpenForKey = nil
+                controller.setFocus(.none)
+                return nil
+            }
+        }
+        return (artId, rev)
+    }
+
     override func keyDown(with event: NSEvent) {
         state.noteUserInput()
         state.markDirty()
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers ?? ""
+
+        // Isolate focused Native Document Review feedback note editor AHEAD of global shortcuts
+        // so ⌘Return submits feedback (never toggles fullscreen), ⌘V pastes into the note (never composer),
+        // and global ⌘K / ⌘P / etc. never steal keystrokes while editing review feedback.
+        if let reviewTarget = activeDocumentReviewNoteTarget() {
+            if event.keyCode == 53 { // Escape cancels feedback editor
+                controller.handle(action: .cancelDocumentReviewFeedback)
+                return
+            }
+            if flags.contains(.command) {
+                let lower = chars.lowercased()
+                if event.keyCode == 36 || event.keyCode == 76 || lower == "\r" {
+                    controller.handle(action: .submitDocumentReview(
+                        artifactId: reviewTarget.artifactId,
+                        action: "changes_requested",
+                        expectedRevision: reviewTarget.revision
+                    ))
+                    return
+                }
+                if lower == "v" {
+                    let pasteStr = NSPasteboard.general.string(forType: .string) ?? ""
+                    if !pasteStr.isEmpty {
+                        state.documentReviewNoteEditor.paste(pasteStr)
+                        state.markDirty()
+                    }
+                    return
+                }
+                if lower == "c" {
+                    let toCopy = state.documentReviewNoteEditor.hasSelection
+                        ? state.documentReviewNoteEditor.selectedText
+                        : state.documentReviewNoteEditor.text
+                    if !toCopy.isEmpty {
+                        copyToClipboard(toCopy)
+                    }
+                    return
+                }
+                if lower == "x" {
+                    if let cut = state.documentReviewNoteEditor.cutSelectedText(), !cut.isEmpty {
+                        copyToClipboard(cut)
+                        state.markDirty()
+                    }
+                    return
+                }
+                if lower == "a" {
+                    state.documentReviewNoteEditor.apply(.selectAll)
+                    state.markDirty()
+                    return
+                }
+                if lower == "z" {
+                    state.documentReviewNoteEditor.apply(flags.contains(.shift) ? .redo : .undo)
+                    state.markDirty()
+                    return
+                }
+                // Consume all other Cmd shortcuts while focused inside the feedback editor
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return submits unless Shift/Option held (newline)
+                if !flags.contains(.shift) && !flags.contains(.option) {
+                    controller.handle(action: .submitDocumentReview(
+                        artifactId: reviewTarget.artifactId,
+                        action: "changes_requested",
+                        expectedRevision: reviewTarget.revision
+                    ))
+                    return
+                }
+                state.documentReviewNoteEditor.insertText("\n")
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                state.documentReviewNoteEditor.apply(.deleteBackward)
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 117 { // Forward delete
+                state.documentReviewNoteEditor.apply(.deleteForward)
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 123 { // Left arrow
+                state.documentReviewNoteEditor.apply(flags.contains(.shift) ? .moveLeftAndModifySelection : .moveLeft)
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 124 { // Right arrow
+                state.documentReviewNoteEditor.apply(flags.contains(.shift) ? .moveRightAndModifySelection : .moveRight)
+                state.markDirty()
+                return
+            }
+            if !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                state.documentReviewNoteEditor.insertText(typed)
+                state.markDirty()
+                return
+            }
+            return
+        }
 
         if flags.contains(.command) {
             if handleGlobalCommandShortcut(event) {
@@ -5182,6 +5868,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 }
                 return
             }
+        }
+
+        if state.showOrbQuickMenu
+            && !state.newSessionSheet.isOpen && !state.pairHostSheet.isOpen && !renderer.commandPalette.isOpen {
+            // Isolate keyboard input while Companion Orb quick menu is open: Esc dismisses, other keys are consumed
+            // so Return never submits an underlying composer draft or triggers background shortcuts.
+            if event.keyCode == 53 {
+                controller.handle(action: .dismissOrbQuickMenu)
+            }
+            return
         }
 
         if event.keyCode == 53 && state.voiceModeActive
@@ -5301,10 +5997,26 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // 0. Active Liquid Glass `⌘K` Command Palette typing & navigation
+        // 0. Active Liquid Glass `⌘K` Command Palette (2-stage Raycast Action Panel) typing & navigation
         if renderer.commandPalette.isOpen {
-            if event.keyCode == 53 { // Escape
-                controller.setFocus(.none)
+            if event.keyCode == 53 { // Escape pops Stage-2 Action Panel before closing palette
+                if renderer.commandPalette.exitActionPanel() {
+                    state.markDirty()
+                } else {
+                    controller.setFocus(.none)
+                }
+                return
+            }
+            if event.keyCode == 124 { // Right Arrow enters Stage-2 Action Panel (cursor is always at end of query)
+                if !renderer.commandPalette.isInActionPanel && renderer.commandPalette.enterActionPanel() {
+                    state.markDirty()
+                }
+                return
+            }
+            if event.keyCode == 123 { // Left Arrow exits Stage-2 Action Panel back to root results
+                if renderer.commandPalette.exitActionPanel() {
+                    state.markDirty()
+                }
                 return
             }
             if event.keyCode == 126 { // Up Arrow
@@ -5327,10 +6039,64 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
             if event.keyCode == 51 { // Backspace
-                var q = renderer.commandPalette.query
-                if !q.isEmpty {
-                    q.removeLast()
-                    renderer.commandPalette.updateQuery(q, state: state)
+                if renderer.commandPalette.isInActionPanel {
+                    var sq = renderer.commandPalette.subActionQuery
+                    if !sq.isEmpty {
+                        sq.removeLast()
+                        renderer.commandPalette.updateSubActionQuery(sq)
+                        state.markDirty()
+                    }
+                } else {
+                    var q = renderer.commandPalette.query
+                    if !q.isEmpty {
+                        q.removeLast()
+                        controller.updateCommandPaletteQuery(q)
+                    }
+                }
+                return
+            }
+            if !flags.contains(.command) && !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                if renderer.commandPalette.isInActionPanel {
+                    renderer.commandPalette.updateSubActionQuery(renderer.commandPalette.subActionQuery + typed)
+                    state.markDirty()
+                } else {
+                    controller.updateCommandPaletteQuery(renderer.commandPalette.query + typed)
+                }
+                return
+            }
+            return
+        }
+
+        // (Native Document Review feedback note editor is isolated at the top of `keyDown(with:)`.)
+
+        // 0C. Active Settings instant `⌘F` search bar typing
+        if state.companionSlots.contains(.settings) && state.settingsSearchFocused {
+            if event.keyCode == 53 { // Escape clears query or exits search focus
+                if !state.settingsSearchQuery.isEmpty {
+                    state.settingsSearchQuery = ""
+                    state.settingsScrollSpring.snap(to: 0)
+                    state.settingsScrollY = 0
+                } else {
+                    state.settingsSearchFocused = false
+                    if state.focusTarget == .settings {
+                        controller.setFocus(.none)
+                    }
+                }
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return finishes typing while keeping filtered rows visible
+                state.settingsSearchFocused = false
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                if !state.settingsSearchQuery.isEmpty {
+                    state.settingsSearchQuery.removeLast()
+                    state.settingsScrollSpring.snap(to: 0)
+                    state.settingsScrollY = 0
                     state.markDirty()
                 }
                 return
@@ -5338,7 +6104,45 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if !flags.contains(.command) && !flags.contains(.control),
                let typed = event.characters, !typed.isEmpty,
                typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
-                renderer.commandPalette.updateQuery(renderer.commandPalette.query + typed, state: state)
+                state.settingsSearchQuery.append(typed)
+                state.settingsScrollSpring.snap(to: 0)
+                state.settingsScrollY = 0
+                state.markDirty()
+                return
+            }
+            return
+        }
+
+        // 0D. Active AppWindow picker search filter typing
+        if state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil && state.appWindowFilterFocused {
+            if event.keyCode == 53 { // Escape clears query or exits filter focus
+                if !state.appWindowFilterQuery.isEmpty {
+                    state.appWindowFilterQuery = ""
+                    state.appWindowScrollY = 0
+                } else {
+                    state.appWindowFilterFocused = false
+                }
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return finishes typing while keeping filtered rows visible
+                state.appWindowFilterFocused = false
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                if !state.appWindowFilterQuery.isEmpty {
+                    state.appWindowFilterQuery.removeLast()
+                    state.appWindowScrollY = 0
+                    state.markDirty()
+                }
+                return
+            }
+            if !flags.contains(.command) && !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                state.appWindowFilterQuery = String((state.appWindowFilterQuery + typed).prefix(80))
+                state.appWindowScrollY = 0
                 state.markDirty()
                 return
             }
@@ -5417,6 +6221,50 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
+        // 3C. Adaptive Flow Surface keyboard velocity (`J`/`↓`, `K`/`↑`, `Space`, `H`, `Return`, `Esc`)
+        // Active ONLY when `.flow` is open and neither composer nor command palette nor modal text field is focused.
+        if state.companionSlots.contains(.flow)
+            && state.focusTarget == .none
+            && !flags.contains(.command)
+            && !flags.contains(.control)
+            && !flags.contains(.option) {
+            let lowerChar = chars.lowercased()
+            let flowCmd: FlowKeyCommand? = {
+                if event.keyCode == 53 { return .escape }
+                if event.keyCode == 125 || lowerChar == "j" { return .nextItem }
+                if event.keyCode == 126 || lowerChar == "k" { return .prevItem }
+                if event.keyCode == 49 { return .peekProof }
+                if lowerChar == "h" { return .snooze }
+                if event.keyCode == 36 || event.keyCode == 76 { return .openThread }
+                return nil
+            }()
+            if let cmd = flowCmd, controller.handleFlowKeyCommand(cmd) {
+                return
+            }
+        }
+
+        // 3D. Changes / Diffs keyboard velocity (`]` next hunk, `[` prev hunk, `n` next unreviewed file)
+        // Active ONLY when `.diffs` is open & focused and NO text editor, search input, or modal sheet is active.
+        if state.companionSlots.contains(.diffs)
+            && state.focusTarget == .diffs
+            && !flags.contains(.command)
+            && !flags.contains(.control)
+            && !flags.contains(.option) {
+            if event.keyCode == 53 {
+                controller.setFocus(.none)
+                return
+            }
+            let diffCmd: DiffsKeyCommand? = {
+                if chars == "]" { return .nextHunk }
+                if chars == "[" { return .prevHunk }
+                if chars.lowercased() == "n" { return .nextUnreviewedFile }
+                return nil
+            }()
+            if let cmd = diffCmd, controller.handleDiffsKeyCommand(cmd) {
+                return
+            }
+        }
+
         // 4. Pure-Metal Composer active or printable typing auto-focuses composer via `NSTextInputClient`
         if !flags.contains(.command) {
             if !state.composerFocused {
@@ -5458,6 +6306,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     // MARK: - Standard macOS Edit Menu Actions (Zero NSTextView!)
 
     @objc func copy(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            let toCopy = state.documentReviewNoteEditor.hasSelection
+                ? state.documentReviewNoteEditor.selectedText
+                : state.documentReviewNoteEditor.text
+            if !toCopy.isEmpty {
+                copyToClipboard(toCopy)
+            }
+            return
+        }
         let toCopy: String
         if state.composerFocused && state.composerEditor.hasSelection {
             toCopy = state.composerEditor.selectedText
@@ -5476,6 +6333,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @objc func cut(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            if let cut = state.documentReviewNoteEditor.cutSelectedText(), !cut.isEmpty {
+                copyToClipboard(cut)
+                state.markDirty()
+            }
+            return
+        }
         guard state.composerFocused else { return }
         if let cut = state.composerEditor.cutSelectedText(), !cut.isEmpty {
             copyToClipboard(cut)
@@ -5503,7 +6367,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if renderer.commandPalette.isOpen {
             if !pasteStr.isEmpty {
                 let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ")
-                renderer.commandPalette.updateQuery(renderer.commandPalette.query + singleLine, state: state)
+                if renderer.commandPalette.isInActionPanel {
+                    renderer.commandPalette.updateSubActionQuery(renderer.commandPalette.subActionQuery + singleLine)
+                    state.markDirty()
+                } else {
+                    controller.updateCommandPaletteQuery(renderer.commandPalette.query + singleLine)
+                }
+            }
+            return
+        }
+        if activeDocumentReviewNoteTarget() != nil {
+            if !pasteStr.isEmpty {
+                state.documentReviewNoteEditor.paste(pasteStr)
                 state.markDirty()
             }
             return
@@ -5534,6 +6409,25 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             return
         }
+        if state.settingsSearchFocused && state.companionSlots.contains(.settings) {
+            if !pasteStr.isEmpty {
+                let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                state.settingsSearchQuery = String((state.settingsSearchQuery + singleLine).prefix(80))
+                state.settingsScrollY = 0
+                state.settingsScrollSpring.snap(to: 0)
+                state.markDirty()
+            }
+            return
+        }
+        if state.appWindowFilterFocused && state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil {
+            if !pasteStr.isEmpty {
+                let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                state.appWindowFilterQuery = String((state.appWindowFilterQuery + singleLine).prefix(80))
+                state.appWindowScrollY = 0
+                state.markDirty()
+            }
+            return
+        }
         if tryPasteAttachmentsFromGeneralPasteboard() {
             return
         }
@@ -5546,6 +6440,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @objc override func selectAll(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            state.documentReviewNoteEditor.apply(.selectAll)
+            state.markDirty()
+            return
+        }
         if state.composerFocused {
             state.composerEditor.apply(.selectAll, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
             resetCaretBlinkTimer()
@@ -5556,7 +6455,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
         if !state.terminalFocused && !renderer.selection.searchOpen {
-            let isChatVisible = (state.expansionSpring.position < 0.5)
+            let isChatVisible = state.isChatVisible
             let surface = renderer.selection.activeSurface ?? (isChatVisible ? "chat" : "diff")
             renderer.selection.selectAll(
                 inSurface: surface,
@@ -5568,6 +6467,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @objc func undo(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            state.documentReviewNoteEditor.apply(.undo)
+            state.markDirty()
+            return
+        }
         guard state.composerFocused else { return }
         state.composerEditor.apply(.undo, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
         resetCaretBlinkTimer()
@@ -5575,6 +6479,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @objc func redo(_ sender: Any?) {
+        if activeDocumentReviewNoteTarget() != nil {
+            state.documentReviewNoteEditor.apply(.redo)
+            state.markDirty()
+            return
+        }
         guard state.composerFocused else { return }
         state.composerEditor.apply(.redo, layout: renderer.lastScene?.composerLayout, atlas: renderer.atlas)
         resetCaretBlinkTimer()

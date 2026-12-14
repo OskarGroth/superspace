@@ -5,6 +5,16 @@ import simd
 /// Pure CPU layout + view-building pass (`Store -> SceneBuilder -> RenderScene`).
 /// Strictly AppKit-free and guarantees ZERO mutations to `WorkspaceState` and ZERO OSR/PTY resize side effects.
 public enum SceneBuilder {
+    /// Computes the exact bounded Live Web Preview viewport rect inside `slotRect`.
+    /// - `.desktop`: fills `slotRect` 1:1.
+    /// - `.iphone`: centers a crisp `390pt`-wide viewport (clamped to `<= slotRect.width`) horizontally inside `slotRect`.
+    public static func computeWebViewportRect(in slotRect: CGRect, mode: WebPreviewViewportMode) -> CGRect {
+        guard mode == .iphone else { return slotRect }
+        let targetW = min(WebPreviewViewportMode.iPhoneViewportWidthPt, slotRect.width)
+        let centeredX = slotRect.minX + (slotRect.width - targetW) * 0.5
+        return CGRect(x: centeredX, y: slotRect.minY, width: targetW, height: slotRect.height)
+    }
+
     public static func build(
         ctx: RenderContext,
         state: WorkspaceState,
@@ -64,11 +74,25 @@ public enum SceneBuilder {
         let companionPresence = min(1.0, max(0.0, totalPresence))
         let effectiveSlotReserve: Float = 260 + min(1.0, max(0.0, totalPresence - 1.0)) * 220
 
+        // Full-Canvas Adaptive Postures: when Flow, Constellation, or Settings is active,
+        // smoothly dissolve the dead empty Chat column on 120Hz springs so the active posture
+        // (and any Peeked proof beside Flow) owns the entire calm canvas to the right of Sidebar.
+        let hasStandalonePosture = displaySlots.contains(where: { $0.isStandaloneCanvasPosture })
+        let standalonePresence: Float = hasStandalonePosture
+            ? (displaySlots.filter(\.isStandaloneCanvasPosture).map { state.slotPresence($0) }.max() ?? 0)
+            : 0.0
+        let standaloneCanvasT: Float = hasStandalonePosture
+            ? smoothstep(0.0, 0.92, min(1.0, standalonePresence))
+            : 0.0
+
         // Responsive FlexLayout honoring interactive column splitter widths (`sidebarWidthPt` & `chatSplitRatio`)
         let sidebarW = max(168, min(state.sidebarWidthPt, W * 0.28))
         let remainingW = max(360, W - sidebarW)
         let ratio = max(0.26, min(0.62, state.chatSplitRatio))
         let chatTargetW = max(290, min(remainingW - effectiveSlotReserve, remainingW * ratio))
+        let composerH = Float(max(44, min(116, state.composerHeightPt)))
+        let isSettingsSolePosture = (slots == [.settings] && expClamped < 0.05 && ambientBlend < 0.25 && state.slotPresence(.settings) > 0.35)
+        let standaloneBottomClearance = isSettingsSolePosture ? (18 + safeBottomPt) : (composerH + 34 + safeBottomPt)
 
         var companionBoxes: [LayoutBox] = []
         companionBoxes.reserveCapacity(displayCount)
@@ -111,6 +135,32 @@ public enum SceneBuilder {
             ]
         )
         let resolved = FlexLayout.compute(rootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
+        let standaloneRootBox = LayoutBox(
+            id: "standalone-root",
+            axis: .horizontal,
+            gap: 0,
+            align: .stretch,
+            children: [
+                LayoutBox(id: "sidebar", width: sidebarW, minWidth: 168, flexGrow: 0, flexShrink: 0),
+                LayoutBox(
+                    id: "companions",
+                    axis: .horizontal,
+                    gap: 16,
+                    padding: EdgeInsets(
+                        top: 14 + workspaceTopOffset + nonNotchMenuPush,
+                        right: 18,
+                        bottom: standaloneBottomClearance,
+                        left: 16
+                    ),
+                    align: .stretch,
+                    minWidth: 260,
+                    flexGrow: 1.0,
+                    flexShrink: 1.0,
+                    children: companionBoxes
+                )
+            ]
+        )
+        let standaloneResolved = FlexLayout.compute(standaloneRootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
         let sidebarRect = resolved.rect(for: "sidebar") ?? CGRect(x: 0, y: 0, width: CGFloat(sidebarW), height: CGFloat(H))
         let splitChatRect = resolved.rect(for: "chat") ?? CGRect(x: CGFloat(sidebarW), y: 0, width: 380, height: CGFloat(H))
         // When no companion slots are open, center Chat calmly on the open obsidian canvas;
@@ -145,7 +195,12 @@ public enum SceneBuilder {
             height: max(180, CGFloat(H - max(54, safeTopPt + 48) - max(22, safeBottomPt + 18)))
         )
         let splitChromeAlpha = (1.0 - smoothstep(0.04, 0.48, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
-        let splitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
+        let rawSplitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
+        let splitChatAlpha = rawSplitChatAlpha * (1.0 - smoothstep(0.0, 0.65, standaloneCanvasT))
+        state.isChatVisible = (splitChatAlpha > 0.25)
+        if voiceT <= 0.55 {
+            state.lastVoiceModeVisibleDecisionTarget = nil
+        }
 
         // Compute morphed + 120Hz spring-transitioned rects for each displayed companion slot
         var displaySlotRectsPt: [CGRect] = []
@@ -154,7 +209,11 @@ public enum SceneBuilder {
         for i in 0..<displayCount {
             let kind = displaySlots[i]
             let p = state.slotPresence(kind)
-            let baseSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
+            let splitSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
+            let fullStageSlotRect = standaloneResolved.rect(for: "slot-\(i)") ?? splitSlotRect
+            let baseSlotRect = (standaloneCanvasT > 0.001)
+                ? lerpRect(splitSlotRect, fullStageSlotRect, t: CGFloat(standaloneCanvasT))
+                : splitSlotRect
             let isPeekTarget = (voicePeekSlotIdx == i && voicePeekT > 0.005)
             if i == displayFSIdx {
                 let morphed = lerpRect(baseSlotRect, fullWindowRect, t: CGFloat(expClamped))
@@ -201,9 +260,11 @@ public enum SceneBuilder {
         var appWindowSlotRectPt: CGRect? = nil
         var appWindowSlotOpacity: Float = 0
         var orchestrationSlotRectPt: CGRect? = nil
+        var flowSlotRectPt: CGRect? = nil
         var swiftuiSlotRectPt: CGRect? = nil
         var swiftuiTextureViewportRectPt: CGRect? = nil
         var swiftuiExpectedRunKey: String? = nil
+        var fileViewerSlotRectPt: CGRect? = nil
         var diffSlotClipPx: SIMD4<Float> = .zero
 
         var diffMaxScrollY: Double? = nil
@@ -211,7 +272,9 @@ public enum SceneBuilder {
         var settingsMaxScrollY: Double? = nil
         var appWindowMaxScrollY: Double? = nil
         var orchestrationMaxScrollY: Double? = nil
+        var flowMaxScrollY: Double? = nil
         var swiftuiMaxScrollY: Double? = nil
+        var fileViewerMaxScrollY: Double? = nil
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
         var clampedTerminalScrollLines: Int? = nil
 
@@ -243,14 +306,28 @@ public enum SceneBuilder {
                 Float(rectPt.height) * scale
             )
 
+            let hitRectPt: CGRect = (kind == .web)
+                ? Self.computeWebViewportRect(in: rectPt, mode: state.webPreviewViewportMode)
+                : rectPt
             if let activeIdx = slots.firstIndex(of: kind), presence > 0.45 {
-                ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusSlot(activeIdx)))
+                ctx.hitRegions.append(HitRegion(rectPt: hitRectPt, action: .focusSlot(activeIdx)))
             }
             if isFS && presence > 0.45 {
-                ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .artifactArea))
+                ctx.hitRegions.append(HitRegion(rectPt: hitRectPt, action: .artifactArea))
             }
 
             switch kind {
+            case .flow:
+                flowSlotRectPt = rectPt
+                flowMaxScrollY = FlowSurfaceView.render(
+                    ctx: ctx,
+                    state: state,
+                    rectPt: rectPt,
+                    isFullscreenSlot: isFS,
+                    expClamped: expClamped,
+                    safeTopInset: safeTopPt,
+                    alpha: slotAlpha
+                )
             case .diffs:
                 diffsSlotRectPt = rectPt
                 diffSlotClipPx = slotRectPx
@@ -274,7 +351,8 @@ public enum SceneBuilder {
                     rectPt: rectPt,
                     radiusPt: slotRadiusPt,
                     safeTopInset: safeTopPt,
-                    alpha: slotAlpha
+                    alpha: slotAlpha,
+                    hoverPointPt: state.hoverPointPt
                 )
                 clampedTerminalScrollLines = termMetrics.clampedScrollLines
                 if state.expansionSpring.isSettled {
@@ -292,13 +370,39 @@ public enum SceneBuilder {
                     alpha: slotAlpha
                 )
             case .web:
-                webSlotRectPt = rectPt
+                let webViewportRect = Self.computeWebViewportRect(in: rectPt, mode: state.webPreviewViewportMode)
+                let webViewportPx = SIMD4<Float>(
+                    Float(webViewportRect.minX) * scale,
+                    Float(webViewportRect.minY) * scale,
+                    Float(webViewportRect.width) * scale,
+                    Float(webViewportRect.height) * scale
+                )
+                let webRadiusPt: Float = (state.webPreviewViewportMode == .iphone) ? 20.0 : slotRadiusPt
+                webSlotRectPt = webViewportRect
                 webSlotGeo = Pass0SlotGeometry(
-                    rectPt: rectPt,
-                    rectPx: slotRectPx,
-                    radiusPx: slotRadiusPt * scale,
+                    rectPt: webViewportRect,
+                    rectPx: webViewportPx,
+                    radiusPx: webRadiusPt * scale,
                     opacity: slotAlpha
                 )
+                if state.webPreviewViewportMode == .iphone {
+                    let frameBorder = mixColor(
+                        SIMD4<Float>(1, 1, 1, 0.14),
+                        SIMD4<Float>(0.07, 0.07, 0.08, 0.14),
+                        light
+                    )
+                    ctx.addSolidRect(
+                        x: Float(webViewportRect.minX),
+                        y: Float(webViewportRect.minY),
+                        w: Float(webViewportRect.width),
+                        h: Float(webViewportRect.height),
+                        radius: webRadiusPt,
+                        fill: .zero,
+                        border: frameBorder,
+                        borderWidth: 1.0,
+                        opacity: slotAlpha
+                    )
+                }
             case .shader:
                 shaderSlotGeo = Pass0SlotGeometry(
                     rectPt: rectPt,
@@ -319,7 +423,8 @@ public enum SceneBuilder {
                     scrollY: Float(state.settingsScrollY),
                     alpha: slotAlpha,
                     osrRunning: webProvider.isRunning,
-                    osrStatusNote: webProvider.statusNote
+                    osrStatusNote: webProvider.statusNote,
+                    hoverPointPt: state.hoverPointPt
                 )
                 for hit in settingsResult.hitRegions {
                     ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .settingsSurfaceAction(hit.action)))
@@ -405,6 +510,17 @@ public enum SceneBuilder {
                         opacity: slotAlpha
                     )
                 }
+            case .fileViewer:
+                fileViewerSlotRectPt = rectPt
+                fileViewerMaxScrollY = FileViewerView.render(
+                    ctx: ctx,
+                    state: state,
+                    rectPt: rectPt,
+                    isFullscreenSlot: isFS,
+                    expClamped: expClamped,
+                    safeTopInset: safeTopPt,
+                    alpha: slotAlpha
+                )
             }
         }
 
@@ -420,7 +536,6 @@ public enum SceneBuilder {
             splitChromeAlpha: splitChromeAlpha
         )
 
-        let composerH = Float(max(44, min(116, state.composerHeightPt)))
         let chatResult = ChatView.render(
             ctx: ctx,
             state: state,
@@ -492,13 +607,23 @@ public enum SceneBuilder {
             }
         }
 
-        // 3. Morphing Composer Anchor Rect (Split <-> Fullscreen Sky <-> Ambient Floating Sky over macOS)
+        // 3. Morphing Composer Anchor Rect (Split <-> Full-Canvas Posture <-> Fullscreen Sky <-> Ambient Floating Sky over macOS)
         let splitCompRect = CGRect(
             x: chatRect.minX + 16,
             y: CGFloat(H - composerH - 18 - safeBottomPt),
             width: chatRect.width - 32,
             height: CGFloat(composerH)
         )
+        let standaloneCapsuleW: CGFloat = min(560, max(300, CGFloat(remainingW) - 64))
+        let standaloneCompRect = CGRect(
+            x: CGFloat(sidebarW) + (CGFloat(remainingW) - standaloneCapsuleW) * 0.5,
+            y: CGFloat(H - composerH - 18 - safeBottomPt),
+            width: standaloneCapsuleW,
+            height: CGFloat(composerH)
+        )
+        let baseSplitCompRect = (standaloneCanvasT > 0.001)
+            ? lerpRect(splitCompRect, standaloneCompRect, t: CGFloat(standaloneCanvasT))
+            : splitCompRect
         let skyCapsuleW: CGFloat = min(520, CGFloat(W) - 48)
         let skyCompRect = CGRect(
             x: (CGFloat(W) - skyCapsuleW) * 0.5,
@@ -506,8 +631,8 @@ public enum SceneBuilder {
             width: skyCapsuleW,
             height: CGFloat(composerH)
         )
-        let workspaceCompRect = lerpRect(splitCompRect, skyCompRect, t: CGFloat(expClamped))
-        let fullAmbientW: CGFloat = min(500, CGFloat(W) - 48)
+        let workspaceCompRect = lerpRect(baseSplitCompRect, skyCompRect, t: CGFloat(expClamped))
+        let fullAmbientW: CGFloat = min(580, CGFloat(W) - 48)
         let tuckedOrbSize: CGFloat = 44
         let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
         let ambientCapsuleH: CGFloat = tuckedOrbSize + (CGFloat(composerH) - tuckedOrbSize) * CGFloat(ambientPillExpand)
@@ -609,7 +734,9 @@ public enum SceneBuilder {
                 ambientPillExpand: ambientPillExpand,
                 topInset: workspaceTopOffset,
                 useNativeOverlayComposer: useNativeOverlayComposer,
-                imageCache: imageCache
+                imageCache: imageCache,
+                isCommandPaletteOpen: commandPalette.isOpen,
+                hideCapsule: isSettingsSolePosture
             )
         } else {
             composerOut = SkyOverlayView.ComposerRenderOutput(
@@ -708,6 +835,124 @@ public enum SceneBuilder {
             }
         }
 
+        // 5G3. Quiet dismissible Liquid Glass Peek Offer pill when a background agent presents an artifact
+        // while both companion slots are already occupied (focus ownership invariant: never clobber user's layout!).
+        if let offer = state.pendingPeekOffer,
+           !state.newSessionSheet.isOpen,
+           !state.pairHostSheet.isOpen,
+           !commandPalette.isOpen,
+           voiceT < 0.3,
+           workspaceAlpha > 0.25 {
+            let prevLayer = ctx.activeLayer
+            ctx.activeLayer = .skyTop
+            let pal = ctx.pal
+            let atlas = ctx.atlas
+
+            let prefix = "New · "
+            let peekLabel = "Peek"
+            let peekBtnW = Float(atlas.measureWidth(text: peekLabel, role: .semibold, sizePt: 11.5)) + 16
+            let closeSz: Float = 20
+            let maxPillW = min(380, max(200, W - 40))
+            let titleMaxW = CGFloat(max(60, maxPillW - 24 - peekBtnW - closeSz - 24 - Float(atlas.measureWidth(text: prefix, role: .medium, sizePt: 11.8))))
+            let fittedTitle = atlas.truncateSingleLine(text: offer.title, role: .medium, sizePt: 11.8, maxWidthPt: titleMaxW)
+            let labelText = "\(prefix)\(fittedTitle)"
+            let labelW = Float(atlas.measureWidth(text: labelText, role: .medium, sizePt: 11.8))
+            let pillH: Float = 34
+            let pillW = min(maxPillW, 14 + labelW + 10 + peekBtnW + 6 + closeSz + 10)
+            let pillX = max(16, W - pillW - 18)
+            let pillY = max(46, workspaceTopOffset + nonNotchMenuPush + 12)
+            let pillClip = SIMD4<Float>(pillX * scale, pillY * scale, pillW * scale, pillH * scale)
+
+            ctx.addShadowRect(
+                x: pillX, y: pillY + 6, w: pillW, h: pillH,
+                radius: 17, spread: 22, opacity: mixFloat(0.32, 0.14, light) * workspaceAlpha
+            )
+            ctx.addSkyGlassRect(
+                x: pillX, y: pillY, w: pillW, h: pillH,
+                radius: 17,
+                fill: pal.glassFill,
+                border: pal.glassBorder,
+                borderWidth: 1.0,
+                opacity: workspaceAlpha,
+                glassStrength: 1.0
+            )
+            ctx.drawLine(
+                labelText,
+                x: pillX + 14, y: pillY + 9.5,
+                role: .medium, sizePt: 11.8,
+                color: pal.skyTextPrimary, opacity: workspaceAlpha * 0.94, clipPx: pillClip
+            )
+            let peekX = pillX + 14 + labelW + 10
+            let peekFill = mixColor(
+                SIMD4<Float>(0.96, 0.96, 0.97, 0.96),
+                SIMD4<Float>(0.09, 0.09, 0.10, 0.94),
+                light
+            )
+            let peekInk = mixColor(
+                SIMD4<Float>(0.05, 0.05, 0.06, 0.98),
+                SIMD4<Float>(0.98, 0.98, 0.99, 0.98),
+                light
+            )
+            let peekRect = CGRect(x: CGFloat(peekX), y: CGFloat(pillY + 5), width: CGFloat(peekBtnW), height: 24)
+            ctx.addSolidRect(
+                x: peekX, y: pillY + 5, w: peekBtnW, h: 24,
+                radius: 12, fill: peekFill, border: .zero, borderWidth: 0,
+                opacity: workspaceAlpha, clipPx: pillClip
+            )
+            let peekTextW = Float(atlas.measureWidth(text: peekLabel, role: .semibold, sizePt: 11.5))
+            ctx.drawLine(
+                peekLabel,
+                x: peekX + (peekBtnW - peekTextW) * 0.5, y: pillY + 10,
+                role: .semibold, sizePt: 11.5,
+                color: peekInk, opacity: workspaceAlpha, clipPx: pillClip
+            )
+            let closeX = peekX + peekBtnW + 6
+            let closeY = pillY + 7
+            let closeFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.09),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.08),
+                light
+            )
+            let closeRect = CGRect(x: CGFloat(closeX), y: CGFloat(closeY), width: CGFloat(closeSz), height: CGFloat(closeSz))
+            ctx.addSolidRect(
+                x: closeX, y: closeY, w: closeSz, h: closeSz,
+                radius: closeSz * 0.5, fill: closeFill, border: .zero, borderWidth: 0,
+                opacity: workspaceAlpha, clipPx: pillClip
+            )
+            let xW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 12.5))
+            ctx.drawLine(
+                "×",
+                x: closeX + (closeSz - xW) * 0.5, y: closeY + 2,
+                role: .medium, sizePt: 12.5,
+                color: pal.skyTextMuted, opacity: workspaceAlpha * 0.92, clipPx: pillClip
+            )
+            if workspaceAlpha > 0.5 {
+                ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .acceptPendingPeekOffer, accessibilityLabel: "Peek \(offer.title)"))
+                ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .dismissPendingPeekOffer, accessibilityLabel: "Dismiss peek offer"))
+            }
+            ctx.activeLayer = prevLayer
+        }
+
+        // 5G4. Compact Apple Liquid Glass Living Companion Orb Quick-Actions Popover
+        // Anchored beside the orb, strictly clamped inside window viewport (`inset 12pt`), with a click-absorbing backdrop.
+        var orbQuickMenuRectPt: CGRect? = nil
+        if state.showOrbQuickMenu,
+           !state.voiceModeActive,
+           voiceT < 0.05,
+           !state.newSessionSheet.isOpen,
+           !state.pairHostSheet.isOpen,
+           !commandPalette.isOpen,
+           workspaceAlpha > 0.25 {
+            orbQuickMenuRectPt = SkyOverlayView.renderOrbQuickMenu(
+                ctx: ctx,
+                state: state,
+                capsuleRect: capsuleRect,
+                windowW: W,
+                windowH: H,
+                workspaceAlpha: workspaceAlpha
+            )
+        }
+
         // 5H. Liquid Glass `⌘K` Command Palette or Modal Sheets (`⌘N` / `⌘P`)
         var modalPromptRectPt: CGRect? = nil
         var commandPaletteRectPt: CGRect = .zero
@@ -796,6 +1041,7 @@ public enum SceneBuilder {
             modalPromptRectPt: modalPromptRectPt,
             commandPaletteRectPt: commandPaletteRectPt,
             settingsSheetRectPt: settingsSheetRectPt,
+            orbQuickMenuRectPt: orbQuickMenuRectPt,
             webSlotRectPt: webSlotRectPt,
             terminalSlotRectPt: terminalSlotRectPt,
             diffsSlotRectPt: diffsSlotRectPt,
@@ -803,9 +1049,11 @@ public enum SceneBuilder {
             appWindowSlotRectPt: appWindowSlotRectPt,
             appWindowSlotOpacity: appWindowSlotOpacity,
             orchestrationSlotRectPt: orchestrationSlotRectPt,
+            flowSlotRectPt: flowSlotRectPt,
             swiftuiSlotRectPt: swiftuiSlotRectPt,
             swiftuiTextureViewportRectPt: swiftuiTextureViewportRectPt,
             swiftuiExpectedRunKey: swiftuiExpectedRunKey,
+            fileViewerSlotRectPt: fileViewerSlotRectPt,
             slotRectsPt: slotRectsPt,
             activeArtifactRectPt: activeArtifactRectPt,
             chatColumnRectPt: chatRect,
@@ -828,7 +1076,9 @@ public enum SceneBuilder {
             sidebarMaxScrollY: sidebarMaxScrollY,
             appWindowMaxScrollY: appWindowMaxScrollY,
             orchestrationMaxScrollY: orchestrationMaxScrollY,
+            flowMaxScrollY: flowMaxScrollY,
             swiftuiMaxScrollY: swiftuiMaxScrollY,
+            fileViewerMaxScrollY: fileViewerMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
             backdropConfig: state.backdropConfig,
             backdropAlpha: backdropAlpha,

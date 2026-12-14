@@ -143,6 +143,13 @@ public enum ApprovalCardView {
             borderWidth: 1.0,
             opacity: 1.0, glassStrength: 1.0
         )
+        // Consume clicks across the entire foreground approval card footprint BEFORE registering its buttons
+        // so clicking card whitespace can NEVER pass through to occluded inline Constellation/Flow buttons!
+        ctx.hitRegions.append(HitRegion(
+            rectPt: CGRect(x: CGFloat(cardX), y: CGFloat(cardY), width: CGFloat(cardW), height: CGFloat(bodyH)),
+            action: .artifactArea,
+            accessibilityLabel: "Approval card"
+        ))
 
         // Header: warm-amber dot + "Allow Bash to list localization languages..."
         let beaconCol = req.ended ? pal.badRose : pal.warnAmber
@@ -349,5 +356,325 @@ public enum ApprovalCardView {
         }
 
         return (cardY, CGRect(x: CGFloat(cardX), y: CGFloat(cardY), width: CGFloat(cardW), height: CGFloat(bodyH)))
+    }
+
+    /// Renders an open-canvas inline version of the canonical Approval / Question / Plan card
+    /// (used inside `FlowSurfaceView` Focus mode) enforcing the exact same render-time safety invariants:
+    /// `expectedRevision`, `defaultToNo`, `suppressAlwaysAllowRule`, `ended`, `canCancelTurn`,
+    /// full readable command preview (up to 12 lines), and explicit plan approval modes.
+    /// Returns the total vertical height consumed in points.
+    @discardableResult
+    public static func renderInline(
+        ctx: RenderContext,
+        req: PendingRequestModel,
+        state: WorkspaceState,
+        x: Float,
+        y: Float,
+        width: Float,
+        alpha: Float,
+        clipPx: SIMD4<Float>,
+        hitClipRect: CGRect? = nil,
+        interactive: Bool = true
+    ) -> Float {
+        func appendClippedHit(_ rect: CGRect, action: HitAction, label: String? = nil) {
+            guard interactive && alpha > 0.5 else { return }
+            let clipped = hitClipRect.map { rect.intersection($0) } ?? rect
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let padX: Float = 14
+        let innerW = max(80, width - padX * 2)
+
+        let headerTitle = formattedHeaderTitle(for: req)
+        let headerLines = atlas.wrapLines(
+            text: headerTitle,
+            role: .semibold,
+            sizePt: 13.0,
+            maxWidthPt: CGFloat(max(60, innerW - 16)),
+            maxLines: 2
+        )
+
+        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil)
+        let blockedPath = req.blockedPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showBlockedPath = (blockedPath?.isEmpty == false)
+        let effectiveCwd = req.inputCwd ?? state.activeSessionCwd
+        let showFolderRow = isShellTool(req.toolName) && (effectiveCwd?.isEmpty == false)
+        let decisionReason = req.decisionReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reasonLines: [String] = (decisionReason?.isEmpty == false)
+            ? atlas.wrapLines(text: decisionReason!, role: .regular, sizePt: 11.5, maxWidthPt: CGFloat(innerW), maxLines: 2)
+            : []
+
+        let maxCommandLines = 12
+        let rawInputText = req.inputSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allWrappedInput = rawInputText.isEmpty
+            ? []
+            : atlas.wrapLines(text: rawInputText, role: .mono, sizePt: 11.2, maxWidthPt: CGFloat(max(40, innerW - 18)), maxLines: maxCommandLines + 1)
+        let hasTruncatedOverflow = allWrappedInput.count > maxCommandLines
+        let detailLines = Array(allWrappedInput.prefix(maxCommandLines))
+
+        let planLines: [String] = (req.kind == "plan")
+            ? atlas.wrapLines(text: MarkdownParser.cleanInlineMarkdown(req.plan ?? req.description ?? "Review execution plan."), role: .regular, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 10)
+            : []
+
+        // Pre-compute wrapped question option rows and wrapped action button rows so narrow widths
+        // NEVER silently drop options or required Deny/Allow buttons.
+        struct InlineBtnSpec {
+            let label: String
+            let fill: SIMD4<Float>
+            let textColor: SIMD4<Float>
+            let action: HitAction
+            let width: Float
+        }
+
+        let primaryFill = mixColor(SIMD4<Float>(0.96, 0.96, 0.97, 0.97), SIMD4<Float>(0.09, 0.09, 0.10, 0.95), pal.light)
+        let primaryText = mixColor(SIMD4<Float>(0.05, 0.05, 0.06, 0.98), SIMD4<Float>(0.98, 0.98, 0.99, 0.98), pal.light)
+        let neutralFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.062), pal.light)
+        let denyProminentFill = SIMD4<Float>(0.86, 0.26, 0.32, 0.92)
+        let whiteText = SIMD4<Float>(1, 1, 1, 0.98)
+
+        let snapRev = req.revision
+        let snapEnded = req.ended
+
+        var btnSpecs: [InlineBtnSpec] = []
+        func pushBtn(_ label: String, _ fill: SIMD4<Float>, _ textColor: SIMD4<Float>, _ action: HitAction) {
+            let bw = min(innerW, Float(atlas.measureWidth(text: label, role: .semibold, sizePt: 11.5)) + 20)
+            btnSpecs.append(InlineBtnSpec(label: label, fill: fill, textColor: textColor, action: action, width: bw))
+        }
+        if snapEnded {
+            pushBtn("Dismiss", neutralFill, pal.textPrimary, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: true))
+        } else if req.kind == "plan" {
+            pushBtn("Ask", primaryFill, primaryText, .approveRequest(requestId: req.requestId, remember: nil, mode: "default", revision: snapRev, ended: false))
+            pushBtn("Accept edits", neutralFill, pal.textPrimary, .approveRequest(requestId: req.requestId, remember: nil, mode: "acceptEdits", revision: snapRev, ended: false))
+            pushBtn("Auto", neutralFill, pal.textPrimary, .approveRequest(requestId: req.requestId, remember: nil, mode: "auto", revision: snapRev, ended: false))
+            pushBtn("Deny", neutralFill, pal.textSecondary, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+        } else if req.kind == "question" {
+            pushBtn("Submit", primaryFill, primaryText, .submitQuestionAnswers(requestId: req.requestId, revision: snapRev, ended: false))
+            pushBtn("Dismiss", neutralFill, pal.textMuted, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+        } else {
+            if req.defaultToNo {
+                pushBtn("Deny", denyProminentFill, whiteText, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+                pushBtn("Allow", neutralFill, pal.textPrimary, .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+            } else {
+                pushBtn("Allow", primaryFill, primaryText, .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+                pushBtn("Deny", neutralFill, pal.textSecondary, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+            }
+            if req.sessionRule != nil {
+                pushBtn("Session", neutralFill, pal.textSecondary, .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
+            }
+            if req.alwaysRule != nil && !req.suppressAlwaysAllowRule {
+                pushBtn("Always", neutralFill, pal.textSecondary, .approveRequest(requestId: req.requestId, remember: "always", mode: nil, revision: snapRev, ended: false))
+            }
+            if req.canCancelTurn {
+                pushBtn("Cancel", neutralFill, pal.textMuted, .denyRequest(requestId: req.requestId, cancel: true, revision: snapRev, ended: false))
+            }
+        }
+
+        // Compute wrapped button row count
+        var actionRows: [[InlineBtnSpec]] = []
+        var curRow: [InlineBtnSpec] = []
+        var curRowW: Float = 0
+        for b in btnSpecs {
+            let need = curRow.isEmpty ? b.width : (curRowW + 7 + b.width)
+            if !curRow.isEmpty && need > innerW {
+                actionRows.append(curRow)
+                curRow = [b]
+                curRowW = b.width
+            } else {
+                curRow.append(b)
+                curRowW = need
+            }
+        }
+        if !curRow.isEmpty { actionRows.append(curRow) }
+
+        // Compute wrapped question heights for ALL questions (never silently dropping required questions or options)
+        var questionOptionRowCounts: [Int] = []
+        var totalQuestionH: Float = 0
+        if req.kind == "question" {
+            for q in req.questions {
+                let qLines = atlas.wrapLines(text: q.question, role: .medium, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 3)
+                var optRows = 1
+                var ox: Float = 0
+                for opt in q.options {
+                    let ow = min(innerW, Float(atlas.measureWidth(text: opt.label, role: .medium, sizePt: 11)) + 18)
+                    if ox > 0 && ox + ow > innerW {
+                        optRows += 1
+                        ox = ow + 6
+                    } else {
+                        ox += ow + 6
+                    }
+                }
+                questionOptionRowCounts.append(optRows)
+                totalQuestionH += Float(max(1, qLines.count)) * 17 + Float(optRows) * 30 + 6
+            }
+        }
+
+        let actionBlockH: Float = Float(max(1, actionRows.count)) * 33 + 12
+        var bodyH: Float = 14 + Float(max(1, headerLines.count)) * 18 + 6
+        if req.ended { bodyH += 24 }
+        if hasBadges { bodyH += 24 }
+        if showBlockedPath { bodyH += 24 }
+        if showFolderRow { bodyH += 24 }
+        if !reasonLines.isEmpty { bodyH += Float(reasonLines.count) * 16 + 6 }
+        if req.kind == "plan" {
+            bodyH += Float(max(1, planLines.count)) * 17 + 12
+        } else if !detailLines.isEmpty {
+            bodyH += Float(detailLines.count) * 16 + (hasTruncatedOverflow ? 16 : 0) + 14 + 10
+        }
+        bodyH += totalQuestionH
+        bodyH += actionBlockH
+
+        UIPrimitives.drawSettingsGroup(
+            ctx: ctx,
+            x: x, y: y, w: width, h: bodyH,
+            radius: 12, opacity: alpha, clipPx: clipPx
+        )
+
+        let beaconCol = req.ended ? pal.badRose : pal.warnAmber
+        ctx.addSolidRect(x: x + padX, y: y + 18, w: 7, h: 7, radius: 3.5, fill: beaconCol, opacity: alpha, clipPx: clipPx)
+        var cy = y + 13
+        for line in headerLines {
+            ctx.drawLine(line, x: x + padX + 13, y: cy, role: .semibold, sizePt: 13.0, color: pal.textPrimary, opacity: alpha, clipPx: clipPx)
+            cy += 18
+        }
+        cy += 6
+
+        if req.ended {
+            let endedLabel = "Ended — can only dismiss"
+            let pillW = min(innerW, Float(atlas.measureWidth(text: endedLabel, role: .medium, sizePt: 10.8)) + 16)
+            ctx.addSolidRect(
+                x: x + padX, y: cy, w: pillW, h: 19, radius: 9.5,
+                fill: SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.16),
+                border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx
+            )
+            ctx.drawLine(endedLabel, x: x + padX + 8, y: cy + 3, role: .medium, sizePt: 10.8, color: pal.badRose, opacity: alpha, clipPx: clipPx)
+            cy += 24
+        }
+
+        if hasBadges {
+            var bx = x + padX
+            if let mcp = req.mcpBadge {
+                let bw = min(innerW, Float(atlas.measureWidth(text: mcp, role: .medium, sizePt: 10.5)) + 14)
+                let col = req.mcpUntrusted ? pal.warnAmber : pal.textSecondary
+                ctx.addSolidRect(
+                    x: bx, y: cy, w: bw, h: 19, radius: 6,
+                    fill: req.mcpUntrusted ? SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.15) : pal.activePillFill,
+                    border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx
+                )
+                ctx.drawLine(mcp, x: bx + 7, y: cy + 3.5, role: .medium, sizePt: 10.5, color: col, opacity: alpha, clipPx: clipPx)
+                bx += bw + 6
+            }
+            if let net = req.networkBadge {
+                let bw = min(max(40, x + width - padX - bx), Float(atlas.measureWidth(text: net, role: .medium, sizePt: 10.5)) + 14)
+                ctx.addSolidRect(x: bx, y: cy, w: bw, h: 19, radius: 6, fill: pal.activePillFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+                ctx.drawLine(
+                    atlas.truncateSingleLine(text: net, role: .medium, sizePt: 10.5, maxWidthPt: CGFloat(max(20, bw - 14))),
+                    x: bx + 7, y: cy + 3.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx
+                )
+            }
+            cy += 24
+        }
+
+        let metaPillBg = mixColor(SIMD4<Float>(1, 1, 1, 0.065), SIMD4<Float>(0.07, 0.07, 0.08, 0.058), pal.light)
+        func drawMetaRow(label: String, value: String) {
+            let lblW = Float(atlas.measureWidth(text: label, role: .medium, sizePt: 11.0))
+            ctx.drawLine(label, x: x + padX, y: cy + 3, role: .medium, sizePt: 11.0, color: pal.textMuted, opacity: alpha * 0.92, clipPx: clipPx)
+            let pillX = x + padX + lblW + 8
+            let maxPillW = max(60, x + width - padX - pillX)
+            let displayVal = atlas.truncateSingleLine(text: value, role: .mono, sizePt: 10.8, maxWidthPt: CGFloat(max(30, maxPillW - 14)))
+            let pillW = min(maxPillW, Float(atlas.measureWidth(text: displayVal, role: .mono, sizePt: 10.8)) + 14)
+            ctx.addSolidRect(x: pillX, y: cy, w: pillW, h: 20, radius: 6, fill: metaPillBg, opacity: alpha, clipPx: clipPx)
+            ctx.drawLine(displayVal, x: pillX + 7, y: cy + 3.5, role: .mono, sizePt: 10.8, color: pal.textPrimary, opacity: alpha * 0.92, clipPx: clipPx)
+            cy += 24
+        }
+
+        if showBlockedPath, let bp = blockedPath { drawMetaRow(label: "Path", value: bp) }
+        if showFolderRow, let cwd = effectiveCwd { drawMetaRow(label: "Folder", value: cwd) }
+        if !reasonLines.isEmpty {
+            for rl in reasonLines {
+                ctx.drawLine(rl, x: x + padX, y: cy + 1, role: .regular, sizePt: 11.5, color: pal.textMuted, opacity: alpha * 0.92, clipPx: clipPx)
+                cy += 16
+            }
+            cy += 6
+        }
+
+        if req.kind == "plan" {
+            for ln in planLines {
+                ctx.drawLine(ln, x: x + padX, y: cy, role: .regular, sizePt: 12, color: pal.textPrimary, opacity: alpha * 0.92, clipPx: clipPx)
+                cy += 17
+            }
+            cy += 10
+        } else if !detailLines.isEmpty {
+            let boxH = Float(detailLines.count) * 16 + (hasTruncatedOverflow ? 16 : 0) + 14
+            let codeBg = mixColor(SIMD4<Float>(1, 1, 1, 0.055), SIMD4<Float>(0.07, 0.07, 0.08, 0.055), pal.light)
+            ctx.addSolidRect(x: x + padX, y: cy, w: innerW, h: boxH, radius: 10, fill: codeBg, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+            var ly = cy + 7
+            for ln in detailLines {
+                ctx.drawLine(ln, x: x + padX + 9, y: ly, role: .mono, sizePt: 11.2, color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx)
+                ly += 16
+            }
+            if hasTruncatedOverflow {
+                ctx.drawLine("… (more lines)", x: x + padX + 9, y: ly, role: .mono, sizePt: 10.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: clipPx)
+            }
+            cy += boxH + 10
+        }
+
+        if req.kind == "question" {
+            let draft = state.questionDraftAnswers[req.requestId] ?? [:]
+            for q in req.questions {
+                let qLines = atlas.wrapLines(text: q.question, role: .medium, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 3)
+                for ql in qLines {
+                    ctx.drawLine(ql, x: x + padX, y: cy, role: .medium, sizePt: 12, color: pal.textPrimary, opacity: alpha * 0.95, clipPx: clipPx)
+                    cy += 17
+                }
+                var ox = x + padX
+                var oy = cy + 2
+                let selectedVal = draft[q.question] ?? ""
+                for opt in q.options {
+                    let fittedOpt = atlas.truncateSingleLine(text: opt.label, role: .medium, sizePt: 11, maxWidthPt: CGFloat(max(30, innerW - 18)))
+                    let ow = min(innerW, Float(atlas.measureWidth(text: fittedOpt, role: .medium, sizePt: 11)) + 18)
+                    if ox > x + padX && ox + ow > x + width - padX {
+                        ox = x + padX
+                        oy += 30
+                    }
+                    let isPicked = selectedVal.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.contains(opt.label)
+                    let oRect = CGRect(x: CGFloat(ox), y: CGFloat(oy), width: CGFloat(ow), height: 24)
+                    ctx.addSolidRect(
+                        x: ox, y: oy, w: ow, h: 24, radius: 12,
+                        fill: isPicked ? mixColor(SIMD4<Float>(1, 1, 1, 0.18), SIMD4<Float>(0.09, 0.09, 0.10, 0.14), pal.light) : pal.activePillFill,
+                        border: .zero, borderWidth: 0, opacity: alpha * (req.ended ? 0.55 : 1.0), clipPx: clipPx
+                    )
+                    ctx.drawLine(fittedOpt, x: ox + 9, y: oy + 5.5, role: .medium, sizePt: 11, color: pal.textPrimary, opacity: alpha * (req.ended ? 0.55 : 1.0), clipPx: clipPx)
+                    if !req.ended {
+                        appendClippedHit(
+                            oRect,
+                            action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label, revision: req.revision, ended: false),
+                            label: opt.label
+                        )
+                    }
+                    ox += ow + 6
+                }
+                cy = oy + 32
+            }
+        }
+
+        // Exact same action row & safety invariants as floating `ApprovalCardView`, wrapping cleanly on narrow widths
+        var rowY = y + bodyH - actionBlockH + 4
+        let btnH: Float = 26
+        for row in actionRows {
+            var bx = x + padX
+            for b in row {
+                let rect = CGRect(x: CGFloat(bx), y: CGFloat(rowY), width: CGFloat(b.width), height: CGFloat(btnH))
+                ctx.addSolidRect(x: bx, y: rowY, w: b.width, h: btnH, radius: 8, fill: b.fill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+                let fittedLbl = atlas.truncateSingleLine(text: b.label, role: .semibold, sizePt: 11.5, maxWidthPt: CGFloat(max(20, b.width - 14)))
+                ctx.drawLine(fittedLbl, x: bx + 10, y: rowY + 6, role: .semibold, sizePt: 11.5, color: b.textColor, opacity: alpha, clipPx: clipPx)
+                appendClippedHit(rect, action: b.action, label: b.label)
+                bx += b.width + 7
+            }
+            rowY += 33
+        }
+
+        return bodyH
     }
 }

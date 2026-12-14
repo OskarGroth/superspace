@@ -10,9 +10,16 @@
 
 import { defaultTreeAdapter, parse, parseFragment, serialize, type DefaultTreeAdapterTypes } from 'parse5';
 import { buildObsidianKitCss, buildObsidianTokensCss } from './obsidianKit.ts';
-import { detectVisualAppearance, type VisualAppearance } from './types.ts';
+import {
+  detectVisualAppearance,
+  VISUAL_ASPECT_RATIOS,
+  type VisualAppearance,
+  type VisualAspectRatio,
+  type VisualLintWarning,
+} from './types.ts';
 
 export const MAX_VISUAL_BYTES = 256 * 1024;
+export const VISUAL_LINT_LARGE_BYTES = 200 * 1024;
 export const MAX_INTENT_ACTION_CHARS = 80;
 export const MAX_INTENT_DETAIL_CHARS = 600;
 export const MAX_INTENT_RAW_ACTION_CHARS = 512;
@@ -353,6 +360,190 @@ export const SANDBOX_CSP =
 
 export const INTERACTIVE_SANDBOX_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types default;";
+
+export const SANDBOX_PERMISSIONS_POLICY =
+  'camera=(), microphone=(), geolocation=(), usb=(), hid=(), serial=(), clipboard-read=(), display-capture=()';
+
+export interface VisualMetaHints {
+  appearance?: VisualAppearance;
+  aspectRatio?: VisualAspectRatio;
+}
+
+/**
+ * Extracts declarative Superspace meta hints from raw authored HTML BEFORE sanitization strips `<meta>` tags:
+ * - `<meta name="superspace-theme" content="none">` -> `{ appearance: 'custom' }`
+ * - `<meta name="superspace-embed-aspect" content="1:1|4:3|16:9|2:1">` -> `{ aspectRatio }`
+ */
+export function extractVisualMetaHints(rawHtml: string): VisualMetaHints {
+  if (!rawHtml || typeof rawHtml !== 'string') return {};
+  const doc = parse(rawHtml);
+  const hints: VisualMetaHints = {};
+  const stack: Parse5Child[] = [...doc.childNodes];
+  let visited = 0;
+
+  while (stack.length > 0 && visited < MAX_HTML_NODES) {
+    const node = stack.pop()!;
+    visited += 1;
+    if (!defaultTreeAdapter.isElementNode(node)) continue;
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'meta') {
+      const nameAttr = node.attrs.find((a) => a.name.toLowerCase() === 'name')?.value.trim().toLowerCase();
+      const contentAttr = node.attrs.find((a) => a.name.toLowerCase() === 'content')?.value.trim().toLowerCase();
+      if (nameAttr === 'superspace-theme' && contentAttr) {
+        if (contentAttr === 'none' || contentAttr === 'custom') {
+          hints.appearance = 'custom';
+        } else if (contentAttr === 'system') {
+          hints.appearance = 'system';
+        }
+      } else if (nameAttr === 'superspace-embed-aspect' && contentAttr) {
+        if ((VISUAL_ASPECT_RATIOS as readonly string[]).includes(contentAttr)) {
+          hints.aspectRatio = contentAttr as VisualAspectRatio;
+        }
+      }
+    }
+    if (node.childNodes && node.childNodes.length > 0) {
+      for (let i = node.childNodes.length - 1; i >= 0; i--) {
+        stack.push(node.childNodes[i]!);
+      }
+    }
+  }
+  return hints;
+}
+
+const LINT_DANGEROUS_TAGS = new Set([
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'applet',
+  'form',
+  'base',
+  'portal',
+]);
+
+const EXTERNAL_URL_RE = /^(?:https?:\/\/|\/\/)/i;
+const CSS_EXTERNAL_URL_RE = /url\(\s*['"]?\s*(?:https?:\/\/|\/\/)/i;
+const CSS_IMPORT_RE = /@import\b/i;
+const NETWORK_API_RE = /\b(?:fetch\s*\(|XMLHttpRequest\b|new\s+WebSocket\b|WebSocket\s*\(|new\s+EventSource\b|EventSource\s*\(|sendBeacon\s*\()/;
+
+/**
+ * Produces strictly advisory publish-time lint warnings for authored visual HTML without ever
+ * relaxing zero-network CSP, opaque-origin sandboxing, or Trusted Types.
+ */
+export function lintVisualHtml(rawHtml: string): VisualLintWarning[] {
+  if (!rawHtml || typeof rawHtml !== 'string') return [];
+  const warnings: VisualLintWarning[] = [];
+  const seen = new Set<string>();
+  const add = (code: VisualLintWarning['code'], message: string) => {
+    const key = `${code}:${message}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    warnings.push({ code, message });
+  };
+
+  const byteLen = new TextEncoder().encode(rawHtml).length;
+  if (byteLen > VISUAL_LINT_LARGE_BYTES) {
+    const kib = Math.round(byteLen / 1024);
+    add('size_large', `Visual payload is ${kib} KiB (over the 200 KiB advisory budget; consider trimming inline data).`);
+  }
+
+  const doc = parse(rawHtml);
+  const stack: Parse5Child[] = [...doc.childNodes];
+  let visited = 0;
+  const strippedTagsFound = new Set<string>();
+  let foundExternalScript = false;
+  let foundExternalStylesheet = false;
+  let foundExternalUrl = false;
+  let foundNetworkApi = false;
+
+  while (stack.length > 0 && visited < MAX_HTML_NODES) {
+    const node = stack.pop()!;
+    visited += 1;
+    if (!defaultTreeAdapter.isElementNode(node)) continue;
+    const tag = node.tagName.toLowerCase();
+
+    if (LINT_DANGEROUS_TAGS.has(tag)) {
+      strippedTagsFound.add(`<${tag}>`);
+    }
+
+    if (tag === 'script') {
+      const src = node.attrs.find((a) => a.name.toLowerCase() === 'src')?.value.trim();
+      if (src) {
+        foundExternalScript = true;
+      } else {
+        const js = node.childNodes
+          .filter((c) => defaultTreeAdapter.isTextNode(c))
+          .map((c) => c.value)
+          .join('');
+        if (NETWORK_API_RE.test(js)) {
+          foundNetworkApi = true;
+        }
+      }
+    } else if (tag === 'link') {
+      const rel = node.attrs.find((a) => a.name.toLowerCase() === 'rel')?.value.toLowerCase() ?? '';
+      const href = node.attrs.find((a) => a.name.toLowerCase() === 'href')?.value.trim() ?? '';
+      if (rel.split(/\s+/).includes('stylesheet') && href) {
+        foundExternalStylesheet = true;
+      } else if (href && EXTERNAL_URL_RE.test(href)) {
+        foundExternalUrl = true;
+      }
+    } else if (tag === 'style') {
+      const css = node.childNodes
+        .filter((c) => defaultTreeAdapter.isTextNode(c))
+        .map((c) => c.value)
+        .join('');
+      if (CSS_IMPORT_RE.test(css)) {
+        foundExternalStylesheet = true;
+      }
+      if (CSS_EXTERNAL_URL_RE.test(css)) {
+        foundExternalUrl = true;
+      }
+    }
+
+    for (const attr of node.attrs) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim();
+      if (name === 'style' && CSS_EXTERNAL_URL_RE.test(val)) {
+        foundExternalUrl = true;
+      } else if (
+        (name === 'src' || name === 'poster' || name === 'data' || name === 'background' || name === 'srcset' || (name === 'href' && tag !== 'link')) &&
+        EXTERNAL_URL_RE.test(val)
+      ) {
+        if (!(tag === 'script' && name === 'src')) {
+          foundExternalUrl = true;
+        }
+      } else if (name.startsWith('on') && NETWORK_API_RE.test(val)) {
+        foundNetworkApi = true;
+      }
+    }
+
+    if (node.childNodes && node.childNodes.length > 0) {
+      for (let i = node.childNodes.length - 1; i >= 0; i--) {
+        stack.push(node.childNodes[i]!);
+      }
+    }
+  }
+
+  if (foundExternalScript) {
+    add('external_script', 'External <script src="..."> tags are stripped by Superspace’s zero-network sandbox; inline any needed JS.');
+  }
+  if (foundExternalStylesheet) {
+    add('external_stylesheet', 'External stylesheets (<link rel="stylesheet"> / @import) are blocked in the zero-network sandbox; inline CSS in <style>.');
+  }
+  if (foundExternalUrl) {
+    add('external_url', 'External http(s):// asset URLs are blocked by zero-network CSP; inline SVG or data: URIs instead.');
+  }
+  if (strippedTagsFound.size > 0) {
+    const list = [...strippedTagsFound].sort().join(', ');
+    add('stripped_tag', `Disallowed HTML tag(s) (${list}) will be stripped or neutralized by the visual sandbox.`);
+  }
+  if (foundNetworkApi) {
+    add('network_api', 'Inline network APIs (fetch / XMLHttpRequest / WebSocket / EventSource) are blocked by connect-src \'none\'.');
+  }
+
+  return warnings;
+}
 
 function chartPaletteVars(scheme: 'light' | 'dark'): string {
   if (scheme === 'dark') {
@@ -749,7 +940,8 @@ export function buildSandboxedDocument(
   opts?: { opaqueBackground?: boolean },
 ): string {
   const scheme = colorScheme === 'dark' ? 'dark' : 'light';
-  const resolvedAppearance: VisualAppearance = appearance ?? detectVisualAppearance(rawHtml);
+  const resolvedAppearance: VisualAppearance =
+    appearance ?? extractVisualMetaHints(rawHtml).appearance ?? detectVisualAppearance(rawHtml);
   const varsCss = serializeThemeVars(themeVars);
 
   if (resolvedAppearance === 'custom') {
@@ -840,7 +1032,8 @@ export function buildInteractiveDocument(
   opts?: { opaqueBackground?: boolean },
 ): string {
   const normScheme = scheme === 'dark' ? 'dark' : 'light';
-  const resolvedAppearance: VisualAppearance = appearance ?? detectVisualAppearance(rawHtml);
+  const resolvedAppearance: VisualAppearance =
+    appearance ?? extractVisualMetaHints(rawHtml).appearance ?? detectVisualAppearance(rawHtml);
   const safeToken = SAFE_TOKEN_RE.test(token) ? token : 'invalid-token';
   const varsCss = serializeThemeVars(themeVars);
   const bootstrap = buildInteractiveBootstrap(safeToken, resolvedAppearance === 'custom');
@@ -940,7 +1133,8 @@ export function buildVisualDocument(opts: BuildVisualDocumentOptions): {
   interactive: boolean;
 } {
   const interactive = opts.interactive === true;
-  const appearance: VisualAppearance = opts.appearance ?? detectVisualAppearance(opts.rawHtml);
+  const appearance: VisualAppearance =
+    opts.appearance ?? extractVisualMetaHints(opts.rawHtml).appearance ?? detectVisualAppearance(opts.rawHtml);
   const themeVars = opts.themeVars ?? {};
   const html = interactive
     ? buildInteractiveDocument(

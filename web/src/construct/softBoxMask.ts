@@ -305,6 +305,15 @@ const CONTENT_SELECTORS: Array<{
     padX: 20,
     padY: 14,
   },
+
+  // Adaptive Flow surface (hug header, footer, cards & lane lists, keep open floor crisp)
+  { selector: '.flow-head, .flow-footer', padX: 16, padY: 10 },
+  {
+    selector: '.flow-card, .flow-banner, .flow-zero, .flow-lane-list, .flow-snoozed-row',
+    clipSelector: '.flow-scroll',
+    padX: 20,
+    padY: 14,
+  },
 ];
 
 /**

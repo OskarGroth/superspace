@@ -20,6 +20,7 @@ import {
   SUPERSPACE_TOOLS,
   SURFACE_STEP_STATUSES,
   SURFACE_TONES,
+  VISUAL_ASPECT_RATIOS,
   WIDGET_SCOPES,
   WORKSPACE_ENVIRONMENTS,
   WORKSPACE_MODES,
@@ -59,7 +60,8 @@ Living Generative Surface Guide:
 - Use get_workspace / mutate_workspace for multi-slot stage choreography or propose_widget for reusable scoped widgets.
 - Connected Client Mac apps: the user may connect from another Mac (e.g. a MacBook Pro while you run on a Mac Studio). When asked to open, show, or work with a desktop app (Signal, Messages, Safari, Linear, Notes, Slack, etc.), call list_client_apps first to see what is open or installed on their connected Mac, and call present_client_app to stream that live app window into their Space. Never assume an app is missing just because it is not installed on this host machine. present_client_app is strictly visual presentation (it never clicks, types, or sends messages on the user's behalf).
 - Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
-- Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:ferrofluid], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:thinking], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").`;
+- Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:ferrofluid], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:thinking], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").
+- Embodied iOS Simulator tools (ios_simulator_list, ios_simulator_snapshot, ios_simulator_screenshot, ios_simulator_act): ios_simulator_list is read-only and shows which simulators currently have an explicit human grant for your session. Snapshot, screenshot, and act are strictly fail-closed on the host unless the user explicitly granted your session time-bounded access to that simulator UDID; never attempt to bypass grants or touch host pasteboard.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -155,6 +157,11 @@ export const TOOL_SPECS: ToolSpec[] = [
           enum: ['system', 'custom'],
           description:
             'For visual artifacts: "system" (default for HTML fragments — Superspace layered Obsidian/Nordic Design Kit) or "custom" (default for full <!doctype html> documents — blank authored canvas with optional --ss-* tokens only)',
+        },
+        aspectRatio: {
+          type: 'string',
+          enum: [...VISUAL_ASPECT_RATIOS],
+          description: 'Optional embed aspect ratio hint for visual artifacts ("1:1", "4:3", "16:9", or "2:1"); takes precedence over <meta name="superspace-embed-aspect">',
         },
         requestFeedback: {
           type: 'boolean',
@@ -321,6 +328,13 @@ export const TOOL_SPECS: ToolSpec[] = [
           properties: {
             question: { type: 'string', description: 'The single decision question (max 400 chars)' },
             reason: { type: 'string', description: 'Optional brief context/rationale (max 600 chars)' },
+            artifactId: { type: 'string', description: 'Optional same-space comparison artifact id (visual, surface, document, swiftui) shown alongside the decision' },
+            sessionIds: {
+              type: 'array',
+              maxItems: 12,
+              items: { type: 'string' },
+              description: 'Optional worker session ids affected by this decision (max 12)',
+            },
             options: {
               type: 'array',
               minItems: 2,
@@ -545,6 +559,11 @@ export const TOOL_SPECS: ToolSpec[] = [
           enum: ['system', 'custom'],
           description: 'Optional visual styling mode override ("system" for Superspace Design Kit, "custom" for blank authored canvas)',
         },
+        aspectRatio: {
+          type: 'string',
+          enum: [...VISUAL_ASPECT_RATIOS],
+          description: 'Optional embed aspect ratio hint override for visual artifacts ("1:1", "4:3", "16:9", or "2:1")',
+        },
         space: { type: 'string', description: 'Optional Space id (defaults to main)' },
       },
       required: ['id', 'edits'],
@@ -652,6 +671,126 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'withdraw_decision',
+    description:
+      'Withdraw an open structured decision artifact that your own session previously presented (for example when it is no longer needed or superseded). Only open decisions created by your session may be withdrawn; already-resolved decisions cannot be withdrawn.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The decision artifact id to withdraw' },
+        reason: { type: 'string', description: 'Concise reason why the decision is being withdrawn (max 400 chars)' },
+        expectedRevision: { type: 'integer', minimum: 1, description: 'Optional optimistic concurrency check against the decision revision' },
+      },
+      required: ['id', 'reason'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_system_status',
+    description:
+      'Read-only snapshot of local host capacity (CPU count, 1-minute load average, load per core, memory total/free/pressure, free disk bytes, and Superspace’s own active/working session & worktree counts) to size parallel agent work safely. Never lists other OS processes.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: 'ios_simulator_list',
+    description:
+      'List available Apple iOS/iPadOS Simulators on the host Mac along with whether this session currently holds an active human-issued grant for each simulator. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: 'ios_simulator_snapshot',
+    description:
+      'Capture a compact accessibility element snapshot (`snapshotId`, logical dimensions, and short element refs like `e1`) from a booted iOS Simulator. Requires an active host-side human grant for this session and simulator UDID; redacts secure/password fields.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        udid: { type: 'string', description: 'Target iOS Simulator UDID (from ios_simulator_list)' },
+      },
+      required: ['udid'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: 'ios_simulator_screenshot',
+    description:
+      'Capture a PNG screenshot from a booted iOS Simulator (bounded safely for agent context). Requires an active host-side human grant for this session and simulator UDID.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        udid: { type: 'string', description: 'Target iOS Simulator UDID (from ios_simulator_list)' },
+      },
+      required: ['udid'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: 'ios_simulator_act',
+    description:
+      'Execute a bounded batch (1–10) of iOS Simulator interactions (tap by snapshot ref or x/y, swipe, type <= 200 chars, or hardware button home/lock/volumeUp/volumeDown) via IndigoHID. Requires an active host-side human grant for this session and simulator UDID. Each action MUST include a non-empty 1-line summary (<= 120 chars). Never touches host macOS pasteboard.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        udid: { type: 'string', description: 'Target iOS Simulator UDID' },
+        snapshotId: {
+          type: 'string',
+          description: 'Snapshot id from ios_simulator_snapshot (required when any tap action targets an element ref)',
+        },
+        actions: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 10,
+          description: '1 to 10 ordered simulator actions',
+          items: {
+            type: 'object',
+            properties: {
+              type: {
+                type: 'string',
+                enum: ['tap', 'swipe', 'type', 'button'],
+                description: 'Action kind: tap, swipe, type, or button',
+              },
+              summary: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 120,
+                description: 'Mandatory 1-line human-readable description of this action (<= 120 chars)',
+              },
+              ref: { type: 'string', description: 'For tap: element ref from snapshotId (e.g. "e1")' },
+              x: { type: 'number', minimum: 0, description: 'For tap: x coordinate in logical device points' },
+              y: { type: 'number', minimum: 0, description: 'For tap: y coordinate in logical device points' },
+              fromX: { type: 'number', minimum: 0, description: 'For swipe: starting x coordinate in points' },
+              fromY: { type: 'number', minimum: 0, description: 'For swipe: starting y coordinate in points' },
+              toX: { type: 'number', minimum: 0, description: 'For swipe: ending x coordinate in points' },
+              toY: { type: 'number', minimum: 0, description: 'For swipe: ending y coordinate in points' },
+              durationMs: { type: 'integer', minimum: 50, maximum: 1500, description: 'For swipe: duration in ms (50..1500)' },
+              text: { type: 'string', minLength: 1, maxLength: 200, description: 'For type: text to type via keyboard HID (<= 200 chars)' },
+              button: {
+                type: 'string',
+                enum: ['home', 'lock', 'volumeUp', 'volumeDown'],
+                description: 'For button: hardware button name',
+              },
+            },
+            required: ['type', 'summary'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['udid', 'actions'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function superspaceTools(call: (tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolAnswer>): McpSdkServerConfigWithInstance {
@@ -738,6 +877,10 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .enum(['system', 'custom'])
             .optional()
             .describe('For visual artifacts: "system" (default for fragments — Superspace Design Kit) or "custom" (default for full documents — blank canvas)'),
+          aspectRatio: z
+            .enum(VISUAL_ASPECT_RATIOS)
+            .optional()
+            .describe('Optional embed aspect ratio hint for visual artifacts ("1:1", "4:3", "16:9", or "2:1")'),
           requestFeedback: z
             .boolean()
             .optional()
@@ -842,6 +985,8 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .object({
               question: z.string().describe('The single decision question (max 400 chars)'),
               reason: z.string().optional().describe('Optional brief context/rationale (max 600 chars)'),
+              artifactId: z.string().optional().describe('Optional same-space comparison artifact id shown alongside the decision'),
+              sessionIds: z.array(z.string()).max(12).optional().describe('Optional worker session ids affected by this decision (max 12)'),
               options: z
                 .array(
                   z.object({
@@ -999,6 +1144,7 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
           title: z.string().optional().describe('Optional new title'),
           interactive: z.boolean().optional().describe('Optional interactive sandbox flag for visual artifacts'),
           appearance: z.enum(['system', 'custom']).optional().describe('Optional visual styling mode override ("system" or "custom")'),
+          aspectRatio: z.enum(VISUAL_ASPECT_RATIOS).optional().describe('Optional embed aspect ratio hint override ("1:1", "4:3", "16:9", or "2:1")'),
           space: z.string().optional().describe('Optional Space id (defaults to main)'),
         },
         async (args, extra) => run('patch_artifact', args, extra),
@@ -1077,6 +1223,77 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .describe('Optional duration in milliseconds before settling back to normal state (500–15000, default 3500; 15000 for showcase)'),
         },
         async (args, extra) => run('set_presence', args, extra),
+      ),
+      tool(
+        'withdraw_decision',
+        TOOL_SPECS.find((t) => t.name === 'withdraw_decision')!.description,
+        {
+          id: z.string().describe('The decision artifact id to withdraw'),
+          reason: z.string().describe('Concise reason why the decision is being withdrawn (max 400 chars)'),
+          expectedRevision: z.number().int().min(1).optional().describe('Optional optimistic concurrency check against the decision revision'),
+        },
+        async (args, extra) => run('withdraw_decision', args, extra),
+      ),
+      tool(
+        'get_system_status',
+        TOOL_SPECS.find((t) => t.name === 'get_system_status')!.description,
+        {},
+        async (_args, extra) => run('get_system_status', {}, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'ios_simulator_list',
+        TOOL_SPECS.find((t) => t.name === 'ios_simulator_list')!.description,
+        {},
+        async (_args, extra) => run('ios_simulator_list', {}, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'ios_simulator_snapshot',
+        TOOL_SPECS.find((t) => t.name === 'ios_simulator_snapshot')!.description,
+        {
+          udid: z.string().describe('Target iOS Simulator UDID (from ios_simulator_list)'),
+        },
+        async (args, extra) => run('ios_simulator_snapshot', args, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'ios_simulator_screenshot',
+        TOOL_SPECS.find((t) => t.name === 'ios_simulator_screenshot')!.description,
+        {
+          udid: z.string().describe('Target iOS Simulator UDID (from ios_simulator_list)'),
+        },
+        async (args, extra) => run('ios_simulator_screenshot', args, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'ios_simulator_act',
+        TOOL_SPECS.find((t) => t.name === 'ios_simulator_act')!.description,
+        {
+          udid: z.string().describe('Target iOS Simulator UDID'),
+          snapshotId: z.string().optional().describe('Snapshot id from ios_simulator_snapshot (required when tapping by ref)'),
+          actions: z
+            .array(
+              z.object({
+                type: z.enum(['tap', 'swipe', 'type', 'button']).describe('Action kind'),
+                summary: z.string().min(1).max(120).describe('Mandatory 1-line human-readable summary (<= 120 chars)'),
+                ref: z.string().optional().describe('For tap: element ref from snapshotId'),
+                x: z.number().min(0).optional().describe('For tap: x coordinate in device points'),
+                y: z.number().min(0).optional().describe('For tap: y coordinate in device points'),
+                fromX: z.number().min(0).optional().describe('For swipe: start x coordinate'),
+                fromY: z.number().min(0).optional().describe('For swipe: start y coordinate'),
+                toX: z.number().min(0).optional().describe('For swipe: end x coordinate'),
+                toY: z.number().min(0).optional().describe('For swipe: end y coordinate'),
+                durationMs: z.number().int().min(50).max(1500).optional().describe('For swipe: duration in ms (50..1500)'),
+                text: z.string().min(1).max(200).optional().describe('For type: text to type (<= 200 chars)'),
+                button: z.enum(['home', 'lock', 'volumeUp', 'volumeDown']).optional().describe('For button: hardware button'),
+              }),
+            )
+            .min(1)
+            .max(10)
+            .describe('1 to 10 ordered simulator actions'),
+        },
+        async (args, extra) => run('ios_simulator_act', args, extra),
       ),
     ],
   });

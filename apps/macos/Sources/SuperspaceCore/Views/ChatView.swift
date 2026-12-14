@@ -6,6 +6,54 @@ import simd
 /// collapsible semantic activity groups, right-aligned user pills, quiet file chips, per-turn
 /// micro-footers with checkpoint undo, live mid-turn status, and collapsible Steps strip.
 public enum ChatView {
+    /// True iff the active session is a completed blind second-opinion audit (`reviewOf != nil`)
+    /// with at least one non-empty assistant reply and not currently running a turn.
+    public static func canOfferReviewForward(state: WorkspaceState) -> Bool {
+        guard let active = state.activeSession,
+              let reviewOf = active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !reviewOf.isEmpty else {
+            return false
+        }
+        guard state.livePhase != "working" && state.livePhase != "starting" else {
+            return false
+        }
+        return state.entries.contains {
+            $0.kind == "assistant" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    /// Computes the exact Step-2 primary CTA label matching `web/src/ReviewForwardBar.tsx`.
+    /// Truncates long builder titles independently so `& send` / `again` action verbs are never obscured.
+    public static func reviewForwardPrimaryLabel(
+        sending: Bool,
+        info: ReviewForwardInfoModel?,
+        builderTitle: String,
+        sentDigest: String?,
+        maxTitleChars: Int = 34
+    ) -> String {
+        if sending {
+            return "Sending…"
+        }
+        let cleanTitle = builderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortTitle: String = {
+            guard cleanTitle.count > maxTitleChars, maxTitleChars >= 8 else { return cleanTitle }
+            return String(cleanTitle.prefix(maxTitleChars - 1)).trimmingCharacters(in: .whitespaces) + "…"
+        }()
+        let needsResume = info?.needsResume ?? false
+        let alreadySentCurrent: Bool = {
+            guard let digest = info?.replyDigest, !digest.isEmpty else { return false }
+            return sentDigest == digest
+        }()
+        if alreadySentCurrent {
+            return needsResume
+                ? "Resume \(shortTitle) & send again"
+                : "Send to \(shortTitle) again"
+        }
+        return needsResume
+            ? "Resume \(shortTitle) & send"
+            : "Send to \(shortTitle)"
+    }
+
     /// Renders the split chat thread and returns its pixel clip rect, computed max scroll offset,
     /// and optional anchored scroll offset when a resize locked the active reading position.
     public static func render(
@@ -218,6 +266,400 @@ public enum ChatView {
         let dockW = max(80, cw - 40)
         let dockX = cx + 20
         let subtleSurfaceFill = mixColor(SIMD4<Float>(1, 1, 1, 0.052), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
+
+        // Native Two-Step Digest-Bound Forward Review Confirmation Bar (only on completed blind review sessions)
+        if Self.canOfferReviewForward(state: state),
+           let activeSess = state.activeSession,
+           let reviewOf = activeSess.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !reviewOf.isEmpty {
+            let scopedInfo: ReviewForwardInfoModel? = (state.reviewForwardInfo?.sessionId == activeSess.id)
+                ? state.reviewForwardInfo
+                : nil
+            let rawBuilderTitle: String = {
+                if let infoTitle = scopedInfo?.cleanTargetTitle, !infoTitle.isEmpty {
+                    return infoTitle
+                }
+                if let targetTitle = state.sessions.first(where: { $0.id == reviewOf })?.title
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !targetTitle.isEmpty {
+                    return targetTitle
+                }
+                return "original session"
+            }()
+            let builderTitle = rawBuilderTitle
+            let sentDigest = state.reviewForwardSentDigestBySession[activeSess.id]
+
+            if state.reviewForwardOpen {
+                let padX: Float = 14
+                let padY: Float = 12
+                let innerW = max(60, dockW - padX * 2)
+                let headerRowH: Float = 20
+
+                let previewIsMono = (scopedInfo?.replyPreview?.isEmpty == false)
+                let previewLines: [String] = {
+                    if let preview = scopedInfo?.replyPreview, !preview.isEmpty {
+                        return atlas.wrapLines(
+                            text: preview,
+                            role: .mono,
+                            sizePt: 10.8,
+                            maxWidthPt: CGFloat(max(40, innerW - 20)),
+                            maxLines: 4,
+                            ellipsisOnTruncate: true
+                        )
+                    }
+                    if state.reviewForwardLoading {
+                        return ["Loading latest findings…"]
+                    }
+                    return ["No completed findings to preview yet."]
+                }()
+                let previewLineH: Float = 15.0
+                let previewBoxH: Float = max(30, Float(previewLines.count) * previewLineH + 14)
+
+                let noteText = "Sent as quoted untrusted review findings — never an automatic approval."
+                let noteLines = atlas.wrapLines(
+                    text: noteText,
+                    role: .regular,
+                    sizePt: 10.6,
+                    maxWidthPt: CGFloat(innerW),
+                    maxLines: 2,
+                    ellipsisOnTruncate: true
+                )
+                let noteH = Float(noteLines.count) * 14.0
+
+                let blockedLines: [String] = {
+                    guard let reason = scopedInfo?.blockedReason, !reason.isEmpty else { return [] }
+                    return atlas.wrapLines(
+                        text: reason,
+                        role: .medium,
+                        sizePt: 11.0,
+                        maxWidthPt: CGFloat(innerW),
+                        maxLines: 2,
+                        ellipsisOnTruncate: true
+                    )
+                }()
+                let blockedH: Float = blockedLines.isEmpty ? 0 : (6 + Float(blockedLines.count) * 14.5)
+
+                let errorLines: [String] = {
+                    guard let err = state.reviewForwardError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty else {
+                        return []
+                    }
+                    return atlas.wrapLines(
+                        text: err,
+                        role: .medium,
+                        sizePt: 11.0,
+                        maxWidthPt: CGFloat(innerW),
+                        maxLines: 2,
+                        ellipsisOnTruncate: true
+                    )
+                }()
+                let errorH: Float = errorLines.isEmpty ? 0 : (6 + Float(errorLines.count) * 14.5)
+
+                let actionRowH: Float = 30
+                let cardH = padY + headerRowH + 8 + previewBoxH + 7 + noteH + blockedH + errorH + 10 + actionRowH + padY
+                let cardY = dockCursorY - cardH
+
+                ctx.addContentBlur(
+                    x: dockX - 3, y: cardY - 3, w: dockW + 6, h: cardH + 6,
+                    radius: 14, falloff: 20, opacity: splitChatAlpha
+                )
+                UIPrimitives.drawSettingsGroup(
+                    ctx: ctx,
+                    x: dockX, y: cardY, w: dockW, h: cardH,
+                    radius: 12, opacity: splitChatAlpha
+                )
+
+                var rowY = cardY + padY
+
+                let chatDockClipRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(max(0, windowH - threadTop)))
+                let chatDockClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, max(0, windowH - threadTop) * scale)
+                func appendForwardHit(_ rect: CGRect, action: HitAction, label: String) {
+                    guard splitChatAlpha > 0.5 else { return }
+                    let clipped = rect.intersection(chatDockClipRect)
+                    guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+                }
+
+                // Header: "Forward blind findings to <builder>" + right-aligned quiet Refresh & Cancel
+                var hdrRightX = dockX + dockW - padX
+                let cancelLabel = "Cancel"
+                let cancelW = Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2)) + 10
+                let cancelRect = CGRect(x: CGFloat(hdrRightX - cancelW), y: CGFloat(rowY - 1), width: CGFloat(cancelW), height: 22)
+                ctx.drawLine(
+                    cancelLabel,
+                    x: Float(cancelRect.minX) + 5, y: rowY + 3,
+                    role: .medium, sizePt: 11.2,
+                    color: pal.textMuted,
+                    opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.88),
+                    clipPx: chatDockClipPx
+                )
+                if !state.reviewForwardSending {
+                    appendForwardHit(cancelRect, action: .closeReviewForwardPanel, label: "Cancel forwarding findings")
+                }
+                hdrRightX -= (cancelW + 4)
+
+                let refreshLabel = "Refresh"
+                let refreshW = Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10
+                let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending
+                let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY - 1), width: CGFloat(refreshW), height: 22)
+                ctx.drawLine(
+                    refreshLabel,
+                    x: Float(refreshRect.minX) + 5, y: rowY + 3,
+                    role: .medium, sizePt: 11.2,
+                    color: pal.textMuted,
+                    opacity: splitChatAlpha * (refreshDisabled ? 0.40 : 0.88),
+                    clipPx: chatDockClipPx
+                )
+                if !refreshDisabled {
+                    appendForwardHit(refreshRect, action: .refreshReviewForwardInfo, label: "Refresh review findings")
+                }
+                hdrRightX -= (refreshW + 8)
+
+                let titleMaxW = CGFloat(max(40, hdrRightX - (dockX + padX)))
+                let hdrTitle = atlas.truncateSingleLine(
+                    text: "Forward blind findings to \(builderTitle)",
+                    role: .semibold, sizePt: 12.2, maxWidthPt: titleMaxW
+                )
+                ctx.drawLine(
+                    hdrTitle,
+                    x: dockX + padX, y: rowY + 2,
+                    role: .semibold, sizePt: 12.2,
+                    color: pal.textPrimary, opacity: splitChatAlpha
+                )
+                rowY += headerRowH + 8
+
+                // Authoritative reply preview box (up to 4 wrapped lines, borderless recessed tonal well)
+                let previewFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, 0.044),
+                    SIMD4<Float>(0.07, 0.07, 0.08, 0.048),
+                    light
+                )
+                ctx.addSolidRect(
+                    x: dockX + padX, y: rowY, w: innerW, h: previewBoxH,
+                    radius: 8, fill: previewFill, border: .zero, borderWidth: 0,
+                    opacity: splitChatAlpha
+                )
+                var py = rowY + 7
+                for line in previewLines {
+                    ctx.drawLine(
+                        line,
+                        x: dockX + padX + 10, y: py,
+                        role: previewIsMono ? .mono : .regular,
+                        sizePt: previewIsMono ? 10.8 : 11.2,
+                        color: previewIsMono ? pal.textSecondary : pal.textMuted,
+                        opacity: splitChatAlpha * (previewIsMono ? 0.94 : 0.86)
+                    )
+                    py += previewLineH
+                }
+                rowY += previewBoxH + 7
+
+                // Calm untrusted-data reminder
+                for line in noteLines {
+                    ctx.drawLine(
+                        line,
+                        x: dockX + padX, y: rowY,
+                        role: .regular, sizePt: 10.6,
+                        color: pal.textMuted, opacity: splitChatAlpha * 0.84
+                    )
+                    rowY += 14.0
+                }
+
+                // Optional blocked reason whisper
+                if !blockedLines.isEmpty {
+                    rowY += 6
+                    for line in blockedLines {
+                        ctx.drawLine(
+                            line,
+                            x: dockX + padX, y: rowY,
+                            role: .medium, sizePt: 11.0,
+                            color: pal.textSecondary, opacity: splitChatAlpha * 0.92
+                        )
+                        rowY += 14.5
+                    }
+                }
+
+                // Optional error whisper
+                if !errorLines.isEmpty {
+                    rowY += 6
+                    for line in errorLines {
+                        ctx.drawLine(
+                            line,
+                            x: dockX + padX, y: rowY,
+                            role: .medium, sizePt: 11.0,
+                            color: pal.badRose, opacity: splitChatAlpha * 0.96
+                        )
+                        rowY += 14.5
+                    }
+                }
+
+                rowY += 10
+
+                // Primary inverted monochrome confirmation CTA (disabled while loading/sending/stale/blocked/missing digest)
+                let ctaLabel = Self.reviewForwardPrimaryLabel(
+                    sending: state.reviewForwardSending,
+                    info: scopedInfo,
+                    builderTitle: builderTitle,
+                    sentDigest: sentDigest
+                )
+                let canConfirm = !state.reviewForwardLoading
+                    && !state.reviewForwardSending
+                    && !state.reviewForwardInfoStale
+                    && (scopedInfo?.blockedReason == nil)
+                    && (scopedInfo?.replyDigest?.isEmpty == false)
+                let measuredCtaW = Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28
+                let ctaW = min(innerW, max(124, measuredCtaW))
+                let ctaX = dockX + padX + innerW - ctaW
+
+                // Optional subtle character count on left if room allows
+                if let chars = scopedInfo?.replyChars, chars > 0 {
+                    let charsText = "\(chars) chars"
+                    let charsW = Float(atlas.measureWidth(text: charsText, role: .regular, sizePt: 10.5))
+                    if ctaX - (dockX + padX) > charsW + 12 {
+                        ctx.drawLine(
+                            charsText,
+                            x: dockX + padX, y: rowY + 8,
+                            role: .regular, sizePt: 10.5,
+                            color: pal.textMuted, opacity: splitChatAlpha * 0.78,
+                            clipPx: chatDockClipPx
+                        )
+                    }
+                }
+
+                let ctaRect = UIPrimitives.drawPrimaryButton(
+                    ctx: ctx,
+                    label: ctaLabel,
+                    x: ctaX, y: rowY, w: ctaW, h: actionRowH,
+                    enabled: canConfirm,
+                    opacity: splitChatAlpha,
+                    clipPx: chatDockClipPx
+                )
+                if canConfirm,
+                   let info = scopedInfo,
+                   let digest = info.replyDigest, !digest.isEmpty {
+                    appendForwardHit(
+                        ctaRect,
+                        action: .confirmReviewForward(
+                            sessionId: info.sessionId,
+                            targetId: info.reviewOf,
+                            replyDigest: digest,
+                            allowResume: info.needsResume
+                        ),
+                        label: ctaLabel
+                    )
+                }
+
+                dockCursorY = cardY - 8
+            } else {
+                // Collapsed Step-1 quiet borderless tonal strip (`radius: 10`, `borderWidth: 0`)
+                let chatDockClipRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(max(0, windowH - threadTop)))
+                let chatDockClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, max(0, windowH - threadTop) * scale)
+                func appendCollapsedHit(_ rect: CGRect, action: HitAction, label: String) {
+                    guard splitChatAlpha > 0.5 else { return }
+                    let clipped = rect.intersection(chatDockClipRect)
+                    guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+                }
+
+                let stripH: Float = 32
+                let stripY = dockCursorY - stripH
+                ctx.addContentBlur(
+                    x: dockX - 2, y: stripY - 2, w: dockW + 4, h: stripH + 4,
+                    radius: 10, falloff: 16, opacity: splitChatAlpha
+                )
+                ctx.addSolidRect(
+                    x: dockX, y: stripY, w: dockW, h: stripH,
+                    radius: 10, fill: subtleSurfaceFill, border: .zero, borderWidth: 0,
+                    opacity: splitChatAlpha, clipPx: chatDockClipPx
+                )
+
+                if sentDigest == nil {
+                    // Left-aligned trigger pill so it never overlaps the right-aligned Step-2 confirmation CTA on double-click!
+                    let triggerMaxW = min(dockW - 20, max(120, dockW * 0.58))
+                    let triggerText = atlas.truncateSingleLine(
+                        text: "Send findings to \(builderTitle)…",
+                        role: .medium, sizePt: 11.6,
+                        maxWidthPt: CGFloat(max(40, triggerMaxW - 20))
+                    )
+                    let triggerTextW = Float(atlas.measureWidth(text: triggerText, role: .medium, sizePt: 11.6))
+                    let triggerHitW = min(dockW - 12, triggerTextW + 24)
+                    ctx.drawLine(
+                        triggerText,
+                        x: dockX + 12, y: stripY + 8.5,
+                        role: .medium, sizePt: 11.6,
+                        color: pal.textPrimary, opacity: splitChatAlpha * 0.92,
+                        clipPx: chatDockClipPx
+                    )
+                    appendCollapsedHit(
+                        CGRect(x: CGFloat(dockX + 4), y: CGFloat(stripY), width: CGFloat(triggerHitW), height: CGFloat(stripH)),
+                        action: .openReviewForwardPanel,
+                        label: "Send findings to \(builderTitle)"
+                    )
+                } else {
+                    var rightEdge = dockX + dockW - 10
+                    let againLabel = "Send again"
+                    let againW = Float(atlas.measureWidth(text: againLabel, role: .medium, sizePt: 11.0)) + 10
+                    let againRect = CGRect(
+                        x: CGFloat(rightEdge - againW),
+                        y: CGFloat(stripY + 4),
+                        width: CGFloat(againW),
+                        height: 24
+                    )
+                    ctx.drawLine(
+                        againLabel,
+                        x: Float(againRect.minX) + 5, y: stripY + 9,
+                        role: .medium, sizePt: 11.0,
+                        color: pal.textSecondary, opacity: splitChatAlpha * 0.90,
+                        clipPx: chatDockClipPx
+                    )
+                    appendCollapsedHit(againRect, action: .openReviewForwardPanel, label: "Send findings again")
+                    rightEdge -= (againW + 6)
+
+                    let openMaxW = CGFloat(max(56, min(168, (rightEdge - dockX) * 0.46)))
+                    let openLabel = atlas.truncateSingleLine(
+                        text: "Open \(builderTitle)",
+                        role: .medium, sizePt: 11.0,
+                        maxWidthPt: max(36, openMaxW - 16)
+                    )
+                    let openW = Float(atlas.measureWidth(text: openLabel, role: .medium, sizePt: 11.0)) + 16
+                    let openRect = CGRect(
+                        x: CGFloat(rightEdge - openW),
+                        y: CGFloat(stripY + 5),
+                        width: CGFloat(openW),
+                        height: 22
+                    )
+                    ctx.addSolidRect(
+                        x: Float(openRect.minX), y: Float(openRect.minY), w: openW, h: 22,
+                        radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+                        opacity: splitChatAlpha * 0.90, clipPx: chatDockClipPx
+                    )
+                    ctx.drawLine(
+                        openLabel,
+                        x: Float(openRect.minX) + 8, y: stripY + 9,
+                        role: .medium, sizePt: 11.0,
+                        color: pal.textPrimary, opacity: splitChatAlpha * 0.94,
+                        clipPx: chatDockClipPx
+                    )
+                    appendCollapsedHit(openRect, action: .selectSession(reviewOf), label: "Open \(builderTitle)")
+                    rightEdge -= (openW + 8)
+
+                    let sentMaxW = CGFloat(max(36, rightEdge - (dockX + 12)))
+                    if sentMaxW > 40 {
+                        let sentLabel = atlas.truncateSingleLine(
+                            text: "Sent findings to \(builderTitle)",
+                            role: .regular, sizePt: 11.2,
+                            maxWidthPt: sentMaxW
+                        )
+                        ctx.drawLine(
+                            sentLabel,
+                            x: dockX + 12, y: stripY + 9,
+                            role: .regular, sizePt: 11.2,
+                            color: pal.textMuted, opacity: splitChatAlpha * 0.90
+                        )
+                    }
+                }
+                dockCursorY = stripY - 6
+            }
+        }
 
         if let limitMsg = state.liveLimit, !limitMsg.isEmpty {
             let banH: Float = 26

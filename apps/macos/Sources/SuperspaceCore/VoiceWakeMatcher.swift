@@ -753,3 +753,115 @@ public enum VoiceApprovalCommandMatcher {
         return nil
     }
 }
+
+/// Safe hands-free navigation and triage voice commands for Ari Voice Pulse.
+///
+/// HARD SECURITY INVARIANT:
+/// Voice Pulse commands NEVER approve, deny, or resolve runtime approvals or decisions.
+/// Any approval/permission utterance (`"approve"`, `"allow"`, `"confirm"`, etc.) returns `nil`
+/// from `parse(_:)` and requires an explicit human tap on the visual approval card.
+public enum VoicePulseCommand: Equatable, Sendable {
+    case briefMe
+    case peekProof
+    case snoozeCurrent
+    case openCurrentThread
+
+    private static let disallowedApprovalTokens: Set<String> = [
+        "approve", "approved", "allow", "allowed", "permit", "grant", "authorize",
+        "confirm", "accept", "yes", "deny", "reject", "decline"
+    ]
+
+    private static let briefMePhrases: Set<String> = [
+        "brief me",
+        "whats happening",
+        "what is happening",
+        "give me a pulse",
+        "pulse",
+        "voice pulse",
+        "status update",
+        "whats the status",
+        "what is the status",
+        "catch me up",
+        "give me a brief",
+        "whats going on",
+        "what is going on"
+    ]
+
+    private static let peekProofPhrases: Set<String> = [
+        "show proof",
+        "show that proof",
+        "show the proof",
+        "peek proof",
+        "peek that proof",
+        "show the diff",
+        "show diff",
+        "peek diff",
+        "show changes",
+        "show stage",
+        "peek stage"
+    ]
+
+    private static let snoozePhrases: Set<String> = [
+        "snooze",
+        "snooze it",
+        "snooze this",
+        "snooze that",
+        "remind me later",
+        "defer it",
+        "defer this"
+    ]
+
+    private static let openThreadPhrases: Set<String> = [
+        "open thread",
+        "open that thread",
+        "open this thread",
+        "open the thread",
+        "go to thread",
+        "show thread",
+        "switch to thread"
+    ]
+
+    private static func normalizeTokens(_ raw: String) -> [String] {
+        raw.lowercased()
+            .replacingOccurrences(of: "’", with: "")
+            .replacingOccurrences(of: "'", with: "")
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    /// True if the utterance is a short imperative attempt to approve/allow/confirm/deny an action by voice
+    /// (strictly forbidden for auto-execution in Voice Pulse, while allowing normal coding prompts like
+    /// "confirm the tests pass" or "explain why we deny access" to pass through untouched).
+    public static func isDisallowedApprovalUtterance(_ transcript: String) -> Bool {
+        let tokens = normalizeTokens(transcript)
+        guard !tokens.isEmpty, tokens.count <= 4 else { return false }
+        guard let first = tokens.first else { return false }
+        let affirmativeLead: Set<String> = ["yes", "yeah", "yep", "ok", "okay", "please", "go", "sure", "no", "nope"]
+        if disallowedApprovalTokens.contains(first) {
+            return true
+        }
+        if affirmativeLead.contains(first), tokens.dropFirst().contains(where: { disallowedApprovalTokens.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// Parses a live human speech transcript into a strictly safe Voice Pulse navigation/triage command.
+    /// Returns `nil` for any approval/permission utterance (`"approve"`, `"allow"`, `"confirm"`, etc.).
+    public static func parse(_ transcript: String) -> VoicePulseCommand? {
+        let tokens = normalizeTokens(transcript)
+        guard !tokens.isEmpty, tokens.count <= 6 else { return nil }
+
+        // Hard security invariant: never parse approval/deny/confirm utterances as Voice Pulse commands.
+        if tokens.contains(where: { disallowedApprovalTokens.contains($0) }) {
+            return nil
+        }
+
+        let normalized = tokens.joined(separator: " ")
+        if briefMePhrases.contains(normalized) { return .briefMe }
+        if peekProofPhrases.contains(normalized) { return .peekProof }
+        if snoozePhrases.contains(normalized) { return .snoozeCurrent }
+        if openThreadPhrases.contains(normalized) { return .openCurrentThread }
+        return nil
+    }
+}

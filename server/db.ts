@@ -495,6 +495,15 @@ const DATA_MIGRATIONS: string[] = [
     );
     CREATE INDEX IF NOT EXISTS orchestration_events_root_at ON orchestration_events (root_session, at);
   `,
+  // Adaptive Flow snooze entries (human-authenticated, optimistic revision-bound auto-resurfacing).
+  `
+    CREATE TABLE IF NOT EXISTS flow_snoozes (
+      item_id TEXT PRIMARY KEY,
+      revision TEXT NOT NULL,
+      snoozed_until INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+  `,
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */
