@@ -27,14 +27,14 @@ It combines **T3 Code’s** BYOS multi-model control, **bb’s** malleable works
    - Carry-over is always explicit (never silent token pooling).
 
 5. **Living quiet-obsidian surface**
-   - Calm, sculptural visual baseline ([docs/design/README.md](design/README.md)) with live WebGL `Contours` / `Depth` / `Quiet` / `Solid` backgrounds, frameless open canvas, and 1-click Stage Undo.
-   - Agent-generated interactive artifacts execute strictly inside opaque-origin sandboxed frames with zero access to Superspace's storage or pairing key ([SECURITY.md](SECURITY.md)).
+   - Calm, sculptural visual baseline ([docs/design/README.md](design/README.md)) in Dark Obsidian and Light Opal, frameless open canvas, Living Glass Companion orb, and 1-click Undo.
+   - Styled synthetic UIs inherit Superspace's cohesive design tokens by default while standalone user creations can opt out cleanly; all agent-generated interactive artifacts execute strictly inside opaque-origin sandboxed frames with zero access to Superspace's storage or pairing key ([SECURITY.md](SECURITY.md)).
 
 ## Stack notes
 
 - **Runtime:** Node `>= 23.6` running TypeScript directly on the server, SQLite (`superspace.db`) for Superspace state and rebuildable transcript indexes, detached background runners per active session.
-- **Frontend:** **Solid 2** (`2.0.0-rc.15`, pinned across `@solidjs/*` packages) + Vite + TypeScript + `oxlint` (`eslint-plugin-solid`). Follow the Solid 2 rules in [AGENTS.md](../AGENTS.md#solid-2-rules).
-- **Desktop app (optional):** Self-contained Electron macOS wrapper in `desktop/` (`npm run desktop:build` → `desktop/dist/Superspace.app`) with integrated macOS title-bar chrome (`hiddenInset`), origin-gated local IPC auto-pairing, Dock badge, Menu Bar Tray, and zero-content native notifications.
+- **Native macOS Flagship (`apps/macos/`):** Pure Swift + Metal compositor (`SuperspaceCore` strictly AppKit/SwiftUI-free, zero Electron) with 120Hz Apple springs, pure-Metal text editor & virtualized chat, full-duplex Ari Voice Mode (hardware `VoiceProcessingIO` AEC + Bluetooth A2DP Hi-Fi preservation + streaming TTS), Living Glass Companion orb, zero-copy Chromium OSR `IOSurface`, sandboxed SwiftUI `#Previews` (`superspace-swiftui-host`), and headless `CoreSimulator` `IOSurface` + `IndigoHID` embedding (`superspace-sim-host`).
+- **Web & iPhone Remote Surface (`web/src/`):** **Solid 2** (`2.0.0-rc.15`, pinned across `@solidjs/*` packages) + Vite + TypeScript + `oxlint` (`eslint-plugin-solid`) over Tailscale Serve. Follow the Solid 2 rules in [AGENTS.md](../AGENTS.md#solid-2-rules).
 - **Backends:**
   - **Claude Code:** Pinned `@anthropic-ai/claude-agent-sdk` pointing `pathToClaudeCodeExecutable` at the installed `claude` CLI, `claude auth status` verified before launch, scrubbed env, explicit `canUseTool` prompts.
   - **Codex:** `codex app-server --stdio` on ChatGPT login with macOS Seatbelt sandboxing and host-owned dynamic tools.
@@ -46,7 +46,7 @@ It combines **T3 Code’s** BYOS multi-model control, **bb’s** malleable works
 Substantive changes (shared contracts, host/runner behavior, security/privacy, database migrations, multi-model messaging, desktop IPC) should receive an independent review before merging. Provide the actual diff, requirements, and verification evidence.
 
 ### Verification
-- Run focused tests (`npm test`), `npm run typecheck`, `npm run lint`, and `npm run build` for affected areas. See [TESTING.md](TESTING.md) for test lanes and `npm run contract` (required after Claude Code or Agent SDK updates).
+- Run focused tests (`npm test`), `npm run typecheck`, `npm run lint`, and `npm run build` for server/web changes, plus `cd apps/macos && swift build && swift test` (0 warnings, zero `import AppKit`/`import SwiftUI` in `SuperspaceCore`) for native macOS changes. See [TESTING.md](TESTING.md) for test lanes and `npm run contract` (required after Claude Code or Agent SDK updates).
 - For any visible UI change, verify it in the running surface (desktop and phone width) using synthetic data (`tools/demo.ts`) on a separate `PORT`.
 
 ### Branches & shared state

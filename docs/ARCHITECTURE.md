@@ -1,6 +1,6 @@
 # How Superspace works
 
-**Summary:** One host process on your Mac starts Superspace's own multi-model agent sessions (Claude Code, Codex, Antigravity) under small detached background runners that outlive restarts, and imports an existing Claude conversation as its own branched copy when you pick one. The Solid 2 web UI (in a browser, the optional macOS `Superspace.app` wrapper, or on your phone over Tailscale Serve) shows those sessions and talks to the host. Session content stays strictly on your devices. This page maps the parts, where their state lives, and what happens in the main flows. [TESTING.md](TESTING.md) has the commands, and [SECURITY.md](SECURITY.md) has who can reach what.
+**Summary:** One host process on your Mac starts Superspace's own multi-model agent sessions (Claude Code, Codex, Antigravity) under small detached background runners that outlive restarts, and imports an existing Claude conversation as its own branched copy when you pick one. The native Swift+Metal `Superspace.app` (on Mac, locally or paired over Tailscale) and the Solid 2 web UI (in a browser or on iPhone over Tailscale Serve) show those sessions and talk to the host. Session content stays strictly on your devices. This page maps the parts, where their state lives, and what happens in the main flows. [TESTING.md](TESTING.md) has the commands, and [SECURITY.md](SECURITY.md) has who can reach what.
 
 ## The parts
 
@@ -14,7 +14,8 @@
 | **Messaging** | Lets Superspace's sessions reach each other, and only each other: list them, write to one, start one with a brief, and hear when one they started or wrote to finishes a turn or needs the user. | `server/messaging.ts`, `agentTools.ts`, `shared/envelope.ts` |
 | **Agent backend** | What's specific to the agent a session runs: its launch options, how the runner runs it, and the stream reducer. Supports Claude Code (Agent SDK), Codex (`codex app-server --stdio` + Seatbelt + `dynamicTools`), and Antigravity (`agy acp --stdio --sandbox` + Seatbelt + runner-local stdio MCP bridge). | `server/backends.ts`, `claude*.ts`, `codex*.ts`, `acp*.ts`, `mcpBridge.ts` |
 | **Database** | Superspace's own data (the archive) plus a rebuildable index of what its own sessions' transcripts say. | `server/db.ts` |
-| **Web app & Desktop** | Solid 2 UI (`web/src/`) with frameless Sidebar, live thread, File Viewer, Changes, Terminal, Triage, local Metal Whisper voice input, QR pairing, opaque-origin sandboxed inline visuals, and an offline outbox — plus the optional macOS Electron wrapper (`desktop/`). | `web/src/`, `desktop/` |
+| **Native macOS App** | Pure Swift + Metal compositor (`SuperspaceCore` strictly AppKit/SwiftUI-free, zero Electron) with OS Space summon, draggable ambient orb/bar, full-duplex Ari Voice Mode, Living Glass Companion orb, Chromium OSR `IOSurface`, sandboxed SwiftUI `#Previews` (`superspace-swiftui-host`), and headless `CoreSimulator` `IOSurface` + `IndigoHID` (`superspace-sim-host`). | `apps/macos/`, `server/swiftui.ts`, `server/simHost.ts` |
+| **Web & iPhone UI** | Solid 2 UI (`web/src/`) with frameless Sidebar, live thread, Living Orb parity, File Viewer, Changes, Terminal, Triage, QR pairing, opaque-origin sandboxed inline visuals, and an offline outbox over Tailscale Serve. | `web/src/` |
 | **Service tooling** | Installs releases, switches the running one and pairs browsers. | `tools/service.ts` |
 
 ## Where state lives
