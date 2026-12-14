@@ -12,6 +12,7 @@
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import type {
   Artifact,
+  FlowDigestHighlight,
   FlowItem,
   FlowProofRef,
   FlowStream,
@@ -29,17 +30,22 @@ import {
   decisionDraftKey,
   DEFAULT_FLOW_SNOOZE_MS,
   dismissWithdrawnBanner,
+  filterOutcomesByProject,
+  filterStreamsByProject,
   flowStore,
   groupOverviewStreams,
   isConfirmedWithdrawnArtifact,
   isRuntimeNeedsYouItem,
+  launchBlindAudit,
   nextFlowItem,
   prevFlowItem,
   refreshFlow,
   setDecisionDraft,
   setDecisionNote,
   setFlowDisplayMode,
+  setFlowProjectFilter,
   snoozeFlow,
+  speakCatchUpBrief,
   speakWebVoicePulse,
   stepFlowItemId,
   stopWebVoicePulse,
@@ -138,6 +144,9 @@ export function FlowSurface(props: FlowSurfaceProps) {
 
   const [pulseSpeaking, setPulseSpeaking] = createSignal(false);
   const [pulseCaption, setPulseCaption] = createSignal<string | undefined>(undefined);
+  const [briefOpen, setBriefOpen] = createSignal(false);
+  const [briefSpeaking, setBriefSpeaking] = createSignal(false);
+  const [briefSpeechNote, setBriefSpeechNote] = createSignal<string | undefined>(undefined);
 
   // Non-destructive swipe-to-snooze gesture state (horizontal drag left ONLY, never approves).
   const [swipeX, setSwipeX] = createSignal(0);
@@ -147,6 +156,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
   let swipeTracking = false;
   let swipeLockedHorizontal = false;
   let liveFetchSeq = 0;
+  let briefSpeechSeq = 0;
   let titleEl: HTMLDivElement | undefined;
 
   // Immediate refresh on mount + visibilitychange wake re-sync (iPhone lock screen wake).
@@ -161,6 +171,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
     document.addEventListener('visibilitychange', onVis);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
+      briefSpeechSeq++;
       stopWebVoicePulse();
     };
   });
@@ -170,6 +181,10 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const decisions = createMemo(() => snapshot()?.decisions ?? []);
   const snoozed = createMemo(() => snapshot()?.snoozed ?? []);
   const workingCount = createMemo(() => snapshot()?.workingCount ?? 0);
+  const digest = createMemo(() => snapshot()?.digest);
+  const digestHighlights = createMemo<FlowDigestHighlight[]>(() => (digest()?.highlights ?? []).slice(0, 3));
+  const distinctProjects = createMemo<string[]>(() => digest()?.distinctProjects ?? []);
+  const activeProject = createMemo<string | null>(() => ui().selectedProject);
 
   const selectedItem = createMemo<FlowItem | undefined>(() => {
     const list = decisions();
@@ -490,6 +505,9 @@ export function FlowSurface(props: FlowSurfaceProps) {
       setPulseSpeaking(false);
       return;
     }
+    briefSpeechSeq++;
+    setBriefSpeaking(false);
+    setBriefSpeechNote(undefined);
     const snap = snapshot() ?? (await refreshFlow(props.artifacts));
     if (!snap) return;
     const brief = composeWebVoicePulse(snap);
@@ -499,6 +517,41 @@ export function FlowSurface(props: FlowSurfaceProps) {
       await speakWebVoicePulse(brief);
     } finally {
       setPulseSpeaking(false);
+    }
+  };
+
+  // 1-Tap Catch-Up Brief read aloud (strictly local-only sanitized speech, never triggers approvals).
+  const handleReadCatchUpBrief = async () => {
+    if (briefSpeaking()) {
+      briefSpeechSeq++;
+      stopWebVoicePulse();
+      setBriefSpeaking(false);
+      setBriefSpeechNote(undefined);
+      return;
+    }
+    const snap = snapshot();
+    if (!snap?.digest) return;
+    const seq = ++briefSpeechSeq;
+    setPulseSpeaking(false);
+    setBriefSpeechNote(undefined);
+    setBriefSpeaking(true);
+    try {
+      const outcome = await speakCatchUpBrief(snap.digest.spokenBrief, snap);
+      if (seq === briefSpeechSeq && outcome === 'unavailable') {
+        setBriefSpeechNote('Local voice unavailable on this device.');
+      }
+    } finally {
+      if (seq === briefSpeechSeq) setBriefSpeaking(false);
+    }
+  };
+
+  const closeBriefCard = () => {
+    setBriefOpen(false);
+    setBriefSpeechNote(undefined);
+    if (briefSpeaking()) {
+      briefSpeechSeq++;
+      stopWebVoicePulse();
+      setBriefSpeaking(false);
     }
   };
 
@@ -548,11 +601,14 @@ export function FlowSurface(props: FlowSurfaceProps) {
     swipeLockedHorizontal = false;
   };
 
-  const overviewGroups = createMemo(() => groupOverviewStreams(snapshot()?.streams ?? []));
+  const filteredStreams = createMemo(() => filterStreamsByProject(snapshot()?.streams ?? [], activeProject()));
+  const filteredOutcomes = createMemo(() => filterOutcomesByProject(snapshot()?.outcomes ?? [], activeProject()));
+  const overviewGroups = createMemo(() => groupOverviewStreams(filteredStreams()));
 
   const renderStreamRow = (stream: FlowStream) => {
     const workers = createMemo(() => formatWorkerCount(stream));
     const detail = createMemo(() => stream.ephemeralStep || stream.summary || stream.goalProgress || '');
+    const auditState = createMemo(() => ui().blindAuditBySession[stream.sessionId]);
     return (
       <div class="flow-stream-row">
         <div class="flow-stream-main">
@@ -578,6 +634,11 @@ export function FlowSurface(props: FlowSurfaceProps) {
           <Show when={detail()}>
             {(d) => <p class="flow-stream-summary">{d()}</p>}
           </Show>
+          <Show when={auditState()?.status === 'error'}>
+            <p class="flow-stream-whisper is-error" role="status">
+              {auditState()?.message}
+            </p>
+          </Show>
         </div>
         <div class="flow-stream-actions">
           <Show when={stream.proof}>
@@ -591,6 +652,24 @@ export function FlowSurface(props: FlowSurfaceProps) {
               </button>
             )}
           </Show>
+          <Show when={stream.canBlindAudit === true}>
+            <button
+              type="button"
+              class={['flow-quiet-btn', { 'is-muted': auditState()?.status === 'started' }]}
+              disabled={
+                !props.connected ||
+                auditState()?.status === 'pending' ||
+                auditState()?.status === 'started'
+              }
+              onClick={() => void launchBlindAudit(stream.sessionId, stream.backend, props.artifacts)}
+            >
+              {auditState()?.status === 'pending'
+                ? 'Auditing…'
+                : auditState()?.status === 'started'
+                  ? 'Audit started'
+                  : 'Blind audit'}
+            </button>
+          </Show>
           <button
             type="button"
             class="flow-quiet-btn"
@@ -602,6 +681,46 @@ export function FlowSurface(props: FlowSurfaceProps) {
       </div>
     );
   };
+
+  const renderOutcomeRow = (item: FlowItem) => (
+    <div class="flow-stream-row">
+      <div class="flow-stream-main">
+        <div class="flow-stream-top">
+          <span class="flow-stream-title" title={plainTitle(item.title || item.sessionTitle)}>
+            {plainTitle(item.title || item.sessionTitle)}
+          </span>
+          <span class="flow-stream-meta">{item.projectName}</span>
+          <span class="flow-meta-sep" aria-hidden="true">·</span>
+          <span class="flow-stream-meta">{ago(item.createdAt, props.now)}</span>
+        </div>
+        <Show when={item.summary}>
+          <p class="flow-stream-summary">{item.summary}</p>
+        </Show>
+      </div>
+      <div class="flow-stream-actions">
+        <Show when={item.proof}>
+          {(proof) => (
+            <button
+              type="button"
+              class="flow-quiet-btn"
+              onClick={() => props.onPeekProof(proof())}
+            >
+              Peek
+            </button>
+          )}
+        </Show>
+        <Show when={item.sessionId}>
+          <button
+            type="button"
+            class="flow-quiet-btn"
+            onClick={() => props.onOpenThread(item.sessionId)}
+          >
+            Open
+          </button>
+        </Show>
+      </div>
+    </div>
+  );
 
   const renderSnoozedList = () => (
     <div class="flow-snoozed-list" aria-label="Snoozed items">
@@ -656,6 +775,19 @@ export function FlowSurface(props: FlowSurfaceProps) {
         </div>
 
         <div class="flow-head-right">
+          <Show when={digestHighlights().length > 0}>
+            <button
+              type="button"
+              class={['flow-brief-btn', { 'is-active': briefOpen() }]}
+              aria-expanded={briefOpen() ? 'true' : 'false'}
+              onClick={() => {
+                if (briefOpen()) closeBriefCard();
+                else setBriefOpen(true);
+              }}
+            >
+              Brief
+            </button>
+          </Show>
           <button
             type="button"
             class={['flow-pulse-btn', { 'is-speaking': pulseSpeaking() }]}
@@ -683,6 +815,79 @@ export function FlowSurface(props: FlowSurfaceProps) {
             <div class="flow-banner" role="status">
               <span>Reconnecting to Superspace… Actions pause until state is fresh.</span>
             </div>
+          </Show>
+
+          <Show when={briefOpen() && digestHighlights().length > 0}>
+            <section class="flow-brief-card" aria-label="Since you were away">
+              <div class="flow-brief-head">
+                <h2 class="flow-brief-title">Since you were away</h2>
+                <div class="flow-brief-head-actions">
+                  <button
+                    type="button"
+                    class={['flow-quiet-btn', { 'is-speaking': briefSpeaking() }]}
+                    aria-pressed={briefSpeaking() ? 'true' : 'false'}
+                    onClick={() => void handleReadCatchUpBrief()}
+                  >
+                    {briefSpeaking() ? 'Stop' : 'Read aloud'}
+                  </button>
+                  <button
+                    type="button"
+                    class="flow-quiet-btn"
+                    onClick={() => closeBriefCard()}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+              <div class="flow-brief-list">
+                <For each={digestHighlights()}>
+                  {(hl) => (
+                    <button
+                      type="button"
+                      class="flow-brief-row"
+                      disabled={!hl.sessionId}
+                      onClick={() => {
+                        if (hl.sessionId) {
+                          closeBriefCard();
+                          props.onOpenThread(hl.sessionId);
+                        }
+                      }}
+                    >
+                      <span
+                        class={[
+                          'flow-brief-dot',
+                          {
+                            'is-needs-you': hl.kind === 'needs_you',
+                            'is-decision': hl.kind === 'decision',
+                            'is-ready': hl.kind === 'ready',
+                            'is-working': hl.kind === 'working',
+                          },
+                        ]}
+                        aria-hidden="true"
+                      />
+                      <span class="flow-brief-row-body">
+                        <span class="flow-brief-row-top">
+                          <span class="flow-brief-row-title">{plainTitle(hl.title)}</span>
+                          <Show when={hl.projectName}>
+                            <span class="flow-stream-meta">{hl.projectName}</span>
+                          </Show>
+                        </span>
+                        <Show when={hl.summary}>
+                          <span class="flow-brief-row-summary">{hl.summary}</span>
+                        </Show>
+                      </span>
+                    </button>
+                  )}
+                </For>
+              </div>
+              <Show when={briefSpeechNote()}>
+                {(note) => (
+                  <p class="flow-brief-note" role="status">
+                    {note()}
+                  </p>
+                )}
+              </Show>
+            </section>
           </Show>
 
           <Show when={ui().withdrawnBanner}>
@@ -764,6 +969,31 @@ export function FlowSurface(props: FlowSurfaceProps) {
             fallback={
               /* ---- Overview Mode (Linear-Grade Calm Lanes) ---- */
               <div class="flow-lanes" role="tabpanel" aria-label="Workstreams overview">
+                <Show when={distinctProjects().length > 1}>
+                  <div class="flow-project-bar" role="group" aria-label="Filter by project">
+                    <button
+                      type="button"
+                      class={['flow-project-chip', { 'is-active': activeProject() === null }]}
+                      aria-pressed={activeProject() === null ? 'true' : 'false'}
+                      onClick={() => setFlowProjectFilter(null)}
+                    >
+                      All
+                    </button>
+                    <For each={distinctProjects()}>
+                      {(project) => (
+                        <button
+                          type="button"
+                          class={['flow-project-chip', { 'is-active': activeProject() === project }]}
+                          aria-pressed={activeProject() === project ? 'true' : 'false'}
+                          onClick={() => setFlowProjectFilter(project)}
+                        >
+                          {project}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
                 <Show when={overviewGroups().needsYou.length > 0}>
                   <div class="flow-lane">
                     <div class="flow-lane-head">
@@ -803,11 +1033,25 @@ export function FlowSurface(props: FlowSurfaceProps) {
                   </div>
                 </Show>
 
+                <Show when={filteredOutcomes().length > 0}>
+                  <div class="flow-lane">
+                    <div class="flow-lane-head">
+                      <span class="flow-monochrome-dot" aria-hidden="true" />
+                      <h2 class="flow-lane-title">Recent outcomes</h2>
+                      <span class="flow-lane-count">{filteredOutcomes().length}</span>
+                    </div>
+                    <div class="flow-lane-list">
+                      <For each={filteredOutcomes()}>{(o) => renderOutcomeRow(o)}</For>
+                    </div>
+                  </div>
+                </Show>
+
                 <Show
                   when={
                     overviewGroups().needsYou.length === 0 &&
                     overviewGroups().working.length === 0 &&
-                    overviewGroups().ready.length === 0
+                    overviewGroups().ready.length === 0 &&
+                    filteredOutcomes().length === 0
                   }
                 >
                   <div class="flow-zero">
