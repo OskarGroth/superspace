@@ -287,7 +287,8 @@ public enum SceneBuilder {
                     rectPt: rectPt,
                     radiusPt: slotRadiusPt,
                     safeTopInset: safeTopPt,
-                    alpha: slotAlpha
+                    alpha: slotAlpha,
+                    hoverPointPt: state.hoverPointPt
                 )
                 clampedTerminalScrollLines = termMetrics.clampedScrollLines
                 if state.expansionSpring.isSettled {

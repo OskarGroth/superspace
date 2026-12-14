@@ -211,7 +211,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             client: client,
             selection: metalRenderer.selection,
             commandPalette: metalRenderer.commandPalette,
-            chatVirtualizer: metalRenderer.chatVirtualizer
+            chatVirtualizer: metalRenderer.chatVirtualizer,
+            terminalProvider: self.terminalPTY
         )
         super.init(frame: frame)
         self.controller.hostDelegate = self
@@ -3243,12 +3244,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func mouseExited(with event: NSEvent) {
+        let hadHover = (state.hoverPointPt != nil)
         state.hoverPointPt = nil
         state.updateSkyOrbPointer(at: nil)
         updateVisionMenuBarHover(at: nil)
         updateFloatingResizeHandles(at: nil, dragging: activeResizeDivider)
         if activeResizeDivider == nil {
             NSCursor.arrow.set()
+        }
+        if hadHover {
+            state.markDirty()
+            requestRender()
         }
     }
 
@@ -4081,6 +4087,26 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private func handleGlobalCommandShortcut(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard flags.contains(.command) else { return false }
+
+        // Ghostty-style `⌘↑` / `⌘↓` semantic prompt navigation when Terminal slot is focused
+        if state.terminalFocused
+            && state.companionSlots.contains(.terminal)
+            && !state.newSessionSheet.isOpen
+            && !state.pairHostSheet.isOpen
+            && !renderer.commandPalette.isOpen
+            && !flags.contains(.shift)
+            && !flags.contains(.option)
+            && !flags.contains(.control) {
+            if event.keyCode == 126 { // ⌘↑ previous semantic prompt
+                controller.jumpTerminalPrompt(direction: -1)
+                return true
+            }
+            if event.keyCode == 125 { // ⌘↓ next semantic prompt
+                controller.jumpTerminalPrompt(direction: 1)
+                return true
+            }
+        }
+
         let chars = (event.charactersIgnoringModifiers ?? "").lowercased()
 
         switch chars {

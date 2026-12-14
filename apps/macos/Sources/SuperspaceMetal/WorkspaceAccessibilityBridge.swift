@@ -371,6 +371,10 @@ final class WorkspaceAccessibilityBridge {
         switch action {
         case .artifactArea, .focusSlot, .startResizeDivider, .focusComposer, .focusTerminal:
             return nil
+        case .copyTerminalBlockOutput(let blockId):
+            return ButtonDescriptor(key: "term-copy:\(blockId)", title: explicit ?? "Copy command output", approvalSnapshot: nil)
+        case .askAgentTerminalBlock(let blockId):
+            return ButtonDescriptor(key: "term-ask:\(blockId)", title: explicit ?? "Ask agent about command", approvalSnapshot: nil)
         case .selectSession(let targetSid):
             let title = explicit ?? (state.sessions.first(where: { $0.id == targetSid })?.title ?? "Session")
             return ButtonDescriptor(key: "session:\(targetSid)", title: "Session: \(title)", approvalSnapshot: nil)
@@ -792,6 +796,8 @@ final class WorkspaceAccessibilityBridge {
         case (.activatePreviewPort(let a), .activatePreviewPort(let b)): return a == b
         case (.triggerSurfaceAction(let a1, let l1), .triggerSurfaceAction(let a2, let l2)): return a1 == a2 && l1 == l2
         case (.focusTerminal, .focusTerminal): return true
+        case (.copyTerminalBlockOutput(let a), .copyTerminalBlockOutput(let b)): return a == b
+        case (.askAgentTerminalBlock(let a), .askAgentTerminalBlock(let b)): return a == b
         case (.copyText(let a), .copyText(let b)): return a == b
         case (.copyTextWithBadge(let t1, let b1), .copyTextWithBadge(let t2, let b2)): return t1 == t2 && b1 == b2
         case (.scrollToLatest, .scrollToLatest): return true
