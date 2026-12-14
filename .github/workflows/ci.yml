@@ -15,7 +15,7 @@ permissions:
 jobs:
   verify:
     name: Host, Web & Site
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
