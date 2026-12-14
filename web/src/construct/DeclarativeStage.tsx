@@ -663,13 +663,14 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
   });
 
   const resolveThreadArtifact = (slot: WorkspaceSlot): Artifact | undefined => {
-    // When a slot explicitly names a sessionId, NEVER fall back to displaying a different session's artifact.
+    // When a slot explicitly names a sessionId or shorthand `thread:<id>` artifactId,
+    // NEVER fall back to displaying a different session's artifact.
     if (slot.sessionId) {
       return props.artifacts.get(`thread:${slot.sessionId}`);
     }
     if (slot.artifactId) {
       const byId = props.artifacts.get(slot.artifactId);
-      if (byId) return byId;
+      if (byId || slot.artifactId.startsWith('thread:')) return byId;
     }
     if (props.fallbackSessionId) {
       const fallback = props.artifacts.get(`thread:${props.fallbackSessionId}`);
@@ -805,7 +806,10 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
               const s = slot();
               const art = resolvedArtifact();
               if (s.kind === 'thread') {
-                return art?.sessionId ?? s.sessionId ?? props.fallbackSessionId;
+                if (s.sessionId) return s.sessionId;
+                if (art?.sessionId) return art.sessionId;
+                if (s.artifactId?.startsWith('thread:')) return s.artifactId.slice('thread:'.length);
+                return props.fallbackSessionId;
               }
               if (s.kind === 'changes' || s.kind === 'terminal') {
                 return s.sessionId ?? props.fallbackSessionId;
