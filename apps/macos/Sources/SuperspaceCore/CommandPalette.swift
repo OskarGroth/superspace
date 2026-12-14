@@ -75,6 +75,8 @@ public final class CommandPaletteController {
     public var query: String = ""
     public var selectedIndex: Int = 0
     public var results: [PaletteItem] = []
+    /// Maximum visible root rows fitted by the latest `CommandPaletteView` layout pass (clamps keyboard navigation).
+    public var maxVisibleRootResults: Int = 10
 
     /// Raycast-style Stage-2 contextual Action Panel state (`⌘K` or `→` while open).
     public var subActionContext: (parentItem: PaletteItem, actions: [PaletteItem])? = nil
@@ -487,7 +489,7 @@ public final class CommandPaletteController {
             selectedIndex = 0
             return
         }
-        let count = results.count
+        let count = min(results.count, max(1, maxVisibleRootResults))
         selectedIndex = ((selectedIndex + delta) % count + count) % count
     }
 
@@ -496,7 +498,8 @@ public final class CommandPaletteController {
             guard subActionSelectedIndex >= 0 && subActionSelectedIndex < filteredSubActions.count else { return nil }
             return filteredSubActions[subActionSelectedIndex]
         }
-        guard selectedIndex >= 0 && selectedIndex < results.count else { return nil }
+        let visibleCap = min(results.count, max(1, maxVisibleRootResults))
+        guard selectedIndex >= 0 && selectedIndex < visibleCap else { return nil }
         return results[selectedIndex]
     }
 

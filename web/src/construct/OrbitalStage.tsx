@@ -448,7 +448,8 @@ export function OrbitalStage(props: OrbitalStageProps) {
   const primarySlot = createMemo<WorkspaceSlot | undefined>(() => {
     const eid = ephemeralSessionId();
     if (eid && props.sessions.has(eid)) {
-      const existing = activeSpec().slots.find((s) => s.kind === 'thread' && s.sessionId === eid);
+      const target: WorkspaceSlot = { id: '', kind: 'thread', sessionId: eid };
+      const existing = activeSpec().slots.find((s) => sameSlotTarget(s, target));
       if (existing) return existing;
       const existingIds = new Set(activeSpec().slots.map((s) => s.id));
       return { id: ephemeralSlotIdForSession(eid, existingIds), kind: 'thread', sessionId: eid };

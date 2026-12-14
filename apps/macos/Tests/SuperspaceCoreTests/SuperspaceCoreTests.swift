@@ -11657,6 +11657,21 @@ final class SuperspaceCoreTests: XCTestCase {
         ctx.beginFrame(scale: 2.0, light: 1.0)
         let truncBounds = CommandPaletteView.renderPalette(ctx: ctx, palette: ctrl.commandPalette, state: state, windowW: 1280, windowH: 800)
         XCTAssertEqual(Double(truncBounds.height - normalBounds.height), 28.0, accuracy: 0.5, "Truncation whisper footer must add 28pt cleanly")
+
+        // At 540pt minimum height with 9 matches, keyboard selection must clamp strictly to the 7 visible rows
+        state.codeSearchMatches = (1...9).map { i in
+            WorkspaceSearchMatchModel(path: "server/f\(i).ts", line: i, column: 1, preview: "hostSwitchGen \(i)")
+        }
+        state.codeSearchTruncated = false
+        ctrl.commandPalette.updateQuery("hostSwitchGen", state: state)
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = CommandPaletteView.renderPalette(ctx: ctx, palette: ctrl.commandPalette, state: state, windowW: 1280, windowH: 540)
+        XCTAssertEqual(ctrl.commandPalette.maxVisibleRootResults, 7)
+        ctrl.commandPalette.moveSelection(delta: -1)
+        XCTAssertEqual(ctrl.commandPalette.selectedIndex, 6, "Up-wrap at 540pt must land on last visible row, never hidden row 8")
+        state.codeSearchMatches = parsed.matches
+        ctrl.commandPalette.updateQuery("hostSwitchGen", state: state)
         state.codeSearchTruncated = false
 
         // 3. Selecting a match opens FileViewerView, sets jump highlight, and scrolls target line into view

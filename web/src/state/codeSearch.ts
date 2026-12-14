@@ -64,13 +64,20 @@ export function resolvePrimarySlotSessionId(
   fallbackSessionId?: string,
 ): string | undefined {
   if (!slot) return fallbackSessionId;
-  const art = slot.artifactId ? artifacts.get(slot.artifactId) : undefined;
   if (slot.kind === 'thread') {
-    return art?.sessionId ?? slot.sessionId ?? fallbackSessionId;
+    // Match DeclarativeStage.resolveThreadArtifact: explicit sessionId always wins over artifactId.
+    if (slot.sessionId) return slot.sessionId;
+    if (slot.artifactId) {
+      const byId = artifacts.get(slot.artifactId);
+      if (byId?.sessionId) return byId.sessionId;
+      if (slot.artifactId.startsWith('thread:')) return slot.artifactId.slice('thread:'.length);
+    }
+    return fallbackSessionId;
   }
   if (slot.kind === 'changes' || slot.kind === 'terminal') {
     return slot.sessionId ?? fallbackSessionId;
   }
+  const art = slot.artifactId ? artifacts.get(slot.artifactId) : undefined;
   return art?.sessionId ?? slot.sessionId ?? fallbackSessionId;
 }
 
@@ -88,8 +95,9 @@ export function ephemeralSlotIdForSession(sessionId: string, existingIds: Readon
 
 /**
  * Builds the effective slot list when a local-only ephemeral session is focused at index 0:
- * - If that session already exists as a thread slot in `specSlots`, reuses that exact slot object
- *   (preserving its real `id` and `pinned` flag) and moves it to index 0 without duplicating companions.
+ * - If that session already exists as a thread slot in `specSlots` (matched via `sameSlotTarget`,
+ *   supporting both explicit `sessionId` and shorthand `artifactId: "thread:<id>"`), reuses that
+ *   exact slot object (preserving its real `id` and `pinned` flag) and moves it to index 0.
  * - Otherwise mints a unique collision-free per-session slot ID so subsequent workspace mutations
  *   never produce duplicate slot IDs (`server/workspace.ts` uniqueness invariant).
  */
@@ -99,7 +107,8 @@ export function mergeEphemeralPrimarySlot(
   hasSession: (id: string) => boolean,
 ): WorkspaceSlot[] | undefined {
   if (!ephemeralSessionId || !hasSession(ephemeralSessionId)) return undefined;
-  const existingIdx = specSlots.findIndex((s) => s.kind === 'thread' && s.sessionId === ephemeralSessionId);
+  const target: WorkspaceSlot = { id: '', kind: 'thread', sessionId: ephemeralSessionId };
+  const existingIdx = specSlots.findIndex((s) => sameSlotTarget(s, target));
   if (existingIdx >= 0) {
     const existing = specSlots[existingIdx]!;
     return [existing, ...specSlots.filter((_, idx) => idx !== existingIdx)];

@@ -40,7 +40,6 @@ public enum CommandPaletteView {
         let items = isActionPanel
             ? Array(palette.filteredSubActions.prefix(10))
             : Array(palette.results.prefix(10))
-        let activeSelectedIndex = isActionPanel ? palette.subActionSelectedIndex : palette.selectedIndex
         let activeQuery = isActionPanel ? palette.subActionQuery : palette.query
 
         let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - 36)
@@ -53,6 +52,14 @@ public enum CommandPaletteView {
         let footerH: Float = showCodeTruncFooter ? 28 : 0
 
         let adjustedMaxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - footerH - 36)
+        let visibleRowCap = max(1, Int(floor((adjustedMaxListH - 16 + 2) / rowH)))
+        if !isActionPanel {
+            palette.maxVisibleRootResults = min(10, visibleRowCap)
+            if !items.isEmpty && palette.selectedIndex >= min(items.count, palette.maxVisibleRootResults) {
+                palette.selectedIndex = max(0, min(items.count, palette.maxVisibleRootResults) - 1)
+            }
+        }
+        let clampedActiveSelectedIndex = isActionPanel ? palette.subActionSelectedIndex : palette.selectedIndex
         let rawListH: Float = items.isEmpty ? 52 : Float(items.count) * rowH + 16
         let listH = min(rawListH, adjustedMaxListH)
         let palH = breadcrumbH + searchBarH + listH + footerH
@@ -218,7 +225,7 @@ public enum CommandPaletteView {
                 if ry + rowH > listBottom + 2 { break }
                 renderedRowCount += 1
 
-                let isSelected = (idx == activeSelectedIndex)
+                let isSelected = (idx == clampedActiveSelectedIndex)
                 let rowRect = CGRect(x: CGFloat(palX + 8), y: CGFloat(ry), width: CGFloat(palW - 16), height: CGFloat(rowH - 2))
 
                 if isSelected {

@@ -195,6 +195,27 @@ describe('Web & iPhone Workspace Code Search state & routing (M19)', () => {
     expect(resolvePrimarySlotSessionId(terminalB, artifacts, 'sess-a')).toBe('sess-b');
     expect(resolvePrimarySlotSessionId(unboundChanges, artifacts, 'sess-a')).toBe('sess-a');
 
+    // Explicit thread slot sessionId ALWAYS wins over a mismatched artifactId (matching DeclarativeStage.resolveThreadArtifact)
+    artifacts.set('thread:sess-b', {
+      id: 'thread:sess-b',
+      kind: 'thread',
+      title: 'Session B',
+      sessionId: 'sess-b',
+      createdAt: 1,
+      updatedAt: 1,
+      revision: 1,
+    });
+    const mixedThreadSlot: WorkspaceSlot = {
+      id: 'mixed',
+      kind: 'thread',
+      sessionId: 'sess-a',
+      artifactId: 'thread:sess-b',
+    };
+    expect(resolvePrimarySlotSessionId(mixedThreadSlot, artifacts, 'sess-c')).toBe('sess-a');
+    expect(
+      resolvePrimarySlotSessionId({ id: 'shorthand-b', kind: 'thread', artifactId: 'thread:sess-b' }, artifacts, 'sess-c'),
+    ).toBe('sess-b');
+
     // iPhone capacity-1 transient inspection of B's Changes while A is primary resolves displayed session to B
     const slotA: WorkspaceSlot = { id: 't-a', kind: 'thread', sessionId: 'sess-a' };
     const slotB: WorkspaceSlot = { id: 't-b', kind: 'thread', sessionId: 'sess-b', pinned: true };
@@ -208,6 +229,11 @@ describe('Web & iPhone Workspace Code Search state & routing (M19)', () => {
       { id: 't-b', sid: 'sess-b', pinned: true },
       { id: 't-a', sid: 'sess-a', pinned: undefined },
     ]);
+
+    // Shorthand artifact-referenced pinned thread [A, pinned {artifactId: "thread:sess-b"}] preserves slot id, pin, and companion A!
+    const shorthandPinnedB: WorkspaceSlot = { id: 'art-b', kind: 'thread', artifactId: 'thread:sess-b', pinned: true };
+    const promotedShorthandB = mergeEphemeralPrimarySlot([slotA, shorthandPinnedB], 'sess-b', hasKnown)!;
+    expect(promotedShorthandB).toEqual([shorthandPinnedB, slotA]);
 
     // Opening Changes after promoting an external session C then promoting D never produces duplicate slot IDs
     const promotedC = mergeEphemeralPrimarySlot([slotA], 'sess-c', hasKnown)!;
