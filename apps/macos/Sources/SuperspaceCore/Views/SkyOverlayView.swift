@@ -1737,7 +1737,7 @@ public enum SkyOverlayView {
         let maxAvailW = max(80.0, windowW - inset * 2.0)
         let maxAvailH = max(80.0, windowH - inset * 2.0)
         let popW: Float = min(232.0, maxAvailW)
-        let rowCount: Int = 5
+        let rowCount: Int = 4
         let padY: Float = min(6.0, max(2.0, maxAvailH * 0.04))
         let rowH: Float = min(32.0, max(16.0, (maxAvailH - padY * 2.0) / Float(rowCount)))
         let popH: Float = min(maxAvailH, padY * 2.0 + Float(rowCount) * rowH)
@@ -1815,7 +1815,6 @@ public enum SkyOverlayView {
             ("Flow", flowTrailing, .toggleSlot(.flow), "Open Flow"),
             ("Voice", .quietText(state.voiceReplyPersona.displayName), .enterVoiceMode, "Start Voice Mode"),
             ("Follow", .toggleBadge(on: state.followProofEnabled), .toggleFollowProof, state.followProofEnabled ? "Follow On" : "Follow Off"),
-            ("Vessel · \(state.companionVesselFinish.label)", .swatch(state.companionVesselFinish.swatchColor), .cycleOrbVesselFinish, "Cycle Orb Vessel Finish"),
             ("Companion settings", .none, .openCompanionSettings, "Open Companion Settings")
         ]
 

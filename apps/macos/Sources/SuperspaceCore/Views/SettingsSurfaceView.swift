@@ -85,9 +85,7 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case backdropAtmosphere
     case backdropPalette
     case backdropCustomActions
-    case companionPresets
     case companionEyeColor
-    case companionVesselFinish
     case companionExpressivity
     case companionIdleStyle
     case voiceHoldToTalk
@@ -213,44 +211,28 @@ public enum SettingsSurfaceView {
 
         // Companion
         SettingsRowDescriptor(
-            id: .companionPresets,
-            category: .companion,
-            group: "Living Glass Orb",
-            title: "Curated presets",
-            subtitle: "One-click vessel finish, idle style, expressivity, and eye tint",
-            keywords: ["preset", "style", "theme", "calm", "playful", "minimal", "studio", "obsidian", "mercury", "quartz", "bronze", "orb"]
-        ),
-        SettingsRowDescriptor(
             id: .companionEyeColor,
             category: .companion,
-            group: "Living Glass Orb",
+            group: "Companion Orb",
             title: "Eye color",
             subtitle: "Studio cabochon eye tint; never alters semantic amber alerts",
-            keywords: ["eyes", "glacier", "emerald", "violet", "rose", "amber", "cobalt", "frost", "orb"]
-        ),
-        SettingsRowDescriptor(
-            id: .companionVesselFinish,
-            category: .companion,
-            group: "Living Glass Orb",
-            title: "Vessel finish",
-            subtitle: "Optical sphere material finish for the companion vessel",
-            keywords: ["obsidian", "mercury", "quartz", "bronze", "glass", "metal", "material", "orb"]
+            keywords: ["ari", "eyes", "glacier", "emerald", "violet", "rose", "amber", "cobalt", "frost", "orb"]
         ),
         SettingsRowDescriptor(
             id: .companionExpressivity,
             category: .companion,
-            group: "Living Glass Orb",
+            group: "Companion Orb",
             title: "Expressivity",
             subtitle: "Quiet suppresses unsolicited emotes and hover micro-pokes",
-            keywords: ["quiet", "balanced", "playful", "emotes", "reactions", "poke", "personality"]
+            keywords: ["ari", "quiet", "balanced", "playful", "emotes", "reactions", "poke", "personality"]
         ),
         SettingsRowDescriptor(
             id: .companionIdleStyle,
             category: .companion,
-            group: "Living Glass Orb",
+            group: "Companion Orb",
             title: "Idle style",
             subtitle: "Resting optical projection shown while agents are calm",
-            keywords: ["eyes", "horizon", "eclipse", "idle", "resting", "calm", "orb"]
+            keywords: ["ari", "eyes", "horizon", "eclipse", "idle", "resting", "calm", "orb"]
         ),
 
         // Voice
@@ -291,7 +273,7 @@ public enum SettingsSurfaceView {
             category: .voice,
             group: "Replies",
             title: "Voice persona",
-            subtitle: "Local Mac Studio MLX voice with instant preview",
+            subtitle: "Local Apple Silicon MLX voice with instant preview (Ari default)",
             keywords: ["ari", "jarvis", "alba", "marius", "audition", "persona", "tts", "voice"]
         ),
 
@@ -801,8 +783,8 @@ public enum SettingsSurfaceView {
                 )
                 let infoX = orbX + orbSz + 20
                 let infoMaxW = CGFloat(max(80, contentX + contentW - infoX - 18))
-                let headline = "\(state.companionVesselFinish.label) · \(state.companionIdleStyle.label)"
-                let detail = "\(state.companionEyeColor.label) eyes · \(state.companionExpressivity.label) expressivity"
+                let headline = "Ari · \(state.companionIdleStyle.label)"
+                let detail = "\(state.companionEyeColor.label) eyes · \(state.companionExpressivity.label) expressivity · Adapts to backdrop"
                 ctx.drawLine(
                     atlas.truncateSingleLine(text: headline, role: .semibold, sizePt: 14.2, maxWidthPt: infoMaxW),
                     x: infoX, y: py + 32,
@@ -1063,21 +1045,8 @@ public enum SettingsSurfaceView {
             let w = min(296, innerW)
             let twoRows = (w < 276)
             return (w, twoRows ? 60 : 28)
-        case .companionPresets:
-            let w = innerW
-            if w >= 516 {
-                return (w, 28)
-            } else if w >= 248 {
-                return (w, 58)
-            } else {
-                return (w, 119)
-            }
         case .companionEyeColor:
             return (min(206, innerW), 26)
-        case .companionVesselFinish:
-            let w = min(352, innerW)
-            let twoRows = isNarrowCard || (w < 328)
-            return (w, twoRows ? 56 : 26)
         case .voicePersona:
             let w = min(304, innerW)
             let twoRows = isNarrowCard || (w < 284)
@@ -1115,20 +1084,8 @@ public enum SettingsSurfaceView {
             return backdrop.sourceArtifactId != nil
                 ? "Live-synced via your Backdrop Space artifact"
                 : desc.subtitle
-        case .companionPresets:
-            if let active = LivingOrbPreset.matching(
-                vessel: state.companionVesselFinish,
-                idleStyle: state.companionIdleStyle,
-                expressivity: state.companionExpressivity,
-                eyeColor: state.companionEyeColor
-            ) {
-                return "Active: \(active.label) · Vessel, idle style, expressivity & eyes"
-            }
-            return "Custom blend · One-click curated studio look"
         case .companionEyeColor:
             return "Selected: \(state.companionEyeColor.label) · Never alters amber alerts"
-        case .companionVesselFinish:
-            return "Selected: \(state.companionVesselFinish.label) · Optical sphere material"
         case .voicePersona:
             return "Local MLX voice · \(state.voiceReplyPersona.displayName)"
         case .hostConnection:
@@ -1389,40 +1346,6 @@ public enum SettingsSurfaceView {
             }
 
         // MARK: Companion
-        case .companionPresets:
-            let presets = LivingOrbPreset.allCases
-            let activePreset = LivingOrbPreset.matching(
-                vessel: state.companionVesselFinish,
-                idleStyle: state.companionIdleStyle,
-                expressivity: state.companionExpressivity,
-                eyeColor: state.companionEyeColor
-            )
-            let cols: Int = (ch >= 100) ? 1 : ((ch >= 48) ? 2 : presets.count)
-            let gapX: Float = 6
-            let gapY: Float = 6
-            let pillW = max(60, (cw - gapX * Float(max(0, cols - 1))) / Float(max(1, cols)))
-            let pillH: Float = (cols == presets.count) ? ch : 26
-
-            for (idx, preset) in presets.enumerated() {
-                let col = idx % cols
-                let row = idx / cols
-                let px = cx + Float(col) * (pillW + gapX)
-                let py = cy + Float(row) * (pillH + gapY)
-                let pRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pillW), height: CGFloat(pillH))
-                drawVisualSwatchPill(
-                    ctx: ctx,
-                    label: preset.label,
-                    swatchColor: preset.vesselFinish.swatchColor,
-                    secondaryDot: preset.eyeColor.swatchColor,
-                    x: px, y: py, w: pillW, h: pillH,
-                    selected: activePreset == preset,
-                    hovered: isHovered(pRect),
-                    alpha: alpha,
-                    clipPx: clipPx
-                )
-                appendHit(pRect, .selectCompanionPreset(preset), clipBounds)
-            }
-
         case .companionEyeColor:
             let colors = LivingOrbEyeColor.allCases
             let count = Float(colors.count)
@@ -1487,35 +1410,6 @@ public enum SettingsSurfaceView {
                     clipPx: clipPx
                 )
                 appendHit(hitRect, .setCompanionEyeColor(preset), clipBounds)
-            }
-
-        case .companionVesselFinish:
-            let finishes = LivingOrbVesselFinish.allCases
-            let twoRows = (ch >= 48)
-            let cols = twoRows ? 2 : finishes.count
-            let gapX: Float = 5
-            let gapY: Float = 5
-            let pillW = max(44, (cw - gapX * Float(cols - 1)) / Float(cols))
-            let pillH: Float = twoRows ? 25 : ch
-
-            for (idx, finish) in finishes.enumerated() {
-                let col = idx % cols
-                let row = idx / cols
-                let px = cx + Float(col) * (pillW + gapX)
-                let py = cy + Float(row) * (pillH + gapY)
-                let pRect = CGRect(x: CGFloat(px), y: CGFloat(py), width: CGFloat(pillW), height: CGFloat(pillH))
-                drawVisualSwatchPill(
-                    ctx: ctx,
-                    label: finish.label,
-                    swatchColor: finish.swatchColor,
-                    secondaryDot: nil,
-                    x: px, y: py, w: pillW, h: pillH,
-                    selected: state.companionVesselFinish == finish,
-                    hovered: isHovered(pRect),
-                    alpha: alpha,
-                    clipPx: clipPx
-                )
-                appendHit(pRect, .setCompanionVesselFinish(finish), clipBounds)
             }
 
         case .companionExpressivity:

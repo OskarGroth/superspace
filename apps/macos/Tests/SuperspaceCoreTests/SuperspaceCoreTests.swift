@@ -6530,7 +6530,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(Set(advRows.map(\.id)), Set([.advancedHud, .advancedOSR, .advancedStressTest]))
 
         // Cross-category instant search finds rows regardless of currently selected category
-        XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .general, query: "bronze").contains(where: { $0.id == .companionVesselFinish }))
+        XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .general, query: "ari").contains(where: { $0.id == .companionEyeColor }))
         XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .general, query: "audition").contains(where: { $0.id == .voicePersona }))
         XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .appearance, query: "120hz").contains(where: { $0.id == .advancedHud }))
         XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .voice, query: "current session").contains(where: { $0.id == .activeSessionMode }))
@@ -8970,7 +8970,7 @@ final class SuperspaceCoreTests: XCTestCase {
                 XCTAssertEqual(dismissHit.rectPt, CGRect(x: 0, y: 0, width: CGFloat(tc.w), height: CGFloat(tc.h)))
 
                 let rowHits = Array(scene.hitRegions[(dismissIdx + 1)...])
-                XCTAssertEqual(rowHits.count, 5, "Popover must expose exactly 5 interactive rows above the click-absorbing backdrop")
+                XCTAssertEqual(rowHits.count, 4, "Popover must expose exactly 4 interactive rows above the click-absorbing backdrop")
                 // Verify clicking outside the popover resolves topHitRegion -> .dismissOrbQuickMenu (never leaks to chat/artifacts)
                 let outsidePt = CGPoint(x: 4, y: 4)
                 let topOutside = scene.hitRegions.last(where: { $0.rectPt.contains(outsidePt) })
@@ -10579,10 +10579,14 @@ final class SuperspaceCoreTests: XCTestCase {
 
         // 2. Settings Companion category ordering + Cmd+F keyword search + Dark/Light & narrow render hits
         let companionRows = SettingsSurfaceView.filteredRows(category: .companion, query: "")
-        XCTAssertEqual(companionRows.first?.id, .companionPresets, "Curated presets row must appear at top of Companion category")
-        for kw in ["preset", "style", "theme", "calm", "playful", "minimal", "studio"] {
+        XCTAssertEqual(
+            companionRows.map(\.id),
+            [.companionEyeColor, .companionExpressivity, .companionIdleStyle],
+            "Companion category exposes Eye color, Expressivity, and Idle style (glass finish adapts automatically to backdrop)"
+        )
+        for kw in ["ari", "eyes", "expressivity", "idle"] {
             let matches = SettingsSurfaceView.filteredRows(category: .general, query: kw)
-            XCTAssertTrue(matches.contains(where: { $0.id == .companionPresets }), "Search for '\(kw)' must match .companionPresets")
+            XCTAssertTrue(matches.contains(where: { $0.category == .companion }), "Search for '\(kw)' must match a Companion row")
         }
 
         let tmpPrefs = FileManager.default.temporaryDirectory
@@ -10608,10 +10612,10 @@ final class SuperspaceCoreTests: XCTestCase {
                 osrRunning: false,
                 osrStatusNote: ""
             )
-            for preset in LivingOrbPreset.allCases {
+            for eyeColor in LivingOrbEyeColor.allCases {
                 XCTAssertTrue(
-                    res.hitRegions.contains(where: { $0.action == .selectCompanionPreset(preset) }),
-                    "Settings Companion must render hit region for preset \(preset.label) at width \(width)"
+                    res.hitRegions.contains(where: { $0.action == .setCompanionEyeColor(eyeColor) }),
+                    "Settings Companion must render hit region for eye color \(eyeColor.label) at width \(width)"
                 )
             }
         }
