@@ -69,13 +69,31 @@ public struct PaletteItem: Identifiable, Equatable {
 public final class CommandPaletteController {
     public var isOpen: Bool = false
     public var isFileMode: Bool = false
-    public var query: String = ""
+    public var queryEditor = TextEditorState()
+    public var query: String {
+        get { queryEditor.text }
+        set {
+            let clean = TextEditorState.sanitizeSingleLine(newValue)
+            if clean != queryEditor.text {
+                queryEditor.setText(clean, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
     public var selectedIndex: Int = 0
     public var results: [PaletteItem] = []
 
     /// Raycast-style Stage-2 contextual Action Panel state (`⌘K` or `→` while open).
     public var subActionContext: (parentItem: PaletteItem, actions: [PaletteItem])? = nil
-    public var subActionQuery: String = ""
+    public var subActionQueryEditor = TextEditorState()
+    public var subActionQuery: String {
+        get { subActionQueryEditor.text }
+        set {
+            let clean = TextEditorState.sanitizeSingleLine(newValue)
+            if clean != subActionQueryEditor.text {
+                subActionQueryEditor.setText(clean, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
     public var subActionSelectedIndex: Int = 0
     public private(set) var filteredSubActions: [PaletteItem] = []
 
@@ -84,6 +102,8 @@ public final class CommandPaletteController {
     /// Maximum visible items returned by `updateQuery(_:state:)`.
     private static let maxResults = 10
     private var lastCapturedAppWindowID: UInt32 = 0
+    private var lastFilteredQuery: String = ""
+    private var lastFilteredSubActionQuery: String = ""
 
     private struct Candidate {
         let item: PaletteItem
@@ -98,10 +118,12 @@ public final class CommandPaletteController {
     public func open(state: WorkspaceState) {
         isOpen = true
         isFileMode = false
-        query = ""
+        queryEditor.reset(text: "")
+        lastFilteredQuery = ""
         selectedIndex = 0
         subActionContext = nil
-        subActionQuery = ""
+        subActionQueryEditor.reset(text: "")
+        lastFilteredSubActionQuery = ""
         subActionSelectedIndex = 0
         filteredSubActions = []
         updateQuery("", state: state)
@@ -111,10 +133,12 @@ public final class CommandPaletteController {
     public func openFilePicker(state: WorkspaceState) {
         isOpen = true
         isFileMode = true
-        query = ""
+        queryEditor.reset(text: "")
+        lastFilteredQuery = ""
         selectedIndex = 0
         subActionContext = nil
-        subActionQuery = ""
+        subActionQueryEditor.reset(text: "")
+        lastFilteredSubActionQuery = ""
         subActionSelectedIndex = 0
         filteredSubActions = []
         updateQuery("", state: state)
@@ -123,11 +147,13 @@ public final class CommandPaletteController {
     public func close() {
         isOpen = false
         isFileMode = false
-        query = ""
+        queryEditor.reset(text: "")
+        lastFilteredQuery = ""
         selectedIndex = 0
         results = []
         subActionContext = nil
-        subActionQuery = ""
+        subActionQueryEditor.reset(text: "")
+        lastFilteredSubActionQuery = ""
         subActionSelectedIndex = 0
         filteredSubActions = []
     }
@@ -162,7 +188,8 @@ public final class CommandPaletteController {
         let actions = buildSecondaryActions(for: parent)
         guard !actions.isEmpty else { return false }
         subActionContext = (parentItem: parent, actions: actions)
-        subActionQuery = ""
+        subActionQueryEditor.reset(text: "")
+        lastFilteredSubActionQuery = ""
         subActionSelectedIndex = 0
         filteredSubActions = actions
         return true
@@ -173,22 +200,32 @@ public final class CommandPaletteController {
     public func exitActionPanel() -> Bool {
         guard subActionContext != nil else { return false }
         subActionContext = nil
-        subActionQuery = ""
+        subActionQueryEditor.reset(text: "")
+        lastFilteredSubActionQuery = ""
         subActionSelectedIndex = 0
         filteredSubActions = []
         return true
     }
 
+    /// Re-filters Stage-2 sub-actions from the current `subActionQueryEditor.text` without disturbing caret/selection.
+    public func refreshSubActionResults() {
+        updateSubActionQuery(subActionQueryEditor.text)
+    }
+
     /// Fuzzy-filters the active Stage-2 Action Panel actions live while preserving root query & selection.
     public func updateSubActionQuery(_ q: String) {
         guard let ctx = subActionContext else { return }
-        let changed = (q != subActionQuery)
+        let clean = TextEditorState.sanitizeSingleLine(q)
+        let changed = (clean != lastFilteredSubActionQuery)
         let prevSelectedId = (subActionSelectedIndex >= 0 && subActionSelectedIndex < filteredSubActions.count)
             ? filteredSubActions[subActionSelectedIndex].id
             : nil
-        subActionQuery = q
+        if clean != subActionQueryEditor.text {
+            subActionQueryEditor.setText(clean, selectEnd: true, recordUndo: false)
+        }
+        lastFilteredSubActionQuery = clean
 
-        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = clean.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             filteredSubActions = ctx.actions
         } else {
@@ -347,16 +384,25 @@ public final class CommandPaletteController {
 
     // MARK: - Query & Selection
 
+    /// Re-filters root palette results from `queryEditor.text` without disturbing caret/selection.
+    public func refreshQueryResults(state: WorkspaceState) {
+        updateQuery(queryEditor.text, state: state)
+    }
+
     /// Rebuilds the live candidate list from `WorkspaceState` and ranks matches using
     /// prefix- and word-boundary-boosted fuzzy subsequence scoring, capped to the top 10 results.
     public func updateQuery(_ q: String, state: WorkspaceState) {
         lastCapturedAppWindowID = state.capturedAppWindow?.windowID ?? state.selectedAppWindowID ?? 0
-        let queryChanged = (q != query)
+        let clean = TextEditorState.sanitizeSingleLine(q)
+        let queryChanged = (clean != lastFilteredQuery)
         let previousSelectedId = (selectedIndex >= 0 && selectedIndex < results.count) ? results[selectedIndex].id : nil
-        query = q
+        if clean != queryEditor.text {
+            queryEditor.setText(clean, selectEnd: true, recordUndo: false)
+        }
+        lastFilteredQuery = clean
 
         let candidates = isFileMode ? buildFileCandidates(state: state) : buildCandidates(state: state)
-        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = clean.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if trimmed.isEmpty {
             if isFileMode {

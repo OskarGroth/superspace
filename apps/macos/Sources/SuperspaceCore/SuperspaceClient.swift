@@ -2,6 +2,16 @@ import Foundation
 import CryptoKit
 import Darwin
 
+/// Strictly rejects ALL network traffic when `SuperspaceClient` runs in `offlineOnly` mode (e.g. `--verify-ax`).
+private final class OfflineBlockingURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+    }
+    override func stopLoading() {}
+}
+
 /// Strictly rejects cross-origin HTTP redirects so `x-superspace-key` is never leaked off-origin.
 private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let allowedOrigin: String
@@ -406,9 +416,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         return _activeSessionId
     }
 
-    /// Returns true ONLY when explicit benchmark, capture, or demo CLI flags are present.
+    /// Returns true ONLY when explicit benchmark, capture, verification, or demo CLI flags are present.
     public static func cliRequestsDemoMode(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
-        let demoFlags: Set<String> = ["--benchmark", "--capture-dir", "--record-demo", "--demo", "--demo-approval"]
+        let demoFlags: Set<String> = ["--benchmark", "--verify-ax", "--capture-dir", "--record-demo", "--demo", "--demo-approval"]
         return arguments.contains { arg in
             demoFlags.contains(arg) ||
             arg.hasPrefix("--capture-dir=") ||
@@ -446,7 +456,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         defer { stateLock.unlock() }
         if _sessionInvalidated {
             let origin = Self.canonicalOrigin(for: _baseURL)
-            let (newSession, newDelegate) = Self.makeURLSession(allowedOrigin: origin)
+            let (newSession, newDelegate) = Self.makeURLSession(allowedOrigin: origin, offlineOnly: offlineOnly)
             _session = newSession
             _redirectDelegate = newDelegate
             _sessionInvalidated = false
@@ -454,13 +464,16 @@ public final class SuperspaceClient: @unchecked Sendable {
         return _session
     }
 
-    private static func makeURLSession(allowedOrigin: String) -> (URLSession, SameOriginRedirectDelegate) {
+    private static func makeURLSession(allowedOrigin: String, offlineOnly: Bool = false) -> (URLSession, SameOriginRedirectDelegate) {
         let del = SameOriginRedirectDelegate(allowedOrigin: allowedOrigin)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 0
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieAcceptPolicy = .never
+        if offlineOnly {
+            cfg.protocolClasses = [OfflineBlockingURLProtocol.self]
+        }
         return (URLSession(configuration: cfg, delegate: del, delegateQueue: nil), del)
     }
 
@@ -557,7 +570,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         return (normalized, nil)
     }
 
-    public init(baseURL: URL, stateDir: String?, state: WorkspaceState) throws {
+    public init(baseURL: URL, stateDir: String?, state: WorkspaceState, offlineOnly: Bool = false) throws {
         guard let host = baseURL.host?.lowercased(), let scheme = baseURL.scheme?.lowercased() else {
             throw NSError(domain: "SuperspaceClient", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid host URL"])
         }
@@ -570,20 +583,21 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
 
         let origin = Self.canonicalOrigin(for: baseURL)
-        let (initialSession, initialDelegate) = Self.makeURLSession(allowedOrigin: origin)
+        let (initialSession, initialDelegate) = Self.makeURLSession(allowedOrigin: origin, offlineOnly: offlineOnly)
 
         self._baseURL = baseURL
         self._session = initialSession
         self._redirectDelegate = initialDelegate
-        self.stateDir = stateDir
+        self.stateDir = offlineOnly ? nil : stateDir
         self.state = state
-        self._allowDemoFallback = Self.cliRequestsDemoMode()
+        self.offlineOnly = offlineOnly
+        self._allowDemoFallback = offlineOnly || Self.cliRequestsDemoMode()
         if Thread.isMainThread {
             self._activeSessionId = state.activeSessionId
             self._firstSessionId = state.sessions.first?.id
         }
 
-        if !self._allowDemoFallback {
+        if !self._allowDemoFallback && !offlineOnly {
             let loaded = Self.loadPersistedOutboxEnvelope(from: Self.outboxStoreURL(forOrigin: origin))
             self.outboxBySession = loaded.outboxBySession
             self.confirmedServerEntryIdsBySession = loaded.confirmedEntryIdsBySession
@@ -605,7 +619,13 @@ public final class SuperspaceClient: @unchecked Sendable {
         verifiedSecret
     }
 
+    /// When `true` (e.g. `--verify-ax` or offline unit harnesses), strictly forbids ALL network requests and persisted outbox loads.
+    public var offlineOnly: Bool = false
+    /// Counter of network requests attempted while running (asserted `== 0` in `--verify-ax`).
+    public private(set) var scheduledNetworkRequestCount: Int = 0
+
     public func start(initialPairCode: String? = nil) {
+        guard !offlineOnly else { return }
         _ = ensureActiveSession()
         startStreams(initialPairCode: initialPairCode, skipInitialVerify: false)
     }
@@ -908,6 +928,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// persists `SuperspaceMetal/target.json` + `hosts.json` with `0600` permissions.
     @discardableResult
     public func switchHostAndPair(hostURLString: String, secretInput: String) async -> (ok: Bool, message: String) {
+        guard !offlineOnly else {
+            return (false, "Offline mode — network pairing disabled")
+        }
         let trimmedHostInput = hostURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSecret = secretInput.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1851,6 +1874,8 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Fetches available folders and ready agent backends (`GET /api/options`).
     public func fetchStartOptions() {
+        guard !offlineOnly else { return }
+        scheduledNetworkRequestCount += 1
         Task { [weak self] in
             await self?.performFetchStartOptions()
         }
@@ -2376,7 +2401,8 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Debounces live query fetches while typing in `⌘P` Quick File Picker.
     public func scheduleSessionFilesFetch(sessionId: String, query: String) {
-        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        guard !offlineOnly, !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        scheduledNetworkRequestCount += 1
         let gen = beginSessionFilesFetch()
         let prevTask: Task<Void, Never>? = stateLock.withLock {
             let old = sessionFilesDebounceTask
@@ -2399,10 +2425,11 @@ public final class SuperspaceClient: @unchecked Sendable {
         query: String = "",
         generation: UInt64? = nil
     ) async -> [String]? {
-        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"),
+        guard !offlineOnly, !sessionId.isEmpty, !sessionId.hasPrefix("offline-"),
               let encodedSid = Self.encodePathSegment(sessionId) else {
             return nil
         }
+        scheduledNetworkRequestCount += 1
         let ctx = snapshotRequestContext()
         let myGen = generation ?? beginSessionFilesFetch()
         guard var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else {

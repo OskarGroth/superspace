@@ -1835,11 +1835,13 @@ public struct HitRegion {
     public let rectPt: CGRect // top-left origin in points
     public let action: HitAction
     public let accessibilityLabel: String?
+    public let isEnabled: Bool
 
-    public init(rectPt: CGRect, action: HitAction, accessibilityLabel: String? = nil) {
+    public init(rectPt: CGRect, action: HitAction, accessibilityLabel: String? = nil, isEnabled: Bool = true) {
         self.rectPt = rectPt
         self.action = action
         self.accessibilityLabel = accessibilityLabel
+        self.isEnabled = isEnabled
     }
 }
 
@@ -1878,6 +1880,7 @@ public struct Pass0SlotGeometry: Equatable, Sendable {
 /// Guarantees `MetalRenderer.encode(scene:...)` is strictly read-only with zero mutations back to `WorkspaceState`.
 public struct RenderScene {
     public let hitRegions: [HitRegion]
+    public let secondaryTextFields: [RenderedSecondaryTextField]
     public let composerRectPt: CGRect
     public let composerCaretRectPt: CGRect
     public let composerDesiredHeightPt: CGFloat
@@ -1943,6 +1946,7 @@ public struct RenderScene {
 
     public init(
         hitRegions: [HitRegion],
+        secondaryTextFields: [RenderedSecondaryTextField] = [],
         composerRectPt: CGRect,
         composerCaretRectPt: CGRect = .zero,
         composerDesiredHeightPt: CGFloat = 44,
@@ -2007,6 +2011,7 @@ public struct RenderScene {
         shaderSceneIndex: Float = 0.0
     ) {
         self.hitRegions = hitRegions
+        self.secondaryTextFields = secondaryTextFields
         self.composerRectPt = composerRectPt
         self.composerCaretRectPt = composerCaretRectPt
         self.composerDesiredHeightPt = composerDesiredHeightPt
@@ -2078,6 +2083,10 @@ public struct RenderScene {
             }
         }
         return nil
+    }
+
+    public func secondaryTextField(_ id: SecondaryTextFieldID) -> RenderedSecondaryTextField? {
+        secondaryTextFields.first { $0.id == id }
     }
 
     public func slotKindAndRect(
@@ -2256,8 +2265,33 @@ public final class WorkspaceState: @unchecked Sendable {
     public var isChatVisible: Bool = true
     public var settingsOpen: Bool = false
     public var selectedSettingsCategory: SettingsCategory = .general
-    public var settingsSearchQuery: String = ""
+    public var settingsSearchEditor = TextEditorState()
+    public var settingsSearchQuery: String {
+        get { settingsSearchEditor.text }
+        set {
+            let clamped = String(TextEditorState.sanitizeSingleLine(newValue).prefix(80))
+            if clamped != settingsSearchEditor.text {
+                settingsSearchEditor.setText(clamped, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
     public var settingsSearchFocused: Bool = false
+    /// Active keyboard-navigation focus target (non-nil ONLY while navigating by keyboard; cleared on pointer click).
+    public var keyboardFocusTarget: KeyboardFocusTarget? = nil
+    public var keyboardFocusKey: String? { keyboardFocusTarget?.keyString }
+    /// Monotonic generation bumped on modal/sheet/palette/review ownership transitions to invalidate retained AX handles.
+    public private(set) var modalInstanceEpoch: UInt64 = 0
+
+    public func bumpModalInstanceEpoch() {
+        modalInstanceEpoch &+= 1
+    }
+
+    public func clearKeyboardFocus() {
+        if keyboardFocusTarget != nil {
+            keyboardFocusTarget = nil
+            markDirty()
+        }
+    }
     /// Most recent pointer coordinate in flipped window points (nil when pointer leaves window), used for hover highlights.
     public var hoverPointPt: CGPoint? = nil
     public var newSessionSheet = NewSessionSheetState()
@@ -2463,7 +2497,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var lastFollowedProofPriority: Int = 0
     public var lastFollowedProofTime: Double = -100
     /// Compact Apple Liquid Glass quick-actions popover anchored beside the Companion Orb.
-    public var showOrbQuickMenu: Bool = false
+    public var showOrbQuickMenu: Bool = false {
+        didSet {
+            if oldValue != showOrbQuickMenu {
+                bumpModalInstanceEpoch()
+            }
+        }
+    }
     public var flowShowSnoozed: Bool = false
     public var flowCatchUpExpanded: Bool = false
     public var flowSelectedProjectFilter: String? = nil
@@ -3065,7 +3105,16 @@ public final class WorkspaceState: @unchecked Sendable {
     public var selectedAppWindowID: UInt32? = nil
     public var capturedAppWindow: CapturedAppWindowInfo? = nil
     public var appWindowPermissionGranted: Bool = true
-    public var appWindowFilterQuery: String = ""
+    public var appWindowFilterEditor = TextEditorState()
+    public var appWindowFilterQuery: String {
+        get { appWindowFilterEditor.text }
+        set {
+            let clamped = String(TextEditorState.sanitizeSingleLine(newValue).prefix(80))
+            if clamped != appWindowFilterEditor.text {
+                appWindowFilterEditor.setText(clamped, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
     public var appWindowFilterFocused: Bool = false
     public var appWindowScrollY: Float = 0
     public var appWindowMaxScrollY: Float = 0
@@ -3166,6 +3215,24 @@ public final class WorkspaceState: @unchecked Sendable {
             composerHeightPt = scene.composerDesiredHeightPt
         }
         composerEditor.scrollY = scene.composerClampedScrollY
+        for field in scene.secondaryTextFields {
+            switch field.id {
+            case .settingsSearch:
+                settingsSearchEditor.scrollX = field.scrollX
+            case .appWindowFilter:
+                appWindowFilterEditor.scrollX = field.scrollX
+            case .documentReviewNote:
+                documentReviewNoteEditor.scrollY = field.scrollY
+            case .newSessionFolderSearch:
+                newSessionSheet.folderSearchEditor.scrollX = field.scrollX
+            case .newSessionPrompt:
+                newSessionSheet.promptEditor.scrollY = field.scrollY
+            case .pairHostURL:
+                pairHostSheet.hostURLEditor.scrollX = field.scrollX
+            case .commandPaletteQuery, .commandPaletteSubAction, .findInThread, .pairHostCode:
+                break
+            }
+        }
     }
 
     // MARK: - 120Hz Space Surface Spring Transitions
@@ -4025,7 +4092,6 @@ public final class WorkspaceState: @unchecked Sendable {
         // or while the monumental Voice Mode companion orb is breathing on stage;
         // `.standbyWake` runs off-GPU on the audio thread and intentionally allows 0Hz idle suspension.
         if voiceRecording || voiceModeActive || isSpeakingReply { return false }
-        if newSessionSheet.isOpen || pairHostSheet.isOpen { return false }
         if composerStatusNote != nil && elapsedTime < composerStatusExpiry {
             return false
         }

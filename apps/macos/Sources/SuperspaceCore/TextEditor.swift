@@ -42,8 +42,8 @@ public enum TextEditorCommand: Equatable, Sendable {
 
 /// Pure AppKit-free UTF-16/grapheme-safe text editor state supporting macOS `NSTextInputClient` IME,
 /// anchor-preserving selection, word boundaries, undo/redo coalescing, and multi-line scroll.
-public struct TextEditorState {
-    private struct Snapshot: Equatable {
+public struct TextEditorState: Equatable, Sendable {
+    private struct Snapshot: Equatable, Sendable {
         let text: String
         let selectionUTF16: Range<Int>
         let anchorUTF16: Int
@@ -60,6 +60,8 @@ public struct TextEditorState {
     public private(set) var markedSelectedRangeUTF16: Range<Int>
     /// Sticky horizontal column (in points relative to viewport left) for multi-line Up/Down movement.
     public var preferredCaretXPt: Float?
+    /// Horizontal scroll offset inside a bounded single-line viewport (in points).
+    public var scrollX: Float
     /// Vertical scroll offset inside a bounded multi-line viewport (in points).
     public var scrollY: Float
     /// Wall-clock timestamp of last edit/cursor movement (resets caret blink to solid).
@@ -70,6 +72,14 @@ public struct TextEditorState {
     private var lastCoalescedInsertTime: TimeInterval = 0
     private var lastCoalescedWasWordChar: Bool = false
     private let maxUndoDepth: Int = 128
+    /// Pre-composition snapshot so cancelling a combining dead-key accent never deletes committed base text.
+    private var preCompositionText: String? = nil
+    private var preCompositionRangeUTF16: Range<Int>? = nil
+    /// When `true` (e.g., secure pairing credentials), undo/redo history is never recorded or retained.
+    public var undoDisabled: Bool = false
+    /// Visual caret affinity at soft-wrap boundaries: when `true`, an offset equal to line `i`'s `utf16End`
+    /// (which equals line `i+1`'s `utf16Start`) renders and moves vertically on line `i` (trailing edge).
+    public var caretTrailingEdgeAffinity: Bool = false
 
     public init(text: String = "") {
         self.text = text
@@ -79,8 +89,17 @@ public struct TextEditorState {
         self.markedRangeUTF16 = nil
         self.markedSelectedRangeUTF16 = 0..<0
         self.preferredCaretXPt = nil
+        self.scrollX = 0
         self.scrollY = 0
         self.lastEditWallTime = CFAbsoluteTimeGetCurrent()
+    }
+
+    public static func == (lhs: TextEditorState, rhs: TextEditorState) -> Bool {
+        lhs.text == rhs.text
+            && lhs.selectionUTF16 == rhs.selectionUTF16
+            && lhs.selectionAnchorUTF16 == rhs.selectionAnchorUTF16
+            && lhs.markedRangeUTF16 == rhs.markedRangeUTF16
+            && lhs.markedSelectedRangeUTF16 == rhs.markedSelectedRangeUTF16
     }
 
     // MARK: - Derived Properties
@@ -176,16 +195,29 @@ public struct TextEditorState {
         text = newText
         markedRangeUTF16 = nil
         markedSelectedRangeUTF16 = 0..<0
+        preCompositionText = nil
+        preCompositionRangeUTF16 = nil
         let pos = selectEnd ? text.utf16.count : 0
         selectionUTF16 = pos..<pos
         selectionAnchorUTF16 = pos
         preferredCaretXPt = nil
-        if text.isEmpty { scrollY = 0 }
+        if text.isEmpty {
+            scrollX = 0
+            scrollY = 0
+        }
         lastEditWallTime = CFAbsoluteTimeGetCurrent()
     }
 
     public mutating func clear() {
         setText("", selectEnd: true, recordUndo: false)
+    }
+
+    /// Discards undo and redo history without altering current text or selection.
+    public mutating func clearUndoHistory() {
+        undoStack.removeAll(keepingCapacity: false)
+        redoStack.removeAll(keepingCapacity: false)
+        lastCoalescedInsertTime = 0
+        lastCoalescedWasWordChar = false
     }
 
     /// Replaces text and discards all undo/redo history (used on session/host switches so prior
@@ -195,6 +227,8 @@ public struct TextEditorState {
         redoStack.removeAll(keepingCapacity: false)
         lastCoalescedInsertTime = 0
         lastCoalescedWasWordChar = false
+        preCompositionText = nil
+        preCompositionRangeUTF16 = nil
         setText(newText, selectEnd: true, recordUndo: false)
     }
 
@@ -207,11 +241,17 @@ public struct TextEditorState {
         } else {
             selectionAnchorUTF16 = lo
         }
+        caretTrailingEdgeAffinity = false
         preferredCaretXPt = nil
         lastEditWallTime = CFAbsoluteTimeGetCurrent()
     }
 
     private mutating func pushUndoSnapshot(forceNewGroup: Bool, isWordCharInsert: Bool = false) {
+        if undoDisabled {
+            undoStack.removeAll(keepingCapacity: false)
+            redoStack.removeAll(keepingCapacity: false)
+            return
+        }
         let now = CFAbsoluteTimeGetCurrent()
         let canCoalesce = !forceNewGroup
             && isWordCharInsert
@@ -233,9 +273,9 @@ public struct TextEditorState {
     }
 
     private func normalizedReplacementRange(_ replacementRangeUTF16: NSRange?) -> Range<Int> {
-        if let rr = replacementRangeUTF16, rr.location != NSNotFound {
-            let lo = snappedUTF16(rr.location)
-            let hi = snappedUTF16(rr.location + max(0, rr.length))
+        if let rr = replacementRangeUTF16, let clamped = Self.clampedUTF16Range(rr, utf16Length: utf16Length) {
+            let lo = snappedUTF16(clamped.lowerBound)
+            let hi = snappedUTF16(clamped.upperBound)
             return lo..<max(lo, hi)
         }
         if let mr = markedRangeUTF16 {
@@ -250,47 +290,119 @@ public struct TextEditorState {
 
     public mutating func insertText(_ inserted: String, replacementRangeUTF16: NSRange? = nil) {
         let normalized = inserted.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        let replaceRange = normalizedReplacementRange(replacementRangeUTF16)
         let wasMarked = markedRangeUTF16 != nil
+
+        let baseText: String
+        let replaceRange: Range<Int>
+        let explicitCoversMarked: Bool = {
+            guard wasMarked, let rr = replacementRangeUTF16, let mr = markedRangeUTF16,
+                  let clamped = Self.clampedUTF16Range(rr, utf16Length: utf16Length) else {
+                return false
+            }
+            return clamped == mr
+        }()
+        if (replacementRangeUTF16 == nil || explicitCoversMarked),
+           wasMarked,
+           let snapText = preCompositionText,
+           let snapRange = preCompositionRangeUTF16 {
+            baseText = snapText
+            let snapLen = snapText.utf16.count
+            let lo = snappedUTF16(max(0, min(snapLen, snapRange.lowerBound)), in: snapText)
+            let hi = snappedUTF16(max(lo, min(snapLen, snapRange.upperBound)), in: snapText)
+            replaceRange = lo..<hi
+        } else if let rr = replacementRangeUTF16, let clamped = Self.clampedUTF16Range(rr, utf16Length: utf16Length) {
+            baseText = text
+            let lo = snappedUTF16(clamped.lowerBound)
+            let hi = snappedUTF16(clamped.upperBound)
+            replaceRange = lo..<max(lo, hi)
+        } else {
+            baseText = text
+            replaceRange = normalizedReplacementRange(nil)
+        }
 
         let isSingleWordChar: Bool = {
             guard !wasMarked, replaceRange.isEmpty, normalized.count == 1, let ch = normalized.first else { return false }
             return !ch.isWhitespace && !ch.isNewline
         }()
-        pushUndoSnapshot(forceNewGroup: !isSingleWordChar, isWordCharInsert: isSingleWordChar)
+        if !wasMarked {
+            pushUndoSnapshot(forceNewGroup: !isSingleWordChar, isWordCharInsert: isSingleWordChar)
+        }
 
-        let sIdx = stringIndex(forUTF16: replaceRange.lowerBound)
-        let eIdx = stringIndex(forUTF16: replaceRange.upperBound)
-        text.replaceSubrange(sIdx..<eIdx, with: normalized)
+        var nextText = baseText
+        let sIdx = stringIndex(forUTF16: replaceRange.lowerBound, in: baseText)
+        let eIdx = stringIndex(forUTF16: replaceRange.upperBound, in: baseText)
+        let startOff = utf16Offset(for: sIdx, in: baseText)
+        nextText.replaceSubrange(sIdx..<eIdx, with: normalized)
+        text = nextText
 
-        let newCaret = replaceRange.lowerBound + normalized.utf16.count
+        let newCaret = snappedUTF16(startOff + normalized.utf16.count)
         selectionUTF16 = newCaret..<newCaret
         selectionAnchorUTF16 = newCaret
         markedRangeUTF16 = nil
         markedSelectedRangeUTF16 = 0..<0
+        preCompositionText = nil
+        preCompositionRangeUTF16 = nil
         preferredCaretXPt = nil
         lastEditWallTime = CFAbsoluteTimeGetCurrent()
     }
 
     public mutating func setMarkedText(_ marked: String, selectedRangeUTF16: NSRange, replacementRangeUTF16: NSRange? = nil) {
-        let replaceRange = normalizedReplacementRange(replacementRangeUTF16)
-        if markedRangeUTF16 == nil {
-            pushUndoSnapshot(forceNewGroup: true)
+        let baseText: String
+        let replaceRange: Range<Int>
+        let explicitCoversMarked: Bool = {
+            guard let rr = replacementRangeUTF16, let mr = markedRangeUTF16,
+                  let clamped = Self.clampedUTF16Range(rr, utf16Length: utf16Length) else {
+                return false
+            }
+            return clamped == mr
+        }()
+        if (replacementRangeUTF16 == nil || explicitCoversMarked),
+           markedRangeUTF16 != nil,
+           let snapText = preCompositionText,
+           let snapRange = preCompositionRangeUTF16 {
+            baseText = snapText
+            let snapLen = snapText.utf16.count
+            let lo = snappedUTF16(max(0, min(snapLen, snapRange.lowerBound)), in: snapText)
+            let hi = snappedUTF16(max(lo, min(snapLen, snapRange.upperBound)), in: snapText)
+            replaceRange = lo..<hi
+        } else if let rr = replacementRangeUTF16, let clamped = Self.clampedUTF16Range(rr, utf16Length: utf16Length) {
+            if markedRangeUTF16 == nil {
+                pushUndoSnapshot(forceNewGroup: true)
+            }
+            baseText = text
+            let lo = snappedUTF16(clamped.lowerBound)
+            let hi = snappedUTF16(clamped.upperBound)
+            replaceRange = lo..<max(lo, hi)
+            preCompositionText = baseText
+            preCompositionRangeUTF16 = replaceRange
+        } else {
+            if markedRangeUTF16 == nil {
+                pushUndoSnapshot(forceNewGroup: true)
+            }
+            baseText = text
+            replaceRange = selectionUTF16
+            preCompositionText = baseText
+            preCompositionRangeUTF16 = replaceRange
         }
 
-        let sIdx = stringIndex(forUTF16: replaceRange.lowerBound)
-        let eIdx = stringIndex(forUTF16: replaceRange.upperBound)
-        text.replaceSubrange(sIdx..<eIdx, with: marked)
+        var nextText = baseText
+        let sIdx = stringIndex(forUTF16: replaceRange.lowerBound, in: baseText)
+        let eIdx = stringIndex(forUTF16: replaceRange.upperBound, in: baseText)
+        let startOff = utf16Offset(for: sIdx, in: baseText)
+        nextText.replaceSubrange(sIdx..<eIdx, with: marked)
+        text = nextText
 
         let markedLen = marked.utf16.count
         if markedLen == 0 {
             markedRangeUTF16 = nil
             markedSelectedRangeUTF16 = 0..<0
-            let pos = snappedUTF16(replaceRange.lowerBound)
+            preCompositionText = nil
+            preCompositionRangeUTF16 = nil
+            let pos = snappedUTF16(startOff)
             selectionUTF16 = pos..<pos
             selectionAnchorUTF16 = pos
         } else {
-            let mStart = replaceRange.lowerBound
+            let mStart = startOff
             let mEnd = mStart + markedLen
             markedRangeUTF16 = mStart..<mEnd
             let relLoc = selectedRangeUTF16.location == NSNotFound ? markedLen : max(0, min(markedLen, selectedRangeUTF16.location))
@@ -309,6 +421,8 @@ public struct TextEditorState {
         guard let mr = markedRangeUTF16 else { return }
         markedRangeUTF16 = nil
         markedSelectedRangeUTF16 = 0..<0
+        preCompositionText = nil
+        preCompositionRangeUTF16 = nil
         let end = snappedUTF16(mr.upperBound)
         selectionUTF16 = end..<end
         selectionAnchorUTF16 = end
@@ -404,8 +518,9 @@ public struct TextEditorState {
         return prev..<offset
     }
 
-    private mutating func moveCaret(to target: Int, modifySelection: Bool) {
+    private mutating func moveCaret(to target: Int, modifySelection: Bool, trailingAffinity: Bool = false) {
         let clamped = snappedUTF16(target)
+        caretTrailingEdgeAffinity = trailingAffinity
         if modifySelection {
             let anchor = selectionAnchorUTF16
             if clamped < anchor {
@@ -428,8 +543,11 @@ public struct TextEditorState {
         let sIdx = stringIndex(forUTF16: lo)
         let eIdx = stringIndex(forUTF16: hi)
         text.removeSubrange(sIdx..<eIdx)
-        selectionUTF16 = lo..<lo
-        selectionAnchorUTF16 = lo
+        // Re-snap to grapheme boundary AFTER deletion in case adjacent scalars merged into a new grapheme (e.g. regional indicators 🇸 + 🇪 -> 🇸🇪)
+        let safeCaret = snappedUTF16(lo)
+        selectionUTF16 = safeCaret..<safeCaret
+        selectionAnchorUTF16 = safeCaret
+        caretTrailingEdgeAffinity = false
         markedRangeUTF16 = nil
         markedSelectedRangeUTF16 = 0..<0
         preferredCaretXPt = nil
@@ -463,13 +581,13 @@ public struct TextEditorState {
         atlas: CoreTextAtlas
     ) {
         unmarkText()
-        let off = layout.utf16Offset(at: pointPt, in: viewportRectPt, scrollY: scrollY, atlas: atlas)
+        let hit = layout.utf16OffsetWithAffinity(at: pointPt, in: viewportRectPt, scrollY: scrollY, atlas: atlas)
         if clickCount >= 3 {
-            selectParagraph(atUTF16: off)
+            selectParagraph(atUTF16: hit.offset)
         } else if clickCount == 2 {
-            selectWord(atUTF16: off)
+            selectWord(atUTF16: hit.offset)
         } else {
-            moveCaret(to: off, modifySelection: shiftHeld)
+            moveCaret(to: hit.offset, modifySelection: shiftHeld, trailingAffinity: hit.trailingAffinity)
             preferredCaretXPt = nil
         }
     }
@@ -480,8 +598,8 @@ public struct TextEditorState {
         layout: TextEditorLayout,
         atlas: CoreTextAtlas
     ) {
-        let off = layout.utf16Offset(at: pointPt, in: viewportRectPt, scrollY: scrollY, atlas: atlas)
-        moveCaret(to: off, modifySelection: true)
+        let hit = layout.utf16OffsetWithAffinity(at: pointPt, in: viewportRectPt, scrollY: scrollY, atlas: atlas)
+        moveCaret(to: hit.offset, modifySelection: true, trailingAffinity: hit.trailingAffinity)
         preferredCaretXPt = nil
     }
 
@@ -522,9 +640,15 @@ public struct TextEditorState {
             let modify = (command == .moveUpAndModifySelection)
             if let layout, let atlas {
                 let targetHead = (!modify && hasSelection) ? selectionUTF16.lowerBound : caretUTF16
-                let res = layout.utf16OffsetMovingVertically(from: targetHead, deltaLines: -1, preferredXPt: preferredCaretXPt, atlas: atlas)
+                let res = layout.utf16OffsetMovingVertically(
+                    from: targetHead,
+                    deltaLines: -1,
+                    preferredXPt: preferredCaretXPt,
+                    trailingAffinity: caretTrailingEdgeAffinity,
+                    atlas: atlas
+                )
                 preferredCaretXPt = res.xPt
-                moveCaret(to: res.offset, modifySelection: modify)
+                moveCaret(to: res.offset, modifySelection: modify, trailingAffinity: res.trailingAffinity)
             } else {
                 moveCaret(to: 0, modifySelection: modify)
             }
@@ -533,9 +657,15 @@ public struct TextEditorState {
             let modify = (command == .moveDownAndModifySelection)
             if let layout, let atlas {
                 let targetHead = (!modify && hasSelection) ? selectionUTF16.upperBound : caretUTF16
-                let res = layout.utf16OffsetMovingVertically(from: targetHead, deltaLines: 1, preferredXPt: preferredCaretXPt, atlas: atlas)
+                let res = layout.utf16OffsetMovingVertically(
+                    from: targetHead,
+                    deltaLines: 1,
+                    preferredXPt: preferredCaretXPt,
+                    trailingAffinity: caretTrailingEdgeAffinity,
+                    atlas: atlas
+                )
                 preferredCaretXPt = res.xPt
-                moveCaret(to: res.offset, modifySelection: modify)
+                moveCaret(to: res.offset, modifySelection: modify, trailingAffinity: res.trailingAffinity)
             } else {
                 moveCaret(to: utf16Length, modifySelection: modify)
             }
@@ -560,20 +690,22 @@ public struct TextEditorState {
             preferredCaretXPt = nil
             let modify = (command == .moveToBeginningOfLineAndModifySelection)
             if let layout {
-                let line = layout.lineContaining(utf16Offset: caretUTF16)
-                moveCaret(to: line.utf16Start, modifySelection: modify)
+                let line = layout.lineContaining(utf16Offset: caretUTF16, preferPreviousLineAtBoundary: caretTrailingEdgeAffinity)
+                moveCaret(to: line.utf16Start, modifySelection: modify, trailingAffinity: false)
             } else {
-                moveCaret(to: paragraphRangeUTF16(at: caretUTF16).lowerBound, modifySelection: modify)
+                moveCaret(to: paragraphRangeUTF16(at: caretUTF16).lowerBound, modifySelection: modify, trailingAffinity: false)
             }
 
         case .moveToEndOfLine, .moveToEndOfLineAndModifySelection:
             preferredCaretXPt = nil
             let modify = (command == .moveToEndOfLineAndModifySelection)
             if let layout {
-                let line = layout.lineContaining(utf16Offset: caretUTF16)
-                moveCaret(to: line.utf16End, modifySelection: modify)
+                let lineIdx = layout.lineIndexContaining(utf16Offset: caretUTF16, preferPreviousLineAtBoundary: caretTrailingEdgeAffinity)
+                let line = layout.lines[lineIdx]
+                let isSoftWrapBoundary = !line.hasTrailingNewline && lineIdx < layout.lines.count - 1
+                moveCaret(to: line.utf16End, modifySelection: modify, trailingAffinity: isSoftWrapBoundary)
             } else {
-                moveCaret(to: paragraphRangeUTF16(at: caretUTF16).upperBound, modifySelection: modify)
+                moveCaret(to: paragraphRangeUTF16(at: caretUTF16).upperBound, modifySelection: modify, trailingAffinity: false)
             }
 
         case .moveToBeginningOfParagraph:
@@ -644,7 +776,11 @@ public struct TextEditorState {
             if hasSelection {
                 deleteRange(selectionUTF16)
             } else {
-                let start = layout?.lineContaining(utf16Offset: caretUTF16).utf16Start ?? paragraphRangeUTF16(at: caretUTF16).lowerBound
+                let rawStart = layout?.lineContaining(
+                    utf16Offset: caretUTF16,
+                    preferPreviousLineAtBoundary: caretTrailingEdgeAffinity
+                ).utf16Start ?? paragraphRangeUTF16(at: caretUTF16).lowerBound
+                let start = max(0, min(caretUTF16, rawStart))
                 deleteRange(start..<caretUTF16)
             }
 
@@ -652,7 +788,11 @@ public struct TextEditorState {
             if hasSelection {
                 deleteRange(selectionUTF16)
             } else {
-                let end = layout?.lineContaining(utf16Offset: caretUTF16).utf16End ?? paragraphRangeUTF16(at: caretUTF16).upperBound
+                let rawEnd = layout?.lineContaining(
+                    utf16Offset: caretUTF16,
+                    preferPreviousLineAtBoundary: caretTrailingEdgeAffinity
+                ).utf16End ?? paragraphRangeUTF16(at: caretUTF16).upperBound
+                let end = max(caretUTF16, min(utf16Length, rawEnd))
                 deleteRange(caretUTF16..<end)
             }
 
@@ -666,7 +806,7 @@ public struct TextEditorState {
             insertText("\n")
 
         case .undo:
-            guard let prev = undoStack.popLast() else { return }
+            guard !undoDisabled, let prev = undoStack.popLast() else { return }
             let cur = Snapshot(text: text, selectionUTF16: selectionUTF16, anchorUTF16: selectionAnchorUTF16)
             redoStack.append(cur)
             text = prev.text
@@ -674,12 +814,14 @@ public struct TextEditorState {
             selectionAnchorUTF16 = prev.anchorUTF16
             markedRangeUTF16 = nil
             markedSelectedRangeUTF16 = 0..<0
+            preCompositionText = nil
+            preCompositionRangeUTF16 = nil
             preferredCaretXPt = nil
             lastCoalescedWasWordChar = false
             lastEditWallTime = CFAbsoluteTimeGetCurrent()
 
         case .redo:
-            guard let next = redoStack.popLast() else { return }
+            guard !undoDisabled, let next = redoStack.popLast() else { return }
             let cur = Snapshot(text: text, selectionUTF16: selectionUTF16, anchorUTF16: selectionAnchorUTF16)
             undoStack.append(cur)
             text = next.text
@@ -687,10 +829,268 @@ public struct TextEditorState {
             selectionAnchorUTF16 = next.anchorUTF16
             markedRangeUTF16 = nil
             markedSelectedRangeUTF16 = 0..<0
+            preCompositionText = nil
+            preCompositionRangeUTF16 = nil
             preferredCaretXPt = nil
             lastCoalescedWasWordChar = false
             lastEditWallTime = CFAbsoluteTimeGetCurrent()
         }
+    }
+
+    // MARK: - Single-Line Editing, Pointer Hit-Testing & Horizontal Scroll
+
+    public static func sanitizeSingleLine(_ string: String, stripNewlines: Bool = false) -> String {
+        let rep = stripNewlines ? "" : " "
+        return string
+            .replacingOccurrences(of: "\r\n", with: rep)
+            .replacingOccurrences(of: "\r", with: rep)
+            .replacingOccurrences(of: "\n", with: rep)
+    }
+
+    /// Inserts single-line text at the current selection or replacement range, sanitizing newlines
+    /// and enforcing an optional character `maxLength` while keeping caret/selection grapheme-safe.
+    public mutating func insertSingleLineText(
+        _ inserted: String,
+        replacementRangeUTF16: NSRange? = nil,
+        maxLength: Int? = nil,
+        stripNewlines: Bool = false
+    ) {
+        var sanitized = Self.sanitizeSingleLine(inserted, stripNewlines: stripNewlines)
+        if let maxLength {
+            let replaceRange = normalizedReplacementRange(replacementRangeUTF16)
+            let sIdx = stringIndex(forUTF16: replaceRange.lowerBound)
+            let eIdx = stringIndex(forUTF16: replaceRange.upperBound)
+            let keptChars = text[text.startIndex..<sIdx].count + text[eIdx..<text.endIndex].count
+            let allowed = max(0, maxLength - keptChars)
+            if sanitized.count > allowed {
+                sanitized = String(sanitized.prefix(allowed))
+            }
+            if sanitized.isEmpty && replaceRange.isEmpty && !hasMarkedText {
+                return
+            }
+        }
+        insertText(sanitized, replacementRangeUTF16: replacementRangeUTF16)
+        if let maxLength, text.count > maxLength {
+            clampToMaxCharacters(maxLength)
+        }
+    }
+
+    /// Updates IME preedit marked text for a single-line field (sanitizing newlines and optional `maxLength`).
+    public mutating func setSingleLineMarkedText(
+        _ marked: String,
+        selectedRangeUTF16: NSRange,
+        replacementRangeUTF16: NSRange? = nil,
+        maxLength: Int? = nil
+    ) {
+        var sanitized = Self.sanitizeSingleLine(marked)
+        if let maxLength {
+            let replaceRange = normalizedReplacementRange(replacementRangeUTF16)
+            let sIdx = stringIndex(forUTF16: replaceRange.lowerBound)
+            let eIdx = stringIndex(forUTF16: replaceRange.upperBound)
+            let keptChars = text[text.startIndex..<sIdx].count + text[eIdx..<text.endIndex].count
+            let allowed = max(0, maxLength - keptChars)
+            if sanitized.count > allowed {
+                sanitized = String(sanitized.prefix(allowed))
+            }
+        }
+        setMarkedText(sanitized, selectedRangeUTF16: selectedRangeUTF16, replacementRangeUTF16: replacementRangeUTF16)
+        if let maxLength, text.count > maxLength {
+            clampToMaxCharacters(maxLength)
+        }
+    }
+
+    private mutating func clampToMaxCharacters(_ maxLength: Int) {
+        guard maxLength >= 0, text.count > maxLength else { return }
+        text = String(text.prefix(maxLength))
+        let len = text.utf16.count
+        let lo = snappedUTF16(min(len, selectionUTF16.lowerBound))
+        let hi = snappedUTF16(min(len, selectionUTF16.upperBound))
+        selectionUTF16 = lo..<max(lo, hi)
+        selectionAnchorUTF16 = snappedUTF16(min(len, selectionAnchorUTF16))
+        if let mr = markedRangeUTF16 {
+            let mLo = snappedUTF16(min(len, mr.lowerBound))
+            let mHi = snappedUTF16(min(len, mr.upperBound))
+            markedRangeUTF16 = (mLo < mHi) ? (mLo..<mHi) : nil
+        }
+    }
+
+    /// Applies a `TextEditorCommand` with single-line semantics (no newlines; Up/Down jump to start/end of line).
+    public mutating func applySingleLine(_ command: TextEditorCommand) {
+        switch command {
+        case .insertNewline:
+            return
+        case .moveUp:
+            apply(.moveToBeginningOfLine)
+        case .moveDown:
+            apply(.moveToEndOfLine)
+        case .moveUpAndModifySelection:
+            apply(.moveToBeginningOfLineAndModifySelection)
+        case .moveDownAndModifySelection:
+            apply(.moveToEndOfLineAndModifySelection)
+        default:
+            apply(command)
+        }
+    }
+
+    /// Computes horizontal scroll offset (in points) that keeps the active caret visible inside `viewportWidthPt`.
+    public func singleLineClampedScrollX(
+        viewportWidthPt: Float,
+        role: FontRole,
+        fontSizePt: CGFloat,
+        atlas: CoreTextAtlas
+    ) -> Float {
+        let vpW = max(16.0, viewportWidthPt)
+        guard !text.isEmpty else { return 0 }
+        let fullW = Float(atlas.measureWidth(text: text, role: role, sizePt: fontSizePt))
+        let maxScroll = max(0, fullW - (vpW - 4.0))
+        if maxScroll <= 0.5 { return 0 }
+        let caretX = Float(atlas.xOffset(in: text, atUTF16Index: caretUTF16, role: role, sizePt: fontSizePt))
+        var s = max(0, min(maxScroll, scrollX))
+        if caretX - s < 2.0 {
+            s = max(0, caretX - 2.0)
+        } else if caretX - s > vpW - 4.0 {
+            s = caretX - (vpW - 4.0)
+        }
+        return max(0, min(maxScroll, s))
+    }
+
+    public mutating func handleSingleLinePointerDown(
+        at pointPt: CGPoint,
+        in textRectPt: CGRect,
+        scrollX: Float,
+        role: FontRole,
+        fontSizePt: CGFloat,
+        clickCount: Int,
+        shiftHeld: Bool,
+        atlas: CoreTextAtlas
+    ) {
+        unmarkText()
+        let localX = (pointPt.x - textRectPt.minX) + CGFloat(scrollX)
+        let rawOff = atlas.characterIndex(in: text, atXPt: localX, role: role, sizePt: fontSizePt)
+        let off = snappedUTF16(rawOff)
+        if clickCount >= 3 {
+            apply(.selectAll)
+        } else if clickCount == 2 {
+            selectWord(atUTF16: off)
+        } else {
+            moveCaret(to: off, modifySelection: shiftHeld)
+            preferredCaretXPt = nil
+        }
+    }
+
+    public mutating func handleSingleLinePointerDrag(
+        to pointPt: CGPoint,
+        in textRectPt: CGRect,
+        scrollX: Float,
+        role: FontRole,
+        fontSizePt: CGFloat,
+        atlas: CoreTextAtlas
+    ) {
+        let localX = (pointPt.x - textRectPt.minX) + CGFloat(scrollX)
+        let rawOff = atlas.characterIndex(in: text, atXPt: localX, role: role, sizePt: fontSizePt)
+        let off = snappedUTF16(rawOff)
+        moveCaret(to: off, modifySelection: true)
+        preferredCaretXPt = nil
+    }
+
+    /// Computes exact view-space rect (in points, top-left origin) for `NSTextInputClient.firstRect(forCharacterRange:)`
+    /// and `AXBoundsForRange` on a horizontally scrolled single-line text field.
+    public static func singleLineFirstRectPt(
+        text: String,
+        forUTF16Range range: NSRange,
+        in textRectPt: CGRect,
+        scrollX: Float,
+        role: FontRole,
+        fontSizePt: CGFloat,
+        atlas: CoreTextAtlas
+    ) -> (rectPt: CGRect, actualRange: NSRange) {
+        let utf16Len = text.utf16.count
+        let clamped = TextEditorState.clampedUTF16Range(range, utf16Length: utf16Len) ?? (utf16Len..<utf16Len)
+        let rawX0 = atlas.xOffset(in: text, atUTF16Index: clamped.lowerBound, role: role, sizePt: fontSizePt)
+        let rawX1 = atlas.xOffset(in: text, atUTF16Index: clamped.upperBound, role: role, sizePt: fontSizePt)
+        let scroll = CGFloat(scrollX)
+        let maxW = max(2.0, textRectPt.width)
+        let x0 = max(0, min(maxW - 1.6, rawX0 - scroll))
+        let x1 = max(x0, min(maxW, rawX1 - scroll))
+        let w = max(1.6, x1 - x0)
+        let rect = CGRect(
+            x: textRectPt.minX + x0,
+            y: textRectPt.minY,
+            width: w,
+            height: max(14, textRectPt.height)
+        )
+        return (rect, NSRange(location: clamped.lowerBound, length: clamped.count))
+    }
+}
+
+// MARK: - Secondary Text Field Identity & Rendered Geometry Registry
+
+/// Stable identifier for every secondary text input in Superspace (excluding the main multi-line Composer).
+public enum SecondaryTextFieldID: String, Hashable, CaseIterable, Sendable {
+    case commandPaletteQuery
+    case commandPaletteSubAction
+    case settingsSearch
+    case findInThread
+    case appWindowFilter
+    case documentReviewNote
+    case newSessionFolderSearch
+    case newSessionPrompt
+    case pairHostURL
+    case pairHostCode
+}
+
+public enum SecondaryTextFieldKind: String, Equatable, Sendable {
+    case standard
+    case search
+    case secure
+}
+
+/// Exact rendered geometry & typography snapshot for a visible secondary text field, shared cleanly by
+/// pointer hit-testing/drag-selection, `NSTextInputClient` IME candidate anchoring, keyboard focus rings,
+/// and the `NSAccessibility` (`AXTextField` / `AXSecureTextField`) bridge.
+public struct RenderedSecondaryTextField: Equatable, Sendable {
+    public let id: SecondaryTextFieldID
+    public let kind: SecondaryTextFieldKind
+    public let title: String
+    public let placeholder: String
+    public let frameRectPt: CGRect
+    public let textRectPt: CGRect
+    public let caretRectPt: CGRect
+    public let role: FontRole
+    public let fontSizePt: CGFloat
+    public let lineHeightPt: Float
+    public let isMultiline: Bool
+    public let scrollX: Float
+    public let scrollY: Float
+
+    public init(
+        id: SecondaryTextFieldID,
+        kind: SecondaryTextFieldKind,
+        title: String,
+        placeholder: String,
+        frameRectPt: CGRect,
+        textRectPt: CGRect,
+        caretRectPt: CGRect,
+        role: FontRole,
+        fontSizePt: CGFloat,
+        lineHeightPt: Float = 18.0,
+        isMultiline: Bool = false,
+        scrollX: Float = 0,
+        scrollY: Float = 0
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.placeholder = placeholder
+        self.frameRectPt = frameRectPt
+        self.textRectPt = textRectPt
+        self.caretRectPt = caretRectPt
+        self.role = role
+        self.fontSizePt = fontSizePt
+        self.lineHeightPt = lineHeightPt
+        self.isMultiline = isMultiline
+        self.scrollX = scrollX
+        self.scrollY = scrollY
     }
 }
 
@@ -861,26 +1261,27 @@ public struct TextEditorLayout {
         )
     }
 
-    public func lineIndexContaining(utf16Offset offset: Int) -> Int {
+    public func lineIndexContaining(utf16Offset offset: Int, preferPreviousLineAtBoundary: Bool = false) -> Int {
         guard !lines.isEmpty else { return 0 }
         for (i, line) in lines.enumerated() {
             if offset < line.utf16End {
                 return i
             }
             if offset == line.utf16End {
-                // If this line ends with a hard newline OR is the last line, `offset` belongs here;
-                // if it's a soft-wrapped line boundary, prefer placing caret at end of this line unless next line starts strictly after.
-                if line.hasTrailingNewline || i == lines.count - 1 {
+                // Hard-newline lines and the final line own their end offset;
+                // soft-wrapped non-final lines use half-open `[start, end)` ownership by default
+                // unless visual trailing-edge affinity explicitly anchors the caret at line `i`'s end (End / click past EOL / vertical move).
+                if line.hasTrailingNewline || i == lines.count - 1 || preferPreviousLineAtBoundary {
                     return i
                 }
-                return i
+                continue
             }
         }
         return lines.count - 1
     }
 
-    public func lineContaining(utf16Offset offset: Int) -> VisualLine {
-        lines[lineIndexContaining(utf16Offset: offset)]
+    public func lineContaining(utf16Offset offset: Int, preferPreviousLineAtBoundary: Bool = false) -> VisualLine {
+        lines[lineIndexContaining(utf16Offset: offset, preferPreviousLineAtBoundary: preferPreviousLineAtBoundary)]
     }
 
     public func xOffset(forUTF16 offset: Int, in line: VisualLine, atlas: CoreTextAtlas) -> Float {
@@ -896,9 +1297,10 @@ public struct TextEditorLayout {
         forUTF16 offset: Int,
         in viewportRectPt: CGRect,
         scrollY: Float,
-        atlas: CoreTextAtlas
+        atlas: CoreTextAtlas,
+        preferPreviousLineAtBoundary: Bool = false
     ) -> CGRect {
-        let line = lineContaining(utf16Offset: offset)
+        let line = lineContaining(utf16Offset: offset, preferPreviousLineAtBoundary: preferPreviousLineAtBoundary)
         let xOff = xOffset(forUTF16: offset, in: line, atlas: atlas)
         let caretX = Float(viewportRectPt.minX) + xOff
         let caretY = Float(viewportRectPt.minY) + line.yPt - scrollY + 1.0
@@ -939,13 +1341,24 @@ public struct TextEditorLayout {
         scrollY: Float,
         atlas: CoreTextAtlas
     ) -> Int {
-        guard !lines.isEmpty else { return 0 }
+        utf16OffsetWithAffinity(at: pointPt, in: viewportRectPt, scrollY: scrollY, atlas: atlas).offset
+    }
+
+    public func utf16OffsetWithAffinity(
+        at pointPt: CGPoint,
+        in viewportRectPt: CGRect,
+        scrollY: Float,
+        atlas: CoreTextAtlas
+    ) -> (offset: Int, trailingAffinity: Bool) {
+        guard !lines.isEmpty else { return (0, false) }
         let localY = Float(pointPt.y - viewportRectPt.minY) + scrollY
         let rawLineIdx = Int(floor(localY / max(1.0, lineHeightPt)))
         let lineIdx = max(0, min(lines.count - 1, rawLineIdx))
         let line = lines[lineIdx]
         let localX = Float(pointPt.x - viewportRectPt.minX)
-        return utf16Offset(atXPt: localX, in: line, atlas: atlas)
+        let off = utf16Offset(atXPt: localX, in: line, atlas: atlas)
+        let isSoftWrapEnd = (off == line.utf16End) && !line.hasTrailingNewline && lineIdx < lines.count - 1
+        return (off, isSoftWrapEnd)
     }
 
     private func utf16Offset(atXPt targetX: Float, in line: VisualLine, atlas: CoreTextAtlas) -> Int {
@@ -974,32 +1387,36 @@ public struct TextEditorLayout {
         from offset: Int,
         deltaLines: Int,
         preferredXPt: Float?,
+        trailingAffinity: Bool = false,
         atlas: CoreTextAtlas
-    ) -> (offset: Int, xPt: Float) {
-        guard !lines.isEmpty else { return (0, 0) }
-        let curIdx = lineIndexContaining(utf16Offset: offset)
+    ) -> (offset: Int, xPt: Float, trailingAffinity: Bool) {
+        guard !lines.isEmpty else { return (0, 0, false) }
+        let curIdx = lineIndexContaining(utf16Offset: offset, preferPreviousLineAtBoundary: trailingAffinity)
         let curLine = lines[curIdx]
         let xPt = preferredXPt ?? xOffset(forUTF16: offset, in: curLine, atlas: atlas)
         let nextIdx = curIdx + deltaLines
         if nextIdx < 0 {
-            return (0, 0)
+            return (0, 0, false)
         }
         if nextIdx >= lines.count {
-            return (lines.last?.utf16End ?? 0, xPt)
+            return (lines.last?.utf16End ?? 0, xPt, false)
         }
         let targetLine = lines[nextIdx]
-        return (utf16Offset(atXPt: xPt, in: targetLine, atlas: atlas), xPt)
+        let targetOff = utf16Offset(atXPt: xPt, in: targetLine, atlas: atlas)
+        let targetTrailing = (targetOff == targetLine.utf16End) && !targetLine.hasTrailingNewline && nextIdx < lines.count - 1
+        return (targetOff, xPt, targetTrailing)
     }
 
     public func clampedScrollY(
         currentScrollY: Float,
         caretUTF16: Int,
         viewportHeightPt: Float,
-        atlas: CoreTextAtlas
+        atlas: CoreTextAtlas,
+        preferPreviousLineAtBoundary: Bool = false
     ) -> Float {
         let maxScroll = max(0, totalHeightPt - viewportHeightPt)
         var s = max(0, min(maxScroll, currentScrollY))
-        let line = lineContaining(utf16Offset: caretUTF16)
+        let line = lineContaining(utf16Offset: caretUTF16, preferPreviousLineAtBoundary: preferPreviousLineAtBoundary)
         let caretTop = line.yPt
         let caretBottom = line.yPt + lineHeightPt
         if caretTop < s {
@@ -1048,7 +1465,8 @@ public struct TextEditorLayout {
         in viewportRectPt: CGRect,
         scrollY: Float,
         totalUTF16Length: Int,
-        atlas: CoreTextAtlas
+        atlas: CoreTextAtlas,
+        preferPreviousLineAtBoundary: Bool = false
     ) -> (rectPt: CGRect, actualRange: NSRange) {
         let safeLen = max(0, totalUTF16Length)
         let clampedRange = TextEditorState.clampedUTF16Range(range, utf16Length: safeLen) ?? (safeLen..<safeLen)
@@ -1064,7 +1482,13 @@ public struct TextEditorLayout {
         }
 
         if lo == hi {
-            let caret = caretRectPt(forUTF16: lo, in: viewportRectPt, scrollY: scrollY, atlas: atlas)
+            let caret = caretRectPt(
+                forUTF16: lo,
+                in: viewportRectPt,
+                scrollY: scrollY,
+                atlas: atlas,
+                preferPreviousLineAtBoundary: preferPreviousLineAtBoundary
+            )
             let clampedY = max(vpMinY, min(vpMaxY, Float(caret.minY)))
             let clamped = CGRect(x: caret.minX, y: CGFloat(clampedY), width: caret.width, height: caret.height)
             return (clamped, NSRange(location: lo, length: 0))
@@ -1310,6 +1734,26 @@ public enum TextEditorRenderer {
         public let layout: TextEditorLayout
     }
 
+    public struct SingleLineRenderResult {
+        public let caretRectPt: CGRect
+        public let clampedScrollX: Float
+    }
+
+    /// Intersects two pixel clip rects; returns `nil` when both clips are active and disjoint
+    /// (preventing zero-width/zero-height clip rects from being interpreted as unclipped by Metal shaders).
+    private static func intersectClipPx(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float>? {
+        if b.z <= 0 || b.w <= 0 { return a }
+        if a.z <= 0 || a.w <= 0 { return b }
+        let x0 = max(a.x, b.x)
+        let y0 = max(a.y, b.y)
+        let x1 = min(a.x + a.z, b.x + b.z)
+        let y1 = min(a.y + a.w, b.y + b.w)
+        let w = x1 - x0
+        let h = y1 - y0
+        guard w > 0.5 && h > 0.5 else { return nil }
+        return SIMD4<Float>(x0, y0, w, h)
+    }
+
     @discardableResult
     public static func render(
         ctx: RenderContext,
@@ -1318,22 +1762,27 @@ public enum TextEditorRenderer {
         placeholder: String,
         placeholderColor: SIMD4<Float>,
         placeholderOpacity: Float = 0.78,
+        textColor: SIMD4<Float>? = nil,
+        textOpacity: Float = 0.98,
         focused: Bool,
         caretBlinkVisible: Bool,
         role: FontRole = .regular,
         fontSizePt: CGFloat = 13.5,
-        lineHeightPt: Float = 18.5
+        lineHeightPt: Float = 18.5,
+        outerClipPx: SIMD4<Float> = .zero,
+        precomputedLayout: TextEditorLayout? = nil
     ) -> RenderResult {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let scale = ctx.scale
+        let resolvedTextColor = textColor ?? pal.skyTextPrimary
 
         let vpX = Float(viewportRectPt.minX)
         let vpY = Float(viewportRectPt.minY)
         let vpW = max(32, Float(viewportRectPt.width))
         let vpH = max(lineHeightPt, Float(viewportRectPt.height))
 
-        let layout = TextEditorLayout.compute(
+        let layout = precomputedLayout ?? TextEditorLayout.compute(
             text: editor.text,
             atlas: atlas,
             role: role,
@@ -1346,15 +1795,19 @@ public enum TextEditorRenderer {
             currentScrollY: editor.scrollY,
             caretUTF16: editor.caretUTF16,
             viewportHeightPt: vpH,
-            atlas: atlas
+            atlas: atlas,
+            preferPreviousLineAtBoundary: editor.caretTrailingEdgeAffinity
         )
 
-        let clipPx = SIMD4<Float>(
+        let rawClipPx = SIMD4<Float>(
             (vpX - 2) * scale,
             (vpY - 2) * scale,
             (vpW + 4) * scale,
             (vpH + 4) * scale
         )
+        guard let clipPx = intersectClipPx(rawClipPx, outerClipPx) else {
+            return RenderResult(caretRectPt: .zero, clampedScrollY: scrollY, layout: layout)
+        }
 
         if editor.isEmpty {
             ctx.drawLine(
@@ -1403,8 +1856,8 @@ public enum TextEditorRenderer {
                         y: ly + 1.0,
                         role: role,
                         sizePt: fontSizePt,
-                        color: pal.skyTextPrimary,
-                        opacity: 0.98,
+                        color: resolvedTextColor,
+                        opacity: textOpacity,
                         clipPx: clipPx
                     )
                 }
@@ -1439,7 +1892,8 @@ public enum TextEditorRenderer {
             forUTF16: editor.caretUTF16,
             in: viewportRectPt,
             scrollY: scrollY,
-            atlas: atlas
+            atlas: atlas,
+            preferPreviousLineAtBoundary: editor.caretTrailingEdgeAffinity
         )
 
         // 4. Crisp rounded monochrome caret when focused (hidden while dragging a multi-char selection)
@@ -1450,14 +1904,171 @@ public enum TextEditorRenderer {
                 w: Float(caretRectPt.width),
                 h: Float(caretRectPt.height),
                 radius: 0.8,
-                fill: pal.skyTextPrimary,
+                fill: resolvedTextColor,
                 border: .zero,
                 borderWidth: 0,
-                opacity: 0.95,
+                opacity: min(0.95, textOpacity),
                 clipPx: clipPx
             )
         }
 
         return RenderResult(caretRectPt: caretRectPt, clampedScrollY: scrollY, layout: layout)
+    }
+
+    /// Renders a real single-line `TextEditorState` with horizontal scroll tracking, translucent
+    /// monochrome selection quad, IME marked-text underline, and crisp blinking caret.
+    @discardableResult
+    public static func renderSingleLine(
+        ctx: RenderContext,
+        editor: TextEditorState,
+        textRectPt: CGRect,
+        placeholder: String,
+        placeholderColor: SIMD4<Float>,
+        placeholderOpacity: Float = 0.72,
+        textColor: SIMD4<Float>? = nil,
+        textOpacity: Float = 0.96,
+        focused: Bool,
+        caretBlinkVisible: Bool,
+        role: FontRole = .regular,
+        fontSizePt: CGFloat = 12.2,
+        outerClipPx: SIMD4<Float> = .zero
+    ) -> SingleLineRenderResult {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let scale = ctx.scale
+        let resolvedTextColor = textColor ?? pal.skyTextPrimary
+
+        let vpX = Float(textRectPt.minX)
+        let vpY = Float(textRectPt.minY)
+        let vpW = max(16, Float(textRectPt.width))
+        let vpH = max(14, Float(textRectPt.height))
+
+        let scrollX = editor.singleLineClampedScrollX(
+            viewportWidthPt: vpW,
+            role: role,
+            fontSizePt: fontSizePt,
+            atlas: atlas
+        )
+
+        let rawClipPx = SIMD4<Float>(
+            (vpX - 2) * scale,
+            (vpY - 2) * scale,
+            (vpW + 4) * scale,
+            (vpH + 4) * scale
+        )
+        guard let clipPx = intersectClipPx(rawClipPx, outerClipPx) else {
+            return SingleLineRenderResult(caretRectPt: .zero, clampedScrollX: scrollX)
+        }
+        let glyphH = Float(fontSizePt) * 1.18
+        let textY = vpY + (vpH - glyphH) * 0.5
+        let caretH = max(13.0, min(vpH - 2.0, glyphH + 1.5))
+        let caretY = vpY + (vpH - caretH) * 0.5
+
+        if editor.isEmpty {
+            let fittedPlaceholder = atlas.truncateSingleLine(
+                text: placeholder,
+                role: role,
+                sizePt: fontSizePt,
+                maxWidthPt: CGFloat(max(12, vpW - 2))
+            )
+            ctx.drawLine(
+                fittedPlaceholder,
+                x: vpX + (focused ? 2.0 : 0.0),
+                y: textY,
+                role: role,
+                sizePt: fontSizePt,
+                color: placeholderColor,
+                opacity: placeholderOpacity,
+                clipPx: clipPx
+            )
+        } else {
+            // 1. Selection highlight
+            if editor.hasSelection {
+                let selFill = mixColor(
+                    SIMD4<Float>(1.0, 1.0, 1.0, 0.22),
+                    SIMD4<Float>(0.10, 0.16, 0.28, 0.17),
+                    pal.light
+                )
+                let x0 = Float(atlas.xOffset(in: editor.text, atUTF16Index: editor.selectionUTF16.lowerBound, role: role, sizePt: fontSizePt)) - scrollX
+                let x1 = Float(atlas.xOffset(in: editor.text, atUTF16Index: editor.selectionUTF16.upperBound, role: role, sizePt: fontSizePt)) - scrollX
+                let clampedX0 = max(0, min(vpW, x0))
+                let clampedX1 = max(clampedX0, min(vpW, x1))
+                let selW = max(3.0, clampedX1 - clampedX0)
+                ctx.addSolidRect(
+                    x: vpX + clampedX0,
+                    y: caretY - 0.5,
+                    w: selW,
+                    h: caretH + 1.0,
+                    radius: 3.5,
+                    fill: selFill,
+                    border: .zero,
+                    borderWidth: 0,
+                    opacity: 1.0,
+                    clipPx: clipPx
+                )
+            }
+
+            // 2. Full text shifted smoothly by `-scrollX` (clipped cleanly to viewport)
+            ctx.drawLine(
+                editor.text,
+                x: vpX - scrollX,
+                y: textY,
+                role: role,
+                sizePt: fontSizePt,
+                color: resolvedTextColor,
+                opacity: textOpacity,
+                clipPx: clipPx
+            )
+
+            // 3. IME marked-text underline
+            if let mr = editor.markedRangeUTF16, mr.lowerBound < mr.upperBound {
+                let underlineCol = mixColor(
+                    SIMD4<Float>(1, 1, 1, 0.58),
+                    SIMD4<Float>(0.08, 0.12, 0.22, 0.54),
+                    pal.light
+                )
+                let mx0 = Float(atlas.xOffset(in: editor.text, atUTF16Index: mr.lowerBound, role: role, sizePt: fontSizePt)) - scrollX
+                let mx1 = Float(atlas.xOffset(in: editor.text, atUTF16Index: mr.upperBound, role: role, sizePt: fontSizePt)) - scrollX
+                let c0 = max(0, min(vpW, mx0))
+                let c1 = max(c0, min(vpW, mx1))
+                if c1 > c0 + 0.5 {
+                    ctx.addSolidRect(
+                        x: vpX + c0,
+                        y: caretY + caretH - 1.0,
+                        w: c1 - c0,
+                        h: 1.2,
+                        radius: 0.6,
+                        fill: underlineCol,
+                        border: .zero,
+                        borderWidth: 0,
+                        opacity: 1.0,
+                        clipPx: clipPx
+                    )
+                }
+            }
+        }
+
+        let rawCaretX = editor.isEmpty
+            ? Float(0)
+            : Float(atlas.xOffset(in: editor.text, atUTF16Index: editor.caretUTF16, role: role, sizePt: fontSizePt)) - scrollX
+        let caretX = vpX + max(0, min(vpW - 1.6, rawCaretX))
+        let caretRectPt = CGRect(x: CGFloat(caretX), y: CGFloat(caretY), width: 1.5, height: CGFloat(caretH))
+
+        if focused && !editor.hasSelection && caretBlinkVisible {
+            ctx.addSolidRect(
+                x: caretX,
+                y: caretY,
+                w: 1.5,
+                h: caretH,
+                radius: 0.75,
+                fill: resolvedTextColor,
+                border: .zero,
+                borderWidth: 0,
+                opacity: min(0.95, textOpacity),
+                clipPx: clipPx
+            )
+        }
+
+        return SingleLineRenderResult(caretRectPt: caretRectPt, clampedScrollX: scrollX)
     }
 }

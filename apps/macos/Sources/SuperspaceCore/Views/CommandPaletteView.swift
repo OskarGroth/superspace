@@ -115,46 +115,57 @@ public enum CommandPaletteView {
             )
         }
 
-        // Clean search bar (zero decorative [⌘K] keycap badge)
+        // Clean search bar (real TextEditorState with cursor movement, selection, horizontal scroll & IME)
         let queryX = palX + 20
-        let queryMaxW = CGFloat(max(80, palW - 40))
-        let caretAlpha: Float = sin(state.elapsedTime * 5.2) > -0.25 ? 0.90 : 0.22
-        let queryY = searchBarTopY + 15
-        if activeQuery.isEmpty {
-            let placeholder: String
-            if isActionPanel {
-                placeholder = "Filter actions…"
-            } else if palette.isFileMode {
-                placeholder = "Open file in workspace…"
-            } else {
-                placeholder = "Search sessions, surfaces, commands…"
-            }
-            ctx.drawLine(
-                placeholder,
-                x: queryX + 2, y: queryY,
-                role: .regular, sizePt: 14.5,
-                color: pal.skyTextMuted, opacity: 0.68,
-                clipPx: palClip
-            )
-            ctx.addSolidRect(
-                x: queryX, y: queryY, w: 1.5, h: 17, radius: 0.75,
-                fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: palClip
-            )
+        let queryW = max(80, palW - 40)
+        let queryBarRect = CGRect(x: CGFloat(palX + 12), y: CGFloat(searchBarTopY + 6), width: CGFloat(palW - 24), height: CGFloat(searchBarH - 12))
+        let queryTextRect = CGRect(x: CGFloat(queryX), y: CGFloat(searchBarTopY + 12), width: CGFloat(queryW), height: CGFloat(searchBarH - 24))
+        let activeEditor = isActionPanel ? palette.subActionQueryEditor : palette.queryEditor
+        let placeholder: String
+        if isActionPanel {
+            placeholder = "Filter actions…"
+        } else if palette.isFileMode {
+            placeholder = "Open file in workspace…"
         } else {
-            let dispQuery = atlas.truncateSingleLine(text: activeQuery, role: .regular, sizePt: 14.5, maxWidthPt: queryMaxW)
-            ctx.drawLine(
-                dispQuery,
-                x: queryX, y: queryY,
-                role: .regular, sizePt: 14.5,
-                color: pal.skyTextPrimary, opacity: 1.0,
-                clipPx: palClip
-            )
-            let qW = Float(atlas.measureWidth(text: dispQuery, role: .regular, sizePt: 14.5))
-            ctx.addSolidRect(
-                x: queryX + qW + 1.5, y: queryY, w: 1.5, h: 17, radius: 0.75,
-                fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: palClip
-            )
+            placeholder = "Search sessions, surfaces, commands…"
         }
+        let fieldId: SecondaryTextFieldID = isActionPanel ? .commandPaletteSubAction : .commandPaletteQuery
+        let isQueryFocused: Bool = {
+            if let kb = state.keyboardFocusTarget {
+                return kb == .secondaryTextField(fieldId)
+            }
+            return true
+        }()
+        let queryRender = TextEditorRenderer.renderSingleLine(
+            ctx: ctx,
+            editor: activeEditor,
+            textRectPt: queryTextRect,
+            placeholder: placeholder,
+            placeholderColor: pal.skyTextMuted,
+            placeholderOpacity: 0.68,
+            textColor: pal.skyTextPrimary,
+            textOpacity: 1.0,
+            focused: isQueryFocused,
+            caretBlinkVisible: state.caretBlinkVisible,
+            role: .regular,
+            fontSizePt: 14.5,
+            outerClipPx: palClip
+        )
+        ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+            id: fieldId,
+            kind: .search,
+            title: isActionPanel ? "Filter Actions" : (palette.isFileMode ? "Open File" : "Command Palette Search"),
+            placeholder: placeholder,
+            frameRectPt: queryBarRect,
+            textRectPt: queryTextRect,
+            caretRectPt: queryRender.caretRectPt,
+            role: .regular,
+            fontSizePt: 14.5,
+            lineHeightPt: 19.0,
+            isMultiline: false,
+            scrollX: queryRender.clampedScrollX,
+            scrollY: 0
+        ))
 
         ctx.addSolidRect(
             x: palX + 16, y: searchBarTopY + searchBarH, w: palW - 32, h: 0.75,
@@ -191,8 +202,18 @@ public enum CommandPaletteView {
                 clipPx: palClip
             )
         } else {
-            for (idx, item) in items.enumerated() {
-                let ry = listTop + Float(idx) * rowH
+            let maxVisibleRows = max(1, Int(floor((listBottom - listTop + 2) / rowH)))
+            let scrollStart: Int = {
+                if items.count <= maxVisibleRows { return 0 }
+                let clampedSel = max(0, min(items.count - 1, activeSelectedIndex))
+                let half = maxVisibleRows / 2
+                let candidate = clampedSel - half
+                return max(0, min(items.count - maxVisibleRows, candidate))
+            }()
+            let scrollEnd = min(items.count, scrollStart + maxVisibleRows)
+            for idx in scrollStart..<scrollEnd {
+                let item = items[idx]
+                let ry = listTop + Float(idx - scrollStart) * rowH
                 if ry + rowH > listBottom + 2 { break }
 
                 let isSelected = (idx == activeSelectedIndex)

@@ -217,7 +217,16 @@ public final class NativeTextSelectionController {
     public private(set) var selectionLayoutEpoch: UInt64 = 0
 
     public var searchOpen: Bool = false
-    public var searchQuery: String = ""
+    public var searchEditor = TextEditorState()
+    public var searchQuery: String {
+        get { searchEditor.text }
+        set {
+            let clean = TextEditorState.sanitizeSingleLine(newValue)
+            if clean != searchEditor.text {
+                searchEditor.setText(clean, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
     public var searchMatches: [SearchMatch] = []
     public var activeSearchMatchIndex: Int = 0
     public var documentSearchMatches: [DocumentSearchMatch] = []

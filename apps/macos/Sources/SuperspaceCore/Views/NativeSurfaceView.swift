@@ -326,50 +326,88 @@ public enum NativeSurfaceView {
 
         // 3. Inline borderless feedback note editor when `Request changes` is toggled open
         if isFeedbackOpen {
-            let isFocused = (state.focusTarget == .documentReviewNote)
+            let isFocused = (state.focusTarget == .documentReviewNote && state.keyboardFocusTarget == nil)
+                || state.keyboardFocusTarget == .secondaryTextField(.documentReviewNote)
             let noteText = state.documentReviewNoteEditor.text
             let trimmedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let wellLines = noteText.isEmpty
-                ? []
-                : atlas.wrapLines(text: noteText, role: .regular, sizePt: 12.2, maxWidthPt: CGFloat(max(60, width - 24)), maxLines: 4)
-            let wellH: Float = max(48, Float(max(1, wellLines.count)) * 17.5 + 20)
-            let wellRect = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(width), height: CGFloat(wellH))
-            UIPrimitives.drawTextWell(
-                ctx: ctx,
-                x: x, y: cy, w: width, h: wellH,
-                focused: isFocused,
-                radius: 10,
-                clipPx: clipPx
+            let innerW = max(60, width - 24)
+            let noteLayout = TextEditorLayout.compute(
+                text: noteText,
+                atlas: atlas,
+                role: .regular,
+                fontSizePt: 12.2,
+                lineHeightPt: 17.5,
+                maxWidthPt: innerW
             )
-            appendClippedHit(wellRect, action: .focusDocumentReviewNote, label: "Feedback note input")
-
-            let caretAlpha: Float = (isFocused && sin(state.elapsedTime * 5.2) > -0.25) ? 0.90 : 0.0
-            if wellLines.isEmpty {
-                ctx.drawLine(
-                    "Describe the changes you want…",
-                    x: x + 12, y: cy + 12,
-                    role: .regular, sizePt: 12.2,
-                    color: pal.textMuted, opacity: alpha * 0.72, clipPx: clipPx
-                )
-                if caretAlpha > 0.01 {
-                    ctx.addSolidRect(
-                        x: x + 11, y: cy + 12, w: 1.5, h: 15, radius: 0.75,
-                        fill: pal.textPrimary, opacity: caretAlpha * alpha, clipPx: clipPx
+            let visibleLineCount = max(1, min(4, noteLayout.lines.count))
+            let wellH: Float = max(48, Float(visibleLineCount) * 17.5 + 20)
+            let wellRect = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(width), height: CGFloat(wellH))
+            let visibleWellRect: CGRect = {
+                if clipPx.z > 0 && clipPx.w > 0 {
+                    let clipPt = CGRect(
+                        x: CGFloat(clipPx.x / ctx.scale),
+                        y: CGFloat(clipPx.y / ctx.scale),
+                        width: CGFloat(clipPx.z / ctx.scale),
+                        height: CGFloat(clipPx.w / ctx.scale)
                     )
+                    return wellRect.intersection(clipPt)
                 }
-            } else {
-                var ty = cy + 10
-                for (lIdx, ln) in wellLines.enumerated() {
-                    ctx.drawLine(ln, x: x + 12, y: ty, role: .regular, sizePt: 12.2, color: pal.textPrimary, opacity: alpha * 0.95, clipPx: clipPx)
-                    if lIdx == wellLines.count - 1 && caretAlpha > 0.01 {
-                        let lw = Float(atlas.measureWidth(text: ln, role: .regular, sizePt: 12.2))
-                        ctx.addSolidRect(
-                            x: min(x + width - 12, x + 12 + lw + 1.5), y: ty, w: 1.5, h: 15, radius: 0.75,
-                            fill: pal.textPrimary, opacity: caretAlpha * alpha, clipPx: clipPx
-                        )
-                    }
-                    ty += 17.5
-                }
+                return wellRect
+            }()
+            let isWellVisible = !visibleWellRect.isNull && visibleWellRect.width >= 4 && visibleWellRect.height >= 4
+
+            if isWellVisible {
+                UIPrimitives.drawTextWell(
+                    ctx: ctx,
+                    x: x, y: cy, w: width, h: wellH,
+                    focused: isFocused,
+                    radius: 10,
+                    clipPx: clipPx
+                )
+                appendClippedHit(wellRect, action: .focusDocumentReviewNote, label: "Feedback note input")
+
+                let innerRect = CGRect(
+                    x: CGFloat(x + 12),
+                    y: CGFloat(cy + 10),
+                    width: CGFloat(innerW),
+                    height: CGFloat(max(18, wellH - 20))
+                )
+                let noteRender = TextEditorRenderer.render(
+                    ctx: ctx,
+                    editor: state.documentReviewNoteEditor,
+                    viewportRectPt: innerRect,
+                    placeholder: "Describe the changes you want…",
+                    placeholderColor: pal.textMuted,
+                    placeholderOpacity: alpha * 0.72,
+                    textColor: pal.textPrimary,
+                    textOpacity: alpha * 0.95,
+                    focused: isFocused,
+                    caretBlinkVisible: state.caretBlinkVisible,
+                    role: .regular,
+                    fontSizePt: 12.2,
+                    lineHeightPt: 17.5,
+                    outerClipPx: clipPx,
+                    precomputedLayout: noteLayout
+                )
+                let visibleCaretRect: CGRect = {
+                    let clipped = noteRender.caretRectPt.intersection(visibleWellRect)
+                    return (!clipped.isNull && clipped.height >= 2) ? clipped : .zero
+                }()
+                ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+                    id: .documentReviewNote,
+                    kind: .standard,
+                    title: "Feedback Note",
+                    placeholder: "Describe the changes you want…",
+                    frameRectPt: visibleWellRect,
+                    textRectPt: innerRect,
+                    caretRectPt: visibleCaretRect,
+                    role: .regular,
+                    fontSizePt: 12.2,
+                    lineHeightPt: 17.5,
+                    isMultiline: true,
+                    scrollX: 0,
+                    scrollY: noteRender.clampedScrollY
+                ))
             }
             cy += wellH + 8
 

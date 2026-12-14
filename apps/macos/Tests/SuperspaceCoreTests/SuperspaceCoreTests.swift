@@ -12274,4 +12274,719 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.composerHeightPt, sceneTall.composerDesiredHeightPt)
         XCTAssertGreaterThan(displayRequests, 0)
     }
+
+    func testSecondaryTextFieldsFullCursorSelectionEditingHorizontalScrollAndSecurePairCode() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let atlas = renderer.atlas
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        let client = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:4317")!, stateDir: nil, state: state)
+        let controller = WorkspaceController(
+            state: state,
+            client: client,
+            selection: renderer.selection,
+            commandPalette: renderer.commandPalette,
+            chatVirtualizer: renderer.chatVirtualizer,
+            terminalProvider: StubTerminalProvider()
+        )
+        state.presentationMode = .window
+        state.spaceSummonSpring.snap(to: 1.0)
+
+        // Helper verifying grapheme-safe cursor movement, word/line jumps, selection, mid-string edit,
+        // backspace, forward delete, word/line delete, undo/redo, and click-to-caret on any single-line TextEditorState.
+        func assertFullSingleLineEditing(_ editor: inout TextEditorState, label: String, maxLen: Int? = nil) {
+            editor.reset(text: "")
+            editor.insertSingleLineText("hello 🚀 årld", maxLength: maxLen)
+            XCTAssertEqual(editor.text, "hello 🚀 årld", label)
+            let fullLen = editor.utf16Length
+            XCTAssertEqual(editor.caretUTF16, fullLen, label)
+
+            // Line start / end & grapheme left / right
+            editor.applySingleLine(.moveToBeginningOfLine)
+            XCTAssertEqual(editor.caretUTF16, 0, label)
+            editor.applySingleLine(.moveWordRight)
+            XCTAssertEqual(editor.caretUTF16, 5, label) // after "hello"
+            editor.applySingleLine(.moveRight) // past space
+            let beforeEmoji = editor.caretUTF16
+            editor.applySingleLine(.moveRight) // over surrogate pair 🚀 (2 UTF-16 units)
+            XCTAssertEqual(editor.caretUTF16, beforeEmoji + 2, "\(label) grapheme-safe emoji step")
+            editor.applySingleLine(.moveLeft)
+            XCTAssertEqual(editor.caretUTF16, beforeEmoji, label)
+
+            // Mid-string insertion + undo/redo
+            editor.insertSingleLineText("super ", maxLength: maxLen)
+            XCTAssertEqual(editor.text, "hello super 🚀 årld", label)
+            editor.applySingleLine(.undo)
+            XCTAssertEqual(editor.text, "hello 🚀 årld", label)
+            editor.applySingleLine(.redo)
+            XCTAssertEqual(editor.text, "hello super 🚀 årld", label)
+
+            // Shift+word selection + replace + forward delete + word/line delete
+            editor.applySingleLine(.moveToEndOfLine)
+            editor.applySingleLine(.moveWordLeftAndModifySelection)
+            XCTAssertEqual(editor.selectedText, "årld", label)
+            editor.insertSingleLineText("world", maxLength: maxLen)
+            XCTAssertEqual(editor.text, "hello super 🚀 world", label)
+
+            editor.applySingleLine(.moveToBeginningOfLine)
+            editor.applySingleLine(.deleteForward)
+            XCTAssertEqual(editor.text, "ello super 🚀 world", label)
+            editor.applySingleLine(.moveToEndOfLine)
+            editor.applySingleLine(.deleteWordBackward)
+            XCTAssertEqual(editor.text, "ello super 🚀 ", label)
+            editor.applySingleLine(.deleteToBeginningOfLine)
+            XCTAssertEqual(editor.text, "", label)
+
+            // Select All + pointer click-to-caret, double-click word select & drag select
+            editor.insertSingleLineText("alpha beta gamma", maxLength: maxLen)
+            editor.applySingleLine(.selectAll)
+            XCTAssertEqual(editor.selectedText, "alpha beta gamma", label)
+            let fieldRect = CGRect(x: 20, y: 10, width: 240, height: 20)
+            let betaMidX = fieldRect.minX + atlas.xOffset(in: editor.text, atUTF16Index: 8, role: .regular, sizePt: 12.2)
+            editor.handleSingleLinePointerDown(
+                at: CGPoint(x: betaMidX, y: 18),
+                in: fieldRect,
+                scrollX: 0,
+                role: .regular,
+                fontSizePt: 12.2,
+                clickCount: 1,
+                shiftHeld: false,
+                atlas: atlas
+            )
+            XCTAssertGreaterThanOrEqual(editor.caretUTF16, 6, label)
+            XCTAssertLessThanOrEqual(editor.caretUTF16, 10, label)
+
+            editor.handleSingleLinePointerDown(
+                at: CGPoint(x: betaMidX, y: 18),
+                in: fieldRect,
+                scrollX: 0,
+                role: .regular,
+                fontSizePt: 12.2,
+                clickCount: 2,
+                shiftHeld: false,
+                atlas: atlas
+            )
+            XCTAssertEqual(editor.selectedText, "beta", "\(label) double-click word select")
+
+            let startX = fieldRect.minX + atlas.xOffset(in: editor.text, atUTF16Index: 0, role: .regular, sizePt: 12.2)
+            editor.handleSingleLinePointerDown(
+                at: CGPoint(x: startX, y: 18),
+                in: fieldRect,
+                scrollX: 0,
+                role: .regular,
+                fontSizePt: 12.2,
+                clickCount: 1,
+                shiftHeld: false,
+                atlas: atlas
+            )
+            let endX = fieldRect.minX + atlas.xOffset(in: editor.text, atUTF16Index: 5, role: .regular, sizePt: 12.2)
+            editor.handleSingleLinePointerDrag(
+                to: CGPoint(x: endX, y: 18),
+                in: fieldRect,
+                scrollX: 0,
+                role: .regular,
+                fontSizePt: 12.2,
+                atlas: atlas
+            )
+            XCTAssertEqual(editor.selectedText, "alpha", "\(label) drag select")
+
+            // Horizontal scroll keeps caret visible on long overflowing input
+            editor.reset(text: "")
+            let longStr = String(repeating: "segment ", count: 10)
+            editor.insertSingleLineText(longStr, maxLength: maxLen)
+            let scrollEnd = editor.singleLineClampedScrollX(viewportWidthPt: 90, role: .regular, fontSizePt: 12.2, atlas: atlas)
+            XCTAssertGreaterThan(scrollEnd, 0, "\(label) horizontal scroll must advance on overflow")
+            editor.scrollX = scrollEnd
+            editor.applySingleLine(.moveToBeginningOfLine)
+            let scrollStart = editor.singleLineClampedScrollX(viewportWidthPt: 90, role: .regular, fontSizePt: 12.2, atlas: atlas)
+            XCTAssertEqual(scrollStart, 0, accuracy: 0.5, "\(label) horizontal scroll must return to 0 at start")
+        }
+
+        // 1. Command Palette Query & Sub-Action Query
+        assertFullSingleLineEditing(&renderer.commandPalette.queryEditor, label: "commandPaletteQuery")
+        XCTAssertEqual(renderer.commandPalette.query, renderer.commandPalette.queryEditor.text)
+        assertFullSingleLineEditing(&renderer.commandPalette.subActionQueryEditor, label: "commandPaletteSubAction")
+        XCTAssertEqual(renderer.commandPalette.subActionQuery, renderer.commandPalette.subActionQueryEditor.text)
+
+        // 2. Settings Search (80 char max)
+        assertFullSingleLineEditing(&state.settingsSearchEditor, label: "settingsSearch", maxLen: 80)
+        XCTAssertEqual(state.settingsSearchQuery, state.settingsSearchEditor.text)
+        XCTAssertLessThanOrEqual(state.settingsSearchQuery.count, 80)
+
+        // 3. Find in Thread
+        assertFullSingleLineEditing(&renderer.selection.searchEditor, label: "findInThread")
+        XCTAssertEqual(renderer.selection.searchQuery, renderer.selection.searchEditor.text)
+
+        // 4. App Window Filter (80 char max)
+        assertFullSingleLineEditing(&state.appWindowFilterEditor, label: "appWindowFilter", maxLen: 80)
+        XCTAssertEqual(state.appWindowFilterQuery, state.appWindowFilterEditor.text)
+
+        // 5. New Session Folder Search & Prompt
+        assertFullSingleLineEditing(&state.newSessionSheet.folderSearchEditor, label: "newSessionFolderSearch")
+        XCTAssertEqual(state.newSessionSheet.folderSearchQuery, state.newSessionSheet.folderSearchEditor.text)
+        state.newSessionSheet.promptEditor.reset(text: "Build auth")
+        state.newSessionSheet.promptEditor.apply(.moveWordLeft)
+        state.newSessionSheet.promptEditor.insertText("OAuth ")
+        XCTAssertEqual(state.newSessionSheet.promptText, "Build OAuth auth")
+        state.newSessionSheet.promptEditor.apply(.undo)
+        XCTAssertEqual(state.newSessionSheet.promptText, "Build auth")
+
+        // 6. Document Review Note
+        state.documentReviewNoteEditor.reset(text: "Fix typo")
+        state.documentReviewNoteEditor.apply(.moveWordLeft)
+        state.documentReviewNoteEditor.insertText("header ")
+        XCTAssertEqual(state.documentReviewNoteEditor.text, "Fix header typo")
+
+        // 7. Pair Host URL + Secure Pair Code (cursor movement, mid-string edit, bullet masking, secret wipe on close)
+        assertFullSingleLineEditing(&state.pairHostSheet.hostURLEditor, label: "pairHostURL")
+        XCTAssertEqual(state.pairHostSheet.hostURLText, state.pairHostSheet.hostURLEditor.text)
+
+        state.pairHostSheet.reset(hostURL: "https://mac.tailnet.ts.net")
+        state.pairHostSheet.isOpen = true
+        state.pairHostSheet.focusedField = .code
+        state.pairHostSheet.handleInput("12345")
+        XCTAssertEqual(state.pairHostSheet.codeDigits, "12345")
+        state.pairHostSheet.applyCommand(.moveLeft)
+        state.pairHostSheet.applyCommand(.moveLeft)
+        XCTAssertEqual(state.pairHostSheet.codeEditor.caretUTF16, 3)
+        state.pairHostSheet.handleInput("9")
+        XCTAssertEqual(state.pairHostSheet.codeDigits, "123945")
+        // Shift+Left selection + replace mid-code
+        state.pairHostSheet.applyCommand(.moveLeftAndModifySelection)
+        XCTAssertEqual(state.pairHostSheet.codeEditor.selectedText, "9")
+        state.pairHostSheet.handleInput("7")
+        XCTAssertEqual(state.pairHostSheet.codeDigits, "123745")
+        // Click-to-caret in 6-cell strip
+        let pairScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let codeField = try XCTUnwrap(pairScene.secondaryTextField(.pairHostCode))
+        XCTAssertEqual(codeField.kind, .secure)
+        XCTAssertGreaterThan(codeField.frameRectPt.width, 100)
+        let urlField = try XCTUnwrap(pairScene.secondaryTextField(.pairHostURL))
+        XCTAssertEqual(urlField.kind, .standard)
+        XCTAssertGreaterThan(urlField.frameRectPt.width, 100)
+        state.pairHostSheet.handleCodePointerDown(
+            at: CGPoint(x: codeField.textRectPt.minX + 4, y: codeField.textRectPt.midY),
+            in: codeField.textRectPt,
+            clickCount: 1,
+            shiftHeld: false
+        )
+        XCTAssertEqual(state.pairHostSheet.codeEditor.caretUTF16, 0)
+        // Closing Pair Host sheet via setFocus(.none) wipes secret from memory
+        controller.setFocus(.none)
+        XCTAssertFalse(state.pairHostSheet.isOpen)
+        XCTAssertEqual(state.pairHostSheet.codeDigits, "")
+        XCTAssertFalse(state.pairHostSheet.codeEditor.canUndo)
+
+        // 8. Verify ALL rendered secondary text fields register in RenderScene.secondaryTextFields with valid geometry
+        // Command Palette query & sub-action
+        controller.toggleCommandPalette()
+        let palScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let palField = try XCTUnwrap(palScene.secondaryTextField(.commandPaletteQuery))
+        XCTAssertEqual(palField.kind, .search)
+        XCTAssertFalse(palField.frameRectPt.isEmpty)
+        controller.setFocus(.none)
+
+        // Settings search
+        controller.toggleSettingsSheet()
+        state.snapSpaceSlotTransitions()
+        let settingsScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let settingsField = try XCTUnwrap(settingsScene.secondaryTextField(.settingsSearch))
+        XCTAssertEqual(settingsField.kind, .search)
+        XCTAssertFalse(settingsField.frameRectPt.isEmpty)
+        controller.handle(action: .closeSettings)
+        state.snapSpaceSlotTransitions()
+
+        // Find in Thread
+        controller.toggleFindBar()
+        let findScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let findField = try XCTUnwrap(findScene.secondaryTextField(.findInThread))
+        XCTAssertEqual(findField.kind, .search)
+        XCTAssertFalse(findField.frameRectPt.isEmpty)
+        controller.setFocus(.none)
+
+        // App Window Filter
+        state.companionSlots = [.appWindow]
+        state.selectedAppWindowID = nil
+        state.snapSpaceSlotTransitions()
+        let appWinScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let appWinField = try XCTUnwrap(appWinScene.secondaryTextField(.appWindowFilter))
+        XCTAssertEqual(appWinField.kind, .search)
+        XCTAssertFalse(appWinField.frameRectPt.isEmpty)
+
+        // New Session prompt + folder search
+        controller.openNewSessionSheet()
+        let nsPromptScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        XCTAssertNotNil(nsPromptScene.secondaryTextField(.newSessionPrompt))
+        state.newSessionSheet.toggleFolderBrowser()
+        let nsSearchScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let nsSearchField = try XCTUnwrap(nsSearchScene.secondaryTextField(.newSessionFolderSearch))
+        XCTAssertEqual(nsSearchField.kind, .search)
+        controller.setFocus(.none)
+    }
+
+    func testKeyboardNavigationScopeTraversalActivationDirectionalNavAndZeroHzIdle() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        let client = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:4317")!, stateDir: nil, state: state)
+        let controller = WorkspaceController(
+            state: state,
+            client: client,
+            selection: renderer.selection,
+            commandPalette: renderer.commandPalette,
+            chatVirtualizer: renderer.chatVirtualizer,
+            terminalProvider: StubTerminalProvider()
+        )
+        state.presentationMode = .window
+        state.spaceSummonSpring.snap(to: 1.0)
+        state.backdropConfig = BackdropConfig(style: .void, environment: .obsidian, speed: 0)
+        state.sessions = [
+            SessionItem(id: "sess-1", title: "Alpha Thread", projectName: "alpha", cwd: "/tmp/alpha", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 1000, pendingCount: 0),
+            SessionItem(id: "sess-2", title: "Beta Thread", projectName: "beta", cwd: "/tmp/beta", backend: "codex", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 900, pendingCount: 0)
+        ]
+        state.activeSessionId = "sess-1"
+        state.companionSlots = []
+        state.snapSpaceSlotTransitions()
+
+        // 1. Pair Host modal: disabled submit button (partial 3-digit code) is excluded from Tab order; valid 6-digit code enables it!
+        state.pairHostSheet.reset(hostURL: "http://localhost:4317")
+        state.pairHostSheet.isOpen = true
+        state.pairHostSheet.focusedField = .code
+        state.pairHostSheet.handleInput("123")
+        state.pairHostSheet.focusedField = .hostURL
+        state.focusTarget = .pairHostSheet
+        let pairScenePartial = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let pairItemsPartial = KeyboardFocusNavigator.focusableItems(in: pairScenePartial, state: state, commandPalette: renderer.commandPalette)
+        XCTAssertEqual(pairItemsPartial.first?.target, .secondaryTextField(.pairHostURL))
+        XCTAssertTrue(pairItemsPartial.contains(where: { $0.target == .secondaryTextField(.pairHostCode) }))
+        XCTAssertFalse(pairItemsPartial.contains(where: { $0.target == .control("modal:pair-submit") }), "Disabled Pair & Connect button must be excluded from Tab focus traversal when code is incomplete")
+        // Completing the 6-digit code enables Pair & Connect and adds it to Tab order
+        state.pairHostSheet.focusedField = .code
+        state.pairHostSheet.handleInput("456")
+        state.pairHostSheet.focusedField = .hostURL
+        let pairScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let pairItems = KeyboardFocusNavigator.focusableItems(in: pairScene, state: state, commandPalette: renderer.commandPalette)
+        XCTAssertTrue(pairItems.contains(where: { $0.target == .control("modal:pair-submit") }))
+        // Starting from hostURL, Tab moves to pairHostCode
+        let steppedToCode = controller.stepKeyboardFocus(direction: 1, in: pairScene)
+        XCTAssertEqual(steppedToCode?.target, KeyboardFocusTarget.secondaryTextField(.pairHostCode))
+        XCTAssertEqual(state.pairHostSheet.focusedField, .code)
+        // Shift+Tab returns to pairHostURL
+        let steppedBackURL = controller.stepKeyboardFocus(direction: -1, in: pairScene)
+        XCTAssertEqual(steppedBackURL?.target, KeyboardFocusTarget.secondaryTextField(.pairHostURL))
+        XCTAssertEqual(state.pairHostSheet.focusedField, .hostURL)
+        // 0Hz idle suspension is preserved even with modal open and focus ring active!
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+        state.composerStatusNote = nil
+        for _ in 0..<300 { state.stepSprings(dt: 1.0 / 60.0) }
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+        XCTAssertTrue(
+            state.canSuspendTo0Hz,
+            "Static Pair Host modal with keyboard focus ring must suspend to 0Hz (allSpringsSettled=\(state.allSpringsSettled) orbSettled=\(state.skyOrbAnimator.isSettled) livePhase=\(state.livePhase) projB=\(state.skyOrbAnimator.projB) desiredProj=\(state.desiredSkyOrbProjection))"
+        )
+        controller.setFocus(.none)
+
+        // 2. New Session modal: disabled submit excluded while prompt empty, enabled once prompt entered; Space/Return activates Backend segment!
+        state.activeSessionCwd = "/tmp/alpha"
+        controller.openNewSessionSheet()
+        let nsSceneEmpty = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let nsItemsEmpty = KeyboardFocusNavigator.focusableItems(in: nsSceneEmpty, state: state, commandPalette: renderer.commandPalette)
+        XCTAssertTrue(nsItemsEmpty.contains(where: { $0.target == .secondaryTextField(.newSessionPrompt) }))
+        XCTAssertTrue(nsItemsEmpty.contains(where: { $0.target == .control("modal:ns-backend-1") }))
+        XCTAssertFalse(nsItemsEmpty.contains(where: { $0.target == .control("modal:ns-submit") }), "Disabled Start New Session button must be excluded when prompt is empty")
+        state.newSessionSheet.promptText = "Audit keyboard navigation"
+        let nsScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let nsItems = KeyboardFocusNavigator.focusableItems(in: nsScene, state: state, commandPalette: renderer.commandPalette)
+        XCTAssertTrue(nsItems.contains(where: { $0.target == .control("modal:ns-submit") }))
+        state.keyboardFocusTarget = .control("modal:ns-backend-1")
+        XCTAssertTrue(controller.activateKeyboardFocus(in: nsScene))
+        XCTAssertEqual(state.newSessionSheet.selectedBackendIndex, 1)
+        controller.setFocus(.none)
+
+        // 3. Settings surface: Tab covers Search -> Category Rail -> Visible Controls -> Done; ↑/↓ switches category!
+        controller.toggleSettingsSheet()
+        state.snapSpaceSlotTransitions()
+        let setScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let setItems = KeyboardFocusNavigator.focusableItems(in: setScene, state: state, commandPalette: renderer.commandPalette)
+        XCTAssertEqual(setItems.first?.target, .secondaryTextField(.settingsSearch))
+        XCTAssertTrue(setItems.contains(where: { $0.target == .control("settings:cat:appearance") }))
+        XCTAssertTrue(setItems.contains(where: { $0.target == .control("settings:close") }))
+        // Focus first item (Search) -> sets settingsSearchFocused = true
+        state.settingsSearchFocused = false
+        state.keyboardFocusTarget = nil
+        let firstSet = controller.stepKeyboardFocus(direction: 1, in: setScene)
+        XCTAssertEqual(firstSet?.target, KeyboardFocusTarget.secondaryTextField(.settingsSearch))
+        XCTAssertTrue(state.settingsSearchFocused)
+        // Next Tab leaves Search -> clears settingsSearchFocused and lands on first category rail item
+        let secondSet = controller.stepKeyboardFocus(direction: 1, in: setScene)
+        XCTAssertFalse(state.settingsSearchFocused)
+        XCTAssertEqual(secondSet?.target, KeyboardFocusTarget.control("settings:cat:general"))
+        // Down arrow on category rail switches to next category (`.appearance`)!
+        XCTAssertTrue(controller.stepDirectionalKeyboardFocus(delta: 1, in: setScene))
+        XCTAssertEqual(state.selectedSettingsCategory, .appearance)
+        controller.handle(action: .closeSettings)
+        state.snapSpaceSlotTransitions()
+
+        // 4. Orb Quick Menu: Tab & ↑/↓ navigate rows, Space/Return activates!
+        state.showOrbQuickMenu = true
+        let orbScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let orbItems = KeyboardFocusNavigator.focusableItems(in: orbScene, state: state, commandPalette: renderer.commandPalette)
+        XCTAssertGreaterThanOrEqual(orbItems.count, 3)
+        XCTAssertTrue(controller.stepDirectionalKeyboardFocus(delta: 1, in: orbScene))
+        XCTAssertEqual(state.keyboardFocusTarget, orbItems.first?.target)
+        let prevFollow = state.followProofEnabled
+        if let followIdx = orbItems.firstIndex(where: { $0.target == .control("follow-proof-toggle") }) {
+            state.keyboardFocusTarget = orbItems[followIdx].target
+            XCTAssertTrue(controller.activateKeyboardFocus(in: orbScene))
+            XCTAssertNotEqual(state.followProofEnabled, prevFollow)
+        }
+        state.showOrbQuickMenu = false
+
+        // 5. Main workspace: Find bar + Sidebar sessions + Composer + Top bar; pointer click clears focus ring; 0Hz idle preserved
+        controller.toggleFindBar()
+        let mainScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let mainItems = KeyboardFocusNavigator.focusableItems(in: mainScene, state: state, commandPalette: renderer.commandPalette)
+        XCTAssertEqual(mainItems.first?.target, .secondaryTextField(.findInThread))
+        XCTAssertTrue(mainItems.contains(where: { $0.target == .composer }))
+        XCTAssertTrue(mainItems.contains(where: {
+            if case .control(let k) = $0.target { return k.hasPrefix("session:") }
+            return false
+        }))
+        // Tab from Find bar advances to first Sidebar item while keeping Find bar open
+        let afterFind = controller.stepKeyboardFocus(direction: 1, in: mainScene)
+        XCTAssertNotNil(afterFind)
+        XCTAssertTrue(renderer.selection.searchOpen)
+        XCTAssertNotNil(state.keyboardFocusKey)
+
+        // Focus a session row and step ↑/↓ across Sidebar sessions
+        if let firstSess = mainItems.first(where: {
+            if case .control(let k) = $0.target { return k.hasPrefix("session:") }
+            return false
+        }) {
+            state.keyboardFocusTarget = firstSess.target
+            if state.sessions.count > 1 {
+                XCTAssertTrue(controller.stepDirectionalKeyboardFocus(delta: 1, in: mainScene))
+                XCTAssertNotEqual(state.keyboardFocusTarget, firstSess.target)
+            }
+        }
+
+        // Static focus ring renders cleanly and preserves 0Hz idle suspension
+        let ringScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        XCTAssertFalse(ringScene.hitRegions.isEmpty)
+        for _ in 0..<240 { state.stepSprings(dt: 1.0 / 60.0) }
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
+        state.composerStatusNote = nil
+        XCTAssertTrue(state.canSuspendTo0Hz, "Static keyboard focus ring must NOT prevent 0Hz idle suspension")
+
+        // Pointer clear removes keyboard focus cleanly
+        state.clearKeyboardFocus()
+        XCTAssertNil(state.keyboardFocusTarget)
+        XCTAssertNil(state.keyboardFocusKey)
+    }
+
+    func testAstraAuditSecurityAndCorrectnessRegressions() throws {
+        // 1. P1-8: Dead-key combining accent IME cancel must restore base text (e.g. "a" + U+0301 -> cancel -> "a")
+        var imeEd = TextEditorState(text: "a")
+        imeEd.setSelection(utf16Range: 1..<1, anchor: 1)
+        imeEd.setMarkedText("\u{0301}", selectedRangeUTF16: NSRange(location: 1, length: 0), replacementRangeUTF16: nil)
+        XCTAssertTrue(imeEd.hasMarkedText)
+        imeEd.setMarkedText("", selectedRangeUTF16: NSRange(location: 0, length: 0), replacementRangeUTF16: nil)
+        XCTAssertFalse(imeEd.hasMarkedText)
+        XCTAssertEqual(imeEd.text, "a", "Cancelling a combining accent must preserve the committed base character")
+
+        // 2. P1-9: Overflow-safe replacementRangeUTF16 (Int.max length must never trap)
+        var safeEd = TextEditorState(text: "hello")
+        safeEd.insertText("!", replacementRangeUTF16: NSRange(location: 1, length: Int.max))
+        XCTAssertEqual(safeEd.text, "h!")
+
+        // 3. P2-1: Soft-wrapped non-final line uses half-open [utf16Start, utf16End) so boundary offset lands on line 1
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let renderer = try MetalRenderer(device: device, webProvider: StubWebProvider(), terminalProvider: StubTerminalProvider())
+        let wrapText = String(repeating: "word ", count: 20)
+        let layout = TextEditorLayout.compute(
+            text: wrapText,
+            atlas: renderer.atlas,
+            role: .regular,
+            fontSizePt: 13.0,
+            lineHeightPt: 18.0,
+            maxWidthPt: 120.0
+        )
+        XCTAssertGreaterThanOrEqual(layout.lines.count, 2)
+        let boundaryOff = layout.lines[1].utf16Start
+        XCTAssertEqual(layout.lines[0].utf16End, boundaryOff, "Soft-wrapped lines should share exact boundary offset")
+        XCTAssertEqual(layout.lineIndexContaining(utf16Offset: boundaryOff), 1, "Boundary offset must map to line 1 (matching AX line index)")
+        XCTAssertEqual(layout.accessibilityLineIndex(forUTF16: boundaryOff, totalUTF16Length: wrapText.utf16.count), 1)
+
+        // 4. P1-1 & P1-2: PairHostSheetState disables undo on codeEditor, wipes secrets, and extracts credentials from URL edits
+        var pair = PairHostSheetState()
+        pair.reset(hostURL: "https://mac.tailnet.ts.net")
+        pair.isOpen = true
+        pair.focusedField = .code
+        pair.handleInput("741852")
+        XCTAssertEqual(pair.codeDigits, "741852")
+        pair.applyCommand(.deleteBackward)
+        XCTAssertEqual(pair.codeDigits, "74185")
+        pair.applyCommand(.undo)
+        XCTAssertEqual(pair.codeDigits, "74185", "SECURITY (P1-1): Undo must be disabled on secure pairHostCode")
+        pair.clearSecretImmediately()
+        XCTAssertTrue(pair.codeDigits.isEmpty)
+        XCTAssertNil(pair.parsedDirectKey)
+        XCTAssertNil(pair.parsedPairToken)
+
+        let token32 = String(repeating: "cd", count: 16)
+        pair.applyHostURLValue("https://studio.tailnet.ts.net#pair-code=\(token32)")
+        XCTAssertEqual(pair.hostURLText, "https://studio.tailnet.ts.net", "SECURITY (P1-2): applyHostURLValue must extract #pair-code=<32hex>")
+        XCTAssertEqual(pair.parsedPairToken, token32)
+        pair.clearSecretImmediately()
+
+        let token64 = String(repeating: "ab", count: 32)
+        pair.insertHostURLText("https://studio.tailnet.ts.net#pair=\(token64)", replacementRangeUTF16: NSRange(location: 0, length: pair.hostURLEditor.utf16Length))
+        XCTAssertEqual(pair.hostURLText, "https://studio.tailnet.ts.net", "SECURITY (P1-2): insertHostURLText must extract #pair= token")
+        XCTAssertEqual(pair.parsedDirectKey, token64)
+        pair.clearSecretImmediately()
+
+        // 5. P2-7: Exact 6-cell pointer click geometry (click past midpoint of cell 0 at x=27pt lands at offset 1)
+        pair.focusedField = .code
+        pair.handleInput("123456")
+        let stripRect = CGRect(x: 0, y: 0, width: 346, height: 54) // 6*50 + 4*8 + 14 = 346
+        let cellRects = PairHostSheetState.digitCellRects(in: stripRect)
+        XCTAssertEqual(cellRects.count, 6)
+        XCTAssertEqual(cellRects[0].width, 50, accuracy: 0.01)
+        XCTAssertEqual(cellRects[3].minX - cellRects[2].maxX, 14, accuracy: 0.01)
+        pair.handleCodePointerDown(at: CGPoint(x: 27, y: 27), in: stripRect, clickCount: 1, shiftHeld: false)
+        XCTAssertEqual(pair.codeEditor.caretUTF16, 1, "Clicking right half of cell 0 (x=27pt) must place caret at offset 1")
+
+        // 6. P2-4, P2-3, P0-1/P1-4: Orb Quick Menu excludes background controls, Settings rail nav uses focused item, activateKeyboardFocus respects scope change
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        let client = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:4317")!, stateDir: nil, state: state)
+        let controller = WorkspaceController(
+            state: state,
+            client: client,
+            selection: renderer.selection,
+            commandPalette: renderer.commandPalette,
+            chatVirtualizer: renderer.chatVirtualizer,
+            terminalProvider: StubTerminalProvider()
+        )
+        state.presentationMode = .window
+        state.spaceSummonSpring.snap(to: 1.0)
+        state.companionSlots = []
+        state.snapSpaceSlotTransitions()
+
+        // Orb Quick Menu must NOT duplicate background capsule `.enterVoiceMode`
+        state.showOrbQuickMenu = true
+        let orbScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        let orbItems = KeyboardFocusNavigator.focusableItems(in: orbScene, state: state, commandPalette: renderer.commandPalette)
+        let voiceEntries = orbItems.filter {
+            if case .control(let k) = $0.target { return k.hasPrefix("enter-voice-mode") }
+            return false
+        }
+        XCTAssertLessThanOrEqual(voiceEntries.count, 1, "P2-4: Orb Quick Menu must geometrically exclude background capsule .enterVoiceMode")
+        state.showOrbQuickMenu = false
+
+        // Settings rail ↑/↓ starts from keyboard-focused rail item, not merely selectedSettingsCategory
+        controller.toggleSettingsSheet()
+        state.snapSpaceSlotTransitions()
+        state.selectedSettingsCategory = .general
+        state.keyboardFocusTarget = .control("settings:cat:appearance")
+        let setScene = renderer.prepareScene(state: state, windowW: 1200, windowH: 800, scale: 2.0)
+        XCTAssertTrue(controller.stepDirectionalKeyboardFocus(delta: 1, in: setScene))
+        XCTAssertEqual(state.selectedSettingsCategory, .companion, "P2-3: Stepping down from focused .appearance rail item must select .companion")
+        // Activating Close Settings changes scope from .settings -> .main and must NOT restore stale settings focus key
+        state.keyboardFocusTarget = .control("settings:close")
+        XCTAssertTrue(controller.activateKeyboardFocus(in: setScene))
+        XCTAssertNil(state.keyboardFocusTarget, "P0-1/P1-4: Closing Settings via keyboard activation must not restore stale settings focus key")
+
+        // 7. Round 2 P1-1 & P1-2: Split credential insertion + URL undo recovery blocked + IME preedit credential extraction
+        var splitPair = PairHostSheetState()
+        splitPair.reset(hostURL: "https://mac.tailnet.ts.net")
+        splitPair.isOpen = true
+        splitPair.focusedField = .hostURL
+        let tok32 = "0123456789abcdef0123456789abcdef"
+        splitPair.applyHostURLValue("https://mac.tailnet.ts.net#pair-code=\(String(tok32.prefix(31)))")
+        splitPair.insertHostURLText("f", replacementRangeUTF16: nil)
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net")
+        XCTAssertEqual(splitPair.parsedPairToken, tok32)
+        // Pressing Undo in Host URL MUST NOT resurrect the credential-bearing URL!
+        splitPair.applyCommand(.undo)
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net", "SECURITY (R2 P1-1): Undo in Host URL must NEVER recover credential-bearing URL")
+        splitPair.clearSecretImmediately()
+
+        // Split paste via handleInput (16 + 16 hex chars)
+        splitPair.applyHostURLValue("https://mac.tailnet.ts.net#pair-code=\(String(tok32.prefix(16)))")
+        splitPair.handleInput(String(tok32.suffix(16)))
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net", "SECURITY (R2 P1-2): Split paste into Host URL must extract credential")
+        XCTAssertEqual(splitPair.parsedPairToken, tok32)
+        splitPair.clearSecretImmediately()
+
+        // IME preedit with complete credential link must extract immediately instead of leaving plaintext marked text
+        splitPair.setHostURLMarkedText("https://mac.tailnet.ts.net#pair-code=\(tok32)", selectedRangeUTF16: NSRange(location: 0, length: 0))
+        XCTAssertFalse(splitPair.hostURLEditor.hasMarkedText, "SECURITY (R2 P1-2): Credential-bearing IME preedit must be extracted, never left in marked text")
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net")
+        XCTAssertEqual(splitPair.parsedPairToken, tok32)
+        splitPair.clearSecretImmediately()
+
+        // 8. Round 2 P2-1: Explicit replacementRange combining-accent cancellation preserves base character "a"
+        var expIME = TextEditorState(text: "a")
+        expIME.setSelection(utf16Range: 1..<1, anchor: 1)
+        expIME.setMarkedText("\u{0301}", selectedRangeUTF16: NSRange(location: 1, length: 0), replacementRangeUTF16: nil)
+        let marked = expIME.markedNSRange
+        expIME.insertText("", replacementRangeUTF16: marked)
+        XCTAssertEqual(expIME.text, "a", "R2 P2-1: Explicit-range combining-accent cancel must preserve committed base character")
+
+        // 9. Round 2 P2-2: Soft-wrap End keeps visual caret on line 0 via trailing-edge affinity
+        var wrapEd = TextEditorState(text: wrapText)
+        wrapEd.setSelection(utf16Range: 2..<2, anchor: 2)
+        wrapEd.apply(.moveToEndOfLine, layout: layout, atlas: renderer.atlas)
+        XCTAssertTrue(wrapEd.caretTrailingEdgeAffinity, "R2 P2-2: End on soft-wrapped line 0 must set trailing-edge affinity")
+        XCTAssertEqual(
+            layout.lineIndexContaining(utf16Offset: wrapEd.caretUTF16, preferPreviousLineAtBoundary: wrapEd.caretTrailingEdgeAffinity),
+            0,
+            "R2 P2-2: Caret at soft-wrap End must render on line 0, not jump to line 1"
+        )
+
+        // 10. Round 2 P1-3, P1-4, P1-5, P1-7, P2-7: Document review scope, AX control focus transition, Settings+Composer coexistence, Offline client, Action Panel sync
+        let offlineClient = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:4317")!, stateDir: nil, state: state, offlineOnly: true)
+        offlineClient.fetchStartOptions()
+        offlineClient.scheduleSessionFilesFetch(sessionId: "sess-1", query: "foo")
+        XCTAssertEqual(offlineClient.scheduledNetworkRequestCount, 0, "R2 P1-7: offlineOnly client must schedule 0 network requests")
+
+        // Settings companion slot + Composer click -> scope returns .main so typing & Return target Composer consistently
+        controller.toggleSettingsSheet()
+        state.snapSpaceSlotTransitions()
+        XCTAssertEqual(KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette), .settings)
+        controller.setFocus(.composer)
+        XCTAssertEqual(KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette), .main, "R2 P1-5: Clicking Composer beside Settings slot must switch scope to .main")
+        controller.handle(action: .closeSettings)
+        state.snapSpaceSlotTransitions()
+
+        // Document Review scope stays active from live review presence, and focusKeyboardControl releases editor focus
+        state.companionSlots = [.surface]
+        state.spaceArtifacts = [SpaceArtifact(id: "doc-1", kind: "document", title: "Plan", content: "Body", sessionId: "sess-1", updatedAt: 0, surfacePayload: nil, revision: 1, reviewState: "review", requestFeedback: true)]
+        state.selectedArtifactId = "doc-1"
+        state.documentReviewFeedbackOpenForKey = "doc-1#1"
+        state.focusTarget = .documentReviewNote
+        XCTAssertEqual(KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette), .documentReview)
+        controller.focusKeyboardControl("doc-review-cancel")
+        XCTAssertNotEqual(state.focusTarget, .documentReviewNote, "R2 P1-4: Focusing Cancel button must release .documentReviewNote editor focus")
+        XCTAssertEqual(KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette), .documentReview, "R2 P1-3: Review scope must remain active while feedback form is open")
+        // R3 P2-1: Withdrawing the artifact exits .documentReview scope cleanly instead of trapping navigation
+        state.spaceArtifacts = [SpaceArtifact(id: "doc-1", kind: "document", title: "Plan", content: "Body", sessionId: "sess-1", updatedAt: 0, surfacePayload: nil, revision: 1, reviewState: "withdrawn", requestFeedback: true)]
+        XCTAssertEqual(KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette), .main, "R3 P2-1: Withdrawn document must exit .documentReview scope")
+        // R4 P2-14: Empty artifact snapshot also exits .documentReview scope cleanly
+        state.spaceArtifacts = []
+        state.selectedArtifactId = nil
+        XCTAssertEqual(KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette), .main, "R4 P2-14: Empty artifact snapshot must exit .documentReview scope")
+        state.documentReviewFeedbackOpenForKey = nil
+        state.companionSlots = []
+
+        // 11. Round 3 & Round 4 P1/P2 regressions
+        // R4 P1-1: Split-pasting 32-hex after `https://b.ts.net/#pair-code=` preserves origin B (never clears host!)
+        splitPair.reset(hostURL: "https://a.ts.net")
+        splitPair.focusedField = .hostURL
+        splitPair.applyHostURLValue("https://b.ts.net/#pair-code=")
+        splitPair.insertHostURLText(tok32)
+        XCTAssertEqual(splitPair.hostURLText, "https://b.ts.net", "R4 P1-1: Split-pasted 32-hex must preserve host B, never fall back to host A")
+        XCTAssertEqual(splitPair.parsedPairToken, tok32)
+        splitPair.clearSecretImmediately()
+
+        // R4 P1-2: Case-insensitive `#PAIR-CODE=` extraction
+        splitPair.reset(hostURL: "https://mac.tailnet.ts.net")
+        splitPair.applyHostURLValue("https://mac.tailnet.ts.net#PAIR-CODE=\(tok32)")
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net", "R4 P1-2: Case-insensitive #PAIR-CODE= must be extracted")
+        XCTAssertEqual(splitPair.parsedPairToken, tok32)
+        splitPair.clearSecretImmediately()
+
+        // R4 P1-6: SwiftUI approval & orchestration goal control keys include digest/revision
+        let runKeyA = KeyboardFocusNavigator.baseControlKey(for: .swiftuiApproveAndRun(artifactId: "a1", revision: 1, contentDigest: "digA"), rectPt: CGRect(x: 0, y: 0, width: 80, height: 30), windowSizePt: CGSize(width: 1200, height: 800))
+        let runKeyB = KeyboardFocusNavigator.baseControlKey(for: .swiftuiApproveAndRun(artifactId: "a1", revision: 1, contentDigest: "digB"), rectPt: CGRect(x: 0, y: 0, width: 80, height: 30), windowSizePt: CGSize(width: 1200, height: 800))
+        XCTAssertNotEqual(runKeyA, runKeyB, "R4 P1-6: SwiftUI approval key must bind content digest")
+        let goalKey1 = KeyboardFocusNavigator.baseControlKey(for: .orchestrationGoalAction(goalId: "g1", action: "stop", expectedRevision: 1), rectPt: CGRect(x: 0, y: 0, width: 80, height: 30), windowSizePt: CGSize(width: 1200, height: 800))
+        let goalKey2 = KeyboardFocusNavigator.baseControlKey(for: .orchestrationGoalAction(goalId: "g1", action: "stop", expectedRevision: 2), rectPt: CGRect(x: 0, y: 0, width: 80, height: 30), windowSizePt: CGSize(width: 1200, height: 800))
+        XCTAssertNotEqual(goalKey1, goalKey2, "R4 P1-6: Orchestration goal key must bind expectedRevision")
+
+        // R4 P2-9: Deleting "x" between regional indicators 🇸 and 🇪 snaps caret to grapheme boundary so next Backspace deletes 🇸🇪 cleanly
+        var flagEd = TextEditorState(text: "\u{1F1F8}x\u{1F1EA}")
+        flagEd.setSelection(utf16Range: 3..<3, anchor: 3)
+        flagEd.apply(.deleteBackward)
+        XCTAssertEqual(flagEd.text, "🇸🇪")
+        XCTAssertEqual(flagEd.caretUTF16, 0, "R4 P2-9: Caret must snap out of newly formed 🇸🇪 grapheme after deleting middle character")
+
+        // R4 P2-10: setSelection clears stale soft-wrap trailing-edge affinity
+        var affEd = TextEditorState(text: wrapText)
+        affEd.setSelection(utf16Range: 2..<2, anchor: 2)
+        affEd.apply(.moveToEndOfLine, layout: layout, atlas: renderer.atlas)
+        XCTAssertTrue(affEd.caretTrailingEdgeAffinity)
+        affEd.setSelection(utf16Range: layout.lines[1].utf16Start..<layout.lines[1].utf16Start)
+        XCTAssertFalse(affEd.caretTrailingEdgeAffinity, "R4 P2-10: setSelection must clear stale soft-wrap trailing-edge affinity")
+
+        // P1-1(a): Newline-split AXValue credential normalized & extracted BEFORE commit
+        splitPair.reset(hostURL: "https://mac.tailnet.ts.net")
+        splitPair.applyHostURLValue("https://mac.tailnet.ts.net#pair-code=\(String(tok32.prefix(16)))\n\(String(tok32.suffix(16)))")
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net", "R3 P1-1: Newline-split credential must be extracted")
+        XCTAssertEqual(splitPair.parsedPairToken, tok32)
+        splitPair.clearSecretImmediately()
+
+        // P1-1(b): Deleting a space that joins a 32-hex token triggers extraction & wipes URL undo history
+        splitPair.reset(hostURL: "https://mac.tailnet.ts.net")
+        splitPair.focusedField = .hostURL
+        splitPair.applyHostURLValue("https://mac.tailnet.ts.net#pair-code=\(String(tok32.prefix(16))) \(String(tok32.suffix(16)))")
+        let spacePos = "https://mac.tailnet.ts.net#pair-code=".utf16.count + 16
+        splitPair.hostURLEditor.setSelection(utf16Range: (spacePos + 1)..<(spacePos + 1), anchor: spacePos + 1)
+        splitPair.applyCommand(.deleteBackward)
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net", "R3 P1-1: Deleting space inside split token must extract credential")
+        XCTAssertEqual(splitPair.parsedPairToken, tok32)
+        splitPair.applyCommand(.undo)
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net", "R3 P1-1: Undo after deletion extraction must not recover credential")
+        splitPair.clearSecretImmediately()
+
+        // P1-1(c): Bare 32-hex split token wipes prefix from hostURLEditor completely
+        splitPair.reset(hostURL: "")
+        splitPair.focusedField = .hostURL
+        splitPair.insertHostURLText(String(tok32.prefix(16)))
+        splitPair.insertHostURLText(String(tok32.suffix(16)))
+        XCTAssertEqual(splitPair.hostURLText, "", "R3 P1-1: Bare split 32-hex token must wipe prefix from URL editor")
+        XCTAssertEqual(splitPair.parsedPairToken, tok32)
+        splitPair.clearSecretImmediately()
+
+        // P1-2: reset(hostURL:) strips #pair=<64hex> launch URL fragment
+        splitPair.reset(hostURL: "https://mac.tailnet.ts.net#pair=\(token64)")
+        XCTAssertEqual(splitPair.hostURLText, "https://mac.tailnet.ts.net", "R3 P1-2: reset(hostURL:) must strip embedded #pair= credential")
+
+        // P1-7: Stale layout passed to deleteToEndOfLine never traps with reversed range
+        let staleLayout = TextEditorLayout.compute(text: "abc", atlas: renderer.atlas, role: .regular, fontSizePt: 13.5, lineHeightPt: 18.5, maxWidthPt: 200)
+        var growEd = TextEditorState(text: "abcdef")
+        growEd.setSelection(utf16Range: 6..<6, anchor: 6)
+        growEd.apply(.deleteToEndOfLine, layout: staleLayout, atlas: renderer.atlas)
+        XCTAssertEqual(growEd.text, "abcdef", "R3 P1-7: Stale layout must never crash with reversed range")
+
+        // P2-4: Explicit IME replacementRange wider than marked range replaces entire specified range ("aXb" -> "Y")
+        var wideIME = TextEditorState(text: "ab")
+        wideIME.setSelection(utf16Range: 1..<1, anchor: 1)
+        wideIME.setMarkedText("X", selectedRangeUTF16: NSRange(location: 1, length: 0), replacementRangeUTF16: nil)
+        XCTAssertEqual(wideIME.text, "aXb")
+        wideIME.insertText("Y", replacementRangeUTF16: NSRange(location: 0, length: 3))
+        XCTAssertEqual(wideIME.text, "Y", "R3 P2-4: Explicit IME replacementRange wider than marked range must replace full range")
+
+        // P2-5: Soft-wrap End + deleteToBeginningOfLine deletes visual line 0 (not no-op on line 1!)
+        var wrapDelEd = TextEditorState(text: wrapText)
+        wrapDelEd.setSelection(utf16Range: 2..<2, anchor: 2)
+        wrapDelEd.apply(.moveToEndOfLine, layout: layout, atlas: renderer.atlas)
+        let line0Len = layout.lines[0].utf16End
+        wrapDelEd.apply(.deleteToBeginningOfLine, layout: layout, atlas: renderer.atlas)
+        XCTAssertEqual(wrapDelEd.text.utf16.count, wrapText.utf16.count - line0Len, "R3 P2-5: deleteToBeginningOfLine at soft-wrap End must delete visual line 0")
+    }
 }

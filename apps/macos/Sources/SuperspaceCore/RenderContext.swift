@@ -181,6 +181,7 @@ public final class RenderContext {
     public var imageQuads: [[ImageQuadCommand]]
     public var glassRectsPx: [CGRect]
     public var hitRegions: [HitRegion]
+    public var secondaryTextFields: [RenderedSecondaryTextField]
     public var activeLayer: RenderLayer = .base
 
     public var scale: Float = 2.0
@@ -195,6 +196,7 @@ public final class RenderContext {
         self.imageQuads = Array(repeating: [], count: RenderLayer.allCases.count)
         self.glassRectsPx = []
         self.hitRegions = []
+        self.secondaryTextFields = []
         for i in 0..<layerUI.count {
             layerUI[i].reserveCapacity(512)
             layerText[i].reserveCapacity(8192)
@@ -202,6 +204,7 @@ public final class RenderContext {
         }
         glassRectsPx.reserveCapacity(16)
         hitRegions.reserveCapacity(64)
+        secondaryTextFields.reserveCapacity(8)
     }
 
     public func clearFrameLists() {
@@ -212,6 +215,7 @@ public final class RenderContext {
         }
         glassRectsPx.removeAll(keepingCapacity: true)
         hitRegions.removeAll(keepingCapacity: true)
+        secondaryTextFields.removeAll(keepingCapacity: true)
     }
 
     public func reset() {

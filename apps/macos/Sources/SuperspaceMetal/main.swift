@@ -17,6 +17,7 @@ struct LaunchConfig {
     var showMenuBar: Bool = false
     var startInOSSpace: Bool = false
     var benchmarkMode: Bool = false
+    var verifyAXMode: Bool = false
     var captureDir: String? = nil
     var recordDemoDir: String? = nil
     var scaleOverride: CGFloat? = nil
@@ -45,6 +46,8 @@ struct LaunchConfig {
                 cfg.startInOSSpace = true
             case "--benchmark":
                 cfg.benchmarkMode = true
+            case "--verify-ax":
+                cfg.verifyAXMode = true
             case "--capture-dir":
                 if i + 1 < args.count { cfg.captureDir = args[i + 1]; i += 1 }
             case "--record-demo":
@@ -106,19 +109,27 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        guard let hostURL = URL(string: config.urlString) else {
-            fputs("Error: Invalid URL \(config.urlString)\n", stderr)
+        let rawURLString = config.urlString
+        let cleanOriginString = PairHostSheetState.sanitizeHostOrigin(rawURLString)
+        guard !cleanOriginString.isEmpty, let hostURL = URL(string: cleanOriginString) else {
+            // SECURITY (P1-3): Never print raw launch URLs to stderr — they may carry `#pair=` / `#pair-code=` credentials!
+            fputs("Error: Invalid host URL (credentials redacted)\n", stderr)
             NSApp.terminate(nil)
             return
         }
+        // SECURITY (P1-2): If launch URL carried an embedded `#pair=` / `#pair-code=` fragment,
+        // extract it strictly as an initial pair secret and NEVER leave it in `state.hostURL`!
+        let effectiveInitialPairCode: String? = config.pairCode
+            ?? PairHostSheetState.extractPairToken(from: rawURLString)
+            ?? PairHostSheetState.extractDirectKey(from: rawURLString)
 
-        let wsState = WorkspaceState(hostURL: hostURL)
+        let wsState = WorkspaceState(hostURL: hostURL, demoMode: config.verifyAXMode)
         wsState.showHud = config.showHud
         if config.showMenuBar {
             wsState.menuBarPinnedOpen = true
             wsState.syncMenuBarSpring(immediate: true)
         }
-        let isAutomatedHarness = config.benchmarkMode || config.captureDir != nil || config.recordDemoDir != nil
+        let isAutomatedHarness = config.benchmarkMode || config.verifyAXMode || config.captureDir != nil || config.recordDemoDir != nil
         if !isAutomatedHarness {
             let savedPrefs = AppPreferences.load()
             wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
@@ -151,9 +162,16 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
         self.state = wsState
 
         do {
-            let apiClient = try SuperspaceClient(baseURL: hostURL, stateDir: config.stateDir, state: wsState)
+            let apiClient = try SuperspaceClient(
+                baseURL: hostURL,
+                stateDir: config.verifyAXMode ? nil : config.stateDir,
+                state: wsState,
+                offlineOnly: config.verifyAXMode
+            )
             self.client = apiClient
-            apiClient.start(initialPairCode: config.pairCode)
+            if !config.verifyAXMode {
+                apiClient.start(initialPairCode: effectiveInitialPairCode)
+            }
 
             let startInOSPlane = (wsState.presentationMode == .osPlane && !isAutomatedHarness)
             let win = FramelessSuperspaceWindow(
@@ -174,7 +192,29 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
                 mView.metalLayer.contentsScale = scaleOverride
             }
 
-            if config.benchmarkMode {
+            if config.verifyAXMode {
+                mView.inHarnessMode = true
+                mView.suppressOverlayComposer = true
+                self.window = win
+                self.metalView = mView
+                win.makeKeyAndOrderFront(nil)
+                let failures = WorkspaceAccessibilityBridge.verifyAllSecondaryFieldsAndFocus(on: mView)
+                if failures.isEmpty {
+                    print("[AX VERIFY] PASS: all 10 secondary text fields, secure pairCode invariants, keyboard-focused button, and composer AXTextArea verified cleanly.")
+                    fflush(stdout)
+                    mView.shutdown()
+                    apiClient.stop()
+                    exit(0)
+                } else {
+                    for f in failures {
+                        fputs("[AX VERIFY] FAIL: \(f)\n", stderr)
+                    }
+                    fflush(stderr)
+                    mView.shutdown()
+                    apiClient.stop()
+                    exit(1)
+                }
+            } else if config.benchmarkMode {
                 mView.inHarnessMode = true
                 mView.suppressOverlayComposer = true
                 configureBenchmarkHarness(view: mView, state: wsState)

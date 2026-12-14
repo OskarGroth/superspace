@@ -1,0 +1,983 @@
+import Foundation
+import CoreGraphics
+import simd
+
+// MARK: - Scope-Aware Keyboard Focus Navigation (100% AppKit-Free)
+
+/// Active modal or workspace scope for deterministic `Tab` / `Shift+Tab` traversal and Accessibility projection.
+public enum ActiveNavigationScope: Equatable, Sendable {
+    case newSession
+    case pairHost
+    case commandPalette
+    case orbQuickMenu
+    case settings
+    case documentReview
+    case main
+}
+
+/// Stable identifier for the currently keyboard-focused control or text field.
+public enum KeyboardFocusTarget: Hashable, Sendable {
+    case composer
+    case secondaryTextField(SecondaryTextFieldID)
+    case control(String)
+
+    public var keyString: String {
+        switch self {
+        case .composer:
+            return "composer"
+        case .secondaryTextField(let id):
+            return "field:\(id.rawValue)"
+        case .control(let key):
+            return "control:\(key)"
+        }
+    }
+}
+
+/// A single focusable target in the active scope, carrying exact rendered geometry for the focus ring
+/// and live `HitAction` for `Space` / `Return` activation.
+public struct KeyboardFocusItem {
+    public let target: KeyboardFocusTarget
+    public let rectPt: CGRect
+    public let cornerRadius: Float
+    public let action: HitAction?
+
+    public init(target: KeyboardFocusTarget, rectPt: CGRect, cornerRadius: Float, action: HitAction?) {
+        self.target = target
+        self.rectPt = rectPt
+        self.cornerRadius = cornerRadius
+        self.action = action
+    }
+}
+
+/// Pure deterministic keyboard navigation engine shared by `WorkspaceController`, `SceneBuilder`,
+/// and `WorkspaceAccessibilityBridge`.
+public enum KeyboardFocusNavigator {
+    /// Returns `true` when an open Document Review feedback form is backed by a live, non-withdrawn
+    /// document artifact at the exact expected revision (zero-allocation substring parsing; never traps navigation on empty snapshots).
+    public static func hasLiveDocumentReview(state: WorkspaceState) -> Bool {
+        guard let openKey = state.documentReviewFeedbackOpenForKey,
+              state.companionSlots.contains(.surface),
+              let hashIdx = openKey.firstIndex(of: "#") else {
+            return false
+        }
+        let artId = openKey[..<hashIdx]
+        let revSub = openKey[openKey.index(after: hashIdx)...]
+        guard !artId.isEmpty, let rev = Int(revSub) else { return false }
+        if let sel = state.selectedArtifact, sel.id[...] == artId {
+            return sel.kind == "document" && sel.reviewState != "withdrawn" && sel.revision == rev
+        }
+        for art in state.spaceArtifacts where art.id[...] == artId {
+            return art.kind == "document" && art.reviewState != "withdrawn" && art.revision == rev
+        }
+        return false
+    }
+
+    /// Returns the active navigation scope in strict modal priority order.
+    public static func activeScope(
+        state: WorkspaceState,
+        commandPalette: CommandPaletteController
+    ) -> ActiveNavigationScope {
+        if state.newSessionSheet.isOpen { return .newSession }
+        if state.pairHostSheet.isOpen { return .pairHost }
+        if commandPalette.isOpen { return .commandPalette }
+        if state.showOrbQuickMenu { return .orbQuickMenu }
+        if state.settingsOpen || (state.companionSlots.contains(.settings) && (
+            state.focusTarget == .settings
+            || state.settingsSearchFocused
+            || isKeyboardFocusInSettings(state.keyboardFocusTarget)
+            || (state.companionSlots == [.settings]
+                && state.focusTarget != .composer
+                && !state.composerFocused
+                && state.focusTarget != .findBar
+                && state.focusTarget != .terminal)
+        )) {
+            return .settings
+        }
+        // Derive `.documentReview` strictly from live non-withdrawn review presence so background Composer/Send can never steal input while feedback is open
+        if hasLiveDocumentReview(state: state) {
+            return .documentReview
+        }
+        return .main
+    }
+
+    public static func isKeyboardFocusInSettings(_ target: KeyboardFocusTarget?) -> Bool {
+        guard let target else { return false }
+        switch target {
+        case .secondaryTextField(.settingsSearch):
+            return true
+        case .control(let key):
+            return key.hasPrefix("settings:") || key == "close-settings"
+        default:
+            return false
+        }
+    }
+
+    public static func isKeyboardFocusInDocumentReview(_ target: KeyboardFocusTarget?) -> Bool {
+        guard let target else { return false }
+        switch target {
+        case .secondaryTextField(.documentReviewNote):
+            return true
+        case .control(let key):
+            return key.hasPrefix("doc-review-")
+        default:
+            return false
+        }
+    }
+
+    /// Returns `true` when `action` is exclusively a focus wrapper for a text field (exposed as `AXTextField`
+    /// rather than `AXButton` and navigated via `.secondaryTextField(...)` / `.composer`).
+    public static func isTextFieldFocusAction(_ action: HitAction) -> Bool {
+        switch action {
+        case .focusComposer,
+             .focusAppWindowFilter,
+             .focusDocumentReviewNote,
+             .settingsSurfaceAction(.focusSettingsSearch),
+             .modalSheetAction(.focusNewSessionPrompt),
+             .modalSheetAction(.focusNewSessionFolderSearch),
+             .modalSheetAction(.focusPairHostURL),
+             .modalSheetAction(.focusPairCode):
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns a deterministic stable key for a focusable `HitRegion`, or `nil` for non-focusable
+    /// background/layout/scrim/text-field-wrapper regions.
+    public static func baseControlKey(
+        for action: HitAction,
+        rectPt: CGRect,
+        windowSizePt: CGSize,
+        sessionId: String? = nil
+    ) -> String? {
+        if isTextFieldFocusAction(action) { return nil }
+        let sid = sessionId ?? ""
+        switch action {
+        case .artifactArea, .focusSlot, .startResizeDivider, .focusTerminal:
+            return nil
+        case .modalSheetAction(.dismissSheet):
+            if rectPt.width >= windowSizePt.width * 0.85 && rectPt.height >= windowSizePt.height * 0.85 {
+                return nil
+            }
+            return "modal:dismiss"
+        case .dismissOrbQuickMenu:
+            if rectPt.width >= windowSizePt.width * 0.85 && rectPt.height >= windowSizePt.height * 0.85 {
+                return nil
+            }
+            return "orb-quick:dismiss"
+        case .modalSheetAction(let mAct):
+            return "modal:\(modalActionKey(mAct))"
+        case .settingsSurfaceAction(let sAct):
+            return "settings:\(settingsActionKey(sAct))"
+        case .closeSettings:
+            return "close-settings"
+        case .executePaletteItem(let cmd):
+            return "palette:\(String(describing: cmd))"
+        case .exitPaletteActionPanel:
+            return "palette:back"
+        case .toggleCommandPalette:
+            return "toggle-palette"
+        case .selectSession(let sid):
+            return "session:\(sid)"
+        case .selectArtifact(let aid):
+            return "artifact:\(aid)"
+        case .toggleSidebarSubtree(let rootId):
+            return "sidebar-subtree:\(rootId)"
+        case .toggleSidebarArtifactsExpanded:
+            return "sidebar-artifacts-expand"
+        case .promptNewSession:
+            return "new-session"
+        case .archiveActiveSession:
+            return "archive-session:\(sid)"
+        case .sendPrompt:
+            return "send-prompt:\(sid)"
+        case .interruptTurn:
+            return "interrupt-turn:\(sid)"
+        case .toggleVoice:
+            return "toggle-voice"
+        case .enterVoiceMode:
+            return "enter-voice-mode"
+        case .exitVoiceMode:
+            return "exit-voice-mode"
+        case .voiceModeToggleMute:
+            return "voice-mode-mute"
+        case .voiceModeOrbTap:
+            return "voice-mode-orb"
+        case .tapCompanionOrb:
+            return "companion-orb"
+        case .toggleOrbQuickMenu:
+            return "orb-quick-menu-toggle"
+        case .cycleOrbVesselFinish:
+            return "orb-vessel-cycle"
+        case .openCompanionSettings:
+            return "orb-companion-settings"
+        case .toggleFollowProof:
+            return "follow-proof-toggle"
+        case .cyclePermissionMode:
+            return "perm-mode"
+        case .toggleSlot(let kind):
+            return "slot:\(kind.rawValue)"
+        case .toggleFullscreen:
+            return "toggle-fullscreen"
+        case .toggleTheme:
+            return "toggle-theme"
+        case .toggleSettings:
+            return "toggle-settings"
+        case .promptPairing:
+            return "pair-host"
+        case .approveRequest(let reqId, let remember, let mode, let rev, let ended):
+            return "approve:\(sid):\(reqId):\(rev ?? ""):\(ended):\(remember ?? ""):\(mode ?? "")"
+        case .denyRequest(let reqId, let cancel, let rev, let ended):
+            return "deny:\(sid):\(reqId):\(rev ?? ""):\(ended):\(cancel ? "cancel" : "deny")"
+        case .selectQuestionOption(let reqId, let q, let opt, let rev, let ended):
+            return "qopt:\(sid):\(reqId):\(rev ?? ""):\(ended):\(q):\(opt)"
+        case .submitQuestionAnswers(let reqId, let rev, let ended):
+            return "qsubmit:\(sid):\(reqId):\(rev ?? ""):\(ended)"
+        case .submitDocumentReview(let artId, let act, let rev):
+            return "doc-review-submit:\(artId):\(act):\(rev)"
+        case .openDocumentReviewFeedback(let artId, let rev):
+            return "doc-review-open:\(artId):\(rev)"
+        case .cancelDocumentReviewFeedback:
+            return "doc-review-cancel"
+        case .retryDocumentReviewDelivery(let artId, let rev):
+            return "doc-review-retry:\(artId):\(rev)"
+        case .clearAppWindowFilter:
+            return "clear-filter-appwin"
+        case .selectAppWindow(let wid):
+            return "appwin:\(wid)"
+        case .refreshAppWindows:
+            return "refresh-appwin"
+        case .requestScreenCapturePermission:
+            return "req-screen-perm"
+        case .focusCapturedApp:
+            return "focus-captured-app"
+        case .clearSelectedAppWindow:
+            return "clear-appwin"
+        case .snapCapturedAppWindowToChat:
+            return "snap-appwin"
+        case .removePendingAttachment(let id):
+            return "rm-attach:\(id)"
+        case .scrollToLatest:
+            return "scroll-latest"
+        case .retryOutbox:
+            return "retry-outbox"
+        case .refreshDiffs:
+            return "refresh-diffs"
+        case .selectDiffFile(let path):
+            return "diff-file:\(path)"
+        case .toggleDiffFilesExpanded:
+            return "diff-files-expand"
+        case .toggleDiffFileReviewed(let path):
+            return "diff-review:\(path)"
+        case .stepDiffHunk(let dir):
+            return "diff-hunk:\(dir >= 0 ? "next" : "prev")"
+        case .jumpToNextUnreviewedDiffFile:
+            return "diff-next-unreviewed"
+        case .askAgentDiffHunk(let path, let idx):
+            return "diff-ask:\(path):\(idx)"
+        case .copyTerminalBlockOutput(let id):
+            return "term-copy:\(id)"
+        case .askAgentTerminalBlock(let id):
+            return "term-ask:\(id)"
+        case .setFlowDisplayMode(let mode):
+            return "flow-mode:\(mode.rawValue)"
+        case .selectFlowItem(let id):
+            return "flow-item:\(id)"
+        case .snoozeFlowItem(let id, _, _):
+            return "flow-snooze:\(id)"
+        case .unsnoozeFlowItem(let id):
+            return "flow-unsnooze:\(id)"
+        case .peekFlowProof(let proof):
+            return "flow-peek:\(proof.kind.rawValue):\(proof.sessionId):\(proof.artifactId ?? "")"
+        case .closeFlowSlot:
+            return "flow-close"
+        case .toggleFlowShowSnoozed:
+            return "flow-snoozed"
+        case .toggleFlowCatchUp:
+            return "flow-catchup"
+        case .speakFlowCatchUp:
+            return "flow-speak-catchup"
+        case .selectFlowProjectFilter(let proj):
+            return "flow-project:\(proj ?? "all")"
+        case .launchFlowBlindAudit(let sid, _):
+            return "flow-audit:\(sid)"
+        case .acceptPendingPeekOffer:
+            return "peek-offer-accept"
+        case .dismissPendingPeekOffer:
+            return "peek-offer-dismiss"
+        case .closeFileViewer:
+            return "file-viewer-close"
+        case .askAgentFileViewer(let s, let e):
+            return "file-ask:\(s):\(e)"
+        case .closeOrchestrationSlot:
+            return "constellation-close"
+        case .toggleOrchestrationReplayPlay:
+            return "constellation-play"
+        case .selectOrchestrationNode(let nid):
+            return "constellation-node:\(nid)"
+        case .openOrchestrationThread(let sid):
+            return "constellation-open:\(sid)"
+        case .selectDecisionOption(let aid, let oid):
+            return "decision-opt:\(aid):\(oid)"
+        case .submitDecisionChoice(let aid, let oid, let rev):
+            return "decision-submit:\(aid):\(oid):\(rev)"
+        case .peekComparisonArtifact(let aid):
+            return "decision-peek:\(aid)"
+        case .setWebPreviewViewportMode(let mode):
+            return "web-viewport:\(mode.rawValue)"
+        case .snapWebPreviewToChat:
+            return "web-snap"
+        case .snapSwiftUIPreviewToChat:
+            return "swiftui-snap"
+        case .activatePreviewPort(let port):
+            return "preview-port:\(port)"
+        case .shutdownOSR:
+            return "shutdown-osr"
+        case .toggleDeckFan:
+            return "toggle-deck"
+        case .toggleSkyCards:
+            return "toggle-sky-cards"
+        case .stageClipboardContext:
+            return "ambient-clipboard"
+        case .snapFrontmostExternalApp:
+            return "ambient-snap"
+        case .toggleSpaceSummon:
+            return "toggle-summon"
+        case .toggleAmbientAutoTuck:
+            return "toggle-autotuck"
+        case .openReviewForwardPanel:
+            return "review-forward-open"
+        case .closeReviewForwardPanel:
+            return "review-forward-close"
+        case .refreshReviewForwardInfo:
+            return "review-forward-refresh"
+        case .confirmReviewForward(let sid, let tid, let digest, let resume):
+            return "review-forward-confirm:\(sid):\(tid):\(digest):\(resume ? "1" : "0")"
+        case .launchCouncil(let sid):
+            return "council-launch:\(sid)"
+        case .insertReviewPinsToDraft:
+            return "review-pins-insert"
+        case .clearReviewPins:
+            return "review-pins-clear"
+        case .toggleToolExpand(let id):
+            return "tool-expand:\(id)"
+        case .toggleActivityGroup(let id):
+            return "activity-group:\(id)"
+        case .toggleOverflowExpand(let id):
+            return "overflow-expand:\(id)"
+        case .toggleLiveThoughtPreview:
+            return "live-thought"
+        case .toggleChecklistExpanded:
+            return "checklist-expand"
+        case .speakEntry(let id, _):
+            return "speak:\(id)"
+        case .stopSpeaking:
+            return "stop-speaking"
+        case .openWorkspaceFile(let p):
+            return "open-file:\(p)"
+        case .openWorkspaceFileAtLine(let p, let l):
+            return "open-file:\(p):\(l)"
+        case .openURL(let u):
+            return "open-url:\(u)"
+        case .copyTextWithBadge(_, let badgeId):
+            return "copy-badge:\(badgeId)"
+        case .copyText(let t):
+            return "copy:\(t.prefix(24))"
+        case .triggerSurfaceAction(let a, _):
+            return "surface:\(a)"
+        case .undoArtifactRevision(let aid, let rev, _):
+            return "undo-artifact:\(aid):\(rev)"
+        case .revertCheckpoint(let turn):
+            return "revert:\(turn)"
+        case .selectScene(let m):
+            return "scene:\(m.rawValue)"
+        case .setPresentationMode(let m):
+            return "pres-mode:\(m.rawValue)"
+        case .voiceModeToggleCaptions:
+            return "voice-captions"
+        case .voiceModeTogglePeek:
+            return "voice-peek"
+        case .voiceModeCyclePersona:
+            return "voice-persona"
+        case .voiceModeOpenFlowItem(let sid, let id):
+            return "voice-flow-open:\(sid):\(id)"
+        case .voiceModeNextFlowItem:
+            return "voice-flow-next"
+        case .triggerVoicePulse:
+            return "voice-pulse"
+        case .swiftuiSetMode(let m):
+            return "swiftui-mode:\(m.rawValue)"
+        case .swiftuiApproveAndRun(let aid, let rev, let digest):
+            return "swiftui-run:\(aid):\(rev):\(digest)"
+        case .swiftuiRetryBuild(let k):
+            return "swiftui-retry:\(k)"
+        case .swiftuiToggleShowSource:
+            return "swiftui-code"
+        case .swiftuiRefreshProjectPreviews:
+            return "swiftui-scan"
+        case .swiftuiSelectProjectPreview(let pid):
+            return "swiftui-preview:\(pid)"
+        case .swiftuiConfirmPackageBuild(let pid):
+            return "swiftui-pkg-confirm:\(pid)"
+        case .swiftuiClearSelectedProjectPreview:
+            return "swiftui-preview-list"
+        case .swiftuiRefreshSimulators:
+            return "swiftui-sim-refresh"
+        case .swiftuiSelectSimulator(let udid):
+            return "swiftui-sim:\(udid)"
+        case .swiftuiClearSelectedSimulator:
+            return "swiftui-sim-list"
+        case .swiftuiCaptureSimulatorScreenshot(let udid):
+            return "swiftui-sim-shot:\(udid)"
+        case .swiftuiSimulatorButton(let name):
+            return "swiftui-sim-btn:\(name)"
+        case .swiftuiSimulatorToggleAppearance:
+            return "swiftui-sim-appearance"
+        case .swiftuiGrantSimAccess(let sid, let udid):
+            return "swiftui-sim-grant:\(sid):\(udid)"
+        case .swiftuiRevokeSimGrant(let gid):
+            return "swiftui-sim-revoke:\(gid)"
+        case .swiftuiRefreshMacAppTargets:
+            return "swiftui-macapp-scan"
+        case .swiftuiSelectMacAppTarget(let tid):
+            return "swiftui-macapp-target:\(tid)"
+        case .buildAndRunMacApp(let pkg, let name):
+            return "swiftui-macapp-run:\(pkg):\(name)"
+        case .stopMacApp:
+            return "swiftui-macapp-stop"
+        case .swiftuiSendDiagnosticsToAgent:
+            return "swiftui-send-error"
+        case .swiftuiCycleAppearanceOverride:
+            return "swiftui-appearance"
+        case .selectOrchestrationEvent(let eid):
+            return "constellation-event:\(eid ?? "close")"
+        case .setOrchestrationReplayStep(let step):
+            return "constellation-step:\(step.map(String.init) ?? "live")"
+        case .orchestrationGoalAction(let gid, let act, let rev):
+            return "constellation-goal:\(gid):\(act):\(rev)"
+        case .toggleReviewLinePin(let sid, let src, let p, let side, let ln, _):
+            return "review-pin:\(sid):\(src.rawValue):\(p):\(side):\(ln)"
+        default:
+            return nil
+        }
+    }
+
+    private static func modalActionKey(_ act: ModalSheetHitAction) -> String {
+        switch act {
+        case .dismissSheet: return "dismiss"
+        case .selectNewSessionFolder(let i): return "ns-folder-\(i)"
+        case .cycleNewSessionFolder(let d): return "ns-cycle-\(d)"
+        case .toggleNewSessionFolderBrowser: return "ns-browse"
+        case .focusNewSessionFolderSearch: return "ns-folder-search"
+        case .toggleNewSessionLocalBrowse: return "ns-local-browse"
+        case .navigateLocalDir(let p): return "ns-nav-\(p)"
+        case .selectLocalDirAsFolder(let p): return "ns-use-\(p)"
+        case .selectNewSessionBackend(let i): return "ns-backend-\(i)"
+        case .selectNewSessionMode(let i): return "ns-mode-\(i)"
+        case .focusNewSessionPrompt: return "ns-prompt"
+        case .submitNewSession: return "ns-submit"
+        case .focusPairHostURL: return "pair-url"
+        case .focusPairCode: return "pair-code"
+        case .submitPairCode: return "pair-submit"
+        }
+    }
+
+    private static func settingsActionKey(_ act: SettingsSurfaceAction) -> String {
+        switch act {
+        case .selectSettingsCategory(let c): return "cat:\(c.rawValue)"
+        case .focusSettingsSearch: return "search"
+        case .clearSettingsSearch: return "clear-search"
+        case .setLightMode(let l): return "theme:\(l ? "light" : "dark")"
+        case .selectCompanionPreset(let p): return "preset:\(p.rawValue)"
+        case .setCompanionEyeColor(let c): return "eye:\(c.rawValue)"
+        case .setCompanionVesselFinish(let f): return "vessel:\(f.rawValue)"
+        case .setCompanionExpressivity(let e): return "expr:\(e.rawValue)"
+        case .setCompanionIdleStyle(let s): return "idle:\(s.rawValue)"
+        case .setPresentationMode(let m): return "pres:\(m.rawValue)"
+        case .toggleSpaceSummon: return "summon"
+        case .toggleAmbientAutoTuck: return "autotuck"
+        case .toggleFiveFingerSpaceGesture: return "five-finger"
+        case .setBackdropStyle(let s): return "bg-style:\(s.rawValue)"
+        case .setBackdropEnvironment(let e): return "bg-env:\(e.rawValue)"
+        case .customizeBackdropWithAgent: return "bg-custom"
+        case .resetBackdropDefaults: return "bg-reset"
+        case .setPermissionMode(let m): return "perm:\(m)"
+        case .setVoiceHoldToTalk(let b): return "voice-htt:\(b)"
+        case .setVoiceWakePhrase(let p): return "voice-wake:\(p ?? "off")"
+        case .setVoiceAutoSend(let b): return "voice-auto:\(b)"
+        case .setVoiceReplyMode(let m): return "voice-reply:\(m.rawValue)"
+        case .setVoiceReplyPersona(let p): return "voice-persona:\(p.rawValue)"
+        case .auditionVoicePersona(let p): return "voice-audition:\(p.rawValue)"
+        case .openPairing: return "open-pairing"
+        case .toggleSlot(let k): return "slot:\(k.rawValue)"
+        case .toggleFullscreen: return "fullscreen"
+        case .toggleVoice: return "voice"
+        case .toggleHud: return "hud"
+        case .loadStressTest: return "stress"
+        case .shutdownOSR: return "osr-sleep"
+        case .closeSettingsSlot: return "close"
+        }
+    }
+
+    public static func isActionAllowed(_ action: HitAction, in scope: ActiveNavigationScope) -> Bool {
+        switch scope {
+        case .newSession, .pairHost:
+            if case .modalSheetAction = action { return true }
+            return false
+        case .commandPalette:
+            switch action {
+            case .executePaletteItem, .exitPaletteActionPanel:
+                return true
+            default:
+                return false
+            }
+        case .orbQuickMenu:
+            switch action {
+            case .toggleSlot(.flow), .enterVoiceMode, .toggleFollowProof, .cycleOrbVesselFinish, .openCompanionSettings:
+                return true
+            default:
+                return false
+            }
+        case .settings:
+            switch action {
+            case .settingsSurfaceAction, .closeSettings:
+                return true
+            default:
+                return false
+            }
+        case .documentReview:
+            switch action {
+            case .submitDocumentReview, .cancelDocumentReviewFeedback, .retryDocumentReviewDelivery:
+                return true
+            default:
+                return false
+            }
+        case .main:
+            switch action {
+            case .modalSheetAction, .executePaletteItem, .exitPaletteActionPanel, .dismissOrbQuickMenu:
+                return false
+            default:
+                return true
+            }
+        }
+    }
+
+    public static func isSecondaryFieldAllowed(_ id: SecondaryTextFieldID, in scope: ActiveNavigationScope) -> Bool {
+        switch scope {
+        case .newSession:
+            return id == .newSessionFolderSearch || id == .newSessionPrompt
+        case .pairHost:
+            return id == .pairHostURL || id == .pairHostCode
+        case .commandPalette:
+            return id == .commandPaletteQuery || id == .commandPaletteSubAction
+        case .orbQuickMenu:
+            return false
+        case .settings:
+            return id == .settingsSearch
+        case .documentReview:
+            return id == .documentReviewNote
+        case .main:
+            return id == .findInThread || id == .appWindowFilter || id == .documentReviewNote
+        }
+    }
+
+    /// Builds the exact deterministic list of focusable items in the active scope from the latest rendered scene.
+    public static func focusableItems(
+        in scene: RenderScene,
+        state: WorkspaceState,
+        commandPalette: CommandPaletteController
+    ) -> [KeyboardFocusItem] {
+        let scope = activeScope(state: state, commandPalette: commandPalette)
+        let windowSizePt = CGSize(
+            width: CGFloat(scene.windowSizePx.width) / CGFloat(max(1, scene.scale)),
+            height: CGFloat(scene.windowSizePx.height) / CGFloat(max(1, scene.scale))
+        )
+
+        // Collect deduplicated scoped hit-region controls (strictly enabled & geometrically inside orb popover when open)
+        let activeSid = scene.activeSessionId ?? state.activeSessionId
+        var scopedControls: [KeyboardFocusItem] = []
+        var keyCounts: [String: Int] = [:]
+        for region in scene.hitRegions {
+            guard region.isEnabled else { continue }
+            guard isActionAllowed(region.action, in: scope) else { continue }
+            if scope == .orbQuickMenu, let orbRect = scene.orbQuickMenuRectPt {
+                let mid = CGPoint(x: region.rectPt.midX, y: region.rectPt.midY)
+                guard orbRect.insetBy(dx: -2, dy: -2).contains(mid) else { continue }
+            }
+            guard let baseKey = baseControlKey(
+                for: region.action,
+                rectPt: region.rectPt,
+                windowSizePt: windowSizePt,
+                sessionId: activeSid
+            ) else {
+                continue
+            }
+            let occ = keyCounts[baseKey, default: 0]
+            keyCounts[baseKey] = occ + 1
+            let uniqueKey = occ == 0 ? baseKey : "\(baseKey)#\(occ)"
+            let radius: Float = min(12, Float(min(region.rectPt.width, region.rectPt.height)) * 0.28)
+            scopedControls.append(KeyboardFocusItem(
+                target: .control(uniqueKey),
+                rectPt: region.rectPt,
+                cornerRadius: max(6, radius),
+                action: region.action
+            ))
+        }
+
+        let scopedFields = scene.secondaryTextFields.filter { field in
+            guard isSecondaryFieldAllowed(field.id, in: scope) else { return false }
+            if (field.id == .pairHostURL || field.id == .pairHostCode) && state.pairHostSheet.isSubmitting {
+                return false
+            }
+            if (field.id == .newSessionPrompt || field.id == .newSessionFolderSearch) && state.newSessionSheet.isSubmitting {
+                return false
+            }
+            return true
+        }
+        func fieldItem(_ id: SecondaryTextFieldID, radius: Float = 10) -> KeyboardFocusItem? {
+            guard let f = scopedFields.first(where: { $0.id == id }) else { return nil }
+            return KeyboardFocusItem(
+                target: .secondaryTextField(f.id),
+                rectPt: f.frameRectPt,
+                cornerRadius: radius,
+                action: nil
+            )
+        }
+
+        switch scope {
+        case .newSession:
+            var ordered: [KeyboardFocusItem] = []
+            // 1. Folder search field (if open)
+            if let fSearch = fieldItem(.newSessionFolderSearch, radius: 9) {
+                ordered.append(fSearch)
+            }
+            // 2. Non-footer, non-close controls in vertical/horizontal order (Browse, folder chips/rows, Backend, Mode)
+            let closeBtn = scopedControls.first { $0.target == .control("modal:dismiss") }
+            let cancelBtn = scopedControls.first { $0.target == .control("modal:dismiss#1") }
+            let submitBtn = scopedControls.first { $0.target == .control("modal:ns-submit") }
+            let middleControls = scopedControls.filter { item in
+                item.target != .control("modal:dismiss")
+                    && item.target != .control("modal:dismiss#1")
+                    && item.target != .control("modal:ns-submit")
+            }
+            ordered.append(contentsOf: middleControls)
+            // 3. Prompt text field
+            if let promptField = fieldItem(.newSessionPrompt, radius: 10) {
+                ordered.append(promptField)
+            }
+            // 4. Footer CTAs then top-right Close ×
+            if let cancelBtn { ordered.append(cancelBtn) }
+            if let submitBtn { ordered.append(submitBtn) }
+            if let closeBtn { ordered.append(closeBtn) }
+            return ordered
+
+        case .pairHost:
+            var ordered: [KeyboardFocusItem] = []
+            if let urlField = fieldItem(.pairHostURL, radius: 9) { ordered.append(urlField) }
+            if let codeField = fieldItem(.pairHostCode, radius: 11) { ordered.append(codeField) }
+            let closeBtn = scopedControls.first { $0.target == .control("modal:dismiss") }
+            let cancelBtn = scopedControls.first { $0.target == .control("modal:dismiss#1") }
+            let submitBtn = scopedControls.first { $0.target == .control("modal:pair-submit") }
+            if let cancelBtn { ordered.append(cancelBtn) }
+            if let submitBtn { ordered.append(submitBtn) }
+            if let closeBtn { ordered.append(closeBtn) }
+            return ordered
+
+        case .commandPalette:
+            var ordered: [KeyboardFocusItem] = []
+            if let subField = fieldItem(.commandPaletteSubAction, radius: 10) {
+                ordered.append(subField)
+            } else if let qField = fieldItem(.commandPaletteQuery, radius: 10) {
+                ordered.append(qField)
+            }
+            ordered.append(contentsOf: scopedControls)
+            return ordered
+
+        case .orbQuickMenu:
+            return scopedControls.sorted { $0.rectPt.minY < $1.rectPt.minY }
+
+        case .settings:
+            var ordered: [KeyboardFocusItem] = []
+            // 1. Search field + clear button
+            if let searchField = fieldItem(.settingsSearch, radius: 9) {
+                ordered.append(searchField)
+            }
+            let clearBtn = scopedControls.first { $0.target == .control("settings:clear-search") }
+            if let clearBtn { ordered.append(clearBtn) }
+            // 2. Category rail items
+            let railItems = scopedControls.filter {
+                if case .control(let k) = $0.target { return k.hasPrefix("settings:cat:") }
+                return false
+            }
+            ordered.append(contentsOf: railItems)
+            // 3. Visible setting controls
+            let closeBtns = scopedControls.filter {
+                $0.target == .control("settings:close") || $0.target == .control("close-settings")
+            }
+            let bodyControls = scopedControls.filter { item in
+                guard case .control(let k) = item.target else { return false }
+                return k != "settings:clear-search"
+                    && !k.hasPrefix("settings:cat:")
+                    && k != "settings:close"
+                    && k != "close-settings"
+            }
+            ordered.append(contentsOf: bodyControls)
+            // 4. Done / Close
+            ordered.append(contentsOf: closeBtns)
+            return ordered
+
+        case .documentReview:
+            var ordered: [KeyboardFocusItem] = []
+            if let noteField = fieldItem(.documentReviewNote, radius: 10) {
+                ordered.append(noteField)
+            }
+            ordered.append(contentsOf: scopedControls)
+            return ordered
+
+        case .main:
+            var ordered: [KeyboardFocusItem] = []
+            // 1. Find-in-Thread bar (if open)
+            if let findField = fieldItem(.findInThread, radius: 14) {
+                ordered.append(findField)
+            }
+            // Partition main controls into logical regions: Sidebar -> Approval -> Composer+Capsule -> Active Slots -> Top Bar
+            let sidebarRight = CGFloat(scene.sidebarWidthPt) + 6
+            let topBarBottom: CGFloat = 46
+
+            var sidebarControls: [KeyboardFocusItem] = []
+            var approvalControls: [KeyboardFocusItem] = []
+            var capsuleControls: [KeyboardFocusItem] = []
+            var slotControls: [KeyboardFocusItem] = []
+            var topBarControls: [KeyboardFocusItem] = []
+
+            for item in scopedControls {
+                if let act = item.action, isApprovalHitAction(act) {
+                    approvalControls.append(item)
+                } else if !scene.capsuleRectPt.isEmpty && scene.capsuleRectPt.insetBy(dx: -8, dy: -36).contains(CGPoint(x: item.rectPt.midX, y: item.rectPt.midY)) {
+                    capsuleControls.append(item)
+                } else if item.rectPt.maxY <= topBarBottom {
+                    topBarControls.append(item)
+                } else if item.rectPt.midX <= sidebarRight && scene.sidebarWidthPt > 40 {
+                    sidebarControls.append(item)
+                } else {
+                    slotControls.append(item)
+                }
+            }
+
+            // 2. Sidebar controls (top to bottom)
+            ordered.append(contentsOf: sidebarControls.sorted { lhs, rhs in
+                if abs(lhs.rectPt.minY - rhs.rectPt.minY) > 4 { return lhs.rectPt.minY < rhs.rectPt.minY }
+                return lhs.rectPt.minX < rhs.rectPt.minX
+            })
+
+            // 3. Approval card buttons
+            ordered.append(contentsOf: approvalControls)
+
+            // 4. Composer + Capsule controls
+            if !state.voiceModeActive && !scene.composerRectPt.isEmpty {
+                let compRect = scene.capsuleRectPt.isEmpty ? scene.composerRectPt : scene.composerRectPt.insetBy(dx: -4, dy: -2)
+                ordered.append(KeyboardFocusItem(
+                    target: .composer,
+                    rectPt: compRect,
+                    cornerRadius: 10,
+                    action: .focusComposer
+                ))
+            }
+            ordered.append(contentsOf: capsuleControls.sorted { $0.rectPt.minX < $1.rectPt.minX })
+
+            // 5. Active slot secondary text fields (AppWindow filter, Document Review note) + slot controls
+            if let appFilter = fieldItem(.appWindowFilter, radius: 10) {
+                ordered.append(appFilter)
+            }
+            if let docNote = fieldItem(.documentReviewNote, radius: 10) {
+                ordered.append(docNote)
+            }
+            ordered.append(contentsOf: slotControls)
+
+            // 6. Top bar controls (left to right)
+            ordered.append(contentsOf: topBarControls.sorted { $0.rectPt.minX < $1.rectPt.minX })
+            return ordered
+        }
+    }
+
+    private static func isApprovalHitAction(_ action: HitAction) -> Bool {
+        switch action {
+        case .approveRequest, .denyRequest, .selectQuestionOption, .submitQuestionAnswers:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Infers the currently active `KeyboardFocusTarget` when `state.keyboardFocusTarget == nil`
+    /// so pressing `Tab` from an already-focused text field steps immediately to the next control.
+    public static func inferredCurrentTarget(
+        state: WorkspaceState,
+        commandPalette: CommandPaletteController,
+        selection: NativeTextSelectionController
+    ) -> KeyboardFocusTarget? {
+        if let explicit = state.keyboardFocusTarget { return explicit }
+        if state.newSessionSheet.isOpen {
+            if state.newSessionSheet.folderBrowserOpen && !state.newSessionSheet.browsingLocalDisk {
+                return .secondaryTextField(.newSessionFolderSearch)
+            }
+            return .secondaryTextField(.newSessionPrompt)
+        }
+        if state.pairHostSheet.isOpen {
+            return state.pairHostSheet.focusedField == .hostURL
+                ? .secondaryTextField(.pairHostURL)
+                : .secondaryTextField(.pairHostCode)
+        }
+        if commandPalette.isOpen {
+            return commandPalette.isInActionPanel
+                ? .secondaryTextField(.commandPaletteSubAction)
+                : .secondaryTextField(.commandPaletteQuery)
+        }
+        if state.settingsSearchFocused && state.companionSlots.contains(.settings) {
+            return .secondaryTextField(.settingsSearch)
+        }
+        if state.focusTarget == .documentReviewNote && state.documentReviewFeedbackOpenForKey != nil {
+            return .secondaryTextField(.documentReviewNote)
+        }
+        if state.appWindowFilterFocused && state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil {
+            return .secondaryTextField(.appWindowFilter)
+        }
+        if selection.searchOpen && (state.focusTarget == .findBar || !state.composerFocused) {
+            return .secondaryTextField(.findInThread)
+        }
+        if state.composerFocused {
+            return .composer
+        }
+        return nil
+    }
+
+    /// Zero-allocation lookup of the rendered focus-ring geometry for `target` in `scene`.
+    /// Avoids rebuilding `focusableItems` arrays/dictionaries/sorts on 120Hz animation frames.
+    private static func findFocusRingGeometry(
+        for target: KeyboardFocusTarget,
+        in scene: RenderScene,
+        state: WorkspaceState,
+        commandPalette: CommandPaletteController
+    ) -> (rectPt: CGRect, cornerRadius: Float)? {
+        let scope = activeScope(state: state, commandPalette: commandPalette)
+        switch target {
+        case .composer:
+            guard scope == .main, !state.voiceModeActive, !scene.composerRectPt.isEmpty else { return nil }
+            return (scene.composerRectPt, 14.0)
+
+        case .secondaryTextField(let fieldId):
+            guard isSecondaryFieldAllowed(fieldId, in: scope) else { return nil }
+            if (fieldId == .pairHostURL || fieldId == .pairHostCode) && state.pairHostSheet.isSubmitting { return nil }
+            if (fieldId == .newSessionPrompt || fieldId == .newSessionFolderSearch) && state.newSessionSheet.isSubmitting { return nil }
+            for field in scene.secondaryTextFields where field.id == fieldId {
+                let radius: Float
+                switch fieldId {
+                case .newSessionFolderSearch, .pairHostURL: radius = 9
+                case .pairHostCode: radius = 11
+                default: radius = 10
+                }
+                return (field.frameRectPt, radius)
+            }
+            return nil
+
+        case .control(let targetKey):
+            let windowSizePt = CGSize(
+                width: CGFloat(scene.windowSizePx.width) / CGFloat(max(1, scene.scale)),
+                height: CGFloat(scene.windowSizePx.height) / CGFloat(max(1, scene.scale))
+            )
+            let activeSid = scene.activeSessionId ?? state.activeSessionId
+            // Split optional `#N` duplicate occurrence suffix without allocating collections
+            let desiredBase: Substring
+            let desiredOcc: Int
+            if let hashIdx = targetKey.lastIndex(of: "#"),
+               let parsedOcc = Int(targetKey[targetKey.index(after: hashIdx)...]),
+               parsedOcc > 0 {
+                desiredBase = targetKey[..<hashIdx]
+                desiredOcc = parsedOcc
+            } else {
+                desiredBase = targetKey[...]
+                desiredOcc = 0
+            }
+            var matchedOcc = 0
+            for region in scene.hitRegions {
+                guard region.isEnabled else { continue }
+                guard isActionAllowed(region.action, in: scope) else { continue }
+                if scope == .orbQuickMenu, let orbRect = scene.orbQuickMenuRectPt {
+                    let mid = CGPoint(x: region.rectPt.midX, y: region.rectPt.midY)
+                    guard orbRect.insetBy(dx: -2, dy: -2).contains(mid) else { continue }
+                }
+                guard let baseKey = baseControlKey(
+                    for: region.action,
+                    rectPt: region.rectPt,
+                    windowSizePt: windowSizePt,
+                    sessionId: activeSid
+                ) else {
+                    continue
+                }
+                if baseKey[...] == desiredBase {
+                    if matchedOcc == desiredOcc {
+                        let radius: Float = max(6, min(12, Float(min(region.rectPt.width, region.rectPt.height)) * 0.28))
+                        return (region.rectPt, radius)
+                    }
+                    matchedOcc += 1
+                }
+            }
+            return nil
+        }
+    }
+
+    /// Renders a crisp, understated monochrome keyboard focus ring (`1.5pt` neutral outline, zero amber)
+    /// strictly when `state.keyboardFocusTarget != nil`. Zero-collection-allocation hot path; preserves 0Hz idle suspension.
+    public static func renderFocusRingIfActive(
+        ctx: RenderContext,
+        scene: RenderScene,
+        state: WorkspaceState,
+        commandPalette: CommandPaletteController
+    ) {
+        guard let target = state.keyboardFocusTarget else { return }
+        guard let focused = findFocusRingGeometry(for: target, in: scene, state: state, commandPalette: commandPalette),
+              !focused.rectPt.isNull,
+              focused.rectPt.width >= 2,
+              focused.rectPt.height >= 2 else {
+            return
+        }
+        let prevLayer = ctx.activeLayer
+        ctx.activeLayer = .skyTop
+        let pal = ctx.pal
+        let r = focused.rectPt.insetBy(dx: -1.5, dy: -1.5)
+        let outerHalo = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.14),
+            SIMD4<Float>(0.07, 0.08, 0.11, 0.12),
+            pal.light
+        )
+        let ringStroke = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.58),
+            SIMD4<Float>(0.07, 0.08, 0.11, 0.54),
+            pal.light
+        )
+        // Soft whisper outer halo + crisp 1.5pt neutral monochrome outline (zero amber!)
+        ctx.addSolidRect(
+            x: Float(r.minX) - 1.5,
+            y: Float(r.minY) - 1.5,
+            w: Float(r.width) + 3.0,
+            h: Float(r.height) + 3.0,
+            radius: focused.cornerRadius + 3.0,
+            fill: .zero,
+            border: outerHalo,
+            borderWidth: 1.5,
+            opacity: 1.0
+        )
+        ctx.addSolidRect(
+            x: Float(r.minX),
+            y: Float(r.minY),
+            w: Float(r.width),
+            h: Float(r.height),
+            radius: focused.cornerRadius + 1.5,
+            fill: .zero,
+            border: ringStroke,
+            borderWidth: 1.5,
+            opacity: 1.0
+        )
+        ctx.activeLayer = prevLayer
+    }
+}

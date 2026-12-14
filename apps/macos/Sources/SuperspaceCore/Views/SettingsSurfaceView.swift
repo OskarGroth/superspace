@@ -514,68 +514,42 @@ public enum SettingsSurfaceView {
             let rightReserve: Float = hasClear ? (clearSize + 14) : 10
             let textX = iconX + 18
             let maxQueryW = max(40, usableW - (textX - originX) - rightReserve)
-
-            if searchQuery.isEmpty {
-                let placeholder = atlas.truncateSingleLine(
-                    text: "Search settings…",
-                    role: .regular,
-                    sizePt: 12.2,
-                    maxWidthPt: CGFloat(maxQueryW)
-                )
-                ctx.drawLine(
-                    placeholder,
-                    x: textX,
-                    y: textY,
-                    role: .regular,
-                    sizePt: 12.2,
-                    color: pal.textMuted,
-                    opacity: alpha * 0.74,
-                    clipPx: slotClip
-                )
-            } else {
-                let fitted = atlas.truncateSingleLine(
-                    text: searchQuery,
-                    role: .regular,
-                    sizePt: 12.2,
-                    maxWidthPt: CGFloat(maxQueryW)
-                )
-                ctx.drawLine(
-                    fitted,
-                    x: textX,
-                    y: textY,
-                    role: .regular,
-                    sizePt: 12.2,
-                    color: pal.textPrimary,
-                    opacity: alpha * 0.96,
-                    clipPx: slotClip
-                )
-                if state.settingsSearchFocused && state.caretBlinkVisible {
-                    let qW = Float(atlas.measureWidth(text: fitted, role: .regular, sizePt: 12.2))
-                    ctx.addSolidRect(
-                        x: min(originX + usableW - rightReserve - 1, textX + qW + 1),
-                        y: searchY + 7,
-                        w: 1.5,
-                        h: searchH - 14,
-                        radius: 0.75,
-                        fill: pal.textPrimary,
-                        opacity: alpha * 0.90,
-                        clipPx: slotClip
-                    )
-                }
-            }
-
-            if state.settingsSearchFocused && searchQuery.isEmpty && state.caretBlinkVisible {
-                ctx.addSolidRect(
-                    x: textX,
-                    y: searchY + 7,
-                    w: 1.5,
-                    h: searchH - 14,
-                    radius: 0.75,
-                    fill: pal.textPrimary,
-                    opacity: alpha * 0.90,
-                    clipPx: slotClip
-                )
-            }
+            let searchTextRect = CGRect(
+                x: CGFloat(textX),
+                y: CGFloat(searchY + 5),
+                width: CGFloat(maxQueryW),
+                height: CGFloat(max(16, searchH - 10))
+            )
+            let sr = TextEditorRenderer.renderSingleLine(
+                ctx: ctx,
+                editor: state.settingsSearchEditor,
+                textRectPt: searchTextRect,
+                placeholder: "Search settings…",
+                placeholderColor: pal.textMuted,
+                placeholderOpacity: alpha * 0.74,
+                textColor: pal.textPrimary,
+                textOpacity: alpha * 0.96,
+                focused: state.settingsSearchFocused,
+                caretBlinkVisible: state.caretBlinkVisible,
+                role: .regular,
+                fontSizePt: 12.2,
+                outerClipPx: slotClip
+            )
+            ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+                id: .settingsSearch,
+                kind: .search,
+                title: "Search Settings",
+                placeholder: "Search settings…",
+                frameRectPt: searchRect,
+                textRectPt: searchTextRect,
+                caretRectPt: sr.caretRectPt,
+                role: .regular,
+                fontSizePt: 12.2,
+                lineHeightPt: 16.0,
+                isMultiline: false,
+                scrollX: sr.clampedScrollX,
+                scrollY: 0
+            ))
 
             // Focus hit region covers search well (except clear button, registered after so it wins in reverse painter order)
             appendHit(searchRect, action: .focusSettingsSearch, clipTo: slotRect)

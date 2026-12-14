@@ -960,29 +960,50 @@ public enum SceneBuilder {
 
         if state.newSessionSheet.isOpen {
             let hostLabel = state.hostURL.host ?? "localhost"
+            let folderSearchFocused: Bool = {
+                guard state.newSessionSheet.folderBrowserOpen && !state.newSessionSheet.browsingLocalDisk else { return false }
+                if let kb = state.keyboardFocusTarget { return kb == .secondaryTextField(.newSessionFolderSearch) }
+                return true
+            }()
+            let promptFocused: Bool = {
+                guard !state.newSessionSheet.folderBrowserOpen else { return false }
+                if let kb = state.keyboardFocusTarget { return kb == .secondaryTextField(.newSessionPrompt) }
+                return true
+            }()
             let result = ModalSheetsView.renderNewSessionSheet(
                 ctx: ctx,
                 sheet: state.newSessionSheet,
                 hostLabel: hostLabel,
                 elapsedTime: state.elapsedTime,
                 windowW: W,
-                windowH: H
+                windowH: H,
+                caretBlinkVisible: state.caretBlinkVisible,
+                promptFocused: promptFocused,
+                folderSearchFocused: folderSearchFocused
             )
             for hit in result.hitRegions {
-                ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action)))
+                ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action), isEnabled: hit.isEnabled))
             }
             modalPromptRectPt = result.promptFieldRectPt
         } else if state.pairHostSheet.isOpen {
+            let pairFieldFocused: Bool = {
+                if let kb = state.keyboardFocusTarget {
+                    return kb == .secondaryTextField(.pairHostURL) || kb == .secondaryTextField(.pairHostCode)
+                }
+                return true
+            }()
             let result = ModalSheetsView.renderPairHostSheet(
                 ctx: ctx,
                 sheet: state.pairHostSheet,
                 hostURLString: state.hostURL.absoluteString,
                 elapsedTime: state.elapsedTime,
                 windowW: W,
-                windowH: H
+                windowH: H,
+                caretBlinkVisible: state.caretBlinkVisible,
+                textFieldFocused: pairFieldFocused
             )
             for hit in result.hitRegions {
-                ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action)))
+                ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action), isEnabled: hit.isEnabled))
             }
             modalPromptRectPt = result.promptFieldRectPt
         } else if commandPalette.isOpen {
@@ -1029,8 +1050,9 @@ public enum SceneBuilder {
         let sidebarTrackXPt: Float? = splitChromeAlpha > 0.5 ? (Float(sidebarRect.width) - 56.0 * expClamped) : nil
         let chatTrackXPt: Float? = (displayCount > 0 && companionPresence > 0.25 && splitChatAlpha > 0.5) ? (Float(chatRect.maxX) + 1.5) : nil
 
-        return RenderScene(
+        let scene = RenderScene(
             hitRegions: ctx.hitRegions,
+            secondaryTextFields: ctx.secondaryTextFields,
             composerRectPt: composerOut.inputRectPt,
             composerCaretRectPt: composerOut.caretRectPt,
             composerDesiredHeightPt: composerOut.desiredHeightPt,
@@ -1094,6 +1116,13 @@ public enum SceneBuilder {
             isWorking: state.livePhase == "working",
             shaderSceneIndex: shaderIdx
         )
+        KeyboardFocusNavigator.renderFocusRingIfActive(
+            ctx: ctx,
+            scene: scene,
+            state: state,
+            commandPalette: commandPalette
+        )
+        return scene
     }
 
     /// Computes the on-screen rect for the collapsed Ambient Floating Orb / Sky Capsule.

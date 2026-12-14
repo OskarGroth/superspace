@@ -13,11 +13,28 @@ public struct NewSessionSheetState {
     public var selectedBackendIndex: Int
     public var modes: [(label: String, id: String)]
     public var selectedModeIndex: Int
-    public var promptText: String
+    public var promptEditor: TextEditorState
+    public var promptText: String {
+        get { promptEditor.text }
+        set {
+            if newValue != promptEditor.text {
+                promptEditor.setText(newValue, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
     public var errorMessage: String?
     public var isSubmitting: Bool
     public var folderBrowserOpen: Bool
-    public var folderSearchQuery: String
+    public var folderSearchEditor: TextEditorState
+    public var folderSearchQuery: String {
+        get { folderSearchEditor.text }
+        set {
+            let clean = TextEditorState.sanitizeSingleLine(newValue)
+            if clean != folderSearchEditor.text {
+                folderSearchEditor.setText(clean, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
     public var folderScrollY: Float
     public var folderHighlightIndex: Int
     public var browsingLocalDisk: Bool
@@ -67,11 +84,11 @@ public struct NewSessionSheetState {
         self.selectedBackendIndex = selectedBackendIndex
         self.modes = modes
         self.selectedModeIndex = selectedModeIndex
-        self.promptText = promptText
+        self.promptEditor = TextEditorState(text: promptText)
         self.errorMessage = errorMessage
         self.isSubmitting = isSubmitting
         self.folderBrowserOpen = folderBrowserOpen
-        self.folderSearchQuery = folderSearchQuery
+        self.folderSearchEditor = TextEditorState(text: TextEditorState.sanitizeSingleLine(folderSearchQuery))
         self.folderScrollY = folderScrollY
         self.folderHighlightIndex = folderHighlightIndex
         self.browsingLocalDisk = browsingLocalDisk
@@ -136,7 +153,15 @@ public struct NewSessionSheetState {
     }
 
     public mutating func updateFolderSearch(_ next: String) {
-        folderSearchQuery = next
+        let clean = TextEditorState.sanitizeSingleLine(next)
+        if clean != folderSearchEditor.text {
+            folderSearchEditor.setText(clean, selectEnd: true, recordUndo: false)
+        }
+        folderHighlightIndex = 0
+        folderScrollY = 0
+    }
+
+    public mutating func noteFolderSearchEdited() {
         folderHighlightIndex = 0
         folderScrollY = 0
     }
@@ -284,13 +309,13 @@ public struct NewSessionSheetState {
 
     public mutating func appendPromptText(_ text: String) {
         guard !text.isEmpty else { return }
-        promptText.append(text)
+        promptEditor.insertText(text)
         errorMessage = nil
     }
 
     public mutating func backspacePrompt() {
-        guard !promptText.isEmpty else { return }
-        promptText.removeLast()
+        guard !promptEditor.isEmpty else { return }
+        promptEditor.apply(.deleteBackward)
         errorMessage = nil
     }
 
@@ -333,11 +358,11 @@ public struct NewSessionSheetState {
         }
         self.selectedModeIndex = max(0, min(modes.count - 1, selectedModeIndex))
 
-        self.promptText = ""
+        self.promptEditor.reset(text: "")
         self.errorMessage = nil
         self.isSubmitting = false
         self.folderBrowserOpen = false
-        self.folderSearchQuery = ""
+        self.folderSearchEditor.reset(text: "")
         self.folderScrollY = 0
         self.folderHighlightIndex = self.selectedFolderIndex
         self.browsingLocalDisk = false
@@ -354,8 +379,25 @@ public struct PairHostSheetState: Equatable, Sendable {
     }
 
     public var isOpen: Bool
-    public var hostURLText: String
-    public var codeDigits: String
+    public var hostURLEditor: TextEditorState
+    public var hostURLText: String {
+        get { hostURLEditor.text }
+        set {
+            let clean = TextEditorState.sanitizeSingleLine(newValue, stripNewlines: true)
+            if clean != hostURLEditor.text {
+                hostURLEditor.setText(clean, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
+    public var codeEditor: TextEditorState
+    public var codeDigits: String {
+        get { codeEditor.text }
+        set {
+            if newValue != codeEditor.text {
+                codeEditor.setText(newValue, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
     public var focusedField: FocusedField
     public var statusMessage: String?
     public var isError: Bool
@@ -375,12 +417,24 @@ public struct PairHostSheetState: Equatable, Sendable {
         isSubmitting: Bool = false
     ) {
         self.isOpen = isOpen
-        self.hostURLText = hostURLText
-        self.codeDigits = Self.sanitizeInitialSecret(codeDigits)
+        self.hostURLEditor = TextEditorState(text: TextEditorState.sanitizeSingleLine(hostURLText, stripNewlines: true))
+        var secureEditor = TextEditorState(text: Self.sanitizeInitialSecret(codeDigits))
+        secureEditor.undoDisabled = true
+        self.codeEditor = secureEditor
         self.focusedField = focusedField
         self.statusMessage = statusMessage
         self.isError = isError
         self.isSubmitting = isSubmitting
+    }
+
+    public static func == (lhs: PairHostSheetState, rhs: PairHostSheetState) -> Bool {
+        lhs.isOpen == rhs.isOpen
+            && lhs.hostURLText == rhs.hostURLText
+            && lhs.codeDigits == rhs.codeDigits
+            && lhs.focusedField == rhs.focusedField
+            && lhs.statusMessage == rhs.statusMessage
+            && lhs.isError == rhs.isError
+            && lhs.isSubmitting == rhs.isSubmitting
     }
 
     /// Returns a validated lowercase 32-hex single-use pair token when `codeDigits` holds one.
@@ -431,34 +485,43 @@ public struct PairHostSheetState: Equatable, Sendable {
         guard !isSubmitting, !input.isEmpty else { return }
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. `#pair-code=<32hex>` or `pair-code=<32hex>` link (extracts origin + 32-hex token)
+        // 1. `#pair-code=<32hex>` or `pair-code=<32hex>` link (extracts origin + 32-hex token; wipes URL undo history!)
         if let token = Self.extractPairToken(from: trimmed) {
             if let origin = Self.extractOrigin(from: trimmed) {
-                hostURLText = origin
+                hostURLEditor.reset(text: origin)
+            } else {
+                hostURLEditor.clearUndoHistory()
             }
-            codeDigits = token
+            codeEditor.undoDisabled = true
+            codeEditor.reset(text: token)
             clearErrorIfNeeded()
             return
         }
 
-        // 2. `#pair=<64hex>` link or standalone 64-hex install key
+        // 2. `#pair=<64hex>` link or standalone 64-hex install key (wipes URL undo history!)
         if let key = Self.extractDirectKey(from: trimmed) {
             if let origin = Self.extractOrigin(from: trimmed) {
-                hostURLText = origin
+                hostURLEditor.reset(text: origin)
+            } else {
+                hostURLEditor.clearUndoHistory()
             }
-            codeDigits = key
+            codeEditor.undoDisabled = true
+            codeEditor.reset(text: key)
             clearErrorIfNeeded()
             return
         }
 
         // 3. Standalone 32-hex token (e.g., copied directly from a QR token)
         if trimmed.count == Self.pairTokenLength && Self.isASCIIHex(trimmed) {
-            codeDigits = trimmed.lowercased()
+            codeEditor.undoDisabled = true
+            codeEditor.reset(text: trimmed.lowercased())
+            hostURLEditor.clearUndoHistory()
             clearErrorIfNeeded()
             return
         }
 
-        // 4. Focused Host URL field
+        // 4. Focused Host URL field — route through credential-checking pre-commit path so split pastes/typing
+        //    NEVER store credentials in hostURLEditor or its undo stack!
         if focusedField == .hostURL {
             let cleaned = String(input.filter { ch in
                 !ch.isNewline && ch.unicodeScalars.allSatisfy {
@@ -474,25 +537,174 @@ public struct PairHostSheetState: Equatable, Sendable {
                 trimmedClean.hasPrefix("127.0.0.1")
             )
             if looksLikePastedHost {
-                hostURLText = trimmedClean
+                applyHostURLValue(trimmedClean)
             } else {
-                hostURLText.append(cleaned)
+                insertHostURLText(cleaned, replacementRangeUTF16: nil)
             }
-            clearErrorIfNeeded()
             return
         }
 
-        // 5. Focused Code field: 6-digit numeric entry
+        // 5. Focused Code field: 6-digit numeric entry (supports mid-string insertion & selection replace; undo disabled!)
         let digits = input.filter { $0.isASCII && $0.isNumber }
         guard !digits.isEmpty else { return }
+        codeEditor.undoDisabled = true
         if codeDigits.count > Self.maxCodeLength || !codeDigits.allSatisfy({ $0.isASCII && $0.isNumber }) {
-            codeDigits = String(digits.prefix(Self.maxCodeLength))
+            codeEditor.reset(text: String(digits.prefix(Self.maxCodeLength)))
         } else {
-            let remaining = Self.maxCodeLength - codeDigits.count
-            guard remaining > 0 else { return }
-            codeDigits.append(contentsOf: digits.prefix(remaining))
+            codeEditor.insertSingleLineText(digits, maxLength: Self.maxCodeLength, stripNewlines: true)
         }
         clearErrorIfNeeded()
+    }
+
+    /// Computes the proposed resulting string of applying `inserted` to `hostURLEditor` without mutating state.
+    private func proposedHostURLAfterInserting(_ inserted: String, replacementRangeUTF16: NSRange?) -> String {
+        let sanitized = TextEditorState.sanitizeSingleLine(inserted, stripNewlines: true)
+        var probe = hostURLEditor
+        probe.undoDisabled = true
+        probe.insertSingleLineText(sanitized, replacementRangeUTF16: replacementRangeUTF16, stripNewlines: true)
+        return probe.text
+    }
+
+    /// Extracts an embedded credential from `raw` into `codeEditor`, sanitizes `hostURLEditor` with `reset` (zero undo history!),
+    /// and returns `true` if a credential was extracted.
+    private mutating func extractEmbeddedCredentialIfPresent(from raw: String) -> Bool {
+        let normalized = TextEditorState.sanitizeSingleLine(raw, stripNewlines: true)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let token = Self.extractPairToken(from: normalized) {
+            if let origin = Self.extractOrigin(from: normalized) {
+                hostURLEditor.reset(text: origin)
+            } else {
+                hostURLEditor.reset(text: "")
+            }
+            codeEditor.undoDisabled = true
+            codeEditor.reset(text: token)
+            clearErrorIfNeeded()
+            return true
+        }
+        if let key = Self.extractDirectKey(from: normalized) {
+            if let origin = Self.extractOrigin(from: normalized) {
+                hostURLEditor.reset(text: origin)
+            } else {
+                hostURLEditor.reset(text: "")
+            }
+            codeEditor.undoDisabled = true
+            codeEditor.reset(text: key)
+            clearErrorIfNeeded()
+            return true
+        }
+        if normalized.count == Self.pairTokenLength && Self.isASCIIHex(normalized) {
+            // Wipe ANY split-token prefix from hostURLEditor & discard undo history completely!
+            hostURLEditor.reset(text: "")
+            codeEditor.undoDisabled = true
+            codeEditor.reset(text: normalized.lowercased())
+            clearErrorIfNeeded()
+            return true
+        }
+        return false
+    }
+
+    /// Strips any embedded `#pair=` / `#pair-code=` / query credentials from a host URL string so launch args
+    /// or placeholders can NEVER disclose credentials in plaintext rendering or AX.
+    public static func sanitizeHostOrigin(_ rawURL: String) -> String {
+        let clean = TextEditorState.sanitizeSingleLine(rawURL, stripNewlines: true)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let origin = extractOrigin(from: clean) {
+            return origin
+        }
+        if containsEmbeddedCredential(clean) {
+            return ""
+        }
+        if let hashIdx = clean.firstIndex(of: "#") {
+            return String(clean[..<hashIdx])
+        }
+        return clean
+    }
+
+    /// Credential-safe full replacement for `hostURLEditor` (used by AX `setAccessibilityValue`, paste, and direct setters).
+    /// Normalizes newlines and extracts `#pair-code=` / `#pair=` / standalone 32/64-hex secrets BEFORE committing
+    /// so secrets NEVER enter `hostURLEditor` or its undo history!
+    public mutating func applyHostURLValue(_ value: String) {
+        guard !isSubmitting else { return }
+        let clean = TextEditorState.sanitizeSingleLine(value, stripNewlines: true)
+        if extractEmbeddedCredentialIfPresent(from: clean) {
+            return
+        }
+        hostURLEditor.setText(clean, selectEnd: true, recordUndo: true)
+        clearErrorIfNeeded()
+    }
+
+    /// Credential-safe incremental insertion for `hostURLEditor` (used by `NSTextInputClient.insertText`, paste, and AX `setAccessibilitySelectedText`).
+    /// Inspects the normalized proposed string BEFORE mutating `hostURLEditor` so split-paste/typed credentials NEVER enter undo history
+    /// and a bare 32-hex fragment pasted after `https://b.ts.net/#pair-code=` preserves origin B instead of wiping host!
+    public mutating func insertHostURLText(_ inserted: String, replacementRangeUTF16: NSRange? = nil) {
+        guard !isSubmitting else { return }
+        let cleanInserted = TextEditorState.sanitizeSingleLine(inserted, stripNewlines: true)
+        if Self.extractOrigin(from: cleanInserted) != nil && extractEmbeddedCredentialIfPresent(from: cleanInserted) {
+            return
+        }
+        let proposed = proposedHostURLAfterInserting(cleanInserted, replacementRangeUTF16: replacementRangeUTF16)
+        if extractEmbeddedCredentialIfPresent(from: proposed) {
+            return
+        }
+        if extractEmbeddedCredentialIfPresent(from: cleanInserted) {
+            return
+        }
+        hostURLEditor.insertSingleLineText(cleanInserted, replacementRangeUTF16: replacementRangeUTF16, stripNewlines: true)
+        clearErrorIfNeeded()
+    }
+
+    /// Credential-safe IME preedit for `hostURLEditor`: blocks credential-bearing preedit from reaching `hostURLEditor` / CoreText / AX / IME queries!
+    public mutating func setHostURLMarkedText(
+        _ marked: String,
+        selectedRangeUTF16: NSRange,
+        replacementRangeUTF16: NSRange? = nil
+    ) {
+        guard !isSubmitting else { return }
+        let cleanMarked = TextEditorState.sanitizeSingleLine(marked, stripNewlines: true)
+        if Self.extractOrigin(from: cleanMarked) != nil && extractEmbeddedCredentialIfPresent(from: cleanMarked) {
+            return
+        }
+        let proposed = proposedHostURLAfterInserting(cleanMarked, replacementRangeUTF16: replacementRangeUTF16)
+        if extractEmbeddedCredentialIfPresent(from: proposed) {
+            return
+        }
+        if extractEmbeddedCredentialIfPresent(from: cleanMarked) {
+            return
+        }
+        hostURLEditor.setSingleLineMarkedText(cleanMarked, selectedRangeUTF16: selectedRangeUTF16, replacementRangeUTF16: replacementRangeUTF16)
+        clearErrorIfNeeded()
+    }
+
+    /// Credential-safe cut for `hostURLEditor`: checks whether cutting selection assembles a hidden credential in the remainder!
+    public mutating func cutHostURLSelectedText() -> String? {
+        guard !isSubmitting else { return nil }
+        var probe = hostURLEditor
+        probe.undoDisabled = true
+        let cut = probe.cutSelectedText()
+        if extractEmbeddedCredentialIfPresent(from: probe.text) {
+            return cut
+        }
+        let actualCut = hostURLEditor.cutSelectedText()
+        if actualCut != nil {
+            clearErrorIfNeeded()
+        }
+        return actualCut
+    }
+
+    public static func containsEmbeddedCredential(_ text: String) -> Bool {
+        let clean = TextEditorState.sanitizeSingleLine(text, stripNewlines: true)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if extractPairToken(from: clean) != nil { return true }
+        if extractDirectKey(from: clean) != nil { return true }
+        if clean.count == pairTokenLength && isASCIIHex(clean) { return true }
+        return false
+    }
+
+    /// Immediately wipes the pairing credential and all undo/redo history from memory (including URL undo history).
+    public mutating func clearSecretImmediately() {
+        codeEditor.undoDisabled = true
+        codeEditor.reset(text: "")
+        hostURLEditor.clearUndoHistory()
     }
 
     /// Backward-compatible alias delegating to `handleInput(_:)`.
@@ -502,20 +714,126 @@ public struct PairHostSheetState: Equatable, Sendable {
 
     /// Deletes one character from the focused field (or clears an entire pasted 32/64-hex credential at once).
     public mutating func handleBackspace() {
+        applyCommand(.deleteBackward)
+    }
+
+    /// Applies a `TextEditorCommand` (cursor movement, selection, delete, undo/redo) to the focused Pair Host field.
+    /// Secure `codeEditor` clears pasted 32/64-hex tokens atomically on delete and never leaks plaintext via IME/clipboard.
+    public mutating func applyCommand(_ command: TextEditorCommand) {
         guard !isSubmitting else { return }
         switch focusedField {
         case .hostURL:
-            guard !hostURLText.isEmpty else { return }
-            hostURLText.removeLast()
+            // Probe mutation first so deletion/cut/undo that assembles a credential NEVER enters plaintext storage or undo history!
+            var probe = hostURLEditor
+            probe.undoDisabled = true
+            probe.applySingleLine(command)
+            if extractEmbeddedCredentialIfPresent(from: probe.text) {
+                return
+            }
+            let prev = hostURLEditor.text
+            hostURLEditor.applySingleLine(command)
+            if hostURLEditor.text != prev {
+                clearErrorIfNeeded()
+            }
         case .code:
-            guard !codeDigits.isEmpty else { return }
-            if codeDigits.count > Self.maxCodeLength || !codeDigits.allSatisfy({ $0.isASCII && $0.isNumber }) {
-                codeDigits = ""
-            } else {
-                codeDigits.removeLast()
+            // SECURITY INVARIANT: Never allow Undo/Redo to resurrect cleared pairing secrets!
+            if command == .undo || command == .redo {
+                return
+            }
+            codeEditor.undoDisabled = true
+            let isTokenMode = codeDigits.count > Self.maxCodeLength
+                || !codeDigits.allSatisfy({ $0.isASCII && $0.isNumber })
+            switch command {
+            case .deleteBackward, .deleteForward, .deleteWordBackward, .deleteWordForward,
+                 .deleteToBeginningOfLine, .deleteToEndOfLine:
+                if isTokenMode {
+                    codeEditor.reset(text: "")
+                    clearErrorIfNeeded()
+                    return
+                }
+            default:
+                break
+            }
+            let prev = codeEditor.text
+            codeEditor.applySingleLine(command)
+            if codeEditor.text != prev {
+                clearErrorIfNeeded()
             }
         }
-        clearErrorIfNeeded()
+    }
+
+    /// Maps a pointer click inside the 6-cell secure pairing code strip to exact UTF-16 caret / selection offsets.
+    public mutating func handleCodePointerDown(
+        at pointPt: CGPoint,
+        in rectPt: CGRect,
+        clickCount: Int,
+        shiftHeld: Bool
+    ) {
+        let isDigitCells = codeDigits.count <= Self.maxCodeLength
+            && codeDigits.allSatisfy { $0.isASCII && $0.isNumber }
+        guard isDigitCells, rectPt.width > 1 else {
+            if clickCount >= 2 {
+                codeEditor.applySingleLine(.selectAll)
+            }
+            return
+        }
+        if clickCount >= 2 {
+            codeEditor.applySingleLine(.selectAll)
+            return
+        }
+        let targetOffset = Self.digitCellUTF16Offset(atX: pointPt.x, in: rectPt, digitCount: codeDigits.count)
+        if shiftHeld {
+            let anchor = codeEditor.selectionAnchorUTF16
+            let lo = min(anchor, targetOffset)
+            let hi = max(anchor, targetOffset)
+            codeEditor.setSelection(utf16Range: lo..<hi, anchor: anchor)
+        } else {
+            codeEditor.setSelection(utf16Range: targetOffset..<targetOffset, anchor: targetOffset)
+        }
+    }
+
+    public mutating func handleCodePointerDrag(to pointPt: CGPoint, in rectPt: CGRect) {
+        let isDigitCells = codeDigits.count <= Self.maxCodeLength
+            && codeDigits.allSatisfy { $0.isASCII && $0.isNumber }
+        guard isDigitCells, rectPt.width > 1 else { return }
+        let targetOffset = Self.digitCellUTF16Offset(atX: pointPt.x, in: rectPt, digitCount: codeDigits.count)
+        let anchor = codeEditor.selectionAnchorUTF16
+        let lo = min(anchor, targetOffset)
+        let hi = max(anchor, targetOffset)
+        codeEditor.setSelection(utf16Range: lo..<hi, anchor: anchor)
+    }
+
+    /// Computes exact per-cell rectangles matching `ModalSheetsView.renderPairHostSheet` (including 8pt cell gaps and 14pt center gap).
+    public static func digitCellRects(in stripRectPt: CGRect) -> [CGRect] {
+        let cellCount = Self.maxCodeLength
+        let cellGap: CGFloat = 8
+        let midGroupGap: CGFloat = 14
+        let totalGaps = cellGap * 4 + midGroupGap
+        let cellW = max(8, (stripRectPt.width - totalGaps) / CGFloat(cellCount))
+        var rects: [CGRect] = []
+        rects.reserveCapacity(cellCount)
+        var curX = stripRectPt.minX
+        for i in 0..<cellCount {
+            if i == 3 {
+                curX += midGroupGap - cellGap
+            }
+            rects.append(CGRect(x: curX, y: stripRectPt.minY, width: cellW, height: stripRectPt.height))
+            curX += cellW + cellGap
+        }
+        return rects
+    }
+
+    private static func digitCellUTF16Offset(atX x: CGFloat, in rectPt: CGRect, digitCount: Int) -> Int {
+        let count = max(0, min(Self.maxCodeLength, digitCount))
+        guard count > 0 else { return 0 }
+        let cells = digitCellRects(in: rectPt)
+        for (i, cell) in cells.enumerated() {
+            if i >= count { return count }
+            if x < cell.midX {
+                return i
+            }
+        }
+        return count
     }
 
     /// Backward-compatible alias delegating to `handleBackspace()`.
@@ -528,8 +846,9 @@ public struct PairHostSheetState: Equatable, Sendable {
     }
 
     public mutating func reset(hostURL: String = "") {
-        hostURLText = hostURL
-        codeDigits = ""
+        hostURLEditor.reset(text: Self.sanitizeHostOrigin(hostURL))
+        codeEditor.undoDisabled = true
+        codeEditor.reset(text: "")
         focusedField = .code
         statusMessage = nil
         isError = false
@@ -564,11 +883,11 @@ public struct PairHostSheetState: Equatable, Sendable {
 
     private static let pairCodeRegex = try? NSRegularExpression(
         pattern: #"(?:^|[#?&])pair-code=([0-9a-fA-F]{32})(?:$|[^0-9a-fA-F])"#,
-        options: []
+        options: [.caseInsensitive]
     )
     private static let directKeyParamRegex = try? NSRegularExpression(
         pattern: #"(?:^|[#?&])pair=([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])"#,
-        options: []
+        options: [.caseInsensitive]
     )
     private static let standaloneKeyRegex = try? NSRegularExpression(
         pattern: #"(?:^|[^0-9a-fA-F])([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])"#,
@@ -586,11 +905,11 @@ public struct PairHostSheetState: Equatable, Sendable {
         return String(text[swiftRange]).lowercased()
     }
 
-    private static func extractPairToken(from text: String) -> String? {
+    public static func extractPairToken(from text: String) -> String? {
         firstCapture(pairCodeRegex, in: text)
     }
 
-    private static func extractDirectKey(from text: String) -> String? {
+    public static func extractDirectKey(from text: String) -> String? {
         if let param = firstCapture(directKeyParamRegex, in: text) {
             return param
         }
@@ -623,6 +942,7 @@ public enum ModalSheetHitAction: Equatable, Sendable {
     case selectNewSessionFolder(Int)
     case cycleNewSessionFolder(Int)
     case toggleNewSessionFolderBrowser
+    case focusNewSessionFolderSearch
     case toggleNewSessionLocalBrowse
     case navigateLocalDir(String)
     case selectLocalDirAsFolder(String)
@@ -638,10 +958,12 @@ public enum ModalSheetHitAction: Equatable, Sendable {
 public struct ModalSheetHitRegion: Equatable, Sendable {
     public let rectPt: CGRect
     public let action: ModalSheetHitAction
+    public let isEnabled: Bool
 
-    public init(rectPt: CGRect, action: ModalSheetHitAction) {
+    public init(rectPt: CGRect, action: ModalSheetHitAction, isEnabled: Bool = true) {
         self.rectPt = rectPt
         self.action = action
+        self.isEnabled = isEnabled
     }
 }
 
@@ -658,7 +980,10 @@ public enum ModalSheetsView {
         hostLabel: String,
         elapsedTime: Double,
         windowW: Float,
-        windowH: Float
+        windowH: Float,
+        caretBlinkVisible: Bool = true,
+        promptFocused: Bool? = nil,
+        folderSearchFocused: Bool? = nil
     ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?) {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -746,38 +1071,54 @@ public enum ModalSheetsView {
 
         let browseBtnW: Float = 66
         let folderBarW = innerW - browseBtnW - 6
+        let folderBarRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(folderBarW), height: CGFloat(folderBarH))
+        let isFolderSearchActive = sheet.folderBrowserOpen && !sheet.browsingLocalDisk
+        let isFolderSearchFocused = folderSearchFocused ?? isFolderSearchActive
         UIPrimitives.drawTextWell(
             ctx: ctx,
             x: innerX, y: cy, w: folderBarW, h: folderBarH,
-            focused: sheet.folderBrowserOpen, radius: 9, clipPx: sheetClip
+            focused: isFolderSearchFocused, radius: 9, clipPx: sheetClip
         )
 
-        let caretAlphaPreview: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.92 : 0.18
-        if sheet.folderBrowserOpen && !sheet.browsingLocalDisk {
-            let searchDisplay = sheet.folderSearchQuery.isEmpty
-                ? "Filter \(sheet.folders.count) workspaces…"
-                : sheet.folderSearchQuery
-            let truncSearch = atlas.truncateSingleLine(
-                text: searchDisplay,
+        if isFolderSearchActive {
+            let searchTextRect = CGRect(
+                x: CGFloat(innerX + 11),
+                y: CGFloat(cy + 6),
+                width: CGFloat(max(60, folderBarW - 22)),
+                height: CGFloat(max(16, folderBarH - 12))
+            )
+            let searchPlaceholder = "Filter \(sheet.folders.count) workspaces…"
+            let sr = TextEditorRenderer.renderSingleLine(
+                ctx: ctx,
+                editor: sheet.folderSearchEditor,
+                textRectPt: searchTextRect,
+                placeholder: searchPlaceholder,
+                placeholderColor: pal.skyTextMuted,
+                placeholderOpacity: 0.62,
+                textColor: pal.skyTextPrimary,
+                textOpacity: 0.96,
+                focused: isFolderSearchFocused,
+                caretBlinkVisible: caretBlinkVisible,
                 role: .regular,
-                sizePt: 12.2,
-                maxWidthPt: CGFloat(max(60, folderBarW - 24))
+                fontSizePt: 12.2,
+                outerClipPx: sheetClip
             )
-            ctx.drawLine(
-                truncSearch,
-                x: innerX + 11, y: cy + (folderBarH - 14.5) * 0.5,
-                role: .regular, sizePt: 12.2,
-                color: sheet.folderSearchQuery.isEmpty ? pal.skyTextMuted : pal.skyTextPrimary,
-                opacity: sheet.folderSearchQuery.isEmpty ? 0.62 : 0.96,
-                clipPx: sheetClip
-            )
-            let caretOffset = sheet.folderSearchQuery.isEmpty
-                ? Float(0)
-                : Float(atlas.measureWidth(text: truncSearch, role: .regular, sizePt: 12.2)) + 1.5
-            ctx.addSolidRect(
-                x: innerX + 11 + caretOffset, y: cy + 8, w: 1.5, h: folderBarH - 16,
-                radius: 0.75, fill: pal.skyTextPrimary, opacity: caretAlphaPreview, clipPx: sheetClip
-            )
+            ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+                id: .newSessionFolderSearch,
+                kind: .search,
+                title: "Filter Workspaces",
+                placeholder: searchPlaceholder,
+                frameRectPt: folderBarRect,
+                textRectPt: searchTextRect,
+                caretRectPt: sr.caretRectPt,
+                role: .regular,
+                fontSizePt: 12.2,
+                lineHeightPt: 16.0,
+                isMultiline: false,
+                scrollX: sr.clampedScrollX,
+                scrollY: 0
+            ))
+            hits.append(ModalSheetHitRegion(rectPt: folderBarRect, action: .focusNewSessionFolderSearch))
         } else {
             let rawShown = sheet.browsingLocalDisk
                 ? sheet.localBrowseDir
@@ -795,12 +1136,8 @@ public enum ModalSheetsView {
                 role: .mono, sizePt: 11.8,
                 color: pal.skyTextPrimary, opacity: 0.94, clipPx: sheetClip
             )
+            hits.append(ModalSheetHitRegion(rectPt: folderBarRect, action: .toggleNewSessionFolderBrowser))
         }
-
-        hits.append(ModalSheetHitRegion(
-            rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(folderBarW), height: CGFloat(folderBarH)),
-            action: .toggleNewSessionFolderBrowser
-        ))
 
         let browseX = innerX + folderBarW + 6
         let browseRect = UIPrimitives.drawQuietButton(
@@ -1032,66 +1369,57 @@ public enum ModalSheetsView {
 
         cy += 32 + sectionGap
 
-        // 6. Prompt text well (neutral monochrome focus hairline)
+        // 6. Prompt text well (real TextEditorState with cursor movement, selection, IME & scroll)
         UIPrimitives.drawFieldLabel(ctx: ctx, text: "Prompt", x: innerX, y: cy, clipPx: sheetClip)
         cy += 20
 
         let promptRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(promptWellH))
-        let promptClip = SIMD4<Float>(innerX * scale, cy * scale, innerW * scale, promptWellH * scale)
+        let isPromptFocused = promptFocused ?? (!sheet.isSubmitting && !sheet.folderBrowserOpen)
 
         UIPrimitives.drawTextWell(
             ctx: ctx,
             x: innerX, y: cy, w: innerW, h: promptWellH,
-            focused: !sheet.isSubmitting && !sheet.folderBrowserOpen, radius: 10, clipPx: sheetClip
+            focused: isPromptFocused, radius: 10, clipPx: sheetClip
         )
 
-        let caretAlpha: Float = (!sheet.folderBrowserOpen && sin(elapsedTime * 5.4) > -0.22) ? 0.92 : 0.0
-        let textX = innerX + 12
-        let textY = cy + 12
-        let textMaxW = CGFloat(max(60, innerW - 26))
-
-        if sheet.promptText.isEmpty {
-            ctx.drawLine(
-                "What should the agent work on?",
-                x: textX + 3, y: textY,
-                role: .regular, sizePt: 13.5,
-                color: pal.skyTextMuted, opacity: 0.60, clipPx: promptClip
-            )
-            if !sheet.isSubmitting {
-                ctx.addSolidRect(
-                    x: textX, y: textY + 0.5, w: 1.5, h: 16, radius: 0.75,
-                    fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: promptClip
-                )
-            }
-        } else {
-            let allLines = atlas.wrapLines(
-                text: sheet.promptText,
-                role: .regular,
-                sizePt: 13.5,
-                maxWidthPt: textMaxW,
-                maxLines: 12
-            )
-            let visibleLines = Array(allLines.suffix(3))
-            let lineH: Float = 18
-            for (li, line) in visibleLines.enumerated() {
-                ctx.drawLine(
-                    line,
-                    x: textX, y: textY + Float(li) * lineH,
-                    role: .regular, sizePt: 13.5,
-                    color: pal.skyTextPrimary, opacity: 0.98, clipPx: promptClip
-                )
-            }
-            if !sheet.isSubmitting {
-                let lastLine = visibleLines.last ?? ""
-                let lastLineW = Float(atlas.measureWidth(text: lastLine, role: .regular, sizePt: 13.5))
-                let caretX = min(innerX + innerW - 12, textX + lastLineW + 1.5)
-                let caretY = textY + Float(max(0, visibleLines.count - 1)) * lineH + 0.5
-                ctx.addSolidRect(
-                    x: caretX, y: caretY, w: 1.5, h: 16, radius: 0.75,
-                    fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: promptClip
-                )
-            }
-        }
+        let promptInnerRect = CGRect(
+            x: CGFloat(innerX + 12),
+            y: CGFloat(cy + 10),
+            width: CGFloat(max(60, innerW - 24)),
+            height: CGFloat(max(18, promptWellH - 20))
+        )
+        let promptPlaceholder = "What should the agent work on?"
+        let promptRender = TextEditorRenderer.render(
+            ctx: ctx,
+            editor: sheet.promptEditor,
+            viewportRectPt: promptInnerRect,
+            placeholder: promptPlaceholder,
+            placeholderColor: pal.skyTextMuted,
+            placeholderOpacity: 0.60,
+            textColor: pal.skyTextPrimary,
+            textOpacity: 0.98,
+            focused: isPromptFocused && !sheet.isSubmitting,
+            caretBlinkVisible: caretBlinkVisible,
+            role: .regular,
+            fontSizePt: 13.5,
+            lineHeightPt: 18.0,
+            outerClipPx: sheetClip
+        )
+        ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+            id: .newSessionPrompt,
+            kind: .standard,
+            title: "Initial Prompt",
+            placeholder: promptPlaceholder,
+            frameRectPt: promptRect,
+            textRectPt: promptInnerRect,
+            caretRectPt: promptRender.caretRectPt,
+            role: .regular,
+            fontSizePt: 13.5,
+            lineHeightPt: 18.0,
+            isMultiline: true,
+            scrollX: 0,
+            scrollY: promptRender.clampedScrollY
+        ))
         hits.append(ModalSheetHitRegion(rectPt: promptRect, action: .focusNewSessionPrompt))
 
         cy += promptWellH + 10
@@ -1139,7 +1467,7 @@ public enum ModalSheetsView {
             enabled: sheet.canSubmit,
             clipPx: sheetClip
         )
-        hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitNewSession))
+        hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitNewSession, isEnabled: sheet.canSubmit))
 
         return (hitRegions: hits, promptFieldRectPt: promptRect)
     }
@@ -1152,11 +1480,12 @@ public enum ModalSheetsView {
         hostURLString: String,
         elapsedTime: Double,
         windowW: Float,
-        windowH: Float
+        windowH: Float,
+        caretBlinkVisible: Bool = true,
+        textFieldFocused: Bool = true
     ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?) {
         let pal = ctx.pal
         let atlas = ctx.atlas
-        let scale = ctx.scale
 
         var hits: [ModalSheetHitRegion] = []
         hits.reserveCapacity(14)
@@ -1214,7 +1543,7 @@ public enum ModalSheetsView {
         let innerW = sheetW - padX * 2
 
         let errorBorder = SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.68)
-        let caretAlpha: Float = sin(elapsedTime * 5.4) > -0.22 ? 0.92 : 0.20
+        let caretAlpha: Float = caretBlinkVisible ? 0.92 : 0.0
 
         ctx.addSolidRect(
             x: sheetX + 18, y: sheetY + headerH, w: sheetW - 36, h: 0.75,
@@ -1236,8 +1565,7 @@ public enum ModalSheetsView {
         cy += 20
 
         let hostWellRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(hostWellH))
-        let hostWellClip = SIMD4<Float>((innerX + 8) * scale, cy * scale, (innerW - 16) * scale, hostWellH * scale)
-        let hostFocused = (sheet.focusedField == .hostURL && !sheet.isSubmitting)
+        let hostFocused = (textFieldFocused && sheet.focusedField == .hostURL && !sheet.isSubmitting)
 
         UIPrimitives.drawTextWell(
             ctx: ctx,
@@ -1252,44 +1580,44 @@ public enum ModalSheetsView {
             )
         }
 
-        let hostTextX = innerX + 12
-        let hostTextY = cy + (hostWellH - 14.2) * 0.5
-        let hostAvailW = max(60, innerW - 26)
-        if sheet.hostURLText.isEmpty {
-            let placeholder = hostURLString.isEmpty ? "https://my-mac.tailnet.ts.net" : hostURLString
-            let truncPlaceholder = atlas.truncateSingleLine(
-                text: placeholder, role: .mono, sizePt: 11.8, maxWidthPt: CGFloat(hostAvailW)
-            )
-            ctx.drawLine(
-                truncPlaceholder,
-                x: hostTextX + (hostFocused ? 3.5 : 0), y: hostTextY,
-                role: .mono, sizePt: 11.8,
-                color: pal.skyTextMuted, opacity: 0.62, clipPx: hostWellClip
-            )
-            if hostFocused {
-                ctx.addSolidRect(
-                    x: hostTextX, y: cy + 9, w: 1.5, h: 18, radius: 0.75,
-                    fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: hostWellClip
-                )
-            }
-        } else {
-            // Keep the right end (caret) visible when typing a long URL
-            let fullW = Float(atlas.measureWidth(text: sheet.hostURLText, role: .mono, sizePt: 11.8))
-            let scrollOffset = max(0, fullW - (hostAvailW - 4))
-            ctx.drawLine(
-                sheet.hostURLText,
-                x: hostTextX - scrollOffset, y: hostTextY,
-                role: .mono, sizePt: 11.8,
-                color: pal.skyTextPrimary, opacity: 0.98, clipPx: hostWellClip
-            )
-            if hostFocused {
-                let caretX = min(innerX + innerW - 12, hostTextX + fullW - scrollOffset + 1.5)
-                ctx.addSolidRect(
-                    x: caretX, y: cy + 9, w: 1.5, h: 18, radius: 0.75,
-                    fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: hostWellClip
-                )
-            }
-        }
+        let hostTextRect = CGRect(
+            x: CGFloat(innerX + 12),
+            y: CGFloat(cy + 8),
+            width: CGFloat(max(60, innerW - 24)),
+            height: CGFloat(max(16, hostWellH - 16))
+        )
+        let safePlaceholderOrigin = PairHostSheetState.sanitizeHostOrigin(hostURLString)
+        let hostPlaceholder = safePlaceholderOrigin.isEmpty ? "https://my-mac.tailnet.ts.net" : safePlaceholderOrigin
+        let hostRender = TextEditorRenderer.renderSingleLine(
+            ctx: ctx,
+            editor: sheet.hostURLEditor,
+            textRectPt: hostTextRect,
+            placeholder: hostPlaceholder,
+            placeholderColor: pal.skyTextMuted,
+            placeholderOpacity: 0.62,
+            textColor: pal.skyTextPrimary,
+            textOpacity: 0.98,
+            focused: hostFocused,
+            caretBlinkVisible: caretBlinkVisible,
+            role: .mono,
+            fontSizePt: 11.8,
+            outerClipPx: sheetClip
+        )
+        ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+            id: .pairHostURL,
+            kind: .standard,
+            title: "Host URL",
+            placeholder: hostPlaceholder,
+            frameRectPt: hostWellRect,
+            textRectPt: hostTextRect,
+            caretRectPt: hostRender.caretRectPt,
+            role: .mono,
+            fontSizePt: 11.8,
+            lineHeightPt: 16.0,
+            isMultiline: false,
+            scrollX: hostRender.clampedScrollX,
+            scrollY: 0
+        ))
         hits.append(ModalSheetHitRegion(rectPt: hostWellRect, action: .focusPairHostURL))
 
         cy += hostWellH + 6
@@ -1317,7 +1645,7 @@ public enum ModalSheetsView {
         )
         cy += 20
 
-        let codeFocused = (sheet.focusedField == .code && !sheet.isSubmitting)
+        let codeFocused = (textFieldFocused && sheet.focusedField == .code && !sheet.isSubmitting)
         let isDigitCellsMode = sheet.codeDigits.count <= PairHostSheetState.maxCodeLength
             && sheet.codeDigits.allSatisfy { $0.isASCII && $0.isNumber }
 
@@ -1327,9 +1655,10 @@ public enum ModalSheetsView {
             pal.light
         )
         let codeSectionRect: CGRect
+        var codeCaretRect: CGRect = .zero
 
         if isDigitCellsMode {
-            // Six sculpted monochrome digit cells (`0 0 0  ·  0 0 0`, zero electric blue)
+            // Six sculpted monochrome secure bullet cells (`• • •  ·  • • •`, strictly masked — never plaintext!)
             let cellCount = PairHostSheetState.maxCodeLength
             let cellGap: Float = 8
             let midGroupGap: Float = 14
@@ -1338,81 +1667,131 @@ public enum ModalSheetsView {
             let totalCellsW = cellW * Float(cellCount) + cellGap * 4 + midGroupGap
             let cellsStartX = sheetX + (sheetW - totalCellsW) * 0.5
             let cellsY = cy
-
-            let digits = Array(sheet.codeDigits.prefix(cellCount))
-            let activeCellIndex = min(digits.count, cellCount - 1)
-
-            let emptyCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.048), SIMD4<Float>(0.07, 0.07, 0.08, 0.052), pal.light)
-            let activeCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(1, 1, 1, 0.88), pal.light)
-            let filledCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.115), SIMD4<Float>(1, 1, 1, 0.94), pal.light)
-
-            var curX = cellsStartX
-            for i in 0..<cellCount {
-                if i == 3 {
-                    let dotX = curX + (midGroupGap - cellGap) * 0.5 - 2
-                    ctx.addSolidRect(
-                        x: dotX, y: cellsY + codeH * 0.5 - 2, w: 4, h: 4, radius: 2,
-                        fill: pal.skyTextMuted, opacity: 0.34, clipPx: sheetClip
-                    )
-                    curX += midGroupGap - cellGap
-                }
-
-                let isFilled = i < digits.count
-                let isActive = codeFocused && (
-                    (i == digits.count && digits.count < cellCount)
-                    || (digits.count == cellCount && i == activeCellIndex && sheet.isError)
-                )
-
-                let cellFill: SIMD4<Float> = isFilled ? filledCellFill : (isActive ? activeCellFill : emptyCellFill)
-                let cellBorder: SIMD4<Float> = (sheet.isError && codeFocused)
-                    ? errorBorder
-                    : (isActive ? activeMonoBorder : .zero)
-                let borderW: Float = (isActive || (sheet.isError && codeFocused)) ? 0.7 : 0.0
-
-                ctx.addSolidRect(
-                    x: curX, y: cellsY, w: cellW, h: codeH, radius: 11,
-                    fill: cellFill, border: cellBorder, borderWidth: borderW,
-                    opacity: 1.0, clipPx: sheetClip
-                )
-
-                if isFilled {
-                    let ch = String(digits[i])
-                    let dw = Float(atlas.measureWidth(text: ch, role: .monoMedium, sizePt: 22.0))
-                    ctx.drawLine(
-                        ch,
-                        x: curX + (cellW - dw) * 0.5,
-                        y: cellsY + 14.5,
-                        role: .monoMedium, sizePt: 22.0,
-                        color: pal.skyTextPrimary, opacity: 1.0, clipPx: sheetClip
-                    )
-                } else if isActive {
-                    ctx.addSolidRect(
-                        x: curX + (cellW - 1.6) * 0.5,
-                        y: cellsY + 16,
-                        w: 1.6, h: 22, radius: 0.8,
-                        fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: sheetClip
-                    )
-                } else {
-                    ctx.addSolidRect(
-                        x: curX + (cellW - 10) * 0.5,
-                        y: cellsY + codeH - 13,
-                        w: 10, h: 1.5, radius: 0.75,
-                        fill: pal.skyTextMuted, opacity: 0.24, clipPx: sheetClip
-                    )
-                }
-
-                curX += cellW + cellGap
-            }
-
             codeSectionRect = CGRect(
                 x: CGFloat(cellsStartX),
                 y: CGFloat(cellsY),
                 width: CGFloat(totalCellsW),
                 height: CGFloat(codeH)
             )
+            let cellRects = PairHostSheetState.digitCellRects(in: codeSectionRect)
+
+            let digitCount = min(cellCount, sheet.codeDigits.count)
+            let caretPos = max(0, min(digitCount, sheet.codeEditor.caretUTF16))
+            let selRange = sheet.codeEditor.selectionUTF16
+            let hasCodeSelection = sheet.codeEditor.hasSelection
+            let activeCellIndex = min(caretPos, cellCount - 1)
+
+            let emptyCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.048), SIMD4<Float>(0.07, 0.07, 0.08, 0.052), pal.light)
+            let activeCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.085), SIMD4<Float>(1, 1, 1, 0.88), pal.light)
+            let filledCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.115), SIMD4<Float>(1, 1, 1, 0.94), pal.light)
+            let selectedCellFill = mixColor(SIMD4<Float>(1, 1, 1, 0.24), SIMD4<Float>(0.10, 0.16, 0.28, 0.18), pal.light)
+
+            let bulletGlyph = "•"
+            let bulletW = Float(atlas.measureWidth(text: bulletGlyph, role: .monoMedium, sizePt: 22.0))
+
+            for i in 0..<cellRects.count {
+                let cRect = cellRects[i]
+                let curX = Float(cRect.minX)
+                let curW = Float(cRect.width)
+                if i == 3, i - 1 >= 0 {
+                    let prevMaxX = Float(cellRects[i - 1].maxX)
+                    let dotX = prevMaxX + (curX - prevMaxX) * 0.5 - 2
+                    ctx.addSolidRect(
+                        x: dotX, y: cellsY + codeH * 0.5 - 2, w: 4, h: 4, radius: 2,
+                        fill: pal.skyTextMuted, opacity: 0.34, clipPx: sheetClip
+                    )
+                }
+
+                let isFilled = i < digitCount
+                let isSelectedCell = codeFocused && hasCodeSelection && isFilled && selRange.contains(i)
+                let isActive = codeFocused && !hasCodeSelection && (
+                    i == activeCellIndex
+                    || (digitCount == cellCount && i == cellCount - 1 && sheet.isError)
+                )
+
+                let cellFill: SIMD4<Float> = isSelectedCell
+                    ? selectedCellFill
+                    : (isFilled ? filledCellFill : (isActive ? activeCellFill : emptyCellFill))
+                let cellBorder: SIMD4<Float> = (sheet.isError && codeFocused)
+                    ? errorBorder
+                    : (isActive ? activeMonoBorder : .zero)
+                let borderW: Float = (isActive || (sheet.isError && codeFocused)) ? 0.7 : 0.0
+
+                ctx.addSolidRect(
+                    x: curX, y: cellsY, w: curW, h: codeH, radius: 11,
+                    fill: cellFill, border: cellBorder, borderWidth: borderW,
+                    opacity: 1.0, clipPx: sheetClip
+                )
+
+                if isFilled {
+                    // SECURITY INVARIANT: Strictly masked with bullet glyph — never pass plaintext digits to CoreTextAtlas!
+                    ctx.drawLine(
+                        bulletGlyph,
+                        x: curX + (curW - bulletW) * 0.5,
+                        y: cellsY + 14.5,
+                        role: .monoMedium, sizePt: 22.0,
+                        color: pal.skyTextPrimary, opacity: 1.0, clipPx: sheetClip
+                    )
+                    if codeFocused && !hasCodeSelection && caretPos == i {
+                        let cx = curX + 6
+                        codeCaretRect = CGRect(x: CGFloat(cx), y: CGFloat(cellsY + 16), width: 1.6, height: 22)
+                        if caretAlpha > 0.01 {
+                            ctx.addSolidRect(
+                                x: cx, y: cellsY + 16, w: 1.6, h: 22, radius: 0.8,
+                                fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: sheetClip
+                            )
+                        }
+                    } else if codeFocused && !hasCodeSelection && caretPos == cellCount && i == cellCount - 1 {
+                        let cx = curX + curW - 7.6
+                        codeCaretRect = CGRect(x: CGFloat(cx), y: CGFloat(cellsY + 16), width: 1.6, height: 22)
+                        if caretAlpha > 0.01 {
+                            ctx.addSolidRect(
+                                x: cx, y: cellsY + 16, w: 1.6, h: 22, radius: 0.8,
+                                fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: sheetClip
+                            )
+                        }
+                    }
+                } else if codeFocused && !hasCodeSelection && i == caretPos {
+                    let cx = curX + (curW - 1.6) * 0.5
+                    codeCaretRect = CGRect(x: CGFloat(cx), y: CGFloat(cellsY + 16), width: 1.6, height: 22)
+                    if caretAlpha > 0.01 {
+                        ctx.addSolidRect(
+                            x: cx,
+                            y: cellsY + 16,
+                            w: 1.6, h: 22, radius: 0.8,
+                            fill: pal.skyTextPrimary, opacity: caretAlpha, clipPx: sheetClip
+                        )
+                    }
+                } else {
+                    ctx.addSolidRect(
+                        x: curX + (curW - 10) * 0.5,
+                        y: cellsY + codeH - 13,
+                        w: 10, h: 1.5, radius: 0.75,
+                        fill: pal.skyTextMuted, opacity: 0.24, clipPx: sheetClip
+                    )
+                }
+            }
+            if codeCaretRect.isEmpty {
+                codeCaretRect = CGRect(x: codeSectionRect.minX + 8, y: codeSectionRect.minY + 16, width: 1.6, height: 22)
+            }
+            ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+                id: .pairHostCode,
+                kind: .secure,
+                title: "Pairing Code",
+                placeholder: "6-digit code or pair link",
+                frameRectPt: codeSectionRect,
+                textRectPt: codeSectionRect,
+                caretRectPt: codeCaretRect,
+                role: .monoMedium,
+                fontSizePt: 22.0,
+                lineHeightPt: 24.0,
+                isMultiline: false,
+                scrollX: 0,
+                scrollY: 0
+            ))
             hits.append(ModalSheetHitRegion(rectPt: codeSectionRect, action: .focusPairCode))
         } else {
-            // Sleek single token pill for pasted 32-hex pair tokens or 64-hex install keys
+            // Sleek single token pill for pasted 32-hex pair tokens or 64-hex install keys (100% masked with bullets!)
             codeSectionRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(codeH))
             let tokenFill = mixColor(
                 SIMD4<Float>(pal.goodGreen.x, pal.goodGreen.y, pal.goodGreen.z, 0.14),
@@ -1431,11 +1810,11 @@ public enum ModalSheetsView {
 
             let badgeTitle: String
             if sheet.parsedPairToken != nil {
-                badgeTitle = "Pair token ready (32 hex)"
+                badgeTitle = "Pair token ready"
             } else if sheet.parsedDirectKey != nil {
-                badgeTitle = "Install key ready (64 hex)"
+                badgeTitle = "Install key ready"
             } else {
-                badgeTitle = "Credential ready (\(sheet.codeDigits.count) chars)"
+                badgeTitle = "Credential ready"
             }
 
             let dotY = cy + 15.5
@@ -1450,7 +1829,8 @@ public enum ModalSheetsView {
                 color: pal.skyTextPrimary, opacity: 0.98, clipPx: sheetClip
             )
 
-            let masked = "\(sheet.codeDigits.prefix(8))••••••••\(sheet.codeDigits.suffix(6))  ·  ⌫ to clear"
+            // SECURITY INVARIANT: Pure bullet masking — never render prefix/suffix plaintext bytes on screen!
+            let masked = "••••••••••••••••  ·  ⌫ to clear"
             let truncMasked = atlas.truncateSingleLine(
                 text: masked, role: .mono, sizePt: 10.4, maxWidthPt: CGFloat(max(60, innerW - 42))
             )
@@ -1460,6 +1840,22 @@ public enum ModalSheetsView {
                 role: .mono, sizePt: 10.4,
                 color: pal.skyTextMuted, opacity: 0.84, clipPx: sheetClip
             )
+            codeCaretRect = CGRect(x: CGFloat(innerX + 28), y: CGFloat(cy + 14), width: 1.6, height: 22)
+            ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+                id: .pairHostCode,
+                kind: .secure,
+                title: "Pairing Code",
+                placeholder: "6-digit code or pair link",
+                frameRectPt: codeSectionRect,
+                textRectPt: codeSectionRect,
+                caretRectPt: codeCaretRect,
+                role: .mono,
+                fontSizePt: 12.0,
+                lineHeightPt: 18.0,
+                isMultiline: false,
+                scrollX: 0,
+                scrollY: 0
+            ))
             hits.append(ModalSheetHitRegion(rectPt: codeSectionRect, action: .focusPairCode))
         }
 
@@ -1508,7 +1904,8 @@ public enum ModalSheetsView {
         )
         hits.append(ModalSheetHitRegion(rectPt: cancelRect, action: .dismissSheet))
 
-        let ctaReady = sheet.canSubmit || (!sheet.isSubmitting && !hasSecret && !hostURLString.isEmpty)
+        // Single source of truth for CTA enabled state (P2-6): matches `submitPairHostSheet()` validation!
+        let ctaReady = sheet.canSubmit
         let ctaRect = UIPrimitives.drawPrimaryButton(
             ctx: ctx,
             label: ctaLabel,
@@ -1516,7 +1913,7 @@ public enum ModalSheetsView {
             enabled: ctaReady,
             clipPx: sheetClip
         )
-        hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitPairCode))
+        hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitPairCode, isEnabled: ctaReady))
 
         let activeRect = sheet.focusedField == .hostURL ? hostWellRect : codeSectionRect
         return (hitRegions: hits, promptFieldRectPt: activeRect)

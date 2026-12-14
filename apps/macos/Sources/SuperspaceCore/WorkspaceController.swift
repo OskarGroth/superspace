@@ -167,16 +167,22 @@ public final class WorkspaceController {
 
     // MARK: - Centralized Mutually Exclusive Focus Transitions
 
-    public func setFocus(_ target: FocusTarget) {
+    public func setFocus(_ target: FocusTarget, preserveKeyboardFocus: Bool = false, keepFindBarOpen: Bool = false) {
         let previous = state.focusTarget
+
+        if !preserveKeyboardFocus {
+            state.keyboardFocusTarget = nil
+        }
 
         // Close competing modal/overlay states when focus moves away
         if target != .commandPalette && commandPalette.isOpen {
             commandPalette.close()
+            state.bumpModalInstanceEpoch()
         }
         if target != .settings {
             if state.settingsOpen {
                 state.settingsOpen = false
+                state.bumpModalInstanceEpoch()
             }
             if state.settingsSearchFocused {
                 state.settingsSearchFocused = false
@@ -187,11 +193,14 @@ public final class WorkspaceController {
         }
         if target != .newSessionSheet && state.newSessionSheet.isOpen {
             state.newSessionSheet.isOpen = false
+            state.bumpModalInstanceEpoch()
         }
         if target != .pairHostSheet && state.pairHostSheet.isOpen {
             state.pairHostSheet.isOpen = false
+            state.pairHostSheet.clearSecretImmediately()
+            state.bumpModalInstanceEpoch()
         }
-        if target != .findBar && selection.searchOpen {
+        if !keepFindBarOpen && target != .findBar && selection.searchOpen {
             clearFindBarState()
         }
         if state.showOrbQuickMenu {
@@ -234,6 +243,248 @@ public final class WorkspaceController {
         state.markDirty()
     }
 
+    // MARK: - Secondary Text Field Focus & Scope-Aware Keyboard Navigation
+
+    /// Focuses a specific secondary text field cleanly (used by pointer click, `Tab` traversal, and AX `setAccessibilityFocused`).
+    public func focusSecondaryTextField(_ id: SecondaryTextFieldID, fromKeyboard: Bool = false) {
+        switch id {
+        case .commandPaletteQuery:
+            guard commandPalette.isOpen else { return }
+            if commandPalette.isInActionPanel {
+                _ = exitCommandPaletteActionPanel()
+            }
+            state.focusTarget = .commandPalette
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .commandPaletteSubAction:
+            guard commandPalette.isOpen, commandPalette.isInActionPanel else { return }
+            state.focusTarget = .commandPalette
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .settingsSearch:
+            guard state.companionSlots.contains(.settings) else { return }
+            setFocus(.settings, preserveKeyboardFocus: fromKeyboard)
+            state.settingsSearchFocused = true
+        case .findInThread:
+            guard selection.searchOpen else { return }
+            setFocus(.findBar, preserveKeyboardFocus: fromKeyboard, keepFindBarOpen: true)
+        case .appWindowFilter:
+            guard state.companionSlots.contains(.appWindow), state.selectedAppWindowID == nil else { return }
+            setFocus(.none, preserveKeyboardFocus: fromKeyboard, keepFindBarOpen: true)
+            state.appWindowFilterFocused = true
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .documentReviewNote:
+            guard state.companionSlots.contains(.surface), state.documentReviewFeedbackOpenForKey != nil else { return }
+            setFocus(.documentReviewNote, preserveKeyboardFocus: fromKeyboard, keepFindBarOpen: true)
+        case .newSessionFolderSearch:
+            guard state.newSessionSheet.isOpen else { return }
+            if !state.newSessionSheet.folderBrowserOpen {
+                state.newSessionSheet.toggleFolderBrowser()
+            }
+            state.newSessionSheet.browsingLocalDisk = false
+            state.focusTarget = .newSessionSheet
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .newSessionPrompt:
+            guard state.newSessionSheet.isOpen else { return }
+            state.newSessionSheet.folderBrowserOpen = false
+            state.focusTarget = .newSessionSheet
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .pairHostURL:
+            guard state.pairHostSheet.isOpen else { return }
+            state.pairHostSheet.focusedField = .hostURL
+            state.focusTarget = .pairHostSheet
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .pairHostCode:
+            guard state.pairHostSheet.isOpen else { return }
+            state.pairHostSheet.focusedField = .code
+            state.focusTarget = .pairHostSheet
+            hostDelegate?.makeWorkspaceFirstResponder()
+        }
+        state.keyboardFocusTarget = fromKeyboard ? .secondaryTextField(id) : nil
+        state.caretBlinkVisible = true
+        state.markDirty()
+    }
+
+    /// Advances deterministic `Tab` (`direction = +1`) / `Shift+Tab` (`direction = -1`) keyboard focus
+    /// strictly within the active navigation scope, updating underlying text-field focus as needed.
+    @discardableResult
+    public func stepKeyboardFocus(direction: Int, in scene: RenderScene) -> KeyboardFocusItem? {
+        let items = KeyboardFocusNavigator.focusableItems(in: scene, state: state, commandPalette: commandPalette)
+        guard !items.isEmpty else {
+            state.clearKeyboardFocus()
+            return nil
+        }
+
+        let currentTarget = KeyboardFocusNavigator.inferredCurrentTarget(
+            state: state,
+            commandPalette: commandPalette,
+            selection: selection
+        )
+        let step = direction < 0 ? -1 : 1
+        let nextIndex: Int
+        if let cur = currentTarget, let idx = items.firstIndex(where: { $0.target == cur }) {
+            nextIndex = ((idx + step) % items.count + items.count) % items.count
+        } else {
+            nextIndex = step >= 0 ? 0 : (items.count - 1)
+        }
+
+        let next = items[nextIndex]
+        applyKeyboardFocusItem(next, in: scene)
+        return next
+    }
+
+    /// Focuses a non-text keyboard control using the exact same scope-aware transition as `Tab` traversal
+    /// (releasing competing text-field editing focus such as `.documentReviewNote` or `.composer` cleanly).
+    public func focusKeyboardControl(_ controlKey: String, action: HitAction? = nil) {
+        let scope = KeyboardFocusNavigator.activeScope(state: state, commandPalette: commandPalette)
+        state.settingsSearchFocused = false
+        state.appWindowFilterFocused = false
+        switch scope {
+        case .newSession:
+            state.focusTarget = .newSessionSheet
+        case .pairHost:
+            state.focusTarget = .pairHostSheet
+        case .commandPalette:
+            state.focusTarget = .commandPalette
+            if case .executePaletteItem(let cmd) = action {
+                if commandPalette.isInActionPanel,
+                   let idx = commandPalette.filteredSubActions.firstIndex(where: { $0.action == cmd }) {
+                    commandPalette.subActionSelectedIndex = idx
+                } else if !commandPalette.isInActionPanel,
+                          let idx = commandPalette.results.firstIndex(where: { $0.action == cmd }) {
+                    commandPalette.selectedIndex = idx
+                }
+            }
+        case .orbQuickMenu:
+            if state.focusTarget == .composer {
+                state.focusTarget = .none
+                hostDelegate?.blurComposer()
+            }
+        case .settings:
+            state.focusTarget = .settings
+        case .documentReview:
+            if state.focusTarget == .documentReviewNote {
+                state.focusTarget = .none
+            }
+        case .main:
+            if state.focusTarget == .composer {
+                state.focusTarget = .none
+                hostDelegate?.blurComposer()
+            } else if state.focusTarget == .findBar || state.focusTarget == .documentReviewNote || state.focusTarget == .terminal {
+                state.focusTarget = .none
+            }
+        }
+        state.keyboardFocusTarget = .control(controlKey)
+        hostDelegate?.makeWorkspaceFirstResponder()
+        state.markDirty()
+    }
+
+    private func applyKeyboardFocusItem(_ item: KeyboardFocusItem, in scene: RenderScene) {
+        switch item.target {
+        case .composer:
+            setFocus(.composer, preserveKeyboardFocus: true, keepFindBarOpen: true)
+            state.keyboardFocusTarget = .composer
+            state.markDirty()
+        case .secondaryTextField(let fieldId):
+            focusSecondaryTextField(fieldId, fromKeyboard: true)
+        case .control(let key):
+            focusKeyboardControl(key, action: item.action)
+        }
+    }
+
+    /// Handles `↑` / `↓` directional navigation for Orb Quick Menu, Settings category rail, and focused Sidebar sessions.
+    @discardableResult
+    public func stepDirectionalKeyboardFocus(delta: Int, in scene: RenderScene) -> Bool {
+        let scope = KeyboardFocusNavigator.activeScope(state: state, commandPalette: commandPalette)
+        let items = KeyboardFocusNavigator.focusableItems(in: scene, state: state, commandPalette: commandPalette)
+        guard !items.isEmpty else { return false }
+        let step = delta < 0 ? -1 : 1
+
+        switch scope {
+        case .orbQuickMenu:
+            let curIdx = state.keyboardFocusTarget.flatMap { cur in items.firstIndex(where: { $0.target == cur }) }
+            let nextIdx: Int
+            if let curIdx {
+                nextIdx = ((curIdx + step) % items.count + items.count) % items.count
+            } else {
+                nextIdx = step >= 0 ? 0 : (items.count - 1)
+            }
+            applyKeyboardFocusItem(items[nextIdx], in: scene)
+            return true
+
+        case .settings:
+            guard !state.settingsSearchFocused else { return false }
+            let railItems = items.filter {
+                if case .control(let k) = $0.target { return k.hasPrefix("settings:cat:") }
+                return false
+            }
+            guard !railItems.isEmpty else { return false }
+            let onRail: Bool = {
+                if case .control(let k) = state.keyboardFocusTarget { return k.hasPrefix("settings:cat:") }
+                return state.keyboardFocusTarget == nil
+            }()
+            guard onRail else { return false }
+            let curIdx: Int = {
+                if let focused = state.keyboardFocusTarget,
+                   let focusedIdx = railItems.firstIndex(where: { $0.target == focused }) {
+                    return focusedIdx
+                }
+                let curCatKey = "settings:cat:\(state.selectedSettingsCategory.rawValue)"
+                return railItems.firstIndex(where: { $0.target == .control(curCatKey) }) ?? 0
+            }()
+            let nextIdx = ((curIdx + step) % railItems.count + railItems.count) % railItems.count
+            let targetItem = railItems[nextIdx]
+            if let act = targetItem.action {
+                handle(action: act)
+            }
+            state.keyboardFocusTarget = targetItem.target
+            state.markDirty()
+            return true
+
+        case .main:
+            guard case .control(let key) = state.keyboardFocusTarget, key.hasPrefix("session:") else {
+                return false
+            }
+            let sessionItems = items.filter {
+                if case .control(let k) = $0.target { return k.hasPrefix("session:") }
+                return false
+            }
+            guard !sessionItems.isEmpty else { return false }
+            let curIdx = sessionItems.firstIndex(where: { $0.target == state.keyboardFocusTarget }) ?? 0
+            let nextIdx = ((curIdx + step) % sessionItems.count + sessionItems.count) % sessionItems.count
+            applyKeyboardFocusItem(sessionItems[nextIdx], in: scene)
+            return true
+
+        default:
+            return false
+        }
+    }
+
+    /// Activates the currently keyboard-focused button/toggle/segment/row (`Space` or `Return`).
+    /// Returns `true` if a non-text control was activated.
+    @discardableResult
+    public func activateKeyboardFocus(in scene: RenderScene) -> Bool {
+        guard case .control(let key) = state.keyboardFocusTarget else { return false }
+        let scopeBefore = KeyboardFocusNavigator.activeScope(state: state, commandPalette: commandPalette)
+        let items = KeyboardFocusNavigator.focusableItems(in: scene, state: state, commandPalette: commandPalette)
+        guard let item = items.first(where: { $0.target == .control(key) }),
+              let action = item.action else {
+            return false
+        }
+        let preservedKey = item.target
+        handle(action: action)
+        let scopeAfter = KeyboardFocusNavigator.activeScope(state: state, commandPalette: commandPalette)
+        let textFieldTookFocus = state.composerFocused
+            || state.settingsSearchFocused
+            || state.appWindowFilterFocused
+            || state.focusTarget == .documentReviewNote
+            || state.focusTarget == .findBar
+        // NEVER restore a previous control after an action transitions navigation scope or focuses a text field!
+        if scopeAfter == scopeBefore && !textFieldTookFocus && state.keyboardFocusTarget == nil {
+            state.keyboardFocusTarget = preservedKey
+        }
+        state.markDirty()
+        return true
+    }
+
     // MARK: - Safe Permission Mode Cycling
 
     public static func nextSafePermissionMode(after current: String) -> String {
@@ -263,6 +514,18 @@ public final class WorkspaceController {
             lastNotifiedTerminalGrid = grid
             hostDelegate?.notifyTerminalGridResized(cols: grid.cols, rows: grid.rows)
         }
+        for field in scene.secondaryTextFields {
+            switch field.id {
+            case .commandPaletteQuery:
+                commandPalette.queryEditor.scrollX = field.scrollX
+            case .commandPaletteSubAction:
+                commandPalette.subActionQueryEditor.scrollX = field.scrollX
+            case .findInThread:
+                selection.searchEditor.scrollX = field.scrollX
+            default:
+                break
+            }
+        }
     }
 
     // MARK: - Find-in-Thread Helpers
@@ -281,7 +544,15 @@ public final class WorkspaceController {
     }
 
     public func updateFindQuery(_ query: String) {
-        selection.searchQuery = query
+        let clean = TextEditorState.sanitizeSingleLine(query)
+        if clean != selection.searchEditor.text {
+            selection.searchEditor.setText(clean, selectEnd: true, recordUndo: false)
+        }
+        refreshFindMatches()
+    }
+
+    public func refreshFindMatches() {
+        let query = selection.searchEditor.text
         if query.isEmpty {
             selection.searchMatches.removeAll(keepingCapacity: true)
             selection.documentSearchMatches.removeAll(keepingCapacity: true)
@@ -339,7 +610,7 @@ public final class WorkspaceController {
 
     private func clearFindBarState() {
         selection.searchOpen = false
-        selection.searchQuery = ""
+        selection.searchEditor.reset(text: "")
         selection.searchMatches = []
         selection.documentSearchMatches = []
         selection.activeSearchMatchIndex = 0
@@ -353,6 +624,7 @@ public final class WorkspaceController {
             setFocus(.none)
         } else {
             setFocus(.commandPalette)
+            state.bumpModalInstanceEpoch()
             commandPalette.open(state: state)
             state.markDirty()
         }
@@ -394,6 +666,7 @@ public final class WorkspaceController {
             return
         }
         setFocus(.commandPalette)
+        state.bumpModalInstanceEpoch()
         commandPalette.openFilePicker(state: state)
         if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
             let gen = client.beginSessionFilesFetch()
@@ -415,6 +688,46 @@ public final class WorkspaceController {
         state.markDirty()
     }
 
+    /// Synchronizes Command Palette results and server-side file search after an in-place `queryEditor` mutation
+    /// (typing, paste, undo, deletion, or AX value write) WITHOUT resetting editor cursor/selection.
+    public func syncCommandPaletteQueryFromEditor() {
+        commandPalette.refreshQueryResults(state: state)
+        if commandPalette.isFileMode,
+           let client,
+           let sid = activeSessionId,
+           !sid.isEmpty,
+           !sid.hasPrefix("offline-") {
+            client.scheduleSessionFilesFetch(sessionId: sid, query: commandPalette.query)
+        }
+        state.markDirty()
+    }
+
+    /// Enters the Stage-2 Command Palette Action Panel, bumping the modal epoch and synchronizing keyboard focus
+    /// onto `.commandPaletteSubAction` so typing/caret works immediately even when triggered from a Tab-focused result row.
+    @discardableResult
+    public func enterCommandPaletteActionPanel() -> Bool {
+        guard commandPalette.enterActionPanel() else { return false }
+        state.bumpModalInstanceEpoch()
+        if state.keyboardFocusTarget != nil {
+            state.keyboardFocusTarget = .secondaryTextField(.commandPaletteSubAction)
+        }
+        state.markDirty()
+        return true
+    }
+
+    /// Exits the Stage-2 Command Palette Action Panel, bumping the modal epoch and synchronizing keyboard focus
+    /// back to `.commandPaletteQuery` when navigating by keyboard.
+    @discardableResult
+    public func exitCommandPaletteActionPanel() -> Bool {
+        guard commandPalette.exitActionPanel() else { return false }
+        state.bumpModalInstanceEpoch()
+        if state.keyboardFocusTarget != nil {
+            state.keyboardFocusTarget = .secondaryTextField(.commandPaletteQuery)
+        }
+        state.markDirty()
+        return true
+    }
+
     public func toggleSettingsSheet() {
         state.settingsOpen = false
         if state.companionSlots.contains(.settings) {
@@ -428,6 +741,7 @@ public final class WorkspaceController {
         pauseFollowIfUserNavigated(reason: "settings")
         state.showOrbQuickMenu = false
         state.settingsOpen = false
+        state.bumpModalInstanceEpoch()
         setFocus(.settings)
         let hadWeb = state.hasWebSlotOpen
         let hadAppWindow = state.hasAppWindowSlotOpen
@@ -487,6 +801,7 @@ public final class WorkspaceController {
         state.settingsOpen = false
         state.settingsSearchFocused = false
         state.settingsSearchQuery = ""
+        state.bumpModalInstanceEpoch()
         let hadWeb = state.hasWebSlotOpen
         state.companionSlots.removeAll { $0 == .settings }
         if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
@@ -506,6 +821,7 @@ public final class WorkspaceController {
 
     public func openNewSessionSheet() {
         setFocus(.newSessionSheet)
+        state.bumpModalInstanceEpoch()
         state.newSessionSheet.reset(folders: state.startOptions.folders, activeCwd: state.activeSessionCwd)
         state.newSessionSheet.isOpen = true
         client?.fetchStartOptions()
@@ -515,6 +831,7 @@ public final class WorkspaceController {
 
     public func openPairHostSheet() {
         setFocus(.pairHostSheet)
+        state.bumpModalInstanceEpoch()
         state.pairHostSheet.reset(hostURL: state.hostURL.absoluteString)
         state.pairHostSheet.isOpen = true
         hostDelegate?.openPairingSheet()
@@ -587,6 +904,9 @@ public final class WorkspaceController {
             openPairHostSheet()
 
         case .sendPrompt:
+            // Never submit background Composer while a blocking modal, popover, or Document Review owns input
+            let scope = KeyboardFocusNavigator.activeScope(state: state, commandPalette: commandPalette)
+            guard scope == .main else { return }
             hostDelegate?.submitComposer()
 
         case .toggleSlot(let kind):
@@ -1042,7 +1362,54 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .modalSheetAction(let action):
-            hostDelegate?.handleModalSheetAction(action)
+            if let host = hostDelegate {
+                host.handleModalSheetAction(action)
+            } else {
+                // Pure-Core fallback for headless tests and non-AppKit hosts
+                switch action {
+                case .dismissSheet:
+                    setFocus(.none)
+                case .selectNewSessionFolder(let idx):
+                    state.newSessionSheet.selectFolder(at: idx)
+                    state.markDirty()
+                case .cycleNewSessionFolder(let delta):
+                    state.newSessionSheet.cycleFolder(delta: delta)
+                    state.markDirty()
+                case .toggleNewSessionFolderBrowser:
+                    state.newSessionSheet.toggleFolderBrowser()
+                    state.markDirty()
+                case .focusNewSessionFolderSearch:
+                    focusSecondaryTextField(.newSessionFolderSearch)
+                case .toggleNewSessionLocalBrowse:
+                    if state.newSessionSheet.browsingLocalDisk {
+                        state.newSessionSheet.browsingLocalDisk = false
+                    } else {
+                        let startDir = state.newSessionSheet.selectedFolder.isEmpty ? NSHomeDirectory() : state.newSessionSheet.selectedFolder
+                        state.newSessionSheet.navigateLocalDirectory(startDir)
+                    }
+                    state.markDirty()
+                case .navigateLocalDir(let path):
+                    state.newSessionSheet.navigateLocalDirectory(path)
+                    state.markDirty()
+                case .selectLocalDirAsFolder(let path):
+                    state.newSessionSheet.selectLocalDirectoryAsFolder(path)
+                    state.markDirty()
+                case .selectNewSessionBackend(let idx):
+                    state.newSessionSheet.selectBackend(at: idx)
+                    state.markDirty()
+                case .selectNewSessionMode(let idx):
+                    state.newSessionSheet.selectMode(at: idx)
+                    state.markDirty()
+                case .focusNewSessionPrompt:
+                    focusSecondaryTextField(.newSessionPrompt)
+                case .focusPairHostURL:
+                    focusSecondaryTextField(.pairHostURL)
+                case .focusPairCode:
+                    focusSecondaryTextField(.pairHostCode)
+                case .submitNewSession, .submitPairCode:
+                    break
+                }
+            }
 
         case .removePendingAttachment(let id):
             state.pendingAttachments.removeAll { $0.id == id }
@@ -1078,9 +1445,7 @@ public final class WorkspaceController {
             toggleCommandPalette()
 
         case .exitPaletteActionPanel:
-            if commandPalette.exitActionPanel() {
-                state.markDirty()
-            }
+            _ = exitCommandPaletteActionPanel()
 
         case .toggleSidebarSubtree(let rootId):
             if state.collapsedSidebarRootIds.contains(rootId) {
@@ -1743,6 +2108,7 @@ public final class WorkspaceController {
         case .dismissOrbQuickMenu:
             if state.showOrbQuickMenu {
                 state.showOrbQuickMenu = false
+                state.clearKeyboardFocus()
                 state.markDirty()
             }
 
@@ -1806,11 +2172,13 @@ public final class WorkspaceController {
             let key = "\(artifactId)#\(revision)"
             if state.documentReviewFeedbackOpenForKey == key {
                 state.documentReviewFeedbackOpenForKey = nil
+                state.bumpModalInstanceEpoch()
                 if state.focusTarget == .documentReviewNote {
                     setFocus(.none)
                 }
             } else {
                 state.documentReviewFeedbackOpenForKey = key
+                state.bumpModalInstanceEpoch()
                 state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
                 setFocus(.documentReviewNote)
             }
@@ -1818,6 +2186,7 @@ public final class WorkspaceController {
 
         case .cancelDocumentReviewFeedback:
             state.documentReviewFeedbackOpenForKey = nil
+            state.bumpModalInstanceEpoch()
             state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
             if state.focusTarget == .documentReviewNote {
                 setFocus(.none)
@@ -2352,6 +2721,8 @@ public final class WorkspaceController {
     public func executePaletteCommand(_ id: PaletteCommandID) {
         if commandPalette.isOpen {
             commandPalette.close()
+            state.bumpModalInstanceEpoch()
+            state.clearKeyboardFocus()
             if state.focusTarget == .commandPalette {
                 state.focusTarget = .none
             }
@@ -2600,6 +2971,7 @@ public final class WorkspaceController {
               !path.contains("\0") else { return }
         pauseFollowIfUserNavigated(reason: "openWorkspaceFile")
         state.showOrbQuickMenu = false
+        state.bumpModalInstanceEpoch()
         setFocus(.none)
         let hadWeb = state.hasWebSlotOpen
         let hadAppWindow = state.hasAppWindowSlotOpen
@@ -3049,6 +3421,7 @@ public final class WorkspaceController {
             state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
         }
         state.showOrbQuickMenu = false
+        state.bumpModalInstanceEpoch()
         setFocus(.none)
         selection.clearSelection()
         chatVirtualizer?.resetForSessionChange(sessionId: sid)

@@ -356,39 +356,43 @@ public enum AppWindowSlotView {
         let hasQuery = !query.isEmpty
         let clearBtnW: Float = hasQuery ? 24 : 0
         let searchTextX = leftX + 12
-        let searchTextMaxW = CGFloat(max(40, contentW - 24 - clearBtnW - (hasQuery ? 6 : 0)))
-        let searchDisplay = hasQuery ? query : "Filter windows…"
-        let fittedSearch = atlas.truncateSingleLine(
-            text: searchDisplay,
-            role: .regular,
-            sizePt: 12.2,
-            maxWidthPt: searchTextMaxW
+        let searchTextW = max(40, contentW - 24 - clearBtnW - (hasQuery ? 6 : 0))
+        let searchTextRect = CGRect(
+            x: CGFloat(searchTextX),
+            y: CGFloat(searchY + 5),
+            width: CGFloat(searchTextW),
+            height: CGFloat(max(16, searchH - 10))
         )
-        ctx.drawLine(
-            fittedSearch,
-            x: searchTextX,
-            y: searchY + 8.5,
+        let filterRender = TextEditorRenderer.renderSingleLine(
+            ctx: ctx,
+            editor: state.appWindowFilterEditor,
+            textRectPt: searchTextRect,
+            placeholder: "Filter windows…",
+            placeholderColor: pal.textMuted,
+            placeholderOpacity: alpha * 0.78,
+            textColor: pal.textPrimary,
+            textOpacity: alpha * 0.96,
+            focused: state.appWindowFilterFocused,
+            caretBlinkVisible: state.caretBlinkVisible,
             role: .regular,
-            sizePt: 12.2,
-            color: hasQuery ? pal.textPrimary : pal.textMuted,
-            opacity: alpha * (hasQuery ? 0.96 : 0.78),
-            clipPx: slotClip
+            fontSizePt: 12.2,
+            outerClipPx: slotClip
         )
-        if state.appWindowFilterFocused && state.caretBlinkVisible {
-            let caretOffset: Float = hasQuery
-                ? Float(atlas.measureWidth(text: fittedSearch, role: .regular, sizePt: 12.2)) + 1.5
-                : 0
-            ctx.addSolidRect(
-                x: min(leftX + contentW - clearBtnW - 10, searchTextX + caretOffset),
-                y: searchY + 8,
-                w: 1.5,
-                h: 16,
-                radius: 0.75,
-                fill: pal.textPrimary,
-                opacity: alpha * 0.90,
-                clipPx: slotClip
-            )
-        }
+        ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+            id: .appWindowFilter,
+            kind: .search,
+            title: "Filter Open Windows",
+            placeholder: "Filter windows…",
+            frameRectPt: searchRect,
+            textRectPt: searchTextRect,
+            caretRectPt: filterRender.caretRectPt,
+            role: .regular,
+            fontSizePt: 12.2,
+            lineHeightPt: 16.0,
+            isMultiline: false,
+            scrollX: filterRender.clampedScrollX,
+            scrollY: 0
+        ))
         appendHit(searchRect, action: .focusAppWindowFilter)
 
         if hasQuery {

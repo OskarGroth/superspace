@@ -841,15 +841,54 @@ public enum SkyOverlayView {
             let countW = Float(atlas.measureWidth(text: countStr, role: .monoMedium, sizePt: 10.5))
             ctx.drawLine(countStr, x: bx + barW - countW - 10, y: by + 8.5, role: .monoMedium, sizePt: 10.5, color: pal.skyTextMuted, opacity: splitChatAlpha)
 
-            let queryMaxW = CGFloat(max(40, barW - countW - 34))
-            let displayQuery = selection.searchQuery.isEmpty ? "Find in thread…" : selection.searchQuery
+            let iconStr = "⌕"
             ctx.drawLine(
-                "⌕  " + atlas.truncateSingleLine(text: displayQuery, role: .regular, sizePt: 12, maxWidthPt: queryMaxW),
+                iconStr,
                 x: bx + 10, y: by + 7.5,
-                role: .regular, sizePt: 12,
-                color: selection.searchQuery.isEmpty ? pal.skyTextMuted : pal.skyTextPrimary,
-                opacity: splitChatAlpha
+                role: .regular, sizePt: 12.0,
+                color: pal.skyTextMuted,
+                opacity: splitChatAlpha * 0.80
             )
+            let prefixW = Float(atlas.measureWidth(text: "⌕  ", role: .regular, sizePt: 12.0))
+            let findTextX = bx + 10 + prefixW
+            let findTextW = max(40, barW - countW - 22 - prefixW)
+            let findTextRect = CGRect(
+                x: CGFloat(findTextX),
+                y: CGFloat(by + 5),
+                width: CGFloat(findTextW),
+                height: CGFloat(max(16, barH - 10))
+            )
+            let isFindFocused = (state.focusTarget == .findBar || (selection.searchOpen && !state.composerFocused && state.keyboardFocusTarget == nil))
+                && (state.keyboardFocusTarget == nil || state.keyboardFocusTarget == .secondaryTextField(.findInThread))
+            let findRender = TextEditorRenderer.renderSingleLine(
+                ctx: ctx,
+                editor: selection.searchEditor,
+                textRectPt: findTextRect,
+                placeholder: "Find in thread…",
+                placeholderColor: pal.skyTextMuted,
+                placeholderOpacity: splitChatAlpha * 0.78,
+                textColor: pal.skyTextPrimary,
+                textOpacity: splitChatAlpha,
+                focused: isFindFocused,
+                caretBlinkVisible: state.caretBlinkVisible,
+                role: .regular,
+                fontSizePt: 12.0
+            )
+            ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+                id: .findInThread,
+                kind: .search,
+                title: "Find in Thread",
+                placeholder: "Find in thread…",
+                frameRectPt: computedFindBarRectPt!,
+                textRectPt: findTextRect,
+                caretRectPt: findRender.caretRectPt,
+                role: .regular,
+                fontSizePt: 12.0,
+                lineHeightPt: 16.0,
+                isMultiline: false,
+                scrollX: findRender.clampedScrollX,
+                scrollY: 0
+            ))
         }
 
         // 5F-pre. Frosted Pending Attachment Chip Strip right above the Sky Capsule
