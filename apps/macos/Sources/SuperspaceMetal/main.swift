@@ -16,6 +16,7 @@ struct LaunchConfig {
     var startInOSSpace: Bool = false
     var benchmarkMode: Bool = false
     var verifyAXMode: Bool = false
+    var demoMode: Bool = false
     var captureDir: String? = nil
     var recordDemoDir: String? = nil
     var scaleOverride: CGFloat? = nil
@@ -30,52 +31,66 @@ struct LaunchConfig {
         var i = 1
         while i < args.count {
             let a = args[i]
-            switch a {
-            case "--url", "--host":
-                if i + 1 < args.count { explicitURL = args[i + 1]; i += 1 }
-            case "--state-dir":
-                if i + 1 < args.count { cfg.stateDir = args[i + 1]; i += 1 }
-            case "--pair":
-                if i + 1 < args.count { cfg.pairCode = args[i + 1]; i += 1 }
-            case "--hud":
-                cfg.showHud = true
-            case "--show-menubar":
-                cfg.showMenuBar = true
-            case "--os-space":
-                cfg.startInOSSpace = true
-            case "--benchmark":
-                cfg.benchmarkMode = true
-            case "--verify-ax":
-                cfg.verifyAXMode = true
-            case "--capture-dir":
-                if i + 1 < args.count { cfg.captureDir = args[i + 1]; i += 1 }
-            case "--record-demo":
-                if i + 1 < args.count { cfg.recordDemoDir = args[i + 1]; i += 1 }
-            case "--scale":
-                if i + 1 < args.count, let v = Double(args[i + 1]), v >= 1.0 && v <= 3.0 {
-                    cfg.scaleOverride = CGFloat(v)
-                    i += 1
+            if a.hasPrefix("--url=") {
+                explicitURL = String(a.dropFirst("--url=".count))
+            } else if a.hasPrefix("--host=") {
+                explicitURL = String(a.dropFirst("--host=".count))
+            } else if a.hasPrefix("--state-dir=") {
+                cfg.stateDir = String(a.dropFirst("--state-dir=".count))
+            } else if a.hasPrefix("--capture-dir=") {
+                cfg.captureDir = String(a.dropFirst("--capture-dir=".count))
+            } else if a.hasPrefix("--record-demo=") {
+                cfg.recordDemoDir = String(a.dropFirst("--record-demo=".count))
+            } else {
+                switch a {
+                case "--url", "--host":
+                    if i + 1 < args.count { explicitURL = args[i + 1]; i += 1 }
+                case "--state-dir":
+                    if i + 1 < args.count { cfg.stateDir = args[i + 1]; i += 1 }
+                case "--pair":
+                    if i + 1 < args.count { cfg.pairCode = args[i + 1]; i += 1 }
+                case "--hud":
+                    cfg.showHud = true
+                case "--show-menubar":
+                    cfg.showMenuBar = true
+                case "--os-space":
+                    cfg.startInOSSpace = true
+                case "--benchmark":
+                    cfg.benchmarkMode = true
+                case "--verify-ax":
+                    cfg.verifyAXMode = true
+                case "--demo", "--demo-approval":
+                    cfg.demoMode = true
+                case "--capture-dir":
+                    if i + 1 < args.count { cfg.captureDir = args[i + 1]; i += 1 }
+                case "--record-demo":
+                    if i + 1 < args.count { cfg.recordDemoDir = args[i + 1]; i += 1 }
+                case "--scale":
+                    if i + 1 < args.count, let v = Double(args[i + 1]), v >= 1.0 && v <= 3.0 {
+                        cfg.scaleOverride = CGFloat(v)
+                        i += 1
+                    }
+                case "--width":
+                    if i + 1 < args.count, let v = Double(args[i + 1]) {
+                        cfg.width = CGFloat(v)
+                        customWidth = true
+                        i += 1
+                    }
+                case "--height":
+                    if i + 1 < args.count, let v = Double(args[i + 1]) {
+                        cfg.height = CGFloat(v)
+                        customHeight = true
+                        i += 1
+                    }
+                default:
+                    break
                 }
-            case "--width":
-                if i + 1 < args.count, let v = Double(args[i + 1]) {
-                    cfg.width = CGFloat(v)
-                    customWidth = true
-                    i += 1
-                }
-            case "--height":
-                if i + 1 < args.count, let v = Double(args[i + 1]) {
-                    cfg.height = CGFloat(v)
-                    customHeight = true
-                    i += 1
-                }
-            default:
-                break
             }
             i += 1
         }
         // Resolve host URL AFTER `--state-dir` and harness flags are parsed so isolated/harness runs
         // never read the user's shared Application Support target.
-        let isHarness = cfg.benchmarkMode || cfg.verifyAXMode || cfg.captureDir != nil || cfg.recordDemoDir != nil
+        let isHarness = cfg.benchmarkMode || cfg.verifyAXMode || cfg.demoMode || cfg.captureDir != nil || cfg.recordDemoDir != nil
         let envURL = ProcessInfo.processInfo.environment["SUPERSPACE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nonEmptyEnvURL = (envURL?.isEmpty == false) ? envURL : nil
         cfg.hasExplicitHostURL = (explicitURL != nil || nonEmptyEnvURL != nil)
@@ -140,7 +155,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.menuBarPinnedOpen = true
             wsState.syncMenuBarSpring(immediate: true)
         }
-        let isAutomatedHarness = config.benchmarkMode || config.verifyAXMode || config.captureDir != nil || config.recordDemoDir != nil
+        let isAutomatedHarness = config.benchmarkMode || config.verifyAXMode || config.demoMode || config.captureDir != nil || config.recordDemoDir != nil
         let harnessTempDir: URL? = (isAutomatedHarness && config.stateDir == nil)
             ? FileManager.default.temporaryDirectory
                 .appendingPathComponent("superspace-harness-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)

@@ -3462,7 +3462,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         let fm = FileManager.default
         let nonEmpty = snapshot.filter { !$0.value.isEmpty }
         if nonEmpty.isEmpty {
-            if fm.fileExists(atPath: url.path) {
+            if isSafeReadableFile(url) {
                 do {
                     try fm.removeItem(at: url)
                 } catch {
