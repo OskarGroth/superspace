@@ -13,11 +13,26 @@ export type CompanionEyeColor =
   | 'amber'
   | 'cobalt'
   | 'frost';
+export type CompanionVesselFinish = 'obsidian' | 'mercury' | 'quartz' | 'bronze';
+export type CompanionExpressivity = 'quiet' | 'balanced' | 'playful';
 
 export interface CompanionEyeColorOption {
   id: CompanionEyeColor;
   label: string;
   swatch: string;
+}
+
+export interface CompanionVesselFinishOption {
+  id: CompanionVesselFinish;
+  label: string;
+  swatch: string;
+  description: string;
+}
+
+export interface CompanionExpressivityOption {
+  id: CompanionExpressivity;
+  label: string;
+  description: string;
 }
 
 export const COMPANION_EYE_COLORS: readonly CompanionEyeColorOption[] = [
@@ -30,16 +45,41 @@ export const COMPANION_EYE_COLORS: readonly CompanionEyeColorOption[] = [
   { id: 'frost', label: 'Frost', swatch: '#ccd9eb' },
 ] as const;
 
+export const COMPANION_VESSEL_FINISHES: readonly CompanionVesselFinishOption[] = [
+  { id: 'obsidian', label: 'Obsidian', swatch: '#2e3038', description: 'Smoked dark glass sphere' },
+  { id: 'mercury', label: 'Mercury', swatch: '#c2c9d6', description: 'Liquid-silver chrome luster' },
+  { id: 'quartz', label: 'Quartz', swatch: '#e0e6f0', description: 'Frosted crystalline glass' },
+  { id: 'bronze', label: 'Bronze', swatch: '#947a63', description: 'Brushed warm titanium' },
+] as const;
+
+export const COMPANION_EXPRESSIVITY_LEVELS: readonly CompanionExpressivityOption[] = [
+  { id: 'quiet', label: 'Quiet', description: 'Restrained motion with minimal reactions' },
+  { id: 'balanced', label: 'Balanced', description: 'Natural studio rhythm and micro-reactions' },
+  { id: 'playful', label: 'Playful', description: 'Livelier emotes and expressive motion' },
+] as const;
+
 const KEY = 'superspace.theme';
 const BG_KEY = 'superspace.bg';
 const EYE_COLOR_KEY = 'superspace.eyeColor';
+const VESSEL_FINISH_KEY = 'superspace.vesselFinish';
+const EXPRESSIVITY_KEY = 'superspace.expressivity';
 
 export const themeStore = new Store<ThemePreference>('system');
 export const backgroundStore = new Store<BackgroundStyle>('contours');
 export const eyeColorStore = new Store<CompanionEyeColor>('glacier');
+export const vesselFinishStore = new Store<CompanionVesselFinish>('obsidian');
+export const expressivityStore = new Store<CompanionExpressivity>('balanced');
 
-function isValidEyeColor(raw: string | null): raw is CompanionEyeColor {
+function isValidEyeColor(raw: string | null | undefined): raw is CompanionEyeColor {
   return COMPANION_EYE_COLORS.some((c) => c.id === raw);
+}
+
+export function isValidVesselFinish(raw: string | null | undefined): raw is CompanionVesselFinish {
+  return COMPANION_VESSEL_FINISHES.some((f) => f.id === raw);
+}
+
+export function isValidExpressivity(raw: string | null | undefined): raw is CompanionExpressivity {
+  return COMPANION_EXPRESSIVITY_LEVELS.some((e) => e.id === raw);
 }
 
 function readStoredEyeColor(): CompanionEyeColor {
@@ -47,9 +87,29 @@ function readStoredEyeColor(): CompanionEyeColor {
     const raw = localStorage.getItem(EYE_COLOR_KEY);
     if (isValidEyeColor(raw)) return raw;
   } catch {
-    // Private mode: default to glacier.
+    // Private mode or non-browser test env: default to glacier.
   }
   return 'glacier';
+}
+
+export function readStoredVesselFinish(): CompanionVesselFinish {
+  try {
+    const raw = localStorage.getItem(VESSEL_FINISH_KEY);
+    if (isValidVesselFinish(raw)) return raw;
+  } catch {
+    // Private mode or non-browser test env: default to obsidian.
+  }
+  return 'obsidian';
+}
+
+export function readStoredExpressivity(): CompanionExpressivity {
+  try {
+    const raw = localStorage.getItem(EXPRESSIVITY_KEY);
+    if (isValidExpressivity(raw)) return raw;
+  } catch {
+    // Private mode or non-browser test env: default to balanced.
+  }
+  return 'balanced';
 }
 
 function readStoredTheme(): ThemePreference {
@@ -112,25 +172,74 @@ export function setBackgroundStyle(style: BackgroundStyle): void {
   backgroundStore.set(style);
 }
 
-/** Updates and persists the Companion eye color preference for this browser. */
-export function setCompanionEyeColor(color: CompanionEyeColor): void {
-  try {
-    if (color === 'glacier') localStorage.removeItem(EYE_COLOR_KEY);
-    else localStorage.setItem(EYE_COLOR_KEY, color);
-  } catch {
-    // Private mode: the choice lasts for this page only.
-  }
-  eyeColorStore.set(color);
+function applyVesselFinishToDocument(finish: CompanionVesselFinish): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  if (finish === 'obsidian') delete root.dataset.vesselFinish;
+  else root.dataset.vesselFinish = finish;
 }
 
-/** Initializes theme, background style, and Companion eye color from URL overrides or localStorage on app boot. */
+/** Updates and persists the Companion eye color preference for this browser. */
+export function setCompanionEyeColor(color: CompanionEyeColor): void {
+  const safe: CompanionEyeColor = isValidEyeColor(color) ? color : 'glacier';
+  try {
+    if (safe === 'glacier') localStorage.removeItem(EYE_COLOR_KEY);
+    else localStorage.setItem(EYE_COLOR_KEY, safe);
+  } catch {
+    // Private mode or non-browser test env: the choice lasts for this page only.
+  }
+  eyeColorStore.set(safe);
+}
+
+/** Updates and persists the Companion Orb vessel finish preference for this browser. */
+export function setCompanionVesselFinish(finish: CompanionVesselFinish): void {
+  const safe: CompanionVesselFinish = isValidVesselFinish(finish) ? finish : 'obsidian';
+  try {
+    if (safe === 'obsidian') localStorage.removeItem(VESSEL_FINISH_KEY);
+    else localStorage.setItem(VESSEL_FINISH_KEY, safe);
+  } catch {
+    // Private mode or non-browser test env: the choice lasts for this page only.
+  }
+  vesselFinishStore.set(safe);
+  applyVesselFinishToDocument(safe);
+}
+
+/** Updates and persists the Companion Orb expressivity preference for this browser. */
+export function setCompanionExpressivity(level: CompanionExpressivity): void {
+  const safe: CompanionExpressivity = isValidExpressivity(level) ? level : 'balanced';
+  try {
+    if (safe === 'balanced') localStorage.removeItem(EXPRESSIVITY_KEY);
+    else localStorage.setItem(EXPRESSIVITY_KEY, safe);
+  } catch {
+    // Private mode or non-browser test env: the choice lasts for this page only.
+  }
+  expressivityStore.set(safe);
+}
+
+/** Initializes theme, background style, and Companion preferences from URL overrides or localStorage on app boot. */
 export function applyTheme(): void {
-  const params = new URLSearchParams(location.search);
+  const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
   const askedEyeColor = params.get('eyeColor');
   if (isValidEyeColor(askedEyeColor)) {
     setCompanionEyeColor(askedEyeColor);
   } else {
     eyeColorStore.set(readStoredEyeColor());
+  }
+
+  const askedVesselFinish = params.get('vesselFinish');
+  if (isValidVesselFinish(askedVesselFinish)) {
+    setCompanionVesselFinish(askedVesselFinish);
+  } else {
+    const storedFinish = readStoredVesselFinish();
+    vesselFinishStore.set(storedFinish);
+    applyVesselFinishToDocument(storedFinish);
+  }
+
+  const askedExpressivity = params.get('expressivity');
+  if (isValidExpressivity(askedExpressivity)) {
+    setCompanionExpressivity(askedExpressivity);
+  } else {
+    expressivityStore.set(readStoredExpressivity());
   }
 
   const askedBg = params.get('bg');
@@ -147,5 +256,5 @@ export function applyTheme(): void {
   }
   const stored = readStoredTheme();
   themeStore.set(stored);
-  applyToDocument(stored);
+  if (typeof document !== 'undefined') applyToDocument(stored);
 }
