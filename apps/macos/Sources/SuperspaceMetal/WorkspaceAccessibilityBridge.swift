@@ -1,12 +1,15 @@
 import AppKit
 import SuperspaceCore
 
-/// Thin, strictly lazy on-demand `NSAccessibility` projection for `MetalWorkspaceView`.
+/// Thin, strictly lazy on-demand semantic `NSAccessibility` projection for `MetalWorkspaceView`.
 ///
 /// Lives exclusively in `SuperspaceMetal` so `SuperspaceCore` stays 100% AppKit-free.
-/// Zero allocations happen on 120Hz render frames: elements are refreshed only when macOS
-/// Accessibility clients (VoiceOver, Raycast, TextExpander, Homerow/Vimac, Voice Control,
-/// system dictation, or AX UI tests) query the accessibility tree.
+/// Zero allocations happen on 120Hz render frames when no Accessibility client is active.
+/// Projects `RenderScene.accessibilitySnapshot` into real macOS semantic containers
+/// (`AXSheet`, `AXPopover`, `AXGroup`, `AXScrollArea`, `AXList`) in visual reading order,
+/// unifies Composer + Secondary inputs into a single `TextInputAccessibilityElement`,
+/// and maps `HitRegion.semantics` to true macOS roles (`AXButton`, `AXCheckBox`/`AXSwitch`,
+/// `AXRadioButton`, `AXDisclosureTriangle`, `AXTabButton`, `AXLink`).
 final class WorkspaceAccessibilityBridge {
     struct ApprovalSnapshot: Equatable {
         let sessionId: String?
@@ -17,15 +20,41 @@ final class WorkspaceAccessibilityBridge {
 
     weak var hostView: MetalWorkspaceView?
 
-    private var composerElementsBySessionKey: [String: ComposerAccessibilityElement] = [:]
+    /// Optional test hook invoked whenever an AX notification is posted (used by `--verify-ax`).
+    var onNotificationPosted: ((AnyObject, NSAccessibility.Notification, [NSAccessibility.NotificationUserInfoKey: Any]?) -> Void)?
+
+    private var hasBuiltAXTree: Bool = false
+
+    private var containerElementsById: [String: SemanticContainerAccessibilityElement] = [:]
+    private var orderedContainers: [SemanticContainerAccessibilityElement] = []
+
+    private var composerElementsBySessionKey: [String: TextInputAccessibilityElement] = [:]
+    private var secondaryFieldElementsById: [SecondaryTextFieldID: TextInputAccessibilityElement] = [:]
+    private var orderedTextInputs: [TextInputAccessibilityElement] = []
+
     private var approvalGroupElement: ApprovalCardAccessibilityElement? = nil
     private var approvalGroupSnapshotKey: String? = nil
-    private var secondaryFieldElementsById: [SecondaryTextFieldID: SecondaryTextFieldAccessibilityElement] = [:]
-    private var orderedSecondaryFields: [SecondaryTextFieldAccessibilityElement] = []
+
     private var buttonElementsByKey: [String: HitRegionAccessibilityElement] = [:]
     private var buttonElementsByControlKey: [String: HitRegionAccessibilityElement] = [:]
     private var orderedHitTargets: [HitRegionAccessibilityElement] = []
-    private var chatBlockElementsByKey: [String: ChatBlockAccessibilityElement] = [:]
+
+    private var staticTextElementsByKey: [String: StaticTextAccessibilityElement] = [:]
+    private var orderedStaticTexts: [StaticTextAccessibilityElement] = []
+
+    private var readOnlyTextAreaElementsByKey: [String: ReadOnlyTextAreaAccessibilityElement] = [:]
+    private var orderedReadOnlyTextAreas: [ReadOnlyTextAreaAccessibilityElement] = []
+
+    // Notification state tracking
+    private struct FocusNotificationKey: Equatable {
+        let scope: ActiveNavigationScope
+        let sessionId: String?
+        let modalEpoch: UInt64
+        let targetId: String
+    }
+    private var lastFocusNotificationKey: FocusNotificationKey? = nil
+    private var lastLayoutSignature: String = ""
+    private var lastLayoutScope: ActiveNavigationScope? = nil
 
     init(hostView: MetalWorkspaceView) {
         self.hostView = hostView
@@ -37,63 +66,20 @@ final class WorkspaceAccessibilityBridge {
         KeyboardFocusNavigator.activeScope(state: host.state, commandPalette: host.renderer.commandPalette)
     }
 
-    private func activeComposerElement(for host: MetalWorkspaceView) -> ComposerAccessibilityElement {
-        let sid = host.state.activeSessionId
-        let epoch = host.state.modalInstanceEpoch
-        let key = sid ?? ""
-        for (k, elem) in composerElementsBySessionKey where k != key {
-            elem.invalidate()
-        }
-        composerElementsBySessionKey = composerElementsBySessionKey.filter { $0.key == key }
-        if let existing = composerElementsBySessionKey[key],
-           existing.isValid,
-           existing.boundSessionId == sid,
-           existing.boundModalEpoch == epoch {
-            return existing
-        }
-        composerElementsBySessionKey[key]?.invalidate()
-        let created = ComposerAccessibilityElement(bridge: self, sessionId: sid, modalEpoch: epoch)
-        composerElementsBySessionKey[key] = created
-        return created
+    private var isAXNotificationActive: Bool {
+        hasBuiltAXTree || NSWorkspace.shared.isVoiceOverEnabled || onNotificationPosted != nil
     }
 
-    private func resolveApprovalGroupElement(for pending: PendingRequestModel?, sessionId: String?, modalEpoch: UInt64) -> ApprovalCardAccessibilityElement? {
-        guard let pending else {
-            approvalGroupElement?.invalidate()
-            approvalGroupElement = nil
-            approvalGroupSnapshotKey = nil
-            return nil
-        }
-        let snapKey = "\(sessionId ?? ""):\(pending.requestId):\(pending.revision ?? ""):\(pending.ended):\(modalEpoch)"
-        if let existing = approvalGroupElement, existing.isValid, approvalGroupSnapshotKey == snapKey {
-            return existing
-        }
-        approvalGroupElement?.invalidate()
-        let created = ApprovalCardAccessibilityElement(bridge: self)
-        approvalGroupElement = created
-        approvalGroupSnapshotKey = snapKey
-        return created
-    }
-
-    private func isSecondaryFieldAllowed(_ id: SecondaryTextFieldID, in scope: ActiveNavigationScope, host: MetalWorkspaceView) -> Bool {
-        switch scope {
-        case .newSession:
-            return id == .newSessionFolderSearch || id == .newSessionPrompt
-        case .pairHost:
-            return id == .pairHostURL || id == .pairHostCode
-        case .commandPalette:
-            // Strictly match live Stage-1 vs Stage-2 state so pre-render queries after Action Panel toggle never mint a stale field under the new epoch!
-            return host.renderer.commandPalette.isInActionPanel
-                ? (id == .commandPaletteSubAction)
-                : (id == .commandPaletteQuery)
-        case .settings:
-            return id == .settingsSearch
-        case .orbQuickMenu:
-            return false
-        case .documentReview:
-            return id == .documentReviewNote
-        case .main:
-            return id == .findInThread || id == .appWindowFilter || id == .documentReviewNote
+    private func postNotification(
+        _ notification: NSAccessibility.Notification,
+        element: AnyObject,
+        userInfo: [NSAccessibility.NotificationUserInfoKey: Any]? = nil
+    ) {
+        onNotificationPosted?(element, notification, userInfo)
+        if let userInfo {
+            NSAccessibility.post(element: element, notification: notification, userInfo: userInfo)
+        } else {
+            NSAccessibility.post(element: element, notification: notification)
         }
     }
 
@@ -113,65 +99,292 @@ final class WorkspaceAccessibilityBridge {
         return lo..<(lo + clampedLen)
     }
 
+    // MARK: - Element Upsert Helpers
+
+    private func activeComposerElement(for host: MetalWorkspaceView, parent: AnyObject?) -> TextInputAccessibilityElement {
+        let sid = host.state.activeSessionId
+        let epoch = host.state.modalInstanceEpoch
+        let key = sid ?? ""
+        for (k, elem) in composerElementsBySessionKey where k != key {
+            elem.invalidate()
+        }
+        composerElementsBySessionKey = composerElementsBySessionKey.filter { $0.key == key }
+        if let existing = composerElementsBySessionKey[key],
+           existing.isValid,
+           existing.boundSessionId == sid,
+           existing.boundModalEpoch == epoch {
+            existing.setParentElement(parent)
+            return existing
+        }
+        composerElementsBySessionKey[key]?.invalidate()
+        let created = TextInputAccessibilityElement(
+            bridge: self,
+            target: .composer,
+            boundScope: .main,
+            boundSessionId: sid,
+            boundReviewKey: nil,
+            boundModalEpoch: epoch
+        )
+        created.setParentElement(parent)
+        composerElementsBySessionKey[key] = created
+        return created
+    }
+
+    private func upsertSecondaryFieldElement(
+        for field: RenderedSecondaryTextField,
+        scope: ActiveNavigationScope,
+        host: MetalWorkspaceView,
+        parent: AnyObject?
+    ) -> TextInputAccessibilityElement {
+        let activeSid = host.state.activeSessionId
+        let liveEpoch = host.state.modalInstanceEpoch
+        let reviewKey = (field.id == .documentReviewNote) ? host.state.documentReviewFeedbackOpenForKey : nil
+        let elem: TextInputAccessibilityElement
+        if let existing = secondaryFieldElementsById[field.id],
+           existing.isValid,
+           existing.boundScope == scope,
+           existing.boundSessionId == activeSid,
+           existing.boundModalEpoch == liveEpoch,
+           existing.boundReviewKey == reviewKey {
+            elem = existing
+        } else {
+            secondaryFieldElementsById[field.id]?.invalidate()
+            elem = TextInputAccessibilityElement(
+                bridge: self,
+                target: .secondary(field.id),
+                boundScope: scope,
+                boundSessionId: activeSid,
+                boundReviewKey: reviewKey,
+                boundModalEpoch: liveEpoch
+            )
+            secondaryFieldElementsById[field.id] = elem
+        }
+        elem.update(field: field, parent: parent)
+        return elem
+    }
+
+    private func resolveApprovalGroupElement(
+        for pending: PendingRequestModel?,
+        sessionId: String?,
+        modalEpoch: UInt64,
+        scope: ActiveNavigationScope
+    ) -> ApprovalCardAccessibilityElement? {
+        guard let pending else {
+            approvalGroupElement?.invalidate()
+            approvalGroupElement = nil
+            approvalGroupSnapshotKey = nil
+            return nil
+        }
+        let snapKey = "\(scope):\(sessionId ?? ""):\(pending.requestId):\(pending.revision ?? ""):\(pending.ended):\(modalEpoch)"
+        if let existing = approvalGroupElement, existing.isValid, approvalGroupSnapshotKey == snapKey {
+            return existing
+        }
+        approvalGroupElement?.invalidate()
+        let created = ApprovalCardAccessibilityElement(bridge: self)
+        approvalGroupElement = created
+        approvalGroupSnapshotKey = snapKey
+        return created
+    }
+
+    // MARK: - AX Notification Dispatch (Epoch-Safe, Real Non-Ignored Targets)
+
+    /// Synchronizes AX focus, layout, and sheet notifications after each rendered frame.
+    /// Zero allocations when no Accessibility client has queried the tree and VoiceOver is off.
+    func syncNotifications(for scene: RenderScene) {
+        guard isAXNotificationActive, let host = hostView else { return }
+
+        let scope = currentModalScope(for: host)
+        let activeSid = scene.activeSessionId ?? host.state.activeSessionId
+        let epoch = host.state.modalInstanceEpoch
+
+        // 1. Layout & Sheet creation notifications
+        let containerSig = scene.accessibilitySnapshot.containers.map { "\($0.id):\($0.label)" }.joined(separator: "|")
+        let fieldSig = scene.secondaryTextFields.map(\.id.rawValue).joined(separator: ",")
+        let layoutSig = "\(scope):\(epoch):\(activeSid ?? ""):\(containerSig)::\(fieldSig)"
+        var rebuiltTree = false
+        if layoutSig != lastLayoutSignature {
+            let prevScope = lastLayoutScope
+            lastLayoutSignature = layoutSig
+            lastLayoutScope = scope
+            _ = children()
+            rebuiltTree = true
+
+            let isSheetScope = (scope == .newSession || scope == .pairHost || scope == .commandPalette)
+            let wasSheetScope = (prevScope == .newSession || prevScope == .pairHost || prevScope == .commandPalette)
+            if isSheetScope && (!wasSheetScope || prevScope != scope) {
+                if let sheetContainer = orderedContainers.first(where: { $0.descriptorRole == .sheet }) {
+                    postNotification(.sheetCreated, element: sheetContainer)
+                } else if let win = host.window {
+                    postNotification(.sheetCreated, element: win)
+                }
+            }
+            if let layoutTarget: AnyObject = host.window ?? orderedContainers.first {
+                postNotification(.layoutChanged, element: layoutTarget)
+            }
+        }
+
+        // 2. Focus change notifications — posted on the ACTUAL resolved non-ignored child element!
+        let curTargetId: String = {
+            if let fid = host.activeFocusedSecondaryFieldID() { return "field:\(fid.rawValue)" }
+            if let kb = host.state.keyboardFocusTarget { return kb.keyString }
+            if scope == .main && host.state.composerFocused { return "composer" }
+            return "none"
+        }()
+        let focusKey = FocusNotificationKey(
+            scope: scope,
+            sessionId: activeSid,
+            modalEpoch: epoch,
+            targetId: curTargetId
+        )
+        if focusKey != lastFocusNotificationKey {
+            lastFocusNotificationKey = focusKey
+            // Ensure bidirectional parent-child tree is current BEFORE posting AXFocusedUIElementChanged!
+            if !rebuiltTree || orderedContainers.first?.boundScope != scope || orderedContainers.first?.boundModalEpoch != epoch {
+                _ = children()
+            }
+            if let focusedEl = focusedUIElement() as AnyObject?, focusedEl !== host {
+                postNotification(.focusedUIElementChanged, element: focusedEl)
+            }
+        }
+    }
+
     func postComposerValueChanged() {
-        guard let host = hostView else { return }
-        let key = host.state.activeSessionId ?? ""
-        if let elem = composerElementsBySessionKey[key], elem.isValid {
-            NSAccessibility.post(element: elem, notification: .valueChanged)
+        guard isAXNotificationActive, let host = hostView else { return }
+        let scope = currentModalScope(for: host)
+        guard scope == .main, !host.state.voiceModeActive else { return }
+        if containerElementsById["container:composer"] == nil
+            || orderedContainers.first?.boundScope != scope
+            || orderedContainers.first?.boundModalEpoch != host.state.modalInstanceEpoch {
+            _ = children()
+        }
+        let elem = activeComposerElement(for: host, parent: containerElementsById["container:composer"] ?? host)
+        if elem.isValid {
+            postNotification(.valueChanged, element: elem)
         }
     }
 
     func postComposerSelectionChanged() {
-        guard let host = hostView else { return }
-        let key = host.state.activeSessionId ?? ""
-        if let elem = composerElementsBySessionKey[key], elem.isValid {
-            NSAccessibility.post(element: elem, notification: .selectedTextChanged)
+        guard isAXNotificationActive, let host = hostView else { return }
+        let scope = currentModalScope(for: host)
+        guard scope == .main, !host.state.voiceModeActive else { return }
+        if containerElementsById["container:composer"] == nil
+            || orderedContainers.first?.boundScope != scope
+            || orderedContainers.first?.boundModalEpoch != host.state.modalInstanceEpoch {
+            _ = children()
+        }
+        let elem = activeComposerElement(for: host, parent: containerElementsById["container:composer"] ?? host)
+        if elem.isValid {
+            postNotification(.selectedTextChanged, element: elem)
         }
     }
 
     func postSecondaryFieldValueChanged(_ fieldId: SecondaryTextFieldID) {
         // SECURITY INVARIANT: Never emit valueChanged notifications for secure pairing credentials
-        guard fieldId != .pairHostCode else { return }
-        if let elem = secondaryFieldElementsById[fieldId], elem.isValid {
-            NSAccessibility.post(element: elem, notification: .valueChanged)
+        guard fieldId != .pairHostCode, isAXNotificationActive, let host = hostView else { return }
+        let scope = currentModalScope(for: host)
+        guard KeyboardFocusNavigator.isSecondaryFieldAllowed(
+            fieldId,
+            in: scope,
+            commandPaletteInActionPanel: host.renderer.commandPalette.isInActionPanel
+        ) else { return }
+        let elem: TextInputAccessibilityElement?
+        if let existing = secondaryFieldElementsById[fieldId],
+           existing.isValid,
+           existing.boundScope == scope,
+           existing.boundModalEpoch == host.state.modalInstanceEpoch {
+            elem = existing
+        } else if let field = host.renderer.lastScene?.secondaryTextField(fieldId) {
+            elem = upsertSecondaryFieldElement(for: field, scope: scope, host: host, parent: containerForField(fieldId, scope: scope))
+        } else {
+            elem = nil
+        }
+        if let elem, elem.isValid {
+            postNotification(.valueChanged, element: elem)
         }
     }
 
     func postSecondaryFieldSelectionChanged(_ fieldId: SecondaryTextFieldID) {
-        guard fieldId != .pairHostCode else { return }
-        if let elem = secondaryFieldElementsById[fieldId], elem.isValid {
-            NSAccessibility.post(element: elem, notification: .selectedTextChanged)
+        guard fieldId != .pairHostCode, isAXNotificationActive, let host = hostView else { return }
+        let scope = currentModalScope(for: host)
+        guard KeyboardFocusNavigator.isSecondaryFieldAllowed(
+            fieldId,
+            in: scope,
+            commandPaletteInActionPanel: host.renderer.commandPalette.isInActionPanel
+        ) else { return }
+        let elem: TextInputAccessibilityElement?
+        if let existing = secondaryFieldElementsById[fieldId],
+           existing.isValid,
+           existing.boundScope == scope,
+           existing.boundModalEpoch == host.state.modalInstanceEpoch {
+            elem = existing
+        } else if let field = host.renderer.lastScene?.secondaryTextField(fieldId) {
+            elem = upsertSecondaryFieldElement(for: field, scope: scope, host: host, parent: containerForField(fieldId, scope: scope))
+        } else {
+            elem = nil
+        }
+        if let elem, elem.isValid {
+            postNotification(.selectedTextChanged, element: elem)
         }
     }
 
-    /// Posts a polite VoiceOver announcement when macOS VoiceOver is active (strictly zero-cost when off).
+    /// Posts a polite VoiceOver announcement on `NSApp` (NEVER on ignored `MetalWorkspaceView`).
     func postAnnouncement(_ text: String, priority: NSAccessibilityPriorityLevel = .medium) {
-        guard NSWorkspace.shared.isVoiceOverEnabled,
-              let host = hostView else { return }
+        guard NSWorkspace.shared.isVoiceOverEnabled || onNotificationPosted != nil else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let userInfo: [NSAccessibility.NotificationUserInfoKey: Any] = [
             .announcement: trimmed,
             .priority: priority.rawValue
         ]
-        NSAccessibility.post(element: host, notification: .announcementRequested, userInfo: userInfo)
+        postNotification(.announcementRequested, element: NSApp, userInfo: userInfo)
     }
 
-    // MARK: - Accessibility Tree Queries (Lazy On-Demand)
+    // MARK: - Accessibility Tree Queries (Semantic Hierarchy in Visual Reading Order)
+
+    private func focusRegion(for fieldId: SecondaryTextFieldID) -> FocusRegion {
+        switch fieldId {
+        case .commandPaletteQuery, .commandPaletteSubAction, .newSessionFolderSearch, .newSessionPrompt, .pairHostURL, .pairHostCode:
+            return .modal
+        case .settingsSearch, .appWindowFilter, .documentReviewNote:
+            return .slot
+        case .findInThread:
+            return .chatBody
+        }
+    }
+
+    private func containerForField(_ fieldId: SecondaryTextFieldID, scope: ActiveNavigationScope) -> AnyObject? {
+        let reg = focusRegion(for: fieldId)
+        if let c = orderedContainers.first(where: { $0.region == reg }) {
+            return c
+        }
+        return orderedContainers.first ?? hostView
+    }
 
     func focusedUIElement() -> Any? {
         guard let host = hostView else { return nil }
+        hasBuiltAXTree = true
         let scope = currentModalScope(for: host)
-        // Refresh cached elements lazily if a scene is available so AX focus always resolves to a live child
+        let liveEpoch = host.state.modalInstanceEpoch
         if let scene = host.renderer.lastScene {
+            let containersStale = orderedContainers.isEmpty
+                || orderedContainers.first?.boundScope != scope
+                || orderedContainers.first?.boundModalEpoch != liveEpoch
             if let fid = host.activeFocusedSecondaryFieldID(),
-               isSecondaryFieldAllowed(fid, in: scope, host: host),
+               KeyboardFocusNavigator.isSecondaryFieldAllowed(
+                fid,
+                in: scope,
+                commandPaletteInActionPanel: host.renderer.commandPalette.isInActionPanel
+               ),
                let field = scene.secondaryTextField(fid) {
-                let elem = upsertSecondaryFieldElement(for: field, scope: scope, host: host)
-                return elem
+                if containersStale || secondaryFieldElementsById[fid] == nil {
+                    _ = children()
+                }
+                let parent = containerForField(fid, scope: scope)
+                return upsertSecondaryFieldElement(for: field, scope: scope, host: host, parent: parent)
             }
             if case .control(let controlKey) = host.state.keyboardFocusTarget {
-                if let cached = buttonElementsByControlKey[controlKey],
+                if !containersStale,
+                   let cached = buttonElementsByControlKey[controlKey],
                    validateHitRegionElement(cached, requireEnabled: true) {
                     return cached
                 }
@@ -185,108 +398,14 @@ final class WorkspaceAccessibilityBridge {
                !host.state.voiceModeActive,
                host.state.composerFocused,
                !scene.composerRectPt.isEmpty {
-                return activeComposerElement(for: host)
+                if containersStale || containerElementsById["container:composer"] == nil {
+                    _ = children()
+                }
+                let parent = containerElementsById["container:composer"] ?? host
+                return activeComposerElement(for: host, parent: parent)
             }
         }
         return host
-    }
-
-    private func upsertSecondaryFieldElement(
-        for field: RenderedSecondaryTextField,
-        scope: ActiveNavigationScope,
-        host: MetalWorkspaceView
-    ) -> SecondaryTextFieldAccessibilityElement {
-        let activeSid = host.state.activeSessionId
-        let liveEpoch = host.state.modalInstanceEpoch
-        let reviewKey = (field.id == .documentReviewNote) ? host.state.documentReviewFeedbackOpenForKey : nil
-        let elem: SecondaryTextFieldAccessibilityElement
-        if let existing = secondaryFieldElementsById[field.id],
-           existing.isValid,
-           existing.boundScope == scope,
-           existing.boundSessionId == activeSid,
-           existing.boundModalEpoch == liveEpoch,
-           existing.boundReviewKey == reviewKey {
-            elem = existing
-        } else {
-            secondaryFieldElementsById[field.id]?.invalidate()
-            elem = SecondaryTextFieldAccessibilityElement(
-                bridge: self,
-                fieldId: field.id,
-                boundScope: scope,
-                boundSessionId: activeSid,
-                boundReviewKey: reviewKey,
-                boundModalEpoch: liveEpoch
-            )
-            secondaryFieldElementsById[field.id] = elem
-        }
-        elem.update(field: field)
-        return elem
-    }
-
-    private func isActionAllowed(
-        _ action: HitAction,
-        in scope: ActiveNavigationScope,
-        rectPt: CGRect,
-        scene: RenderScene,
-        windowBounds: CGRect
-    ) -> Bool {
-        switch scope {
-        case .newSession, .pairHost:
-            guard case .modalSheetAction(let mAct) = action else { return false }
-            // Exclude full-window backdrop scrims from button list so they never swallow modal controls
-            if mAct == .dismissSheet &&
-                rectPt.width >= windowBounds.width * 0.85 &&
-                rectPt.height >= windowBounds.height * 0.85 {
-                return false
-            }
-            return true
-        case .commandPalette:
-            if case .executePaletteItem = action { return true }
-            if case .toggleCommandPalette = action { return true }
-            if case .exitPaletteActionPanel = action { return true }
-            return false
-        case .settings:
-            if case .settingsSurfaceAction = action { return true }
-            if case .closeSettings = action { return true }
-            return false
-        case .orbQuickMenu:
-            // Geometrically confine AX buttons to the actual popover rect so background capsule `.enterVoiceMode` cannot leak
-            let mid = CGPoint(x: rectPt.midX, y: rectPt.midY)
-            guard let menuRect = scene.orbQuickMenuRectPt, !menuRect.isEmpty, menuRect.contains(mid) else {
-                return false
-            }
-            switch action {
-            case .toggleSlot(.flow), .enterVoiceMode, .toggleFollowProof, .cycleOrbVesselFinish, .openCompanionSettings:
-                return true
-            case .dismissOrbQuickMenu:
-                return !(rectPt.width >= windowBounds.width * 0.85 && rectPt.height >= windowBounds.height * 0.85)
-            default:
-                return false
-            }
-        case .documentReview:
-            switch action {
-            case .submitDocumentReview, .openDocumentReviewFeedback, .cancelDocumentReviewFeedback, .retryDocumentReviewDelivery:
-                return true
-            default:
-                return false
-            }
-        case .main:
-            switch action {
-            case .modalSheetAction:
-                return false
-            default:
-                return true
-            }
-        }
-    }
-
-    private func isApprovalAction(_ action: HitAction) -> Bool {
-        switch action {
-        case .approveRequest, .denyRequest, .selectQuestionOption, .submitQuestionAnswers:
-            return true
-        default:
-            return false
-        }
     }
 
     func children() -> [Any] {
@@ -294,53 +413,252 @@ final class WorkspaceAccessibilityBridge {
             invalidateAllCachedElements()
             return []
         }
+        hasBuiltAXTree = true
 
         let scope = currentModalScope(for: host)
         let activeSid = scene.activeSessionId ?? host.state.activeSessionId
         let liveEpoch = host.state.modalInstanceEpoch
         let livePending = host.state.pendingRequests.first
-        let windowBounds = host.bounds
+        let windowSizePt = host.bounds.size
+        let snapshot = scene.accessibilitySnapshot
+        let paletteInActionPanel = host.renderer.commandPalette.isInActionPanel
 
-        var result: [Any] = []
-        var approvalButtons: [HitRegionAccessibilityElement] = []
-        var standaloneButtons: [HitRegionAccessibilityElement] = []
-        var painterOrderedButtons: [HitRegionAccessibilityElement] = []
-        var activeButtonKeys: Set<String> = []
-        var keyCollisions: [String: Int] = [:]
-        var controlKeyCollisions: [String: Int] = [:]
-        var nextButtonsByControlKey: [String: HitRegionAccessibilityElement] = [:]
-        let windowSizePt = windowBounds.size
+        // 1. Upsert semantic containers in exact visual reading order from `AccessibilitySnapshot`
+        var activeContainerIds: Set<String> = []
+        var nextContainers: [SemanticContainerAccessibilityElement] = []
+        var containerByRegion: [FocusRegion: SemanticContainerAccessibilityElement] = [:]
+        var bucketChildren: [String: [Any]] = [:]
 
-        // 0. Visible Secondary Text Fields (`AXTextField` with `.searchField` / `.secureTextField` subroles)
-        var activeFieldIds: Set<SecondaryTextFieldID> = []
-        var nextOrderedFields: [SecondaryTextFieldAccessibilityElement] = []
-        for field in scene.secondaryTextFields where isSecondaryFieldAllowed(field.id, in: scope, host: host) {
-            let elem = upsertSecondaryFieldElement(for: field, scope: scope, host: host)
-            activeFieldIds.insert(field.id)
-            nextOrderedFields.append(elem)
-            result.append(elem)
+        for desc in snapshot.containers {
+            activeContainerIds.insert(desc.id)
+            let cont: SemanticContainerAccessibilityElement
+            if let existing = containerElementsById[desc.id],
+               existing.isValid,
+               existing.boundScope == scope,
+               existing.boundModalEpoch == liveEpoch {
+                cont = existing
+            } else {
+                containerElementsById[desc.id]?.invalidate()
+                cont = SemanticContainerAccessibilityElement(
+                    bridge: self,
+                    descriptor: desc,
+                    boundScope: scope,
+                    boundModalEpoch: liveEpoch
+                )
+                containerElementsById[desc.id] = cont
+            }
+            cont.update(descriptor: desc, children: [])
+            nextContainers.append(cont)
+            if containerByRegion[desc.region] == nil {
+                containerByRegion[desc.region] = cont
+            }
+            bucketChildren[desc.id] = []
         }
-        orderedSecondaryFields = nextOrderedFields
+        for (cid, elem) in containerElementsById where !activeContainerIds.contains(cid) {
+            elem.invalidate()
+        }
+        containerElementsById = containerElementsById.filter { activeContainerIds.contains($0.key) }
+        orderedContainers = nextContainers
+
+        func owningContainer(for region: FocusRegion) -> SemanticContainerAccessibilityElement? {
+            containerByRegion[region] ?? nextContainers.first
+        }
+
+        var uncontainedFallback: [Any] = []
+        func appendToContainer(region: FocusRegion, element: Any) {
+            if let cont = owningContainer(for: region) {
+                bucketChildren[cont.descriptorId, default: []].append(element)
+            } else {
+                uncontainedFallback.append(element)
+            }
+        }
+
+        // 2. Static Texts emitted by views (modal titles/errors, settings headings/labels, diffs, file viewer, native surface, flow, voice mode)
+        var activeStaticKeys: Set<String> = []
+        var nextStaticTexts: [StaticTextAccessibilityElement] = []
+        let allowedStaticRegions = Set(snapshot.containers.map(\.region))
+
+        for st in snapshot.staticTexts where allowedStaticRegions.contains(st.region) {
+            let scopedKey = "\(scope):\(activeSid ?? ""):\(st.id)"
+            activeStaticKeys.insert(scopedKey)
+            let parent: AnyObject = owningContainer(for: st.region) ?? host
+            let elem: StaticTextAccessibilityElement
+            if let cached = staticTextElementsByKey[scopedKey],
+               cached.isValid,
+               cached.boundScope == scope,
+               cached.boundSessionId == activeSid,
+               cached.boundModalEpoch == liveEpoch {
+                elem = cached
+            } else {
+                staticTextElementsByKey[scopedKey]?.invalidate()
+                elem = StaticTextAccessibilityElement(
+                    bridge: self,
+                    identifier: st.id,
+                    boundScope: scope,
+                    boundSessionId: activeSid,
+                    boundModalEpoch: liveEpoch
+                )
+                staticTextElementsByKey[scopedKey] = elem
+            }
+            elem.update(text: st.text, rectPt: st.rectPt, isHeading: st.isHeading, isError: st.isError, parent: parent)
+            nextStaticTexts.append(elem)
+            appendToContainer(region: st.region, element: elem)
+        }
+
+        // 2B. Visible Chat, Diff & File selectable text blocks (`AXStaticText`)
+        if scope == .main {
+            let surfacesToProject: [(surface: String, region: FocusRegion)] = {
+                var out: [(String, FocusRegion)] = []
+                if host.state.expansionSpring.position < 0.5 && host.state.isChatVisible {
+                    out.append(("chat", .chatBody))
+                }
+                if host.state.companionSlots.contains(.diffs) {
+                    out.append(("diff", .slot))
+                }
+                if host.state.companionSlots.contains(.fileViewer) {
+                    out.append(("file", .slot))
+                }
+                return out
+            }()
+
+            for (surfaceName, region) in surfacesToProject {
+                var blockOrder: [String] = []
+                var blockSlices: [String: [(text: String, blockId: String, trailingJoin: LineJoinSeparator)]] = [:]
+                var blockRects: [String: CGRect] = [:]
+
+                for line in host.renderer.selection.lines where line.surface == surfaceName {
+                    let slice = (text: line.text, blockId: line.blockId, trailingJoin: line.trailingJoin)
+                    if blockSlices[line.blockId] == nil {
+                        blockOrder.append(line.blockId)
+                        blockSlices[line.blockId] = [slice]
+                        blockRects[line.blockId] = line.rectPt
+                    } else {
+                        blockSlices[line.blockId]?.append(slice)
+                        blockRects[line.blockId] = (blockRects[line.blockId] ?? line.rectPt).union(line.rectPt)
+                    }
+                }
+
+                let parent: AnyObject = owningContainer(for: region) ?? host
+                for blockId in blockOrder {
+                    guard let slices = blockSlices[blockId], let rectPt = blockRects[blockId] else { continue }
+                    let joined = NativeTextSelectionController.joinSelectedSlices(slices)
+                    guard !joined.isEmpty else { continue }
+                    let scopedKey = "\(surfaceName)-block:\(activeSid ?? ""):\(blockId)"
+                    activeStaticKeys.insert(scopedKey)
+
+                    let elem: StaticTextAccessibilityElement
+                    if let cached = staticTextElementsByKey[scopedKey],
+                       cached.isValid,
+                       cached.boundScope == scope,
+                       cached.boundSessionId == activeSid,
+                       cached.boundModalEpoch == liveEpoch {
+                        elem = cached
+                    } else {
+                        staticTextElementsByKey[scopedKey]?.invalidate()
+                        elem = StaticTextAccessibilityElement(
+                            bridge: self,
+                            identifier: "\(surfaceName)-block-\(blockId)",
+                            boundScope: scope,
+                            boundSessionId: activeSid,
+                            boundModalEpoch: liveEpoch
+                        )
+                        staticTextElementsByKey[scopedKey] = elem
+                    }
+                    elem.update(text: joined, rectPt: rectPt, isHeading: false, isError: false, parent: parent)
+                    nextStaticTexts.append(elem)
+                    appendToContainer(region: region, element: elem)
+                }
+            }
+        }
+        for (k, elem) in staticTextElementsByKey where !activeStaticKeys.contains(k) {
+            elem.invalidate()
+        }
+        staticTextElementsByKey = staticTextElementsByKey.filter { activeStaticKeys.contains($0.key) }
+        orderedStaticTexts = nextStaticTexts
+
+        // 2C. Read-only text areas (e.g. Terminal PTY visible screen snapshot)
+        var activeROKeys: Set<String> = []
+        var nextROAreas: [ReadOnlyTextAreaAccessibilityElement] = []
+        for ro in snapshot.readOnlyTextAreas where allowedStaticRegions.contains(ro.region) {
+            let scopedKey = "\(scope):\(activeSid ?? ""):\(ro.id)"
+            activeROKeys.insert(scopedKey)
+            let parent: AnyObject = owningContainer(for: ro.region) ?? host
+            let elem: ReadOnlyTextAreaAccessibilityElement
+            if let cached = readOnlyTextAreaElementsByKey[scopedKey],
+               cached.isValid,
+               cached.boundScope == scope,
+               cached.boundSessionId == activeSid,
+               cached.boundModalEpoch == liveEpoch {
+                elem = cached
+            } else {
+                readOnlyTextAreaElementsByKey[scopedKey]?.invalidate()
+                elem = ReadOnlyTextAreaAccessibilityElement(
+                    bridge: self,
+                    identifier: ro.id,
+                    boundScope: scope,
+                    boundSessionId: activeSid,
+                    boundModalEpoch: liveEpoch
+                )
+                readOnlyTextAreaElementsByKey[scopedKey] = elem
+            }
+            elem.update(label: ro.label, text: ro.text, rectPt: ro.rectPt, parent: parent)
+            nextROAreas.append(elem)
+            appendToContainer(region: ro.region, element: elem)
+        }
+        for (k, elem) in readOnlyTextAreaElementsByKey where !activeROKeys.contains(k) {
+            elem.invalidate()
+        }
+        readOnlyTextAreaElementsByKey = readOnlyTextAreaElementsByKey.filter { activeROKeys.contains($0.key) }
+        orderedReadOnlyTextAreas = nextROAreas
+
+        // 3. Secondary Text Fields (`TextInputAccessibilityElement` — `.textArea` for multiline, `.searchField`/`.secureTextField`/`.textField` otherwise)
+        var activeFieldIds: Set<SecondaryTextFieldID> = []
+        var nextTextInputs: [TextInputAccessibilityElement] = []
+        for field in scene.secondaryTextFields where KeyboardFocusNavigator.isSecondaryFieldAllowed(
+            field.id,
+            in: scope,
+            commandPaletteInActionPanel: paletteInActionPanel
+        ) {
+            let reg = focusRegion(for: field.id)
+            let parent: AnyObject = owningContainer(for: reg) ?? host
+            let elem = upsertSecondaryFieldElement(for: field, scope: scope, host: host, parent: parent)
+            activeFieldIds.insert(field.id)
+            nextTextInputs.append(elem)
+            appendToContainer(region: reg, element: elem)
+        }
         for (fid, elem) in secondaryFieldElementsById where !activeFieldIds.contains(fid) {
             elem.invalidate()
         }
         secondaryFieldElementsById = secondaryFieldElementsById.filter { activeFieldIds.contains($0.key) }
 
-        // 1. Active composer (`AXTextArea`) — exposed ONLY when in `.main` scope and not occluded by Voice Mode
+        // 4. Active Composer (`TextInputAccessibilityElement` with `.textArea`) inside Composer container (strictly AFTER Chat Stream!)
         if scope == .main, !host.state.voiceModeActive, !scene.composerRectPt.isEmpty {
-            result.append(activeComposerElement(for: host))
+            let parent: AnyObject = owningContainer(for: .composer) ?? host
+            let compElem = activeComposerElement(for: host, parent: parent)
+            nextTextInputs.append(compElem)
+            appendToContainer(region: .composer, element: compElem)
         } else {
             for elem in composerElementsBySessionKey.values { elem.invalidate() }
             composerElementsBySessionKey.removeAll()
         }
+        orderedTextInputs = nextTextInputs
 
-        let liveApprovalGroup = (scope == .main)
-            ? resolveApprovalGroupElement(for: livePending, sessionId: activeSid, modalEpoch: liveEpoch)
-            : resolveApprovalGroupElement(for: nil, sessionId: activeSid, modalEpoch: liveEpoch)
+        // 5. Interactive Controls (`HitRegionAccessibilityElement` with true macOS AX roles)
+        let approvalScopeAllowed = (scope == .main || scope == .voiceMode)
+        let liveApprovalGroup = approvalScopeAllowed
+            ? resolveApprovalGroupElement(for: livePending, sessionId: activeSid, modalEpoch: liveEpoch, scope: scope)
+            : resolveApprovalGroupElement(for: nil, sessionId: activeSid, modalEpoch: liveEpoch, scope: scope)
 
-        // 2. Collect visible interactive buttons scoped strictly to the active scope
+        var approvalButtons: [HitRegionAccessibilityElement] = []
+        var painterOrderedButtons: [HitRegionAccessibilityElement] = []
+        var activeButtonKeys: Set<String> = []
+        var keyCollisions: [String: Int] = [:]
+        var controlKeyCollisions: [String: Int] = [:]
+        var nextButtonsByControlKey: [String: HitRegionAccessibilityElement] = [:]
+
         for region in scene.hitRegions {
-            guard isActionAllowed(region.action, in: scope, rectPt: region.rectPt, scene: scene, windowBounds: windowBounds) else {
+            // Single source of truth: delegate scope filtering to KeyboardFocusNavigator!
+            guard KeyboardFocusNavigator.isRegionAllowed(region, in: scope, scene: scene, windowSizePt: windowSizePt) else {
                 continue
             }
             guard let descriptor = describeButton(
@@ -357,10 +675,8 @@ final class WorkspaceAccessibilityBridge {
 
             var uniqueControlKey: String? = nil
             if region.isEnabled,
-               KeyboardFocusNavigator.isActionAllowed(region.action, in: scope),
-               let baseCK = KeyboardFocusNavigator.baseControlKey(
-                   for: region.action,
-                   rectPt: region.rectPt,
+               let baseCK = KeyboardFocusNavigator.resolvedBaseControlKey(
+                   for: region,
                    windowSizePt: windowSizePt,
                    sessionId: activeSid
                ) {
@@ -375,157 +691,128 @@ final class WorkspaceAccessibilityBridge {
                cached.sessionId == activeSid,
                cached.modalScope == scope,
                cached.modalEpoch == liveEpoch,
-               let cachedAct = cached.action,
-               Self.sameHitAction(cachedAct, region.action) {
+               cached.action == region.action {
                 elem = cached
             } else {
                 buttonElementsByKey[uniqueKey]?.invalidate()
                 elem = HitRegionAccessibilityElement(bridge: self, identifier: uniqueKey)
                 buttonElementsByKey[uniqueKey] = elem
             }
+
+            let isApprovalBtn = approvalScopeAllowed && descriptor.approvalSnapshot != nil
+            if isApprovalBtn && liveApprovalGroup == nil {
+                continue
+            }
+            let parentObj: AnyObject = isApprovalBtn
+                ? (liveApprovalGroup ?? owningContainer(for: .approval) ?? host)
+                : (owningContainer(for: region.region) ?? host)
+
             elem.update(
                 title: descriptor.title,
                 rectPt: region.rectPt,
                 action: region.action,
+                semantics: region.semantics,
+                region: region.region,
                 isEnabled: region.isEnabled,
                 sessionId: activeSid,
                 modalScope: scope,
                 modalEpoch: liveEpoch,
                 approvalSnapshot: descriptor.approvalSnapshot,
                 controlKey: uniqueControlKey,
-                parent: (scope == .main && descriptor.approvalSnapshot != nil) ? (liveApprovalGroup ?? host) : host
+                parent: parentObj
             )
             if let ck = uniqueControlKey {
                 nextButtonsByControlKey[ck] = elem
             }
             painterOrderedButtons.append(elem)
-            if scope == .main && descriptor.approvalSnapshot != nil {
+            if isApprovalBtn {
                 approvalButtons.append(elem)
             } else {
-                standaloneButtons.append(elem)
+                appendToContainer(region: region.region, element: elem)
             }
         }
         orderedHitTargets = painterOrderedButtons
         buttonElementsByControlKey = nextButtonsByControlKey
 
-        // Explicitly invalidate evicted button elements so externally retained AX handles cannot fire stale actions
         for (key, elem) in buttonElementsByKey where !activeButtonKeys.contains(key) {
             elem.invalidate()
         }
         buttonElementsByKey = buttonElementsByKey.filter { activeButtonKeys.contains($0.key) }
 
-        // 3. Active Approval / Question / Plan card (`AXGroup`) — only when in `.main` scope
-        if scope == .main, let pending = livePending, let approvalGroup = liveApprovalGroup {
+        // 6. Attach Approval Card `AXGroup` inside its `.approval` container
+        if approvalScopeAllowed, let pending = livePending, let approvalGroup = liveApprovalGroup {
             let cardRect = scene.approvalCardRectPt ?? {
                 let union = approvalButtons.reduce(CGRect.null) { acc, btn in acc.union(btn.rectPt) }
                 return union.isNull ? scene.chatColumnRectPt : union.insetBy(dx: -14, dy: -14)
             }()
+            let approvalParent: AnyObject = owningContainer(for: .approval) ?? host
             approvalGroup.update(
                 request: pending,
                 state: host.state,
                 rectPt: cardRect,
-                buttonChildren: approvalButtons
+                buttonChildren: approvalButtons,
+                scope: scope,
+                parent: approvalParent
             )
-            result.append(approvalGroup)
+            appendToContainer(region: .approval, element: approvalGroup)
         }
 
-        // 4. Standalone buttons (in front-to-back or reading order)
-        result.append(contentsOf: standaloneButtons)
-
-        // 5. Visible chat blocks (`AXStaticText`) — only when chat is visible and in `.main` scope
-        var activeBlockKeys: Set<String> = []
-        if scope == .main && host.state.expansionSpring.position < 0.5 && host.state.isChatVisible {
-            var blockOrder: [String] = []
-            var blockSlices: [String: [(text: String, blockId: String, trailingJoin: LineJoinSeparator)]] = [:]
-            var blockRects: [String: CGRect] = [:]
-
-            for line in host.renderer.selection.lines where line.surface == "chat" {
-                let slice = (text: line.text, blockId: line.blockId, trailingJoin: line.trailingJoin)
-                if blockSlices[line.blockId] == nil {
-                    blockOrder.append(line.blockId)
-                    blockSlices[line.blockId] = [slice]
-                    blockRects[line.blockId] = line.rectPt
-                } else {
-                    blockSlices[line.blockId]?.append(slice)
-                    blockRects[line.blockId] = (blockRects[line.blockId] ?? line.rectPt).union(line.rectPt)
-                }
-            }
-
-            for blockId in blockOrder {
-                guard let slices = blockSlices[blockId], let rectPt = blockRects[blockId] else { continue }
-                let joined = NativeTextSelectionController.joinSelectedSlices(slices)
-                guard !joined.isEmpty else { continue }
-                let scopedKey = "\(activeSid ?? ""):\(blockId)"
-                activeBlockKeys.insert(scopedKey)
-
-                let elem: ChatBlockAccessibilityElement
-                if let cached = chatBlockElementsByKey[scopedKey],
-                   cached.isValid,
-                   cached.boundSessionId == activeSid,
-                   cached.boundModalEpoch == liveEpoch {
-                    elem = cached
-                } else {
-                    chatBlockElementsByKey[scopedKey]?.invalidate()
-                    elem = ChatBlockAccessibilityElement(
-                        bridge: self,
-                        identifier: "chat-block-\(blockId)",
-                        sessionId: activeSid,
-                        modalEpoch: liveEpoch
-                    )
-                    chatBlockElementsByKey[scopedKey] = elem
-                }
-                elem.update(text: joined, rectPt: rectPt)
-                result.append(elem)
+        // 7. Finalize containers in exact reading order (skipping empty non-sheet/non-popover containers,
+        //    and invalidating/evicting omitted containers so `hitTest(_:)` NEVER returns an orphan!)
+        var result: [Any] = []
+        var emittedContainers: [SemanticContainerAccessibilityElement] = []
+        var emittedIds: Set<String> = []
+        for cont in nextContainers {
+            let kids = bucketChildren[cont.descriptorId] ?? []
+            if !kids.isEmpty || cont.descriptorRole == .sheet || cont.descriptorRole == .popover {
+                cont.update(descriptor: cont.descriptor, children: kids)
+                result.append(cont)
+                emittedContainers.append(cont)
+                emittedIds.insert(cont.descriptorId)
+            } else {
+                cont.invalidate()
             }
         }
-
-        for (key, elem) in chatBlockElementsByKey where !activeBlockKeys.contains(key) {
-            elem.invalidate()
-        }
-        chatBlockElementsByKey = chatBlockElementsByKey.filter { activeBlockKeys.contains($0.key) }
-
+        containerElementsById = containerElementsById.filter { emittedIds.contains($0.key) }
+        orderedContainers = emittedContainers
+        result.append(contentsOf: uncontainedFallback)
         return result
     }
 
     func hitTest(_ screenPoint: NSPoint) -> Any? {
         guard let host = hostView else { return nil }
-        let allChildren = children()
+        _ = children()
         let scope = currentModalScope(for: host)
 
-        // Exact reverse painter order across ALL interactive buttons (approval + standalone + overlays)
-        // matching `RenderScene.topHitRegion(at:)`, so later-painted overlays (e.g. search clear `×`, attachment remove)
-        // always win over underlying controls & text fields.
+        // Exact reverse painter order across ALL interactive controls matching `RenderScene.topHitRegion(at:)`
         for btn in orderedHitTargets.reversed() where btn.isValid && btn.accessibilityFrame().contains(screenPoint) {
             return btn
         }
 
-        // Secondary text fields (`AXTextField` / `AXSearchField` / `AXSecureTextField`)
-        for field in orderedSecondaryFields.reversed() where field.isValid && field.accessibilityFrame().contains(screenPoint) {
+        // Text inputs (secondary fields + composer)
+        for field in orderedTextInputs.reversed() where field.isValid && field.accessibilityFrame().contains(screenPoint) {
             return field
         }
 
-        if scope == .main,
+        if (scope == .main || scope == .voiceMode),
            let approvalGroup = approvalGroupElement,
            approvalGroup.isValid,
            approvalGroup.accessibilityFrame().contains(screenPoint) {
             return approvalGroup
         }
 
-        if scope == .main,
-           !host.state.voiceModeActive,
-           let scene = host.renderer.lastScene,
-           !scene.composerRectPt.isEmpty,
-           screenRect(forViewRectPt: scene.composerRectPt).contains(screenPoint) {
-            return activeComposerElement(for: host)
+        for ro in orderedReadOnlyTextAreas.reversed() where ro.isValid && ro.accessibilityFrame().contains(screenPoint) {
+            return ro
         }
 
-        for child in allChildren.reversed() {
-            if let block = child as? ChatBlockAccessibilityElement,
-               block.isValid,
-               block.accessibilityFrame().contains(screenPoint) {
-                return block
-            }
+        for st in orderedStaticTexts.reversed() where st.isValid && st.accessibilityFrame().contains(screenPoint) {
+            return st
         }
+
+        for cont in orderedContainers.reversed() where cont.isValid && cont.accessibilityFrame().contains(screenPoint) {
+            return cont
+        }
+
         return host
     }
 
@@ -557,9 +844,8 @@ final class WorkspaceAccessibilityBridge {
             return false
         }
 
-        // Strict snapshot verification for approval/question/plan actions
         if let snap = element.approvalSnapshot {
-            guard liveScope == .main,
+            guard (liveScope == .main || liveScope == .voiceMode),
                   let liveReq = host.state.pendingRequests.first,
                   liveReq.requestId == snap.requestId,
                   liveReq.revision == snap.revision,
@@ -570,16 +856,19 @@ final class WorkspaceAccessibilityBridge {
             }
         }
 
-        // Confirm a matching live region is still rendered in the current scene (and within orb popover when applicable)
         guard let scene = host.renderer.lastScene else {
             element.invalidate()
             return false
         }
+        let windowSizePt = host.bounds.size
         let matching = scene.hitRegions.first { region in
-            guard Self.sameHitAction(region.action, action) else { return false }
-            if liveScope == .orbQuickMenu {
-                let mid = CGPoint(x: region.rectPt.midX, y: region.rectPt.midY)
-                guard let menuRect = scene.orbQuickMenuRectPt, !menuRect.isEmpty, menuRect.contains(mid) else { return false }
+            guard region.action == action else { return false }
+            guard KeyboardFocusNavigator.isRegionAllowed(region, in: liveScope, scene: scene, windowSizePt: windowSizePt) else {
+                return false
+            }
+            if let rck = region.controlKey, let eck = element.controlKey {
+                let baseEck = eck.components(separatedBy: "#").first ?? eck
+                guard rck == eck || rck == baseEck else { return false }
             }
             return true
         }
@@ -593,8 +882,6 @@ final class WorkspaceAccessibilityBridge {
         return true
     }
 
-    /// Revalidates that an AX button press is still live, enabled, belongs to the current session & modal scope,
-    /// and (for approval actions) matches the exact rendered request snapshot (`requestId`, `revision`, `ended`).
     func validateAndPerformPress(for element: HitRegionAccessibilityElement) -> Bool {
         guard validateHitRegionElement(element, requireEnabled: true),
               let host = hostView,
@@ -607,17 +894,24 @@ final class WorkspaceAccessibilityBridge {
     }
 
     private func invalidateAllCachedElements() {
+        for elem in containerElementsById.values { elem.invalidate() }
+        containerElementsById.removeAll()
+        orderedContainers.removeAll()
         for elem in composerElementsBySessionKey.values { elem.invalidate() }
         composerElementsBySessionKey.removeAll()
         for elem in secondaryFieldElementsById.values { elem.invalidate() }
         secondaryFieldElementsById.removeAll()
-        orderedSecondaryFields.removeAll()
+        orderedTextInputs.removeAll()
         for elem in buttonElementsByKey.values { elem.invalidate() }
         buttonElementsByKey.removeAll()
         buttonElementsByControlKey.removeAll()
         orderedHitTargets.removeAll()
-        for elem in chatBlockElementsByKey.values { elem.invalidate() }
-        chatBlockElementsByKey.removeAll()
+        for elem in staticTextElementsByKey.values { elem.invalidate() }
+        staticTextElementsByKey.removeAll()
+        orderedStaticTexts.removeAll()
+        for elem in readOnlyTextAreaElementsByKey.values { elem.invalidate() }
+        readOnlyTextAreaElementsByKey.removeAll()
+        orderedReadOnlyTextAreas.removeAll()
         approvalGroupElement?.invalidate()
         approvalGroupElement = nil
         approvalGroupSnapshotKey = nil
@@ -641,7 +935,7 @@ final class WorkspaceAccessibilityBridge {
         let action = region.action
         let explicit = region.accessibilityLabel
 
-        // Secondary text fields are strictly exposed as `AXTextField` / `AXSecureTextField` — NEVER `AXButton`!
+        // Secondary text fields are strictly exposed as `TextInputAccessibilityElement` — NEVER `AXButton`!
         if KeyboardFocusNavigator.isTextFieldFocusAction(action) {
             return nil
         }
@@ -712,8 +1006,7 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: key, title: label, approvalSnapshot: snap)
         case .selectQuestionOption(let reqId, let q, let opt, let rev, let ended):
             let snap = ApprovalSnapshot(sessionId: sessionId, requestId: reqId, revision: rev, ended: ended)
-            let selected = state.questionDraftAnswers[reqId]?[q] == opt
-            let title = explicit ?? (selected ? "\(opt) (Selected)" : opt)
+            let title = explicit ?? opt
             let key = "qopt:\(sid):\(reqId):\(rev ?? ""):\(ended):\(q):\(opt)"
             return ButtonDescriptor(key: key, title: title, approvalSnapshot: snap)
         case .submitQuestionAnswers(let reqId, let rev, let ended):
@@ -796,7 +1089,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "shutdown-osr", title: explicit ?? "Close Web Preview", approvalSnapshot: nil)
         case .modalSheetAction(let act):
             let label = explicit ?? describeModalAction(act, state: state)
-            return ButtonDescriptor(key: "modal:\(act)", title: label, approvalSnapshot: nil)
+            let key = region.controlKey ?? "modal:\(act)"
+            return ButtonDescriptor(key: key, title: label, approvalSnapshot: nil)
         case .settingsSurfaceAction(let act):
             let label = explicit ?? describeSettingsAction(act, state: state)
             return ButtonDescriptor(key: "settings:\(sid):\(act)", title: label, approvalSnapshot: nil)
@@ -956,8 +1250,7 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "doc-review-open-\(artId)-\(rev)", title: explicit ?? "Request changes", approvalSnapshot: nil)
         case .cancelDocumentReviewFeedback:
             return ButtonDescriptor(key: "doc-review-cancel", title: explicit ?? "Cancel", approvalSnapshot: nil)
-        case .focusDocumentReviewNote,
-             .focusAppWindowFilter:
+        case .focusDocumentReviewNote, .focusAppWindowFilter:
             return nil
         case .retryDocumentReviewDelivery(let artId, let rev):
             return ButtonDescriptor(key: "doc-review-retry-\(artId)-\(rev)", title: explicit ?? "Retry delivery", approvalSnapshot: nil)
@@ -1084,35 +1377,15 @@ final class WorkspaceAccessibilityBridge {
 
     private func describeSettingsAction(_ act: SettingsSurfaceAction, state: WorkspaceState) -> String {
         switch act {
-        case .selectSettingsCategory(let cat):
-            return cat == state.selectedSettingsCategory
-                ? "Settings Category: \(cat.label) (Selected)"
-                : "Settings Category: \(cat.label)"
+        case .selectSettingsCategory(let cat): return "Settings Category: \(cat.label)"
         case .focusSettingsSearch: return "Search Settings"
         case .clearSettingsSearch: return "Clear Settings Search"
         case .setLightMode(let light): return light ? "Light Theme" : "Dark Theme"
-        case .selectCompanionPreset(let preset):
-            let active = LivingOrbPreset.matching(
-                vessel: state.companionVesselFinish,
-                idleStyle: state.companionIdleStyle,
-                expressivity: state.companionExpressivity,
-                eyeColor: state.companionEyeColor
-            ) == preset
-            return active
-                ? "Companion Preset: \(preset.label) (Selected)"
-                : "Companion Preset: \(preset.label)"
-        case .setCompanionEyeColor(let color):
-            return color == state.companionEyeColor
-                ? "Companion Eyes: \(color.label) (Selected)"
-                : "Companion Eyes: \(color.label)"
-        case .setCompanionVesselFinish(let finish):
-            return finish == state.companionVesselFinish
-                ? "Companion Vessel Finish: \(finish.label) (Selected)"
-                : "Companion Vessel Finish: \(finish.label)"
-        case .setCompanionExpressivity(let expr):
-            return "Companion Expressivity: \(expr.label)"
-        case .setCompanionIdleStyle(let style):
-            return "Companion Idle Style: \(style.label)"
+        case .selectCompanionPreset(let preset): return "Companion Preset: \(preset.label)"
+        case .setCompanionEyeColor(let color): return "Companion Eyes: \(color.label)"
+        case .setCompanionVesselFinish(let finish): return "Companion Vessel Finish: \(finish.label)"
+        case .setCompanionExpressivity(let expr): return "Companion Expressivity: \(expr.label)"
+        case .setCompanionIdleStyle(let style): return "Companion Idle Style: \(style.label)"
         case .setPresentationMode(let mode): return "Presentation Mode: \(mode.label)"
         case .toggleSpaceSummon: return "Toggle OS Space Summon"
         case .toggleAmbientAutoTuck: return "Auto-tuck Floating Orb"
@@ -1138,227 +1411,153 @@ final class WorkspaceAccessibilityBridge {
         case .closeSettingsSlot: return "Close Settings"
         }
     }
+}
 
-    private static func sameHitAction(_ lhs: HitAction, _ rhs: HitAction) -> Bool {
-        switch (lhs, rhs) {
-        case (.selectSession(let a), .selectSession(let b)): return a == b
-        case (.selectArtifact(let a), .selectArtifact(let b)): return a == b
-        case (.focusComposer, .focusComposer): return true
-        case (.selectScene(let a), .selectScene(let b)): return a == b
-        case (.toggleFullscreen, .toggleFullscreen): return true
-        case (.toggleTheme, .toggleTheme): return true
-        case (.toggleDeckFan, .toggleDeckFan): return true
-        case (.toggleSkyCards, .toggleSkyCards): return true
-        case (.promptPairing, .promptPairing): return true
-        case (.artifactArea, .artifactArea): return true
-        case (.sendPrompt, .sendPrompt): return true
-        case (.toggleSlot(let a), .toggleSlot(let b)): return a == b
-        case (.focusSlot(let a), .focusSlot(let b)): return a == b
-        case (.approveRequest(let r1, let m1, let md1, let v1, let e1),
-              .approveRequest(let r2, let m2, let md2, let v2, let e2)):
-            return r1 == r2 && m1 == m2 && md1 == md2 && v1 == v2 && e1 == e2
-        case (.denyRequest(let r1, let c1, let v1, let e1),
-              .denyRequest(let r2, let c2, let v2, let e2)):
-            return r1 == r2 && c1 == c2 && v1 == v2 && e1 == e2
-        case (.selectQuestionOption(let r1, let q1, let o1, let v1, let e1),
-              .selectQuestionOption(let r2, let q2, let o2, let v2, let e2)):
-            return r1 == r2 && q1 == q2 && o1 == o2 && v1 == v2 && e1 == e2
-        case (.submitQuestionAnswers(let r1, let v1, let e1),
-              .submitQuestionAnswers(let r2, let v2, let e2)):
-            return r1 == r2 && v1 == v2 && e1 == e2
-        case (.selectDiffFile(let a), .selectDiffFile(let b)): return a == b
-        case (.refreshDiffs, .refreshDiffs): return true
-        case (.toggleDiffFilesExpanded, .toggleDiffFilesExpanded): return true
-        case (.toggleDiffFileReviewed(let a), .toggleDiffFileReviewed(let b)): return a == b
-        case (.stepDiffHunk(let a), .stepDiffHunk(let b)): return a == b
-        case (.jumpToNextUnreviewedDiffFile, .jumpToNextUnreviewedDiffFile): return true
-        case (.askAgentDiffHunk(let p1, let h1), .askAgentDiffHunk(let p2, let h2)): return p1 == p2 && h1 == h2
-        case (.stageClipboardContext, .stageClipboardContext): return true
-        case (.snapFrontmostExternalApp, .snapFrontmostExternalApp): return true
-        case (.cyclePermissionMode, .cyclePermissionMode): return true
-        case (.interruptTurn, .interruptTurn): return true
-        case (.promptNewSession, .promptNewSession): return true
-        case (.archiveActiveSession, .archiveActiveSession): return true
-        case (.activatePreviewPort(let a), .activatePreviewPort(let b)): return a == b
-        case (.triggerSurfaceAction(let a1, let l1), .triggerSurfaceAction(let a2, let l2)): return a1 == a2 && l1 == l2
-        case (.focusTerminal, .focusTerminal): return true
-        case (.copyTerminalBlockOutput(let a), .copyTerminalBlockOutput(let b)): return a == b
-        case (.askAgentTerminalBlock(let a), .askAgentTerminalBlock(let b)): return a == b
-        case (.copyText(let a), .copyText(let b)): return a == b
-        case (.copyTextWithBadge(let t1, let b1), .copyTextWithBadge(let t2, let b2)): return t1 == t2 && b1 == b2
-        case (.scrollToLatest, .scrollToLatest): return true
-        case (.speakEntry(let e1, let t1), .speakEntry(let e2, let t2)): return e1 == e2 && t1 == t2
-        case (.stopSpeaking, .stopSpeaking): return true
-        case (.openURL(let a), .openURL(let b)): return a == b
-        case (.executePaletteItem(let a), .executePaletteItem(let b)): return a == b
-        case (.toggleToolExpand(let a), .toggleToolExpand(let b)): return a == b
-        case (.toggleActivityGroup(let a), .toggleActivityGroup(let b)): return a == b
-        case (.toggleOverflowExpand(let a), .toggleOverflowExpand(let b)): return a == b
-        case (.toggleLiveThoughtPreview, .toggleLiveThoughtPreview): return true
-        case (.toggleChecklistExpanded, .toggleChecklistExpanded): return true
-        case (.revertCheckpoint(let a), .revertCheckpoint(let b)): return a == b
-        case (.toggleVoice, .toggleVoice): return true
-        case (.enterVoiceMode, .enterVoiceMode): return true
-        case (.exitVoiceMode, .exitVoiceMode): return true
-        case (.voiceModeToggleMute, .voiceModeToggleMute): return true
-        case (.voiceModeOrbTap, .voiceModeOrbTap): return true
-        case (.tapCompanionOrb, .tapCompanionOrb): return true
-        case (.voiceModeToggleCaptions, .voiceModeToggleCaptions): return true
-        case (.voiceModeTogglePeek, .voiceModeTogglePeek): return true
-        case (.voiceModeCyclePersona, .voiceModeCyclePersona): return true
-        case (.triggerVoicePulse, .triggerVoicePulse): return true
-        case (.toggleSettings, .toggleSettings): return true
-        case (.closeSettings, .closeSettings): return true
-        case (.shutdownOSR, .shutdownOSR): return true
-        case (.startResizeDivider(let a), .startResizeDivider(let b)): return a == b
-        case (.modalSheetAction(let a), .modalSheetAction(let b)): return a == b
-        case (.settingsSurfaceAction(let a), .settingsSurfaceAction(let b)): return a == b
-        case (.removePendingAttachment(let a), .removePendingAttachment(let b)): return a == b
-        case (.retryOutbox, .retryOutbox): return true
-        case (.setPresentationMode(let a), .setPresentationMode(let b)): return a == b
-        case (.toggleSpaceSummon, .toggleSpaceSummon): return true
-        case (.toggleAmbientAutoTuck, .toggleAmbientAutoTuck): return true
-        case (.toggleCommandPalette, .toggleCommandPalette): return true
-        case (.exitPaletteActionPanel, .exitPaletteActionPanel): return true
-        case (.toggleSidebarSubtree(let a), .toggleSidebarSubtree(let b)): return a == b
-        case (.toggleSidebarArtifactsExpanded, .toggleSidebarArtifactsExpanded): return true
-        case (.selectOrchestrationNode(let a), .selectOrchestrationNode(let b)): return a == b
-        case (.selectOrchestrationEvent(let a), .selectOrchestrationEvent(let b)): return a == b
-        case (.openOrchestrationThread(let a), .openOrchestrationThread(let b)): return a == b
-        case (.setOrchestrationReplayStep(let a), .setOrchestrationReplayStep(let b)): return a == b
-        case (.toggleOrchestrationReplayPlay, .toggleOrchestrationReplayPlay): return true
-        case (.orchestrationGoalAction(let g1, let a1, let r1), .orchestrationGoalAction(let g2, let a2, let r2)):
-            return g1 == g2 && a1 == a2 && r1 == r2
-        case (.closeOrchestrationSlot, .closeOrchestrationSlot): return true
-        case (.selectAppWindow(let a), .selectAppWindow(let b)): return a == b
-        case (.refreshAppWindows, .refreshAppWindows): return true
-        case (.requestScreenCapturePermission, .requestScreenCapturePermission): return true
-        case (.focusCapturedApp, .focusCapturedApp): return true
-        case (.clearSelectedAppWindow, .clearSelectedAppWindow): return true
-        case (.snapCapturedAppWindowToChat, .snapCapturedAppWindowToChat): return true
-        case (.focusAppWindowFilter, .focusAppWindowFilter): return true
-        case (.clearAppWindowFilter, .clearAppWindowFilter): return true
-        case (.undoArtifactRevision(let a1, let r1, let e1), .undoArtifactRevision(let a2, let r2, let e2)):
-            return a1 == a2 && r1 == r2 && e1 == e2
-        case (.swiftuiSetMode(let a), .swiftuiSetMode(let b)): return a == b
-        case (.swiftuiApproveAndRun(let a1, let r1, let d1), .swiftuiApproveAndRun(let a2, let r2, let d2)):
-            return a1 == a2 && r1 == r2 && d1 == d2
-        case (.swiftuiRetryBuild(let a), .swiftuiRetryBuild(let b)): return a == b
-        case (.swiftuiToggleShowSource, .swiftuiToggleShowSource): return true
-        case (.swiftuiRefreshProjectPreviews, .swiftuiRefreshProjectPreviews): return true
-        case (.swiftuiSelectProjectPreview(let a), .swiftuiSelectProjectPreview(let b)): return a == b
-        case (.swiftuiConfirmPackageBuild(let a), .swiftuiConfirmPackageBuild(let b)): return a == b
-        case (.swiftuiClearSelectedProjectPreview, .swiftuiClearSelectedProjectPreview): return true
-        case (.swiftuiRefreshSimulators, .swiftuiRefreshSimulators): return true
-        case (.swiftuiSelectSimulator(let a), .swiftuiSelectSimulator(let b)): return a == b
-        case (.swiftuiClearSelectedSimulator, .swiftuiClearSelectedSimulator): return true
-        case (.swiftuiCaptureSimulatorScreenshot(let a), .swiftuiCaptureSimulatorScreenshot(let b)): return a == b
-        case (.swiftuiSimulatorButton(let a), .swiftuiSimulatorButton(let b)): return a == b
-        case (.swiftuiSimulatorToggleAppearance, .swiftuiSimulatorToggleAppearance): return true
-        case (.swiftuiGrantSimAccess(let s1, let u1), .swiftuiGrantSimAccess(let s2, let u2)): return s1 == s2 && u1 == u2
-        case (.swiftuiRevokeSimGrant(let a), .swiftuiRevokeSimGrant(let b)): return a == b
-        case (.swiftuiRefreshMacAppTargets, .swiftuiRefreshMacAppTargets): return true
-        case (.swiftuiSelectMacAppTarget(let a), .swiftuiSelectMacAppTarget(let b)): return a == b
-        case (.buildAndRunMacApp(let p1, let n1), .buildAndRunMacApp(let p2, let n2)): return p1 == p2 && n1 == n2
-        case (.stopMacApp, .stopMacApp): return true
-        case (.swiftuiSendDiagnosticsToAgent, .swiftuiSendDiagnosticsToAgent): return true
-        case (.setFlowDisplayMode(let a), .setFlowDisplayMode(let b)): return a == b
-        case (.selectFlowItem(let a), .selectFlowItem(let b)): return a == b
-        case (.snoozeFlowItem(let a1, let r1, let d1), .snoozeFlowItem(let a2, let r2, let d2)):
-            return a1 == a2 && r1 == r2 && d1 == d2
-        case (.unsnoozeFlowItem(let a), .unsnoozeFlowItem(let b)): return a == b
-        case (.peekFlowProof(let a), .peekFlowProof(let b)): return a == b
-        case (.selectDecisionOption(let a1, let o1), .selectDecisionOption(let a2, let o2)):
-            return a1 == a2 && o1 == o2
-        case (.submitDecisionChoice(let a1, let o1, let r1), .submitDecisionChoice(let a2, let o2, let r2)):
-            return a1 == a2 && o1 == o2 && r1 == r2
-        case (.peekComparisonArtifact(let a), .peekComparisonArtifact(let b)): return a == b
-        case (.acceptPendingPeekOffer, .acceptPendingPeekOffer): return true
-        case (.dismissPendingPeekOffer, .dismissPendingPeekOffer): return true
-        case (.closeFlowSlot, .closeFlowSlot): return true
-        case (.toggleFlowShowSnoozed, .toggleFlowShowSnoozed): return true
-        case (.toggleFlowCatchUp, .toggleFlowCatchUp): return true
-        case (.speakFlowCatchUp, .speakFlowCatchUp): return true
-        case (.selectFlowProjectFilter(let a), .selectFlowProjectFilter(let b)): return a == b
-        case (.launchFlowBlindAudit(let s1, let b1), .launchFlowBlindAudit(let s2, let b2)): return s1 == s2 && b1 == b2
-        case (.voiceModeOpenFlowItem(let s1, let i1), .voiceModeOpenFlowItem(let s2, let i2)): return s1 == s2 && i1 == i2
-        case (.voiceModeNextFlowItem, .voiceModeNextFlowItem): return true
-        case (.toggleFollowProof, .toggleFollowProof): return true
-        case (.toggleOrbQuickMenu, .toggleOrbQuickMenu): return true
-        case (.dismissOrbQuickMenu, .dismissOrbQuickMenu): return true
-        case (.cycleOrbVesselFinish, .cycleOrbVesselFinish): return true
-        case (.openCompanionSettings, .openCompanionSettings): return true
-        case (.openWorkspaceFile(let a), .openWorkspaceFile(let b)): return a == b
-        case (.openWorkspaceFileAtLine(let p1, let l1), .openWorkspaceFileAtLine(let p2, let l2)): return p1 == p2 && l1 == l2
-        case (.askAgentFileViewer(let s1, let e1), .askAgentFileViewer(let s2, let e2)): return s1 == s2 && e1 == e2
-        case (.closeFileViewer, .closeFileViewer): return true
-        case (.submitDocumentReview(let a1, let c1, let r1), .submitDocumentReview(let a2, let c2, let r2)):
-            return a1 == a2 && c1 == c2 && r1 == r2
-        case (.openDocumentReviewFeedback(let a1, let r1), .openDocumentReviewFeedback(let a2, let r2)):
-            return a1 == a2 && r1 == r2
-        case (.cancelDocumentReviewFeedback, .cancelDocumentReviewFeedback): return true
-        case (.focusDocumentReviewNote, .focusDocumentReviewNote): return true
-        case (.retryDocumentReviewDelivery(let a1, let r1), .retryDocumentReviewDelivery(let a2, let r2)):
-            return a1 == a2 && r1 == r2
-        case (.setWebPreviewViewportMode(let a), .setWebPreviewViewportMode(let b)): return a == b
-        case (.snapWebPreviewToChat, .snapWebPreviewToChat): return true
-        case (.snapSwiftUIPreviewToChat, .snapSwiftUIPreviewToChat): return true
-        case (.openReviewForwardPanel, .openReviewForwardPanel): return true
-        case (.closeReviewForwardPanel, .closeReviewForwardPanel): return true
-        case (.refreshReviewForwardInfo, .refreshReviewForwardInfo): return true
-        case (.confirmReviewForward(let s1, let t1, let d1, let r1), .confirmReviewForward(let s2, let t2, let d2, let r2)):
-            return s1 == s2 && t1 == t2 && d1 == d2 && r1 == r2
-        case (.launchCouncil(let s1), .launchCouncil(let s2)): return s1 == s2
-        case (.toggleReviewLinePin(let sid1, let src1, let p1, let side1, let ln1, let sn1), .toggleReviewLinePin(let sid2, let src2, let p2, let side2, let ln2, let sn2)):
-            return sid1 == sid2 && src1 == src2 && p1 == p2 && side1 == side2 && ln1 == ln2 && sn1 == sn2
-        case (.insertReviewPinsToDraft, .insertReviewPinsToDraft): return true
-        case (.clearReviewPins, .clearReviewPins): return true
-        case (.swiftuiCycleAppearanceOverride, .swiftuiCycleAppearanceOverride): return true
-        default:
-            return false
+// MARK: - Semantic Container Element (`AXSheet` / `AXPopover` / `AXGroup` / `AXScrollArea` / `AXList`)
+
+final class SemanticContainerAccessibilityElement: NSAccessibilityElement {
+    private weak var bridge: WorkspaceAccessibilityBridge?
+    private(set) var descriptor: AXContainerDescriptor
+    let boundScope: ActiveNavigationScope
+    let boundModalEpoch: UInt64
+    private var childElements: [Any] = []
+    private(set) var isValid: Bool = true
+
+    var descriptorId: String { descriptor.id }
+    var descriptorRole: AXContainerRole { descriptor.role }
+    var region: FocusRegion { descriptor.region }
+
+    init(
+        bridge: WorkspaceAccessibilityBridge,
+        descriptor: AXContainerDescriptor,
+        boundScope: ActiveNavigationScope,
+        boundModalEpoch: UInt64
+    ) {
+        self.bridge = bridge
+        self.descriptor = descriptor
+        self.boundScope = boundScope
+        self.boundModalEpoch = boundModalEpoch
+        super.init()
+        applyDescriptor(descriptor)
+    }
+
+    private func applyDescriptor(_ desc: AXContainerDescriptor) {
+        self.descriptor = desc
+        setAccessibilityIdentifier(desc.id)
+        setAccessibilityLabel(desc.label)
+        switch desc.role {
+        case .sheet: setAccessibilityRole(.sheet)
+        case .popover: setAccessibilityRole(.popover)
+        case .group: setAccessibilityRole(.group)
+        case .scrollArea: setAccessibilityRole(.scrollArea)
+        case .list: setAccessibilityRole(.list)
         }
+    }
+
+    func update(descriptor: AXContainerDescriptor, children: [Any]) {
+        applyDescriptor(descriptor)
+        self.childElements = children
+        self.isValid = true
+    }
+
+    func invalidate() {
+        self.isValid = false
+        self.childElements = []
+    }
+
+    override func accessibilityParent() -> Any? {
+        bridge?.hostView
+    }
+
+    override func accessibilityLabel() -> String? {
+        isValid ? descriptor.label : ""
+    }
+
+    override func accessibilityFrame() -> NSRect {
+        guard isValid, let bridge else { return .zero }
+        return bridge.screenRect(forViewRectPt: descriptor.rectPt)
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        isValid ? childElements : []
     }
 }
 
-// MARK: - Secondary Text Field `AXTextField` / `AXSearchField` / `AXSecureTextField`
+// MARK: - Unified Text Input Element (`AXTextArea` / `AXTextField` / `AXSearchField` / `AXSecureTextField`)
 
-final class SecondaryTextFieldAccessibilityElement: NSAccessibilityElement {
+final class TextInputAccessibilityElement: NSAccessibilityElement {
+    enum Target: Equatable {
+        case composer
+        case secondary(SecondaryTextFieldID)
+    }
+
     private weak var bridge: WorkspaceAccessibilityBridge?
-    let fieldId: SecondaryTextFieldID
+    private weak var parentElement: AnyObject?
+    let target: Target
     let boundScope: ActiveNavigationScope
     let boundSessionId: String?
     let boundReviewKey: String?
     let boundModalEpoch: UInt64
     private(set) var field: RenderedSecondaryTextField?
-    private(set) var isValid: Bool = false
+    private(set) var isValid: Bool = true
+
+    var secondaryFieldId: SecondaryTextFieldID? {
+        if case .secondary(let fid) = target { return fid }
+        return nil
+    }
+
+    var isSecure: Bool {
+        if case .secondary(let fid) = target {
+            return fid == .pairHostCode || field?.kind == .secure
+        }
+        return false
+    }
+
+    var isMultiline: Bool {
+        switch target {
+        case .composer: return true
+        case .secondary(let fid):
+            return field?.isMultiline ?? (fid == .documentReviewNote || fid == .newSessionPrompt)
+        }
+    }
 
     init(
         bridge: WorkspaceAccessibilityBridge,
-        fieldId: SecondaryTextFieldID,
+        target: Target,
         boundScope: ActiveNavigationScope,
         boundSessionId: String?,
         boundReviewKey: String?,
         boundModalEpoch: UInt64
     ) {
         self.bridge = bridge
-        self.fieldId = fieldId
+        self.target = target
         self.boundScope = boundScope
         self.boundSessionId = boundSessionId
         self.boundReviewKey = boundReviewKey
         self.boundModalEpoch = boundModalEpoch
         super.init()
-        setAccessibilityRole(.textField)
-        setAccessibilityIdentifier("superspace-field-\(fieldId.rawValue)")
+        switch target {
+        case .composer:
+            setAccessibilityRole(.textArea)
+            setAccessibilityIdentifier("superspace-composer")
+            setAccessibilityLabel("Message composer")
+            setAccessibilityPlaceholderValue("Ask anything…")
+        case .secondary(let fid):
+            let multi = (fid == .documentReviewNote || fid == .newSessionPrompt)
+            setAccessibilityRole(multi ? .textArea : .textField)
+            setAccessibilityIdentifier("superspace-field-\(fid.rawValue)")
+        }
     }
 
-    var isSecure: Bool {
-        fieldId == .pairHostCode || field?.kind == .secure
+    func setParentElement(_ parent: AnyObject?) {
+        self.parentElement = parent
     }
 
-    func update(field: RenderedSecondaryTextField) {
+    func update(field: RenderedSecondaryTextField, parent: AnyObject?) {
         self.field = field
+        self.parentElement = parent
         self.isValid = true
-        setAccessibilityRole(.textField)
+        setAccessibilityRole(field.isMultiline ? .textArea : .textField)
         switch field.kind {
         case .search:
             setAccessibilitySubrole(.searchField)
@@ -1377,229 +1576,319 @@ final class SecondaryTextFieldAccessibilityElement: NSAccessibilityElement {
         field = nil
     }
 
-    /// Revalidates that this AX handle still refers to the exact live field instance (session, review key, modal epoch, and scope).
-    private func liveContext() -> (bridge: WorkspaceAccessibilityBridge, host: MetalWorkspaceView, field: RenderedSecondaryTextField)? {
+    private struct LiveContext {
+        let bridge: WorkspaceAccessibilityBridge
+        let host: MetalWorkspaceView
+        let field: RenderedSecondaryTextField?
+        let editor: TextEditorState
+    }
+
+    private func liveContext() -> LiveContext? {
         guard isValid, let bridge, let host = bridge.hostView else { return nil }
         guard bridge.currentModalScope(for: host) == boundScope,
               host.state.activeSessionId == boundSessionId,
               host.state.modalInstanceEpoch == boundModalEpoch else {
-            invalidate()
+            if host.state.activeSessionId != boundSessionId || host.state.modalInstanceEpoch != boundModalEpoch {
+                invalidate()
+            }
             return nil
         }
-        if fieldId == .documentReviewNote && host.state.documentReviewFeedbackOpenForKey != boundReviewKey {
-            invalidate()
-            return nil
+
+        switch target {
+        case .composer:
+            guard !host.state.voiceModeActive else { return nil }
+            return LiveContext(bridge: bridge, host: host, field: nil, editor: host.state.composerEditor)
+        case .secondary(let fid):
+            if fid == .documentReviewNote && host.state.documentReviewFeedbackOpenForKey != boundReviewKey {
+                invalidate()
+                return nil
+            }
+            guard let liveField = host.renderer.lastScene?.secondaryTextField(fid) else {
+                invalidate()
+                return nil
+            }
+            self.field = liveField
+            return LiveContext(bridge: bridge, host: host, field: liveField, editor: host.secondaryEditorSnapshot(for: fid))
         }
-        guard let liveField = host.renderer.lastScene?.secondaryTextField(fieldId) else {
-            invalidate()
-            return nil
+    }
+
+    private func resolvedLayout(in ctx: LiveContext) -> TextEditorLayout? {
+        switch target {
+        case .composer:
+            return ctx.host.resolvedComposerLayout()
+        case .secondary:
+            guard let liveField = ctx.field, liveField.isMultiline else { return nil }
+            return ctx.host.resolvedSecondaryLayout(for: liveField, text: ctx.editor.text)
         }
-        self.field = liveField
-        return (bridge, host, liveField)
+    }
+
+    // SECURITY INVARIANT: Block writable/readable selection/text selectors on secure `pairHostCode`
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        if isSecure {
+            if selector == #selector(NSAccessibilityElement.setAccessibilitySelectedText(_:))
+                || selector == #selector(NSAccessibilityElement.setAccessibilitySelectedTextRange(_:))
+                || selector == #selector(NSAccessibilityElement.accessibilityString(for:)) {
+                return false
+            }
+        }
+        return super.isAccessibilitySelectorAllowed(selector)
     }
 
     override func accessibilityParent() -> Any? {
-        bridge?.hostView
+        parentElement ?? bridge?.hostView
     }
 
     override func isAccessibilityEnabled() -> Bool {
         guard let ctx = liveContext() else { return false }
-        if fieldId == .pairHostURL || fieldId == .pairHostCode {
-            return !ctx.host.state.pairHostSheet.isSubmitting
+        switch target {
+        case .composer:
+            return true
+        case .secondary(let fid):
+            if fid == .pairHostURL || fid == .pairHostCode {
+                return !ctx.host.state.pairHostSheet.isSubmitting
+            }
+            if fid == .newSessionPrompt || fid == .newSessionFolderSearch {
+                return !ctx.host.state.newSessionSheet.isSubmitting
+            }
+            return true
         }
-        if fieldId == .newSessionPrompt || fieldId == .newSessionFolderSearch {
-            return !ctx.host.state.newSessionSheet.isSubmitting
-        }
-        return true
     }
 
     override func accessibilityTitle() -> String? {
-        liveContext()?.field.title ?? field?.title
+        switch target {
+        case .composer: return "Message composer"
+        case .secondary: return liveContext()?.field?.title ?? field?.title
+        }
     }
 
     override func accessibilityLabel() -> String? {
-        liveContext()?.field.title ?? field?.title
+        switch target {
+        case .composer: return "Message composer"
+        case .secondary: return liveContext()?.field?.title ?? field?.title
+        }
     }
 
     override func accessibilityPlaceholderValue() -> String? {
-        liveContext()?.field.placeholder ?? field?.placeholder
+        switch target {
+        case .composer: return "Ask anything…"
+        case .secondary: return liveContext()?.field?.placeholder ?? field?.placeholder
+        }
     }
 
     override func accessibilityFrame() -> NSRect {
         guard let ctx = liveContext() else { return .zero }
-        return ctx.bridge.screenRect(forViewRectPt: ctx.field.frameRectPt)
+        switch target {
+        case .composer:
+            guard let scene = ctx.host.renderer.lastScene else { return .zero }
+            return ctx.bridge.screenRect(forViewRectPt: scene.composerRectPt)
+        case .secondary:
+            guard let f = ctx.field else { return .zero }
+            return ctx.bridge.screenRect(forViewRectPt: f.frameRectPt)
+        }
     }
 
     override func isAccessibilityFocused() -> Bool {
         guard let ctx = liveContext() else { return false }
-        return ctx.host.activeFocusedSecondaryFieldID() == fieldId
+        switch target {
+        case .composer: return ctx.host.state.composerFocused && ctx.host.activeFocusedSecondaryFieldID() == nil
+        case .secondary(let fid): return ctx.host.activeFocusedSecondaryFieldID() == fid
+        }
     }
 
     override func setAccessibilityFocused(_ focused: Bool) {
         guard let ctx = liveContext() else { return }
         let host = ctx.host
-        if focused {
-            guard isAccessibilityEnabled() else { return }
-            host.controller.focusSecondaryTextField(fieldId, fromKeyboard: false)
-            host.window?.makeFirstResponder(host)
-            host.state.markDirty()
-        } else if host.activeFocusedSecondaryFieldID() == fieldId {
-            switch fieldId {
-            case .settingsSearch:
-                host.state.settingsSearchFocused = false
-            case .appWindowFilter:
-                host.state.appWindowFilterFocused = false
-            case .documentReviewNote:
-                if host.state.focusTarget == .documentReviewNote {
-                    host.controller.setFocus(.none)
-                }
-            default:
-                break
+        switch target {
+        case .composer:
+            if focused {
+                host.controller.setFocus(.composer)
+                host.window?.makeFirstResponder(host)
+                host.state.markDirty()
+            } else if host.state.composerFocused {
+                host.controller.setFocus(.none)
+                host.state.markDirty()
             }
-            host.state.markDirty()
+        case .secondary(let fid):
+            if focused {
+                guard isAccessibilityEnabled() else { return }
+                host.controller.focusSecondaryTextField(fid, fromKeyboard: false)
+                host.window?.makeFirstResponder(host)
+                host.state.markDirty()
+            } else if host.activeFocusedSecondaryFieldID() == fid {
+                switch fid {
+                case .settingsSearch: host.state.settingsSearchFocused = false
+                case .appWindowFilter: host.state.appWindowFilterFocused = false
+                case .documentReviewNote:
+                    if host.state.focusTarget == .documentReviewNote {
+                        host.controller.setFocus(.none)
+                    }
+                default: break
+                }
+                host.state.markDirty()
+            }
         }
     }
 
     override func accessibilityValue() -> Any? {
-        // SECURITY INVARIANT: Never expose pairing code/token plaintext via AXValue!
         if isSecure { return "" }
         guard let ctx = liveContext() else { return "" }
-        return ctx.host.secondaryEditorSnapshot(for: fieldId).text
+        return ctx.editor.text
     }
 
     override func setAccessibilityValue(_ value: Any?) {
         guard let ctx = liveContext(), let text = value as? String else { return }
         let host = ctx.host
         let bridge = ctx.bridge
-        if isSecure {
-            guard !host.state.pairHostSheet.isSubmitting else { return }
-            host.state.pairHostSheet.codeEditor.setText("", selectEnd: true, recordUndo: false)
-            if !text.isEmpty {
-                host.state.pairHostSheet.focusedField = .code
-                host.state.pairHostSheet.handleInput(text)
-            }
+        switch target {
+        case .composer:
+            host.discardIMEIfNeeded()
+            host.state.composerEditor.setText(text, selectEnd: true, recordUndo: true)
             host.state.markDirty()
-            return
-        }
-        if fieldId == .pairHostURL {
-            guard !host.state.pairHostSheet.isSubmitting else { return }
-            // SECURITY INVARIANT: Route Host URL AX mutations through credential extractor so `#pair-code=` / `#pair=` never stay in plaintext URL field!
-            host.state.pairHostSheet.applyHostURLValue(text)
-            host.state.markDirty()
-            bridge.postSecondaryFieldValueChanged(fieldId)
-            bridge.postSecondaryFieldSelectionChanged(fieldId)
-            return
-        }
-        if (fieldId == .newSessionPrompt || fieldId == .newSessionFolderSearch) && host.state.newSessionSheet.isSubmitting {
-            return
-        }
-        let maxLen: Int? = (fieldId == .settingsSearch || fieldId == .appWindowFilter) ? 80 : nil
-        let isMultiline = (fieldId == .documentReviewNote || fieldId == .newSessionPrompt)
-        host.mutateSecondaryEditor(for: fieldId) { editor in
-            if isMultiline {
-                editor.setText(text, selectEnd: true, recordUndo: true)
-            } else {
-                var clean = TextEditorState.sanitizeSingleLine(text, stripNewlines: false)
-                if let maxLen, clean.count > maxLen {
-                    clean = String(clean.prefix(maxLen))
+            bridge.postComposerValueChanged()
+            bridge.postComposerSelectionChanged()
+        case .secondary(let fid):
+            host.discardIMEIfNeeded()
+            if isSecure {
+                guard !host.state.pairHostSheet.isSubmitting else { return }
+                host.state.pairHostSheet.codeEditor.setText("", selectEnd: true, recordUndo: false)
+                if !text.isEmpty {
+                    host.state.pairHostSheet.focusedField = .code
+                    host.state.pairHostSheet.handleInput(text)
                 }
-                editor.setText(clean, selectEnd: true, recordUndo: true)
+                host.state.markDirty()
+                return
             }
+            if fid == .pairHostURL {
+                guard !host.state.pairHostSheet.isSubmitting else { return }
+                // SECURITY INVARIANT: Route Host URL AX writes through credential extractor
+                host.state.pairHostSheet.applyHostURLValue(text)
+                host.state.markDirty()
+                bridge.postSecondaryFieldValueChanged(fid)
+                bridge.postSecondaryFieldSelectionChanged(fid)
+                return
+            }
+            if (fid == .newSessionPrompt || fid == .newSessionFolderSearch) && host.state.newSessionSheet.isSubmitting {
+                return
+            }
+            let maxLen = host.secondaryMaxLength(for: fid)
+            let multi = host.isSecondaryFieldMultiline(fid)
+            host.mutateSecondaryEditor(for: fid) { editor in
+                if multi {
+                    editor.setText(text, selectEnd: true, recordUndo: true)
+                } else {
+                    var clean = TextEditorState.sanitizeSingleLine(text, stripNewlines: false)
+                    if let maxLen, clean.count > maxLen {
+                        clean = String(clean.prefix(maxLen))
+                    }
+                    editor.setText(clean, selectEnd: true, recordUndo: true)
+                }
+            }
+            bridge.postSecondaryFieldValueChanged(fid)
+            bridge.postSecondaryFieldSelectionChanged(fid)
         }
-        bridge.postSecondaryFieldValueChanged(fieldId)
-        bridge.postSecondaryFieldSelectionChanged(fieldId)
     }
 
     override func accessibilitySelectedText() -> String? {
         if isSecure { return "" }
         guard let ctx = liveContext() else { return "" }
-        return ctx.host.secondaryEditorSnapshot(for: fieldId).selectedText
+        return ctx.editor.selectedText
     }
 
     override func setAccessibilitySelectedText(_ selectedText: String?) {
         guard !isSecure, let ctx = liveContext(), let replacement = selectedText else { return }
         let host = ctx.host
         let bridge = ctx.bridge
-        if fieldId == .pairHostURL {
-            guard !host.state.pairHostSheet.isSubmitting else { return }
-            host.state.pairHostSheet.insertHostURLText(replacement, replacementRangeUTF16: nil)
+        host.discardIMEIfNeeded()
+        switch target {
+        case .composer:
+            host.state.composerEditor.insertText(replacement, replacementRangeUTF16: nil)
             host.state.markDirty()
-            bridge.postSecondaryFieldValueChanged(fieldId)
-            bridge.postSecondaryFieldSelectionChanged(fieldId)
-            return
-        }
-        if (fieldId == .newSessionPrompt || fieldId == .newSessionFolderSearch) && host.state.newSessionSheet.isSubmitting {
-            return
-        }
-        let maxLen: Int? = (fieldId == .settingsSearch || fieldId == .appWindowFilter) ? 80 : nil
-        let isMultiline = (fieldId == .documentReviewNote || fieldId == .newSessionPrompt)
-        host.mutateSecondaryEditor(for: fieldId) { editor in
-            if isMultiline {
-                editor.insertText(replacement, replacementRangeUTF16: nil)
-            } else {
-                editor.insertSingleLineText(replacement, replacementRangeUTF16: nil, maxLength: maxLen, stripNewlines: false)
+            bridge.postComposerValueChanged()
+            bridge.postComposerSelectionChanged()
+        case .secondary(let fid):
+            if fid == .pairHostURL {
+                guard !host.state.pairHostSheet.isSubmitting else { return }
+                host.state.pairHostSheet.insertHostURLText(replacement, replacementRangeUTF16: nil)
+                host.state.markDirty()
+                bridge.postSecondaryFieldValueChanged(fid)
+                bridge.postSecondaryFieldSelectionChanged(fid)
+                return
             }
+            if (fid == .newSessionPrompt || fid == .newSessionFolderSearch) && host.state.newSessionSheet.isSubmitting {
+                return
+            }
+            let maxLen = host.secondaryMaxLength(for: fid)
+            let multi = host.isSecondaryFieldMultiline(fid)
+            host.mutateSecondaryEditor(for: fid) { editor in
+                if multi {
+                    editor.insertText(replacement, replacementRangeUTF16: nil)
+                } else {
+                    editor.insertSingleLineText(replacement, replacementRangeUTF16: nil, maxLength: maxLen, stripNewlines: false)
+                }
+            }
+            bridge.postSecondaryFieldValueChanged(fid)
+            bridge.postSecondaryFieldSelectionChanged(fid)
         }
-        bridge.postSecondaryFieldValueChanged(fieldId)
-        bridge.postSecondaryFieldSelectionChanged(fieldId)
     }
 
     override func accessibilitySelectedTextRange() -> NSRange {
         if isSecure { return NSRange(location: 0, length: 0) }
         guard let ctx = liveContext() else { return NSRange(location: 0, length: 0) }
-        return ctx.host.secondaryEditorSnapshot(for: fieldId).selectedNSRange
+        return ctx.editor.selectedNSRange
     }
 
     override func setAccessibilitySelectedTextRange(_ range: NSRange) {
         guard !isSecure, let ctx = liveContext() else { return }
-        let host = ctx.host
-        let bridge = ctx.bridge
-        let ed = host.secondaryEditorSnapshot(for: fieldId)
-        guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: ed.utf16Length) else {
-            return
+        guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: ctx.editor.utf16Length) else { return }
+        switch target {
+        case .composer:
+            ctx.host.state.composerEditor.setSelection(utf16Range: clamped, anchor: clamped.lowerBound)
+            ctx.host.state.markDirty()
+            ctx.bridge.postComposerSelectionChanged()
+        case .secondary(let fid):
+            ctx.host.mutateSecondaryEditor(for: fid) { $0.setSelection(utf16Range: clamped, anchor: clamped.lowerBound) }
+            ctx.bridge.postSecondaryFieldSelectionChanged(fid)
         }
-        host.mutateSecondaryEditor(for: fieldId) { editor in
-            editor.setSelection(utf16Range: clamped, anchor: clamped.lowerBound)
-        }
-        bridge.postSecondaryFieldSelectionChanged(fieldId)
     }
 
     override func accessibilityNumberOfCharacters() -> Int {
         if isSecure { return 0 }
         guard let ctx = liveContext() else { return 0 }
-        return ctx.host.secondaryEditorSnapshot(for: fieldId).utf16Length
+        return ctx.editor.utf16Length
     }
 
     override func accessibilityVisibleCharacterRange() -> NSRange {
         if isSecure { return NSRange(location: 0, length: 0) }
         guard let ctx = liveContext() else { return NSRange(location: 0, length: 0) }
-        let host = ctx.host
-        let liveField = ctx.field
-        let ed = host.secondaryEditorSnapshot(for: fieldId)
-        let totalLen = ed.utf16Length
+        let totalLen = ctx.editor.utf16Length
         guard totalLen > 0 else { return NSRange(location: 0, length: 0) }
 
-        if liveField.isMultiline {
-            let layout = TextEditorLayout.compute(
-                text: ed.text,
-                atlas: host.renderer.atlas,
-                role: liveField.role,
-                fontSizePt: liveField.fontSizePt,
-                lineHeightPt: liveField.lineHeightPt,
-                maxWidthPt: Float(max(32, liveField.textRectPt.width))
-            )
-            // Intersect with the clipped visible field rect (`liveField.frameRectPt`) so lines scrolled outside
-            // a partially visible container (e.g. scrolled Document Review note) are excluded from visible range!
-            let visibleClip = liveField.textRectPt.intersection(liveField.frameRectPt)
+        if let layout = resolvedLayout(in: ctx) {
+            let textRect: CGRect
+            let clipRect: CGRect
+            let scrollY: Float
+            switch target {
+            case .composer:
+                guard let scene = ctx.host.renderer.lastScene else { return NSRange(location: 0, length: totalLen) }
+                textRect = scene.composerRectPt
+                clipRect = scene.composerRectPt
+                scrollY = ctx.editor.scrollY
+            case .secondary:
+                guard let f = ctx.field else { return NSRange(location: 0, length: 0) }
+                textRect = f.textRectPt
+                clipRect = f.frameRectPt
+                scrollY = f.scrollY
+            }
+            let visibleClip = textRect.intersection(clipRect)
             guard !visibleClip.isNull && visibleClip.height >= 1 else {
                 return NSRange(location: 0, length: 0)
             }
-            let minVisY = Float(visibleClip.minY - liveField.textRectPt.minY)
-            let maxVisY = Float(visibleClip.maxY - liveField.textRectPt.minY)
+            let minVisY = Float(visibleClip.minY - textRect.minY)
+            let maxVisY = Float(visibleClip.maxY - textRect.minY)
             var firstUTF16: Int?
             var lastUTF16: Int?
             for line in layout.lines {
-                let lineTop = line.yPt - liveField.scrollY
+                let lineTop = line.yPt - scrollY
                 let lineBottom = lineTop + layout.lineHeightPt
                 if lineBottom >= minVisY && lineTop <= maxVisY {
                     if firstUTF16 == nil { firstUTF16 = line.utf16Start }
@@ -1612,321 +1901,225 @@ final class SecondaryTextFieldAccessibilityElement: NSAccessibilityElement {
             let clampedLo = max(0, min(totalLen, lo))
             let clampedHi = max(clampedLo, min(totalLen, hi))
             return NSRange(location: clampedLo, length: clampedHi - clampedLo)
-        } else {
-            let scrollX = ed.singleLineClampedScrollX(
-                viewportWidthPt: Float(liveField.textRectPt.width),
-                role: liveField.role,
-                fontSizePt: liveField.fontSizePt,
-                atlas: host.renderer.atlas
+        } else if let f = ctx.field {
+            let scrollX = ctx.editor.singleLineClampedScrollX(
+                viewportWidthPt: Float(f.textRectPt.width),
+                role: f.role,
+                fontSizePt: f.fontSizePt,
+                atlas: ctx.host.renderer.atlas
             )
             let startX = CGFloat(max(0, scrollX))
-            let endX = startX + max(1, liveField.textRectPt.width)
-            let rawLo = host.renderer.atlas.characterIndex(in: ed.text, atXPt: startX, role: liveField.role, sizePt: liveField.fontSizePt)
-            let rawHi = host.renderer.atlas.characterIndex(in: ed.text, atXPt: endX, role: liveField.role, sizePt: liveField.fontSizePt)
-            let lo = max(0, min(totalLen, rawLo))
-            let hi = max(lo, min(totalLen, rawHi))
+            let endX = startX + max(1, f.textRectPt.width)
+            let rawLo = ctx.host.renderer.atlas.characterIndex(in: ctx.editor.text, atXPt: startX, role: f.role, sizePt: f.fontSizePt)
+            let rawHi = ctx.host.renderer.atlas.characterIndex(in: ctx.editor.text, atXPt: endX, role: f.role, sizePt: f.fontSizePt)
+            let lo = ctx.editor.snappedUTF16(max(0, min(totalLen, rawLo)))
+            let hi = ctx.editor.snappedUTF16(max(lo, min(totalLen, rawHi)))
             return NSRange(location: lo, length: hi - lo)
         }
+        return NSRange(location: 0, length: totalLen)
+    }
+
+    override func accessibilityInsertionPointLineNumber() -> Int {
+        if isSecure { return 0 }
+        guard let ctx = liveContext() else { return 0 }
+        guard let layout = resolvedLayout(in: ctx) else { return 0 }
+        let idx = layout.accessibilityLineIndex(forUTF16: ctx.editor.caretUTF16, totalUTF16Length: ctx.editor.utf16Length)
+        return idx == NSNotFound ? 0 : idx
+    }
+
+    override func accessibilityLine(for index: Int) -> Int {
+        if isSecure { return NSNotFound }
+        guard let ctx = liveContext() else { return NSNotFound }
+        if let layout = resolvedLayout(in: ctx) {
+            return layout.accessibilityLineIndex(forUTF16: index, totalUTF16Length: ctx.editor.utf16Length)
+        }
+        return (index >= 0 && index <= ctx.editor.utf16Length) ? 0 : NSNotFound
+    }
+
+    override func accessibilityRange(forLine line: Int) -> NSRange {
+        if isSecure { return NSRange(location: NSNotFound, length: 0) }
+        guard let ctx = liveContext() else { return NSRange(location: NSNotFound, length: 0) }
+        if let layout = resolvedLayout(in: ctx) {
+            return layout.utf16Range(forLine: line)
+        }
+        return line == 0 ? NSRange(location: 0, length: ctx.editor.utf16Length) : NSRange(location: NSNotFound, length: 0)
     }
 
     override func accessibilityString(for range: NSRange) -> String? {
         if isSecure { return nil }
         guard let ctx = liveContext() else { return nil }
-        let ed = ctx.host.secondaryEditorSnapshot(for: fieldId)
-        guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: ed.utf16Length) else {
-            return nil
+        return ctx.editor.substring(forUTF16Range: range)
+    }
+
+    override func accessibilityRange(for point: NSPoint) -> NSRange {
+        if isSecure { return NSRange(location: NSNotFound, length: 0) }
+        guard point.x.isFinite && point.y.isFinite else {
+            return NSRange(location: NSNotFound, length: 0)
         }
-        let nsRange = NSRange(location: clamped.lowerBound, length: clamped.upperBound - clamped.lowerBound)
-        return ed.substring(forUTF16Range: nsRange)
+        guard let ctx = liveContext(), let win = ctx.host.window else {
+            return NSRange(location: NSNotFound, length: 0)
+        }
+        let inWindow = win.convertPoint(fromScreen: point)
+        let inView = ctx.host.convert(inWindow, from: nil)
+
+        if let layout = resolvedLayout(in: ctx) {
+            let textRect: CGRect
+            let scrollY: Float
+            switch target {
+            case .composer:
+                guard let scene = ctx.host.renderer.lastScene else { return NSRange(location: NSNotFound, length: 0) }
+                textRect = scene.composerRectPt
+                scrollY = ctx.editor.scrollY
+            case .secondary:
+                guard let f = ctx.field else { return NSRange(location: NSNotFound, length: 0) }
+                textRect = f.textRectPt
+                scrollY = f.scrollY
+            }
+            let off = layout.utf16Offset(at: inView, in: textRect, scrollY: scrollY, atlas: ctx.host.renderer.atlas)
+            return NSRange(location: off, length: 0)
+        } else if let f = ctx.field {
+            let localX = (inView.x - f.textRectPt.minX) + CGFloat(f.scrollX)
+            let rawOff = ctx.host.renderer.atlas.characterIndex(in: ctx.editor.text, atXPt: localX, role: f.role, sizePt: f.fontSizePt)
+            let off = ctx.editor.snappedUTF16(rawOff)
+            return NSRange(location: off, length: 0)
+        }
+        return NSRange(location: NSNotFound, length: 0)
     }
 
     override func accessibilityFrame(for range: NSRange) -> NSRect {
         guard let ctx = liveContext() else { return .zero }
-        let bridge = ctx.bridge
-        let host = ctx.host
-        let liveField = ctx.field
         if isSecure {
-            let rectPt = liveField.caretRectPt.isEmpty ? liveField.frameRectPt : liveField.caretRectPt
-            return bridge.screenRect(forViewRectPt: rectPt)
+            // SECURITY INVARIANT: Return the full secure field frame (NEVER caretRectPt) so AXBoundsForRange
+            // cannot leak the number of typed pairing digits via caret X offset!
+            guard let f = ctx.field else { return .zero }
+            return ctx.bridge.screenRect(forViewRectPt: f.frameRectPt)
         }
-        let ed = host.secondaryEditorSnapshot(for: fieldId)
-        guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: ed.utf16Length) else {
+        guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: ctx.editor.utf16Length) else {
             return .zero
         }
-        let nsRange = NSRange(location: clamped.lowerBound, length: clamped.upperBound - clamped.lowerBound)
-        if liveField.isMultiline {
-            let layout = TextEditorLayout.compute(
-                text: ed.text,
-                atlas: host.renderer.atlas,
-                role: liveField.role,
-                fontSizePt: liveField.fontSizePt,
-                lineHeightPt: liveField.lineHeightPt,
-                maxWidthPt: Float(max(32, liveField.textRectPt.width))
-            )
-            let visibleClip = liveField.frameRectPt
+
+        if let layout = resolvedLayout(in: ctx) {
+            let textRect: CGRect
+            let visibleClip: CGRect
+            let scrollY: Float
+            switch target {
+            case .composer:
+                guard let scene = ctx.host.renderer.lastScene, !scene.composerRectPt.isEmpty else { return .zero }
+                textRect = scene.composerRectPt
+                visibleClip = scene.composerRectPt
+                scrollY = ctx.editor.scrollY
+            case .secondary:
+                guard let f = ctx.field else { return .zero }
+                textRect = f.textRectPt
+                visibleClip = f.frameRectPt
+                scrollY = f.scrollY
+            }
             if clamped.lowerBound < clamped.upperBound {
                 let rects = layout.selectionRectsPt(
                     for: clamped,
-                    in: liveField.textRectPt,
-                    scrollY: liveField.scrollY,
-                    atlas: host.renderer.atlas
+                    in: textRect,
+                    scrollY: scrollY,
+                    atlas: ctx.host.renderer.atlas
                 )
                 let clippedUnion = rects.reduce(CGRect.null) { acc, r in
                     let clipped = r.intersection(visibleClip)
                     return clipped.isNull ? acc : acc.union(clipped)
                 }
                 if !clippedUnion.isNull && !clippedUnion.isEmpty {
-                    return bridge.screenRect(forViewRectPt: clippedUnion)
+                    return ctx.bridge.screenRect(forViewRectPt: clippedUnion)
                 }
                 return .zero
             }
-            let useTrailing = (clamped.lowerBound == ed.caretUTF16) ? ed.caretTrailingEdgeAffinity : false
+            let useTrailing = (clamped.lowerBound == ctx.editor.caretUTF16) ? ctx.editor.caretTrailingEdgeAffinity : false
             let caret = layout.caretRectPt(
                 forUTF16: clamped.lowerBound,
-                in: liveField.textRectPt,
-                scrollY: liveField.scrollY,
-                atlas: host.renderer.atlas,
+                in: textRect,
+                scrollY: scrollY,
+                atlas: ctx.host.renderer.atlas,
                 preferPreviousLineAtBoundary: useTrailing
             )
             let clippedCaret = caret.intersection(visibleClip)
             guard !clippedCaret.isNull && clippedCaret.height >= 1 else { return .zero }
-            return bridge.screenRect(forViewRectPt: clippedCaret)
-        } else {
-            let scrollX = ed.singleLineClampedScrollX(
-                viewportWidthPt: Float(liveField.textRectPt.width),
-                role: liveField.role,
-                fontSizePt: liveField.fontSizePt,
-                atlas: host.renderer.atlas
+            return ctx.bridge.screenRect(forViewRectPt: clippedCaret)
+        } else if let f = ctx.field {
+            let nsRange = NSRange(location: clamped.lowerBound, length: clamped.upperBound - clamped.lowerBound)
+            let scrollX = ctx.editor.singleLineClampedScrollX(
+                viewportWidthPt: Float(f.textRectPt.width),
+                role: f.role,
+                fontSizePt: f.fontSizePt,
+                atlas: ctx.host.renderer.atlas
             )
             let res = TextEditorState.singleLineFirstRectPt(
-                text: ed.text,
+                text: ctx.editor.text,
                 forUTF16Range: nsRange,
-                in: liveField.textRectPt,
+                in: f.textRectPt,
                 scrollX: scrollX,
-                role: liveField.role,
-                fontSizePt: liveField.fontSizePt,
-                atlas: host.renderer.atlas
+                role: f.role,
+                fontSizePt: f.fontSizePt,
+                atlas: ctx.host.renderer.atlas
             )
-            return bridge.screenRect(forViewRectPt: res.rectPt)
+            return ctx.bridge.screenRect(forViewRectPt: res.rectPt)
         }
-    }
-}
-
-// MARK: - Composer `AXTextArea`
-
-private final class ComposerAccessibilityElement: NSAccessibilityElement {
-    private weak var bridge: WorkspaceAccessibilityBridge?
-    let boundSessionId: String?
-    let boundModalEpoch: UInt64
-    private(set) var isValid: Bool = true
-
-    init(bridge: WorkspaceAccessibilityBridge, sessionId: String?, modalEpoch: UInt64) {
-        self.bridge = bridge
-        self.boundSessionId = sessionId
-        self.boundModalEpoch = modalEpoch
-        super.init()
-        setAccessibilityRole(.textArea)
-        setAccessibilityIdentifier("superspace-composer")
-        setAccessibilityLabel("Message composer")
-        setAccessibilityPlaceholderValue("Ask anything…")
+        return .zero
     }
 
-    func invalidate() {
-        isValid = false
-    }
-
-    private func liveContext() -> (bridge: WorkspaceAccessibilityBridge, host: MetalWorkspaceView)? {
-        guard isValid, let bridge, let host = bridge.hostView else { return nil }
-        guard bridge.currentModalScope(for: host) == .main,
-              !host.state.voiceModeActive,
-              host.state.activeSessionId == boundSessionId,
-              host.state.modalInstanceEpoch == boundModalEpoch else {
-            if host.state.activeSessionId != boundSessionId || host.state.modalInstanceEpoch != boundModalEpoch {
-                invalidate()
-            }
-            return nil
-        }
-        return (bridge, host)
-    }
-
-    override func accessibilityParent() -> Any? {
-        bridge?.hostView
-    }
-
-    override func isAccessibilityEnabled() -> Bool {
-        liveContext() != nil
-    }
-
-    override func accessibilityFrame() -> NSRect {
-        guard let ctx = liveContext(), let scene = ctx.host.renderer.lastScene else { return .zero }
-        return ctx.bridge.screenRect(forViewRectPt: scene.composerRectPt)
-    }
-
-    override func isAccessibilityFocused() -> Bool {
-        guard let ctx = liveContext() else { return false }
-        return ctx.host.state.composerFocused
-    }
-
-    override func setAccessibilityFocused(_ focused: Bool) {
-        guard let ctx = liveContext() else { return }
-        if focused {
-            ctx.host.controller.setFocus(.composer)
-            ctx.host.window?.makeFirstResponder(ctx.host)
-            ctx.host.state.markDirty()
-        } else if ctx.host.state.composerFocused {
-            // Only relinquish focus when the composer actually owns it (never dismiss a newer modal)
-            ctx.host.controller.setFocus(.none)
-            ctx.host.state.markDirty()
-        }
-    }
-
-    override func accessibilityValue() -> Any? {
-        guard let ctx = liveContext() else { return "" }
-        return ctx.host.state.composerEditor.text
-    }
-
-    override func setAccessibilityValue(_ value: Any?) {
-        guard let ctx = liveContext(), let text = value as? String else { return }
-        ctx.host.state.composerEditor.setText(text, selectEnd: true, recordUndo: true)
-        ctx.host.state.markDirty()
-        ctx.bridge.postComposerValueChanged()
-        ctx.bridge.postComposerSelectionChanged()
-    }
-
-    override func accessibilitySelectedText() -> String? {
-        guard let ctx = liveContext() else { return "" }
-        return ctx.host.state.composerEditor.selectedText
-    }
-
-    override func setAccessibilitySelectedText(_ selectedText: String?) {
-        guard let ctx = liveContext(), let replacement = selectedText else { return }
-        ctx.host.state.composerEditor.insertText(replacement, replacementRangeUTF16: nil)
-        ctx.host.state.markDirty()
-        ctx.bridge.postComposerValueChanged()
-        ctx.bridge.postComposerSelectionChanged()
-    }
-
-    override func accessibilitySelectedTextRange() -> NSRange {
-        guard let ctx = liveContext() else { return NSRange(location: 0, length: 0) }
-        return ctx.host.state.composerEditor.selectedNSRange
-    }
-
-    override func setAccessibilitySelectedTextRange(_ range: NSRange) {
-        guard let ctx = liveContext() else { return }
-        guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: ctx.host.state.composerEditor.utf16Length) else {
-            return
-        }
-        ctx.host.state.composerEditor.setSelection(utf16Range: clamped, anchor: clamped.lowerBound)
-        ctx.host.state.markDirty()
-        ctx.bridge.postComposerSelectionChanged()
-    }
-
-    override func accessibilityNumberOfCharacters() -> Int {
-        guard let ctx = liveContext() else { return 0 }
-        return ctx.host.state.composerEditor.utf16Length
-    }
-
-    override func accessibilityVisibleCharacterRange() -> NSRange {
-        guard let ctx = liveContext() else { return NSRange(location: 0, length: 0) }
+    override func accessibilityPerformConfirm() -> Bool {
+        guard let ctx = liveContext(), isAccessibilityEnabled() else { return false }
         let host = ctx.host
-        let totalLen = host.state.composerEditor.utf16Length
-        guard totalLen > 0 else { return NSRange(location: 0, length: 0) }
-        guard let scene = host.renderer.lastScene,
-              let layout = scene.composerLayout,
-              !layout.lines.isEmpty else {
-            return NSRange(location: 0, length: totalLen)
-        }
-        let scrollY = host.state.composerEditor.scrollY
-        let visibleH = Float(max(1, scene.composerRectPt.height))
-        var firstUTF16: Int?
-        var lastUTF16: Int?
-        for line in layout.lines {
-            let lineTop = line.yPt - scrollY
-            let lineBottom = lineTop + layout.lineHeightPt
-            if lineBottom >= 0 && lineTop <= visibleH {
-                if firstUTF16 == nil { firstUTF16 = line.utf16Start }
-                lastUTF16 = line.utf16End
-            }
-        }
-        guard let lo = firstUTF16, let hi = lastUTF16, hi >= lo else {
-            return NSRange(location: 0, length: totalLen)
-        }
-        let clampedLo = max(0, min(totalLen, lo))
-        let clampedHi = max(clampedLo, min(totalLen, hi))
-        return NSRange(location: clampedLo, length: clampedHi - clampedLo)
-    }
-
-    override func accessibilityString(for range: NSRange) -> String? {
-        guard let ctx = liveContext(),
-              let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: ctx.host.state.composerEditor.utf16Length) else {
-            return nil
-        }
-        let nsRange = NSRange(location: clamped.lowerBound, length: clamped.upperBound - clamped.lowerBound)
-        return ctx.host.state.composerEditor.substring(forUTF16Range: nsRange)
-    }
-
-    override func accessibilityLine(for index: Int) -> Int {
-        guard let ctx = liveContext() else {
-            return NSNotFound
-        }
-        let layout = ctx.host.resolvedComposerLayout()
-        return layout.accessibilityLineIndex(
-            forUTF16: index,
-            totalUTF16Length: ctx.host.state.composerEditor.utf16Length
-        )
-    }
-
-    override func accessibilityRange(forLine line: Int) -> NSRange {
-        guard let ctx = liveContext() else {
-            return NSRange(location: NSNotFound, length: 0)
-        }
-        return ctx.host.resolvedComposerLayout().utf16Range(forLine: line)
-    }
-
-    override func accessibilityFrame(for range: NSRange) -> NSRect {
-        guard let ctx = liveContext(),
-              let scene = ctx.host.renderer.lastScene else {
-            return .zero
-        }
-        let host = ctx.host
-        let bridge = ctx.bridge
-        guard let clamped = WorkspaceAccessibilityBridge.clampedRange(range, utf16Length: host.state.composerEditor.utf16Length) else {
-            return .zero
-        }
-        let layout = host.resolvedComposerLayout()
-        if !scene.composerRectPt.isEmpty {
-            if clamped.lowerBound < clamped.upperBound {
-                let rects = layout.selectionRectsPt(
-                    for: clamped,
-                    in: scene.composerRectPt,
-                    scrollY: host.state.composerEditor.scrollY,
-                    atlas: host.renderer.atlas
-                )
-                let union = rects.reduce(CGRect.null) { $0.union($1) }
-                if !union.isNull {
-                    return bridge.screenRect(forViewRectPt: union)
+        switch target {
+        case .composer:
+            host.submitComposer()
+            return true
+        case .secondary(let fid):
+            switch fid {
+            case .commandPaletteQuery, .commandPaletteSubAction:
+                if let item = host.renderer.commandPalette.selectedItem() {
+                    host.controller.executePaletteCommand(item.action)
+                    return true
                 }
+                return false
+            case .findInThread:
+                host.controller.nextFindMatch()
+                return true
+            case .newSessionFolderSearch:
+                host.state.newSessionSheet.commitHighlightedFolder()
+                host.state.markDirty()
+                return true
+            case .newSessionPrompt:
+                host.handleModalSheetAction(.submitNewSession)
+                return true
+            case .pairHostURL, .pairHostCode:
+                host.handleModalSheetAction(.submitPairCode)
+                return true
+            case .documentReviewNote:
+                guard host.state.documentReviewSubmittingKey == nil else { return false }
+                if let revTarget = host.activeDocumentReviewNoteTarget() {
+                    host.controller.handle(action: .submitDocumentReview(
+                        artifactId: revTarget.artifactId,
+                        action: "changes_requested",
+                        expectedRevision: revTarget.revision
+                    ))
+                    return true
+                }
+                return false
+            case .settingsSearch:
+                host.state.settingsSearchFocused = false
+                host.state.markDirty()
+                return true
+            case .appWindowFilter:
+                host.state.appWindowFilterFocused = false
+                host.state.markDirty()
+                return true
             }
-            let useTrailing = (clamped.lowerBound == host.state.composerEditor.caretUTF16)
-                ? host.state.composerEditor.caretTrailingEdgeAffinity
-                : false
-            let caretRectPt = layout.caretRectPt(
-                forUTF16: clamped.lowerBound,
-                in: scene.composerRectPt,
-                scrollY: host.state.composerEditor.scrollY,
-                atlas: host.renderer.atlas,
-                preferPreviousLineAtBoundary: useTrailing
-            )
-            return bridge.screenRect(forViewRectPt: caretRectPt)
         }
-        return bridge.screenRect(forViewRectPt: scene.composerCaretRectPt)
     }
 }
 
 // MARK: - Approval Card `AXGroup`
 
-private final class ApprovalCardAccessibilityElement: NSAccessibilityElement {
+final class ApprovalCardAccessibilityElement: NSAccessibilityElement {
     private weak var bridge: WorkspaceAccessibilityBridge?
+    private weak var parentElement: AnyObject?
     private var rectPt: CGRect = .zero
     private var buttonChildren: [HitRegionAccessibilityElement] = []
     private var summaryLabel: String = ""
@@ -1935,6 +2128,7 @@ private final class ApprovalCardAccessibilityElement: NSAccessibilityElement {
     private var boundRevision: String? = nil
     private var boundEnded: Bool = false
     private var boundModalEpoch: UInt64 = 0
+    private var boundScope: ActiveNavigationScope = .main
     private(set) var isValid: Bool = false
 
     init(bridge: WorkspaceAccessibilityBridge) {
@@ -1955,7 +2149,7 @@ private final class ApprovalCardAccessibilityElement: NSAccessibilityElement {
 
     private func isLive() -> Bool {
         guard isValid, let bridge, let host = bridge.hostView, let reqId = boundRequestId else { return false }
-        guard bridge.currentModalScope(for: host) == .main,
+        guard bridge.currentModalScope(for: host) == boundScope,
               host.state.activeSessionId == boundSessionId,
               host.state.modalInstanceEpoch == boundModalEpoch,
               let liveReq = host.state.pendingRequests.first,
@@ -1972,24 +2166,25 @@ private final class ApprovalCardAccessibilityElement: NSAccessibilityElement {
         request: PendingRequestModel,
         state: WorkspaceState,
         rectPt: CGRect,
-        buttonChildren: [HitRegionAccessibilityElement]
+        buttonChildren: [HitRegionAccessibilityElement],
+        scope: ActiveNavigationScope,
+        parent: AnyObject?
     ) {
         self.isValid = true
         self.rectPt = rectPt
         self.buttonChildren = buttonChildren
+        self.parentElement = parent
         self.boundSessionId = state.activeSessionId
         self.boundRequestId = request.requestId
         self.boundRevision = request.revision
         self.boundEnded = request.ended
         self.boundModalEpoch = state.modalInstanceEpoch
+        self.boundScope = scope
 
-        // Include ALL user-relevant safety context (never expose silent `revision`!)
         var parts: [String] = []
         let header = ApprovalCardView.formattedHeaderTitle(for: request)
         if !header.isEmpty { parts.append(header) }
-        if request.ended {
-            parts.append("Ended — can only dismiss")
-        }
+        if request.ended { parts.append("Ended — can only dismiss") }
         if let mcp = request.mcpBadge, !mcp.isEmpty {
             parts.append(request.mcpUntrusted ? "Untrusted MCP: \(mcp)" : "MCP: \(mcp)")
         }
@@ -2013,8 +2208,7 @@ private final class ApprovalCardAccessibilityElement: NSAccessibilityElement {
             parts.append("Command: \(cmd)")
         }
         if request.kind == "plan", let plan = request.plan?.trimmingCharacters(in: .whitespacesAndNewlines), !plan.isEmpty {
-            let cleanPlan = MarkdownParser.cleanInlineMarkdown(plan)
-            parts.append("Plan: \(cleanPlan)")
+            parts.append("Plan: \(MarkdownParser.cleanInlineMarkdown(plan))")
         }
         if request.kind == "question" && !request.questions.isEmpty {
             let answers = state.questionDraftAnswers[request.requestId] ?? [:]
@@ -2026,16 +2220,8 @@ private final class ApprovalCardAccessibilityElement: NSAccessibilityElement {
         summaryLabel = parts.isEmpty ? "Approval request" : parts.joined(separator: ". ")
     }
 
-    func hitTestButton(at screenPoint: NSPoint) -> HitRegionAccessibilityElement? {
-        guard isValid else { return nil }
-        for btn in buttonChildren.reversed() where btn.isValid && btn.accessibilityFrame().contains(screenPoint) {
-            return btn
-        }
-        return nil
-    }
-
     override func accessibilityParent() -> Any? {
-        bridge?.hostView
+        parentElement ?? bridge?.hostView
     }
 
     override func accessibilityLabel() -> String? {
@@ -2052,7 +2238,7 @@ private final class ApprovalCardAccessibilityElement: NSAccessibilityElement {
     }
 }
 
-// MARK: - Visible Hit Region `AXButton`
+// MARK: - Interactive Control Element (`AXButton`, `AXCheckBox`/`AXSwitch`, `AXRadioButton`, `AXDisclosureTriangle`, `AXTabButton`, `AXLink`)
 
 final class HitRegionAccessibilityElement: NSAccessibilityElement {
     private weak var bridge: WorkspaceAccessibilityBridge?
@@ -2060,6 +2246,8 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
     private(set) var rectPt: CGRect = .zero
     private var title: String = ""
     private(set) var action: HitAction?
+    private(set) var semantics: ControlSemantics = .button
+    private(set) var region: FocusRegion = .chatBody
     private(set) var isEnabled: Bool = true
     private(set) var sessionId: String?
     private(set) var modalScope: ActiveNavigationScope = .main
@@ -2079,6 +2267,8 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
         title: String,
         rectPt: CGRect,
         action: HitAction,
+        semantics: ControlSemantics,
+        region: FocusRegion,
         isEnabled: Bool,
         sessionId: String?,
         modalScope: ActiveNavigationScope,
@@ -2090,6 +2280,8 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
         self.title = title
         self.rectPt = rectPt
         self.action = action
+        self.semantics = semantics
+        self.region = region
         self.isEnabled = isEnabled
         self.sessionId = sessionId
         self.modalScope = modalScope
@@ -2098,6 +2290,28 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
         self.controlKey = controlKey
         self.parentElement = parent
         self.isValid = true
+
+        switch semantics {
+        case .button:
+            setAccessibilityRole(.button)
+            setAccessibilitySubrole(nil)
+        case .switchToggle:
+            setAccessibilityRole(.checkBox)
+            setAccessibilitySubrole(.switch)
+        case .radioOption:
+            setAccessibilityRole(.radioButton)
+            setAccessibilitySubrole(nil)
+        case .disclosure(let expanded):
+            setAccessibilityRole(.disclosureTriangle)
+            setAccessibilitySubrole(nil)
+            setAccessibilityDisclosed(expanded)
+        case .tab:
+            setAccessibilityRole(.radioButton)
+            setAccessibilitySubrole(NSAccessibility.Subrole(rawValue: "AXTabButton"))
+        case .link:
+            setAccessibilityRole(.link)
+            setAccessibilitySubrole(nil)
+        }
     }
 
     func invalidate() {
@@ -2117,6 +2331,39 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
         bridge?.validateHitRegionElement(self, requireEnabled: true) ?? false
     }
 
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        if selector == #selector(NSAccessibilityElement.isAccessibilityDisclosed) {
+            if case .disclosure = semantics { return true }
+            return false
+        }
+        if selector == #selector(NSAccessibilityElement.accessibilityValue) {
+            switch semantics {
+            case .switchToggle, .radioOption, .disclosure, .tab:
+                return true
+            case .button, .link:
+                return false
+            }
+        }
+        return super.isAccessibilitySelectorAllowed(selector)
+    }
+
+    override func accessibilityValue() -> Any? {
+        guard bridge?.validateHitRegionElement(self, requireEnabled: false) ?? false else { return nil }
+        switch semantics {
+        case .switchToggle(let isOn): return NSNumber(value: isOn ? 1 : 0)
+        case .radioOption(let selected, _): return NSNumber(value: selected ? 1 : 0)
+        case .disclosure(let expanded): return NSNumber(value: expanded ? 1 : 0)
+        case .tab(let selected, _): return NSNumber(value: selected ? 1 : 0)
+        case .button, .link: return nil
+        }
+    }
+
+    override func isAccessibilityDisclosed() -> Bool {
+        guard bridge?.validateHitRegionElement(self, requireEnabled: false) ?? false else { return false }
+        if case .disclosure(let expanded) = semantics { return expanded }
+        return false
+    }
+
     override func isAccessibilityFocused() -> Bool {
         guard let bridge,
               bridge.validateHitRegionElement(self, requireEnabled: true),
@@ -2131,7 +2378,7 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
               let host = bridge.hostView else { return }
         if focused {
             guard bridge.validateHitRegionElement(self, requireEnabled: true) else { return }
-            host.controller.focusKeyboardControl(controlKey, action: action)
+            host.controller.focusKeyboardControl(controlKey, action: action, region: region)
             host.window?.makeFirstResponder(host)
             host.state.markDirty()
         } else if bridge.validateHitRegionElement(self, requireEnabled: false),
@@ -2149,7 +2396,7 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
     }
 
     override func accessibilityFrame() -> NSRect {
-        guard isValid else { return .zero }
+        guard bridge?.validateHitRegionElement(self, requireEnabled: false) ?? false else { return .zero }
         return bridge?.screenRect(forViewRectPt: rectPt) ?? .zero
     }
 
@@ -2158,29 +2405,51 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
     }
 }
 
-// MARK: - Visible Chat Block `AXStaticText`
+// MARK: - Static Text Element (`AXStaticText` for Modal Titles/Errors, Settings, Diffs, Files, Surfaces, Flow, Chat)
 
-private final class ChatBlockAccessibilityElement: NSAccessibilityElement {
+final class StaticTextAccessibilityElement: NSAccessibilityElement {
     private weak var bridge: WorkspaceAccessibilityBridge?
+    private weak var parentElement: AnyObject?
+    let boundScope: ActiveNavigationScope
     let boundSessionId: String?
     let boundModalEpoch: UInt64
     private var text: String = ""
     private var rectPt: CGRect = .zero
+    private(set) var isHeading: Bool = false
+    private(set) var isError: Bool = false
     private(set) var isValid: Bool = false
 
-    init(bridge: WorkspaceAccessibilityBridge, identifier: String, sessionId: String?, modalEpoch: UInt64) {
+    init(
+        bridge: WorkspaceAccessibilityBridge,
+        identifier: String,
+        boundScope: ActiveNavigationScope,
+        boundSessionId: String?,
+        boundModalEpoch: UInt64
+    ) {
         self.bridge = bridge
-        self.boundSessionId = sessionId
-        self.boundModalEpoch = modalEpoch
+        self.boundScope = boundScope
+        self.boundSessionId = boundSessionId
+        self.boundModalEpoch = boundModalEpoch
         super.init()
         setAccessibilityRole(.staticText)
         setAccessibilityIdentifier(identifier)
     }
 
-    func update(text: String, rectPt: CGRect) {
+    func update(text: String, rectPt: CGRect, isHeading: Bool, isError: Bool, parent: AnyObject?) {
         self.text = text
         self.rectPt = rectPt
+        self.isHeading = isHeading
+        self.isError = isError
+        self.parentElement = parent
         self.isValid = true
+        setAccessibilityRole(.staticText)
+        if isError {
+            setAccessibilityRoleDescription("error message")
+        } else if isHeading {
+            setAccessibilityRoleDescription("heading")
+        } else {
+            setAccessibilityRoleDescription(nil)
+        }
     }
 
     func invalidate() {
@@ -2191,11 +2460,9 @@ private final class ChatBlockAccessibilityElement: NSAccessibilityElement {
 
     private func isLive() -> Bool {
         guard isValid, let bridge, let host = bridge.hostView else { return false }
-        guard bridge.currentModalScope(for: host) == .main,
+        guard bridge.currentModalScope(for: host) == boundScope,
               host.state.activeSessionId == boundSessionId,
-              host.state.modalInstanceEpoch == boundModalEpoch,
-              host.state.isChatVisible,
-              host.state.expansionSpring.position < 0.5 else {
+              host.state.modalInstanceEpoch == boundModalEpoch else {
             invalidate()
             return false
         }
@@ -2203,7 +2470,7 @@ private final class ChatBlockAccessibilityElement: NSAccessibilityElement {
     }
 
     override func accessibilityParent() -> Any? {
-        bridge?.hostView
+        parentElement ?? bridge?.hostView
     }
 
     override func accessibilityValue() -> Any? {
@@ -2220,290 +2487,138 @@ private final class ChatBlockAccessibilityElement: NSAccessibilityElement {
     }
 }
 
-// MARK: - Live AppKit / NSAccessibility Self-Verification (`--verify-ax`)
+// MARK: - Read-Only Text Area Element (`AXTextArea` for Terminal PTY Visible Screen)
 
-extension WorkspaceAccessibilityBridge {
-    /// Runs a comprehensive live AppKit `NSAccessibility` + `NSTextInputClient` + Clipboard security audit
-    /// across ALL 10 secondary text fields, Composer, and keyboard-focused buttons. Returns failure messages (empty = pass).
-    static func verifyAllSecondaryFieldsAndFocus(on host: MetalWorkspaceView) -> [String] {
-        var failures: [String] = []
-        func check(_ cond: Bool, _ msg: String) {
-            if !cond { failures.append(msg) }
-        }
-        func renderFrame() {
-            let sz = host.bounds.size
-            let scale = host.window?.backingScaleFactor ?? 2.0
-            let scene = host.renderer.prepareScene(
-                state: host.state,
-                windowW: Float(max(800, sz.width)),
-                windowH: Float(max(600, sz.height)),
-                scale: Float(scale),
-                useNativeOverlayComposer: false,
-                appWindowProvider: host.appWindowBridge,
-                selectionDragUpdatePt: nil
-            )
-            host.state.applyScrollMetrics(from: scene)
-            host.controller.notifySceneLayoutIfNeeded(scene, osrRunning: false, terminalActive: false)
-        }
+final class ReadOnlyTextAreaAccessibilityElement: NSAccessibilityElement {
+    private weak var bridge: WorkspaceAccessibilityBridge?
+    private weak var parentElement: AnyObject?
+    let boundScope: ActiveNavigationScope
+    let boundSessionId: String?
+    let boundModalEpoch: UInt64
+    private var labelText: String = "Terminal Output"
+    private var text: String = ""
+    private var rectPt: CGRect = .zero
+    private(set) var isValid: Bool = false
 
-        let state = host.state
-        let controller = host.controller
-        state.presentationMode = .window
-        state.spaceSummonSpring.snap(to: 1.0)
-        state.companionSlots = []
-        state.snapSpaceSlotTransitions()
+    init(
+        bridge: WorkspaceAccessibilityBridge,
+        identifier: String,
+        boundScope: ActiveNavigationScope,
+        boundSessionId: String?,
+        boundModalEpoch: UInt64
+    ) {
+        self.bridge = bridge
+        self.boundScope = boundScope
+        self.boundSessionId = boundSessionId
+        self.boundModalEpoch = boundModalEpoch
+        super.init()
+        setAccessibilityRole(.textArea)
+        setAccessibilityIdentifier(identifier)
+    }
 
-        func assertNoTextFieldButtons(context: String) {
-            let kids = host.accessibilityChildren() ?? []
-            for child in kids {
-                if let btn = child as? HitRegionAccessibilityElement,
-                   let act = btn.action,
-                   KeyboardFocusNavigator.isTextFieldFocusAction(act) {
-                    failures.append("[\(context)] Secondary text field leaked as AXButton: \(btn.accessibilityIdentifier() ?? "<unnamed>")")
-                }
-            }
-        }
+    func update(label: String, text: String, rectPt: CGRect, parent: AnyObject?) {
+        self.labelText = label
+        self.text = text
+        self.rectPt = rectPt
+        self.parentElement = parent
+        self.isValid = true
+    }
 
-        func verifyEditableField(
-            id: SecondaryTextFieldID,
-            expectedSubrole: NSAccessibility.Subrole?,
-            sampleText: String,
-            context: String
-        ) {
-            renderFrame()
-            assertNoTextFieldButtons(context: context)
-            let kids = host.accessibilityChildren() ?? []
-            guard let fieldEl = kids.compactMap({ $0 as? SecondaryTextFieldAccessibilityElement }).first(where: { $0.fieldId == id }) else {
-                failures.append("[\(context)] Missing SecondaryTextFieldAccessibilityElement for \(id.rawValue)")
-                return
-            }
-            check(fieldEl.accessibilityRole() == .textField, "[\(context)] Expected AXTextField, got \(String(describing: fieldEl.accessibilityRole()))")
-            check(fieldEl.accessibilitySubrole() == expectedSubrole, "[\(context)] Expected subrole \(String(describing: expectedSubrole)), got \(String(describing: fieldEl.accessibilitySubrole()))")
-            check(!fieldEl.accessibilityFrame().isEmpty, "[\(context)] AXFrame must be non-empty")
+    func invalidate() {
+        self.isValid = false
+        self.text = ""
+        self.rectPt = .zero
+    }
 
-            // Focus via AX & verify accessibilityFocusedUIElement returns this exact element
-            fieldEl.setAccessibilityFocused(true)
-            renderFrame()
-            check(fieldEl.isAccessibilityFocused(), "[\(context)] isAccessibilityFocused must be true")
-            check((host.accessibilityFocusedUIElement as AnyObject?) === fieldEl, "[\(context)] focusedUIElement() must return exact SecondaryTextFieldAccessibilityElement")
-
-            // AXValue write + read + AXSelectedTextRange write + read + AXBoundsForRange
-            fieldEl.setAccessibilityValue(sampleText)
-            renderFrame()
-            check((fieldEl.accessibilityValue() as? String) == sampleText, "[\(context)] AXValue mismatch: \(String(describing: fieldEl.accessibilityValue()))")
-            check(fieldEl.accessibilityNumberOfCharacters() == sampleText.utf16.count, "[\(context)] AXNumberOfCharacters mismatch")
-            let selRange = NSRange(location: 1, length: min(3, max(0, sampleText.utf16.count - 1)))
-            fieldEl.setAccessibilitySelectedTextRange(selRange)
-            check(fieldEl.accessibilitySelectedTextRange() == selRange, "[\(context)] AXSelectedTextRange did not update")
-            let expectedSub = (sampleText as NSString).substring(with: selRange)
-            check(fieldEl.accessibilitySelectedText() == expectedSub, "[\(context)] AXSelectedText mismatch")
-            let boundsRect = fieldEl.accessibilityFrame(for: selRange)
-            check(!boundsRect.isEmpty, "[\(context)] AXBoundsForRange must be non-empty screen rect")
-        }
-
-        // 1. Command Palette query + Stage-2 sub-action filter
-        controller.toggleCommandPalette()
-        verifyEditableField(id: .commandPaletteQuery, expectedSubrole: .searchField, sampleText: "settings", context: "CommandPalette.query")
-        controller.updateCommandPaletteQuery("")
-        if let firstActionableIdx = host.renderer.commandPalette.results.firstIndex(where: { host.renderer.commandPalette.supportsActionPanel(for: $0) }) {
-            host.renderer.commandPalette.selectedIndex = firstActionableIdx
-            if host.renderer.commandPalette.enterActionPanel() {
-                verifyEditableField(id: .commandPaletteSubAction, expectedSubrole: .searchField, sampleText: "open", context: "CommandPalette.subAction")
-            }
-        }
-        controller.setFocus(.none)
-
-        // 2. Settings search
-        controller.toggleSettingsSheet()
-        state.snapSpaceSlotTransitions()
-        verifyEditableField(id: .settingsSearch, expectedSubrole: .searchField, sampleText: "theme", context: "Settings.search")
-        controller.handle(action: .closeSettings)
-        state.snapSpaceSlotTransitions()
-
-        // 3. Find-in-Thread
-        controller.toggleFindBar()
-        verifyEditableField(id: .findInThread, expectedSubrole: .searchField, sampleText: "hello", context: "FindInThread")
-        controller.setFocus(.none)
-
-        // 4. App Window filter (including P2-3: focusing from Composer keeps the retained AX handle valid!)
-        controller.setFocus(.composer)
-        state.companionSlots = [.appWindow]
-        state.selectedAppWindowID = nil
-        state.snapSpaceSlotTransitions()
-        verifyEditableField(id: .appWindowFilter, expectedSubrole: .searchField, sampleText: "Safari", context: "AppWindow.filter")
-        state.companionSlots = []
-        state.snapSpaceSlotTransitions()
-
-        // 5. Document Review feedback note + scope isolation + P1-4 AX-focused Cancel releasing editor focus
-        let docArt = SpaceArtifact(
-            id: "ax-doc-1",
-            kind: "document",
-            title: "Spec Plan",
-            content: "# Plan\nReview me",
-            sessionId: state.activeSessionId ?? "demo-1",
-            updatedAt: Date().timeIntervalSince1970 * 1000.0,
-            surfacePayload: nil,
-            revision: 1,
-            reviewState: "review",
-            requestFeedback: true
-        )
-        state.spaceArtifacts = [docArt]
-        state.selectedArtifactId = docArt.id
-        state.companionSlots = [.surface]
-        state.snapSpaceSlotTransitions()
-        controller.handle(action: .openDocumentReviewFeedback(artifactId: docArt.id, revision: 1))
-        verifyEditableField(id: .documentReviewNote, expectedSubrole: nil, sampleText: "Please refine section 2", context: "DocumentReview.note")
-        let docReviewKids = host.accessibilityChildren() ?? []
-        let leakedComposerInDocReview = docReviewKids.contains { ($0 as? NSAccessibilityElement)?.accessibilityRole() == .textArea }
-        check(!leakedComposerInDocReview, "[DocumentReview] Background Composer AXTextArea must NOT leak into AX tree while Document Review scope is active")
-        let leakedSendInDocReview = docReviewKids.compactMap { $0 as? HitRegionAccessibilityElement }.contains {
-            if case .sendPrompt = $0.action { return true }
+    private func isLive() -> Bool {
+        guard isValid, let bridge, let host = bridge.hostView else { return false }
+        guard bridge.currentModalScope(for: host) == boundScope,
+              host.state.activeSessionId == boundSessionId,
+              host.state.modalInstanceEpoch == boundModalEpoch else {
+            invalidate()
             return false
         }
-        check(!leakedSendInDocReview, "[DocumentReview] Background Send button must NOT leak into AX tree while Document Review scope is active")
-        if let cancelBtn = docReviewKids.compactMap({ $0 as? HitRegionAccessibilityElement }).first(where: {
-            if case .cancelDocumentReviewFeedback = $0.action { return true }
+        return true
+    }
+
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        if selector == #selector(NSAccessibilityElement.setAccessibilityValue(_:))
+            || selector == #selector(NSAccessibilityElement.setAccessibilitySelectedText(_:)) {
             return false
-        }) {
-            cancelBtn.setAccessibilityFocused(true)
-            renderFrame()
-            check(host.activeFocusedSecondaryFieldID() == nil, "[DocumentReview.AXCancelFocus] Focusing Cancel via AX must release documentReviewNote editing focus")
-            check((host.accessibilityFocusedUIElement as AnyObject?) === cancelBtn, "[DocumentReview.AXCancelFocus] focusedUIElement() must return Cancel button")
         }
-        controller.handle(action: .cancelDocumentReviewFeedback)
-        state.companionSlots = []
-        state.snapSpaceSlotTransitions()
+        return super.isAccessibilitySelectorAllowed(selector)
+    }
 
-        // 6. New Session prompt + folder search
-        controller.openNewSessionSheet()
-        verifyEditableField(id: .newSessionPrompt, expectedSubrole: nil, sampleText: "Implement keyboard nav", context: "NewSession.prompt")
-        state.newSessionSheet.toggleFolderBrowser()
-        verifyEditableField(id: .newSessionFolderSearch, expectedSubrole: .searchField, sampleText: "superspace", context: "NewSession.folderSearch")
-        controller.setFocus(.none)
+    override func accessibilityParent() -> Any? {
+        parentElement ?? bridge?.hostView
+    }
 
-        // 7. Pair Host URL + SECURE Pair Code (AXSecureTextField + zero leakage + copy/cut/IME blocked + credential extraction + disabled submit!)
-        controller.openPairHostSheet()
-        state.pairHostSheet.reset(hostURL: "https://mac.tailnet.ts.net")
-        state.pairHostSheet.isOpen = true
-        state.pairHostSheet.focusedField = .hostURL
-        state.focusTarget = .pairHostSheet
-        verifyEditableField(id: .pairHostURL, expectedSubrole: nil, sampleText: "https://studio.tailnet.ts.net", context: "PairHost.url")
+    override func accessibilityLabel() -> String? {
+        isLive() ? labelText : ""
+    }
 
-        // Verify disabled submit button when pairing code is incomplete (3 of 6 digits)
-        state.pairHostSheet.focusedField = .code
-        state.pairHostSheet.handleInput("123")
-        state.pairHostSheet.focusedField = .hostURL
-        renderFrame()
-        let partialPairKids = host.accessibilityChildren() ?? []
-        if let submitBtn = partialPairKids.compactMap({ $0 as? HitRegionAccessibilityElement }).first(where: {
-            if case .modalSheetAction(.submitPairCode) = $0.action { return true }
-            return false
-        }) {
-            check(!submitBtn.isAccessibilityEnabled(), "[PairHost.disabledSubmit] Submit button must report isAccessibilityEnabled() == false when code is incomplete")
-            check(!submitBtn.accessibilityPerformPress(), "[PairHost.disabledSubmit] Disabled submit button must refuse accessibilityPerformPress")
+    private func resolvedText() -> String {
+        if !text.isEmpty { return text }
+        guard accessibilityIdentifier() == "terminal-output",
+              let host = bridge?.hostView,
+              let snap = host.controller.terminalProvider?.snapshot(),
+              !snap.lines.isEmpty else {
+            return ""
         }
-        state.pairHostSheet.clearSecretImmediately()
-
-        // SECURITY (P1-2): Writing `#pair-code=<32hex>` into Pair Host URL via AXValue must strip credential into codeEditor!
-        let axToken32 = String(repeating: "ef", count: 16)
-        if let urlEl = partialPairKids.compactMap({ $0 as? SecondaryTextFieldAccessibilityElement }).first(where: { $0.fieldId == .pairHostURL }) {
-            urlEl.setAccessibilityValue("https://studio.tailnet.ts.net#pair-code=\(axToken32)")
-            renderFrame()
-            check((urlEl.accessibilityValue() as? String) == "https://studio.tailnet.ts.net", "[PairHost.urlCredentialExtraction] AXValue must strip #pair-code= from URL field, got \(String(describing: urlEl.accessibilityValue()))")
-            check(state.pairHostSheet.parsedPairToken == axToken32, "[PairHost.urlCredentialExtraction] Extracted 32-hex token must populate codeEditor")
-            state.pairHostSheet.clearSecretImmediately()
-        }
-
-        state.pairHostSheet.focusedField = .code
-        state.pairHostSheet.handleInput("482913")
-        renderFrame()
-        assertNoTextFieldButtons(context: "PairHost.code")
-        let pairKids = host.accessibilityChildren() ?? []
-        var capturedPairCancelBtn: HitRegionAccessibilityElement? = nil
-        var capturedCodeEl: SecondaryTextFieldAccessibilityElement? = nil
-        if let codeEl = pairKids.compactMap({ $0 as? SecondaryTextFieldAccessibilityElement }).first(where: { $0.fieldId == .pairHostCode }) {
-            capturedCodeEl = codeEl
-            check(codeEl.accessibilityRole() == .textField, "[PairHost.code] Expected AXTextField")
-            check(codeEl.accessibilitySubrole() == .secureTextField, "[PairHost.code] Expected AXSecureTextField subrole")
-            check((codeEl.accessibilityValue() as? String) == "", "[PairHost.code] SECURITY LEAK: AXValue must be empty, got \(String(describing: codeEl.accessibilityValue()))")
-            check(codeEl.accessibilitySelectedText() == "", "[PairHost.code] SECURITY LEAK: AXSelectedText must be empty")
-            check(codeEl.accessibilityString(for: NSRange(location: 0, length: 6)) == nil, "[PairHost.code] SECURITY LEAK: AXStringForRange must be nil")
-            check(codeEl.accessibilityNumberOfCharacters() == 0, "[PairHost.code] SECURITY LEAK: AXNumberOfCharacters must be 0")
-            check((host.accessibilityFocusedUIElement as AnyObject?) === codeEl, "[PairHost.code] focusedUIElement() must return secure pairCode element")
-
-            // IME preedit bypass check
-            host.setMarkedText("99", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
-            check(!host.hasMarkedText(), "[PairHost.code] SECURITY: IME marked text must be bypassed on pairCode")
-            check(state.pairHostSheet.codeDigits == "482913", "[PairHost.code] IME setMarkedText must not alter codeDigits")
-            check(host.attributedSubstring(forProposedRange: NSRange(location: 0, length: 6), actualRange: nil) == nil, "[PairHost.code] SECURITY: NSTextInputClient attributedSubstring must return nil")
-
-            // Isolated pasteboard Copy/Cut block check (NEVER mutates NSPasteboard.general!)
-            let isolatedPB = NSPasteboard.withUniqueName()
-            host.pasteboardForEditing = isolatedPB
-            defer {
-                host.pasteboardForEditing = .general
-                isolatedPB.releaseGlobally()
+        let clampedScroll = max(0, min(snap.scrollbackCount, host.state.terminalScrollLines))
+        let totalLines = snap.lines.count
+        let visibleRowCount = max(1, snap.rows)
+        let endIdx = max(0, totalLines - clampedScroll)
+        let startIdx = max(0, endIdx - visibleRowCount)
+        guard endIdx > startIdx else { return "" }
+        var rowStrings: [String] = []
+        rowStrings.reserveCapacity(endIdx - startIdx)
+        for lineIdx in startIdx..<endIdx {
+            let rowCells = snap.lines[lineIdx]
+            var s = ""
+            s.reserveCapacity(min(rowCells.count, snap.cols))
+            for col in 0..<min(rowCells.count, snap.cols) {
+                s.append(rowCells[col].char)
             }
-            let sentinel = "superspace-ax-sentinel-\(UUID().uuidString)"
-            isolatedPB.clearContents()
-            isolatedPB.setString(sentinel, forType: .string)
-            host.selectAll(nil)
-            host.copy(nil)
-            check(isolatedPB.string(forType: .string) == sentinel, "[PairHost.code] SECURITY: Copy must NOT write pairCode to clipboard")
-            host.cut(nil)
-            check(isolatedPB.string(forType: .string) == sentinel, "[PairHost.code] SECURITY: Cut must NOT write pairCode to clipboard")
-            check(state.pairHostSheet.codeDigits == "482913", "[PairHost.code] SECURITY: Cut must NOT mutate pairCode")
-        } else {
-            failures.append("[PairHost.code] Missing SecondaryTextFieldAccessibilityElement for pairHostCode")
+            while s.last == " " { s.removeLast() }
+            rowStrings.append(s)
         }
+        while rowStrings.last?.isEmpty == true { rowStrings.removeLast() }
+        return rowStrings.joined(separator: "\n")
+    }
 
-        // Tabbing to Cancel button in Pair Host sheet makes focusedUIElement() return that HitRegionAccessibilityElement
-        if let pairScene = host.renderer.lastScene {
-            controller.stepKeyboardFocus(direction: 1, in: pairScene) // code -> Cancel
-            renderFrame()
-            let focusedObj = host.accessibilityFocusedUIElement
-            check(focusedObj is HitRegionAccessibilityElement, "[PairHost.TabToButton] Expected HitRegionAccessibilityElement, got \(String(describing: focusedObj))")
-            capturedPairCancelBtn = focusedObj as? HitRegionAccessibilityElement
+    override func accessibilityValue() -> Any? {
+        isLive() ? resolvedText() : ""
+    }
+
+    override func accessibilityNumberOfCharacters() -> Int {
+        isLive() ? resolvedText().utf16.count : 0
+    }
+
+    override func accessibilityFrame() -> NSRect {
+        guard isLive() else { return .zero }
+        return bridge?.screenRect(forViewRectPt: rectPt) ?? .zero
+    }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard isLive(),
+              let host = bridge?.hostView,
+              let lastBlock = host.controller.terminalProvider?.snapshot().commandBlocks.last else {
+            return nil
         }
-        controller.setFocus(.none)
-        renderFrame()
-
-        // SECURITY (P1-5 / P1-6): Retained stale modal handles must refuse focus/mutation after modal closes & reopens
-        if let staleBtn = capturedPairCancelBtn {
-            staleBtn.setAccessibilityFocused(true)
-            check(state.keyboardFocusTarget == nil, "[StaleModalHandle] Stale HitRegionAccessibilityElement must NOT steal keyboardFocusTarget after modal close")
-            check(!staleBtn.accessibilityPerformPress(), "[StaleModalHandle] Stale HitRegionAccessibilityElement must refuse accessibilityPerformPress")
+        _ = lastBlock
+        let copyAction = NSAccessibilityCustomAction(name: "Copy last command output") { [weak self] in
+            guard let self, self.isLive(), let host = self.bridge?.hostView else { return false }
+            let ok = host.controller.copyLatestTerminalBlockOutput()
+            host.state.markDirty()
+            return ok
         }
-        if let staleCodeEl = capturedCodeEl {
-            controller.openPairHostSheet()
-            renderFrame()
-            staleCodeEl.setAccessibilityValue("999999")
-            check(state.pairHostSheet.codeDigits.isEmpty, "[StaleFieldHandle] Stale PairCode handle from prior modal epoch must NOT mutate reopened sheet")
-            controller.setFocus(.none)
-            renderFrame()
+        let askAction = NSAccessibilityCustomAction(name: "Ask agent about last command") { [weak self] in
+            guard let self, self.isLive(), let host = self.bridge?.hostView else { return false }
+            let ok = host.controller.askAgentAboutLatestTerminalBlock()
+            host.state.markDirty()
+            return ok
         }
-
-        // 8. Composer AXTextArea focus + stale-session handle isolation check
-        state.activeSessionId = "ax-session-a"
-        controller.setFocus(.composer)
-        renderFrame()
-        if let focusedEl = host.accessibilityFocusedUIElement as? NSAccessibilityElement {
-            check(focusedEl.accessibilityRole() == .textArea, "[Composer] Expected AXTextArea, got \(String(describing: focusedEl.accessibilityRole()))")
-            focusedEl.setAccessibilityValue("Draft for A")
-            check(state.composerEditor.text == "Draft for A", "[Composer] AXValue write failed")
-            // Switch active session and verify old composer AX handle cannot mutate session B!
-            state.activeSessionId = "ax-session-b"
-            state.composerEditor.setText("Draft for B", selectEnd: true, recordUndo: false)
-            renderFrame()
-            focusedEl.setAccessibilityValue("Injected into B")
-            check(state.composerEditor.text == "Draft for B", "[Composer.SessionIsolation] Stale Composer handle from session A must NOT mutate session B")
-        } else {
-            failures.append("[Composer] focusedUIElement() did not return composer AXTextArea")
-        }
-
-        // 9. P1-7: Offline isolation check — verify zero network requests were scheduled during --verify-ax
-        check(host.client.scheduledNetworkRequestCount == 0, "[OfflineVerifyAX] Expected 0 scheduled network requests, got \(host.client.scheduledNetworkRequestCount)")
-
-        return failures
+        return [copyAction, askAction]
     }
 }

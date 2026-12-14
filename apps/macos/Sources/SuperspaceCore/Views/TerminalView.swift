@@ -43,7 +43,7 @@ public enum TerminalView {
         )
 
         if alpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusTerminal))
+            ctx.hitRegions.append(HitRegion(rectPt: rectPt, action: .focusTerminal, region: .slot))
         }
 
         let headerH: Float = 26
@@ -116,6 +116,18 @@ public enum TerminalView {
         let visibleRowCount = min(fitRows, snap.rows)
         let endIdx = max(0, totalLines - clampedScroll)
         let startIdx = max(0, endIdx - visibleRowCount)
+
+        // Expose lightweight read-only AXTextArea anchor for VoiceOver; visible text is assembled lazily on AX read
+        // inside `ReadOnlyTextAreaAccessibilityElement` so 120Hz terminal streaming incurs zero per-frame string joins!
+        if alpha > 0.45 && endIdx > startIdx {
+            ctx.addAXReadOnlyTextArea(
+                id: "terminal-output",
+                region: .slot,
+                label: baseTermTitle,
+                text: "",
+                rectPt: CGRect(x: CGFloat(gridOriginX), y: CGFloat(gridOriginY), width: CGFloat(usableW), height: CGFloat(usableH))
+            )
+        }
 
         for (displayRow, lineIdx) in (startIdx..<endIdx).enumerated() {
             let rowCells = snap.lines[lineIdx]
@@ -372,7 +384,8 @@ public enum TerminalView {
                             HitRegion(
                                 rectPt: clippedRect,
                                 action: pill.action,
-                                accessibilityLabel: pill.a11y
+                                accessibilityLabel: pill.a11y,
+                                region: .slot
                             )
                         )
                     }

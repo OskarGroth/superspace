@@ -112,7 +112,7 @@ public enum ChatView {
             role: .medium, sizePt: 11.0, color: pal.textMuted, opacity: splitChatAlpha * 0.84
         )
         if splitChatAlpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(rectPt: archRect, action: .archiveActiveSession))
+            ctx.hitRegions.append(HitRegion(rectPt: archRect, action: .archiveActiveSession, region: .chatHeader))
         }
         headerRightX -= (archW + 6)
 
@@ -131,7 +131,7 @@ public enum ChatView {
                 role: .semibold, sizePt: 10.5, color: pal.badRose, opacity: splitChatAlpha
             )
             if splitChatAlpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: stopRect, action: .interruptTurn))
+                ctx.hitRegions.append(HitRegion(rectPt: stopRect, action: .interruptTurn, region: .chatHeader))
             }
             headerRightX -= (stopW + 6)
         }
@@ -156,7 +156,7 @@ public enum ChatView {
             role: .medium, sizePt: 10.5, color: modeTextCol, opacity: splitChatAlpha
         )
         if splitChatAlpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(rectPt: modeRect, action: .cyclePermissionMode))
+            ctx.hitRegions.append(HitRegion(rectPt: modeRect, action: .cyclePermissionMode, region: .chatHeader))
         }
         headerRightX -= (modeW + 8)
 
@@ -193,7 +193,7 @@ public enum ChatView {
                     opacity: splitChatAlpha
                 )
                 if splitChatAlpha > 0.5 {
-                    ctx.hitRegions.append(HitRegion(rectPt: cRect, action: .toggleSlot(.orchestration), accessibilityLabel: "Toggle Constellation"))
+                    ctx.hitRegions.append(HitRegion(rectPt: cRect, action: .toggleSlot(.orchestration), accessibilityLabel: "Toggle Constellation", region: .chatHeader, semantics: .switchToggle(isOn: isOpen)))
                 }
                 headerRightX -= (cW + 8)
             }
@@ -254,7 +254,9 @@ public enum ChatView {
             if splitChatAlpha > 0.5 {
                 ctx.hitRegions.append(HitRegion(
                     rectPt: CGRect(x: CGFloat(cx + 16), y: CGFloat(crumbY - 2), width: CGFloat(crumbW + 10), height: 18),
-                    action: .selectSession(parentId)
+                    action: .selectSession(parentId),
+                    region: .chatHeader,
+                    semantics: .link
                 ))
             }
             headerExtraH = 16
@@ -373,11 +375,11 @@ public enum ChatView {
 
                 let chatDockClipRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(max(0, windowH - threadTop)))
                 let chatDockClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, max(0, windowH - threadTop) * scale)
-                func appendForwardHit(_ rect: CGRect, action: HitAction, label: String) {
+                func appendForwardHit(_ rect: CGRect, action: HitAction, label: String, isEnabled: Bool = true) {
                     guard splitChatAlpha > 0.5 else { return }
                     let clipped = rect.intersection(chatDockClipRect)
                     guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, isEnabled: isEnabled, region: .chatBody))
                 }
 
                 // Header: "Forward blind findings to <builder>" + right-aligned quiet Refresh & Cancel
@@ -544,7 +546,20 @@ public enum ChatView {
                             replyDigest: digest,
                             allowResume: info.needsResume
                         ),
-                        label: ctaLabel
+                        label: ctaLabel,
+                        isEnabled: true
+                    )
+                } else {
+                    appendForwardHit(
+                        ctaRect,
+                        action: .confirmReviewForward(
+                            sessionId: scopedInfo?.sessionId ?? activeSess.id,
+                            targetId: scopedInfo?.reviewOf ?? reviewOf,
+                            replyDigest: scopedInfo?.replyDigest ?? "",
+                            allowResume: scopedInfo?.needsResume ?? false
+                        ),
+                        label: ctaLabel,
+                        isEnabled: false
                     )
                 }
 
@@ -763,7 +778,9 @@ public enum ChatView {
                 if splitChatAlpha > 0.5 {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(dockX), y: CGFloat(cardY), width: CGFloat(dockW), height: CGFloat(headerRowH)),
-                        action: .toggleChecklistExpanded
+                        action: .toggleChecklistExpanded,
+                        region: .chatBody,
+                        semantics: .disclosure(expanded: true)
                     ))
                 }
 
@@ -822,7 +839,9 @@ public enum ChatView {
                 if splitChatAlpha > 0.5 {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(dockX), y: CGFloat(barY), width: CGFloat(dockW), height: CGFloat(barH)),
-                        action: .toggleChecklistExpanded
+                        action: .toggleChecklistExpanded,
+                        region: .chatBody,
+                        semantics: .disclosure(expanded: false)
                     ))
                 }
                 dockCursorY = barY - 6
@@ -1105,7 +1124,9 @@ public enum ChatView {
                                 if lineAlpha > 0.4 && ly + 18 >= threadTop && ly <= threadBottom {
                                     ctx.hitRegions.append(HitRegion(
                                         rectPt: CGRect(x: CGFloat(segX), y: CGFloat(ly), width: CGFloat(seg.widthPt), height: 18),
-                                        action: .openURL(url)
+                                        action: .openURL(url),
+                                        region: .chatBody,
+                                        semantics: .link
                                     ))
                                 }
                             }
@@ -1206,7 +1227,9 @@ public enum ChatView {
                             if tAlpha > 0.4 && toggleY + Float(pillRect.height) >= threadTop && toggleY <= threadBottom {
                                 ctx.hitRegions.append(HitRegion(
                                     rectPt: pillRect,
-                                    action: .toggleOverflowExpand(blk.entryId)
+                                    action: .toggleOverflowExpand(blk.entryId),
+                                    region: .chatBody,
+                                    semantics: .disclosure(expanded: isOverflowExpanded)
                                 ))
                             }
                         }
@@ -1264,7 +1287,9 @@ public enum ChatView {
                             if tAlpha > 0.4 && toggleY + Float(pillRect.height) >= threadTop && toggleY <= threadBottom {
                                 ctx.hitRegions.append(HitRegion(
                                     rectPt: pillRect,
-                                    action: .toggleOverflowExpand(blk.entryId)
+                                    action: .toggleOverflowExpand(blk.entryId),
+                                    region: .chatBody,
+                                    semantics: .disclosure(expanded: isOverflowExpanded)
                                 ))
                             }
                         }
@@ -1312,7 +1337,9 @@ public enum ChatView {
                     let hitW = min(cw - 40, (afterTitleX - (cx + 20)) + 28)
                     ctx.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(cx + 18), y: CGFloat(curY), width: CGFloat(max(80, hitW)), height: 24),
-                        action: .toggleActivityGroup(groupId)
+                        action: .toggleActivityGroup(groupId),
+                        region: .chatBody,
+                        semantics: .disclosure(expanded: isExpanded)
                     ))
                 }
 
@@ -1409,7 +1436,9 @@ public enum ChatView {
                                         width: CGFloat(max(60, cw - 52)),
                                         height: CGFloat(ChatVirtualizer.activityItemRowHeightPt)
                                     ),
-                                    action: .toggleToolExpand(item.id)
+                                    action: .toggleToolExpand(item.id),
+                                    region: .chatBody,
+                                    semantics: .disclosure(expanded: item.isExpanded)
                                 ))
                             }
                         }
@@ -1556,7 +1585,9 @@ public enum ChatView {
                                     if tAlpha > 0.4 && toggleY + Float(pillRect.height) >= threadTop && toggleY <= threadBottom {
                                         ctx.hitRegions.append(HitRegion(
                                             rectPt: pillRect,
-                                            action: .toggleOverflowExpand(ChatVirtualizer.toolOverflowKey(for: item.id))
+                                            action: .toggleOverflowExpand(ChatVirtualizer.toolOverflowKey(for: item.id)),
+                                            region: .chatBody,
+                                            semantics: .disclosure(expanded: item.isOverflowExpanded)
                                         ))
                                     }
                                 }
@@ -1577,7 +1608,7 @@ public enum ChatView {
                 let tw = Float(atlas.measureWidth(text: lineText, role: .medium, sizePt: ChatVirtualizer.toolFontSizePt))
                 ctx.drawLine(chevron, x: min(cx + cw - 26, cx + 30 + tw), y: curY + 5, role: .medium, sizePt: 11.0, color: pal.textMuted, opacity: blockAlpha * 0.8, clipPx: threadClipPx)
                 if splitChatAlpha > 0.5 && curY + 24 >= threadTop && curY <= threadBottom {
-                    ctx.hitRegions.append(HitRegion(rectPt: CGRect(x: CGFloat(cx + 20), y: CGFloat(curY), width: CGFloat(min(cw - 40, tw + 26)), height: 24), action: .toggleToolExpand(blk.entryId)))
+                    ctx.hitRegions.append(HitRegion(rectPt: CGRect(x: CGFloat(cx + 20), y: CGFloat(curY), width: CGFloat(min(cw - 40, tw + 26)), height: 24), action: .toggleToolExpand(blk.entryId), region: .chatBody, semantics: .disclosure(expanded: isExpanded)))
                 }
                 if isExpanded && !outputLines.isEmpty {
                     let drawerY = curY + 26
@@ -2061,7 +2092,9 @@ public enum ChatView {
                     if splitChatAlpha > 0.5 && curY + 26 >= threadTop && curY <= threadBottom {
                         ctx.hitRegions.append(HitRegion(
                             rectPt: CGRect(x: CGFloat(cx + 18), y: CGFloat(curY), width: CGFloat(max(80, cw - 36)), height: 26),
-                            action: .toggleLiveThoughtPreview
+                            action: .toggleLiveThoughtPreview,
+                            region: .chatBody,
+                            semantics: .disclosure(expanded: isThoughtExpanded)
                         ))
                     }
                 }

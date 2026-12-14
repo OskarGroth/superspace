@@ -182,6 +182,8 @@ public final class RenderContext {
     public var glassRectsPx: [CGRect]
     public var hitRegions: [HitRegion]
     public var secondaryTextFields: [RenderedSecondaryTextField]
+    public var axStaticTexts: [AXStaticTextDescriptor]
+    public var axReadOnlyTextAreas: [AXReadOnlyTextAreaDescriptor]
     public var activeLayer: RenderLayer = .base
 
     public var scale: Float = 2.0
@@ -197,6 +199,8 @@ public final class RenderContext {
         self.glassRectsPx = []
         self.hitRegions = []
         self.secondaryTextFields = []
+        self.axStaticTexts = []
+        self.axReadOnlyTextAreas = []
         for i in 0..<layerUI.count {
             layerUI[i].reserveCapacity(512)
             layerText[i].reserveCapacity(8192)
@@ -205,6 +209,8 @@ public final class RenderContext {
         glassRectsPx.reserveCapacity(16)
         hitRegions.reserveCapacity(64)
         secondaryTextFields.reserveCapacity(8)
+        axStaticTexts.reserveCapacity(32)
+        axReadOnlyTextAreas.reserveCapacity(2)
     }
 
     public func clearFrameLists() {
@@ -216,6 +222,45 @@ public final class RenderContext {
         glassRectsPx.removeAll(keepingCapacity: true)
         hitRegions.removeAll(keepingCapacity: true)
         secondaryTextFields.removeAll(keepingCapacity: true)
+        axStaticTexts.removeAll(keepingCapacity: true)
+        axReadOnlyTextAreas.removeAll(keepingCapacity: true)
+    }
+
+    public func addAXStaticText(
+        id: String,
+        region: FocusRegion,
+        text: String,
+        rectPt: CGRect,
+        isHeading: Bool = false,
+        isError: Bool = false
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !rectPt.isNull, rectPt.width >= 1, rectPt.height >= 1 else { return }
+        axStaticTexts.append(AXStaticTextDescriptor(
+            id: id,
+            region: region,
+            text: trimmed,
+            rectPt: rectPt,
+            isHeading: isHeading,
+            isError: isError
+        ))
+    }
+
+    public func addAXReadOnlyTextArea(
+        id: String,
+        region: FocusRegion,
+        label: String,
+        text: String,
+        rectPt: CGRect
+    ) {
+        guard !rectPt.isNull, rectPt.width >= 1, rectPt.height >= 1 else { return }
+        axReadOnlyTextAreas.append(AXReadOnlyTextAreaDescriptor(
+            id: id,
+            region: region,
+            label: label,
+            text: text,
+            rectPt: rectPt
+        ))
     }
 
     public func reset() {

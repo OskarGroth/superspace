@@ -67,10 +67,19 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
 public struct SettingsSurfaceHitRegion: Equatable, Sendable {
     public let rectPt: CGRect
     public let action: SettingsSurfaceAction
+    public let semantics: ControlSemantics
+    public let accessibilityLabel: String?
 
-    public init(rectPt: CGRect, action: SettingsSurfaceAction) {
+    public init(
+        rectPt: CGRect,
+        action: SettingsSurfaceAction,
+        semantics: ControlSemantics = .button,
+        accessibilityLabel: String? = nil
+    ) {
         self.rectPt = rectPt
         self.action = action
+        self.semantics = semantics
+        self.accessibilityLabel = accessibilityLabel
     }
 }
 
@@ -402,11 +411,17 @@ public enum SettingsSurfaceView {
         var hits: [SettingsSurfaceHitRegion] = []
         hits.reserveCapacity(40)
 
-        func appendHit(_ rect: CGRect, action: SettingsSurfaceAction, clipTo bounds: CGRect) {
+        func appendHit(
+            _ rect: CGRect,
+            action: SettingsSurfaceAction,
+            clipTo bounds: CGRect,
+            semantics: ControlSemantics = .button,
+            label: String? = nil
+        ) {
             guard alpha > 0.25 else { return }
             let clipped = rect.intersection(bounds)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            hits.append(SettingsSurfaceHitRegion(rectPt: clipped, action: action))
+            hits.append(SettingsSurfaceHitRegion(rectPt: clipped, action: action, semantics: semantics, accessibilityLabel: label))
         }
 
         // Unclipped ContentBlurLayer hugging the Settings block so the living backdrop stays sharp around margins.
@@ -445,6 +460,13 @@ public enum SettingsSurfaceView {
                 color: pal.textPrimary,
                 opacity: alpha,
                 clipPx: slotClip
+            )
+            ctx.addAXStaticText(
+                id: "settings-title",
+                region: .slot,
+                text: "Settings",
+                rectPt: CGRect(x: CGFloat(originX), y: CGFloat(headerY + 2), width: titleMaxW, height: 24),
+                isHeading: true
             )
 
             let doneCandidate = CGRect(x: CGFloat(doneX), y: CGFloat(doneY), width: CGFloat(doneW), height: CGFloat(doneH))
@@ -603,6 +625,7 @@ public enum SettingsSurfaceView {
                     let n = matchCounts[cat] ?? 0
                     return n > 0 ? "\(n)" : nil
                 }()
+                let isCatSelected = !isSearching && (state.selectedSettingsCategory == cat)
                 let itemRect = UIPrimitives.drawCategoryRailItem(
                     ctx: ctx,
                     label: cat.label,
@@ -610,14 +633,20 @@ public enum SettingsSurfaceView {
                     y: ry,
                     w: railW,
                     h: itemH,
-                    selected: !isSearching && (state.selectedSettingsCategory == cat),
+                    selected: isCatSelected,
                     badgeText: badge,
                     amberBadge: false,
                     hovered: isHovered(candidate),
                     opacity: alpha * (isSearching && badge == nil ? 0.55 : 1.0),
                     clipPx: bodyClipPx
                 )
-                appendHit(itemRect, action: .selectSettingsCategory(cat), clipTo: bodyClipRect)
+                appendHit(
+                    itemRect,
+                    action: .selectSettingsCategory(cat),
+                    clipTo: bodyClipRect,
+                    semantics: .tab(selected: isCatSelected, groupId: "settings-category"),
+                    label: cat.label
+                )
                 ry += itemH + 3
             }
             railBottomY = ry
@@ -716,7 +745,13 @@ public enum SettingsSurfaceView {
                             clipPx: bodyClipPx
                         )
                     }
-                    appendHit(chipRect, action: .selectSettingsCategory(chip.category), clipTo: bodyClipRect)
+                    appendHit(
+                        chipRect,
+                        action: .selectSettingsCategory(chip.category),
+                        clipTo: bodyClipRect,
+                        semantics: .tab(selected: chip.selected, groupId: "settings-category"),
+                        label: chip.category.label
+                    )
                 }
             }
             cursorY += chipsBlockH + 14
@@ -807,6 +842,12 @@ public enum SettingsSurfaceView {
                     opacity: alpha * 0.88,
                     clipPx: bodyClipPx
                 )
+                ctx.addAXStaticText(
+                    id: "settings-empty",
+                    region: .slot,
+                    text: msg,
+                    rectPt: CGRect(x: CGFloat(contentX), y: CGFloat(y + 14), width: CGFloat(contentW), height: 22)
+                )
                 let clearBtnW: Float = 96
                 let clearBtnX = contentX + (contentW - clearBtnW) * 0.5
                 let clearBtnY = y + 44
@@ -852,14 +893,25 @@ public enum SettingsSurfaceView {
                 // Group header label (sentence case, 11.5pt .medium)
                 let labelH: Float = 18
                 if scrollVP.isVisible(y: cursorY, height: labelH) {
+                    let groupY = drawY(cursorY)
                     UIPrimitives.drawFieldLabel(
                         ctx: ctx,
                         text: group.title,
                         x: contentX + 4,
-                        y: drawY(cursorY),
+                        y: groupY,
                         opacity: alpha,
                         clipPx: bodyClipPx
                     )
+                    let clippedHeading = CGRect(x: CGFloat(contentX + 4), y: CGFloat(groupY), width: CGFloat(contentW - 8), height: CGFloat(labelH)).intersection(bodyClipRect)
+                    if !clippedHeading.isNull && clippedHeading.height >= 4 {
+                        ctx.addAXStaticText(
+                            id: "settings-group-\(group.title)",
+                            region: .slot,
+                            text: group.title,
+                            rectPt: clippedHeading,
+                            isHeading: true
+                        )
+                    }
                 }
                 cursorY += 20
 
@@ -932,6 +984,20 @@ public enum SettingsSurfaceView {
                             opacity: alpha,
                             clipPx: bodyClipPx
                         )
+                        let clippedRow = layout.rowRect.intersection(bodyClipRect)
+                        if !clippedRow.isNull && clippedRow.height >= 8 {
+                            ctx.addAXStaticText(
+                                id: "settings-row-\(spec.desc.id.rawValue)",
+                                region: .slot,
+                                text: "\(spec.desc.title) — \(dynamicSubtitle)",
+                                rectPt: CGRect(
+                                    x: clippedRow.minX,
+                                    y: clippedRow.minY,
+                                    width: max(20, clippedRow.width - CGFloat(spec.trailingW) - 16),
+                                    height: clippedRow.height
+                                )
+                            )
+                        }
 
                         renderRowControl(
                             id: spec.desc.id,
@@ -945,7 +1011,9 @@ public enum SettingsSurfaceView {
                             clipPx: bodyClipPx,
                             clipBounds: bodyClipRect,
                             isHovered: isHovered,
-                            appendHit: appendHit
+                            appendHit: { r, act, clip, sem, lbl in
+                                appendHit(r, action: act, clipTo: clip, semantics: sem, label: lbl)
+                            }
                         )
 
                         rowOffsetY += spec.rowH
@@ -1094,7 +1162,7 @@ public enum SettingsSurfaceView {
         clipPx: SIMD4<Float>,
         clipBounds: CGRect,
         isHovered: (CGRect) -> Bool,
-        appendHit: (CGRect, SettingsSurfaceAction, CGRect) -> Void
+        appendHit: (CGRect, SettingsSurfaceAction, CGRect, ControlSemantics, String?) -> Void
     ) {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -1115,8 +1183,8 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             if rects.count == 2 {
-                appendHit(rects[0], .setPresentationMode(.window), clipBounds)
-                appendHit(rects[1], .setPresentationMode(.osPlane), clipBounds)
+                appendHit(rects[0], .setPresentationMode(.window), clipBounds, .radioOption(selected: state.presentationMode == .window, groupId: "settings-presentation"), "Presentation Mode: Window")
+                appendHit(rects[1], .setPresentationMode(.osPlane), clipBounds, .radioOption(selected: state.presentationMode == .osPlane, groupId: "settings-presentation"), "Presentation Mode: OS Space")
             }
 
         case .ambientAutoTuck:
@@ -1128,7 +1196,7 @@ public enum SettingsSurfaceView {
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleAmbientAutoTuck, clipBounds)
+            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleAmbientAutoTuck, clipBounds, .switchToggle(isOn: state.ambientAutoTuck), "Auto-tuck Floating Orb")
 
         case .fiveFingerExpose:
             let rect = UIPrimitives.drawToggleSwitch(
@@ -1139,7 +1207,7 @@ public enum SettingsSurfaceView {
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleFiveFingerSpaceGesture, clipBounds)
+            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleFiveFingerSpaceGesture, clipBounds, .switchToggle(isOn: state.fiveFingerSpaceGesture), "5-finger Exposé")
 
         case .activeSessionMode:
             let selectedIdx = permissionModeIndex(for: state.activePermissionMode)
@@ -1152,7 +1220,7 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             for (idx, r) in rects.enumerated() where idx < primaryPermissionModes.count {
-                appendHit(r, .setPermissionMode(primaryPermissionModes[idx].id), clipBounds)
+                appendHit(r, .setPermissionMode(primaryPermissionModes[idx].id), clipBounds, .radioOption(selected: idx == selectedIdx, groupId: "settings-perm-mode"), "Active Session Mode: \(primaryPermissionModes[idx].label)")
             }
 
         // MARK: Appearance
@@ -1166,8 +1234,8 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             if rects.count == 2 {
-                appendHit(rects[0], .setLightMode(false), clipBounds)
-                appendHit(rects[1], .setLightMode(true), clipBounds)
+                appendHit(rects[0], .setLightMode(false), clipBounds, .radioOption(selected: !state.lightModeTarget, groupId: "settings-theme"), "Dark Theme")
+                appendHit(rects[1], .setLightMode(true), clipBounds, .radioOption(selected: state.lightModeTarget, groupId: "settings-theme"), "Light Theme")
             }
 
         case .backdropAtmosphere:
@@ -1186,7 +1254,7 @@ public enum SettingsSurfaceView {
                         clipPx: clipPx
                     )
                     for (idx, r) in rects.enumerated() where idx < rowStyles.count {
-                        appendHit(r, .setBackdropStyle(rowStyles[idx]), clipBounds)
+                        appendHit(r, .setBackdropStyle(rowStyles[idx]), clipBounds, .radioOption(selected: backdrop.style == rowStyles[idx], groupId: "settings-bg-style"), "Backdrop Atmosphere: \(rowStyles[idx].label)")
                     }
                 }
             } else if ch >= 48 {
@@ -1203,7 +1271,7 @@ public enum SettingsSurfaceView {
                     clipPx: clipPx
                 )
                 for (idx, r) in topRects.enumerated() where idx < topStyles.count {
-                    appendHit(r, .setBackdropStyle(topStyles[idx]), clipBounds)
+                    appendHit(r, .setBackdropStyle(topStyles[idx]), clipBounds, .radioOption(selected: backdrop.style == topStyles[idx], groupId: "settings-bg-style"), "Backdrop Atmosphere: \(topStyles[idx].label)")
                 }
                 let bottomRects = UIPrimitives.drawSegmentedControl(
                     ctx: ctx,
@@ -1214,7 +1282,7 @@ public enum SettingsSurfaceView {
                     clipPx: clipPx
                 )
                 for (idx, r) in bottomRects.enumerated() where idx < bottomStyles.count {
-                    appendHit(r, .setBackdropStyle(bottomStyles[idx]), clipBounds)
+                    appendHit(r, .setBackdropStyle(bottomStyles[idx]), clipBounds, .radioOption(selected: backdrop.style == bottomStyles[idx], groupId: "settings-bg-style"), "Backdrop Atmosphere: \(bottomStyles[idx].label)")
                 }
             } else {
                 // Never falsely highlight Void when a legacy saved Contours backdrop is active (-1 = none selected).
@@ -1228,7 +1296,7 @@ public enum SettingsSurfaceView {
                     clipPx: clipPx
                 )
                 for (idx, r) in rects.enumerated() where idx < styles.count {
-                    appendHit(r, .setBackdropStyle(styles[idx]), clipBounds)
+                    appendHit(r, .setBackdropStyle(styles[idx]), clipBounds, .radioOption(selected: backdrop.style == styles[idx], groupId: "settings-bg-style"), "Backdrop Atmosphere: \(styles[idx].label)")
                 }
             }
 
@@ -1265,7 +1333,7 @@ public enum SettingsSurfaceView {
                     alpha: alpha,
                     clipPx: clipPx
                 )
-                appendHit(pRect, .setBackdropEnvironment(env), clipBounds)
+                appendHit(pRect, .setBackdropEnvironment(env), clipBounds, .radioOption(selected: selected, groupId: "settings-bg-env"), "Backdrop Palette: \(env.label)")
             }
 
         case .backdropCustomActions:
@@ -1280,7 +1348,7 @@ public enum SettingsSurfaceView {
                     tone: .neutral, hovered: isHovered(custCandidate),
                     opacity: alpha, clipPx: clipPx
                 )
-                appendHit(custRect, .customizeBackdropWithAgent, clipBounds)
+                appendHit(custRect, .customizeBackdropWithAgent, clipBounds, .button, custLabel)
 
                 let resetY = cy + 32
                 let resetCandidate = CGRect(x: CGFloat(cx), y: CGFloat(resetY), width: CGFloat(cw), height: 26)
@@ -1292,7 +1360,7 @@ public enum SettingsSurfaceView {
                     opacity: alpha * (backdrop.isCustomized ? 1.0 : 0.72),
                     clipPx: clipPx
                 )
-                appendHit(resetRect, .resetBackdropDefaults, clipBounds)
+                appendHit(resetRect, .resetBackdropDefaults, clipBounds, .button, resetLabel)
             } else {
                 let resetW: Float = min(122, max(92, Float(atlas.measureWidth(text: resetLabel, role: .medium, sizePt: 11.5)) + 26))
                 let gap: Float = 6
@@ -1304,7 +1372,7 @@ public enum SettingsSurfaceView {
                     tone: .neutral, hovered: isHovered(custCandidate),
                     opacity: alpha, clipPx: clipPx
                 )
-                appendHit(custRect, .customizeBackdropWithAgent, clipBounds)
+                appendHit(custRect, .customizeBackdropWithAgent, clipBounds, .button, custLabel)
 
                 let resetX = cx + custW + gap
                 let resetCandidate = CGRect(x: CGFloat(resetX), y: CGFloat(cy), width: CGFloat(resetW), height: CGFloat(ch))
@@ -1316,7 +1384,7 @@ public enum SettingsSurfaceView {
                     opacity: alpha * (backdrop.isCustomized ? 1.0 : 0.72),
                     clipPx: clipPx
                 )
-                appendHit(resetRect, .resetBackdropDefaults, clipBounds)
+                appendHit(resetRect, .resetBackdropDefaults, clipBounds, .button, resetLabel)
             }
 
         // MARK: Companion
@@ -1383,7 +1451,7 @@ public enum SettingsSurfaceView {
                     opacity: alpha,
                     clipPx: clipPx
                 )
-                appendHit(hitRect, .setCompanionEyeColor(preset), clipBounds)
+                appendHit(hitRect, .setCompanionEyeColor(preset), clipBounds, .radioOption(selected: selected, groupId: "settings-eye"), "Companion Eyes: \(preset.label)")
             }
 
         case .companionExpressivity:
@@ -1398,7 +1466,7 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             for (idx, r) in rects.enumerated() where idx < levels.count {
-                appendHit(r, .setCompanionExpressivity(levels[idx]), clipBounds)
+                appendHit(r, .setCompanionExpressivity(levels[idx]), clipBounds, .radioOption(selected: idx == selectedIdx, groupId: "settings-expr"), "Companion Expressivity: \(levels[idx].label)")
             }
 
         case .companionIdleStyle:
@@ -1413,7 +1481,7 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             for (idx, r) in rects.enumerated() where idx < styles.count {
-                appendHit(r, .setCompanionIdleStyle(styles[idx]), clipBounds)
+                appendHit(r, .setCompanionIdleStyle(styles[idx]), clipBounds, .radioOption(selected: idx == selectedIdx, groupId: "settings-idle"), "Companion Idle Style: \(styles[idx].label)")
             }
 
         // MARK: Voice
@@ -1426,7 +1494,7 @@ public enum SettingsSurfaceView {
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(rect.insetBy(dx: -4, dy: -4), .setVoiceHoldToTalk(!state.voiceHoldToTalkEnabled), clipBounds)
+            appendHit(rect.insetBy(dx: -4, dy: -4), .setVoiceHoldToTalk(!state.voiceHoldToTalkEnabled), clipBounds, .switchToggle(isOn: state.voiceHoldToTalkEnabled), "Hold to Talk")
 
         case .voiceWakePhrase:
             let wakeSelectedIdx: Int = {
@@ -1445,10 +1513,10 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             if rects.count == 4 {
-                appendHit(rects[0], .setVoiceWakePhrase(nil), clipBounds)
-                appendHit(rects[1], .setVoiceWakePhrase("Hey Space"), clipBounds)
-                appendHit(rects[2], .setVoiceWakePhrase("Superspace"), clipBounds)
-                appendHit(rects[3], .setVoiceWakePhrase("Ari"), clipBounds)
+                appendHit(rects[0], .setVoiceWakePhrase(nil), clipBounds, .radioOption(selected: wakeSelectedIdx == 0, groupId: "settings-wake"), "Wake Phrase: Off")
+                appendHit(rects[1], .setVoiceWakePhrase("Hey Space"), clipBounds, .radioOption(selected: wakeSelectedIdx == 1, groupId: "settings-wake"), "Wake Phrase: Hey Space")
+                appendHit(rects[2], .setVoiceWakePhrase("Superspace"), clipBounds, .radioOption(selected: wakeSelectedIdx == 2, groupId: "settings-wake"), "Wake Phrase: Superspace")
+                appendHit(rects[3], .setVoiceWakePhrase("Ari"), clipBounds, .radioOption(selected: wakeSelectedIdx == 3, groupId: "settings-wake"), "Wake Phrase: Ari")
             }
 
         case .voiceAutoSend:
@@ -1460,7 +1528,7 @@ public enum SettingsSurfaceView {
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(rect.insetBy(dx: -4, dy: -4), .setVoiceAutoSend(!state.voiceAutoSend), clipBounds)
+            appendHit(rect.insetBy(dx: -4, dy: -4), .setVoiceAutoSend(!state.voiceAutoSend), clipBounds, .switchToggle(isOn: state.voiceAutoSend), "Auto-send After Speaking")
 
         case .voiceSpokenReplies:
             let replyIdx: Int = {
@@ -1479,9 +1547,9 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             if rects.count == 3 {
-                appendHit(rects[0], .setVoiceReplyMode(.voiceTurns), clipBounds)
-                appendHit(rects[1], .setVoiceReplyMode(.always), clipBounds)
-                appendHit(rects[2], .setVoiceReplyMode(.off), clipBounds)
+                appendHit(rects[0], .setVoiceReplyMode(.voiceTurns), clipBounds, .radioOption(selected: replyIdx == 0, groupId: "settings-reply-mode"), "Spoken Replies: Voice turns")
+                appendHit(rects[1], .setVoiceReplyMode(.always), clipBounds, .radioOption(selected: replyIdx == 1, groupId: "settings-reply-mode"), "Spoken Replies: Always")
+                appendHit(rects[2], .setVoiceReplyMode(.off), clipBounds, .radioOption(selected: replyIdx == 2, groupId: "settings-reply-mode"), "Spoken Replies: Silent")
             }
 
         case .voicePersona:
@@ -1498,7 +1566,7 @@ public enum SettingsSurfaceView {
                     clipPx: clipPx
                 )
                 for (idx, r) in segRects.enumerated() where idx < personas.count {
-                    appendHit(r, .setVoiceReplyPersona(personas[idx]), clipBounds)
+                    appendHit(r, .setVoiceReplyPersona(personas[idx]), clipBounds, .radioOption(selected: idx == selectedIdx, groupId: "settings-voice-persona"), "Voice Persona: \(personas[idx].displayName)")
                 }
                 let audW: Float = min(cw, 92)
                 let audY = cy + 34
@@ -1512,7 +1580,7 @@ public enum SettingsSurfaceView {
                     opacity: alpha,
                     clipPx: clipPx
                 )
-                appendHit(audRect, .auditionVoicePersona(state.voiceReplyPersona), clipBounds)
+                appendHit(audRect, .auditionVoicePersona(state.voiceReplyPersona), clipBounds, .button, "Audition Voice: \(state.voiceReplyPersona.displayName)")
             } else {
                 let audW: Float = 72
                 let gap: Float = 6
@@ -1526,7 +1594,7 @@ public enum SettingsSurfaceView {
                     clipPx: clipPx
                 )
                 for (idx, r) in segRects.enumerated() where idx < personas.count {
-                    appendHit(r, .setVoiceReplyPersona(personas[idx]), clipBounds)
+                    appendHit(r, .setVoiceReplyPersona(personas[idx]), clipBounds, .radioOption(selected: idx == selectedIdx, groupId: "settings-voice-persona"), "Voice Persona: \(personas[idx].displayName)")
                 }
                 let audX = cx + segW + gap
                 let audCandidate = CGRect(x: CGFloat(audX), y: CGFloat(cy), width: CGFloat(audW), height: CGFloat(ch))
@@ -1539,7 +1607,7 @@ public enum SettingsSurfaceView {
                     opacity: alpha,
                     clipPx: clipPx
                 )
-                appendHit(audRect, .auditionVoicePersona(state.voiceReplyPersona), clipBounds)
+                appendHit(audRect, .auditionVoicePersona(state.voiceReplyPersona), clipBounds, .button, "Audition Voice: \(state.voiceReplyPersona.displayName)")
             }
 
         // MARK: Safety & Host
@@ -1568,7 +1636,7 @@ public enum SettingsSurfaceView {
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(pairRect, .openPairing, clipBounds)
+            appendHit(pairRect, .openPairing, clipBounds, .button, "Pair / Switch Host")
 
         case .hostPrivacy:
             let dotSize: Float = 5.5
@@ -1607,7 +1675,7 @@ public enum SettingsSurfaceView {
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleHud, clipBounds)
+            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleHud, clipBounds, .switchToggle(isOn: state.showHud), "120Hz HUD")
 
         case .advancedOSR:
             let dotSize: Float = 6
@@ -1635,7 +1703,7 @@ public enum SettingsSurfaceView {
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(osrRect, osrRunning ? .shutdownOSR : .toggleSlot(.web), clipBounds)
+            appendHit(osrRect, osrRunning ? .shutdownOSR : .toggleSlot(.web), clipBounds, .button, btnLabel)
 
         case .advancedStressTest:
             let isStressActive = (state.activeSessionId == StressTestFixtures.sessionId)
@@ -1650,7 +1718,7 @@ public enum SettingsSurfaceView {
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(stressRect, .loadStressTest, clipBounds)
+            appendHit(stressRect, .loadStressTest, clipBounds, .button, btnLabel)
         }
     }
 

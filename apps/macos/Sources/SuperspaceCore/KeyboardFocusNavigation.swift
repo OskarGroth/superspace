@@ -10,6 +10,7 @@ public enum ActiveNavigationScope: Equatable, Sendable {
     case pairHost
     case commandPalette
     case orbQuickMenu
+    case voiceMode
     case settings
     case documentReview
     case main
@@ -33,19 +34,30 @@ public enum KeyboardFocusTarget: Hashable, Sendable {
     }
 }
 
-/// A single focusable target in the active scope, carrying exact rendered geometry for the focus ring
-/// and live `HitAction` for `Space` / `Return` activation.
+/// A single focusable target in the active scope, carrying exact rendered geometry for the focus ring,
+/// semantic region/control role, and live `HitAction` for `Space` / `Return` activation.
 public struct KeyboardFocusItem {
     public let target: KeyboardFocusTarget
     public let rectPt: CGRect
     public let cornerRadius: Float
     public let action: HitAction?
+    public let region: FocusRegion
+    public let semantics: ControlSemantics
 
-    public init(target: KeyboardFocusTarget, rectPt: CGRect, cornerRadius: Float, action: HitAction?) {
+    public init(
+        target: KeyboardFocusTarget,
+        rectPt: CGRect,
+        cornerRadius: Float,
+        action: HitAction?,
+        region: FocusRegion = .chatBody,
+        semantics: ControlSemantics = .button
+    ) {
         self.target = target
         self.rectPt = rectPt
         self.cornerRadius = cornerRadius
         self.action = action
+        self.region = region
+        self.semantics = semantics
     }
 }
 
@@ -81,7 +93,8 @@ public enum KeyboardFocusNavigator {
         if state.pairHostSheet.isOpen { return .pairHost }
         if commandPalette.isOpen { return .commandPalette }
         if state.showOrbQuickMenu { return .orbQuickMenu }
-        if state.settingsOpen || (state.companionSlots.contains(.settings) && (
+        if state.voiceModeActive { return .voiceMode }
+        if state.companionSlots.contains(.settings) && (
             state.focusTarget == .settings
             || state.settingsSearchFocused
             || isKeyboardFocusInSettings(state.keyboardFocusTarget)
@@ -90,7 +103,7 @@ public enum KeyboardFocusNavigator {
                 && !state.composerFocused
                 && state.focusTarget != .findBar
                 && state.focusTarget != .terminal)
-        )) {
+        ) {
             return .settings
         }
         // Derive `.documentReview` strictly from live non-withdrawn review presence so background Composer/Send can never steal input while feedback is open
@@ -142,8 +155,31 @@ public enum KeyboardFocusNavigator {
         }
     }
 
+    /// Resolves the deterministic base control key for `region`, honoring explicit `region.controlKey`
+    /// while excluding full-window scrim backdrops and text-field focus wrappers.
+    public static func resolvedBaseControlKey(
+        for region: HitRegion,
+        windowSizePt: CGSize,
+        sessionId: String? = nil
+    ) -> String? {
+        if isTextFieldFocusAction(region.action) { return nil }
+        if let explicitKey = region.controlKey {
+            if explicitKey == "modal:scrim" || explicitKey == "orb-quick:scrim" {
+                return nil
+            }
+            return explicitKey
+        }
+        return baseControlKey(
+            for: region.action,
+            rectPt: region.rectPt,
+            windowSizePt: windowSizePt,
+            sessionId: sessionId
+        )
+    }
+
     /// Returns a deterministic stable key for a focusable `HitRegion`, or `nil` for non-focusable
     /// background/layout/scrim/text-field-wrapper regions.
+    /// Compiler-exhaustive over every `HitAction` case so new actions can never silently drop from Tab or AX.
     public static func baseControlKey(
         for action: HitAction,
         rectPt: CGRect,
@@ -153,7 +189,8 @@ public enum KeyboardFocusNavigator {
         if isTextFieldFocusAction(action) { return nil }
         let sid = sessionId ?? ""
         switch action {
-        case .artifactArea, .focusSlot, .startResizeDivider, .focusTerminal:
+        case .artifactArea, .focusSlot, .startResizeDivider, .focusTerminal,
+             .focusComposer, .focusAppWindowFilter, .focusDocumentReviewNote:
             return nil
         case .modalSheetAction(.dismissSheet):
             if rectPt.width >= windowSizePt.width * 0.85 && rectPt.height >= windowSizePt.height * 0.85 {
@@ -457,8 +494,6 @@ public enum KeyboardFocusNavigator {
             return "constellation-goal:\(gid):\(act):\(rev)"
         case .toggleReviewLinePin(let sid, let src, let p, let side, let ln, _):
             return "review-pin:\(sid):\(src.rawValue):\(p):\(side):\(ln)"
-        default:
-            return nil
         }
     }
 
@@ -526,7 +561,7 @@ public enum KeyboardFocusNavigator {
             return false
         case .commandPalette:
             switch action {
-            case .executePaletteItem, .exitPaletteActionPanel:
+            case .executePaletteItem, .exitPaletteActionPanel, .toggleCommandPalette:
                 return true
             default:
                 return false
@@ -534,6 +569,28 @@ public enum KeyboardFocusNavigator {
         case .orbQuickMenu:
             switch action {
             case .toggleSlot(.flow), .enterVoiceMode, .toggleFollowProof, .cycleOrbVesselFinish, .openCompanionSettings:
+                return true
+            default:
+                return false
+            }
+        case .voiceMode:
+            switch action {
+            case .voiceModeOrbTap,
+                 .voiceModeToggleMute,
+                 .exitVoiceMode,
+                 .voiceModeToggleCaptions,
+                 .voiceModeTogglePeek,
+                 .voiceModeCyclePersona,
+                 .triggerVoicePulse,
+                 .voiceModeOpenFlowItem,
+                 .voiceModeNextFlowItem,
+                 .snoozeFlowItem,
+                 .submitDecisionChoice,
+                 .approveRequest,
+                 .denyRequest,
+                 .selectQuestionOption,
+                 .submitQuestionAnswers,
+                 .toggleSpaceSummon:
                 return true
             default:
                 return false
@@ -554,6 +611,8 @@ public enum KeyboardFocusNavigator {
             }
         case .main:
             switch action {
+            case .executePaletteItem(.toggleHud):
+                return true
             case .modalSheetAction, .executePaletteItem, .exitPaletteActionPanel, .dismissOrbQuickMenu:
                 return false
             default:
@@ -562,15 +621,54 @@ public enum KeyboardFocusNavigator {
         }
     }
 
-    public static func isSecondaryFieldAllowed(_ id: SecondaryTextFieldID, in scope: ActiveNavigationScope) -> Bool {
+    /// Single source of truth for whether a rendered `HitRegion` is interactive in `scope`,
+    /// centralizing scrim filtering and orb-popover geometric confinement for both Tab navigation and AX projection.
+    public static func isRegionAllowed(
+        _ region: HitRegion,
+        in scope: ActiveNavigationScope,
+        scene: RenderScene,
+        windowSizePt: CGSize
+    ) -> Bool {
+        if region.controlKey == "modal:scrim" || region.controlKey == "orb-quick:scrim" {
+            return false
+        }
+        if case .modalSheetAction(.dismissSheet) = region.action,
+           region.rectPt.width >= windowSizePt.width * 0.85 && region.rectPt.height >= windowSizePt.height * 0.85 {
+            return false
+        }
+        if case .dismissOrbQuickMenu = region.action,
+           region.rectPt.width >= windowSizePt.width * 0.85 && region.rectPt.height >= windowSizePt.height * 0.85 {
+            return false
+        }
+        if scope == .voiceMode && region.region == .slot {
+            // Allow controls inside a visibly peeked companion slot beside Voice Mode
+            return true
+        }
+        guard isActionAllowed(region.action, in: scope) else { return false }
+        if scope == .orbQuickMenu {
+            guard let orbRect = scene.orbQuickMenuRectPt, !orbRect.isEmpty else { return false }
+            let mid = CGPoint(x: region.rectPt.midX, y: region.rectPt.midY)
+            guard orbRect.insetBy(dx: -2, dy: -2).contains(mid) else { return false }
+        }
+        return true
+    }
+
+    public static func isSecondaryFieldAllowed(
+        _ id: SecondaryTextFieldID,
+        in scope: ActiveNavigationScope,
+        commandPaletteInActionPanel: Bool? = nil
+    ) -> Bool {
         switch scope {
         case .newSession:
             return id == .newSessionFolderSearch || id == .newSessionPrompt
         case .pairHost:
             return id == .pairHostURL || id == .pairHostCode
         case .commandPalette:
+            if let inActionPanel = commandPaletteInActionPanel {
+                return inActionPanel ? (id == .commandPaletteSubAction) : (id == .commandPaletteQuery)
+            }
             return id == .commandPaletteQuery || id == .commandPaletteSubAction
-        case .orbQuickMenu:
+        case .orbQuickMenu, .voiceMode:
             return false
         case .settings:
             return id == .settingsSearch
@@ -593,20 +691,15 @@ public enum KeyboardFocusNavigator {
             height: CGFloat(scene.windowSizePx.height) / CGFloat(max(1, scene.scale))
         )
 
-        // Collect deduplicated scoped hit-region controls (strictly enabled & geometrically inside orb popover when open)
+        // Collect deduplicated scoped hit-region controls (strictly enabled & confined to active scope)
         let activeSid = scene.activeSessionId ?? state.activeSessionId
         var scopedControls: [KeyboardFocusItem] = []
         var keyCounts: [String: Int] = [:]
         for region in scene.hitRegions {
             guard region.isEnabled else { continue }
-            guard isActionAllowed(region.action, in: scope) else { continue }
-            if scope == .orbQuickMenu, let orbRect = scene.orbQuickMenuRectPt {
-                let mid = CGPoint(x: region.rectPt.midX, y: region.rectPt.midY)
-                guard orbRect.insetBy(dx: -2, dy: -2).contains(mid) else { continue }
-            }
-            guard let baseKey = baseControlKey(
-                for: region.action,
-                rectPt: region.rectPt,
+            guard isRegionAllowed(region, in: scope, scene: scene, windowSizePt: windowSizePt) else { continue }
+            guard let baseKey = resolvedBaseControlKey(
+                for: region,
                 windowSizePt: windowSizePt,
                 sessionId: activeSid
             ) else {
@@ -620,12 +713,18 @@ public enum KeyboardFocusNavigator {
                 target: .control(uniqueKey),
                 rectPt: region.rectPt,
                 cornerRadius: max(6, radius),
-                action: region.action
+                action: region.action,
+                region: region.region,
+                semantics: region.semantics
             ))
         }
 
         let scopedFields = scene.secondaryTextFields.filter { field in
-            guard isSecondaryFieldAllowed(field.id, in: scope) else { return false }
+            guard isSecondaryFieldAllowed(
+                field.id,
+                in: scope,
+                commandPaletteInActionPanel: commandPalette.isInActionPanel
+            ) else { return false }
             if (field.id == .pairHostURL || field.id == .pairHostCode) && state.pairHostSheet.isSubmitting {
                 return false
             }
@@ -634,13 +733,26 @@ public enum KeyboardFocusNavigator {
             }
             return true
         }
+        func fieldRegion(_ id: SecondaryTextFieldID) -> FocusRegion {
+            switch id {
+            case .newSessionFolderSearch, .newSessionPrompt, .pairHostURL, .pairHostCode,
+                 .commandPaletteQuery, .commandPaletteSubAction:
+                return .modal
+            case .settingsSearch, .appWindowFilter, .documentReviewNote:
+                return .slot
+            case .findInThread:
+                return .chatHeader
+            }
+        }
         func fieldItem(_ id: SecondaryTextFieldID, radius: Float = 10) -> KeyboardFocusItem? {
             guard let f = scopedFields.first(where: { $0.id == id }) else { return nil }
             return KeyboardFocusItem(
                 target: .secondaryTextField(f.id),
                 rectPt: f.frameRectPt,
                 cornerRadius: radius,
-                action: nil
+                action: nil,
+                region: fieldRegion(f.id),
+                semantics: .button
             )
         }
 
@@ -652,14 +764,11 @@ public enum KeyboardFocusNavigator {
                 ordered.append(fSearch)
             }
             // 2. Non-footer, non-close controls in vertical/horizontal order (Browse, folder chips/rows, Backend, Mode)
-            let closeBtn = scopedControls.first { $0.target == .control("modal:dismiss") }
-            let cancelBtn = scopedControls.first { $0.target == .control("modal:dismiss#1") }
+            let closeBtn = scopedControls.first { $0.target == .control("modal:close") || $0.target == .control("modal:dismiss") }
+            let cancelBtn = scopedControls.first { $0.target == .control("modal:cancel") || $0.target == .control("modal:dismiss#1") }
             let submitBtn = scopedControls.first { $0.target == .control("modal:ns-submit") }
-            let middleControls = scopedControls.filter { item in
-                item.target != .control("modal:dismiss")
-                    && item.target != .control("modal:dismiss#1")
-                    && item.target != .control("modal:ns-submit")
-            }
+            let footerAndCloseTargets: Set<KeyboardFocusTarget> = Set([closeBtn?.target, cancelBtn?.target, submitBtn?.target].compactMap { $0 })
+            let middleControls = scopedControls.filter { !footerAndCloseTargets.contains($0.target) }
             ordered.append(contentsOf: middleControls)
             // 3. Prompt text field
             if let promptField = fieldItem(.newSessionPrompt, radius: 10) {
@@ -675,8 +784,8 @@ public enum KeyboardFocusNavigator {
             var ordered: [KeyboardFocusItem] = []
             if let urlField = fieldItem(.pairHostURL, radius: 9) { ordered.append(urlField) }
             if let codeField = fieldItem(.pairHostCode, radius: 11) { ordered.append(codeField) }
-            let closeBtn = scopedControls.first { $0.target == .control("modal:dismiss") }
-            let cancelBtn = scopedControls.first { $0.target == .control("modal:dismiss#1") }
+            let closeBtn = scopedControls.first { $0.target == .control("modal:close") || $0.target == .control("modal:dismiss") }
+            let cancelBtn = scopedControls.first { $0.target == .control("modal:cancel") || $0.target == .control("modal:dismiss#1") }
             let submitBtn = scopedControls.first { $0.target == .control("modal:pair-submit") }
             if let cancelBtn { ordered.append(cancelBtn) }
             if let submitBtn { ordered.append(submitBtn) }
@@ -695,6 +804,12 @@ public enum KeyboardFocusNavigator {
 
         case .orbQuickMenu:
             return scopedControls.sorted { $0.rectPt.minY < $1.rectPt.minY }
+
+        case .voiceMode:
+            return scopedControls.sorted { lhs, rhs in
+                if abs(lhs.rectPt.minY - rhs.rectPt.minY) > 8 { return lhs.rectPt.minY < rhs.rectPt.minY }
+                return lhs.rectPt.minX < rhs.rectPt.minX
+            }
 
         case .settings:
             var ordered: [KeyboardFocusItem] = []
@@ -740,26 +855,32 @@ public enum KeyboardFocusNavigator {
             if let findField = fieldItem(.findInThread, radius: 14) {
                 ordered.append(findField)
             }
-            // Partition main controls into logical regions: Sidebar -> Approval -> Composer+Capsule -> Active Slots -> Top Bar
-            let sidebarRight = CGFloat(scene.sidebarWidthPt) + 6
-            let topBarBottom: CGFloat = 46
 
+            // Explicit region-based partitioning (zero pixel heuristics!)
             var sidebarControls: [KeyboardFocusItem] = []
+            var chatControls: [KeyboardFocusItem] = []
             var approvalControls: [KeyboardFocusItem] = []
             var capsuleControls: [KeyboardFocusItem] = []
             var slotControls: [KeyboardFocusItem] = []
             var topBarControls: [KeyboardFocusItem] = []
 
             for item in scopedControls {
-                if let act = item.action, isApprovalHitAction(act) {
+                switch item.region {
+                case .approval:
                     approvalControls.append(item)
-                } else if !scene.capsuleRectPt.isEmpty && scene.capsuleRectPt.insetBy(dx: -8, dy: -36).contains(CGPoint(x: item.rectPt.midX, y: item.rectPt.midY)) {
+                case .composer:
                     capsuleControls.append(item)
-                } else if item.rectPt.maxY <= topBarBottom {
+                case .topBar:
                     topBarControls.append(item)
-                } else if item.rectPt.midX <= sidebarRight && scene.sidebarWidthPt > 40 {
+                case .sidebar:
                     sidebarControls.append(item)
-                } else {
+                case .chatHeader, .chatBody:
+                    if let act = item.action, isApprovalHitAction(act) {
+                        approvalControls.append(item)
+                    } else {
+                        chatControls.append(item)
+                    }
+                case .slot, .modal, .popover, .voiceMode:
                     slotControls.append(item)
                 }
             }
@@ -770,22 +891,27 @@ public enum KeyboardFocusNavigator {
                 return lhs.rectPt.minX < rhs.rectPt.minX
             })
 
-            // 3. Approval card buttons
+            // 3. Chat header + inline chat controls
+            ordered.append(contentsOf: chatControls)
+
+            // 4. Approval card buttons
             ordered.append(contentsOf: approvalControls)
 
-            // 4. Composer + Capsule controls
+            // 5. Composer + Capsule controls
             if !state.voiceModeActive && !scene.composerRectPt.isEmpty {
                 let compRect = scene.capsuleRectPt.isEmpty ? scene.composerRectPt : scene.composerRectPt.insetBy(dx: -4, dy: -2)
                 ordered.append(KeyboardFocusItem(
                     target: .composer,
                     rectPt: compRect,
                     cornerRadius: 10,
-                    action: .focusComposer
+                    action: .focusComposer,
+                    region: .composer,
+                    semantics: .button
                 ))
             }
             ordered.append(contentsOf: capsuleControls.sorted { $0.rectPt.minX < $1.rectPt.minX })
 
-            // 5. Active slot secondary text fields (AppWindow filter, Document Review note) + slot controls
+            // 6. Active slot secondary text fields (AppWindow filter, Document Review note) + slot controls
             if let appFilter = fieldItem(.appWindowFilter, radius: 10) {
                 ordered.append(appFilter)
             }
@@ -794,7 +920,7 @@ public enum KeyboardFocusNavigator {
             }
             ordered.append(contentsOf: slotControls)
 
-            // 6. Top bar controls (left to right)
+            // 7. Top bar controls (left to right)
             ordered.append(contentsOf: topBarControls.sorted { $0.rectPt.minX < $1.rectPt.minX })
             return ordered
         }
@@ -901,14 +1027,9 @@ public enum KeyboardFocusNavigator {
             var matchedOcc = 0
             for region in scene.hitRegions {
                 guard region.isEnabled else { continue }
-                guard isActionAllowed(region.action, in: scope) else { continue }
-                if scope == .orbQuickMenu, let orbRect = scene.orbQuickMenuRectPt {
-                    let mid = CGPoint(x: region.rectPt.midX, y: region.rectPt.midY)
-                    guard orbRect.insetBy(dx: -2, dy: -2).contains(mid) else { continue }
-                }
-                guard let baseKey = baseControlKey(
-                    for: region.action,
-                    rectPt: region.rectPt,
+                guard isRegionAllowed(region, in: scope, scene: scene, windowSizePt: windowSizePt) else { continue }
+                guard let baseKey = resolvedBaseControlKey(
+                    for: region,
                     windowSizePt: windowSizePt,
                     sessionId: activeSid
                 ) else {

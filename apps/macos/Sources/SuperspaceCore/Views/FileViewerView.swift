@@ -168,11 +168,11 @@ public enum FileViewerView {
             pal.light
         )
 
-        func appendClippedHit(_ rect: CGRect, in bounds: CGRect, action: HitAction, label: String) {
+        func appendClippedHit(_ rect: CGRect, in bounds: CGRect, action: HitAction, label: String, semantics: ControlSemantics = .button) {
             guard alpha > 0.5 else { return }
             let clipped = rect.intersection(bounds)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot, semantics: semantics))
         }
 
         // ContentBlurLayer hugging drawn content height (adjusted below once layout is measured)
@@ -191,6 +191,15 @@ public enum FileViewerView {
 
         let preview = state.filePreview
         let displayPath = preview?.path ?? state.filePreviewLoadingPath ?? ""
+        if !displayPath.isEmpty {
+            ctx.addAXStaticText(
+                id: "fileviewer:path",
+                region: .slot,
+                text: displayPath,
+                rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(headerY), width: CGFloat(max(40, innerW - 96)), height: 22),
+                isHeading: true
+            )
+        }
         let bodyTop = headerY + headerHeightPt
         let hasReviewPins = !state.currentReviewPins.isEmpty && ah > 140
         let trayH: Float = 34
@@ -521,7 +530,8 @@ public enum FileViewerView {
                         ),
                         label: isPinned
                             ? "Unpin \(safeAXPath) line \(lineNumber)"
-                            : "Pin \(safeAXPath) line \(lineNumber) for review"
+                            : "Pin \(safeAXPath) line \(lineNumber) for review",
+                        semantics: .switchToggle(isOn: isPinned)
                     )
                 }
 

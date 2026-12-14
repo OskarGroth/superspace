@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import simd
 
-/// Stateless Liquid Glass `⌘K` Command Palette & `⌘,` Settings Sheet views (`.skyTop`).
+/// Stateless Liquid Glass `⌘K` Command Palette view (`.skyTop`).
 public enum CommandPaletteView {
     /// Renders the centered Liquid Glass `⌘K` Command Palette and returns its bounds rect in points.
     public static func renderPalette(
@@ -106,7 +106,9 @@ public enum CommandPaletteView {
             ctx.hitRegions.append(HitRegion(
                 rectPt: backPillRect,
                 action: .exitPaletteActionPanel,
-                accessibilityLabel: "Back to root results from \(sub.parentItem.title)"
+                accessibilityLabel: "Back to root results from \(sub.parentItem.title)",
+                controlKey: "palette:back",
+                region: .modal
             ))
 
             ctx.addSolidRect(
@@ -201,6 +203,12 @@ public enum CommandPaletteView {
                 color: pal.skyTextMuted, opacity: 0.78,
                 clipPx: palClip
             )
+            ctx.addAXStaticText(
+                id: "palette-empty",
+                region: .modal,
+                text: emptyMsg,
+                rectPt: CGRect(x: CGFloat(palX + 20), y: CGFloat(listTop + 10), width: CGFloat(palW - 40), height: 22)
+            )
         } else {
             let maxVisibleRows = max(1, Int(floor((listBottom - listTop + 2) / rowH)))
             let scrollStart: Int = {
@@ -292,247 +300,11 @@ public enum CommandPaletteView {
                 ctx.hitRegions.append(HitRegion(
                     rectPt: rowRect,
                     action: .executePaletteItem(item.action),
-                    accessibilityLabel: item.title
+                    accessibilityLabel: item.title,
+                    region: .modal
                 ))
             }
         }
-
-        return boundsRect
-    }
-
-    /// Renders the centered Liquid Glass `⌘,` Settings Sheet and returns its bounds rect in points.
-    public static func renderSettingsSheet(
-        ctx: RenderContext,
-        state: WorkspaceState,
-        webProvider: WebTextureProvider,
-        windowW: Float,
-        windowH: Float
-    ) -> CGRect {
-        let pal = ctx.pal
-        let atlas = ctx.atlas
-
-        let sheetW: Float = min(504, max(360, windowW - 80))
-        let sheetH: Float = 460
-        let chrome = UIPrimitives.drawModalChrome(
-            ctx: ctx,
-            windowW: windowW,
-            windowH: windowH,
-            sheetW: sheetW,
-            sheetH: sheetH,
-            title: "Settings",
-            subtitle: nil
-        )
-
-        let sheetX = chrome.sheetX
-        let sheetY = chrome.sheetY
-        let sheetClip = chrome.sheetClip
-        let boundsRect = CGRect(x: CGFloat(sheetX), y: CGFloat(sheetY), width: CGFloat(sheetW), height: CGFloat(sheetH))
-        ctx.hitRegions.append(HitRegion(rectPt: chrome.closeRect, action: .closeSettings))
-
-        let padX: Float = 22
-        let innerX = sheetX + padX
-        let innerW = sheetW - padX * 2
-
-        let headerH: Float = 52
-        ctx.addSolidRect(
-            x: sheetX + 18, y: sheetY + headerH, w: sheetW - 36, h: 0.75,
-            radius: 0, fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip
-        )
-
-        var rowY = sheetY + headerH + 14
-
-        // 1. Appearance (Dark / Light segmented control)
-        do {
-            UIPrimitives.drawFieldLabel(ctx: ctx, text: "Appearance", x: innerX, y: rowY, clipPx: sheetClip)
-            let segRects = UIPrimitives.drawSegmentedControl(
-                ctx: ctx,
-                labels: ["Dark", "Light"],
-                selectedIndex: state.lightModeTarget ? 1 : 0,
-                amberIndex: nil,
-                x: innerX,
-                y: rowY + 20,
-                w: innerW,
-                h: 30,
-                clipPx: sheetClip
-            )
-            if segRects.count == 2 {
-                if state.lightModeTarget {
-                    ctx.hitRegions.append(HitRegion(rectPt: segRects[0], action: .toggleTheme))
-                } else {
-                    ctx.hitRegions.append(HitRegion(rectPt: segRects[1], action: .toggleTheme))
-                }
-            }
-            rowY += 64
-        }
-
-        // 2. Host
-        do {
-            UIPrimitives.drawFieldLabel(ctx: ctx, text: "Host", x: innerX, y: rowY, clipPx: sheetClip)
-            let btnW: Float = 92
-            let btnH: Float = 28
-            let btnX = innerX + innerW - btnW
-            let btnY = rowY + 18
-            let textMaxW = CGFloat(max(80, btnX - (innerX + 14) - 12))
-
-            ctx.addSolidRect(
-                x: innerX, y: btnY + 11, w: 6, h: 6, radius: 3,
-                fill: state.connected ? pal.goodGreen : pal.warnAmber,
-                opacity: 0.96, clipPx: sheetClip
-            )
-            let hostDesc = "\(state.hostURL.absoluteString) · \(state.connected ? "Connected" : "Offline")"
-            ctx.drawLine(
-                atlas.truncateSingleLine(text: hostDesc, role: .regular, sizePt: 12.0, maxWidthPt: textMaxW),
-                x: innerX + 13, y: btnY + 7,
-                role: .regular, sizePt: 12.0,
-                color: pal.skyTextPrimary, opacity: 0.92, clipPx: sheetClip
-            )
-
-            let pairRect = UIPrimitives.drawQuietButton(
-                ctx: ctx,
-                label: "Pair Host",
-                x: btnX, y: btnY, w: btnW, h: btnH,
-                tone: .neutral,
-                clipPx: sheetClip
-            )
-            ctx.hitRegions.append(HitRegion(rectPt: pairRect, action: .promptPairing))
-            rowY += 62
-        }
-
-        // 3. Mode
-        do {
-            UIPrimitives.drawFieldLabel(ctx: ctx, text: "Mode", x: innerX, y: rowY, clipPx: sheetClip)
-            let modeLabel = permissionModeLabel(state.activePermissionMode)
-            let btnW: Float = max(92, Float(atlas.measureWidth(text: modeLabel, role: .medium, sizePt: 12)) + 26)
-            let btnH: Float = 28
-            let btnX = innerX + innerW - btnW
-            let btnY = rowY + 18
-            let textMaxW = CGFloat(max(80, btnX - innerX - 12))
-
-            ctx.drawLine(
-                atlas.truncateSingleLine(text: "Session approval policy", role: .regular, sizePt: 12.0, maxWidthPt: textMaxW),
-                x: innerX, y: btnY + 7,
-                role: .regular, sizePt: 12.0,
-                color: pal.skyTextPrimary, opacity: 0.88, clipPx: sheetClip
-            )
-            let modeRect = UIPrimitives.drawQuietButton(
-                ctx: ctx,
-                label: modeLabel,
-                x: btnX, y: btnY, w: btnW, h: btnH,
-                tone: state.activePermissionMode == "super" ? .amber : .neutral,
-                clipPx: sheetClip
-            )
-            ctx.hitRegions.append(HitRegion(rectPt: modeRect, action: .cyclePermissionMode))
-            rowY += 62
-        }
-
-        // 4. Workspace (borderless quiet chips)
-        do {
-            UIPrimitives.drawFieldLabel(ctx: ctx, text: "Workspace", x: innerX, y: rowY, clipPx: sheetClip)
-            rowY += 20
-
-            let chipGap: Float = 7
-            let maxRightX = innerX + innerW
-
-            func drawChipRow(_ items: [(label: String, selected: Bool, action: HitAction)]) {
-                var cx = innerX
-                for item in items {
-                    let remainingW = maxRightX - cx
-                    if remainingW < 42 { break }
-                    let chipRect = UIPrimitives.drawQuietChip(
-                        ctx: ctx,
-                        label: item.label,
-                        x: cx,
-                        y: rowY,
-                        maxW: remainingW,
-                        selected: item.selected,
-                        amberAccent: false,
-                        clipPx: sheetClip
-                    )
-                    ctx.hitRegions.append(HitRegion(rectPt: chipRect, action: item.action))
-                    cx += Float(chipRect.width) + chipGap
-                }
-                rowY += 32
-            }
-
-            let isFullscreen = state.expansionSpring.target > 0.5
-            let isStressActive = (state.activeSessionId == StressTestFixtures.sessionId)
-            drawChipRow([
-                ("Surface", state.companionSlots.contains(.surface), .toggleSlot(.surface)),
-                ("Web Preview", state.companionSlots.contains(.web), .toggleSlot(.web)),
-                ("Fullscreen", isFullscreen, .toggleFullscreen),
-                ("Voice", state.voiceRecording, .toggleVoice)
-            ])
-            drawChipRow([
-                ("120Hz HUD", state.showHud, .executePaletteItem(.toggleHud)),
-                ("Stress Test (200t)", isStressActive, .executePaletteItem(.loadChatStressTest))
-            ])
-            rowY += 6
-        }
-
-        // 5. Chromium OSR
-        do {
-            UIPrimitives.drawFieldLabel(ctx: ctx, text: "Chromium OSR", x: innerX, y: rowY, clipPx: sheetClip)
-            let isRunning = webProvider.isRunning
-            let osrDesc = isRunning
-                ? "Active · \(webProvider.frameCount) IOSurface frames"
-                : "Asleep · 0 MB on-demand"
-            let btnLabel = isRunning ? "Sleep OSR" : "Open Preview"
-            let btnW = max(96, Float(atlas.measureWidth(text: btnLabel, role: .medium, sizePt: 12)) + 24)
-            let btnH: Float = 28
-            let btnX = innerX + innerW - btnW
-            let btnY = rowY + 18
-            let textMaxW = CGFloat(max(80, btnX - (innerX + 14) - 12))
-
-            ctx.addSolidRect(
-                x: innerX, y: btnY + 11, w: 6, h: 6, radius: 3,
-                fill: isRunning ? pal.goodGreen : pal.skyTextMuted,
-                opacity: isRunning ? 0.95 : 0.50, clipPx: sheetClip
-            )
-            ctx.drawLine(
-                atlas.truncateSingleLine(text: osrDesc, role: .regular, sizePt: 12.0, maxWidthPt: textMaxW),
-                x: innerX + 13, y: btnY + 7,
-                role: .regular, sizePt: 12.0,
-                color: pal.skyTextPrimary, opacity: 0.88, clipPx: sheetClip
-            )
-
-            let osrRect = UIPrimitives.drawQuietButton(
-                ctx: ctx,
-                label: btnLabel,
-                x: btnX, y: btnY, w: btnW, h: btnH,
-                tone: isRunning ? .danger : .neutral,
-                clipPx: sheetClip
-            )
-            ctx.hitRegions.append(HitRegion(rectPt: osrRect, action: isRunning ? .shutdownOSR : .toggleSlot(.web)))
-        }
-
-        // Footer (zero shortcut legend)
-        let footerH: Float = 52
-        let footerY = sheetY + sheetH - footerH
-        ctx.addSolidRect(
-            x: sheetX + 18, y: footerY, w: sheetW - 36, h: 0.75,
-            radius: 0, fill: pal.hairlineColor, opacity: 0.85, clipPx: sheetClip
-        )
-
-        let closeW: Float = 68
-        let closeH: Float = 28
-        let closeBtnX = innerX + innerW - closeW
-        let closeBtnY = footerY + (footerH - closeH) * 0.5
-        let captionMaxW = CGFloat(max(80, closeBtnX - innerX - 12))
-        ctx.drawLine(
-            atlas.truncateSingleLine(text: "Local-first · Tailscale only · Zero telemetry", role: .regular, sizePt: 10.8, maxWidthPt: captionMaxW),
-            x: innerX, y: footerY + (footerH - 13) * 0.5,
-            role: .regular, sizePt: 10.8,
-            color: pal.skyTextMuted, opacity: 0.72, clipPx: sheetClip
-        )
-
-        let closeBtnRect = UIPrimitives.drawQuietButton(
-            ctx: ctx,
-            label: "Close",
-            x: closeBtnX, y: closeBtnY, w: closeW, h: closeH,
-            tone: .neutral,
-            clipPx: sheetClip
-        )
-        ctx.hitRegions.append(HitRegion(rectPt: closeBtnRect, action: .closeSettings))
 
         return boundsRect
     }

@@ -127,7 +127,9 @@ public final class CoreTextAtlas {
     }
 
     struct LineCacheKey: Hashable {
-        let text: String
+        /// Keyed by exact UTF-16 code units so canonically equivalent strings with different UTF-16 lengths
+        /// (e.g. precomposed "éXYZ" vs decomposed "e\u{0301}XYZ") NEVER alias the same CTLine!
+        let utf16Units: [UInt16]
         let role: FontRole
         let sizeTenths: Int
     }
@@ -463,9 +465,79 @@ public final class CoreTextAtlas {
         return (chunks, start < utf16Len)
     }
 
+    /// Linearly wraps a single hard paragraph (containing no `\n`) for an editable `TextEditorLayout`
+    /// using a single `CTTypesetter` pass — O(N) with zero prefix `lineCache` pollution, preserving
+    /// exact UTF-16 code-unit spans (including trailing whitespace so caret positions never disappear).
+    public func wrapEditorParagraph(
+        _ paragraph: String,
+        role: FontRole,
+        sizePt: CGFloat,
+        maxWidthPt: CGFloat
+    ) -> [(text: String, utf16Length: Int, widthPt: Float)] {
+        guard !paragraph.isEmpty else { return [] }
+        let avail = max(32.0, Double(maxWidthPt))
+        let ctFont = font(role: role, sizePt: sizePt)
+        let attr = NSAttributedString(
+            string: paragraph,
+            attributes: [NSAttributedString.Key(kCTFontAttributeName as String): ctFont]
+        )
+        let typesetter = CTTypesetterCreateWithAttributedString(attr)
+        let nsPara = paragraph as NSString
+        let utf16Len = nsPara.length
+        var result: [(text: String, utf16Length: Int, widthPt: Float)] = []
+        var start = 0
+        while start < utf16Len {
+            var count = CTTypesetterSuggestLineBreak(typesetter, start, avail)
+            var reusableLine: CTLine? = nil
+            var reusableWidth: Float? = nil
+            if count <= 0 {
+                count = CTTypesetterSuggestClusterBreak(typesetter, start, avail)
+            } else if start + count <= utf16Len {
+                let probeLine = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
+                let probeW = CTLineGetTypographicBounds(probeLine, nil, nil, nil)
+                let nonWsW = probeW - CTLineGetTrailingWhitespaceWidth(probeLine)
+                if nonWsW > avail + 0.5 {
+                    let clusterCount = CTTypesetterSuggestClusterBreak(typesetter, start, avail)
+                    if clusterCount > 0 && clusterCount < count {
+                        count = clusterCount
+                    } else {
+                        reusableLine = probeLine
+                        reusableWidth = Float(probeW)
+                    }
+                } else {
+                    reusableLine = probeLine
+                    reusableWidth = Float(probeW)
+                }
+            }
+            if count <= 0 {
+                let firstRange = nsPara.rangeOfComposedCharacterSequence(at: start)
+                count = max(1, firstRange.length)
+                reusableLine = nil
+                reusableWidth = nil
+            }
+            let clampedCount = min(count, utf16Len - start)
+            if clampedCount != count {
+                count = clampedCount
+                reusableLine = nil
+                reusableWidth = nil
+            }
+            let width: Float
+            if let cachedW = reusableWidth, reusableLine != nil {
+                width = cachedW
+            } else {
+                let ctLine = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
+                width = Float(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            }
+            let slice = nsPara.substring(with: NSRange(location: start, length: count))
+            result.append((text: slice, utf16Length: count, widthPt: width))
+            start += count
+        }
+        return result
+    }
+
     private func cachedLine(text: String, role: FontRole, sizePt: CGFloat) -> CachedLine {
         let key = LineCacheKey(
-            text: text,
+            utf16Units: Array(text.utf16),
             role: role,
             sizeTenths: Int((sizePt * 10).rounded())
         )
@@ -496,22 +568,25 @@ public final class CoreTextAtlas {
     }
 
     /// Hit-tests a horizontal point offset (relative to the line's origin) and returns the closest UTF-16 code unit index.
+    /// Does NOT short-circuit `xPt <= 0 -> 0` so RTL runs (where x=0 is logical end) hit-test accurately.
     public func characterIndex(in text: String, atXPt xPt: CGFloat, role: FontRole, sizePt: CGFloat) -> Int {
         let utf16Len = (text as NSString).length
-        if utf16Len == 0 || xPt <= 0 { return 0 }
+        guard utf16Len > 0, xPt.isFinite else { return 0 }
         let line = cachedCTLine(for: text, role: role, sizePt: sizePt)
-        let rawIndex = CTLineGetStringIndexForPosition(line, CGPoint(x: xPt, y: 0))
+        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let clampedX = max(-0.01, min(lineWidth + 0.01, xPt))
+        let rawIndex = CTLineGetStringIndexForPosition(line, CGPoint(x: clampedX, y: 0))
         if rawIndex == kCFNotFound {
-            let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            return xPt >= lineWidth ? utf16Len : 0
+            return clampedX >= lineWidth ? utf16Len : 0
         }
         return max(0, min(utf16Len, rawIndex))
     }
 
     /// Returns the horizontal point offset from the line's origin for a given UTF-16 code unit index.
+    /// Does NOT short-circuit `index == 0 -> 0` because in RTL runs index 0 sits at the right edge (`lineWidth`).
     public func xOffset(in text: String, atUTF16Index index: Int, role: FontRole, sizePt: CGFloat) -> CGFloat {
         let utf16Len = (text as NSString).length
-        if utf16Len == 0 || index <= 0 { return 0 }
+        guard utf16Len > 0 else { return 0 }
         let clamped = max(0, min(utf16Len, index))
         let line = cachedCTLine(for: text, role: role, sizePt: sizePt)
         let offset = CTLineGetOffsetForStringIndex(line, clamped, nil)

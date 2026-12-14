@@ -1034,7 +1034,7 @@ public enum UIPrimitives {
             guard alpha > 0.5 else { return }
             let clipped = rect.intersection(bounds)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot))
         }
 
         let btnH: Float = 24

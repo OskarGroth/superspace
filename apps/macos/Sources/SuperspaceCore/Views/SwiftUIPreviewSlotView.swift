@@ -58,11 +58,11 @@ public enum SwiftUIPreviewSlotView {
         let visibleRectPt = CGRect(x: CGFloat(sx), y: CGFloat(sy), width: CGFloat(sw), height: CGFloat(sh))
         let slotClip = SIMD4<Float>(sx * scale, sy * scale, sw * scale, sh * scale)
 
-        func appendHit(_ rect: CGRect, action: HitAction, bounds: CGRect = visibleRectPt, accessibilityLabel: String? = nil) {
+        func appendHit(_ rect: CGRect, action: HitAction, bounds: CGRect = visibleRectPt, accessibilityLabel: String? = nil, semantics: ControlSemantics = .button) {
             guard interactive, alpha > 0.45 else { return }
             let clipped = rect.intersection(bounds).intersection(visibleRectPt)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: accessibilityLabel))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: accessibilityLabel, region: .slot, semantics: semantics))
         }
 
         let padX: Float = 16
@@ -109,7 +109,7 @@ public enum SwiftUIPreviewSlotView {
                     opacity: alpha * (isSel ? 0.96 : 0.86),
                     clipPx: slotClip
                 )
-                appendHit(CGRect(x: CGFloat(lx), y: CGFloat(py), width: CGFloat(pw), height: CGFloat(ph)), action: .swiftuiSetMode(mode))
+                appendHit(CGRect(x: CGFloat(lx), y: CGFloat(py), width: CGFloat(pw), height: CGFloat(ph)), action: .swiftuiSetMode(mode), semantics: .tab(selected: isSel, groupId: "swiftui-mode"))
                 lx += pw + (compactTabs ? 4 : 6)
             }
         }

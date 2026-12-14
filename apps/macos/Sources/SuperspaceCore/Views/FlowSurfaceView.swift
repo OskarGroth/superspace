@@ -103,9 +103,17 @@ public enum FlowSurfaceView {
             ctx.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(closeX), y: CGFloat(closeY), width: CGFloat(closeSize), height: CGFloat(closeSize)),
                 action: .closeFlowSlot,
-                accessibilityLabel: "Close Flow"
+                accessibilityLabel: "Close Flow",
+                region: .slot
             ))
         }
+        ctx.addAXStaticText(
+            id: "flow:heading",
+            region: .slot,
+            text: "Flow",
+            rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(headerY), width: 120, height: 24),
+            isHeading: true
+        )
 
         // Borderless Apple segmented switch `Focus | Overview`
         let segW: Float = min(158, max(124, contentW - 96))
@@ -121,8 +129,8 @@ public enum FlowSurfaceView {
             clipPx: clip
         )
         if canHit && segRects.count == 2 {
-            ctx.hitRegions.append(HitRegion(rectPt: segRects[0], action: .setFlowDisplayMode(.focus), accessibilityLabel: "Flow Focus mode"))
-            ctx.hitRegions.append(HitRegion(rectPt: segRects[1], action: .setFlowDisplayMode(.overview), accessibilityLabel: "Flow Overview mode"))
+            ctx.hitRegions.append(HitRegion(rectPt: segRects[0], action: .setFlowDisplayMode(.focus), accessibilityLabel: "Flow Focus mode", region: .slot, semantics: .tab(selected: segIndex == 0, groupId: "flow-mode")))
+            ctx.hitRegions.append(HitRegion(rectPt: segRects[1], action: .setFlowDisplayMode(.overview), accessibilityLabel: "Flow Overview mode", region: .slot, semantics: .tab(selected: segIndex == 1, groupId: "flow-mode")))
         }
 
         // Quiet borderless monochrome `Follow` toggle pill (`borderWidth: 0`, elevated neutral fill when ON, never amber)
@@ -168,7 +176,9 @@ public enum FlowSurfaceView {
                 ctx.hitRegions.append(HitRegion(
                     rectPt: followRect,
                     action: .toggleFollowProof,
-                    accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof"
+                    accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof",
+                    region: .slot,
+                    semantics: .switchToggle(isOn: followOn)
                 ))
             }
         }
@@ -211,7 +221,9 @@ public enum FlowSurfaceView {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: briefRect,
                         action: .toggleFlowCatchUp,
-                        accessibilityLabel: briefOpen ? "Hide Catch-Up Brief" : "Show Catch-Up Brief"
+                        accessibilityLabel: briefOpen ? "Hide Catch-Up Brief" : "Show Catch-Up Brief",
+                        region: .slot,
+                        semantics: .switchToggle(isOn: briefOpen)
                     ))
                 }
             }
@@ -222,11 +234,19 @@ public enum FlowSurfaceView {
         let bodyClip = SIMD4<Float>(fx * scale, bodyTopY * scale, fw * scale, bodyH * scale)
         let bodyViewportRect = CGRect(x: CGFloat(fx), y: CGFloat(bodyTopY), width: CGFloat(fw), height: CGFloat(bodyH))
 
-        func appendBodyHit(_ rect: CGRect, action: HitAction, label: String) {
+        func appendBodyHit(_ rect: CGRect, action: HitAction, label: String, semantics: ControlSemantics? = nil) {
             guard canHit else { return }
             let clipped = rect.intersection(bodyViewportRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            let resolvedSemantics: ControlSemantics = semantics ?? {
+                switch action {
+                case .toggleFlowShowSnoozed:
+                    return .switchToggle(isOn: state.flowShowSnoozed)
+                default:
+                    return .button
+                }
+            }()
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot, semantics: resolvedSemantics))
         }
 
         guard let snapshot = state.effectiveFlowSnapshot else {
@@ -487,7 +507,8 @@ public enum FlowSurfaceView {
                     appendBodyHit(
                         chipRect,
                         action: .selectFlowProjectFilter(item.value),
-                        label: item.value == nil ? "Filter: All projects" : "Filter: \(item.label)"
+                        label: item.value == nil ? "Filter: All projects" : "Filter: \(item.label)",
+                        semantics: .radioOption(selected: isSelected, groupId: "flow-project")
                     )
                     cx += Float(chipRect.width) + chipGap
                 }
@@ -618,7 +639,7 @@ public enum FlowSurfaceView {
             guard canHit else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot))
         }
 
         // Context line: sentence-case project + session title, plus subtle "1 of N" position readout
@@ -838,7 +859,7 @@ public enum FlowSurfaceView {
             guard canHit else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot))
         }
 
         UIPrimitives.drawFieldLabel(
@@ -937,6 +958,12 @@ public enum FlowSurfaceView {
                 role: isSelected ? .semibold : .medium, sizePt: 13.0,
                 color: pal.textPrimary, opacity: alpha * 0.96, clipPx: clipPx
             )
+            ctx.addAXStaticText(
+                id: "flow:stream:\(stream.sessionId)",
+                region: .slot,
+                text: "\(stream.title)\(stream.summary.isEmpty ? "" : " — \(stream.summary)")",
+                rectPt: CGRect(x: CGFloat(textX), y: CGFloat(ry + 8), width: titleMaxW, height: 42)
+            )
             if let wl = workerLabel {
                 ctx.drawLine(
                     wl,
@@ -1032,7 +1059,7 @@ public enum FlowSurfaceView {
             guard canHit else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot))
         }
 
         let headerH: Float = 38

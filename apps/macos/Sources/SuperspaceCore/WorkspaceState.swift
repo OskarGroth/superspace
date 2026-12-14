@@ -1302,7 +1302,7 @@ public struct SkyTurnCardModel: Equatable, Sendable {
 }
 
 /// Hit-testable interactive UI regions emitted by the Metal layout pass each frame.
-public enum HitAction {
+public enum HitAction: Equatable {
     case selectSession(String)
     case selectArtifact(String)
     case focusComposer
@@ -1831,17 +1831,148 @@ public struct OrchestrationSnapshotModel: Equatable, Sendable {
     }
 }
 
-public struct HitRegion {
+/// Explicit semantic UI region for deterministic keyboard focus ordering, `Ctrl+Tab` region cycling,
+/// and hierarchical VoiceOver/AX tree projection (eliminating brittle pixel-coordinate heuristics).
+public enum FocusRegion: String, Equatable, Hashable, Sendable {
+    case topBar
+    case sidebar
+    case chatHeader
+    case chatBody
+    case composer
+    case approval
+    case slot
+    case modal
+    case popover
+    case voiceMode
+}
+
+/// Native macOS control semantics projected into both keyboard navigation (`←`/`→`, `Space`/`Return`)
+/// and true `NSAccessibility` roles (`AXButton`, `AXCheckBox`/`AXSwitch`, `AXRadioButton`, `AXDisclosureTriangle`, `AXTabButton`, `AXLink`).
+public enum ControlSemantics: Equatable, Hashable, Sendable {
+    case button
+    case switchToggle(isOn: Bool)
+    case radioOption(selected: Bool, groupId: String? = nil)
+    case disclosure(expanded: Bool)
+    case tab(selected: Bool, groupId: String? = nil)
+    case link
+}
+
+public enum AXContainerRole: String, Equatable, Sendable {
+    case group
+    case list
+    case scrollArea
+    case sheet
+    case popover
+}
+
+public struct AXStaticTextDescriptor: Equatable, Sendable {
+    public let id: String
+    public let region: FocusRegion
+    public let text: String
+    public let rectPt: CGRect
+    public let isHeading: Bool
+    public let isError: Bool
+
+    public init(
+        id: String,
+        region: FocusRegion,
+        text: String,
+        rectPt: CGRect,
+        isHeading: Bool = false,
+        isError: Bool = false
+    ) {
+        self.id = id
+        self.region = region
+        self.text = text
+        self.rectPt = rectPt
+        self.isHeading = isHeading
+        self.isError = isError
+    }
+}
+
+public struct AXReadOnlyTextAreaDescriptor: Equatable, Sendable {
+    public let id: String
+    public let region: FocusRegion
+    public let label: String
+    public let text: String
+    public let rectPt: CGRect
+
+    public init(id: String, region: FocusRegion, label: String, text: String, rectPt: CGRect) {
+        self.id = id
+        self.region = region
+        self.label = label
+        self.text = text
+        self.rectPt = rectPt
+    }
+}
+
+public struct AXContainerDescriptor: Equatable, Sendable {
+    public let id: String
+    public let region: FocusRegion
+    public let role: AXContainerRole
+    public let label: String
+    public let rectPt: CGRect
+
+    public init(id: String, region: FocusRegion, role: AXContainerRole, label: String, rectPt: CGRect) {
+        self.id = id
+        self.region = region
+        self.role = role
+        self.label = label
+        self.rectPt = rectPt
+    }
+}
+
+public struct AccessibilitySnapshot: Equatable, Sendable {
+    public let scope: ActiveNavigationScope
+    public let containers: [AXContainerDescriptor]
+    public let staticTexts: [AXStaticTextDescriptor]
+    public let readOnlyTextAreas: [AXReadOnlyTextAreaDescriptor]
+
+    public static let empty = AccessibilitySnapshot(
+        scope: .main,
+        containers: [],
+        staticTexts: [],
+        readOnlyTextAreas: []
+    )
+
+    public init(
+        scope: ActiveNavigationScope,
+        containers: [AXContainerDescriptor],
+        staticTexts: [AXStaticTextDescriptor],
+        readOnlyTextAreas: [AXReadOnlyTextAreaDescriptor] = []
+    ) {
+        self.scope = scope
+        self.containers = containers
+        self.staticTexts = staticTexts
+        self.readOnlyTextAreas = readOnlyTextAreas
+    }
+}
+
+public struct HitRegion: Equatable {
     public let rectPt: CGRect // top-left origin in points
     public let action: HitAction
     public let accessibilityLabel: String?
     public let isEnabled: Bool
+    public let controlKey: String?
+    public let region: FocusRegion
+    public let semantics: ControlSemantics
 
-    public init(rectPt: CGRect, action: HitAction, accessibilityLabel: String? = nil, isEnabled: Bool = true) {
+    public init(
+        rectPt: CGRect,
+        action: HitAction,
+        accessibilityLabel: String? = nil,
+        isEnabled: Bool = true,
+        controlKey: String? = nil,
+        region: FocusRegion = .chatBody,
+        semantics: ControlSemantics = .button
+    ) {
         self.rectPt = rectPt
         self.action = action
         self.accessibilityLabel = accessibilityLabel
         self.isEnabled = isEnabled
+        self.controlKey = controlKey
+        self.region = region
+        self.semantics = semantics
     }
 }
 
@@ -1881,6 +2012,7 @@ public struct Pass0SlotGeometry: Equatable, Sendable {
 public struct RenderScene {
     public let hitRegions: [HitRegion]
     public let secondaryTextFields: [RenderedSecondaryTextField]
+    public let accessibilitySnapshot: AccessibilitySnapshot
     public let composerRectPt: CGRect
     public let composerCaretRectPt: CGRect
     public let composerDesiredHeightPt: CGFloat
@@ -1947,6 +2079,7 @@ public struct RenderScene {
     public init(
         hitRegions: [HitRegion],
         secondaryTextFields: [RenderedSecondaryTextField] = [],
+        accessibilitySnapshot: AccessibilitySnapshot = .empty,
         composerRectPt: CGRect,
         composerCaretRectPt: CGRect = .zero,
         composerDesiredHeightPt: CGFloat = 44,
@@ -2012,6 +2145,7 @@ public struct RenderScene {
     ) {
         self.hitRegions = hitRegions
         self.secondaryTextFields = secondaryTextFields
+        self.accessibilitySnapshot = accessibilitySnapshot
         self.composerRectPt = composerRectPt
         self.composerCaretRectPt = composerCaretRectPt
         self.composerDesiredHeightPt = composerDesiredHeightPt
@@ -2263,7 +2397,6 @@ public final class WorkspaceState: @unchecked Sendable {
     public var lastVoiceModeVisibleDecisionTarget: VoiceModeCompanionTarget? = nil
     /// True when the split/centered Chat column is visibly rendered (false in fullscreen or standalone Flow/Settings/Constellation postures).
     public var isChatVisible: Bool = true
-    public var settingsOpen: Bool = false
     public var selectedSettingsCategory: SettingsCategory = .general
     public var settingsSearchEditor = TextEditorState()
     public var settingsSearchQuery: String {
@@ -2287,8 +2420,17 @@ public final class WorkspaceState: @unchecked Sendable {
     }
 
     public func clearKeyboardFocus() {
+        var changed = false
         if keyboardFocusTarget != nil {
             keyboardFocusTarget = nil
+            changed = true
+        }
+        if menuBarKeyboardPinned {
+            menuBarKeyboardPinned = false
+            syncMenuBarSpring()
+            changed = true
+        }
+        if changed {
             markDirty()
         }
     }
@@ -3010,6 +3152,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public var menuBarPointerHovering: Bool = false
     /// Explicit pin override (used by `--show-menubar` / visual verification harnesses).
     public var menuBarPinnedOpen: Bool = false
+    /// Keyboard/AX navigation pin so Top Bar controls (`Desktop|iPhone`, dev ports, `Snap to Chat`, Settings, etc.)
+    /// remain revealed and reachable without a mouse while keyboard or VoiceOver focus sits inside `.topBar`.
+    public var menuBarKeyboardPinned: Bool = false
     /// Cached calm macOS-inspired clock string (`EEE HH:mm`, e.g. `Fri 15:46`) updated lazily at minute boundaries.
     public var menuBarClockText: String = WorkspaceState.formatMenuBarClock(date: Date())
     public var lightModeTarget: Bool = false
@@ -4250,7 +4395,6 @@ public final class WorkspaceState: @unchecked Sendable {
             // modal sheets, Voice Mode, or Orb Quick Menu when an artifact snapshot arrives!
             let hasProtectedOverlay = !pendingRequests.isEmpty
                 || livePendingCount > 0
-                || settingsOpen
                 || companionSlots.contains(.settings)
                 || newSessionSheet.isOpen
                 || pairHostSheet.isOpen
@@ -4449,7 +4593,7 @@ public final class WorkspaceState: @unchecked Sendable {
 
     public var wantsMenuBarVisible: Bool {
         guard isSummonedTarget else { return false }
-        return menuBarPointerHovering || menuBarPinnedOpen || needsPairing
+        return menuBarPointerHovering || menuBarPinnedOpen || menuBarKeyboardPinned || needsPairing
     }
 
     public func syncMenuBarSpring(immediate: Bool = false, date: Date = Date()) {

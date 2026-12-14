@@ -120,9 +120,10 @@ public enum DiffsView {
             )
             ctx.drawLine("Refresh", x: Float(refreshRect.minX) + 8, y: Float(refreshRect.minY) + 4.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
             if alpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: refreshRect, action: .refreshDiffs))
+                ctx.hitRegions.append(HitRegion(rectPt: refreshRect, action: .refreshDiffs, region: .slot))
             }
             ctx.drawLine("Changes", x: innerX, y: headerY + 3.5, role: .semibold, sizePt: 12, color: pal.textPrimary, opacity: alpha, clipPx: clipPx)
+            ctx.addAXStaticText(id: "diff:title", region: .slot, text: "Changes", rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(headerY), width: CGFloat(max(40, innerW - refreshW - 8)), height: 22), isHeading: true)
 
             let bodyTop = headerY + 32
             ctx.addSolidRect(x: innerX, y: bodyTop - 4, w: innerW, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: clipPx)
@@ -137,6 +138,7 @@ public enum DiffsView {
             let msgX = innerX + max(0, (innerW - msgW) * 0.5)
             let msgY = bodyTop + max(18, (bodyH - 18) * 0.42)
             ctx.drawLine(loadingMsg, x: msgX, y: msgY, role: .regular, sizePt: 12.5, color: pal.textMuted, opacity: alpha, clipPx: bodyClipPx)
+            ctx.addAXStaticText(id: "diff:loading", region: .slot, text: "Loading uncommitted changes…", rectPt: CGRect(x: CGFloat(msgX), y: CGFloat(msgY), width: CGFloat(max(40, msgW)), height: 18))
             return 0
         }
 
@@ -168,7 +170,7 @@ public enum DiffsView {
         )
         ctx.drawLine("Refresh", x: Float(refreshRect.minX) + 8, y: Float(refreshRect.minY) + 4.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
         if alpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(rectPt: refreshRect, action: .refreshDiffs))
+            ctx.hitRegions.append(HitRegion(rectPt: refreshRect, action: .refreshDiffs, region: .slot))
         }
 
         let headerSummary = "\(branchStr) · \(changes.files.count) \(changes.files.count == 1 ? "file" : "files")"
@@ -176,6 +178,13 @@ public enum DiffsView {
         ctx.drawLine(
             atlas.truncateSingleLine(text: headerSummary, role: .semibold, sizePt: 12, maxWidthPt: CGFloat(max(40, innerW - refreshW - 90))),
             x: innerX, y: headerY + 3.5, role: .semibold, sizePt: 12, color: pal.textPrimary, opacity: alpha, clipPx: clipPx
+        )
+        ctx.addAXStaticText(
+            id: "diff:summary",
+            region: .slot,
+            text: "\(headerSummary) +\(totalAdded) -\(totalRemoved)",
+            rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(headerY), width: CGFloat(max(40, innerW - refreshW - 10)), height: 22),
+            isHeading: true
         )
         let statX = min(innerX + sumW + 10, innerX + innerW - refreshW - 74)
         let addLbl = "+\(totalAdded)"
@@ -207,7 +216,7 @@ public enum DiffsView {
             if alpha > 0.5 {
                 let clipped = prevRect.intersection(rectPt)
                 if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
-                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .stepDiffHunk(-1), accessibilityLabel: "Previous diff hunk"))
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .stepDiffHunk(-1), accessibilityLabel: "Previous diff hunk", region: .slot))
                 }
             }
             navX += stepW + 5
@@ -229,7 +238,7 @@ public enum DiffsView {
             if alpha > 0.5 {
                 let clipped = nextRect.intersection(rectPt)
                 if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
-                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .stepDiffHunk(1), accessibilityLabel: "Next diff hunk"))
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .stepDiffHunk(1), accessibilityLabel: "Next diff hunk", region: .slot))
                 }
             }
             navX += stepW + 8
@@ -252,7 +261,7 @@ public enum DiffsView {
                 if alpha > 0.5 {
                     let clipped = nuRect.intersection(rectPt)
                     if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
-                        ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .jumpToNextUnreviewedDiffFile, accessibilityLabel: "Jump to next unreviewed file"))
+                        ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .jumpToNextUnreviewedDiffFile, accessibilityLabel: "Jump to next unreviewed file", region: .slot))
                     }
                 }
                 navX += nextUnrevW + 8
@@ -329,7 +338,7 @@ public enum DiffsView {
                     if alpha > 0.5 {
                         let clipped = cRect.intersection(rectPt)
                         if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
-                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .selectDiffFile(item.file.path)))
+                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .selectDiffFile(item.file.path), region: .slot, semantics: .tab(selected: isSel, groupId: "diff-files")))
                         }
                     }
                     cx += item.info.width + chipGap
@@ -360,7 +369,7 @@ public enum DiffsView {
                     if alpha > 0.5 {
                         let clipped = toggleRect.intersection(rectPt)
                         if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
-                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .toggleDiffFilesExpanded, accessibilityLabel: "Collapse file list"))
+                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .toggleDiffFilesExpanded, accessibilityLabel: "Collapse file list", region: .slot, semantics: .disclosure(expanded: true)))
                         }
                     }
                 }
@@ -393,7 +402,7 @@ public enum DiffsView {
                     if alpha > 0.5 {
                         let clipped = cRect.intersection(rectPt)
                         if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
-                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .selectDiffFile(item.file.path)))
+                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .selectDiffFile(item.file.path), region: .slot, semantics: .tab(selected: isSel, groupId: "diff-files")))
                         }
                     }
                     cx += drawnW + chipGap
@@ -414,7 +423,7 @@ public enum DiffsView {
                 if alpha > 0.5 {
                     let clipped = toggleRect.intersection(rectPt)
                     if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
-                        ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .toggleDiffFilesExpanded, accessibilityLabel: expandLbl))
+                        ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .toggleDiffFilesExpanded, accessibilityLabel: expandLbl, region: .slot, semantics: .disclosure(expanded: false)))
                     }
                 }
                 chipsBottomY = cy + chipH + 8
@@ -468,6 +477,7 @@ public enum DiffsView {
             let msgX = innerX + max(0, (innerW - msgW) * 0.5)
             let msgY = bodyTop + max(18, (bodyH - 18) * 0.42)
             ctx.drawLine(emptyMsg, x: msgX, y: msgY, role: .regular, sizePt: 12.5, color: pal.textMuted, opacity: alpha, clipPx: bodyClipPx)
+            ctx.addAXStaticText(id: "diff:empty", region: .slot, text: rawEmptyMsg, rectPt: CGRect(x: CGFloat(msgX), y: CGFloat(msgY), width: CGFloat(max(40, msgW)), height: 18))
             return 0
         }
 
@@ -500,6 +510,13 @@ public enum DiffsView {
                     atlas.truncateSingleLine(text: file.path, role: .monoMedium, sizePt: 11, maxWidthPt: CGFloat(max(40, innerW - revW - 10))),
                     x: innerX, y: drawY + 3, role: .monoMedium, sizePt: 11, color: pal.textSecondary, opacity: alpha, clipPx: bodyClipPx
                 )
+                ctx.addAXStaticText(
+                    id: "diff:file:\(file.path)",
+                    region: .slot,
+                    text: file.path,
+                    rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(max(40, innerW - revW - 10)), height: CGFloat(revH)),
+                    isHeading: true
+                )
 
                 ctx.addSolidRect(
                     x: revX, y: drawY, w: revW, h: revH, radius: 10,
@@ -519,7 +536,9 @@ public enum DiffsView {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: clippedRevRect,
                         action: .toggleDiffFileReviewed(file.path),
-                        accessibilityLabel: isReviewed ? "Mark \(file.path) unreviewed" : "Mark \(file.path) reviewed"
+                        accessibilityLabel: isReviewed ? "Mark \(file.path) unreviewed" : "Mark \(file.path) reviewed",
+                        region: .slot,
+                        semantics: .switchToggle(isOn: isReviewed)
                     ))
                 }
             }
@@ -529,6 +548,7 @@ public enum DiffsView {
                 if scrollVP.isVisible(y: contentCursor, height: 22) {
                     let drawY = bodyTop + contentCursor - scrollVP.scrollOffset
                     ctx.drawLine("Binary file changed", x: innerX, y: drawY, role: .regular, sizePt: 12, color: pal.textMuted, opacity: alpha, clipPx: bodyClipPx)
+                    ctx.addAXStaticText(id: "diff:binary:\(file.path)", region: .slot, text: "Binary file changed", rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(innerW), height: 18))
                 }
                 contentCursor += 26
                 continue
@@ -538,6 +558,7 @@ public enum DiffsView {
                 if scrollVP.isVisible(y: contentCursor, height: 22) {
                     let drawY = bodyTop + contentCursor - scrollVP.scrollOffset
                     ctx.drawLine("Loading diff hunks…", x: innerX, y: drawY, role: .regular, sizePt: 12, color: pal.textMuted, opacity: alpha, clipPx: bodyClipPx)
+                    ctx.addAXStaticText(id: "diff:loading:\(file.path)", region: .slot, text: "Loading diff hunks…", rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(innerW), height: 18))
                 }
                 contentCursor += 26
                 continue
@@ -589,7 +610,8 @@ public enum DiffsView {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: clippedAskRect,
                                 action: .askAgentDiffHunk(filePath: file.path, hunkIndex: hunkIndex),
-                                accessibilityLabel: "Ask agent about hunk \(hunkIndex + 1)"
+                                accessibilityLabel: "Ask agent about hunk \(hunkIndex + 1)",
+                                region: .slot
                             ))
                         }
                     }
@@ -684,7 +706,9 @@ public enum DiffsView {
                                 ),
                                 accessibilityLabel: isPinned
                                     ? "Unpin \(safeAXPath) \(sideLabel) line \(pinLineNo)"
-                                    : "Pin \(safeAXPath) \(sideLabel) line \(pinLineNo) for review"
+                                    : "Pin \(safeAXPath) \(sideLabel) line \(pinLineNo) for review",
+                                region: .slot,
+                                semantics: .switchToggle(isOn: isPinned)
                             ))
                         }
 

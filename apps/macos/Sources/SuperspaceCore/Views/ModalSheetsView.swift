@@ -398,10 +398,22 @@ public struct PairHostSheetState: Equatable, Sendable {
             }
         }
     }
-    public var focusedField: FocusedField
+    public var focusedField: FocusedField {
+        didSet {
+            if focusedField != .hostURL {
+                pendingPairFragmentActive = false
+                pendingPairFragmentBuffer = ""
+            }
+        }
+    }
     public var statusMessage: String?
     public var isError: Bool
     public var isSubmitting: Bool
+    /// Private transient buffer for incremental/split `#pair=` / `#pair-code=` entry so partial secret fragments
+    /// NEVER remain in `hostURLEditor`, `AXValue`, undo history, or `CoreTextAtlas`.
+    private var pendingPairFragmentActive: Bool = false
+    private var pendingPairFragmentBuffer: String = ""
+    private var pendingPairTargetLength: Int = 32
 
     public static let maxCodeLength: Int = 6
     public static let pairTokenLength: Int = 32
@@ -420,6 +432,7 @@ public struct PairHostSheetState: Equatable, Sendable {
         self.hostURLEditor = TextEditorState(text: TextEditorState.sanitizeSingleLine(hostURLText, stripNewlines: true))
         var secureEditor = TextEditorState(text: Self.sanitizeInitialSecret(codeDigits))
         secureEditor.undoDisabled = true
+        secureEditor.killRingDisabled = true
         self.codeEditor = secureEditor
         self.focusedField = focusedField
         self.statusMessage = statusMessage
@@ -489,10 +502,15 @@ public struct PairHostSheetState: Equatable, Sendable {
         if let token = Self.extractPairToken(from: trimmed) {
             if let origin = Self.extractOrigin(from: trimmed) {
                 hostURLEditor.reset(text: origin)
+            } else if Self.hasExplicitHostPrefix(in: trimmed) {
+                hostURLEditor.reset(text: "")
             } else {
                 hostURLEditor.clearUndoHistory()
             }
+            pendingPairFragmentActive = false
+            pendingPairFragmentBuffer = ""
             codeEditor.undoDisabled = true
+            codeEditor.killRingDisabled = true
             codeEditor.reset(text: token)
             clearErrorIfNeeded()
             return
@@ -502,10 +520,15 @@ public struct PairHostSheetState: Equatable, Sendable {
         if let key = Self.extractDirectKey(from: trimmed) {
             if let origin = Self.extractOrigin(from: trimmed) {
                 hostURLEditor.reset(text: origin)
+            } else if Self.hasExplicitHostPrefix(in: trimmed) {
+                hostURLEditor.reset(text: "")
             } else {
                 hostURLEditor.clearUndoHistory()
             }
+            pendingPairFragmentActive = false
+            pendingPairFragmentBuffer = ""
             codeEditor.undoDisabled = true
+            codeEditor.killRingDisabled = true
             codeEditor.reset(text: key)
             clearErrorIfNeeded()
             return
@@ -513,7 +536,10 @@ public struct PairHostSheetState: Equatable, Sendable {
 
         // 3. Standalone 32-hex token (e.g., copied directly from a QR token)
         if trimmed.count == Self.pairTokenLength && Self.isASCIIHex(trimmed) {
+            pendingPairFragmentActive = false
+            pendingPairFragmentBuffer = ""
             codeEditor.undoDisabled = true
+            codeEditor.killRingDisabled = true
             codeEditor.reset(text: trimmed.lowercased())
             hostURLEditor.clearUndoHistory()
             clearErrorIfNeeded()
@@ -547,7 +573,10 @@ public struct PairHostSheetState: Equatable, Sendable {
         // 5. Focused Code field: 6-digit numeric entry (supports mid-string insertion & selection replace; undo disabled!)
         let digits = input.filter { $0.isASCII && $0.isNumber }
         guard !digits.isEmpty else { return }
+        pendingPairFragmentActive = false
+        pendingPairFragmentBuffer = ""
         codeEditor.undoDisabled = true
+        codeEditor.killRingDisabled = true
         if codeDigits.count > Self.maxCodeLength || !codeDigits.allSatisfy({ $0.isASCII && $0.isNumber }) {
             codeEditor.reset(text: String(digits.prefix(Self.maxCodeLength)))
         } else {
@@ -565,8 +594,8 @@ public struct PairHostSheetState: Equatable, Sendable {
         return probe.text
     }
 
-    /// Extracts an embedded credential from `raw` into `codeEditor`, sanitizes `hostURLEditor` with `reset` (zero undo history!),
-    /// and returns `true` if a credential was extracted.
+    /// Extracts an embedded credential (or immediately scrubs any partial `#pair=` / `#pair-code=` fragment)
+    /// from `raw` so plaintext credential fragments NEVER remain in `hostURLEditor`, `AXValue`, undo history, or `CoreTextAtlas`.
     private mutating func extractEmbeddedCredentialIfPresent(from raw: String) -> Bool {
         let normalized = TextEditorState.sanitizeSingleLine(raw, stripNewlines: true)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -576,7 +605,10 @@ public struct PairHostSheetState: Equatable, Sendable {
             } else {
                 hostURLEditor.reset(text: "")
             }
+            pendingPairFragmentActive = false
+            pendingPairFragmentBuffer = ""
             codeEditor.undoDisabled = true
+            codeEditor.killRingDisabled = true
             codeEditor.reset(text: token)
             clearErrorIfNeeded()
             return true
@@ -587,16 +619,58 @@ public struct PairHostSheetState: Equatable, Sendable {
             } else {
                 hostURLEditor.reset(text: "")
             }
+            pendingPairFragmentActive = false
+            pendingPairFragmentBuffer = ""
             codeEditor.undoDisabled = true
+            codeEditor.killRingDisabled = true
             codeEditor.reset(text: key)
             clearErrorIfNeeded()
             return true
         }
         if normalized.count == Self.pairTokenLength && Self.isASCIIHex(normalized) {
-            // Wipe ANY split-token prefix from hostURLEditor & discard undo history completely!
-            hostURLEditor.reset(text: "")
+            // Wipe ANY split-token prefix from hostURLEditor unless a scrubbed origin was already staged for `#pair-code=`
+            let preservedOrigin = pendingPairFragmentActive ? Self.extractOrigin(from: hostURLEditor.text) : nil
+            hostURLEditor.reset(text: preservedOrigin ?? "")
+            pendingPairFragmentActive = false
+            pendingPairFragmentBuffer = ""
             codeEditor.undoDisabled = true
+            codeEditor.killRingDisabled = true
             codeEditor.reset(text: normalized.lowercased())
+            clearErrorIfNeeded()
+            return true
+        }
+        // SECURITY INVARIANT: Scrub ANY partial `#pair=` / `#pair-code=` (or `?`/`&`) credential fragment immediately
+        // so 1..63-char secret prefixes NEVER remain in `hostURLText`, AXValue, undo history, or glyph atlas,
+        // AND wipe any previously loaded credential so an older host's token can NEVER be submitted to a new host!
+        if let partial = Self.extractPartialPairFragment(from: normalized) {
+            let cleanHost = Self.extractOrigin(from: normalized) ?? partial.cleanPrefix
+            hostURLEditor.reset(text: cleanHost)
+            let compactTail = partial.tail.filter { !$0.isWhitespace }.lowercased()
+            let leadingHex = String(compactTail.prefix(while: { c in
+                c.isASCII && (c.isNumber || ("a"..."f").contains(c))
+            }))
+            let remainder = compactTail.dropFirst(leadingHex.count)
+            let hasBoundaryTerminator = remainder.first.map { $0 == "&" || $0 == "#" || $0 == "?" } ?? false
+            let isCompleteToken = leadingHex.count == Self.pairTokenLength && partial.targetLength == Self.pairTokenLength && (remainder.isEmpty || hasBoundaryTerminator)
+            let isCompleteDirectKey = leadingHex.count == Self.directKeyLength && (remainder.isEmpty || hasBoundaryTerminator)
+            codeEditor.undoDisabled = true
+            codeEditor.killRingDisabled = true
+            if isCompleteToken || isCompleteDirectKey {
+                pendingPairFragmentActive = false
+                pendingPairFragmentBuffer = ""
+                codeEditor.reset(text: leadingHex)
+            } else {
+                // Always clear any prior credential when starting a new partial `#pair=`/`#pair-code=` link!
+                codeEditor.reset(text: "")
+                if remainder.isEmpty && leadingHex.count < partial.targetLength {
+                    pendingPairFragmentActive = true
+                    pendingPairTargetLength = partial.targetLength
+                    pendingPairFragmentBuffer = leadingHex
+                } else {
+                    pendingPairFragmentActive = false
+                    pendingPairFragmentBuffer = ""
+                }
+            }
             clearErrorIfNeeded()
             return true
         }
@@ -629,6 +703,8 @@ public struct PairHostSheetState: Equatable, Sendable {
         if extractEmbeddedCredentialIfPresent(from: clean) {
             return
         }
+        pendingPairFragmentActive = false
+        pendingPairFragmentBuffer = ""
         hostURLEditor.setText(clean, selectEnd: true, recordUndo: true)
         clearErrorIfNeeded()
     }
@@ -641,6 +717,58 @@ public struct PairHostSheetState: Equatable, Sendable {
         let cleanInserted = TextEditorState.sanitizeSingleLine(inserted, stripNewlines: true)
         if Self.extractOrigin(from: cleanInserted) != nil && extractEmbeddedCredentialIfPresent(from: cleanInserted) {
             return
+        }
+        // Complete an active scrubbed partial `#pair=` / `#pair-code=` fragment seamlessly without touching `hostURLEditor`.
+        // Also safely handles standalone 32/64-hex pastes and query/fragment suffixes (`&x=1`) without leaking hex tokens into `hostURLEditor`.
+        if pendingPairFragmentActive {
+            let compact = cleanInserted.filter { !$0.isWhitespace }.lowercased()
+            // Standalone complete 32-hex or 64-hex credential when a stale partial buffer wouldn't complete to target length
+            if (compact.count == Self.pairTokenLength || compact.count == Self.directKeyLength)
+                && Self.isASCIIHex(compact)
+                && (pendingPairFragmentBuffer.isEmpty
+                    || (pendingPairFragmentBuffer.count + compact.count != pendingPairTargetLength
+                        && pendingPairFragmentBuffer.count + compact.count != Self.directKeyLength))
+            {
+                pendingPairFragmentActive = false
+                pendingPairFragmentBuffer = ""
+                codeEditor.undoDisabled = true
+                codeEditor.killRingDisabled = true
+                codeEditor.reset(text: compact)
+                clearErrorIfNeeded()
+                return
+            }
+            let leadingHex = String(compact.prefix(while: { c in
+                c.isASCII && (c.isNumber || ("a"..."f").contains(c))
+            }))
+            let suffix = compact.dropFirst(leadingHex.count)
+            let suffixIsDelimiter = suffix.first.map { $0 == "&" || $0 == "#" || $0 == "?" } ?? false
+            if !leadingHex.isEmpty && (suffix.isEmpty || suffixIsDelimiter) {
+                let combined = pendingPairFragmentBuffer + leadingHex
+                if combined.count == pendingPairTargetLength
+                    || (pendingPairTargetLength == Self.directKeyLength && combined.count == Self.directKeyLength)
+                {
+                    pendingPairFragmentActive = false
+                    pendingPairFragmentBuffer = ""
+                    codeEditor.undoDisabled = true
+                    codeEditor.killRingDisabled = true
+                    codeEditor.reset(text: combined)
+                    clearErrorIfNeeded()
+                    return
+                } else if !suffix.isEmpty || combined.count > pendingPairTargetLength {
+                    // Terminator reached with wrong length or overflow: discard secret fragment cleanly (NEVER leak to hostURLEditor!)
+                    pendingPairFragmentActive = false
+                    pendingPairFragmentBuffer = ""
+                    clearErrorIfNeeded()
+                    return
+                } else {
+                    pendingPairFragmentBuffer = combined
+                    clearErrorIfNeeded()
+                    return
+                }
+            } else {
+                pendingPairFragmentActive = false
+                pendingPairFragmentBuffer = ""
+            }
         }
         let proposed = proposedHostURLAfterInserting(cleanInserted, replacementRangeUTF16: replacementRangeUTF16)
         if extractEmbeddedCredentialIfPresent(from: proposed) {
@@ -657,7 +785,8 @@ public struct PairHostSheetState: Equatable, Sendable {
     public mutating func setHostURLMarkedText(
         _ marked: String,
         selectedRangeUTF16: NSRange,
-        replacementRangeUTF16: NSRange? = nil
+        replacementRangeUTF16: NSRange? = nil,
+        clauses: [MarkedClauseSpan] = []
     ) {
         guard !isSubmitting else { return }
         let cleanMarked = TextEditorState.sanitizeSingleLine(marked, stripNewlines: true)
@@ -671,7 +800,14 @@ public struct PairHostSheetState: Equatable, Sendable {
         if extractEmbeddedCredentialIfPresent(from: cleanMarked) {
             return
         }
-        hostURLEditor.setSingleLineMarkedText(cleanMarked, selectedRangeUTF16: selectedRangeUTF16, replacementRangeUTF16: replacementRangeUTF16)
+        pendingPairFragmentActive = false
+        pendingPairFragmentBuffer = ""
+        hostURLEditor.setSingleLineMarkedText(
+            cleanMarked,
+            selectedRangeUTF16: selectedRangeUTF16,
+            replacementRangeUTF16: replacementRangeUTF16,
+            clauses: clauses
+        )
         clearErrorIfNeeded()
     }
 
@@ -702,7 +838,10 @@ public struct PairHostSheetState: Equatable, Sendable {
 
     /// Immediately wipes the pairing credential and all undo/redo history from memory (including URL undo history).
     public mutating func clearSecretImmediately() {
+        pendingPairFragmentActive = false
+        pendingPairFragmentBuffer = ""
         codeEditor.undoDisabled = true
+        codeEditor.killRingDisabled = true
         codeEditor.reset(text: "")
         hostURLEditor.clearUndoHistory()
     }
@@ -723,9 +862,11 @@ public struct PairHostSheetState: Equatable, Sendable {
         guard !isSubmitting else { return }
         switch focusedField {
         case .hostURL:
-            // Probe mutation first so deletion/cut/undo that assembles a credential NEVER enters plaintext storage or undo history!
+            // Probe mutation first so deletion/cut/undo/yank that assembles a credential NEVER enters plaintext storage or undo history!
+            // NOTE: Keep `probe.killRingDisabled = false` so `.yank` executes during the screening probe!
             var probe = hostURLEditor
             probe.undoDisabled = true
+            probe.killRingDisabled = false
             probe.applySingleLine(command)
             if extractEmbeddedCredentialIfPresent(from: probe.text) {
                 return
@@ -733,6 +874,8 @@ public struct PairHostSheetState: Equatable, Sendable {
             let prev = hostURLEditor.text
             hostURLEditor.applySingleLine(command)
             if hostURLEditor.text != prev {
+                pendingPairFragmentActive = false
+                pendingPairFragmentBuffer = ""
                 clearErrorIfNeeded()
             }
         case .code:
@@ -741,6 +884,7 @@ public struct PairHostSheetState: Equatable, Sendable {
                 return
             }
             codeEditor.undoDisabled = true
+            codeEditor.killRingDisabled = true
             let isTokenMode = codeDigits.count > Self.maxCodeLength
                 || !codeDigits.allSatisfy({ $0.isASCII && $0.isNumber })
             switch command {
@@ -846,8 +990,11 @@ public struct PairHostSheetState: Equatable, Sendable {
     }
 
     public mutating func reset(hostURL: String = "") {
+        pendingPairFragmentActive = false
+        pendingPairFragmentBuffer = ""
         hostURLEditor.reset(text: Self.sanitizeHostOrigin(hostURL))
         codeEditor.undoDisabled = true
+        codeEditor.killRingDisabled = true
         codeEditor.reset(text: "")
         focusedField = .code
         statusMessage = nil
@@ -889,10 +1036,31 @@ public struct PairHostSheetState: Equatable, Sendable {
         pattern: #"(?:^|[#?&])pair=([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])"#,
         options: [.caseInsensitive]
     )
+    private static let partialPairParamRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[#?&])(pair-code|pair)=([^\r\n]*)"#,
+        options: [.caseInsensitive]
+    )
     private static let standaloneKeyRegex = try? NSRegularExpression(
         pattern: #"(?:^|[^0-9a-fA-F])([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])"#,
         options: []
     )
+
+    private static func extractPartialPairFragment(from text: String) -> (cleanPrefix: String, targetLength: Int, tail: String)? {
+        guard let regex = partialPairParamRegex else { return nil }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: full),
+              match.numberOfRanges > 2,
+              let fullRange = Range(match.range, in: text),
+              let keyRange = Range(match.range(at: 1), in: text),
+              let valRange = Range(match.range(at: 2), in: text) else {
+            return nil
+        }
+        let prefix = String(text[..<fullRange.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let key = text[keyRange].lowercased()
+        let targetLen = (key == "pair-code") ? pairTokenLength : directKeyLength
+        let tail = String(text[valRange])
+        return (cleanPrefix: prefix, targetLength: targetLen, tail: tail)
+    }
 
     private static func firstCapture(_ regex: NSRegularExpression?, in text: String) -> String? {
         guard let regex else { return nil }
@@ -919,19 +1087,58 @@ public struct PairHostSheetState: Equatable, Sendable {
         return firstCapture(standaloneKeyRegex, in: text)
     }
 
+    private static func hasExplicitHostPrefix(in text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sepIdx = trimmed.firstIndex(where: { $0 == "#" || $0 == "?" }) else {
+            return false
+        }
+        let prefix = String(trimmed[..<sepIdx]).trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !prefix.isEmpty else { return false }
+        let lower = prefix.lowercased()
+        if lower.hasPrefix("pair-code=") || lower.hasPrefix("pair=") { return false }
+        return true
+    }
+
     private static func extractOrigin(from text: String) -> String? {
-        guard text.contains("://"),
-              let url = URL(string: text),
-              let scheme = url.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("://") {
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let host = url.host?.lowercased(),
+                  !host.isEmpty else {
+                return nil
+            }
+            if let port = url.port {
+                return "\(scheme)://\(host):\(port)"
+            }
+            return "\(scheme)://\(host)"
+        }
+        // Also recognize scheme-less host prefixes before `#`/`?` (e.g., `b.tailnet.ts.net/#pair-code=<32hex>`
+        // or `localhost:4317/#pair-code=<32hex>`) so pasting them into either field NEVER silently keeps the previous host.
+        guard let sepIdx = trimmed.firstIndex(where: { $0 == "#" || $0 == "?" }) else {
+            return nil
+        }
+        let rawPrefix = String(trimmed[..<sepIdx]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !rawPrefix.isEmpty,
+              !rawPrefix.contains(where: { $0.isWhitespace }) else {
+            return nil
+        }
+        let lower = rawPrefix.lowercased()
+        if lower.hasPrefix("pair-code=") || lower.hasPrefix("pair=") { return nil }
+        guard lower.contains(".") || lower.contains(":") || lower == "localhost" else { return nil }
+        let defaultScheme = (lower == "localhost" || lower.hasPrefix("localhost:") || lower == "127.0.0.1" || lower.hasPrefix("127.0.0.1:"))
+            ? "http"
+            : "https"
+        guard let url = URL(string: "\(defaultScheme)://\(rawPrefix)"),
               let host = url.host?.lowercased(),
               !host.isEmpty else {
             return nil
         }
         if let port = url.port {
-            return "\(scheme)://\(host):\(port)"
+            return "\(defaultScheme)://\(host):\(port)"
         }
-        return "\(scheme)://\(host)"
+        return "\(defaultScheme)://\(host)"
     }
 }
 
@@ -959,11 +1166,24 @@ public struct ModalSheetHitRegion: Equatable, Sendable {
     public let rectPt: CGRect
     public let action: ModalSheetHitAction
     public let isEnabled: Bool
+    public let controlKey: String?
+    public let accessibilityLabel: String?
+    public let semantics: ControlSemantics
 
-    public init(rectPt: CGRect, action: ModalSheetHitAction, isEnabled: Bool = true) {
+    public init(
+        rectPt: CGRect,
+        action: ModalSheetHitAction,
+        isEnabled: Bool = true,
+        controlKey: String? = nil,
+        accessibilityLabel: String? = nil,
+        semantics: ControlSemantics = .button
+    ) {
         self.rectPt = rectPt
         self.action = action
         self.isEnabled = isEnabled
+        self.controlKey = controlKey
+        self.accessibilityLabel = accessibilityLabel
+        self.semantics = semantics
     }
 }
 
@@ -1038,10 +1258,23 @@ public enum ModalSheetsView {
         // Scrim outside sheet dismisses; interior non-control space preserves prompt focus; × button dismisses
         hits.append(ModalSheetHitRegion(
             rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
-            action: .dismissSheet
+            action: .dismissSheet,
+            controlKey: "modal:scrim"
         ))
         hits.append(ModalSheetHitRegion(rectPt: sheetBounds, action: .focusNewSessionPrompt))
-        hits.append(ModalSheetHitRegion(rectPt: chrome.closeRect, action: .dismissSheet))
+        hits.append(ModalSheetHitRegion(
+            rectPt: chrome.closeRect,
+            action: .dismissSheet,
+            controlKey: "modal:close",
+            accessibilityLabel: "Close New Session"
+        ))
+        ctx.addAXStaticText(
+            id: "modal-ns-title",
+            region: .modal,
+            text: subtitle.map { "New Session · \($0)" } ?? "New Session",
+            rectPt: CGRect(x: CGFloat(sheetX + 22), y: CGFloat(sheetY + 14), width: CGFloat(sheetW - 72), height: CGFloat(headerH - 20)),
+            isHeading: true
+        )
 
         let padX: Float = 22
         let innerX = sheetX + padX
@@ -1136,7 +1369,13 @@ public enum ModalSheetsView {
                 role: .mono, sizePt: 11.8,
                 color: pal.skyTextPrimary, opacity: 0.94, clipPx: sheetClip
             )
-            hits.append(ModalSheetHitRegion(rectPt: folderBarRect, action: .toggleNewSessionFolderBrowser))
+            hits.append(ModalSheetHitRegion(
+                rectPt: folderBarRect,
+                action: .toggleNewSessionFolderBrowser,
+                controlKey: "modal:ns-folder-bar",
+                accessibilityLabel: "Workspace folder: \(displayPath)",
+                semantics: .disclosure(expanded: sheet.folderBrowserOpen)
+            ))
         }
 
         let browseX = innerX + folderBarW + 6
@@ -1147,7 +1386,13 @@ public enum ModalSheetsView {
             tone: .neutral,
             clipPx: sheetClip
         )
-        hits.append(ModalSheetHitRegion(rectPt: browseRect, action: .toggleNewSessionFolderBrowser))
+        hits.append(ModalSheetHitRegion(
+            rectPt: browseRect,
+            action: .toggleNewSessionFolderBrowser,
+            controlKey: "modal:ns-browse",
+            accessibilityLabel: sheet.folderBrowserOpen ? "Done browsing folders" : "Browse workspaces",
+            semantics: .disclosure(expanded: sheet.folderBrowserOpen)
+        ))
 
         if sheet.folderBrowserOpen {
             // Inline pure-Metal Directory & Workspace Browser (works over Tailscale & localhost)
@@ -1319,7 +1564,12 @@ public enum ModalSheetsView {
                     amberAccent: false,
                     clipPx: sheetClip
                 )
-                hits.append(ModalSheetHitRegion(rectPt: chipRect, action: .selectNewSessionFolder(idx)))
+                hits.append(ModalSheetHitRegion(
+                    rectPt: chipRect,
+                    action: .selectNewSessionFolder(idx),
+                    accessibilityLabel: "Folder: \(folderShortName(raw))",
+                    semantics: .radioOption(selected: isSelected, groupId: "ns-folder-chips")
+                ))
                 chipX += Float(chipRect.width) + 6
             }
         }
@@ -1342,7 +1592,13 @@ public enum ModalSheetsView {
             clipPx: sheetClip
         )
         for (idx, rect) in backendRects.enumerated() {
-            hits.append(ModalSheetHitRegion(rectPt: rect, action: .selectNewSessionBackend(idx)))
+            let label = idx < sheet.backends.count ? sheet.backends[idx].label : "Backend"
+            hits.append(ModalSheetHitRegion(
+                rectPt: rect,
+                action: .selectNewSessionBackend(idx),
+                accessibilityLabel: "Backend: \(label)",
+                semantics: .radioOption(selected: idx == sheet.selectedBackendIndex, groupId: "ns-backend")
+            ))
         }
 
         cy += 32 + sectionGap
@@ -1364,7 +1620,13 @@ public enum ModalSheetsView {
             clipPx: sheetClip
         )
         for (idx, rect) in modeRects.enumerated() {
-            hits.append(ModalSheetHitRegion(rectPt: rect, action: .selectNewSessionMode(idx)))
+            let label = idx < sheet.modes.count ? sheet.modes[idx].label : "Mode"
+            hits.append(ModalSheetHitRegion(
+                rectPt: rect,
+                action: .selectNewSessionMode(idx),
+                accessibilityLabel: "Permission Mode: \(label)",
+                semantics: .radioOption(selected: idx == sheet.selectedModeIndex, groupId: "ns-mode")
+            ))
         }
 
         cy += 32 + sectionGap
@@ -1418,7 +1680,8 @@ public enum ModalSheetsView {
             lineHeightPt: 18.0,
             isMultiline: true,
             scrollX: 0,
-            scrollY: promptRender.clampedScrollY
+            scrollY: promptRender.clampedScrollY,
+            layout: promptRender.layout
         ))
         hits.append(ModalSheetHitRegion(rectPt: promptRect, action: .focusNewSessionPrompt))
 
@@ -1432,6 +1695,13 @@ public enum ModalSheetsView {
                 x: innerX + 2, y: cy,
                 role: .medium, sizePt: 11.2,
                 color: pal.badRose, opacity: 0.96, clipPx: sheetClip
+            )
+            ctx.addAXStaticText(
+                id: "modal-ns-error",
+                region: .modal,
+                text: err,
+                rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: 18),
+                isError: true
             )
         }
 
@@ -1458,7 +1728,12 @@ public enum ModalSheetsView {
             tone: .neutral,
             clipPx: sheetClip
         )
-        hits.append(ModalSheetHitRegion(rectPt: cancelRect, action: .dismissSheet))
+        hits.append(ModalSheetHitRegion(
+            rectPt: cancelRect,
+            action: .dismissSheet,
+            controlKey: "modal:cancel",
+            accessibilityLabel: "Cancel"
+        ))
 
         let ctaRect = UIPrimitives.drawPrimaryButton(
             ctx: ctx,
@@ -1467,7 +1742,13 @@ public enum ModalSheetsView {
             enabled: sheet.canSubmit,
             clipPx: sheetClip
         )
-        hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitNewSession, isEnabled: sheet.canSubmit))
+        hits.append(ModalSheetHitRegion(
+            rectPt: ctaRect,
+            action: .submitNewSession,
+            isEnabled: sheet.canSubmit,
+            controlKey: "modal:ns-submit",
+            accessibilityLabel: ctaLabel
+        ))
 
         return (hitRegions: hits, promptFieldRectPt: promptRect)
     }
@@ -1530,13 +1811,26 @@ public enum ModalSheetsView {
 
         hits.append(ModalSheetHitRegion(
             rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
-            action: .dismissSheet
+            action: .dismissSheet,
+            controlKey: "modal:scrim"
         ))
         hits.append(ModalSheetHitRegion(
             rectPt: sheetBounds,
             action: sheet.focusedField == .hostURL ? .focusPairHostURL : .focusPairCode
         ))
-        hits.append(ModalSheetHitRegion(rectPt: chrome.closeRect, action: .dismissSheet))
+        hits.append(ModalSheetHitRegion(
+            rectPt: chrome.closeRect,
+            action: .dismissSheet,
+            controlKey: "modal:close",
+            accessibilityLabel: "Close Pair Host"
+        ))
+        ctx.addAXStaticText(
+            id: "modal-pair-title",
+            region: .modal,
+            text: "Pair Host",
+            rectPt: CGRect(x: CGFloat(sheetX + 22), y: CGFloat(sheetY + 14), width: CGFloat(sheetW - 72), height: 26),
+            isHeading: true
+        )
 
         let padX: Float = 22
         let innerX = sheetX + padX
@@ -1630,6 +1924,12 @@ public enum ModalSheetsView {
             x: innerX + 2, y: cy,
             role: .regular, sizePt: 10.4,
             color: pal.skyTextMuted, opacity: 0.68, clipPx: sheetClip
+        )
+        ctx.addAXStaticText(
+            id: "modal-pair-hint",
+            region: .modal,
+            text: "Paste a #pair-code link to auto-fill both. Tailscale .ts.net or localhost.",
+            rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: 16)
         )
         cy += 14 + sectionGap
 
@@ -1871,6 +2171,13 @@ public enum ModalSheetsView {
                 role: .medium, sizePt: 11.4,
                 color: msgColor, opacity: 0.96, clipPx: sheetClip
             )
+            ctx.addAXStaticText(
+                id: "modal-pair-status",
+                region: .modal,
+                text: msg,
+                rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(cy + codeH + 10), width: CGFloat(innerW), height: 18),
+                isError: sheet.isError
+            )
         }
 
         // 6. Clean footer: Cancel + Monochrome Primary CTA (zero shortcut legend)
@@ -1902,7 +2209,12 @@ public enum ModalSheetsView {
             tone: .neutral,
             clipPx: sheetClip
         )
-        hits.append(ModalSheetHitRegion(rectPt: cancelRect, action: .dismissSheet))
+        hits.append(ModalSheetHitRegion(
+            rectPt: cancelRect,
+            action: .dismissSheet,
+            controlKey: "modal:cancel",
+            accessibilityLabel: "Cancel"
+        ))
 
         // Single source of truth for CTA enabled state (P2-6): matches `submitPairHostSheet()` validation!
         let ctaReady = sheet.canSubmit
@@ -1913,7 +2225,13 @@ public enum ModalSheetsView {
             enabled: ctaReady,
             clipPx: sheetClip
         )
-        hits.append(ModalSheetHitRegion(rectPt: ctaRect, action: .submitPairCode, isEnabled: ctaReady))
+        hits.append(ModalSheetHitRegion(
+            rectPt: ctaRect,
+            action: .submitPairCode,
+            isEnabled: ctaReady,
+            controlKey: "modal:pair-submit",
+            accessibilityLabel: ctaLabel
+        ))
 
         let activeRect = sheet.focusedField == .hostURL ? hostWellRect : codeSectionRect
         return (hitRegions: hits, promptFieldRectPt: activeRect)

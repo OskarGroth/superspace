@@ -148,8 +148,16 @@ public enum ApprovalCardView {
         ctx.hitRegions.append(HitRegion(
             rectPt: CGRect(x: CGFloat(cardX), y: CGFloat(cardY), width: CGFloat(cardW), height: CGFloat(bodyH)),
             action: .artifactArea,
-            accessibilityLabel: "Approval card"
+            accessibilityLabel: "Approval card",
+            region: .approval
         ))
+        ctx.addAXStaticText(
+            id: "approval:title:\(req.requestId)",
+            region: .approval,
+            text: headerTitle,
+            rectPt: CGRect(x: CGFloat(cardX + 29), y: CGFloat(cardY + 13), width: CGFloat(max(60, innerW - 16)), height: CGFloat(max(1, headerLines.count) * 18)),
+            isHeading: true
+        )
 
         // Header: warm-amber dot + "Allow Bash to list localization languages..."
         let beaconCol = req.ended ? pal.badRose : pal.warnAmber
@@ -288,7 +296,12 @@ public enum ApprovalCardView {
                     )
                     ctx.drawLine(opt.label, x: ox + 9, y: cy + 7.5, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip)
                     if !req.ended {
-                        ctx.hitRegions.append(HitRegion(rectPt: oRect, action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label, revision: req.revision, ended: false)))
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: oRect,
+                            action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label, revision: req.revision, ended: false),
+                            region: .approval,
+                            semantics: .radioOption(selected: isPicked, groupId: "approval-q-\(req.requestId)-\(q.question)")
+                        ))
                     }
                     ox += ow + 6
                 }
@@ -307,7 +320,7 @@ public enum ApprovalCardView {
             let rect = CGRect(x: CGFloat(bx), y: CGFloat(btnY), width: CGFloat(bw), height: CGFloat(btnH))
             ctx.addSolidRect(x: bx, y: btnY, w: bw, h: btnH, radius: 8, fill: fill, border: .zero, borderWidth: 0, opacity: 1.0, clipPx: cardClip)
             ctx.drawLine(label, x: bx + 10, y: btnY + 6, role: .semibold, sizePt: 11.5, color: textColor, opacity: 1.0, clipPx: cardClip)
-            ctx.hitRegions.append(HitRegion(rectPt: rect, action: action))
+            ctx.hitRegions.append(HitRegion(rectPt: rect, action: action, region: .approval))
             bx += bw + 7
         }
 
@@ -376,11 +389,11 @@ public enum ApprovalCardView {
         hitClipRect: CGRect? = nil,
         interactive: Bool = true
     ) -> Float {
-        func appendClippedHit(_ rect: CGRect, action: HitAction, label: String? = nil) {
+        func appendClippedHit(_ rect: CGRect, action: HitAction, label: String? = nil, semantics: ControlSemantics = .button) {
             guard interactive && alpha > 0.5 else { return }
             let clipped = hitClipRect.map { rect.intersection($0) } ?? rect
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot, semantics: semantics))
         }
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -650,7 +663,8 @@ public enum ApprovalCardView {
                         appendClippedHit(
                             oRect,
                             action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label, revision: req.revision, ended: false),
-                            label: opt.label
+                            label: opt.label,
+                            semantics: .radioOption(selected: isPicked, groupId: "approval-q-\(req.requestId)-\(q.question)")
                         )
                     }
                     ox += ow + 6

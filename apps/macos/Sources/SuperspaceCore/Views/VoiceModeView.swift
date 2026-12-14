@@ -267,7 +267,7 @@ public enum VoiceModeView {
             opacity: (state.voiceModeShowCaptions ? 0.90 : 0.74) * alpha
         )
         if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: capRect, action: .voiceModeToggleCaptions))
+            ctx.hitRegions.append(HitRegion(rectPt: capRect, action: .voiceModeToggleCaptions, region: .voiceMode, semantics: .switchToggle(isOn: state.voiceModeShowCaptions)))
         }
         rightX -= (capW + 8)
 
@@ -290,7 +290,7 @@ public enum VoiceModeView {
             opacity: 0.88 * alpha
         )
         if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: personaRect, action: .voiceModeCyclePersona, accessibilityLabel: "Voice persona: \(personaLabel)"))
+            ctx.hitRegions.append(HitRegion(rectPt: personaRect, action: .voiceModeCyclePersona, accessibilityLabel: "Voice persona: \(personaLabel)", region: .voiceMode))
         }
         rightX -= (personaW + 8)
 
@@ -314,7 +314,7 @@ public enum VoiceModeView {
             opacity: 0.90 * alpha
         )
         if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: pulseRect, action: .triggerVoicePulse, accessibilityLabel: "Voice Pulse brief"))
+            ctx.hitRegions.append(HitRegion(rectPt: pulseRect, action: .triggerVoicePulse, accessibilityLabel: "Voice Pulse brief", region: .voiceMode))
         }
         rightX -= (pulseW + 8)
 
@@ -354,7 +354,7 @@ public enum VoiceModeView {
                 opacity: ((state.voiceModePeekVisible || showPeekCue) ? 0.92 : 0.78) * alpha
             )
             if interactive {
-                ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .voiceModeTogglePeek, accessibilityLabel: peekLabel))
+                ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .voiceModeTogglePeek, accessibilityLabel: peekLabel, region: .voiceMode, semantics: .switchToggle(isOn: state.voiceModePeekVisible)))
             }
         }
 
@@ -446,7 +446,7 @@ public enum VoiceModeView {
             )
 
             if interactive {
-                ctx.hitRegions.append(HitRegion(rectPt: orbRect, action: .voiceModeOrbTap))
+                ctx.hitRegions.append(HitRegion(rectPt: orbRect, action: .voiceModeOrbTap, region: .voiceMode))
             }
         }
 
@@ -622,7 +622,7 @@ public enum VoiceModeView {
         }
 
         if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .voiceModeToggleMute))
+            ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .voiceModeToggleMute, region: .voiceMode, semantics: .switchToggle(isOn: !state.voiceModeMuted)))
         }
 
         // Right button: Close (`×`)
@@ -655,7 +655,7 @@ public enum VoiceModeView {
             opacity: 0.86 * alpha
         )
         if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .exitVoiceMode))
+            ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .exitVoiceMode, region: .voiceMode))
         }
 
         ctx.activeLayer = prevLayer
@@ -768,6 +768,13 @@ public enum VoiceModeView {
             opacity: 0.96 * alpha,
             clipPx: cardClip
         )
+        ctx.addAXStaticText(
+            id: "voice:card-title:\(target.id)",
+            region: .voiceMode,
+            text: target.title.isEmpty ? "Update" : target.title,
+            rectPt: CGRect(x: CGFloat(x + padX), y: CGFloat(y + 28), width: CGFloat(innerW), height: 20),
+            isHeading: true
+        )
 
         // Row 3: concise 1–2 line summary (`11.8pt .regular`, muted — never clips mid-sentence)
         let summaryText = target.summary.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -867,7 +874,8 @@ public enum VoiceModeView {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: rowRect,
                         action: .submitDecisionChoice(artifactId: artId, optionId: opt.id, expectedRevision: artRev),
-                        accessibilityLabel: "Choose option \(idx + 1): \(opt.label)"
+                        accessibilityLabel: "Choose option \(idx + 1): \(opt.label)",
+                        region: .voiceMode
                     ))
                 }
                 nextBtnY += optH + gap
@@ -918,7 +926,7 @@ public enum VoiceModeView {
                 clipPx: cardClip
             )
             if interactive {
-                ctx.hitRegions.append(HitRegion(rectPt: rect, action: item.action, accessibilityLabel: item.a11y))
+                ctx.hitRegions.append(HitRegion(rectPt: rect, action: item.action, accessibilityLabel: item.a11y, region: .voiceMode))
             }
             bx += bw + 8
         }

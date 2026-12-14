@@ -189,7 +189,9 @@ public enum SkyOverlayView {
             if cardsReveal > 0.6 {
                 ctx.hitRegions.append(HitRegion(
                     rectPt: CGRect(x: CGFloat(backX), y: CGFloat(backY), width: CGFloat(backW), height: CGFloat(max(26, backH))),
-                    action: .toggleDeckFan
+                    action: .toggleDeckFan,
+                    region: .composer,
+                    semantics: .disclosure(expanded: state.skyDeckFanned)
                 ))
             }
         }
@@ -408,7 +410,11 @@ public enum SkyOverlayView {
                     if canHit {
                         ctx.hitRegions.append(HitRegion(
                             rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(hudIconW + 16), height: CGFloat(hitH)),
-                            action: .executePaletteItem(.toggleHud)
+                            action: .executePaletteItem(.toggleHud),
+                            accessibilityLabel: "Toggle Telemetry HUD",
+                            controlKey: "topbar:hud",
+                            region: .topBar,
+                            semantics: .switchToggle(isOn: hudActive)
                         ))
                     }
                 }
@@ -438,7 +444,10 @@ public enum SkyOverlayView {
                     if canHit {
                         ctx.hitRegions.append(HitRegion(
                             rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(settingsW + 16), height: CGFloat(hitH)),
-                            action: .toggleSettings
+                            action: .toggleSettings,
+                            accessibilityLabel: "Settings",
+                            region: .topBar,
+                            semantics: .switchToggle(isOn: isSettingsOpen)
                         ))
                     }
                 }
@@ -461,7 +470,10 @@ public enum SkyOverlayView {
                         if canHit {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(pairW + 16), height: CGFloat(hitH)),
-                                action: .promptPairing
+                                action: .promptPairing,
+                                accessibilityLabel: "Pair Host",
+                                controlKey: "topbar:pair",
+                                region: .topBar
                             ))
                         }
                     }
@@ -491,7 +503,10 @@ public enum SkyOverlayView {
                     if canHit {
                         ctx.hitRegions.append(HitRegion(
                             rectPt: CGRect(x: CGFloat(rx - 6), y: 0, width: CGFloat(hostGroupW + 12), height: CGFloat(hitH)),
-                            action: .promptPairing
+                            action: .promptPairing,
+                            accessibilityLabel: "Host: \(rawShortHost) (\(state.connected ? "Connected" : "Offline"))",
+                            controlKey: "topbar:host",
+                            region: .topBar
                         ))
                     }
                 }
@@ -539,7 +554,10 @@ public enum SkyOverlayView {
                     if canHit {
                         ctx.hitRegions.append(HitRegion(
                             rectPt: CGRect(x: CGFloat(rx - 8), y: 0, width: CGFloat(totalW + 16), height: CGFloat(hitH)),
-                            action: .toggleSlot(kind)
+                            action: .toggleSlot(kind),
+                            accessibilityLabel: kind.label,
+                            region: .topBar,
+                            semantics: .switchToggle(isOn: isActive)
                         ))
                     }
                 }
@@ -561,7 +579,9 @@ public enum SkyOverlayView {
                         if canHit {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(splitW + 16), height: CGFloat(hitH)),
-                                action: .toggleFullscreen
+                                action: .toggleFullscreen,
+                                accessibilityLabel: "Exit Fullscreen",
+                                region: .topBar
                             ))
                         }
                         lx += splitW + 22
@@ -601,7 +621,9 @@ public enum SkyOverlayView {
                         if canHit {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(projW + 16), height: CGFloat(hitH)),
-                                action: .toggleCommandPalette
+                                action: .toggleCommandPalette,
+                                accessibilityLabel: "Command Palette · \(rawProject)",
+                                region: .topBar
                             ))
                         }
                         lx += projW + 22
@@ -654,7 +676,10 @@ public enum SkyOverlayView {
                             if canHit {
                                 ctx.hitRegions.append(HitRegion(
                                     rectPt: CGRect(x: CGFloat(lx - 6), y: 0, width: CGFloat(pw + 12), height: CGFloat(hitH)),
-                                    action: .activatePreviewPort(p.port)
+                                    action: .activatePreviewPort(p.port),
+                                    accessibilityLabel: "Preview Port \(p.port)",
+                                    region: .topBar,
+                                    semantics: .radioOption(selected: isAct, groupId: "preview-ports")
                                 ))
                             }
                             lx += pw + 16
@@ -705,7 +730,9 @@ public enum SkyOverlayView {
                                 ctx.hitRegions.append(HitRegion(
                                     rectPt: CGRect(x: segRect.minX, y: 0, width: segRect.width, height: CGFloat(hitH)),
                                     action: .setWebPreviewViewportMode(mode),
-                                    accessibilityLabel: "\(mode.label) viewport"
+                                    accessibilityLabel: "\(mode.label) viewport",
+                                    region: .topBar,
+                                    semantics: .radioOption(selected: isSelected, groupId: "web-viewport")
                                 ))
                             }
                             segX += sw
@@ -733,7 +760,8 @@ public enum SkyOverlayView {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: CGRect(x: CGFloat(lx - 4), y: 0, width: CGFloat(snapW + 8), height: CGFloat(hitH)),
                                 action: .snapWebPreviewToChat,
-                                accessibilityLabel: "Snap web preview to chat"
+                                accessibilityLabel: "Snap web preview to chat",
+                                region: .topBar
                             ))
                         }
                         lx += snapW + 14
@@ -760,7 +788,9 @@ public enum SkyOverlayView {
                         if canHit {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(aw + 16), height: CGFloat(hitH)),
-                                action: item.action
+                                action: item.action,
+                                accessibilityLabel: item.label,
+                                region: .topBar
                             ))
                         }
                         lx += aw + 18
@@ -801,7 +831,12 @@ public enum SkyOverlayView {
                     glassStrength: 0.92
                 )
                 ctx.drawLine(mode.shortLabel, x: px + 8, y: py + 5.5, role: isSel ? .semibold : .medium, sizePt: 10.5, color: isSel ? pal.skyTextPrimary : pal.skyTextMuted, opacity: shaderSlotOpacity)
-                ctx.hitRegions.append(HitRegion(rectPt: mRect, action: .selectScene(mode)))
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: mRect,
+                    action: .selectScene(mode),
+                    region: .slot,
+                    semantics: .radioOption(selected: isSel, groupId: "shader-mode")
+                ))
                 px += w + 5
             }
         }
@@ -962,7 +997,12 @@ public enum SkyOverlayView {
                     role: .semibold, sizePt: 11.5,
                     color: pal.skyTextMuted, opacity: 0.95, clipPx: chipClip
                 )
-                ctx.hitRegions.append(HitRegion(rectPt: dismissRect, action: .removePendingAttachment(att.id)))
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: dismissRect,
+                    action: .removePendingAttachment(att.id),
+                    accessibilityLabel: "Remove \(att.name)",
+                    region: .composer
+                ))
 
                 chipX += clampedChipW + 6
             }
@@ -1091,17 +1131,23 @@ public enum SkyOverlayView {
                     orbHitRect = summonHitRect
                     ctx.hitRegions.append(HitRegion(
                         rectPt: summonHitRect,
-                        action: state.voiceModeActive ? .voiceModeOrbTap : .toggleSpaceSummon
+                        action: state.voiceModeActive ? .voiceModeOrbTap : .toggleSpaceSummon,
+                        region: .composer
                     ))
                 } else if expClamped > 0.5 {
                     let fsHitRect = orbRect.insetBy(dx: -4, dy: -4)
                     orbHitRect = fsHitRect
-                    ctx.hitRegions.append(HitRegion(rectPt: fsHitRect, action: .toggleSkyCards))
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: fsHitRect,
+                        action: .toggleSkyCards,
+                        region: .composer,
+                        semantics: .switchToggle(isOn: state.skyCardsVisible)
+                    ))
                 } else if !hasApprovalCard {
                     let pokePad: CGFloat = (flightT > 0.4) ? 6 : 4
                     let pokeHitRect = orbRect.insetBy(dx: -pokePad, dy: -pokePad)
                     orbHitRect = pokeHitRect
-                    ctx.hitRegions.append(HitRegion(rectPt: pokeHitRect, action: .tapCompanionOrb))
+                    ctx.hitRegions.append(HitRegion(rectPt: pokeHitRect, action: .tapCompanionOrb, region: .composer))
                 }
             }
 
@@ -1187,7 +1233,7 @@ public enum SkyOverlayView {
                     )
                     ctx.drawLine("×", x: Float(closeRect.minX) + 6.5, y: Float(closeRect.minY) + 3.5, role: .medium, sizePt: 12.5, color: pal.skyTextMuted, opacity: 0.92 * pillContentReveal)
                     if pillContentReveal > 0.5 {
-                        ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .exitVoiceMode))
+                        ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .exitVoiceMode, region: .composer))
                     }
                     rightEdge -= (closeW + 6)
 
@@ -1200,7 +1246,7 @@ public enum SkyOverlayView {
                     )
                     ctx.drawLine(spaceLbl, x: Float(sRect.minX) + 8, y: Float(sRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92 * pillContentReveal)
                     if pillContentReveal > 0.5 {
-                        ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon))
+                        ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon, region: .composer))
                     }
                     rightEdge -= (sW + 6)
 
@@ -1227,7 +1273,12 @@ public enum SkyOverlayView {
                         role: .medium, sizePt: 11, color: muteCol, opacity: (isHot ? 0.98 : 0.72) * pillContentReveal
                     )
                     if pillContentReveal > 0.5 {
-                        ctx.hitRegions.append(HitRegion(rectPt: muteRect, action: .voiceModeToggleMute))
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: muteRect,
+                            action: .voiceModeToggleMute,
+                            region: .composer,
+                            semantics: .switchToggle(isOn: !state.voiceModeMuted)
+                        ))
                     }
                     rightEdge -= (muteW + 6)
                 } else {
@@ -1242,7 +1293,7 @@ public enum SkyOverlayView {
                     )
                     ctx.drawLine("↑", x: Float(sendRect.minX) + 9, y: Float(sendRect.minY) + 5, role: .semibold, sizePt: 13, color: sendInk, opacity: pillContentReveal)
                     if pillContentReveal > 0.5 {
-                        ctx.hitRegions.append(HitRegion(rectPt: sendRect, action: .sendPrompt))
+                        ctx.hitRegions.append(HitRegion(rectPt: sendRect, action: .sendPrompt, region: .composer))
                     }
                     rightEdge -= 32
                 } else {
@@ -1267,7 +1318,7 @@ public enum SkyOverlayView {
                         )
                         ctx.drawLine(spaceLbl, x: Float(sRect.minX) + 8, y: Float(sRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92 * pillContentReveal)
                         if pillContentReveal > 0.5 {
-                            ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon))
+                            ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon, region: .composer))
                         }
                         rightEdge -= (sW + 6)
                     } else if expClamped > 0.5 {
@@ -1282,7 +1333,8 @@ public enum SkyOverlayView {
                         if pillContentReveal > 0.5 {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: cRect,
-                                action: state.skyCardsVisible ? .toggleDeckFan : .toggleSkyCards
+                                action: state.skyCardsVisible ? .toggleDeckFan : .toggleSkyCards,
+                                region: .composer
                             ))
                         }
                         rightEdge -= (cW + 6)
@@ -1323,7 +1375,8 @@ public enum SkyOverlayView {
                                 ctx.hitRegions.append(HitRegion(
                                     rectPt: clipped,
                                     action: chip.action,
-                                    accessibilityLabel: chip.axLabel
+                                    accessibilityLabel: chip.axLabel,
+                                    region: .composer
                                 ))
                             }
                         }
@@ -1374,7 +1427,12 @@ public enum SkyOverlayView {
                     )
                 }
                 if pillContentReveal > 0.5 {
-                    ctx.hitRegions.append(HitRegion(rectPt: micRect, action: .toggleVoice))
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: micRect,
+                        action: .toggleVoice,
+                        region: .composer,
+                        semantics: .switchToggle(isOn: state.voiceRecording)
+                    ))
                 }
                 rightEdge -= (micW + 4)
 
@@ -1394,7 +1452,7 @@ public enum SkyOverlayView {
                     maxBarHeight: 11.5
                 )
                 if pillContentReveal > 0.5 {
-                    ctx.hitRegions.append(HitRegion(rectPt: vmRect, action: .enterVoiceMode))
+                    ctx.hitRegions.append(HitRegion(rectPt: vmRect, action: .enterVoiceMode, region: .composer))
                 }
                 rightEdge -= (vmW + 6)
                 } // end !ambientVoiceMode
@@ -1628,7 +1686,8 @@ public enum SkyOverlayView {
                 if pillContentReveal > 0.5 && !(ambientWhisper?.isNeedsYou ?? false) {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: CGRect(x: CGFloat(inputLeft - 4), y: CGFloat(cy), width: CGFloat(inputMaxW + 8), height: CGFloat(ch)),
-                        action: .focusComposer
+                        action: .focusComposer,
+                        region: .composer
                     ))
                 }
 
@@ -1735,7 +1794,10 @@ public enum SkyOverlayView {
             }
             ctx.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(popX), y: CGFloat(popY), width: CGFloat(popW), height: CGFloat(popH)),
-                action: .executePaletteItem(.toggleHud)
+                action: .executePaletteItem(.toggleHud),
+                accessibilityLabel: "Dismiss Telemetry HUD",
+                controlKey: "hud-popover:dismiss",
+                region: .topBar
             ))
         }
 
@@ -1813,7 +1875,9 @@ public enum SkyOverlayView {
         ctx.hitRegions.append(HitRegion(
             rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
             action: .dismissOrbQuickMenu,
-            accessibilityLabel: "Dismiss Companion quick actions"
+            accessibilityLabel: "Dismiss Companion quick actions",
+            controlKey: "orb-quick:scrim",
+            region: .popover
         ))
 
         // 2. Apple Liquid Glass (`mode == 1`) popover shell with soft ambient lift shadow
@@ -1977,10 +2041,18 @@ public enum SkyOverlayView {
                 color: pal.skyTextPrimary, opacity: 0.96 * workspaceAlpha, clipPx: popClip
             )
 
+            let rowSemantics: ControlSemantics = {
+                if case .toggleFollowProof = row.action {
+                    return .switchToggle(isOn: state.followProofEnabled)
+                }
+                return .button
+            }()
             ctx.hitRegions.append(HitRegion(
                 rectPt: rowRect,
                 action: row.action,
-                accessibilityLabel: row.axLabel
+                accessibilityLabel: row.axLabel,
+                region: .popover,
+                semantics: rowSemantics
             ))
         }
 

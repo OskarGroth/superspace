@@ -30,11 +30,24 @@ public enum NativeSurfaceView {
         let atlas = ctx.atlas
         var cy = y
 
-        func appendClippedHit(_ rect: CGRect, action: HitAction, label: String) {
+        func appendClippedHit(
+            _ rect: CGRect,
+            action: HitAction,
+            label: String,
+            isEnabled: Bool = true,
+            semantics: ControlSemantics = .button
+        ) {
             guard interactive && alpha > 0.5 else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(
+                rectPt: clipped,
+                action: action,
+                accessibilityLabel: label,
+                isEnabled: isEnabled,
+                region: .slot,
+                semantics: semantics
+            ))
         }
 
         // Subtle hairline separating document prose from review controls
@@ -87,6 +100,16 @@ public enum NativeSurfaceView {
                 role: .regular, sizePt: 11.5,
                 color: pal.textSecondary, opacity: alpha * 0.94, clipPx: clipPx
             )
+            let clippedBanner = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(width), height: CGFloat(bannerH)).intersection(hitClipRect)
+            if !clippedBanner.isNull {
+                ctx.addAXStaticText(
+                    id: "doc-review-retry-banner-\(artifact.id)",
+                    region: .slot,
+                    text: bannerText,
+                    rectPt: clippedBanner,
+                    isError: rawMsg?.isEmpty == false
+                )
+            }
             let retryBtnRect = UIPrimitives.drawQuietButton(
                 ctx: ctx,
                 label: retryBtnLabel,
@@ -97,13 +120,12 @@ public enum NativeSurfaceView {
                 tone: .neutral,
                 clipPx: clipPx
             )
-            if !isSubmitting {
-                appendClippedHit(
-                    retryBtnRect,
-                    action: .retryDocumentReviewDelivery(artifactId: artifact.id, revision: artifact.revision),
-                    label: "Retry delivery to agent"
-                )
-            }
+            appendClippedHit(
+                retryBtnRect,
+                action: .retryDocumentReviewDelivery(artifactId: artifact.id, revision: artifact.revision),
+                label: "Retry delivery to agent",
+                isEnabled: !isSubmitting
+            )
             cy += bannerH + 12
         }
 
@@ -225,13 +247,12 @@ public enum NativeSurfaceView {
                 enabled: !isSubmitting,
                 clipPx: clipPx
             )
-            if !isSubmitting {
-                appendClippedHit(
-                    proceedRect,
-                    action: .submitDocumentReview(artifactId: artifact.id, action: "approve", expectedRevision: artifact.revision),
-                    label: "Proceed"
-                )
-            }
+            appendClippedHit(
+                proceedRect,
+                action: .submitDocumentReview(artifactId: artifact.id, action: "approve", expectedRevision: artifact.revision),
+                label: "Proceed",
+                isEnabled: !isSubmitting
+            )
             if x + proceedW + gap + reqW <= x + width {
                 let reqRect = UIPrimitives.drawQuietButton(
                     ctx: ctx,
@@ -280,13 +301,12 @@ public enum NativeSurfaceView {
                 enabled: !isSubmitting,
                 clipPx: clipPx
             )
-            if !isSubmitting {
-                appendClippedHit(
-                    proceedRect,
-                    action: .submitDocumentReview(artifactId: artifact.id, action: "approve", expectedRevision: artifact.revision),
-                    label: "Proceed"
-                )
-            }
+            appendClippedHit(
+                proceedRect,
+                action: .submitDocumentReview(artifactId: artifact.id, action: "approve", expectedRevision: artifact.revision),
+                label: "Proceed",
+                isEnabled: !isSubmitting
+            )
 
             if x + proceedW + gap + reqW <= x + width {
                 let reqRect = UIPrimitives.drawQuietButton(
@@ -406,7 +426,8 @@ public enum NativeSurfaceView {
                     lineHeightPt: 17.5,
                     isMultiline: true,
                     scrollX: 0,
-                    scrollY: noteRender.clampedScrollY
+                    scrollY: noteRender.clampedScrollY,
+                    layout: noteRender.layout
                 ))
             }
             cy += wellH + 8
@@ -426,13 +447,12 @@ public enum NativeSurfaceView {
                 enabled: canSend,
                 clipPx: clipPx
             )
-            if canSend {
-                appendClippedHit(
-                    sendRect,
-                    action: .submitDocumentReview(artifactId: artifact.id, action: "changes_requested", expectedRevision: artifact.revision),
-                    label: "Send feedback"
-                )
-            }
+            appendClippedHit(
+                sendRect,
+                action: .submitDocumentReview(artifactId: artifact.id, action: "changes_requested", expectedRevision: artifact.revision),
+                label: "Send feedback",
+                isEnabled: canSend
+            )
 
             let cancelX = (x + sendW + gap + cancelW <= x + width) ? (x + sendW + gap) : x
             let cancelY = (x + sendW + gap + cancelW <= x + width) ? cy : (cy + 36)
@@ -494,11 +514,24 @@ public enum NativeSurfaceView {
         let atlas = ctx.atlas
         var cy = y
 
-        func appendClippedHit(_ rect: CGRect, action: HitAction, label: String) {
+        func appendClippedHit(
+            _ rect: CGRect,
+            action: HitAction,
+            label: String,
+            isEnabled: Bool = true,
+            semantics: ControlSemantics = .button
+        ) {
             guard interactive && alpha > 0.5 else { return }
             let clipped = hitClipRect.map { rect.intersection($0) } ?? rect
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(
+                rectPt: clipped,
+                action: action,
+                accessibilityLabel: label,
+                isEnabled: isEnabled,
+                region: .slot,
+                semantics: semantics
+            ))
         }
 
         let isWithdrawn = (artifact.reviewState == "withdrawn") || (payload.withdrawnAt != nil)
@@ -578,6 +611,7 @@ public enum NativeSurfaceView {
         }
 
         // 2. Question (`15pt .semibold`)
+        let qStartY = cy
         let qLines = atlas.wrapLines(
             text: payload.question,
             role: .semibold,
@@ -595,10 +629,22 @@ public enum NativeSurfaceView {
             )
             cy += 21.5
         }
+        let qRect = CGRect(x: CGFloat(x), y: CGFloat(qStartY), width: CGFloat(width), height: CGFloat(max(18, cy - qStartY)))
+        let clippedQ = hitClipRect.map { qRect.intersection($0) } ?? qRect
+        if !clippedQ.isNull && clippedQ.height >= 4 {
+            ctx.addAXStaticText(
+                id: "decision-q-\(artifact.id)",
+                region: .slot,
+                text: payload.question,
+                rectPt: clippedQ,
+                isHeading: true
+            )
+        }
         cy += 4
 
         // 3. Optional quiet reason (`12.4pt` secondary)
         if let reason = payload.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            let rStartY = cy
             let rLines = atlas.wrapLines(
                 text: reason,
                 role: .regular,
@@ -615,6 +661,16 @@ public enum NativeSurfaceView {
                     clipPx: clipPx
                 )
                 cy += 18.0
+            }
+            let rRect = CGRect(x: CGFloat(x), y: CGFloat(rStartY), width: CGFloat(width), height: CGFloat(max(16, cy - rStartY)))
+            let clippedR = hitClipRect.map { rRect.intersection($0) } ?? rRect
+            if !clippedR.isNull && clippedR.height >= 4 {
+                ctx.addAXStaticText(
+                    id: "decision-reason-\(artifact.id)",
+                    region: .slot,
+                    text: reason,
+                    rectPt: clippedR
+                )
             }
             cy += 8
         }
@@ -779,7 +835,8 @@ public enum NativeSurfaceView {
                     appendClippedHit(
                         rowRect,
                         action: .selectDecisionOption(artifactId: revSelectionKey, optionId: item.option.id),
-                        label: item.option.label
+                        label: item.option.label,
+                        semantics: .radioOption(selected: isSelected, groupId: "decision-\(revSelectionKey)")
                     )
                 }
 
@@ -802,17 +859,16 @@ public enum NativeSurfaceView {
                 enabled: canSubmit,
                 clipPx: clipPx
             )
-            if canSubmit, let selectedId = chosenOptionId {
-                appendClippedHit(
-                    ctaRect,
-                    action: .submitDecisionChoice(
-                        artifactId: artifact.id,
-                        optionId: selectedId,
-                        expectedRevision: artifact.revision
-                    ),
-                    label: ctaLabel
-                )
-            }
+            appendClippedHit(
+                ctaRect,
+                action: .submitDecisionChoice(
+                    artifactId: artifact.id,
+                    optionId: chosenOptionId ?? "",
+                    expectedRevision: artifact.revision
+                ),
+                label: ctaLabel,
+                isEnabled: canSubmit
+            )
             cy += ctaH + 10
         }
 
@@ -950,16 +1006,25 @@ public enum NativeSurfaceView {
                 atlas.truncateSingleLine(text: art.title, role: .semibold, sizePt: 18, maxWidthPt: CGFloat(contentW)),
                 x: leftX, y: y + 2, role: .semibold, sizePt: 18, color: pal.textPrimary, opacity: alpha, clipPx: artClip
             )
+            let clippedTitle = CGRect(x: CGFloat(leftX), y: CGFloat(y), width: CGFloat(contentW), height: 28).intersection(rectPt)
+            if !clippedTitle.isNull {
+                ctx.addAXStaticText(id: "surface-title-\(art.id)", region: .slot, text: art.title, rectPt: clippedTitle, isHeading: true)
+            }
         }
         cursorY += 32
 
         if let payload = art.surfacePayload {
             if let sub = payload.subtitle {
                 if scrollVP.isVisible(y: cursorY, height: 22) {
+                    let sy = drawY(cursorY)
                     ctx.drawLine(
                         atlas.truncateSingleLine(text: sub, role: .regular, sizePt: 12, maxWidthPt: CGFloat(contentW)),
-                        x: leftX, y: drawY(cursorY), role: .regular, sizePt: 12, color: pal.textMuted, opacity: alpha, clipPx: artClip
+                        x: leftX, y: sy, role: .regular, sizePt: 12, color: pal.textMuted, opacity: alpha, clipPx: artClip
                     )
+                    let clippedSub = CGRect(x: CGFloat(leftX), y: CGFloat(sy), width: CGFloat(contentW), height: 20).intersection(rectPt)
+                    if !clippedSub.isNull {
+                        ctx.addAXStaticText(id: "surface-sub-\(art.id)", region: .slot, text: sub, rectPt: clippedSub)
+                    }
                 }
                 cursorY += 24
             }
@@ -1169,7 +1234,12 @@ public enum NativeSurfaceView {
                             ctx.addSolidRect(x: px, y: cy, w: pw, h: 28, radius: 14, fill: pillFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
                             ctx.drawLine(item.label, x: px + 11, y: cy + 7, role: .medium, sizePt: 11.5, color: pal.textPrimary, opacity: alpha, clipPx: artClip)
                             if alpha > 0.5 && cy + 28 >= ay && cy <= ay + ah {
-                                ctx.hitRegions.append(HitRegion(rectPt: rect, action: .triggerSurfaceAction(action: item.action, label: item.label)))
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: rect,
+                                    action: .triggerSurfaceAction(action: item.action, label: item.label),
+                                    accessibilityLabel: item.label,
+                                    region: .slot
+                                ))
                             }
                             px += pw + 8
                         }
@@ -1213,7 +1283,7 @@ public enum NativeSurfaceView {
         } else {
             // Markdown `document` artifact (or fallback when decision JSON is absent)
             let mdBlocks = MarkdownParser.parse(art.content.isEmpty ? "Empty artifact." : art.content)
-            for mb in mdBlocks {
+            for (mbIdx, mb) in mdBlocks.enumerated() {
                 switch mb {
                 case .heading(let lvl, let txt):
                     let sz: CGFloat = lvl == 1 ? 16 : (lvl == 2 ? 14.5 : 13.5)
@@ -1221,10 +1291,15 @@ public enum NativeSurfaceView {
                     let lineH = Float(sz + 7)
                     let blockH = Float(lines.count) * lineH + 4
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
-                        var ly = drawY(cursorY)
+                        let startY = drawY(cursorY)
+                        var ly = startY
                         for ln in lines {
                             ctx.drawLine(ln, x: leftX, y: ly, role: .semibold, sizePt: sz, color: pal.textPrimary, opacity: alpha, clipPx: artClip)
                             ly += lineH
+                        }
+                        let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(contentW), height: CGFloat(blockH)).intersection(rectPt)
+                        if !clipped.isNull {
+                            ctx.addAXStaticText(id: "surface-md-\(art.id)-\(mbIdx)", region: .slot, text: txt, rectPt: clipped, isHeading: true)
                         }
                     }
                     cursorY += blockH
@@ -1232,10 +1307,15 @@ public enum NativeSurfaceView {
                     let lines = atlas.wrapLines(text: txt, role: isBold ? .medium : .regular, sizePt: 13.5, maxWidthPt: CGFloat(contentW), maxLines: 16)
                     let blockH = Float(lines.count) * 20 + 8
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
-                        var ly = drawY(cursorY)
+                        let startY = drawY(cursorY)
+                        var ly = startY
                         for ln in lines {
                             ctx.drawLine(ln, x: leftX, y: ly, role: isBold ? .medium : .regular, sizePt: 13.5, color: pal.textPrimary, opacity: alpha * 0.93, clipPx: artClip)
                             ly += 20
+                        }
+                        let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(contentW), height: CGFloat(blockH)).intersection(rectPt)
+                        if !clipped.isNull {
+                            ctx.addAXStaticText(id: "surface-md-\(art.id)-\(mbIdx)", region: .slot, text: txt, rectPt: clipped)
                         }
                     }
                     cursorY += blockH
@@ -1243,11 +1323,16 @@ public enum NativeSurfaceView {
                     let lines = atlas.wrapLines(text: txt, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, contentW - 20)), maxLines: 8)
                     let blockH = Float(lines.count) * 20 + 4
                     if scrollVP.isVisible(y: cursorY, height: blockH) {
-                        var ly = drawY(cursorY)
+                        let startY = drawY(cursorY)
+                        var ly = startY
                         ctx.drawLine(marker, x: leftX + 2, y: ly, role: .semibold, sizePt: 13.5, color: pal.accentBlue, opacity: alpha, clipPx: artClip)
                         for ln in lines {
                             ctx.drawLine(ln, x: leftX + 18, y: ly, role: .regular, sizePt: 13.5, color: pal.textPrimary, opacity: alpha * 0.93, clipPx: artClip)
                             ly += 20
+                        }
+                        let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(contentW), height: CGFloat(blockH)).intersection(rectPt)
+                        if !clipped.isNull {
+                            ctx.addAXStaticText(id: "surface-md-\(art.id)-\(mbIdx)", region: .slot, text: "\(marker) \(txt)", rectPt: clipped)
                         }
                     }
                     cursorY += blockH
@@ -1264,6 +1349,10 @@ public enum NativeSurfaceView {
                             let trunc = atlas.truncateSingleLine(text: ln, role: .mono, sizePt: 11.5, maxWidthPt: CGFloat(max(40, contentW - 24)))
                             ctx.drawSyntaxHighlightedLine(trunc, fileExtension: lang, x: leftX + 12, y: ly, sizePt: 11.5, opacity: alpha * 0.94, clipPx: artClip)
                             ly += 16.5
+                        }
+                        let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(y), width: CGFloat(contentW), height: CGFloat(boxH)).intersection(rectPt)
+                        if !clipped.isNull {
+                            ctx.addAXStaticText(id: "surface-md-\(art.id)-\(mbIdx)", region: .slot, text: lines.joined(separator: "\n"), rectPt: clipped)
                         }
                     }
                     cursorY += blockH

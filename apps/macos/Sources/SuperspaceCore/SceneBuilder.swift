@@ -310,10 +310,10 @@ public enum SceneBuilder {
                 ? Self.computeWebViewportRect(in: rectPt, mode: state.webPreviewViewportMode)
                 : rectPt
             if let activeIdx = slots.firstIndex(of: kind), presence > 0.45 {
-                ctx.hitRegions.append(HitRegion(rectPt: hitRectPt, action: .focusSlot(activeIdx)))
+                ctx.hitRegions.append(HitRegion(rectPt: hitRectPt, action: .focusSlot(activeIdx), region: .slot))
             }
             if isFS && presence > 0.45 {
-                ctx.hitRegions.append(HitRegion(rectPt: hitRectPt, action: .artifactArea))
+                ctx.hitRegions.append(HitRegion(rectPt: hitRectPt, action: .artifactArea, region: .slot))
             }
 
             switch kind {
@@ -427,7 +427,13 @@ public enum SceneBuilder {
                     hoverPointPt: state.hoverPointPt
                 )
                 for hit in settingsResult.hitRegions {
-                    ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .settingsSurfaceAction(hit.action)))
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: hit.rectPt,
+                        action: .settingsSurfaceAction(hit.action),
+                        accessibilityLabel: hit.accessibilityLabel,
+                        region: .slot,
+                        semantics: hit.semantics
+                    ))
                 }
                 settingsMaxScrollY = settingsResult.maxScrollY
             case .appWindow:
@@ -787,8 +793,7 @@ public enum SceneBuilder {
            let art = state.selectedArtifact,
            art.id == undo.artifactId,
            art.revision == undo.currentRevision,
-           art.previousRevision == undo.previousRevision,
-           !state.settingsOpen {
+           art.previousRevision == undo.previousRevision {
             let livePreviewOverridesVisual = (art.kind == "visual" && state.previewStatus.activePort != nil)
             let targetSlotRect: CGRect? = livePreviewOverridesVisual
                 ? nil
@@ -829,7 +834,8 @@ public enum SceneBuilder {
                         artifactId: undo.artifactId,
                         targetRevision: undo.previousRevision,
                         expectedRevision: undo.currentRevision
-                    )
+                    ),
+                    region: .slot
                 ))
                 ctx.activeLayer = prevLayer
             }
@@ -927,8 +933,8 @@ public enum SceneBuilder {
                 color: pal.skyTextMuted, opacity: workspaceAlpha * 0.92, clipPx: pillClip
             )
             if workspaceAlpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .acceptPendingPeekOffer, accessibilityLabel: "Peek \(offer.title)"))
-                ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .dismissPendingPeekOffer, accessibilityLabel: "Dismiss peek offer"))
+                ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .acceptPendingPeekOffer, accessibilityLabel: "Peek \(offer.title)", region: .topBar))
+                ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .dismissPendingPeekOffer, accessibilityLabel: "Dismiss peek offer", region: .topBar))
             }
             ctx.activeLayer = prevLayer
         }
@@ -982,7 +988,15 @@ public enum SceneBuilder {
                 folderSearchFocused: folderSearchFocused
             )
             for hit in result.hitRegions {
-                ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action), isEnabled: hit.isEnabled))
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: hit.rectPt,
+                    action: .modalSheetAction(hit.action),
+                    accessibilityLabel: hit.accessibilityLabel,
+                    isEnabled: hit.isEnabled,
+                    controlKey: hit.controlKey,
+                    region: .modal,
+                    semantics: hit.semantics
+                ))
             }
             modalPromptRectPt = result.promptFieldRectPt
         } else if state.pairHostSheet.isOpen {
@@ -1003,7 +1017,15 @@ public enum SceneBuilder {
                 textFieldFocused: pairFieldFocused
             )
             for hit in result.hitRegions {
-                ctx.hitRegions.append(HitRegion(rectPt: hit.rectPt, action: .modalSheetAction(hit.action), isEnabled: hit.isEnabled))
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: hit.rectPt,
+                    action: .modalSheetAction(hit.action),
+                    accessibilityLabel: hit.accessibilityLabel,
+                    isEnabled: hit.isEnabled,
+                    controlKey: hit.controlKey,
+                    region: .modal,
+                    semantics: hit.semantics
+                ))
             }
             modalPromptRectPt = result.promptFieldRectPt
         } else if commandPalette.isOpen {
@@ -1050,9 +1072,28 @@ public enum SceneBuilder {
         let sidebarTrackXPt: Float? = splitChromeAlpha > 0.5 ? (Float(sidebarRect.width) - 56.0 * expClamped) : nil
         let chatTrackXPt: Float? = (displayCount > 0 && companionPresence > 0.25 && splitChatAlpha > 0.5) ? (Float(chatRect.maxX) + 1.5) : nil
 
+        let accessibilitySnapshot = Self.buildAccessibilitySnapshot(
+            state: state,
+            commandPalette: commandPalette,
+            windowRectPt: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)),
+            sidebarRectPt: sidebarRect,
+            chatRectPt: chatRect,
+            chatViewportRectPt: chatResult.viewportRectPt,
+            composerRectPt: composerOut.inputRectPt,
+            capsuleRectPt: capsuleRect,
+            approvalCardRectPt: approvalCardRectPt,
+            commandPaletteRectPt: commandPaletteRectPt,
+            orbQuickMenuRectPt: orbQuickMenuRectPt,
+            slotRectsPt: slotRectsPt,
+            activeArtifactRectPt: activeArtifactRectPt,
+            staticTexts: ctx.axStaticTexts,
+            readOnlyTextAreas: ctx.axReadOnlyTextAreas
+        )
+
         let scene = RenderScene(
             hitRegions: ctx.hitRegions,
             secondaryTextFields: ctx.secondaryTextFields,
+            accessibilitySnapshot: accessibilitySnapshot,
             composerRectPt: composerOut.inputRectPt,
             composerCaretRectPt: composerOut.caretRectPt,
             composerDesiredHeightPt: composerOut.desiredHeightPt,
@@ -1160,5 +1201,197 @@ public enum SceneBuilder {
         let defaultX = max(minX, min(maxX, (windowW - capsuleW) * 0.5))
         let defaultY = max(minY, min(maxY, windowH - capsuleH - (28 + safeBottomPt)))
         return CGRect(x: defaultX, y: defaultY, width: capsuleW, height: capsuleH)
+    }
+
+    private static func activeSlotDisplayLabel(for state: WorkspaceState) -> (label: String, role: AXContainerRole) {
+        if state.companionSlots.contains(.settings) { return ("Settings", .scrollArea) }
+        if state.companionSlots.contains(.diffs) { return ("Changes", .scrollArea) }
+        if state.companionSlots.contains(.fileViewer) { return ("File Viewer", .scrollArea) }
+        if state.companionSlots.contains(.terminal) { return ("Terminal", .group) }
+        if state.companionSlots.contains(.surface) { return ("Artifact", .scrollArea) }
+        if state.companionSlots.contains(.flow) { return ("Flow", .scrollArea) }
+        if state.companionSlots.contains(.web) { return ("Web Preview", .group) }
+        if state.companionSlots.contains(.appWindow) { return ("Live macOS App", .scrollArea) }
+        if state.companionSlots.contains(.orchestration) { return ("Constellation", .scrollArea) }
+        if state.companionSlots.contains(.swiftui) { return ("SwiftUI Preview", .scrollArea) }
+        return ("Companion Slot", .group)
+    }
+
+    private static func buildAccessibilitySnapshot(
+        state: WorkspaceState,
+        commandPalette: CommandPaletteController,
+        windowRectPt: CGRect,
+        sidebarRectPt: CGRect,
+        chatRectPt: CGRect,
+        chatViewportRectPt: CGRect,
+        composerRectPt: CGRect,
+        capsuleRectPt: CGRect,
+        approvalCardRectPt: CGRect?,
+        commandPaletteRectPt: CGRect,
+        orbQuickMenuRectPt: CGRect?,
+        slotRectsPt: [CGRect],
+        activeArtifactRectPt: CGRect,
+        staticTexts: [AXStaticTextDescriptor],
+        readOnlyTextAreas: [AXReadOnlyTextAreaDescriptor]
+    ) -> AccessibilitySnapshot {
+        let scope = KeyboardFocusNavigator.activeScope(state: state, commandPalette: commandPalette)
+        var containers: [AXContainerDescriptor] = []
+
+        switch scope {
+        case .newSession:
+            containers.append(AXContainerDescriptor(
+                id: "container:modal:new-session",
+                region: .modal,
+                role: .sheet,
+                label: "New Session",
+                rectPt: windowRectPt
+            ))
+        case .pairHost:
+            containers.append(AXContainerDescriptor(
+                id: "container:modal:pair-host",
+                region: .modal,
+                role: .sheet,
+                label: "Connect Host",
+                rectPt: windowRectPt
+            ))
+        case .commandPalette:
+            let rect = commandPaletteRectPt.isEmpty ? windowRectPt : commandPaletteRectPt
+            containers.append(AXContainerDescriptor(
+                id: "container:modal:palette",
+                region: .modal,
+                role: .sheet,
+                label: "Command Palette",
+                rectPt: rect
+            ))
+        case .orbQuickMenu:
+            let rect = orbQuickMenuRectPt ?? capsuleRectPt
+            containers.append(AXContainerDescriptor(
+                id: "container:popover:orb-quick",
+                region: .popover,
+                role: .popover,
+                label: "Companion Quick Menu",
+                rectPt: rect
+            ))
+        case .voiceMode:
+            containers.append(AXContainerDescriptor(
+                id: "container:voice-mode",
+                region: .voiceMode,
+                role: .group,
+                label: "Voice Mode",
+                rectPt: windowRectPt
+            ))
+            if let approvalRect = approvalCardRectPt, !approvalRect.isEmpty {
+                containers.append(AXContainerDescriptor(
+                    id: "container:approval",
+                    region: .approval,
+                    role: .group,
+                    label: "Pending Approval",
+                    rectPt: approvalRect
+                ))
+            }
+            if state.voiceModePeekVisible && !activeArtifactRectPt.isEmpty {
+                let slotInfo = activeSlotDisplayLabel(for: state)
+                containers.append(AXContainerDescriptor(
+                    id: "container:slot",
+                    region: .slot,
+                    role: slotInfo.role,
+                    label: slotInfo.label,
+                    rectPt: activeArtifactRectPt
+                ))
+            }
+        case .settings:
+            let slotRect = activeArtifactRectPt.isEmpty ? windowRectPt : activeArtifactRectPt
+            containers.append(AXContainerDescriptor(
+                id: "container:slot:settings",
+                region: .slot,
+                role: .scrollArea,
+                label: "Settings",
+                rectPt: slotRect
+            ))
+        case .documentReview:
+            let slotRect = activeArtifactRectPt.isEmpty ? windowRectPt : activeArtifactRectPt
+            containers.append(AXContainerDescriptor(
+                id: "container:slot:document-review",
+                region: .slot,
+                role: .group,
+                label: "Document Review",
+                rectPt: slotRect
+            ))
+        case .main:
+            // Strict visual reading order: Top Bar -> Sidebar -> Chat Header -> Chat Stream -> Approval Card -> Composer -> Companion Slot
+            let topBarRect = CGRect(x: 0, y: 0, width: windowRectPt.width, height: 48)
+            containers.append(AXContainerDescriptor(
+                id: "container:top-bar",
+                region: .topBar,
+                role: .group,
+                label: "Top Bar",
+                rectPt: topBarRect
+            ))
+            if sidebarRectPt.width > 12 {
+                containers.append(AXContainerDescriptor(
+                    id: "container:sidebar",
+                    region: .sidebar,
+                    role: .list,
+                    label: "Sessions",
+                    rectPt: sidebarRectPt
+                ))
+            }
+            if chatRectPt.width > 24 {
+                let headerRect = CGRect(x: chatRectPt.minX, y: chatRectPt.minY, width: chatRectPt.width, height: 52)
+                containers.append(AXContainerDescriptor(
+                    id: "container:chat-header",
+                    region: .chatHeader,
+                    role: .group,
+                    label: "Thread Header",
+                    rectPt: headerRect
+                ))
+                let streamRect = chatViewportRectPt.isEmpty ? chatRectPt : chatViewportRectPt
+                containers.append(AXContainerDescriptor(
+                    id: "container:chat-body",
+                    region: .chatBody,
+                    role: .scrollArea,
+                    label: "Conversation",
+                    rectPt: streamRect
+                ))
+            }
+            if let approvalRect = approvalCardRectPt, !approvalRect.isEmpty {
+                containers.append(AXContainerDescriptor(
+                    id: "container:approval",
+                    region: .approval,
+                    role: .group,
+                    label: "Pending Approval",
+                    rectPt: approvalRect
+                ))
+            }
+            let compContainerRect = capsuleRectPt.isEmpty ? composerRectPt : capsuleRectPt
+            if !compContainerRect.isEmpty {
+                containers.append(AXContainerDescriptor(
+                    id: "container:composer",
+                    region: .composer,
+                    role: .group,
+                    label: "Composer",
+                    rectPt: compContainerRect
+                ))
+            }
+            let combinedSlotRect = slotRectsPt.reduce(CGRect.null) { $0.union($1) }
+            let resolvedSlotRect = combinedSlotRect.isNull ? activeArtifactRectPt : combinedSlotRect
+            if !resolvedSlotRect.isEmpty && !state.companionSlots.isEmpty {
+                let slotInfo = activeSlotDisplayLabel(for: state)
+                containers.append(AXContainerDescriptor(
+                    id: "container:slot",
+                    region: .slot,
+                    role: slotInfo.role,
+                    label: slotInfo.label,
+                    rectPt: resolvedSlotRect
+                ))
+            }
+        }
+
+        return AccessibilitySnapshot(
+            scope: scope,
+            containers: containers,
+            staticTexts: staticTexts,
+            readOnlyTextAreas: readOnlyTextAreas
+        )
     }
 }

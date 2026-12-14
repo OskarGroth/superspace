@@ -207,11 +207,23 @@ public enum SidebarView {
             height: CGFloat(viewportH)
         )
 
-        func appendClippedHit(_ rect: CGRect, clipTo clipRect: CGRect, action: HitAction, label: String? = nil) {
+        func appendClippedHit(
+            _ rect: CGRect,
+            clipTo clipRect: CGRect,
+            action: HitAction,
+            label: String? = nil,
+            semantics: ControlSemantics = .button
+        ) {
             guard splitChromeAlpha > 0.5 else { return }
             let clipped = rect.intersection(clipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+            ctx.hitRegions.append(HitRegion(
+                rectPt: clipped,
+                action: action,
+                accessibilityLabel: label,
+                region: .sidebar,
+                semantics: semantics
+            ))
         }
 
         // Compute exact scrollable height across ALL lineage rows + expandable Artifacts section (zero silent caps!)
@@ -356,7 +368,8 @@ public enum SidebarView {
                         chevRect,
                         clipTo: sidebarViewportRect,
                         action: .toggleSidebarSubtree(session.id),
-                        label: row.isCollapsed ? "Expand \(session.title) workers" : "Collapse \(session.title) workers"
+                        label: row.isCollapsed ? "Expand \(session.title) workers" : "Collapse \(session.title) workers",
+                        semantics: .disclosure(expanded: !row.isCollapsed)
                     )
                 }
 
@@ -434,7 +447,8 @@ public enum SidebarView {
                     selectRect,
                     clipTo: sidebarViewportRect,
                     action: .selectSession(session.id),
-                    label: session.title
+                    label: session.title,
+                    semantics: .tab(selected: isActive, groupId: "sidebar-sessions")
                 )
             }
             cursorY += rowStep
@@ -481,7 +495,8 @@ public enum SidebarView {
                         aRect,
                         clipTo: sidebarViewportRect,
                         action: .selectArtifact(art.id),
-                        label: art.title
+                        label: art.title,
+                        semantics: .tab(selected: isSel, groupId: "sidebar-artifacts")
                     )
                 }
                 cursorY += 33
@@ -505,7 +520,8 @@ public enum SidebarView {
                         toggleRect,
                         clipTo: sidebarViewportRect,
                         action: .toggleSidebarArtifactsExpanded,
-                        label: state.sidebarArtifactsExpanded ? "Show fewer artifacts" : "Show more · \(hiddenArtifactCount) artifacts"
+                        label: state.sidebarArtifactsExpanded ? "Show fewer artifacts" : "Show more · \(hiddenArtifactCount) artifacts",
+                        semantics: .disclosure(expanded: state.sidebarArtifactsExpanded)
                     )
                 }
                 cursorY += 26

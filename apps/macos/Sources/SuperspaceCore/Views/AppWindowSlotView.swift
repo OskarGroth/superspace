@@ -51,7 +51,7 @@ public enum AppWindowSlotView {
             guard alpha > 0.25 else { return }
             let clipped = rect.intersection(visibleRectPt)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action))
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, region: .slot))
         }
 
         // MARK: State 1 — Screen Recording Permission Required
@@ -82,6 +82,8 @@ public enum AppWindowSlotView {
             )
 
             var y = startY
+            ctx.addAXStaticText(id: "appwin:perm-title", region: .slot, text: titleText, rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(blockW), height: CGFloat(titleH)), isHeading: true)
+            ctx.addAXStaticText(id: "appwin:perm-body", region: .slot, text: bodyText, rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(startY + titleH + 10), width: CGFloat(blockW), height: CGFloat(bodyH)))
             for line in titleLines {
                 ctx.drawLine(
                     line,
@@ -187,6 +189,12 @@ public enum AppWindowSlotView {
             )
 
             var y = startY
+            ctx.addAXStaticText(
+                id: "appwin:connecting",
+                region: .slot,
+                text: subtitleText.map { "\(statusLine) — \($0)" } ?? statusLine,
+                rectPt: CGRect(x: CGFloat(centerX - blockW * 0.5), y: CGFloat(startY), width: CGFloat(blockW), height: CGFloat(statusH + subH))
+            )
             for line in statusLines {
                 let lw = Float(atlas.measureWidth(text: line, role: .medium, sizePt: 13.5))
                 ctx.drawLine(
@@ -323,6 +331,13 @@ public enum AppWindowSlotView {
             color: pal.textPrimary,
             opacity: alpha,
             clipPx: slotClip
+        )
+        ctx.addAXStaticText(
+            id: "appwin:title",
+            region: .slot,
+            text: "Live macOS Apps",
+            rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(headerY), width: titleMaxW, height: 26),
+            isHeading: true
         )
 
         let refreshRect = UIPrimitives.drawQuietButton(
