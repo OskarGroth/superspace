@@ -17,7 +17,7 @@
     <meta property="og:url" content="https://superspace.sh" />
     <meta property="og:image" content="https://superspace.sh/hero-desktop.png" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#0b0b0e" />
+    <meta name="theme-color" content="#07080a" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   </head>
   <body>
@@ -29,6 +29,7 @@
         </a>
 
         <nav class="nav-links" aria-label="Primary">
+          <a href="#companion" class="nav-hide-sm">Companion</a>
           <a href="#architecture" class="nav-hide-sm">Architecture</a>
           <a href="#security" class="nav-hide-sm">Security</a>
           <a href="/changelog/" class="nav-hide-sm">Changelog</a>
@@ -142,6 +143,69 @@
         </div>
       </section>
 
+      <!-- Companion: Meet Ari -->
+      <section class="section" id="companion">
+        <div class="wrap">
+          <div class="section-head">
+            <p class="section-kicker">Companion</p>
+            <h2 class="section-title">Meet Ari, your Companion Orb.</h2>
+            <p class="section-lead">
+              Ari is Superspace’s default customizable companion. As your agents listen, think, explore, and verify
+              work across models, Ari shifts form and finish in real time, speaks through local Apple Silicon voice,
+              and surfaces crisp Decision Cards only when your call matters.
+            </p>
+          </div>
+
+          <div class="companion-stage">
+            <div class="companion-frame">
+              <video
+                id="ari-video"
+                src="/ari-showcase.mp4"
+                poster="/ari-showcase-poster.jpg"
+                autoplay
+                muted
+                loop
+                playsinline
+                preload="metadata"
+                aria-label="Ari Companion Orb showcase transitioning across Calm, Listening, Ferrofluid, Exploring, Orchestrating, Converging, Needs you, Eureka, Eyes emotes, and Dark Obsidian to Light Opal split"
+              ></video>
+              <div class="companion-controls" role="group" aria-label="Ari showcase playback">
+                <button type="button" class="video-pill" id="ari-sound-btn" aria-pressed="false">
+                  Sound off
+                </button>
+                <button type="button" class="video-pill" id="ari-play-btn" aria-pressed="false">
+                  Pause
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="companion-grid">
+            <article class="pillar">
+              <h3>Living states &amp; finishes</h3>
+              <p>
+                Smoothly morphs across Calm, Listening, Ferrofluid, Exploring, Orchestrating, Converging, Needs you,
+                and Eureka, animating its Obsidian, Mercury, Quartz, and Bronze finishes automatically with agent state.
+              </p>
+            </article>
+            <article class="pillar">
+              <h3>Full-duplex local voice</h3>
+              <p>
+                Talk naturally with wake-word standby, live dictation captions, echo cancellation, and spoken turn
+                briefs running completely on your Mac.
+              </p>
+            </article>
+            <article class="pillar">
+              <h3>Customizable presence</h3>
+              <p>
+                Pick Ari’s eye color, expressivity, and resting style, or fold the entire workspace down into a single
+                floating Companion Orb above any Mac app.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
       <!-- Architecture: Open-Canvas 2x2 Grid -->
       <section class="section" id="architecture">
         <div class="wrap">
@@ -149,29 +213,27 @@
             <p class="section-kicker">Architecture</p>
             <h2 class="section-title">No web wrappers. No standard desktop chrome.</h2>
             <p class="section-lead">
-              Standard desktop toolkits were built for static forms and nested windows. Superspace renders its entire
-              workspace directly on Metal, keeping a single thin AppKit host strictly for macOS windowing, IME, and
-              VoiceOver, so you can summon it over any app and fold it away when you’re done.
+              Standard desktop toolkits were built for static forms and nested windows. Superspace renders its workspace
+              directly on Metal so you can summon it over any Mac app and fold it away when you’re done.
             </p>
           </div>
 
           <div class="pillars-grid">
             <article class="pillar">
-              <h3>100% Metal UI. Zero Electron.</h3>
+              <h3>Built on Metal. Zero Electron.</h3>
               <p>
-                Every glyph, optical blur, living backdrop, and spring curve draws on Metal at 120Hz inside one host
-                surface, with lockstep live resize, multi-display <code>NSTextInputClient</code> IME, VoiceOver
-                accessibility, and 0Hz idle suspension. Summon it over any Mac app with <code>⌥Space</code> or a
-                5-finger trackpad pinch.
+                Every surface, optical blur, living backdrop, and spring curve renders on Metal at 120Hz and drops to
+                0Hz when idle. Summon Superspace over any Mac app with <code>⌥Space</code> or a 5-finger trackpad pinch,
+                then fold it back into a floating Companion Orb.
               </p>
             </article>
 
             <article class="pillar">
-              <h3>Meet Ari, your living Companion Orb.</h3>
+              <h3>Meet Ari, your Companion Orb.</h3>
               <p>
-                Ari is Superspace’s default customizable AI companion: a 3D refracting glass sphere that absorbs your
-                Dark Obsidian or Light Opal atmosphere, expresses real-time state, speaks through local Apple Silicon
-                voice, and surfaces concise Decision Cards when your call matters.
+                Ari is Superspace’s default customizable companion: a 3D glass sphere that animates its sculpted finish
+                with live agent state, speaks through local Apple Silicon voice, and surfaces concise Decision Cards
+                when your call matters.
               </p>
             </article>
 
@@ -179,8 +241,8 @@
               <h3>Live SwiftUI #Preview, Simulator &amp; generative surfaces.</h3>
               <p>
                 Compile agent-authored SwiftUI views or local project <code>#Preview</code> macros inside a strict
-                Seatbelt sandbox, stream zero-copy Retina frames over Mach <code>IOSurface</code>, embed a live iOS
-                Simulator, or pull real Mac windows via <code>ScreenCaptureKit</code> beside your thread.
+                sandbox, embed a live iOS Simulator, materialize interactive web tools with 1-click Undo, or pull live
+                Mac windows beside your thread.
               </p>
             </article>
 
@@ -188,8 +250,8 @@
               <h3>Multi-model orchestration, strictly local.</h3>
               <p>
                 Run Claude Code, OpenAI Codex, and Google Antigravity in isolated git worktrees behind one local host.
-                Agents spawn parallel cohorts, exchange durable mail, and run blind cross-model audits in Constellation,
-                reachable from your iPhone over private Tailscale Serve.
+                Agents spawn parallel cohorts, coordinate through durable mail, and run blind cross-model audits in
+                Constellation, reachable from your iPhone over private Tailscale Serve.
               </p>
             </article>
           </div>
@@ -283,9 +345,8 @@
             <div class="threat-row" role="row">
               <div class="threat-key" role="cell">Agent output &amp; visuals</div>
               <div class="threat-stop" role="cell">
-                Shared <code>parse5</code> sanitization across web and Metal; interactive visuals run in opaque-origin
-                <code>sandbox="allow-scripts"</code> frames (<code>default-src 'none'</code> CSP) and static visuals
-                enforce <code>script-src 'none'</code>.
+                Strict HTML sanitization across web and macOS; interactive visuals run in isolated opaque-origin sandbox
+                frames with zero network or storage access, and static visuals block scripts entirely.
               </div>
               <div class="threat-limit" role="cell">
                 If you explicitly click Allow on a destructive shell command, it runs as you.
@@ -353,6 +414,7 @@
           Built by <a href="https://oskargroth.com" target="_blank" rel="noopener noreferrer">Oskar Groth</a> · MIT License
         </div>
         <div class="footer-links">
+          <a href="#companion">Companion</a>
           <a href="#architecture">Architecture</a>
           <a href="#security">Security</a>
           <a href="/changelog/">Changelog</a>

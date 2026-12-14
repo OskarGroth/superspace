@@ -18,23 +18,23 @@ const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; m
   },
   ari: {
     src: '/hero-ari.png',
-    alt: 'Ari Companion Orb refracting Opal Horizon in full-duplex Voice Mode above a floating Decision Card',
-    caption: 'Ari, your default customizable Companion Orb, with full-duplex local voice, live backdrop refraction, and floating Decision Cards.',
+    alt: 'Ari Companion Orb above a floating Decision Card in Voice Mode',
+    caption: 'Ari, your default customizable Companion Orb, with full-duplex local voice and floating Decision Cards.',
   },
   swiftui: {
     src: '/hero-swiftui.png',
-    alt: 'Live compiled SwiftUI #Preview running inside a Seatbelt sandbox and streamed over Mach IOSurface beside the chat thread',
-    caption: 'Live SwiftUI #Preview and embedded iOS Simulator streamed straight into Metal over Mach IOSurface inside a Seatbelt sandbox.',
+    alt: 'Live compiled SwiftUI #Preview running inside a sandbox beside the chat thread',
+    caption: 'Live SwiftUI #Preview and embedded iOS Simulator running inside a strict sandbox right beside your thread.',
   },
   approval: {
     src: '/hero-approval.png',
-    alt: 'Adaptive Flow Focus mode presenting a single high-signal agent decision over living Obsidian Fold',
+    alt: 'Flow Focus mode presenting a single agent decision over living Obsidian Fold',
     caption: 'Adaptive Flow surfaces the single decision that matters now, keeping approvals explicit and the canvas uncluttered.',
   },
   multislot: {
     src: '/hero-multislot.png',
-    alt: 'Superspace multi-slot open canvas with Chat, multi-file Changes diff, and native OSC 133 PTY terminal',
-    caption: 'Multi-slot open canvas combining Chat, syntax-highlighted multi-file Changes, and a native OSC 133 terminal at 120Hz.',
+    alt: 'Superspace multi-slot workspace with Chat, multi-file Changes diff, and native terminal',
+    caption: 'Multi-slot open canvas combining Chat, syntax-highlighted multi-file Changes, and a native terminal at 120Hz.',
   },
   light: {
     src: '/hero-daylight.png',
@@ -90,7 +90,7 @@ function applyTheme(theme: 'dark' | 'light', syncStage = false, persist = false)
     }
   }
   if (themeColorMeta) {
-    themeColorMeta.content = theme === 'light' ? '#f5f6f8' : '#0b0b0e';
+    themeColorMeta.content = theme === 'light' ? '#f4f5f7' : '#07080a';
   }
   for (const btn of themeBtns) {
     const active = btn.dataset.themeBtn === theme;
@@ -126,7 +126,7 @@ const COMMANDS: Record<string, { cmd: string; note: string }> = {
   },
   macos: {
     cmd: './apps/macos/bundle-app.sh && open apps/macos/dist/Superspace.app',
-    note: 'Compiles and signs the pure-Metal 120Hz Superspace.app with zero-copy Chromium IOSurface support.',
+    note: 'Compiles and signs the native 120Hz Metal Superspace.app.',
   },
 };
 
@@ -180,4 +180,42 @@ for (const block of Array.from(document.querySelectorAll<HTMLElement>('[data-cmd
   });
 
   setTab('demo');
+}
+
+// Ari Companion Orb showcase video controls (autoplay muted by default; 1-click unmute for live Ari voice)
+const ariVideo = document.getElementById('ari-video') as HTMLVideoElement | null;
+const ariSoundBtn = document.getElementById('ari-sound-btn') as HTMLButtonElement | null;
+const ariPlayBtn = document.getElementById('ari-play-btn') as HTMLButtonElement | null;
+
+if (ariVideo && ariSoundBtn && ariPlayBtn) {
+  const syncAriControls = () => {
+    const soundOn = !ariVideo.muted;
+    ariSoundBtn.textContent = soundOn ? 'Sound on' : 'Sound off';
+    ariSoundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+    const paused = ariVideo.paused;
+    ariPlayBtn.textContent = paused ? 'Play' : 'Pause';
+    ariPlayBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+  };
+
+  ariSoundBtn.addEventListener('click', () => {
+    ariVideo.muted = !ariVideo.muted;
+    if (!ariVideo.muted) {
+      if (ariVideo.currentTime > 36) ariVideo.currentTime = 0;
+      void ariVideo.play().catch(() => {});
+    }
+    syncAriControls();
+  });
+
+  ariPlayBtn.addEventListener('click', () => {
+    if (ariVideo.paused) {
+      void ariVideo.play().catch(() => {});
+    } else {
+      ariVideo.pause();
+    }
+    syncAriControls();
+  });
+
+  ariVideo.addEventListener('play', syncAriControls);
+  ariVideo.addEventListener('pause', syncAriControls);
+  syncAriControls();
 }
