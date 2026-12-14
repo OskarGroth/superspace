@@ -304,6 +304,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
     case appWindow
     case orchestration
     case swiftui
+    case fileViewer
 
     public var label: String {
         switch self {
@@ -317,6 +318,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .appWindow: return "App"
         case .orchestration: return "Constellation"
         case .swiftui: return "SwiftUI"
+        case .fileViewer: return "File"
         }
     }
 
@@ -332,14 +334,105 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
         case .appWindow: return "App"
         case .orchestration: return "Constellation"
         case .swiftui: return "SwiftUI"
+        case .fileViewer: return "File"
         }
     }
 
     public var isBoundedViewport: Bool {
         switch self {
         case .terminal, .web, .shader, .appWindow, .swiftui: return true
-        case .flow, .diffs, .surface, .settings, .orchestration: return false
+        case .flow, .diffs, .surface, .settings, .orchestration, .fileViewer: return false
         }
+    }
+}
+
+/// Responsive viewport preset for the Live Web Preview (`.web`) companion slot.
+public enum WebPreviewViewportMode: String, CaseIterable, Equatable, Sendable {
+    case desktop
+    case iphone
+
+    public static let iPhoneViewportWidthPt: CGFloat = 390
+
+    public var label: String {
+        switch self {
+        case .desktop: return "Desktop"
+        case .iphone: return "iPhone"
+        }
+    }
+}
+
+/// Read-only workspace file preview model populated by `GET /api/sessions/:id/file?meta=1`.
+public struct FilePreviewModel: Equatable, Sendable {
+    public let path: String
+    public let name: String
+    public let kind: String
+    public let mime: String
+    public let language: String
+    public let size: Int
+    public let truncated: Bool
+    public let lines: [String]
+    public let error: String?
+
+    public init(
+        path: String,
+        name: String? = nil,
+        kind: String,
+        mime: String = "text/plain",
+        language: String? = nil,
+        size: Int = 0,
+        truncated: Bool = false,
+        lines: [String] = [],
+        error: String? = nil
+    ) {
+        self.path = path
+        self.name = (name?.isEmpty == false) ? name! : (path as NSString).lastPathComponent
+        self.kind = kind
+        self.mime = mime
+        let ext = (path as NSString).pathExtension.lowercased()
+        if let explicitLang = language?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitLang.isEmpty {
+            self.language = explicitLang.lowercased()
+        } else if !ext.isEmpty {
+            self.language = ext
+        } else if kind == "html" || kind == "svg" || kind == "mermaid" {
+            self.language = kind
+        } else {
+            self.language = "text"
+        }
+        self.size = max(0, size)
+        self.truncated = truncated
+        self.lines = lines
+        self.error = error
+    }
+
+    public var isInlineTextKind: Bool {
+        kind == "code" || kind == "html" || kind == "svg" || kind == "mermaid"
+    }
+}
+
+/// Scoped retry state when a document/plan review persisted on the host (`200`) but
+/// session delivery returned `delivered == false`. Strictly scoped to `(artifactId, revision)`.
+public struct DocumentReviewPendingRetry: Equatable, Sendable {
+    public let artifactId: String
+    public let revision: Int
+    public let action: String
+    public let note: String?
+    public let clientId: String
+    public let errorMessage: String?
+
+    public init(
+        artifactId: String,
+        revision: Int,
+        action: String,
+        note: String? = nil,
+        clientId: String,
+        errorMessage: String? = nil
+    ) {
+        self.artifactId = artifactId
+        self.revision = revision
+        self.action = action
+        self.note = note
+        self.clientId = clientId
+        self.errorMessage = errorMessage
     }
 }
 
@@ -772,6 +865,10 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
     public let revision: Int
     public let previousRevision: Int?
     public let reviewState: String? // "draft" | "review" | "approved" | "changes_requested" | "withdrawn"
+    public let requestFeedback: Bool
+    public let reviewNote: String?
+    public let reviewClientId: String?
+    public let reviewPendingDelivery: Bool
 
     public init(
         id: String,
@@ -785,7 +882,11 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         appearance: String? = nil,
         revision: Int = 1,
         previousRevision: Int? = nil,
-        reviewState: String? = nil
+        reviewState: String? = nil,
+        requestFeedback: Bool = false,
+        reviewNote: String? = nil,
+        reviewClientId: String? = nil,
+        reviewPendingDelivery: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -799,6 +900,10 @@ public struct SpaceArtifact: Identifiable, Equatable, Sendable {
         self.revision = revision
         self.previousRevision = previousRevision
         self.reviewState = reviewState
+        self.requestFeedback = requestFeedback
+        self.reviewNote = reviewNote
+        self.reviewClientId = reviewClientId
+        self.reviewPendingDelivery = reviewPendingDelivery
     }
 }
 
@@ -1194,6 +1299,18 @@ public enum HitAction {
     case dismissOrbQuickMenu
     case cycleOrbVesselFinish
     case openCompanionSettings
+
+    // Quick File Viewer, Document Review Bar & Responsive Web Preview actions
+    case openWorkspaceFile(String)
+    case askAgentFileViewer(startLine: Int, endLine: Int)
+    case closeFileViewer
+    case submitDocumentReview(artifactId: String, action: String, expectedRevision: Int)
+    case openDocumentReviewFeedback(artifactId: String, revision: Int)
+    case cancelDocumentReviewFeedback
+    case focusDocumentReviewNote
+    case retryDocumentReviewDelivery(artifactId: String, revision: Int)
+    case setWebPreviewViewportMode(WebPreviewViewportMode)
+    case snapWebPreviewToChat
 }
 
 // MARK: - Multi-Agent Constellation Models
@@ -1400,6 +1517,7 @@ public enum FocusTarget: Equatable, Sendable {
     case newSessionSheet
     case pairHostSheet
     case settings
+    case documentReviewNote
 }
 
 /// GPU slot geometry computed during CPU scene layout for Pass 0B web IOSurface / shader rendering.
@@ -1443,6 +1561,7 @@ public struct RenderScene {
     public let swiftuiSlotRectPt: CGRect?
     public let swiftuiTextureViewportRectPt: CGRect?
     public let swiftuiExpectedRunKey: String?
+    public let fileViewerSlotRectPt: CGRect?
     public let slotRectsPt: [CGRect]
     public let activeArtifactRectPt: CGRect
     public let chatColumnRectPt: CGRect
@@ -1467,6 +1586,7 @@ public struct RenderScene {
     public let orchestrationMaxScrollY: Double?
     public let flowMaxScrollY: Double?
     public let swiftuiMaxScrollY: Double?
+    public let fileViewerMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
     public let backdropConfig: BackdropConfig
     public let backdropAlpha: Float
@@ -1505,6 +1625,7 @@ public struct RenderScene {
         swiftuiSlotRectPt: CGRect? = nil,
         swiftuiTextureViewportRectPt: CGRect? = nil,
         swiftuiExpectedRunKey: String? = nil,
+        fileViewerSlotRectPt: CGRect? = nil,
         slotRectsPt: [CGRect],
         activeArtifactRectPt: CGRect,
         chatColumnRectPt: CGRect,
@@ -1529,6 +1650,7 @@ public struct RenderScene {
         orchestrationMaxScrollY: Double? = nil,
         flowMaxScrollY: Double? = nil,
         swiftuiMaxScrollY: Double? = nil,
+        fileViewerMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
         backdropConfig: BackdropConfig = .default,
         backdropAlpha: Float = 1.0,
@@ -1566,6 +1688,7 @@ public struct RenderScene {
         self.swiftuiSlotRectPt = swiftuiSlotRectPt
         self.swiftuiTextureViewportRectPt = swiftuiTextureViewportRectPt
         self.swiftuiExpectedRunKey = swiftuiExpectedRunKey
+        self.fileViewerSlotRectPt = fileViewerSlotRectPt
         self.slotRectsPt = slotRectsPt
         self.activeArtifactRectPt = activeArtifactRectPt
         self.chatColumnRectPt = chatColumnRectPt
@@ -1590,6 +1713,7 @@ public struct RenderScene {
         self.orchestrationMaxScrollY = orchestrationMaxScrollY
         self.flowMaxScrollY = flowMaxScrollY
         self.swiftuiMaxScrollY = swiftuiMaxScrollY
+        self.fileViewerMaxScrollY = fileViewerMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
         self.backdropConfig = backdropConfig
         self.backdropAlpha = backdropAlpha
@@ -1787,6 +1911,26 @@ public final class WorkspaceState: @unchecked Sendable {
     public var diffScrollY: Double = 0
     public var diffMaxScrollY: Double = 0
     public var diffScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+
+    // Quick File Switcher (`⌘P`) & Pure-Metal File Viewer (`.fileViewer`)
+    public var sessionFiles: [String] = []
+    public var sessionFilesSessionId: String? = nil
+    public var filePreview: FilePreviewModel? = nil
+    public var filePreviewLoadingPath: String? = nil
+    public var fileViewerScrollY: Double = 0
+    public var fileViewerMaxScrollY: Double = 0
+    public var fileViewerScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+    public var fileViewerScrollActivityTime: Double = -10.0
+
+    // Native Document & Plan Review Bar (`NativeSurfaceView`)
+    public var documentReviewFeedbackOpenForKey: String? = nil
+    public var documentReviewNoteEditor = TextEditorState()
+    public var documentReviewSubmittingKey: String? = nil
+    public var documentReviewRetryBanner: DocumentReviewPendingRetry? = nil
+
+    // Responsive Web Preview (`Desktop` / `iPhone` 390pt) + Snap to Chat
+    public var webPreviewViewportMode: WebPreviewViewportMode = .desktop
+    public var onSnapWebPreviewToChat: (() -> Void)?
 
     public var diffsSlotFocused: Bool {
         get { focusTarget == .diffs }
@@ -2477,6 +2621,10 @@ public final class WorkspaceState: @unchecked Sendable {
             swiftuiMaxScrollY = maxSwiftUI
             swiftuiScrollY = max(0, min(swiftuiMaxScrollY, swiftuiScrollY))
         }
+        if let maxFileViewer = scene.fileViewerMaxScrollY {
+            fileViewerMaxScrollY = maxFileViewer
+            fileViewerScrollY = max(0, min(fileViewerMaxScrollY, fileViewerScrollY))
+        }
         if let clampedTermScroll = scene.clampedTerminalScrollLines {
             terminalScrollLines = clampedTermScroll
         }
@@ -2604,7 +2752,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if !sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .vivid
             }
-        case .flow, .diffs, .terminal, .settings, .appWindow, .orchestration, .swiftui:
+        case .flow, .diffs, .terminal, .settings, .appWindow, .orchestration, .swiftui, .fileViewer:
             if sceneMode.isContinuouslyAnimatedShader {
                 sceneMode = .nativeSurface
             }
@@ -2652,6 +2800,7 @@ public final class WorkspaceState: @unchecked Sendable {
         scrollSpring.isSettled &&
         artifactScrollSpring.isSettled &&
         diffScrollSpring.isSettled &&
+        fileViewerScrollSpring.isSettled &&
         settingsScrollSpring.isSettled &&
         sidebarScrollSpring.isSettled &&
         orchestrationScrollSpring.isSettled &&
@@ -3924,6 +4073,7 @@ public final class WorkspaceState: @unchecked Sendable {
         scrollSpring.step(dt: dt)
         artifactScrollSpring.step(dt: dt)
         diffScrollSpring.step(dt: dt)
+        fileViewerScrollSpring.step(dt: dt)
         settingsScrollSpring.step(dt: dt)
         sidebarScrollSpring.step(dt: dt)
         orchestrationScrollSpring.step(dt: dt)
@@ -4050,6 +4200,7 @@ public final class WorkspaceState: @unchecked Sendable {
         threadScrollY = max(0, min(threadMaxScrollY, scrollSpring.position))
         artifactScrollY = max(0, min(artifactMaxScrollY, artifactScrollSpring.position))
         diffScrollY = max(0, min(diffMaxScrollY, diffScrollSpring.position))
+        fileViewerScrollY = max(0, min(fileViewerMaxScrollY, fileViewerScrollSpring.position))
         settingsScrollY = max(0, min(settingsMaxScrollY, settingsScrollSpring.position))
         sidebarScrollY = max(0, min(sidebarMaxScrollY, sidebarScrollSpring.position))
         orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollSpring.position))

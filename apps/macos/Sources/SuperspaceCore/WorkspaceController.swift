@@ -225,7 +225,7 @@ public final class WorkspaceController {
         case .webPreview, .swiftuiPreview:
             selection.clearSelection()
             hostDelegate?.makeWorkspaceFirstResponder()
-        case .commandPalette, .findBar, .newSessionSheet, .pairHostSheet, .settings:
+        case .commandPalette, .findBar, .newSessionSheet, .pairHostSheet, .settings, .documentReviewNote:
             hostDelegate?.makeWorkspaceFirstResponder()
         case .none:
             break
@@ -356,6 +356,34 @@ public final class WorkspaceController {
             commandPalette.open(state: state)
             state.markDirty()
         }
+    }
+
+    /// Opens the `⌘P` Quick File Picker inside the Liquid Glass Command Palette.
+    /// Guarded by caller against active modal sheets / Voice Mode; toggles closed if already open in file mode.
+    public func openFilePicker() {
+        if commandPalette.isOpen && commandPalette.isFileMode {
+            setFocus(.none)
+            return
+        }
+        setFocus(.commandPalette)
+        commandPalette.openFilePicker(state: state)
+        if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
+            Task { _ = await client.fetchSessionFiles(sessionId: sid, query: "") }
+        }
+        state.markDirty()
+    }
+
+    /// Updates the root Command Palette query and triggers debounced server file search in File Mode.
+    public func updateCommandPaletteQuery(_ query: String) {
+        commandPalette.updateQuery(query, state: state)
+        if commandPalette.isFileMode,
+           let client,
+           let sid = activeSessionId,
+           !sid.isEmpty,
+           !sid.hasPrefix("offline-") {
+            client.scheduleSessionFilesFetch(sessionId: sid, query: query)
+        }
+        state.markDirty()
     }
 
     public func toggleSettingsSheet() {
@@ -1608,6 +1636,180 @@ public final class WorkspaceController {
             state.showOrbQuickMenu = false
             executePaletteCommand(.openSettingsCategory(.companion))
 
+        case .openWorkspaceFile(let path):
+            let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanPath.isEmpty else { return }
+            pauseFollowIfUserNavigated(reason: "openWorkspaceFile")
+            state.showOrbQuickMenu = false
+            setFocus(.none)
+            let hadWeb = state.hasWebSlotOpen
+            let hadAppWindow = state.hasAppWindowSlotOpen
+            if !state.companionSlots.contains(.fileViewer) {
+                if state.companionSlots.count < 2 {
+                    state.companionSlots.append(.fileViewer)
+                } else {
+                    state.companionSlots[1] = .fileViewer
+                }
+            }
+            if let idx = state.companionSlots.firstIndex(of: .fileViewer) {
+                state.activeFullscreenSlotIndex = idx
+            }
+            state.filePreviewLoadingPath = cleanPath
+            if state.filePreview?.path != cleanPath {
+                state.filePreview = nil
+            }
+            state.fileViewerScrollSpring.snap(to: 0)
+            state.fileViewerScrollY = 0
+            if let client, let sid = activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") {
+                Task { _ = await client.fetchFilePreview(sessionId: sid, path: cleanPath) }
+            }
+            if hadWeb != state.hasWebSlotOpen {
+                state.onWebContentChanged?()
+            }
+            if hadAppWindow && !state.hasAppWindowSlotOpen {
+                state.onStopAppWindowCapture?()
+            }
+            hostDelegate?.syncOSRLifecycle()
+            hostDelegate?.syncTerminalLifecycle()
+            state.markDirty()
+
+        case .askAgentFileViewer(let startLine, let endLine):
+            // Strictly draft-only: stages bounded fenced Markdown excerpt (<= 80 lines, <= 4,000 chars)
+            // into `state.composerEditor` and focuses `.composer` — NEVER auto-sends!
+            guard let preview = state.filePreview,
+                  preview.error == nil,
+                  preview.isInlineTextKind,
+                  !preview.lines.isEmpty else {
+                return
+            }
+            let draft = FileViewerView.formatAskAgentExcerpt(
+                filePath: preview.path,
+                language: preview.language,
+                lines: preview.lines,
+                startLine: startLine,
+                endLine: endLine
+            )
+            state.composerEditor.setText(draft, selectEnd: true, recordUndo: true)
+            setFocus(.composer)
+            state.markDirty()
+
+        case .closeFileViewer:
+            pauseFollowIfUserNavigated(reason: "closeFileViewer")
+            let hadWeb = state.hasWebSlotOpen
+            state.companionSlots.removeAll { $0 == .fileViewer }
+            if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
+                state.expansionSpring.animate(to: 0.0)
+            }
+            state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+            if hadWeb != state.hasWebSlotOpen {
+                state.onWebContentChanged?()
+            }
+            hostDelegate?.syncOSRLifecycle()
+            hostDelegate?.syncTerminalLifecycle()
+            state.markDirty()
+
+        case .openDocumentReviewFeedback(let artifactId, let revision):
+            let key = "\(artifactId)#\(revision)"
+            if state.documentReviewFeedbackOpenForKey == key {
+                state.documentReviewFeedbackOpenForKey = nil
+                if state.focusTarget == .documentReviewNote {
+                    setFocus(.none)
+                }
+            } else {
+                state.documentReviewFeedbackOpenForKey = key
+                state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                setFocus(.documentReviewNote)
+            }
+            state.markDirty()
+
+        case .cancelDocumentReviewFeedback:
+            state.documentReviewFeedbackOpenForKey = nil
+            state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+            if state.focusTarget == .documentReviewNote {
+                setFocus(.none)
+            }
+            state.markDirty()
+
+        case .focusDocumentReviewNote:
+            setFocus(.documentReviewNote)
+
+        case .submitDocumentReview(let artifactId, let action, let expectedRevision):
+            let normalizedAction = (action == "request_changes" || action == "changes_requested")
+                ? "changes_requested"
+                : "approve"
+            let noteText: String? = (normalizedAction == "changes_requested")
+                ? state.documentReviewNoteEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            if normalizedAction == "changes_requested" && (noteText?.isEmpty != false) {
+                state.composerStatusNote = "Add a brief note describing the requested changes"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                setFocus(.documentReviewNote)
+                state.markDirty()
+                return
+            }
+            if state.focusTarget == .documentReviewNote {
+                setFocus(.none)
+            }
+            if let client {
+                Task {
+                    _ = await client.submitDocumentReview(
+                        artifactId: artifactId,
+                        action: normalizedAction,
+                        note: noteText,
+                        expectedRevision: expectedRevision
+                    )
+                }
+            } else {
+                state.documentReviewFeedbackOpenForKey = nil
+                state.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                state.composerStatusNote = (normalizedAction == "approve")
+                    ? "Review requires live host"
+                    : "Feedback requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
+        case .retryDocumentReviewDelivery(let artifactId, let revision):
+            let retryAction: String
+            let retryNote: String?
+            let retryClientId: String?
+            if let banner = state.documentReviewRetryBanner,
+               banner.artifactId == artifactId,
+               banner.revision == revision {
+                retryAction = banner.action
+                retryNote = banner.note
+                retryClientId = banner.clientId
+            } else if let art = state.spaceArtifacts.first(where: { $0.id == artifactId && $0.revision == revision }),
+                      art.reviewPendingDelivery {
+                retryAction = (art.reviewState == "changes_requested") ? "changes_requested" : "approve"
+                retryNote = art.reviewNote
+                retryClientId = art.reviewClientId
+            } else {
+                return
+            }
+            if let client {
+                Task {
+                    _ = await client.submitDocumentReview(
+                        artifactId: artifactId,
+                        action: retryAction,
+                        note: retryNote,
+                        expectedRevision: revision,
+                        retryClientId: retryClientId
+                    )
+                }
+            }
+
+        case .setWebPreviewViewportMode(let mode):
+            guard state.webPreviewViewportMode != mode else { return }
+            state.webPreviewViewportMode = mode
+            state.composerStatusNote = "Preview · \(mode.label)"
+            state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+            hostDelegate?.syncOSRLifecycle()
+
+        case .snapWebPreviewToChat:
+            state.onSnapWebPreviewToChat?()
+
         case .artifactArea:
             break
         }
@@ -2029,6 +2231,9 @@ public final class WorkspaceController {
                 state.composerStatusExpiry = state.elapsedTime + 2.8
                 state.markDirty()
             }
+
+        case .openWorkspaceFile(let path):
+            handle(action: .openWorkspaceFile(path))
         }
     }
 

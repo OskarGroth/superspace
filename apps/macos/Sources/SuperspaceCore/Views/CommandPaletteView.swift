@@ -121,7 +121,14 @@ public enum CommandPaletteView {
         let caretAlpha: Float = sin(state.elapsedTime * 5.2) > -0.25 ? 0.90 : 0.22
         let queryY = searchBarTopY + 15
         if activeQuery.isEmpty {
-            let placeholder = isActionPanel ? "Filter actions…" : "Search sessions, surfaces, commands…"
+            let placeholder: String
+            if isActionPanel {
+                placeholder = "Filter actions…"
+            } else if palette.isFileMode {
+                placeholder = "Open file in workspace…"
+            } else {
+                placeholder = "Search sessions, surfaces, commands…"
+            }
             ctx.drawLine(
                 placeholder,
                 x: queryX + 2, y: queryY,
@@ -168,7 +175,14 @@ public enum CommandPaletteView {
         )
 
         if items.isEmpty {
-            let emptyMsg = isActionPanel ? "No matching actions" : "No matching sessions, surfaces, or commands"
+            let emptyMsg: String
+            if isActionPanel {
+                emptyMsg = "No matching actions"
+            } else if palette.isFileMode {
+                emptyMsg = activeQuery.isEmpty ? "No files indexed in workspace yet" : "No matching files"
+            } else {
+                emptyMsg = "No matching sessions, surfaces, or commands"
+            }
             ctx.drawLine(
                 emptyMsg,
                 x: palX + 20, y: listTop + 12,

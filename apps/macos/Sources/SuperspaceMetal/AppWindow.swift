@@ -540,6 +540,60 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        state.onSnapWebPreviewToChat = { [weak self] in
+            guard let self else { return }
+            let initiatingSessionId = self.state.activeSessionId
+            let initiatingHostOrigin = self.client.originString
+            let bridge = self.osrBridge
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let png = bridge.captureCurrentFramePNG()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    // Session & host guard: never stage a snapshot into a switched session or different host.
+                    guard self.state.activeSessionId == initiatingSessionId,
+                          self.client.originString == initiatingHostOrigin else {
+                        return
+                    }
+                    guard let png, !png.isEmpty else {
+                        self.state.composerStatusNote = "No live web preview frame available"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                        self.state.markDirty()
+                        self.requestRender()
+                        return
+                    }
+                    let suffix = (self.state.webPreviewViewportMode == .iphone) ? "iphone" : "desktop"
+                    let fileName = "web-preview-\(suffix).png"
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: png,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.state.pendingAttachments.append(att)
+                        if att.isImage {
+                            self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                        }
+                        self.state.composerStatusNote = "Snapped Web Preview"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                        self.controller.setFocus(.composer)
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                    }
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
+        }
+        client.onSessionFilesUpdated = { [weak self] in
+            guard let self else { return }
+            if self.renderer.commandPalette.isOpen && self.renderer.commandPalette.isFileMode {
+                self.renderer.commandPalette.updateQuery(self.renderer.commandPalette.query, state: self.state)
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
         state.onSnapCapturedAppWindow = { [weak self] in
             guard let self else { return }
             let rawApp = self.state.capturedAppWindow?.appName ?? "window"
@@ -2722,7 +2776,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// Enables Frame-0 Target-Size Pre-Sizing so Chromium reflows asynchronously during the ~250ms
     /// spring flight instead of waiting ~1s for `expansionSpring.isSettled`.
     private func targetWebSlotSizePt() -> CGSize? {
-        targetSlotSizePt(for: .web)
+        guard let raw = targetSlotSizePt(for: .web) else { return nil }
+        if state.webPreviewViewportMode == .iphone {
+            return CGSize(
+                width: min(WebPreviewViewportMode.iPhoneViewportWidthPt, raw.width),
+                height: raw.height
+            )
+        }
+        return raw
     }
 
     private func targetAppWindowSlotSizePt() -> CGSize? {
@@ -4139,7 +4200,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let hit = slotKindAndRect(at: pt) {
             switch hit.kind {
             case .web:
-                let rel = clampedOSRPoint(for: pt, in: hit.rect)
+                let webRect = renderer.lastScene?.webSlotRectPt ?? hit.rect
+                let rel = clampedOSRPoint(for: pt, in: webRect)
                 osrBridge.sendMouseWheel(
                     xPt: rel.x,
                     yPt: rel.y,
@@ -4159,6 +4221,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let delta = -Double(event.scrollingDeltaY) * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.diffScrollSpring, currentValue: &state.diffScrollY, maxScroll: state.diffMaxScrollY)
                 state.diffScrollActivityTime = state.elapsedTime
+                return
+
+            case .fileViewer:
+                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                applyScrollDelta(delta, precise: isPrecise, spring: &state.fileViewerScrollSpring, currentValue: &state.fileViewerScrollY, maxScroll: state.fileViewerMaxScrollY)
+                state.fileViewerScrollActivityTime = state.elapsedTime
                 return
 
             case .surface:
@@ -4377,7 +4445,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.handle(action: .toggleSlot(.swiftui))
             return true
         case "p":
-            controller.openPairHostSheet()
+            guard !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive else {
+                return false
+            }
+            controller.openFilePicker()
             return true
         case "q":
             NSApp.terminate(nil)
@@ -5670,8 +5743,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     var q = renderer.commandPalette.query
                     if !q.isEmpty {
                         q.removeLast()
-                        renderer.commandPalette.updateQuery(q, state: state)
-                        state.markDirty()
+                        controller.updateCommandPaletteQuery(q)
                     }
                 }
                 return
@@ -5681,9 +5753,46 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
                 if renderer.commandPalette.isInActionPanel {
                     renderer.commandPalette.updateSubActionQuery(renderer.commandPalette.subActionQuery + typed)
+                    state.markDirty()
                 } else {
-                    renderer.commandPalette.updateQuery(renderer.commandPalette.query + typed, state: state)
+                    controller.updateCommandPaletteQuery(renderer.commandPalette.query + typed)
                 }
+                return
+            }
+            return
+        }
+
+        // 0B2. Active Native Document Review Bar feedback note editor typing
+        if state.focusTarget == .documentReviewNote, let openKey = state.documentReviewFeedbackOpenForKey {
+            if event.keyCode == 53 { // Escape cancels feedback editor
+                controller.handle(action: .cancelDocumentReviewFeedback)
+                return
+            }
+            if event.keyCode == 36 || event.keyCode == 76 { // Return (or ⌘↵) submits feedback if non-empty
+                if !flags.contains(.shift) {
+                    let parts = openKey.split(separator: "#", maxSplits: 1)
+                    if parts.count == 2, let rev = Int(parts[1]) {
+                        controller.handle(action: .submitDocumentReview(
+                            artifactId: String(parts[0]),
+                            action: "changes_requested",
+                            expectedRevision: rev
+                        ))
+                    }
+                    return
+                }
+                state.documentReviewNoteEditor.insertText("\n")
+                state.markDirty()
+                return
+            }
+            if event.keyCode == 51 { // Backspace
+                state.documentReviewNoteEditor.apply(.deleteBackward)
+                state.markDirty()
+                return
+            }
+            if !flags.contains(.command) && !flags.contains(.control),
+               let typed = event.characters, !typed.isEmpty,
+               typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && ($0.value < 0xF700 || $0.value > 0xF8FF) }) {
+                state.documentReviewNoteEditor.insertText(typed)
                 state.markDirty()
                 return
             }

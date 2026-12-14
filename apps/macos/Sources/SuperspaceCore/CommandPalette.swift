@@ -37,6 +37,7 @@ public enum PaletteAction: Equatable {
     case requestCrossModelHandoff(backend: String)
     case forkActiveSession
     case undoArtifactChange(artifactId: String, targetRevision: Int, expectedRevision: Int)
+    case openWorkspaceFile(String)
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -66,6 +67,7 @@ public struct PaletteItem: Identifiable, Equatable {
 /// Fast, zero-dependency fuzzy search and action registry for the Liquid Glass `⌘K` Command Palette.
 public final class CommandPaletteController {
     public var isOpen: Bool = false
+    public var isFileMode: Bool = false
     public var query: String = ""
     public var selectedIndex: Int = 0
     public var results: [PaletteItem] = []
@@ -94,6 +96,20 @@ public final class CommandPaletteController {
 
     public func open(state: WorkspaceState) {
         isOpen = true
+        isFileMode = false
+        query = ""
+        selectedIndex = 0
+        subActionContext = nil
+        subActionQuery = ""
+        subActionSelectedIndex = 0
+        filteredSubActions = []
+        updateQuery("", state: state)
+    }
+
+    /// Opens the palette in Quick File Picker (`⌘P`) mode, fuzzy-filtering `state.sessionFiles`.
+    public func openFilePicker(state: WorkspaceState) {
+        isOpen = true
+        isFileMode = true
         query = ""
         selectedIndex = 0
         subActionContext = nil
@@ -105,6 +121,7 @@ public final class CommandPaletteController {
 
     public func close() {
         isOpen = false
+        isFileMode = false
         query = ""
         selectedIndex = 0
         results = []
@@ -337,17 +354,21 @@ public final class CommandPaletteController {
         let previousSelectedId = (selectedIndex >= 0 && selectedIndex < results.count) ? results[selectedIndex].id : nil
         query = q
 
-        let candidates = buildCandidates(state: state)
+        let candidates = isFileMode ? buildFileCandidates(state: state) : buildCandidates(state: state)
         let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if trimmed.isEmpty {
-            let sorted = candidates.sorted { lhs, rhs in
-                if lhs.basePriority != rhs.basePriority {
-                    return lhs.basePriority > rhs.basePriority
+            if isFileMode {
+                results = Array(candidates.prefix(Self.maxResults).map(\.item))
+            } else {
+                let sorted = candidates.sorted { lhs, rhs in
+                    if lhs.basePriority != rhs.basePriority {
+                        return lhs.basePriority > rhs.basePriority
+                    }
+                    return lhs.item.title.localizedCaseInsensitiveCompare(rhs.item.title) == .orderedAscending
                 }
-                return lhs.item.title.localizedCaseInsensitiveCompare(rhs.item.title) == .orderedAscending
+                results = Array(sorted.prefix(Self.maxResults).map(\.item))
             }
-            results = Array(sorted.prefix(Self.maxResults).map(\.item))
         } else {
             let tokens = trimmed
                 .split(whereSeparator: { $0.isWhitespace })
@@ -416,6 +437,34 @@ public final class CommandPaletteController {
     }
 
     // MARK: - Candidate Registry
+
+    private func buildFileCandidates(state: WorkspaceState) -> [Candidate] {
+        var list: [Candidate] = []
+        list.reserveCapacity(state.sessionFiles.count)
+        for (idx, rawPath) in state.sessionFiles.enumerated() {
+            let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !path.isEmpty else { continue }
+            let nsPath = path as NSString
+            let leaf = nsPath.lastPathComponent
+            let dir = nsPath.deletingLastPathComponent
+            let subtitle = dir.isEmpty ? "Workspace root" : dir
+            let item = PaletteItem(
+                id: "file:\(path)",
+                title: leaf.isEmpty ? path : leaf,
+                subtitle: subtitle,
+                category: "File",
+                shortcut: nil,
+                action: .openWorkspaceFile(path)
+            )
+            // Preserve server ranking order when query is empty, while letting fuzzy matcher score path + leaf.
+            list.append(Candidate(
+                item: item,
+                keywords: "\(path) \(leaf)",
+                basePriority: max(1, 10_000 - idx)
+            ))
+        }
+        return list
+    }
 
     private func buildCandidates(state: WorkspaceState) -> [Candidate] {
         var list: [Candidate] = []
@@ -722,7 +771,7 @@ public final class CommandPaletteController {
                 "cmd:prompt-pairing",
                 "Pair Host",
                 state.paired ? "Connected · enter a 6-digit code to re-pair" : "Enter 6-digit Tailscale host pairing code",
-                "⌘P",
+                nil,
                 .promptPairing,
                 "pair tailscale connect host key auth",
                 state.needsPairing ? 96 : 58
@@ -810,6 +859,7 @@ public final class CommandPaletteController {
         case .appWindow: return "app window macos screen capture live stream signal slack messages"
         case .orchestration: return "constellation agents orchestration swarm graph replay cohort goal audit"
         case .swiftui: return "swiftui preview simulator iphone ios macos xcode artifact live"
+        case .fileViewer: return "file viewer code reader source workspace preview inspect"
         }
     }
 

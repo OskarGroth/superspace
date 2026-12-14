@@ -4,6 +4,412 @@ import simd
 
 /// Stateless open-canvas Declarative Tier-1 Native Surface & Markdown Document view (`Surface` companion slot).
 public enum NativeSurfaceView {
+    /// True when a `document` artifact exposes the native `Proceed` / `Request changes` review bar.
+    public static func isDocumentReviewable(_ artifact: SpaceArtifact) -> Bool {
+        guard artifact.kind == "document", artifact.reviewState != "withdrawn" else { return false }
+        return artifact.requestFeedback || artifact.reviewState != nil
+    }
+
+    /// Renders a calm, borderless monochrome review bar (`Proceed` / `Request changes` / feedback note editor
+    /// / revision-scoped `delivered == false` retry banner) below a reviewable `document` artifact.
+    /// Returns the total vertical height consumed in points.
+    @discardableResult
+    public static func renderDocumentReviewBar(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        artifact: SpaceArtifact,
+        x: Float,
+        y: Float,
+        width: Float,
+        alpha: Float,
+        clipPx: SIMD4<Float>,
+        hitClipRect: CGRect,
+        interactive: Bool = true
+    ) -> Float {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        var cy = y
+
+        func appendClippedHit(_ rect: CGRect, action: HitAction, label: String) {
+            guard interactive && alpha > 0.5 else { return }
+            let clipped = rect.intersection(hitClipRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
+
+        // Subtle hairline separating document prose from review controls
+        ctx.addSolidRect(
+            x: x, y: cy, w: width, h: 0.75,
+            radius: 0, fill: pal.hairlineColor, opacity: alpha * 0.9, clipPx: clipPx
+        )
+        cy += 14
+
+        let revKey = "\(artifact.id)#\(artifact.revision)"
+        let isFeedbackOpen = (state.documentReviewFeedbackOpenForKey == revKey)
+        let isSubmitting = (state.documentReviewSubmittingKey == revKey)
+        let matchingRetry: DocumentReviewPendingRetry? = {
+            if let banner = state.documentReviewRetryBanner,
+               banner.artifactId == artifact.id,
+               banner.revision == artifact.revision {
+                return banner
+            }
+            return nil
+        }()
+        let showRetryBanner = (matchingRetry != nil) || artifact.reviewPendingDelivery
+
+        // 1. Calm revision-scoped retry banner when `delivered == false`
+        if showRetryBanner {
+            let retryBtnLabel = isSubmitting ? "Retrying…" : "Retry delivery"
+            let retryBtnW = min(width * 0.45, max(94, Float(atlas.measureWidth(text: retryBtnLabel, role: .medium, sizePt: 11.2)) + 20))
+            let bannerH: Float = 36
+            let bannerFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.058),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.055),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: x, y: cy, w: width, h: bannerH, radius: 10,
+                fill: bannerFill, border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            ctx.addSolidRect(
+                x: x + 12, y: cy + 14.5, w: 7, h: 7, radius: 3.5,
+                fill: pal.warnAmber, opacity: alpha * 0.92, clipPx: clipPx
+            )
+            let rawMsg = matchingRetry?.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bannerText = (rawMsg?.isEmpty == false)
+                ? "Saved · \(rawMsg!)"
+                : "Review saved — waiting for agent delivery"
+            let textMaxW = CGFloat(max(40, width - retryBtnW - 42))
+            ctx.drawLine(
+                atlas.truncateSingleLine(text: bannerText, role: .regular, sizePt: 11.5, maxWidthPt: textMaxW),
+                x: x + 25, y: cy + 11.0,
+                role: .regular, sizePt: 11.5,
+                color: pal.textSecondary, opacity: alpha * 0.94, clipPx: clipPx
+            )
+            let retryBtnRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: retryBtnLabel,
+                x: x + width - retryBtnW - 6,
+                y: cy + 5,
+                w: retryBtnW,
+                h: 26,
+                tone: .neutral,
+                clipPx: clipPx
+            )
+            if !isSubmitting {
+                appendClippedHit(
+                    retryBtnRect,
+                    action: .retryDocumentReviewDelivery(artifactId: artifact.id, revision: artifact.revision),
+                    label: "Retry delivery to agent"
+                )
+            }
+            cy += bannerH + 12
+        }
+
+        // 2. State-aware badge + action buttons
+        let badgeFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.070),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.060),
+            pal.light
+        )
+        let btnH: Float = 32
+        let gap: Float = 8
+
+        if artifact.reviewState == "approved" {
+            let badgeText = "✓ Approved"
+            let badgeW = min(width, Float(atlas.measureWidth(text: badgeText, role: .medium, sizePt: 11.8)) + 28)
+            ctx.addSolidRect(
+                x: x, y: cy + 4, w: badgeW, h: 24, radius: 12,
+                fill: badgeFill, border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            ctx.addSolidRect(
+                x: x + 9, y: cy + 12.5, w: 6.5, h: 6.5, radius: 3.25,
+                fill: pal.goodGreen, opacity: alpha * 0.94, clipPx: clipPx
+            )
+            ctx.drawLine(
+                badgeText,
+                x: x + 20, y: cy + 9.0,
+                role: .medium, sizePt: 11.8,
+                color: pal.textPrimary, opacity: alpha * 0.95, clipPx: clipPx
+            )
+
+            let reqLabel = "Request changes"
+            let reqW = min(width, max(124, Float(atlas.measureWidth(text: reqLabel, role: .medium, sizePt: 12.0)) + 24))
+            if x + badgeW + 10 + reqW <= x + width {
+                let reqRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: reqLabel,
+                    x: x + badgeW + 10, y: cy, w: reqW, h: btnH,
+                    tone: .neutral,
+                    clipPx: clipPx
+                )
+                if !isSubmitting {
+                    appendClippedHit(
+                        reqRect,
+                        action: .openDocumentReviewFeedback(artifactId: artifact.id, revision: artifact.revision),
+                        label: reqLabel
+                    )
+                }
+                cy += btnH + 10
+            } else {
+                cy += 32
+                let reqRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: reqLabel,
+                    x: x, y: cy, w: reqW, h: btnH,
+                    tone: .neutral,
+                    clipPx: clipPx
+                )
+                if !isSubmitting {
+                    appendClippedHit(
+                        reqRect,
+                        action: .openDocumentReviewFeedback(artifactId: artifact.id, revision: artifact.revision),
+                        label: reqLabel
+                    )
+                }
+                cy += btnH + 10
+            }
+        } else if artifact.reviewState == "changes_requested" {
+            let badgeText = "Changes requested"
+            let badgeW = min(width, Float(atlas.measureWidth(text: badgeText, role: .medium, sizePt: 11.8)) + 22)
+            ctx.addSolidRect(
+                x: x, y: cy, w: badgeW, h: 24, radius: 12,
+                fill: badgeFill, border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            ctx.drawLine(
+                badgeText,
+                x: x + 11, y: cy + 5.0,
+                role: .medium, sizePt: 11.8,
+                color: pal.textSecondary, opacity: alpha * 0.95, clipPx: clipPx
+            )
+            cy += 30
+
+            if let note = artifact.reviewNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                let noteLines = atlas.wrapLines(
+                    text: note,
+                    role: .regular, sizePt: 12.0,
+                    maxWidthPt: CGFloat(max(60, width - 16)),
+                    maxLines: 3
+                )
+                let noteBoxH = Float(max(1, noteLines.count)) * 17.0 + 14
+                let noteFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, 0.042),
+                    SIMD4<Float>(0.07, 0.07, 0.08, 0.045),
+                    pal.light
+                )
+                ctx.addSolidRect(
+                    x: x, y: cy, w: width, h: noteBoxH, radius: 10,
+                    fill: noteFill, border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clipPx
+                )
+                var ny = cy + 7
+                for ln in noteLines {
+                    ctx.drawLine(ln, x: x + 10, y: ny, role: .regular, sizePt: 12.0, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx)
+                    ny += 17.0
+                }
+                cy += noteBoxH + 10
+            }
+
+            let proceedLabel = isSubmitting ? "Submitting…" : "Proceed"
+            let proceedW = min(width, max(96, Float(atlas.measureWidth(text: proceedLabel, role: .semibold, sizePt: 12.0)) + 28))
+            let reqLabel = "Request changes"
+            let reqW = min(width, max(124, Float(atlas.measureWidth(text: reqLabel, role: .medium, sizePt: 12.0)) + 24))
+
+            let proceedRect = UIPrimitives.drawPrimaryButton(
+                ctx: ctx,
+                label: proceedLabel,
+                x: x, y: cy, w: proceedW, h: btnH,
+                enabled: !isSubmitting,
+                clipPx: clipPx
+            )
+            if !isSubmitting {
+                appendClippedHit(
+                    proceedRect,
+                    action: .submitDocumentReview(artifactId: artifact.id, action: "approve", expectedRevision: artifact.revision),
+                    label: "Proceed"
+                )
+            }
+            if x + proceedW + gap + reqW <= x + width {
+                let reqRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: reqLabel,
+                    x: x + proceedW + gap, y: cy, w: reqW, h: btnH,
+                    tone: .neutral,
+                    clipPx: clipPx
+                )
+                if !isSubmitting {
+                    appendClippedHit(
+                        reqRect,
+                        action: .openDocumentReviewFeedback(artifactId: artifact.id, revision: artifact.revision),
+                        label: reqLabel
+                    )
+                }
+                cy += btnH + 10
+            } else {
+                cy += btnH + gap
+                let reqRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: reqLabel,
+                    x: x, y: cy, w: reqW, h: btnH,
+                    tone: .neutral,
+                    clipPx: clipPx
+                )
+                if !isSubmitting {
+                    appendClippedHit(
+                        reqRect,
+                        action: .openDocumentReviewFeedback(artifactId: artifact.id, revision: artifact.revision),
+                        label: reqLabel
+                    )
+                }
+                cy += btnH + 10
+            }
+        } else {
+            // Open (`reviewState == nil` or `"review"` or `"draft"`)
+            let proceedLabel = isSubmitting ? "Submitting…" : "Proceed"
+            let proceedW = min(width, max(96, Float(atlas.measureWidth(text: proceedLabel, role: .semibold, sizePt: 12.0)) + 28))
+            let reqLabel = "Request changes"
+            let reqW = min(width, max(124, Float(atlas.measureWidth(text: reqLabel, role: .medium, sizePt: 12.0)) + 24))
+
+            let proceedRect = UIPrimitives.drawPrimaryButton(
+                ctx: ctx,
+                label: proceedLabel,
+                x: x, y: cy, w: proceedW, h: btnH,
+                enabled: !isSubmitting,
+                clipPx: clipPx
+            )
+            if !isSubmitting {
+                appendClippedHit(
+                    proceedRect,
+                    action: .submitDocumentReview(artifactId: artifact.id, action: "approve", expectedRevision: artifact.revision),
+                    label: "Proceed"
+                )
+            }
+
+            if x + proceedW + gap + reqW <= x + width {
+                let reqRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: reqLabel,
+                    x: x + proceedW + gap, y: cy, w: reqW, h: btnH,
+                    tone: .neutral,
+                    clipPx: clipPx
+                )
+                if !isSubmitting {
+                    appendClippedHit(
+                        reqRect,
+                        action: .openDocumentReviewFeedback(artifactId: artifact.id, revision: artifact.revision),
+                        label: reqLabel
+                    )
+                }
+                cy += btnH + 10
+            } else {
+                cy += btnH + gap
+                let reqRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: reqLabel,
+                    x: x, y: cy, w: reqW, h: btnH,
+                    tone: .neutral,
+                    clipPx: clipPx
+                )
+                if !isSubmitting {
+                    appendClippedHit(
+                        reqRect,
+                        action: .openDocumentReviewFeedback(artifactId: artifact.id, revision: artifact.revision),
+                        label: reqLabel
+                    )
+                }
+                cy += btnH + 10
+            }
+        }
+
+        // 3. Inline borderless feedback note editor when `Request changes` is toggled open
+        if isFeedbackOpen {
+            let isFocused = (state.focusTarget == .documentReviewNote)
+            let noteText = state.documentReviewNoteEditor.text
+            let trimmedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wellLines = noteText.isEmpty
+                ? []
+                : atlas.wrapLines(text: noteText, role: .regular, sizePt: 12.2, maxWidthPt: CGFloat(max(60, width - 24)), maxLines: 4)
+            let wellH: Float = max(48, Float(max(1, wellLines.count)) * 17.5 + 20)
+            let wellRect = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(width), height: CGFloat(wellH))
+            UIPrimitives.drawTextWell(
+                ctx: ctx,
+                x: x, y: cy, w: width, h: wellH,
+                focused: isFocused,
+                radius: 10,
+                clipPx: clipPx
+            )
+            appendClippedHit(wellRect, action: .focusDocumentReviewNote, label: "Feedback note input")
+
+            let caretAlpha: Float = (isFocused && sin(state.elapsedTime * 5.2) > -0.25) ? 0.90 : 0.0
+            if wellLines.isEmpty {
+                ctx.drawLine(
+                    "Describe the changes you want…",
+                    x: x + 12, y: cy + 12,
+                    role: .regular, sizePt: 12.2,
+                    color: pal.textMuted, opacity: alpha * 0.72, clipPx: clipPx
+                )
+                if caretAlpha > 0.01 {
+                    ctx.addSolidRect(
+                        x: x + 11, y: cy + 12, w: 1.5, h: 15, radius: 0.75,
+                        fill: pal.textPrimary, opacity: caretAlpha * alpha, clipPx: clipPx
+                    )
+                }
+            } else {
+                var ty = cy + 10
+                for (lIdx, ln) in wellLines.enumerated() {
+                    ctx.drawLine(ln, x: x + 12, y: ty, role: .regular, sizePt: 12.2, color: pal.textPrimary, opacity: alpha * 0.95, clipPx: clipPx)
+                    if lIdx == wellLines.count - 1 && caretAlpha > 0.01 {
+                        let lw = Float(atlas.measureWidth(text: ln, role: .regular, sizePt: 12.2))
+                        ctx.addSolidRect(
+                            x: min(x + width - 12, x + 12 + lw + 1.5), y: ty, w: 1.5, h: 15, radius: 0.75,
+                            fill: pal.textPrimary, opacity: caretAlpha * alpha, clipPx: clipPx
+                        )
+                    }
+                    ty += 17.5
+                }
+            }
+            cy += wellH + 8
+
+            let sendLabel = isSubmitting ? "Sending…" : "Send feedback"
+            let sendW = min(width, max(116, Float(atlas.measureWidth(text: sendLabel, role: .semibold, sizePt: 12.0)) + 26))
+            let cancelLabel = "Cancel"
+            let cancelW = min(width, max(72, Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 12.0)) + 22))
+            let canSend = !trimmedNote.isEmpty && !isSubmitting
+
+            let sendRect = UIPrimitives.drawPrimaryButton(
+                ctx: ctx,
+                label: sendLabel,
+                x: x, y: cy, w: sendW, h: 30,
+                enabled: canSend,
+                clipPx: clipPx
+            )
+            if canSend {
+                appendClippedHit(
+                    sendRect,
+                    action: .submitDocumentReview(artifactId: artifact.id, action: "changes_requested", expectedRevision: artifact.revision),
+                    label: "Send feedback"
+                )
+            }
+
+            let cancelX = (x + sendW + gap + cancelW <= x + width) ? (x + sendW + gap) : x
+            let cancelY = (x + sendW + gap + cancelW <= x + width) ? cy : (cy + 36)
+            let cancelRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: cancelLabel,
+                x: cancelX, y: cancelY, w: cancelW, h: 30,
+                tone: .subtle,
+                clipPx: clipPx
+            )
+            appendClippedHit(cancelRect, action: .cancelDocumentReviewFeedback, label: "Cancel feedback")
+            cy = cancelY + 38
+        }
+
+        return cy - y
+    }
+
     /// Clean lowercase/sentence-case code language label (never ALL-CAPS — enforces Anti-Slop Ban #1).
     public static func formatCodeLanguageLabel(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -715,6 +1121,24 @@ public enum NativeSurfaceView {
                     cursorY += blockH
                 }
             }
+
+            // Calm borderless monochrome Document & Plan Review Bar (`Proceed` / `Request changes`)
+            if Self.isDocumentReviewable(art) {
+                cursorY += 8
+                let reviewConsumed = Self.renderDocumentReviewBar(
+                    ctx: ctx,
+                    state: state,
+                    artifact: art,
+                    x: leftX,
+                    y: drawY(cursorY),
+                    width: contentW,
+                    alpha: alpha,
+                    clipPx: artClip,
+                    hitClipRect: rectPt,
+                    interactive: true
+                )
+                cursorY += reviewConsumed
+            }
         } else if art.kind == "decision", let decisionPayload = DecisionPayloadModel.parse(from: art.content) {
             let consumed = Self.renderDecisionCard(
                 ctx: ctx,
@@ -788,6 +1212,24 @@ public enum NativeSurfaceView {
                     }
                     cursorY += blockH
                 }
+            }
+
+            // Calm borderless monochrome Document & Plan Review Bar (`Proceed` / `Request changes`)
+            if Self.isDocumentReviewable(art) {
+                cursorY += 8
+                let reviewConsumed = Self.renderDocumentReviewBar(
+                    ctx: ctx,
+                    state: state,
+                    artifact: art,
+                    x: leftX,
+                    y: drawY(cursorY),
+                    width: contentW,
+                    alpha: alpha,
+                    clipPx: artClip,
+                    hitClipRect: rectPt,
+                    interactive: true
+                )
+                cursorY += reviewConsumed
             }
         }
 

@@ -5,6 +5,16 @@ import simd
 /// Pure CPU layout + view-building pass (`Store -> SceneBuilder -> RenderScene`).
 /// Strictly AppKit-free and guarantees ZERO mutations to `WorkspaceState` and ZERO OSR/PTY resize side effects.
 public enum SceneBuilder {
+    /// Computes the exact bounded Live Web Preview viewport rect inside `slotRect`.
+    /// - `.desktop`: fills `slotRect` 1:1.
+    /// - `.iphone`: centers a crisp `390pt`-wide viewport (clamped to `<= slotRect.width`) horizontally inside `slotRect`.
+    public static func computeWebViewportRect(in slotRect: CGRect, mode: WebPreviewViewportMode) -> CGRect {
+        guard mode == .iphone else { return slotRect }
+        let targetW = min(WebPreviewViewportMode.iPhoneViewportWidthPt, slotRect.width)
+        let centeredX = slotRect.minX + (slotRect.width - targetW) * 0.5
+        return CGRect(x: centeredX, y: slotRect.minY, width: targetW, height: slotRect.height)
+    }
+
     public static func build(
         ctx: RenderContext,
         state: WorkspaceState,
@@ -205,6 +215,7 @@ public enum SceneBuilder {
         var swiftuiSlotRectPt: CGRect? = nil
         var swiftuiTextureViewportRectPt: CGRect? = nil
         var swiftuiExpectedRunKey: String? = nil
+        var fileViewerSlotRectPt: CGRect? = nil
         var diffSlotClipPx: SIMD4<Float> = .zero
 
         var diffMaxScrollY: Double? = nil
@@ -214,6 +225,7 @@ public enum SceneBuilder {
         var orchestrationMaxScrollY: Double? = nil
         var flowMaxScrollY: Double? = nil
         var swiftuiMaxScrollY: Double? = nil
+        var fileViewerMaxScrollY: Double? = nil
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
         var clampedTerminalScrollLines: Int? = nil
 
@@ -306,13 +318,39 @@ public enum SceneBuilder {
                     alpha: slotAlpha
                 )
             case .web:
-                webSlotRectPt = rectPt
+                let webViewportRect = Self.computeWebViewportRect(in: rectPt, mode: state.webPreviewViewportMode)
+                let webViewportPx = SIMD4<Float>(
+                    Float(webViewportRect.minX) * scale,
+                    Float(webViewportRect.minY) * scale,
+                    Float(webViewportRect.width) * scale,
+                    Float(webViewportRect.height) * scale
+                )
+                let webRadiusPt: Float = (state.webPreviewViewportMode == .iphone) ? 20.0 : slotRadiusPt
+                webSlotRectPt = webViewportRect
                 webSlotGeo = Pass0SlotGeometry(
-                    rectPt: rectPt,
-                    rectPx: slotRectPx,
-                    radiusPx: slotRadiusPt * scale,
+                    rectPt: webViewportRect,
+                    rectPx: webViewportPx,
+                    radiusPx: webRadiusPt * scale,
                     opacity: slotAlpha
                 )
+                if state.webPreviewViewportMode == .iphone {
+                    let frameBorder = mixColor(
+                        SIMD4<Float>(1, 1, 1, 0.14),
+                        SIMD4<Float>(0.07, 0.07, 0.08, 0.14),
+                        light
+                    )
+                    ctx.addSolidRect(
+                        x: Float(webViewportRect.minX),
+                        y: Float(webViewportRect.minY),
+                        w: Float(webViewportRect.width),
+                        h: Float(webViewportRect.height),
+                        radius: webRadiusPt,
+                        fill: .zero,
+                        border: frameBorder,
+                        borderWidth: 1.0,
+                        opacity: slotAlpha
+                    )
+                }
             case .shader:
                 shaderSlotGeo = Pass0SlotGeometry(
                     rectPt: rectPt,
@@ -420,6 +458,17 @@ public enum SceneBuilder {
                         opacity: slotAlpha
                     )
                 }
+            case .fileViewer:
+                fileViewerSlotRectPt = rectPt
+                fileViewerMaxScrollY = FileViewerView.render(
+                    ctx: ctx,
+                    state: state,
+                    rectPt: rectPt,
+                    isFullscreenSlot: isFS,
+                    expClamped: expClamped,
+                    safeTopInset: safeTopPt,
+                    alpha: slotAlpha
+                )
             }
         }
 
@@ -941,6 +990,7 @@ public enum SceneBuilder {
             swiftuiSlotRectPt: swiftuiSlotRectPt,
             swiftuiTextureViewportRectPt: swiftuiTextureViewportRectPt,
             swiftuiExpectedRunKey: swiftuiExpectedRunKey,
+            fileViewerSlotRectPt: fileViewerSlotRectPt,
             slotRectsPt: slotRectsPt,
             activeArtifactRectPt: activeArtifactRectPt,
             chatColumnRectPt: chatRect,
@@ -965,6 +1015,7 @@ public enum SceneBuilder {
             orchestrationMaxScrollY: orchestrationMaxScrollY,
             flowMaxScrollY: flowMaxScrollY,
             swiftuiMaxScrollY: swiftuiMaxScrollY,
+            fileViewerMaxScrollY: fileViewerMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,
             backdropConfig: state.backdropConfig,
             backdropAlpha: backdropAlpha,
