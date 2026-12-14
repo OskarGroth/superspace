@@ -174,6 +174,7 @@ public enum FlowSurfaceView {
 
         // Quiet borderless `Brief` Catch-Up toggle pill (rendered ONLY when host digest has highlights)
         let digestHighlights = state.effectiveFlowSnapshot?.digest?.highlights ?? []
+        var briefRenderedInHeader = false
         if !digestHighlights.isEmpty {
             let briefOpen = state.flowCatchUpExpanded
             let briefLabel = "Brief"
@@ -185,6 +186,7 @@ public enum FlowSurfaceView {
             let briefX = briefAnchorX - briefW - 8
             let briefY = headerY + 4
             if briefX >= leftX + 46 {
+                briefRenderedInHeader = true
                 let briefRect = CGRect(x: CGFloat(briefX), y: CGFloat(briefY), width: CGFloat(briefW), height: CGFloat(briefH))
                 let isHoveringBrief = state.hoverPointPt.map { briefRect.contains($0) } ?? false
                 let briefFill: SIMD4<Float> = briefOpen
@@ -259,6 +261,35 @@ public enum FlowSurfaceView {
         var cursorY: Float = 6
 
         func drawY(_ cy: Float) -> Float { bodyTopY + cy - scrollVP.scrollOffset }
+
+        // Narrow-slot fallback: keep `Brief` accessible even when header width is tight
+        if !digestHighlights.isEmpty && !briefRenderedInHeader {
+            let briefOpen = state.flowCatchUpExpanded
+            let briefLabel = briefOpen ? "Hide brief" : "Catch-up brief"
+            let briefW = min(contentW, Float(atlas.measureWidth(text: briefLabel, role: .medium, sizePt: 11.5)) + 20.0)
+            let briefH: Float = 26
+            let by = drawY(cursorY)
+            let briefRect = CGRect(x: CGFloat(leftX), y: CGFloat(by), width: CGFloat(briefW), height: CGFloat(briefH))
+            let briefFill: SIMD4<Float> = briefOpen
+                ? mixColor(SIMD4<Float>(1, 1, 1, 0.15), SIMD4<Float>(0.07, 0.07, 0.08, 0.115), pal.light)
+                : mixColor(SIMD4<Float>(1, 1, 1, 0.06), SIMD4<Float>(0.07, 0.07, 0.08, 0.05), pal.light)
+            ctx.addSolidRect(
+                x: leftX, y: by, w: briefW, h: briefH,
+                radius: briefH * 0.5, fill: briefFill,
+                border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: bodyClip
+            )
+            ctx.drawLine(
+                briefLabel,
+                x: leftX + 10, y: by + 6.0,
+                role: .medium, sizePt: 11.5,
+                color: briefOpen ? pal.textPrimary : pal.textMuted,
+                opacity: alpha * (briefOpen ? 0.96 : 0.86),
+                clipPx: bodyClip
+            )
+            appendBodyHit(briefRect, action: .toggleFlowCatchUp, label: briefOpen ? "Hide Catch-Up Brief" : "Show Catch-Up Brief")
+            cursorY += briefH + 10
+        }
 
         // Optional expanded Calm Catch-Up Brief card (renders cleanly in Focus, Decision Zero, and Overview)
         if state.flowCatchUpExpanded,
@@ -1073,7 +1104,11 @@ public enum FlowSurfaceView {
             )
 
             let textX = x + 28
-            let projText = h.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let projRaw = h.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let projMaxW = CGFloat(min(120, max(44, width * 0.28)))
+            let projText = projRaw.isEmpty
+                ? ""
+                : atlas.truncateSingleLine(text: projRaw, role: .regular, sizePt: 11.0, maxWidthPt: projMaxW)
             let projW: Float = projText.isEmpty ? 0 : (Float(atlas.measureWidth(text: projText, role: .regular, sizePt: 11.0)) + 10)
             let titleMaxW = CGFloat(max(40, (x + width - 14) - textX - projW))
             let fittedTitle = atlas.truncateSingleLine(

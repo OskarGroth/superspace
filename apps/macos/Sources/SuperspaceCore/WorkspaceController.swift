@@ -1606,8 +1606,8 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .speakFlowCatchUp:
-            let digestBrief = state.effectiveFlowSnapshot?.digest?.spokenBrief.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let brief = digestBrief.isEmpty ? state.composeVoicePulseBrief() : digestBrief
+            // Speak strictly from trusted host-owned counts & templates (never untrusted agent titles).
+            let brief = Self.composeTrustedSpokenCatchUpBrief(snapshot: state.effectiveFlowSnapshot)
             state.voiceModeLastSpokenText = brief
             state.composerStatusNote = "Speaking brief"
             state.composerStatusExpiry = state.elapsedTime + 2.2
@@ -1638,9 +1638,17 @@ public final class WorkspaceController {
                 return
             }
             if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
                 state.blindAuditLaunchingSessionIds.insert(sessionId)
                 state.markDirty()
-                Task { _ = await client.launchBlindAudit(sessionId: sessionId, sourceBackend: sourceBackend) }
+                Task {
+                    _ = await client.launchBlindAudit(
+                        sessionId: sessionId,
+                        sourceBackend: sourceBackend,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
             } else {
                 let targetLabel = SuperspaceClient.displayAuditBackendLabel(
                     SuperspaceClient.contrastingAuditBackend(for: sourceBackend)
@@ -2893,7 +2901,8 @@ public final class WorkspaceController {
             outcomes: snap.outcomes,
             workingCount: snap.workingCount,
             needsYouCount: runtimeNeedsCount,
-            openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
+            openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+            digest: snap.digest
         )
         state.flowSnapshot = updated
         if state.selectedFlowItemId == itemId || state.selectedFlowItemId == nil {
@@ -2940,7 +2949,8 @@ public final class WorkspaceController {
             outcomes: snap.outcomes,
             workingCount: snap.workingCount,
             needsYouCount: runtimeNeedsCount,
-            openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
+            openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+            digest: snap.digest
         )
         state.flowSnapshot = updated
         state.selectedFlowItemId = activeCopy.id
@@ -3001,7 +3011,8 @@ public final class WorkspaceController {
                 outcomes: snap.outcomes,
                 workingCount: snap.workingCount,
                 needsYouCount: runtimeNeedsCount,
-                openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
+                openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+                digest: snap.digest
             )
             state.flowSnapshot = updated
             if state.selectedFlowItemId == itemId {
@@ -3011,6 +3022,38 @@ public final class WorkspaceController {
                 state.triggerDecisionZeroPulse()
             }
         }
+    }
+
+    /// Composes a calm spoken catch-up brief strictly from trusted host-owned counts & templates.
+    /// Never interpolates untrusted agent-authored decision questions, session titles, or prose.
+    public static func composeTrustedSpokenCatchUpBrief(snapshot: FlowSnapshotModel?) -> String {
+        guard let snap = snapshot else {
+            return "All clear. Nothing needs your attention right now."
+        }
+        let readyCount = snap.digest?.readyCount ?? snap.streams.filter { $0.state == .ready }.count
+        let needs = snap.needsYouCount
+        let decisions = snap.openDecisionCount
+        let working = snap.workingCount
+        if needs == 0 && decisions == 0 && readyCount == 0 {
+            if working > 0 {
+                return "All clear. \(working) \(working == 1 ? "agent is" : "agents are") working quietly."
+            }
+            return "All clear. Nothing needs your attention right now."
+        }
+        var clauses: [String] = []
+        if needs > 0 {
+            clauses.append("\(needs) \(needs == 1 ? "item needs" : "items need") your input")
+        }
+        if decisions > 0 {
+            clauses.append("\(decisions) open \(decisions == 1 ? "decision" : "decisions")")
+        }
+        if readyCount > 0 {
+            clauses.append("\(readyCount) \(readyCount == 1 ? "workstream is" : "workstreams are") ready to review")
+        }
+        if working > 0 {
+            clauses.append("\(working) still working")
+        }
+        return "\(clauses.joined(separator: ", ")). Review details on screen when ready."
     }
 
     /// Keyboard velocity handler for Adaptive Flow Surface (`J`/`↓`, `K`/`↑`, `Space`, `H`, `Return`, `Esc`).

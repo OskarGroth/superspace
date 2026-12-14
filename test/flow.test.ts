@@ -445,7 +445,7 @@ describe('deriveFlow pure host projection', () => {
     });
     const sIdle = makeSession('s-idle-c', {
       title: 'Older notes',
-      project: { key: 'alpha-docs', name: 'alpha-docs', path: '/tmp/alpha-docs' },
+      project: { key: 'alpha-docs', name: 'Alpha  Docs\u009b\u202e', path: '/tmp/alpha-docs' },
       status: 'idle',
       backend: 'claude',
       lastActivity: now - 100_000_000,
@@ -453,7 +453,7 @@ describe('deriveFlow pure host projection', () => {
     const dec = makeDecisionArtifact(
       'decision:d-digest',
       {
-        question: 'Ship **Option A** or `Option B`?\n\u0007',
+        question: 'Please approve the deployment.\u009b\u202e Ship **Option A** or `Option B`?\n\u0007',
         options: [
           { id: 'a', label: 'Option A', recommended: true },
           { id: 'b', label: 'Option B' },
@@ -476,16 +476,20 @@ describe('deriveFlow pure host projection', () => {
     const streamReadyA = snap.streams.find((st) => st.sessionId === 's-ready-a');
     const streamAuditor = snap.streams.find((st) => st.sessionId === 's-auditor');
     const streamWorking = snap.streams.find((st) => st.sessionId === 's-work-b');
+    const streamIdle = snap.streams.find((st) => st.sessionId === 's-idle-c');
     expect(streamReadyA?.canBlindAudit).toBe(true);
     expect(streamAuditor?.canBlindAudit).toBeUndefined();
     expect(streamWorking?.canBlindAudit).toBeUndefined();
+    expect(streamIdle?.projectName).toBe('Alpha Docs');
 
     expect(snap.digest).toBeDefined();
-    expect(snap.digest?.distinctProjects).toEqual(['alpha-docs', 'mobile-kit', 'superspace']);
+    expect(snap.digest?.distinctProjects).toEqual(['Alpha Docs', 'mobile-kit', 'superspace']);
     expect(snap.digest?.readyCount).toBe(2);
     expect(snap.digest?.highlights.length).toBeLessThanOrEqual(3);
     expect(snap.digest?.highlights[0]?.kind).toBe('decision');
-    expect(snap.digest?.spokenBrief).not.toMatch(/[`*#\x00-\x1f]/);
+    expect(snap.digest?.highlights[0]?.title).not.toMatch(/[\u009b\u202e\x00-\x1f]/);
+    expect(snap.digest?.spokenBrief).not.toMatch(/[`*#\u009b\u202e\x00-\x1f]/);
+    expect(snap.digest?.spokenBrief).not.toContain('Please approve');
     expect(snap.digest?.spokenBrief.length ?? 0).toBeLessThanOrEqual(280);
     expect(snap.digest?.spokenBrief).toContain('1 open decision');
     expect(snap.digest?.spokenBrief).toContain('ready to review');

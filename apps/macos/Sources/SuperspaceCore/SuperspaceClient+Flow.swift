@@ -1132,14 +1132,39 @@ public extension SuperspaceClient {
         "native-audit-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
     }
 
-    /// Launches a 1-click blind cross-model audit via `POST /api/sessions/:id/review` using an atomic
-    /// host/auth snapshot (`Origin` + pairing key), contrasting backend, and unique per-click `clientId`.
+    /// Launches a 1-click blind cross-model audit via `POST /api/sessions/:id/review`.
     @discardableResult
     func launchBlindAudit(sessionId: String, sourceBackend: String?) async -> Bool {
-        let ctx = snapshotRequestContext()
+        let snap = snapshotRequestContextWithHostGen()
+        return await launchBlindAudit(
+            sessionId: sessionId,
+            sourceBackend: sourceBackend,
+            capturedContext: snap.context,
+            capturedHostGen: snap.hostGen
+        )
+    }
+
+    /// Launches a 1-click blind cross-model audit via `POST /api/sessions/:id/review` using a synchronously
+    /// captured host/auth snapshot (`Origin` + pairing key) + host generation, contrasting backend, and unique
+    /// per-click `clientId`. Guarantees in-flight reservation cleanup on every exit and across host switches.
+    @discardableResult
+    internal func launchBlindAudit(
+        sessionId: String,
+        sourceBackend: String?,
+        capturedContext: AtomicRequestContext,
+        capturedHostGen: UInt64
+    ) async -> Bool {
+        let ctx = capturedContext
+        let hostGen = capturedHostGen
+        let releaseReservationOnMain: (@MainActor () -> Void) = { [weak self] in
+            guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
+            s.blindAuditLaunchingSessionIds.remove(sessionId)
+            s.markDirty()
+        }
         guard !sessionId.isEmpty,
               let encoded = Self.encodePathSegment(sessionId),
               let url = URL(string: "/api/sessions/\(encoded)/review", relativeTo: ctx.baseURL) else {
+            await releaseReservationOnMain()
             return false
         }
         let targetBackend = Self.contrastingAuditBackend(for: sourceBackend)
@@ -1147,7 +1172,7 @@ public extension SuperspaceClient {
         let clientId = Self.makeBlindAuditClientId()
 
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.originString == ctx.origin, let s = self.state else { return }
+            guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
             s.blindAuditLaunchingSessionIds.insert(sessionId)
             s.markDirty()
         }
@@ -1166,18 +1191,20 @@ public extension SuperspaceClient {
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             if code >= 200 && code < 300 {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.originString == ctx.origin, let s = self.state else { return }
+                    guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
                     s.blindAuditLaunchingSessionIds.remove(sessionId)
                     s.composerStatusNote = "Blind audit started with \(targetLabel)"
                     s.composerStatusExpiry = s.elapsedTime + 3.0
                     s.markDirty()
                 }
-                _ = await fetchFlowSnapshot()
+                if currentHostSwitchGen == hostGen {
+                    _ = await fetchFlowSnapshot()
+                }
                 return true
             }
             let errMsg = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.originString == ctx.origin, let s = self.state else { return }
+                guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
                 s.blindAuditLaunchingSessionIds.remove(sessionId)
                 s.composerStatusNote = (errMsg?.isEmpty == false)
                     ? errMsg!
@@ -1185,11 +1212,13 @@ public extension SuperspaceClient {
                 s.composerStatusExpiry = s.elapsedTime + 3.2
                 s.markDirty()
             }
-            _ = await fetchFlowSnapshot()
+            if currentHostSwitchGen == hostGen {
+                _ = await fetchFlowSnapshot()
+            }
             return false
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.originString == ctx.origin, let s = self.state else { return }
+                guard let self, self.currentHostSwitchGen == hostGen, let s = self.state else { return }
                 s.blindAuditLaunchingSessionIds.remove(sessionId)
                 s.composerStatusNote = "Could not reach host to start blind audit"
                 s.composerStatusExpiry = s.elapsedTime + 3.0

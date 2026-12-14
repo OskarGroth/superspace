@@ -10119,14 +10119,30 @@ final class SuperspaceCoreTests: XCTestCase {
         state.applyFlowSnapshot(singleProjectSnap)
         XCTAssertNil(state.flowSelectedProjectFilter, "Project filter must auto-reset when <= 1 project remains")
 
-        // Brief expand/collapse + read-only Speak brief callback
+        // Brief expand/collapse + read-only Speak brief speaks strictly trusted counts (never untrusted agent titles)
+        // and exercises the production `onTriggerVoicePulse` fallback when `onSpeakVoicePulse` is nil.
         XCTAssertFalse(state.flowCatchUpExpanded)
         controller.handle(action: .toggleFlowCatchUp)
         XCTAssertTrue(state.flowCatchUpExpanded)
         var spokenText: String? = nil
-        state.onSpeakVoicePulse = { brief in spokenText = brief }
+        state.onSpeakVoicePulse = nil
+        state.onTriggerVoicePulse = { brief in spokenText = brief }
         controller.handle(action: .speakFlowCatchUp)
-        XCTAssertEqual(spokenText, digest.spokenBrief)
+        XCTAssertNotNil(spokenText)
+        XCTAssertTrue(spokenText?.contains("ready to review") == true)
+        XCTAssertFalse(spokenText?.contains("Choose cache invalidation") == true, "Untrusted decision titles must never enter spoken output")
+
+        // Narrow slot (< 320pt) keeps Catch-Up Brief toggle accessible via body fallback chip
+        state.applyFlowSnapshot(decoded)
+        let narrowDev = MTLCreateSystemDefaultDevice()
+        if let narrowDev {
+            let narrowAtlas = CoreTextAtlas(device: narrowDev)
+            let narrowSel = NativeTextSelectionController()
+            let narrowCtx = RenderContext(atlas: narrowAtlas, selection: narrowSel)
+            narrowCtx.beginFrame(scale: 2.0, light: 0.0)
+            FlowSurfaceView.render(ctx: narrowCtx, state: state, rectPt: CGRect(x: 0, y: 0, width: 300, height: 500), isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+            XCTAssertTrue(narrowCtx.hitRegions.contains(where: { if case .toggleFlowCatchUp = $0.action { return true }; return false }), "Brief toggle must stay accessible in narrow slots")
+        }
 
         // 4. Render checks: multi-project chips + expanded Brief + Blind audit + clipped hit regions
         guard let device = MTLCreateSystemDefaultDevice() else {

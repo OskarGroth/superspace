@@ -372,6 +372,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var sessionSelectionGen: UInt64 = 0
     private var orchestrationFetchGen: UInt64 = 0
     internal var flowFetchGen: UInt64 = 0
+    internal var hostSwitchGen: UInt64 = 0
     internal var flowDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
@@ -698,6 +699,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         _firstSessionId = nil
         _endedRequestIds.removeAll()
         flowFetchGen &+= 1
+        hostSwitchGen &+= 1
         sessionFilesFetchGen &+= 1
         filePreviewFetchGen &+= 1
         let prevFlowTask = flowDebounceTask
@@ -750,6 +752,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.entries = []
             s.flowSnapshot = nil
             s.selectedFlowItemId = nil
+            s.blindAuditLaunchingSessionIds.removeAll()
             s.pendingPeekOffer = nil
             s.lastAnnouncedPulseItem = nil
             s.withdrawnBannerItem = nil
@@ -2188,6 +2191,23 @@ public final class SuperspaceClient: @unchecked Sendable {
         let verifiedSecret: String?
         let clientDeviceId: String?
         let session: URLSession
+    }
+
+    internal func snapshotRequestContextWithHostGen() -> (context: AtomicRequestContext, hostGen: UInt64) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let ctx = AtomicRequestContext(
+            baseURL: _baseURL,
+            origin: Self.canonicalOrigin(for: _baseURL),
+            verifiedSecret: _verifiedSecret,
+            clientDeviceId: _clientDeviceId,
+            session: _session
+        )
+        return (ctx, hostSwitchGen)
+    }
+
+    internal var currentHostSwitchGen: UInt64 {
+        stateLock.withLock { hostSwitchGen }
     }
 
     internal func snapshotRequestContext() -> AtomicRequestContext {

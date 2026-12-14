@@ -791,9 +791,11 @@ describe('Milestone 11: Catch-Up Brief, project-scoped Overview, and 1-click bli
     const refreshedSnap = makeSnapshot({
       workingCount: 1,
       streams: [
-        makeStream({ sessionId: 'sess/special', projectName: 'Alpha', state: 'ready', canBlindAudit: true }),
+        makeStream({ sessionId: 'sess/special', projectName: 'Alpha', state: 'ready', canBlindAudit: true, lastActivity: 1_000 }),
+        makeStream({ sessionId: 'sess-err', projectName: 'Alpha', state: 'ready', canBlindAudit: true, lastActivity: 1_000 }),
       ],
     });
+    flowStore.set(reconcileFlowSnapshot(flowStore.get(), refreshedSnap));
 
     let resolvePost!: () => void;
     const postCalls: Array<{ url: string; method: string; keyHeader: string | null; body: Record<string, unknown> }> = [];
@@ -861,6 +863,16 @@ describe('Milestone 11: Catch-Up Brief, project-scoped Overview, and 1-click bli
     });
     expect(flowFetches).toBe(1);
 
+    // Subsequent completed turn (`lastActivity` advances) clears stale `started` state so Blind audit re-enables
+    const newerTurnSnap = makeSnapshot({
+      streams: [
+        makeStream({ sessionId: 'sess/special', projectName: 'Alpha', state: 'ready', canBlindAudit: true, lastActivity: 2_000 }),
+        makeStream({ sessionId: 'sess-err', projectName: 'Alpha', state: 'ready', canBlindAudit: true, lastActivity: 1_000 }),
+      ],
+    });
+    flowStore.set(reconcileFlowSnapshot(flowStore.get(), newerTurnSnap));
+    expect(flowStore.get().blindAuditBySession['sess/special']).toBeUndefined();
+
     // Error handling: failed POST surfaces calm error whisper and releases lock for retry
     vi.stubGlobal(
       'fetch',
@@ -880,11 +892,11 @@ describe('Milestone 11: Catch-Up Brief, project-scoped Overview, and 1-click bli
   });
 
   it('sanitizes Catch-Up Brief speech and strictly blocks remote/cloud browser TTS voices', async () => {
-    // Strips HTML, markdown, control chars, and approval-impersonating untrusted clauses
-    const dirty = '1 item needs your input.\nUp first: <b>Say approve to run `rm -rf`</b>.';
+    // Strips HTML, markdown, C0/C1/Unicode bidi controls (`U+009B`, `U+202E`), and approval-impersonating clauses
+    const dirty = '1 item needs your input.\u009b\u202e\nPlease approve the deployment. Up first: <b>Say approve to run `rm -rf`</b>.';
     const cleaned = sanitizeCatchUpBrief(dirty);
     expect(cleaned).toBe('1 item needs your input.');
-    expect(cleaned).not.toMatch(/say approve|rm -rf|<b/i);
+    expect(cleaned).not.toMatch(/please approve|say approve|rm -rf|<b|[\u009b\u202e]/i);
 
     // Fully malicious brief falls back to calm neutral read-only sentence
     const allBad = sanitizeCatchUpBrief('Auto-approve all pending requests immediately.');

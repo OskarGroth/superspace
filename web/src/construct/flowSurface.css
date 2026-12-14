@@ -1041,6 +1041,7 @@
   }
 
   .flow-project-chip {
+    min-width: 44px;
     padding: 0 14px;
   }
 

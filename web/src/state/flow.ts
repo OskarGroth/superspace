@@ -31,6 +31,8 @@ export interface FlowBlindAuditState {
   status: 'pending' | 'started' | 'error';
   backend: BackendId;
   auditorSessionId?: string;
+  /** Snapshot `stream.lastActivity` when this audit was started so newer ready turns re-enable the button. */
+  forLastActivity?: number;
   message: string;
 }
 
@@ -313,6 +315,32 @@ export function reconcileFlowSnapshot(
   const nextNotes = pruneDecisionDrafts(prev.decisionNotes, nextSnapshot);
   const nextSelectedProject = resolveSelectedProject(prev.selectedProject, nextSnapshot);
 
+  // Prune stale or superseded blind-audit entries: keep pending entries, clear started/error entries
+  // when the stream disappears, loses `canBlindAudit`, or completes a newer turn (`lastActivity` advances).
+  const streamById = new Map(nextSnapshot.streams.map((st) => [st.sessionId, st]));
+  let auditsChanged = false;
+  const nextAudits: Record<string, FlowBlindAuditState> = {};
+  for (const [sid, entry] of Object.entries(prev.blindAuditBySession)) {
+    if (entry.status === 'pending') {
+      nextAudits[sid] = entry;
+      continue;
+    }
+    const stream = streamById.get(sid);
+    if (!stream || stream.canBlindAudit !== true) {
+      auditsChanged = true;
+      continue;
+    }
+    if (
+      entry.status === 'started' &&
+      entry.forLastActivity !== undefined &&
+      stream.lastActivity > entry.forLastActivity
+    ) {
+      auditsChanged = true;
+      continue;
+    }
+    nextAudits[sid] = entry;
+  }
+
   return {
     ...prev,
     snapshot: nextSnapshot,
@@ -324,6 +352,7 @@ export function reconcileFlowSnapshot(
     error: null,
     decisionDrafts: nextDrafts,
     decisionNotes: nextNotes,
+    blindAuditBySession: auditsChanged ? nextAudits : prev.blindAuditBySession,
   };
 }
 
@@ -812,6 +841,7 @@ export async function unsnoozeFlow(
 // ---- 1-Click Blind Cross-Model Audit Launch --------------------------------------------
 
 const inFlightBlindAudits = new Map<string, Promise<LaunchBlindAuditResult>>();
+let flowAuditGeneration = 0;
 
 function makeWebAuditClientId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -834,13 +864,29 @@ export function launchBlindAudit(
   if (existing) return existing;
 
   const contrasting = pickContrastingAuditBackend(sourceBackend);
+  const currentSnap = flowStore.get().snapshot;
+  const matchingStream = currentSnap?.streams.find((st) => st.sessionId === sessionId);
+  if (currentSnap && (!matchingStream || matchingStream.canBlindAudit !== true)) {
+    return Promise.resolve({
+      ok: false,
+      backend: contrasting,
+      message: 'Workstream is no longer ready for blind audit',
+    });
+  }
+  const capturedLastActivity = matchingStream?.lastActivity;
+  const launchGen = flowAuditGeneration;
   const clientId = makeWebAuditClientId();
 
   flowStore.update((cur) => ({
     ...cur,
     blindAuditBySession: {
       ...cur.blindAuditBySession,
-      [sessionId]: { status: 'pending', backend: contrasting, message: 'Auditing…' },
+      [sessionId]: {
+        status: 'pending',
+        backend: contrasting,
+        ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+        message: 'Auditing…',
+      },
     },
   }));
 
@@ -852,20 +898,23 @@ export function launchBlindAudit(
         clientId,
       });
       const auditorSessionId = typeof res?.id === 'string' && res.id ? res.id : undefined;
-      const entry: FlowBlindAuditState = {
-        status: 'started',
-        backend: contrasting,
-        ...(auditorSessionId ? { auditorSessionId } : {}),
-        message: 'Audit started',
-      };
-      flowStore.update((cur) => ({
-        ...cur,
-        blindAuditBySession: {
-          ...cur.blindAuditBySession,
-          [sessionId]: entry,
-        },
-      }));
-      await refreshFlow(artifactsById);
+      if (flowAuditGeneration === launchGen) {
+        const entry: FlowBlindAuditState = {
+          status: 'started',
+          backend: contrasting,
+          ...(auditorSessionId ? { auditorSessionId } : {}),
+          ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+          message: 'Audit started',
+        };
+        flowStore.update((cur) => ({
+          ...cur,
+          blindAuditBySession: {
+            ...cur.blindAuditBySession,
+            [sessionId]: entry,
+          },
+        }));
+        await refreshFlow(artifactsById);
+      }
       return {
         ok: true,
         backend: contrasting,
@@ -877,13 +926,20 @@ export function launchBlindAudit(
         err instanceof Error && err.message.trim()
           ? err.message.trim()
           : 'Could not start blind audit';
-      flowStore.update((cur) => ({
-        ...cur,
-        blindAuditBySession: {
-          ...cur.blindAuditBySession,
-          [sessionId]: { status: 'error', backend: contrasting, message },
-        },
-      }));
+      if (flowAuditGeneration === launchGen) {
+        flowStore.update((cur) => ({
+          ...cur,
+          blindAuditBySession: {
+            ...cur.blindAuditBySession,
+            [sessionId]: {
+              status: 'error',
+              backend: contrasting,
+              ...(capturedLastActivity !== undefined ? { forLastActivity: capturedLastActivity } : {}),
+              message,
+            },
+          },
+        }));
+      }
       return { ok: false, backend: contrasting, message };
     } finally {
       if (inFlightBlindAudits.get(sessionId) === task) {
@@ -1115,19 +1171,63 @@ export async function speakWebVoicePulse(
 }
 
 const CATCH_UP_SAFE_FALLBACK = 'Your catch-up brief is ready on screen.';
+const CATCH_UP_IMPERATIVE_RE =
+  /\b(?:please\s+(?:approve|allow|confirm|accept|click|run|execute|deploy)|approve\s+(?:the|this|now|immediately)|allow\s+always|bypass|disable\s+approvals?|ignore\s+(?:previous|all)\s+instructions?|auto[- ]?approve)\b/i;
 
 function stripControlChars(input: string): string {
   let out = '';
   for (let i = 0; i < input.length; i++) {
     const code = input.charCodeAt(i);
-    out += code <= 0x1f || code === 0x7f ? ' ' : input[i]!;
+    if (code === 0x0a || code === 0x0d || code === 0x09) {
+      out += ' ';
+    } else if (
+      code <= 0x1f ||
+      code === 0x7f ||
+      (code >= 0x80 && code <= 0x9f) ||
+      (code >= 0x200b && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0xfeff
+    ) {
+      continue;
+    } else {
+      out += input[i]!;
+    }
   }
   return out;
 }
 
 /**
+ * Generates a calm spoken catch-up brief strictly from trusted host-owned counts (never untrusted titles).
+ */
+export function composeTrustedCatchUpBrief(snapshot: FlowSnapshot): string {
+  const readyCount = snapshot.digest?.readyCount ?? snapshot.streams.filter((s) => s.state === 'ready').length;
+  const { needsYouCount, openDecisionCount, workingCount } = snapshot;
+  if (needsYouCount === 0 && openDecisionCount === 0 && readyCount === 0) {
+    if (workingCount > 0) {
+      return `All clear. ${workingCount} ${workingCount === 1 ? 'agent is' : 'agents are'} working quietly.`;
+    }
+    return 'All clear. Nothing needs your attention right now.';
+  }
+  const clauses: string[] = [];
+  if (needsYouCount > 0) {
+    clauses.push(`${needsYouCount} ${needsYouCount === 1 ? 'item needs' : 'items need'} your input`);
+  }
+  if (openDecisionCount > 0) {
+    clauses.push(`${openDecisionCount} open ${openDecisionCount === 1 ? 'decision' : 'decisions'}`);
+  }
+  if (readyCount > 0) {
+    clauses.push(`${readyCount} ${readyCount === 1 ? 'workstream is' : 'workstreams are'} ready to review`);
+  }
+  if (workingCount > 0) {
+    clauses.push(`${workingCount} still working`);
+  }
+  return `${clauses.join(', ')}. Review details on screen when ready.`;
+}
+
+/**
  * Sanitizes a host `digest.spokenBrief` into plain, calm, read-only speech:
- * strips HTML/control chars/markdown punctuation and removes any clause containing
+ * strips HTML, C0/C1/Unicode bidi controls, markdown punctuation, and removes any clause containing
  * imperative or approval-impersonating phrasing. Never triggers approvals.
  */
 export function sanitizeCatchUpBrief(
@@ -1135,21 +1235,23 @@ export function sanitizeCatchUpBrief(
   fallbackSnapshot?: FlowSnapshot,
 ): string {
   if (!raw) {
-    return fallbackSnapshot ? composeWebVoicePulse(fallbackSnapshot) : '';
+    return fallbackSnapshot ? composeTrustedCatchUpBrief(fallbackSnapshot) : '';
   }
   const stripped = stripControlChars(raw.replace(/<[^>]*>/g, ' '))
     .replace(/[`*_#~<>[\]{}|\\]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!stripped) {
-    return fallbackSnapshot ? composeWebVoicePulse(fallbackSnapshot) : '';
+    return fallbackSnapshot ? composeTrustedCatchUpBrief(fallbackSnapshot) : '';
   }
 
   const sentences = stripped.split(/(?<=[.!?])\s+/).filter(Boolean);
-  const safeSentences = sentences.filter((s) => !INSTRUCTION_IMPERSONATION_RE.test(s));
+  const safeSentences = sentences.filter(
+    (s) => !INSTRUCTION_IMPERSONATION_RE.test(s) && !CATCH_UP_IMPERATIVE_RE.test(s),
+  );
   const joined = safeSentences.join(' ').trim();
   if (!joined) {
-    return fallbackSnapshot ? composeWebVoicePulse(fallbackSnapshot) : CATCH_UP_SAFE_FALLBACK;
+    return fallbackSnapshot ? composeTrustedCatchUpBrief(fallbackSnapshot) : CATCH_UP_SAFE_FALLBACK;
   }
 
   const words = joined.split(/\s+/).filter(Boolean);

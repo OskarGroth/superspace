@@ -64,13 +64,31 @@ function cleanText(raw: string | undefined | null, max = 280): string {
   let out = '';
   for (let i = 0; i < raw.length; i++) {
     const code = raw.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) out += raw[i];
-    else if (code === 0x0a || code === 0x0d || code === 0x09) out += ' ';
+    if (code === 0x0a || code === 0x0d || code === 0x09) {
+      out += ' ';
+    } else if (
+      code < 0x20 ||
+      code === 0x7f ||
+      (code >= 0x80 && code <= 0x9f) ||
+      (code >= 0x200b && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0xfeff
+    ) {
+      // Strip C0/C1/DEL and Unicode bidi/zero-width control characters.
+      continue;
+    } else {
+      out += raw[i];
+    }
   }
   const collapsed = out.replace(/\s+/g, ' ').trim();
   if (!collapsed) return '';
   if (collapsed.length <= max) return collapsed;
   return `${collapsed.slice(0, max - 1).trimEnd()}…`;
+}
+
+function normalizeProjectName(raw: string | undefined | null): string {
+  return cleanText(raw, 80) || 'Workspace';
 }
 
 function shortDigest(raw: string): string {
@@ -311,7 +329,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
           kind,
           sessionId: s.id,
           sessionTitle: s.title,
-          projectName: s.project.name,
+          projectName: normalizeProjectName(s.project.name),
           ...(s.backend ? { backend: s.backend } : {}),
           revision,
           title: pendingItemTitle(req),
@@ -333,7 +351,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         kind: 'hold',
         sessionId: s.id,
         sessionTitle: s.title,
-        projectName: s.project.name,
+        projectName: normalizeProjectName(s.project.name),
         ...(s.backend ? { backend: s.backend } : {}),
         revision,
         title: s.error ? 'Session error' : s.agentNote ? 'Agent hold' : 'Needs attention',
@@ -375,7 +393,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       kind: 'decision',
       sessionId,
       sessionTitle: boundSession?.title ?? art.title,
-      projectName: boundSession?.project.name ?? 'Workspace',
+      projectName: normalizeProjectName(boundSession?.project.name),
       ...(boundSession?.backend ? { backend: boundSession.backend } : {}),
       revision: String(art.revision),
       title: question,
@@ -448,7 +466,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       kind: 'outcome',
       sessionId: s.id,
       sessionTitle: s.title,
-      projectName: s.project.name,
+      projectName: normalizeProjectName(s.project.name),
       ...(s.backend ? { backend: s.backend } : {}),
       revision: hasRecentBrief ? brief!.id : String(s.lastActivity),
       title: s.title,
@@ -598,7 +616,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     return {
       sessionId: root.id,
       title: root.title,
-      projectName: root.project.name,
+      projectName: normalizeProjectName(root.project.name),
       ...(root.backend ? { backend: root.backend } : {}),
       state,
       summary,
@@ -625,7 +643,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   // ---- Calm "Since You Were Away" Catch-Up Digest (host-derived, strictly sanitized) ----
   const projectSet = new Set<string>();
   for (const st of streams) {
-    const p = cleanText(st.projectName, 80);
+    const p = normalizeProjectName(st.projectName);
     if (p) projectSet.add(p);
   }
   const distinctProjects = Array.from(projectSet).sort((a, b) => a.localeCompare(b));
@@ -639,7 +657,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     seenHighlightKeys.add(h.id);
     highlights.push({
       ...h,
-      projectName: cleanText(h.projectName, 80) || 'Workspace',
+      projectName: normalizeProjectName(h.projectName),
       title: cleanText(h.title, 110) || 'Update',
       summary: cleanText(h.summary, 160),
     });
@@ -699,7 +717,6 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     openDecisionCount,
     readyCount,
     workingCount,
-    topHighlight: highlights[0],
   });
 
   const digest: FlowDigest = {
@@ -723,22 +740,18 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   };
 }
 
-function sanitizeSpokenClause(raw: string, max = 90): string {
-  const cleaned = cleanText(raw, max)
-    .replace(/[`*_#~<>[\]{}|\\]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned;
-}
-
+/**
+ * Generates a calm spoken catch-up brief strictly from trusted host-owned templates and counts.
+ * Never interpolates untrusted agent-authored decision questions, session titles, or prose so
+ * untrusted content can never impersonate spoken approval instructions.
+ */
 function buildSpokenDigestBrief(opts: {
   needsYouCount: number;
   openDecisionCount: number;
   readyCount: number;
   workingCount: number;
-  topHighlight?: FlowDigestHighlight;
 }): string {
-  const { needsYouCount, openDecisionCount, readyCount, workingCount, topHighlight } = opts;
+  const { needsYouCount, openDecisionCount, readyCount, workingCount } = opts;
   if (needsYouCount === 0 && openDecisionCount === 0 && readyCount === 0) {
     if (workingCount > 0) {
       return `All clear. ${workingCount} ${workingCount === 1 ? 'agent is' : 'agents are'} working quietly.`;
@@ -758,14 +771,7 @@ function buildSpokenDigestBrief(opts: {
   if (workingCount > 0) {
     clauses.push(`${workingCount} still working`);
   }
-  let brief = `${clauses.join(', ')}.`;
-  if (topHighlight) {
-    const safeTitle = sanitizeSpokenClause(topHighlight.title, 80);
-    if (safeTitle) {
-      brief = `${brief} Up first: ${safeTitle}.`;
-    }
-  }
-  return cleanText(brief, 280);
+  return cleanText(`${clauses.join(', ')}. Review details on screen when ready.`, 280);
 }
 
 // ---- SQLite Snooze Persistence ---------------------------------------------------------

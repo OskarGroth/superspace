@@ -583,7 +583,7 @@ public enum VoiceModeView {
             opacity: mixFloat(0.28, 0.11, light) * alpha
         )
 
-        // Apple Liquid Glass elevated card (`mode == 1`, zero border on interior controls)
+        // Apple Liquid Glass elevated card (`mode == 1`, zero border on card shell & interior controls)
         ctx.addSkyGlassRect(
             x: x,
             y: y,
@@ -591,8 +591,8 @@ public enum VoiceModeView {
             h: height,
             radius: 18,
             fill: pal.glassFill,
-            border: pal.glassBorder,
-            borderWidth: 1.0,
+            border: .zero,
+            borderWidth: 0,
             opacity: alpha,
             glassStrength: 1.0
         )
