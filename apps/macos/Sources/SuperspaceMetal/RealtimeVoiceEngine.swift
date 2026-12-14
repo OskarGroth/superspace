@@ -6,6 +6,12 @@ import Foundation
 import Speech
 import SuperspaceCore
 
+/// Explicit `@unchecked Sendable` handoff box for non-Sendable `AVFoundation` objects transferred
+/// strictly onto the serial `audioQueue` (ensures zero Sendable warnings across Xcode 26/27 SDKs).
+private struct AudioSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 /// On-device realtime speech recognition engine powered by macOS 26+ Apple Neural Engine
 /// `SpeechAnalyzer` (`SpeechTranscriber` + `SpeechDetector`), with:
 /// - Live progressive streaming (`volatile` + `final` results) into the composer capsule
@@ -1019,9 +1025,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
 
         guard isGenerationCurrent(generation) else {
+            let engineBox = AudioSendableBox(value: preparedAudio.engine)
             audioQueue.async {
-                preparedAudio.engine.stop()
-                preparedAudio.engine.reset()
+                engineBox.value.stop()
+                engineBox.value.reset()
             }
             await analyzer.cancelAndFinishNow()
             return
@@ -1830,8 +1837,16 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         continuation: AsyncStream<AnalyzerInput>.Continuation,
         generation: UInt64
     ) async throws {
+        let engineBox = AudioSendableBox(value: engine)
+        let hardwareFormatBox = AudioSendableBox(value: hardwareFormat)
+        let targetFormatBox = AudioSendableBox(value: targetFormat)
+        let sharedNodesBox = AudioSendableBox(value: sharedNodes)
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             audioQueue.async { [weak self] in
+                let engine = engineBox.value
+                let hardwareFormat = hardwareFormatBox.value
+                let targetFormat = targetFormatBox.value
+                let sharedNodes = sharedNodesBox.value
                 guard let self else {
                     cont.resume(throwing: VoiceRecorderError.cancelled)
                     return
