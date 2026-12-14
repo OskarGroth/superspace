@@ -764,59 +764,122 @@ inline float3 renderOpalHorizon(
 inline float3 shadeVoidDark(
     float2 uv,
     float aspect,
+    float t,
     float primaryGlow,
     float secondaryGlow,
     float vertGrad,
     float glowStrength,
+    float hasPaletteTint,
     float3 u_bg,
     float3 u_primary,
     float3 u_secondary,
     float3 u_accent
 ) {
+    float lipD = uv.y * 3.1;
+    float horizonLip = exp(-(lipD * lipD));
+    float vignette = 1.0 - smoothstep(0.45, 1.50, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+
+    if (hasPaletteTint <= 0.5) {
+        // Default Dark Obsidian: volcanic jet glass with cool studio steel-slate bloom + whisper warm pearl lip
+        float3 darkCol = mix(float3(0.036, 0.039, 0.047), float3(0.017, 0.019, 0.024), vertGrad);
+        float opalPhase = (uv.x - 0.5) * aspect * 1.45 + t * 0.14;
+        float3 obsidianCool = mix(float3(0.072, 0.088, 0.114), opalIridescence(opalPhase) * 0.115, 0.28);
+        float3 obsidianMist = mix(float3(0.050, 0.054, 0.072), opalIridescence(opalPhase + 1.8) * 0.088, 0.25);
+        darkCol += obsidianCool * (primaryGlow * 0.68 * glowStrength);
+        darkCol += obsidianMist * (secondaryGlow * 0.52 * glowStrength);
+        darkCol += float3(0.118, 0.094, 0.086) * (horizonLip * primaryGlow * 0.42 * glowStrength);
+        return mix(float3(0.012, 0.013, 0.016), darkCol, 0.76 + 0.24 * vignette);
+    }
+
     float3 darkCol = mix(u_bg * 1.18, u_bg * 0.66, vertGrad);
     darkCol += u_primary * (primaryGlow * 0.42 * glowStrength);
     darkCol += u_secondary * (secondaryGlow * 0.24 * glowStrength);
-    float horizonLip = exp(-pow(uv.y * 3.1, 2.0));
     darkCol += u_accent * (horizonLip * primaryGlow * 0.14 * glowStrength);
-    float vignette = 1.0 - smoothstep(0.45, 1.50, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
     return mix(u_bg * 0.52, darkCol, 0.76 + 0.24 * vignette);
 }
 
 inline float3 shadeVoidLight(
     float2 uv,
     float aspect,
+    float t,
     float primaryGlow,
     float secondaryGlow,
     float vertGrad,
     float glowStrength,
+    float hasPaletteTint,
     float3 u_bg,
     float3 u_primary,
     float3 u_secondary,
     float3 u_accent
 ) {
+    float vignette = 1.0 - smoothstep(0.48, 1.52, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+
+    if (hasPaletteTint <= 0.5) {
+        // Default Light Opal: serene warm alabaster slab kissed by subtle pearlescent opal play-of-color
+        float xC = (uv.x - 0.5) * aspect;
+        float opalPhase = xC * 1.75 + uv.y * 1.05 + t * 0.12;
+        float3 opalPrimary = opalIridescence(opalPhase);
+        float3 opalSecondary = opalIridescence(opalPhase + 2.15);
+
+        float3 lightCol = mix(float3(0.942, 0.936, 0.942), float3(0.892, 0.894, 0.908), vertGrad);
+        lightCol = mix(lightCol, opalSecondary, clamp(secondaryGlow * 0.48 * glowStrength, 0.0, 0.54));
+        lightCol = mix(lightCol, opalPrimary, clamp(primaryGlow * 0.58 * glowStrength, 0.0, 0.64));
+        lightCol = mix(lightCol, float3(0.996, 0.994, 0.996), clamp(primaryGlow * 0.30 * glowStrength, 0.0, 0.36));
+        lightCol = mix(float3(0.874, 0.876, 0.892), lightCol, 0.85 + 0.15 * vignette);
+        return clamp(lightCol, float3(0.83), float3(0.997));
+    }
+
     float3 lightBase = mix(mix(u_bg, u_accent, 0.42), u_bg, vertGrad);
     float3 lightCol = mix(lightBase, mix(u_bg, u_primary, 0.48), clamp((0.32 * vertGrad + secondaryGlow * 0.24) * glowStrength, 0.0, 0.46));
     lightCol = mix(lightCol, u_secondary, clamp(secondaryGlow * 0.22 * glowStrength, 0.0, 0.30));
     float3 lightHighlight = mix(u_accent, float3(0.992, 0.995, 1.0), 0.48);
     lightCol = mix(lightCol, lightHighlight, clamp(primaryGlow * 0.48 * glowStrength, 0.0, 0.62));
-    float vignette = 1.0 - smoothstep(0.48, 1.52, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
     return mix(mix(u_bg, u_primary, 0.16), lightCol, 0.86 + 0.14 * vignette);
 }
 
 inline float3 shadeAuroraDark(
     float2 uv,
     float aspect,
+    float t,
     float curtain1,
     float curtain2,
     float curtain3,
     float curtainIntensity,
+    float hasPaletteTint,
     float3 u_bg,
     float3 u_primary,
     float3 u_secondary,
     float3 u_accent
 ) {
+    float mistD = (uv.y - 0.08) * 2.4;
+    float horizonMist = exp(-(mistD * mistD));
+    float vignette = 1.0 - smoothstep(0.52, 1.52, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+
+    if (hasPaletteTint <= 0.5) {
+        // Default Dark Obsidian: volcanic obsidian sky + sculpted black-opal silk curtains
+        float xC = (uv.x - 0.5) * aspect;
+        float opalPhase = xC * 1.85 + uv.y * 1.10 + t * 0.16;
+        float3 prismA = opalIridescence(opalPhase);
+        float3 prismB = opalIridescence(opalPhase + 2.05);
+
+        float3 darkCol = mix(float3(0.034, 0.037, 0.044), float3(0.016, 0.018, 0.023), smoothstep(0.0, 1.0, uv.y));
+        darkCol += float3(0.044, 0.052, 0.066) * (horizonMist * 0.34);
+
+        // Cool volcanic steel-aqua silk + moonstone silver-violet silk + warm champagne-rose crest sheen
+        float3 c1Col = mix(float3(0.125, 0.195, 0.265), prismA * 0.28, 0.48);
+        float3 c2Col = mix(float3(0.145, 0.128, 0.220), prismB * 0.26, 0.48);
+        float3 c3Col = mix(float3(0.285, 0.210, 0.195), prismA * 0.32, 0.32);
+
+        darkCol += c1Col * (curtain1 * 0.78 * curtainIntensity);
+        darkCol += c2Col * (curtain2 * 0.70 * curtainIntensity);
+        darkCol += c3Col * (curtain3 * 0.52 * curtainIntensity);
+        // Soft filmic shoulder keeps Dark Obsidian aurora velvet and high-contrast for white UI text
+        float3 darkCap = float3(0.40, 0.44, 0.50);
+        darkCol = darkCap * (1.0 - exp(-max(darkCol, float3(0.0)) / darkCap));
+        return mix(float3(0.011, 0.012, 0.016), darkCol, 0.76 + 0.24 * vignette);
+    }
+
     float3 darkCol = mix(u_bg * 1.15, u_bg * 0.58, smoothstep(0.0, 1.0, uv.y));
-    float horizonMist = exp(-pow((uv.y - 0.08) * 2.4, 2.0));
     darkCol += mix(u_primary, u_secondary, 0.50) * (horizonMist * 0.22);
 
     // Restrained Ex Machina / obsidian glacier silk tones — zero garish neon saturation
@@ -827,23 +890,47 @@ inline float3 shadeAuroraDark(
     darkCol += c1Col * (curtain1 * 0.62 * curtainIntensity);
     darkCol += c2Col * (curtain2 * 0.54 * curtainIntensity);
     darkCol += c3Col * (curtain3 * 0.36 * curtainIntensity);
+    float3 darkCap = float3(0.42, 0.44, 0.48);
+    darkCol = darkCap * (1.0 - exp(-max(darkCol, float3(0.0)) / darkCap));
 
-    float vignette = 1.0 - smoothstep(0.52, 1.52, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
     return mix(u_bg * 0.50, darkCol, 0.76 + 0.24 * vignette);
 }
 
 inline float3 shadeAuroraLight(
     float2 uv,
     float aspect,
+    float t,
     float curtain1,
     float curtain2,
     float curtain3,
     float curtainIntensity,
+    float hasPaletteTint,
     float3 u_bg,
     float3 u_primary,
     float3 u_secondary,
     float3 u_accent
 ) {
+    float vignette = 1.0 - smoothstep(0.54, 1.54, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
+
+    if (hasPaletteTint <= 0.5) {
+        // Default Light Opal: sculpted alabaster-opal sky + luminous translucent white-opal silk curtains
+        float xC = (uv.x - 0.5) * aspect;
+        float opalPhase = xC * 2.05 + uv.y * 1.25 + t * 0.16;
+        float3 prismA = opalIridescence(opalPhase);
+        float3 prismB = opalIridescence(opalPhase + 2.15);
+
+        float3 lightCol = mix(float3(0.934, 0.928, 0.936), float3(0.862, 0.868, 0.888), smoothstep(0.0, 1.0, uv.y));
+        float3 lCurtain1 = mix(float3(0.758, 0.912, 0.954), prismA, 0.42);
+        float3 lCurtain2 = mix(float3(0.954, 0.828, 0.878), prismB, 0.42);
+        float3 lHighlight = float3(0.998, 0.995, 0.997);
+
+        lightCol = mix(lightCol, lCurtain1, clamp(curtain1 * 0.74 * curtainIntensity, 0.0, 0.82));
+        lightCol = mix(lightCol, lCurtain2, clamp(curtain2 * 0.68 * curtainIntensity, 0.0, 0.76));
+        lightCol = mix(lightCol, lHighlight, clamp((curtain3 * 0.64 + curtain1 * curtain2 * 0.42) * curtainIntensity, 0.0, 0.74));
+        lightCol = mix(float3(0.866, 0.868, 0.884), lightCol, 0.86 + 0.14 * vignette);
+        return clamp(lightCol, float3(0.80), float3(0.997));
+    }
+
     float3 lightCol = mix(mix(u_bg, u_accent, 0.38), mix(u_bg, u_primary, 0.16), smoothstep(0.0, 1.0, uv.y));
     float3 lCurtain1 = mix(u_primary, u_bg, 0.26);
     float3 lCurtain2 = mix(u_secondary, u_primary, 0.35);
@@ -853,7 +940,6 @@ inline float3 shadeAuroraLight(
     lightCol = mix(lightCol, lCurtain2, clamp(curtain2 * 0.38 * curtainIntensity, 0.0, 0.50));
     lightCol = mix(lightCol, lHighlight, clamp((curtain3 * 0.52 + curtain1 * curtain2 * 0.35) * curtainIntensity, 0.0, 0.68));
 
-    float vignette = 1.0 - smoothstep(0.54, 1.54, length((uv - 0.5) * float2(aspect * 0.66, 1.0)));
     return mix(mix(u_bg, u_primary, 0.14), lightCol, 0.88 + 0.12 * vignette);
 }
 
@@ -971,12 +1057,12 @@ fragment float4 contoursFragment(
         float vertGrad = smoothstep(0.0, 1.0, uv.y);
 
         if (u.lightMode <= 0.001) {
-            col = shadeVoidDark(uv, aspect, primaryGlow, secondaryGlow, vertGrad, glowStrength, u_bg, u_primary, u_secondary, u_accent);
+            col = shadeVoidDark(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
         } else if (u.lightMode >= 0.999) {
-            col = shadeVoidLight(uv, aspect, primaryGlow, secondaryGlow, vertGrad, glowStrength, u_bg, u_primary, u_secondary, u_accent);
+            col = shadeVoidLight(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
         } else {
-            float3 darkCol = shadeVoidDark(uv, aspect, primaryGlow, secondaryGlow, vertGrad, glowStrength, u_bg, u_primary, u_secondary, u_accent);
-            float3 lightCol = shadeVoidLight(uv, aspect, primaryGlow, secondaryGlow, vertGrad, glowStrength, u_bg, u_primary, u_secondary, u_accent);
+            float3 darkCol = shadeVoidDark(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
+            float3 lightCol = shadeVoidLight(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
             col = mix(darkCol, lightCol, u.lightMode);
         }
     } else if (style == 3) {
@@ -987,18 +1073,21 @@ fragment float4 contoursFragment(
 
         float crest1 = 0.65 + sin(p.x * 1.45 + t * 0.14) * 0.085 + warpA * 0.18;
         float d1 = uv.y - crest1;
+        float s1 = d1 < 0.0 ? d1 * 7.5 : d1 * 2.9;
         float fold1 = 0.55 + 0.45 * fbm2(float2(p.x * 2.2 + warpA * 1.5 + t * 0.055, uv.y * 1.3 - t * 0.025));
-        float curtain1 = exp(-pow(d1 < 0.0 ? d1 * 7.5 : d1 * 2.9, 2.0)) * fold1;
+        float curtain1 = exp(-(s1 * s1)) * fold1;
 
         float crest2 = 0.53 + cos(p.x * 1.85 - t * 0.11 + 0.8) * 0.095 + warpB * 0.21;
         float d2 = uv.y - crest2;
+        float s2 = d2 < 0.0 ? d2 * 6.8 : d2 * 2.6;
         float fold2 = 0.52 + 0.48 * fbm2(float2(p.x * 2.6 - warpB * 1.4 - t * 0.048, uv.y * 1.5 + t * 0.02));
-        float curtain2 = exp(-pow(d2 < 0.0 ? d2 * 6.8 : d2 * 2.6, 2.0)) * fold2;
+        float curtain2 = exp(-(s2 * s2)) * fold2;
 
         float crest3 = 0.43 + sin(p.x * 2.35 + t * 0.09 + 2.1) * 0.075 + (warpA - warpB) * 0.14;
         float d3 = uv.y - crest3;
+        float s3 = d3 < 0.0 ? d3 * 9.2 : d3 * 3.8;
         float shimmer3 = 0.55 + 0.45 * (0.5 + 0.5 * sin(p.x * 2.9 + warpA * 2.8 + t * 0.18));
-        float curtain3 = exp(-pow(d3 < 0.0 ? d3 * 9.2 : d3 * 3.8, 2.0)) * shimmer3;
+        float curtain3 = exp(-(s3 * s3)) * shimmer3;
 
         float breath = 1.0 + 0.05 * sin(t * 0.35) + u.pulse * (0.10 * sin(t * 1.5) + 0.08);
         float horizEnv = 0.72 + 0.28 * exp(-p.x * p.x * 0.45);
@@ -1008,12 +1097,12 @@ fragment float4 contoursFragment(
         curtain3 *= env;
 
         if (u.lightMode <= 0.001) {
-            col = shadeAuroraDark(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
+            col = shadeAuroraDark(uv, aspect, t, curtain1, curtain2, curtain3, ribbonStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
         } else if (u.lightMode >= 0.999) {
-            col = shadeAuroraLight(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
+            col = shadeAuroraLight(uv, aspect, t, curtain1, curtain2, curtain3, ribbonStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
         } else {
-            float3 darkCol = shadeAuroraDark(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
-            float3 lightCol = shadeAuroraLight(uv, aspect, curtain1, curtain2, curtain3, ribbonStrength, u_bg, u_primary, u_secondary, u_accent);
+            float3 darkCol = shadeAuroraDark(uv, aspect, t, curtain1, curtain2, curtain3, ribbonStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
+            float3 lightCol = shadeAuroraLight(uv, aspect, t, curtain1, curtain2, curtain3, ribbonStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
             col = mix(darkCol, lightCol, u.lightMode);
         }
     } else if (style == 4) {

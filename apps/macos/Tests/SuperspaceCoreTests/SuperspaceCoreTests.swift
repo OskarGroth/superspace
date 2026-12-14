@@ -11919,7 +11919,7 @@ final class SuperspaceCoreTests: XCTestCase {
 
         var isolatedDarkHashes = Set<UInt64>()
         var isolatedLightHashes = Set<UInt64>()
-        for style in [BackdropStyle.void, .fold, .caustics, .horizon] {
+        for style in [BackdropStyle.void, .fold, .caustics, .horizon, .aurora] {
             let cfg = BackdropConfig(style: style, environment: .obsidian, speed: 1.0)
             let darkWorking = try renderIsolatedBackdrop(backdrop: cfg, lightMode: 0.0, pulse: 0.85)
             let lightIdle = try renderIsolatedBackdrop(backdrop: cfg, lightMode: 1.0, pulse: 0.25)
@@ -11927,14 +11927,16 @@ final class SuperspaceCoreTests: XCTestCase {
             XCTAssertLessThan(darkWorking.avgLuma, 0.22, "Isolated \(style.label) Dark Obsidian must stay deep")
             XCTAssertLessThan(darkWorking.maxLuma, 0.50, "Isolated \(style.label) Dark Obsidian peak highlight must stay bounded even while working")
             XCTAssertGreaterThan(lightIdle.avgLuma, 0.78, "Isolated \(style.label) Light Opal must stay bright and legible")
-            if style == .horizon {
-                XCTAssertGreaterThan(lightIdle.maxChroma, 0.06, "Isolated Opal Horizon Light Opal must exhibit genuine pearlescent opal dispersion")
+            if style == .horizon || style == .aurora {
+                XCTAssertGreaterThan(lightIdle.maxChroma, 0.06, "Isolated \(style.label) Light Opal must exhibit genuine pearlescent opal dispersion")
+            } else if style == .void {
+                XCTAssertGreaterThan(lightIdle.maxChroma, 0.02, "Isolated Void Light Opal must carry subtle warm opal iridescence")
             }
             isolatedDarkHashes.insert(darkWorking.hash)
             isolatedLightHashes.insert(lightIdle.hash)
         }
-        XCTAssertEqual(isolatedDarkHashes.count, 4, "Isolated Void/Fold/Caustics/Horizon Dark Obsidian renders must be distinct")
-        XCTAssertEqual(isolatedLightHashes.count, 4, "Isolated Void/Fold/Caustics/Horizon Light Opal renders must be distinct")
+        XCTAssertEqual(isolatedDarkHashes.count, 5, "Isolated Void/Fold/Caustics/Horizon/Aurora Dark Obsidian renders must be distinct")
+        XCTAssertEqual(isolatedLightHashes.count, 5, "Isolated Void/Fold/Caustics/Horizon/Aurora Light Opal renders must be distinct")
 
         // Verify zoom and custom achromatic background overrides visibly affect isolated backdrop output
         let baseFold = try renderIsolatedBackdrop(backdrop: BackdropConfig(style: .fold, environment: .obsidian, zoom: 1.55), lightMode: 0.0)
@@ -11954,7 +11956,7 @@ final class SuperspaceCoreTests: XCTestCase {
         )
         let dumpDir = ProcessInfo.processInfo.environment["SUPERSPACE_DUMP_BACKDROPS_DIR"]
         let renderSize = CGSize(width: 1280, height: 800)
-        for style in [BackdropStyle.fold, .caustics, .horizon] {
+        for style in [BackdropStyle.void, .fold, .caustics, .horizon, .aurora] {
             for isLight in [false, true] {
                 let s = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
                 s.presentationMode = .window
