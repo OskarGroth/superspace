@@ -429,6 +429,89 @@ bool ss_sim_set_appearance(SSSimHandle *handle, bool isLight) {
     }
 }
 
+bool ss_sim_get_screen_metrics(SSSimHandle *handle, double *widthPt, double *heightPt, double *scaleOut) {
+    if (!handle || !widthPt || !heightPt || !scaleOut) return false;
+    SSSimBox *box = (__bridge SSSimBox *)handle;
+    if (atomic_load(&box->_closed)) return false;
+    double scale = 0.0;
+    double pxW = 0.0;
+    double pxH = 0.0;
+    @autoreleasepool {
+        id dev = box->_device;
+        if (dev && [dev respondsToSelector:sel_registerName("deviceType")]) {
+            id devType = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("deviceType"));
+            if (devType) {
+                if ([devType respondsToSelector:sel_registerName("mainScreenScale")]) {
+                    float s = ((float (*)(id, SEL))objc_msgSend)(devType, sel_registerName("mainScreenScale"));
+                    if (s >= 1.0f && s <= 4.0f) scale = (double)s;
+                }
+                if ([devType respondsToSelector:sel_registerName("mainScreenSize")]) {
+                    CGSize sz = ((CGSize (*)(id, SEL))objc_msgSend)(devType, sel_registerName("mainScreenSize"));
+                    if (sz.width > 0 && sz.height > 0) {
+                        pxW = (double)sz.width;
+                        pxH = (double)sz.height;
+                    }
+                }
+            }
+        }
+    }
+    IOSurfaceRef surf = ss_sim_copy_current_surface(handle);
+    if (surf) {
+        size_t sw = IOSurfaceGetWidth(surf);
+        size_t sh = IOSurfaceGetHeight(surf);
+        CFRelease(surf);
+        if (sw > 0 && sh > 0) {
+            pxW = (double)sw;
+            pxH = (double)sh;
+        }
+    }
+    if (scale <= 0.0) {
+        scale = (pxW >= 1000.0) ? 3.0 : 2.0;
+    }
+    if (pxW <= 0.0 || pxH <= 0.0) {
+        *widthPt = 393.0;
+        *heightPt = 852.0;
+        *scaleOut = 3.0;
+        return true;
+    }
+    *widthPt = round((pxW / scale) * 10.0) / 10.0;
+    *heightPt = round((pxH / scale) * 10.0) / 10.0;
+    *scaleOut = scale;
+    return true;
+}
+
+bool ss_sim_copy_device_name(SSSimHandle *handle, char *buf, size_t bufSize) {
+    if (!handle || !buf || bufSize == 0) return false;
+    buf[0] = '\0';
+    SSSimBox *box = (__bridge SSSimBox *)handle;
+    if (atomic_load(&box->_closed) || !box->_device) return false;
+    @autoreleasepool {
+        id dev = box->_device;
+        if (![dev respondsToSelector:sel_registerName("name")]) return false;
+        NSString *name = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("name"));
+        if (![name isKindOfClass:[NSString class]] || name.length == 0) return false;
+        const char *utf8 = [name UTF8String];
+        if (!utf8) return false;
+        snprintf(buf, bufSize, "%s", utf8);
+        return true;
+    }
+}
+
+int32_t ss_sim_find_simulator_app_pid(void) {
+    @autoreleasepool {
+        NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+        for (NSRunningApplication *app in apps) {
+            NSString *bid = app.bundleIdentifier;
+            if (!bid) continue;
+            if ([bid isEqualToString:@"com.apple.iphonesimulator"] ||
+                [bid isEqualToString:@"com.apple.DeviceHub"]) {
+                return (int32_t)app.processIdentifier;
+            }
+        }
+        return 0;
+    }
+}
+
 void ss_sim_close(SSSimHandle *handle) {
     if (!handle) return;
     SSSimBox *box = (SSSimBox *)CFBridgingRelease(handle);

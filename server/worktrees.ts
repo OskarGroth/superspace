@@ -18,6 +18,7 @@
 //   on a verified open file handle (no symlink TOCTOU). Skips writing exclude on non-Darwin.
 
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { constants, existsSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
@@ -44,6 +45,65 @@ const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const CP_BIN = '/bin/cp';
 const O_NOFOLLOW_ANY = 0x20000000; // macOS kernel flag: refuse any symlink anywhere in path.
 export const SUPERSPACE_WORKTREES_REL = '.superspace/worktrees';
+
+export const WORKTREE_PORT_RANGE_START = 14000;
+export const WORKTREE_PORT_RANGE_MAX_START = 29990;
+export const WORKTREE_PORT_STRIDE = 10;
+const WORKTREE_PORT_SLOTS = (WORKTREE_PORT_RANGE_MAX_START - WORKTREE_PORT_RANGE_START) / WORKTREE_PORT_STRIDE + 1;
+
+/**
+ * Deterministic 10-port block allocator for isolated Superspace worktrees.
+ * Hashes `worktreeKey` into `14000..29990` (stride 10, so `end = start + 9` up to `29999`),
+ * never colliding with Superspace's host ports (`4317`/`4318`).
+ */
+export function allocateWorktreePortBlock(worktreeKey: string): { start: number; end: number } {
+  const key = (worktreeKey || '').trim() || 'default';
+  const digest = createHash('sha256').update(key).digest();
+  const slot = digest.readUInt32BE(0) % WORKTREE_PORT_SLOTS;
+  const start = WORKTREE_PORT_RANGE_START + slot * WORKTREE_PORT_STRIDE;
+  return { start, end: start + WORKTREE_PORT_STRIDE - 1 };
+}
+
+/**
+ * Extracts the canonical isolated Superspace worktree key when a session runs inside an isolated
+ * worktree, or returns `undefined` for non-worktree sessions (zero env mutation outside worktrees).
+ */
+export function worktreePortEnvForSession(meta: {
+  worktree?: boolean;
+  cwd?: string;
+  origin?: string;
+} | undefined): { SUPERSPACE_PORT: string; SUPERSPACE_PORT_END: string } | undefined {
+  if (!meta?.cwd) return undefined;
+  const normalized = meta.cwd.replace(/\/+$/, '');
+  const marker = `/${SUPERSPACE_WORKTREES_REL}/`;
+  const idx = normalized.indexOf(marker);
+  let key: string | undefined;
+  if (idx > 0) {
+    const after = normalized.slice(idx + marker.length);
+    const shortId = after.split('/')[0];
+    if (shortId && SAFE_WORKTREE_NAME.test(shortId)) {
+      key = `${normalized.slice(0, idx)}${marker}${shortId}`;
+    }
+  } else if (meta.worktree && meta.origin) {
+    const normOrigin = meta.origin.replace(/\/+$/, '');
+    if (normalized !== normOrigin) {
+      const claudeMarker = '/.claude/worktrees/';
+      const cIdx = normalized.indexOf(claudeMarker);
+      if (cIdx > 0) {
+        const shortId = normalized.slice(cIdx + claudeMarker.length).split('/')[0];
+        if (shortId) key = `${normalized.slice(0, cIdx)}${claudeMarker}${shortId}`;
+      } else {
+        key = normalized;
+      }
+    }
+  }
+  if (!key) return undefined;
+  const block = allocateWorktreePortBlock(key);
+  return {
+    SUPERSPACE_PORT: String(block.start),
+    SUPERSPACE_PORT_END: String(block.end),
+  };
+}
 
 const MAX_WORKTREEINCLUDE_CONFIG_BYTES = 64 * 1024;
 const MAX_INCLUDE_FILES = 200;

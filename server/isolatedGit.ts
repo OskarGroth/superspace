@@ -145,6 +145,45 @@ export async function usesReftable(repo: Repo): Promise<boolean> {
   return exists(join(repo.commonDir, 'reftable'));
 }
 
+const GIT_BUSY_MARKERS: ReadonlyArray<readonly [string, string]> = [
+  ['rebase-merge', 'rebase'],
+  ['rebase-apply', 'rebase'],
+  ['MERGE_HEAD', 'merge'],
+  ['REBASE_HEAD', 'rebase'],
+  ['CHERRY_PICK_HEAD', 'cherry-pick'],
+  ['REVERT_HEAD', 'revert'],
+];
+
+const SQUASH_CONFLICT_RE = /(?:^#\s*Conflicts?:|<<<<<<<|=======|>>>>>>>)/m;
+
+/**
+ * Detects an in-progress mutating git operation in `gitDir` without spawning git:
+ * checks `rebase-merge`, `rebase-apply`, `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`,
+ * `REVERT_HEAD`, and conflicted `SQUASH_MSG`. Returns a short operation label if busy.
+ */
+export async function detectGitBusyOperation(gitDir: string): Promise<string | undefined> {
+  for (const [marker, label] of GIT_BUSY_MARKERS) {
+    if (await exists(join(gitDir, marker))) {
+      return label;
+    }
+  }
+  const squashPath = join(gitDir, 'SQUASH_MSG');
+  const squashSt = await lstat(squashPath).catch(() => undefined);
+  if (squashSt) {
+    // Fail closed if SQUASH_MSG is a symlink or unreadable special node.
+    if (squashSt.isSymbolicLink() || !squashSt.isFile()) return 'squash merge';
+    const squashBuf = await readSafe(squashPath, 64 * 1024);
+    if (!squashBuf || SQUASH_CONFLICT_RE.test(squashBuf.toString('utf8'))) {
+      return 'squash merge';
+    }
+    const mergeMsgBuf = await readSafe(join(gitDir, 'MERGE_MSG'), 64 * 1024);
+    if (mergeMsgBuf && SQUASH_CONFLICT_RE.test(mergeMsgBuf.toString('utf8'))) {
+      return 'squash merge';
+    }
+  }
+  return undefined;
+}
+
 /** Copies a git-folder file safely (see readSafe), keeping its times: git trusts an index's timestamp. */
 async function copySafe(from: string, to: string, max: number): Promise<Buffer | undefined> {
   const data = await readSafe(from, max);

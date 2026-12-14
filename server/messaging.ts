@@ -36,6 +36,7 @@ import {
   PRESENCE_REACTIONS,
   PRESENT_STAGE_MODES,
   sanitizeModelId,
+  VISUAL_ASPECT_RATIOS,
   WIDGET_SCOPES,
   type Artifact,
   type BackendId,
@@ -49,10 +50,13 @@ import {
   type PresenceReaction,
   type PresentStageMode,
   type SystemStatusSnapshot,
+  type VisualAspectRatio,
+  type VisualLintWarning,
   type WidgetScope,
   type WorkspaceMutationPatch,
   type WorkspaceSlot,
 } from '../shared/types.ts';
+import type { SimAgentController } from './simHost.ts';
 import { wrapAll, type Envelope, type NoticeEvent } from '../shared/envelope.ts';
 import { computeReplyDigest, type BriefStore } from './briefs.ts';
 import type { Db } from './db.ts';
@@ -129,6 +133,7 @@ export interface MessagingOptions {
       content?: string;
       interactive?: boolean;
       appearance?: 'system' | 'custom';
+      aspectRatio?: VisualAspectRatio;
       space?: string;
       requestFeedback?: boolean;
       decision?: unknown;
@@ -136,7 +141,16 @@ export interface MessagingOptions {
       file?: unknown;
       surface?: unknown;
     },
-  ) => { id: string; title: string; space: string; revision?: number; updated?: boolean; replayed?: boolean };
+  ) => {
+    id: string;
+    title: string;
+    space: string;
+    revision?: number;
+    updated?: boolean;
+    replayed?: boolean;
+    aspectRatio?: VisualAspectRatio;
+    lintWarnings?: VisualLintWarning[];
+  };
   /** Optional host handler for listing Space artifacts (`list_artifacts`, read-only). */
   listArtifacts?: (space?: string) => Array<{
     id: string;
@@ -177,9 +191,20 @@ export interface MessagingOptions {
       title?: string;
       interactive?: boolean;
       appearance?: 'system' | 'custom';
+      aspectRatio?: VisualAspectRatio;
       space?: string;
     },
-  ) => { id: string; title: string; kind: string; spaceIds: string[]; revision: number; applied: number; replayed: boolean };
+  ) => {
+    id: string;
+    title: string;
+    kind: string;
+    spaceIds: string[];
+    revision: number;
+    applied: number;
+    replayed: boolean;
+    aspectRatio?: VisualAspectRatio;
+    lintWarnings?: VisualLintWarning[];
+  };
   /** Optional host-owned Mission Reliability Engine (tasks, cohort settlement, tool-loop guard). */
   missions?: MissionEngine;
   /** Optional hook called when an agent updates mission tasks or cohorts (for SSE broadcast). */
@@ -232,6 +257,8 @@ export interface MessagingOptions {
   getSystemStatus?: () => SystemStatusSnapshot;
   /** Optional committed TurnBrief store for air-gapped worker brief handoff in turn/cohort notices. */
   briefStore?: Pick<BriefStore, 'latestForSession'>;
+  /** Optional host-grant-gated embodied iOS Simulator agent controller. */
+  simAgent?: SimAgentController;
 }
 
 const MIN = 60_000;
@@ -270,6 +297,7 @@ export class Messaging extends EventEmitter {
   private withdrawDecision?: MessagingOptions['withdrawDecision'];
   private getSystemStatus?: MessagingOptions['getSystemStatus'];
   private briefStore?: MessagingOptions['briefStore'];
+  private simAgent?: SimAgentController;
   private handling = new Set<string>();
   private pumping = new Set<string>();
   /** Per target: when to try delivering again after a failure, and since when it has been failing. */
@@ -332,6 +360,7 @@ export class Messaging extends EventEmitter {
     this.withdrawDecision = opts.withdrawDecision;
     this.getSystemStatus = opts.getSystemStatus;
     this.briefStore = opts.briefStore;
+    this.simAgent = opts.simAgent;
   }
 
   /** Plain error code if the latest mailbox write failed, for /api/health. */
@@ -974,6 +1003,13 @@ export class Messaging extends EventEmitter {
           }
           if (kind === 'visual') appearance = args.appearance;
         }
+        let aspectRatio: VisualAspectRatio | undefined;
+        if (args.aspectRatio !== undefined) {
+          if (typeof args.aspectRatio !== 'string' || !(VISUAL_ASPECT_RATIOS as readonly string[]).includes(args.aspectRatio)) {
+            return { text: `aspectRatio must be one of: ${VISUAL_ASPECT_RATIOS.join(', ')}.`, error: true };
+          }
+          if (kind === 'visual') aspectRatio = args.aspectRatio as VisualAspectRatio;
+        }
         const requestFeedback = args.requestFeedback === true ? true : undefined;
         const decision = kind === 'decision' ? args.decision : undefined;
         const preview = kind === 'preview' ? args.preview : undefined;
@@ -988,6 +1024,7 @@ export class Messaging extends EventEmitter {
             content,
             interactive,
             appearance,
+            aspectRatio,
             space,
             requestFeedback,
             decision,
@@ -1007,7 +1044,11 @@ export class Messaging extends EventEmitter {
                 : `; stage=${stage} skipped because existing slots are pinned`;
           }
           const undoNote = res.updated ? ' (Stage Undo restores slot layout; artifact content remains at rev ' + rev + '.)' : '';
-          return { text: `${verb} ${kind} “${res.title}” (${res.id}, rev ${rev}) in Space ${res.space}${stageNote}.${undoNote}` };
+          const lintNote =
+            res.lintWarnings && res.lintWarnings.length > 0
+              ? `\nSandbox lint warnings (advisory):\n${res.lintWarnings.map((w) => `- [${w.code}] ${w.message}`).join('\n')}`
+              : '';
+          return { text: `${verb} ${kind} “${res.title}” (${res.id}, rev ${rev}) in Space ${res.space}${stageNote}.${undoNote}${lintNote}` };
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }
@@ -1066,11 +1107,22 @@ export class Messaging extends EventEmitter {
           }
           appearance = args.appearance;
         }
+        let aspectRatio: VisualAspectRatio | undefined;
+        if (args.aspectRatio !== undefined) {
+          if (typeof args.aspectRatio !== 'string' || !(VISUAL_ASPECT_RATIOS as readonly string[]).includes(args.aspectRatio)) {
+            return { text: `aspectRatio must be one of: ${VISUAL_ASPECT_RATIOS.join(', ')}.`, error: true };
+          }
+          aspectRatio = args.aspectRatio as VisualAspectRatio;
+        }
         const space = typeof args.space === 'string' && /^[\w-]{1,64}$/.test(args.space) ? args.space : undefined;
         try {
-          const res = this.patchArtifact(caller, key, { id, edits, title, interactive, appearance, space });
+          const res = this.patchArtifact(caller, key, { id, edits, title, interactive, appearance, aspectRatio, space });
+          const lintNote =
+            res.lintWarnings && res.lintWarnings.length > 0
+              ? `\nSandbox lint warnings (advisory):\n${res.lintWarnings.map((w) => `- [${w.code}] ${w.message}`).join('\n')}`
+              : '';
           return {
-            text: `Patched ${res.kind} “${res.title}” (${res.id}, rev ${res.revision}, ${res.applied} edit${res.applied === 1 ? '' : 's'} applied). Prior revision saved for 1-click Undo.`,
+            text: `Patched ${res.kind} “${res.title}” (${res.id}, rev ${res.revision}, ${res.applied} edit${res.applied === 1 ? '' : 's'} applied). Prior revision saved for 1-click Undo.${lintNote}`,
           };
         } catch (err) {
           return { text: (err as Error).message, error: true };
@@ -1182,6 +1234,76 @@ export class Messaging extends EventEmitter {
               activeWorktrees: this.driver.worktrees().length,
             });
         return { text: JSON.stringify(status, null, 2) };
+      }
+      case 'ios_simulator_list': {
+        if (!this.simAgent) {
+          return { text: 'iOS Simulator tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'ios_simulator_list', 'bad arg', 'Arguments for ios_simulator_list must be an object.');
+        }
+        const extraKeys = Object.keys(args);
+        if (extraKeys.length > 0) {
+          return this.refuse(caller, 'ios_simulator_list', 'bad arg', `ios_simulator_list takes no arguments (got: ${extraKeys.join(', ')}).`);
+        }
+        try {
+          const result = await this.simAgent.list(caller);
+          return { text: JSON.stringify(result, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'ios_simulator_snapshot': {
+        if (!this.simAgent) {
+          return { text: 'iOS Simulator tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'ios_simulator_snapshot', 'bad arg', 'Arguments for ios_simulator_snapshot must be an object.');
+        }
+        const udid = typeof args.udid === 'string' ? args.udid.trim() : '';
+        if (!udid) {
+          return { text: 'Provide a valid iOS Simulator udid.', error: true };
+        }
+        try {
+          const snap = await this.simAgent.snapshot(caller, udid);
+          return { text: JSON.stringify(snap, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'ios_simulator_screenshot': {
+        if (!this.simAgent) {
+          return { text: 'iOS Simulator tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'ios_simulator_screenshot', 'bad arg', 'Arguments for ios_simulator_screenshot must be an object.');
+        }
+        const udid = typeof args.udid === 'string' ? args.udid.trim() : '';
+        if (!udid) {
+          return { text: 'Provide a valid iOS Simulator udid.', error: true };
+        }
+        try {
+          const shot = await this.simAgent.screenshot(caller, udid);
+          return { text: JSON.stringify(shot, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'ios_simulator_act': {
+        if (!this.simAgent) {
+          return { text: 'iOS Simulator tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'ios_simulator_act', 'bad arg', 'Arguments for ios_simulator_act must be an object.');
+        }
+        const udid = typeof args.udid === 'string' ? args.udid.trim() : '';
+        const snapshotId = typeof args.snapshotId === 'string' ? args.snapshotId.trim() : undefined;
+        try {
+          const res = await this.simAgent.act(caller, { udid, snapshotId, actions: args.actions });
+          return { text: JSON.stringify(res, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
       }
       default:
         return { text: `Superspace has no tool called ${call.tool}.`, error: true };

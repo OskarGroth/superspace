@@ -22,9 +22,17 @@ import { Messaging } from './messaging.ts';
 import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
 import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
-import { listSimulators, performSimulatorAction, readSwiftUIPreviewSource, scanSwiftUIPreviews } from './swiftui.ts';
+import { listSimulators, performSimulatorAction, readSwiftUIPreviewSource, scanSwiftUIPreviews, shutdownSimulator } from './swiftui.ts';
 import { SwiftUIHostPreviewManager, type SwiftUIHostInputEvent } from './swiftuiHost.ts';
-import { SimulatorStreamManager, type SimulatorStreamInputEvent } from './simHost.ts';
+import {
+  SimAgentController,
+  SimGrantStore,
+  SimHostError,
+  SimulatorLifecycleTracker,
+  SimulatorStreamManager,
+  type SimulatorStreamInputEvent,
+} from './simHost.ts';
+import { SANDBOX_PERMISSIONS_POLICY } from '../shared/visualSandbox.ts';
 import { digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
@@ -49,7 +57,7 @@ import { CheckoutBusyError, withCheckoutReservation, withCheckoutReservations } 
 import { FilePreviewError, readFilePreviewMeta, streamFilePreview } from './filePreview.ts';
 import { findRepo } from './isolatedGit.ts';
 import { DEFAULT_TAILNET_PREVIEW_PORT, PreviewProxy } from './preview.ts';
-import { listWorktrees, removeWorktree, WorktreeError } from './worktrees.ts';
+import { listWorktrees, removeWorktree, WorktreeError, worktreePortEnvForSession } from './worktrees.ts';
 import { checkCodexAuth, codexVersion } from './codex.ts';
 import { agyVersion, readAgyUsage } from './acp.ts';
 import { deriveAttention, deriveGlance } from './attention.ts';
@@ -335,9 +343,25 @@ const orchestration = new OrchestrationStore(db, {
 const terminals = new TerminalManager();
 const swiftuiHostPreviews = new SwiftUIHostPreviewManager();
 const simStreams = new SimulatorStreamManager();
+const simGrants = new SimGrantStore();
+const simLifecycle = new SimulatorLifecycleTracker({
+  shutdownFn: (udid) => shutdownSimulator(udid),
+  isProtected: (udid) => simStreams.hasActiveRunForUdid(udid) || simGrants.hasAnyActiveGrantForUdid(udid),
+});
+const simAgent = new SimAgentController({
+  grants: simGrants,
+  lifecycle: simLifecycle,
+  streams: simStreams,
+  listDevices: () => listSimulators(),
+  captureScreenshot: async (udid) => {
+    const res = await performSimulatorAction({ udid, action: 'screenshot', lifecycle: simLifecycle });
+    return { screenshotBase64: res.screenshotBase64 ?? '' };
+  },
+});
 process.on('exit', () => {
   swiftuiHostPreviews.stopAll(true);
   simStreams.stopAll(true);
+  simLifecycle.stop();
 });
 const widgets = new WidgetRegistry(db);
 let widgetBroadcastTimer: NodeJS.Timeout | undefined;
@@ -460,7 +484,7 @@ const messaging = new Messaging(driver, {
       { id: 'antigravity' as const, label: 'Antigravity', ready: agyAuth.ok, models: safeModels('antigravity', agyModels) },
     ];
   },
-  presentArtifact: (caller, callKey, { id, kind, title, content, interactive, appearance, space, requestFeedback, decision, preview, file, surface }) => {
+  presentArtifact: (caller, callKey, { id, kind, title, content, interactive, appearance, aspectRatio, space, requestFeedback, decision, preview, file, surface }) => {
     const res = spaces.presentFromAgent(caller, callKey, {
       id,
       kind,
@@ -468,6 +492,7 @@ const messaging = new Messaging(driver, {
       content,
       interactive,
       appearance,
+      aspectRatio,
       space,
       requestFeedback,
       decision,
@@ -482,8 +507,8 @@ const messaging = new Messaging(driver, {
   },
   listArtifacts: (space) => spaces.listSpaceArtifacts(space),
   readArtifact: (artifactId, opts) => spaces.readArtifactById(artifactId, opts),
-  patchArtifact: (caller, callKey, { id, edits, title, interactive, appearance, space }) => {
-    const res = spaces.patchFromAgent(caller, callKey, { id, edits, title, interactive, appearance, space });
+  patchArtifact: (caller, callKey, { id, edits, title, interactive, appearance, aspectRatio, space }) => {
+    const res = spaces.patchFromAgent(caller, callKey, { id, edits, title, interactive, appearance, aspectRatio, space });
     if (!res.replayed) {
       for (const sid of res.spaceIds) {
         scheduleSpaceBroadcast(sid, { artifactId: res.id, sessionId: caller, kind: res.kind, fromAgent: true });
@@ -491,6 +516,7 @@ const messaging = new Messaging(driver, {
     }
     return res;
   },
+  simAgent,
 });
 /** A session's live state, with anything its agent's requests to other sessions need Oskar for. */
 function liveOf(id: string): LiveState | null {
@@ -1003,6 +1029,7 @@ const liveChanged = (id: string) => {
       }
     }
   } else if (current?.phase === 'exited') {
+    simGrants.revokeForSession(id);
     const meta = driver.meta(id);
     if (meta?.reviewOf) {
       goals.onAuditorExited(id);
@@ -1032,7 +1059,10 @@ const liveChanged = (id: string) => {
   }
 };
 driver.on('change', liveChanged);
-driver.on('session-stopped', (id: string) => goals.onSessionStopped(id));
+driver.on('session-stopped', (id: string) => {
+  goals.onSessionStopped(id);
+  simGrants.revokeForSession(id);
+});
 messaging.on('attention', liveChanged);
 driver.on('sessions', () => scheduleList(0));
 // Authoritative synchronous turn lifecycle hooks (before tool dispatch & independent of 80ms UI coalescing).
@@ -1833,6 +1863,19 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (act === 'stop') return json(res, { goal: await goals.stopGoal(goalId, by, expectedRevision) });
     return notFound(res);
   }
+  if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'grants' && parts.length === 4) {
+    const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+    const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
+    const ttlMs = typeof body?.ttlMs === 'number' && Number.isFinite(body.ttlMs) ? body.ttlMs : undefined;
+    if (!sessionId || !SESSION_ID.test(sessionId) || !driver.has(sessionId)) {
+      throw new DriveError(404, 'Session not found.');
+    }
+    const sims = await listSimulators();
+    const deviceName = sims.find((d) => d.udid.toUpperCase() === udid.toUpperCase())?.name;
+    const grant = simGrants.grant({ sessionId, udid, deviceName, ttlMs });
+    oplog('swiftui-sim-grant-create', { id: grant.id, sessionId, udid, expiresAt: grant.expiresAt, by });
+    return json(res, { grant });
+  }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'action' && parts.length === 4) {
     const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
     const action =
@@ -1846,9 +1889,10 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     }
     const appearance = body?.appearance === 'light' ? 'light' : body?.appearance === 'dark' ? 'dark' : undefined;
     try {
-      const result = await performSimulatorAction({ udid, action, appearance });
+      const result = await performSimulatorAction({ udid, action, appearance, lifecycle: simLifecycle });
       return json(res, result);
     } catch (err) {
+      if (err instanceof SimHostError) throw new DriveError(err.status, err.message);
       throw new DriveError(400, err instanceof Error ? err.message : 'Simulator action failed.');
     }
   }
@@ -1857,6 +1901,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
       if (!udid) throw new DriveError(400, 'Provide a valid Simulator udid.');
       try {
+        simLifecycle.touchActivity(udid);
         const started = simStreams.start({
           udid,
           appearance: body?.appearance === 'light' ? 'light' : 'dark',
@@ -2018,9 +2063,15 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
       if (sessionId) {
         if (!SESSION_ID.test(sessionId) || !driver.has(sessionId)) throw new DriveError(404, 'Session not found');
-        const cwd = driver.meta(sessionId)?.cwd;
+        const meta = driver.meta(sessionId);
+        const cwd = meta?.cwd;
         if (!cwd || !existsSync(cwd)) throw new DriveError(400, 'Session folder is unavailable');
-        const info = terminals.getOrCreateForSession(sessionId, cwd, { cols, rows });
+        const wtPortEnv = worktreePortEnvForSession(meta);
+        const info = terminals.getOrCreateForSession(sessionId, cwd, {
+          cols,
+          rows,
+          ...(wtPortEnv ? { env: { ...process.env, ...wtPortEnv } } : {}),
+        });
         return json(res, info);
       }
       const rawCwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
@@ -2637,6 +2688,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (!driver.has(id)) throw new DriveError(404, 'Not found');
     if (typeof body.archived !== 'boolean') throw new DriveError(400, 'Say whether to archive');
     await archive.set(id, body.archived, by);
+    if (body.archived) simGrants.revokeForSession(id);
     scheduleList(0);
     return json(res, { ok: true });
   }
@@ -2656,6 +2708,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const deletedMeta = driver.meta(id);
     const parentOrTarget = deletedMeta?.parent ?? deletedMeta?.reviewOf;
     swiftuiHostPreviews.stopSession(id);
+    simGrants.revokeForSession(id);
     orchestration.deleteForSession(id);
     await driver.remove(id, by);
     scheduleList(0);
@@ -2713,6 +2766,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   }
   if (action === 'stop') {
     briefs.markInterrupted(id);
+    simGrants.revokeForSession(id);
     await driver.stop(id, by);
     return json(res, { ok: true });
   }
@@ -2848,7 +2902,8 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         err instanceof CheckpointError ||
         err instanceof WorktreeError ||
         err instanceof CheckoutBusyError ||
-        err instanceof FilePreviewError
+        err instanceof FilePreviewError ||
+        err instanceof SimHostError
       ) {
         return json(res, { error: err.message }, err.status);
       }
@@ -2867,6 +2922,25 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       flowSnoozes.unsnooze(itemId);
       scheduleNextSnoozeWake();
       scheduleFlowBroadcast();
+      return json(res, { ok: true });
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  if (req.method === 'DELETE' && parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'grants' && parts.length === 5) {
+    try {
+      assertWriteAuth(req);
+      let grantId = '';
+      try {
+        grantId = decodeURIComponent(parts[4] ?? '');
+      } catch {
+        return json(res, { error: 'Invalid grant id' }, 400);
+      }
+      if (!grantId || !simGrants.revoke(grantId)) {
+        return notFound(res);
+      }
+      oplog('swiftui-sim-grant-revoke', { id: grantId });
       return json(res, { ok: true });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
@@ -3240,6 +3314,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const simulators = await listSimulators();
     return json(res, { simulators });
   }
+  if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'grants' && parts.length === 4) {
+    if (!matches(SECRET, req.headers['x-superspace-key'])) {
+      return json(res, { error: 'This browser isn’t paired with Superspace yet' }, 401);
+    }
+    const sessionId = (url.searchParams.get('sessionId') ?? '').trim() || undefined;
+    return json(res, { grants: simGrants.listActive(sessionId ? { sessionId } : undefined) });
+  }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'stream' && parts.length === 6 && parts[5] === 'events') {
     const runId = parts[4] ?? '';
     if (!runId || !simStreams.attachEvents(runId, res)) {
@@ -3345,6 +3426,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         if (req.method !== 'GET') return json(res, { error: 'Method not allowed' }, 405);
         return json(res, await readFilePreviewMeta(cwd, relPath, fileGuarded));
       }
+      res.setHeader('Permissions-Policy', SANDBOX_PERMISSIONS_POLICY);
       await streamFilePreview(req, res, cwd, relPath, fileGuarded);
       return;
     } catch (err) {
@@ -3364,7 +3446,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const image = path && existsSync(path) ? await imageFrom(path, parts[4]).catch(() => undefined) : undefined;
     if (!image) return notFound(res);
     // Immutable: a record's image never changes. The CSP keeps an image from ever running as a page.
-    res.writeHead(200, { 'content-type': image.type, 'cache-control': 'private, max-age=31536000, immutable', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'", 'x-content-type-options': 'nosniff' });
+    res.writeHead(200, {
+      'content-type': image.type,
+      'cache-control': 'private, max-age=31536000, immutable',
+      'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
+      'permissions-policy': SANDBOX_PERMISSIONS_POLICY,
+      'x-content-type-options': 'nosniff',
+    });
     return void res.end(image.data);
   }
   // Uncommitted changes in the session's folder (read-only git, with optional ?file= on-demand load).

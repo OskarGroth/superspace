@@ -27,7 +27,7 @@ import { isAlive } from './registry.ts';
 import { stableNode } from './node.ts';
 import { RUNNER_PROTOCOL, type Launch, type LogLine, type RunnerInfo } from './runner.ts';
 import { NOT_READ, publicState, TOOL_DONE, type StreamState, type ToolCall } from './streamState.ts';
-import { createWorktree, rollbackWorktree, WorktreeError, type CreatedWorktree } from './worktrees.ts';
+import { createWorktree, rollbackWorktree, WorktreeError, worktreePortEnvForSession, type CreatedWorktree } from './worktrees.ts';
 import { captureBaselineIfEmpty, captureCheckpoint } from './checkpoints.ts';
 import { beginCheckoutActivity } from './checkoutLock.ts';
 import { findRepo, readHead } from './isolatedGit.ts';
@@ -1459,7 +1459,9 @@ export class Driver extends EventEmitter {
     await writeFile(join(dir, 'launch.json'), JSON.stringify(launch, null, 2));
     // A stable node path (not the versioned one this host runs on), so Homebrew upgrades and cleanups don't strand runners.
     const node = stableNode();
-    const child = spawn(node, [RUNNER, dir], { cwd: dir, env: childEnv(), detached: true, stdio: 'ignore' });
+    const wtPortEnv = worktreePortEnvForSession(meta);
+    const runnerEnv = wtPortEnv ? { ...childEnv(), ...wtPortEnv } : childEnv();
+    const child = spawn(node, [RUNNER, dir], { cwd: dir, env: runnerEnv, detached: true, stdio: 'ignore' });
     if (spawned) spawned.pid = child.pid;
     // A missing binary is reported as an error event; without a listener it would crash the host.
     let failed: Error | undefined;

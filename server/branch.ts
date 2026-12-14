@@ -10,13 +10,12 @@
 // - Reuses `resolveVerifiedRepo`, `runSeatbeltGit`, and `verifySafeRepoConfig` (rejecting hooks,
 //   custom filters, and custom merge/diff drivers).
 
-import { existsSync } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { BranchCommit, BranchDiff, FinishPreview, FinishResult } from '../shared/types.ts';
 import { applyDiffTiering, diffTracked, MAX_FILES } from './changes.ts';
 import { CheckpointError, resolveVerifiedRepo, runSeatbeltGit, withWorkspaceLease } from './checkpoints.ts';
-import { findRepo, insideTree, isolated, readHead, readSafe, usesReftable, type Repo } from './isolatedGit.ts';
+import { detectGitBusyOperation, findRepo, insideTree, isolated, readHead, readSafe, usesReftable, type Repo } from './isolatedGit.ts';
 import { SUPERSPACE_WORKTREES_REL } from './worktrees.ts';
 
 const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -473,9 +472,7 @@ export async function finishPreviewIn(
   const mainClean = !mainDirty.failed && mainDirty.count === 0;
   const sourceClean = diff.uncommittedCount === 0;
   const busyCheckout = await opts.findBusyCheckout?.(diff.mainRoot, diff.root);
-  const mainInProgress = ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'].some((marker) =>
-    existsSync(join(mainRepo.gitDir, marker)),
-  );
+  const mainBusyOp = await detectGitBusyOperation(mainRepo.gitDir);
 
   let reason: string | undefined;
   if (mainHasSubmodules || sourceHasSubmodules) {
@@ -492,8 +489,8 @@ export async function finishPreviewIn(
     reason = `${diff.baseBranch} has ${diff.behind} newer ${diff.behind === 1 ? 'commit' : 'commits'}. Merge ${diff.baseBranch} into ${diff.branch} first so landing stays a clean fast-forward.`;
   } else if (busyCheckout) {
     reason = busyCheckout;
-  } else if (mainInProgress) {
-    reason = 'Main checkout has an in-progress git operation. Finish or abort it first.';
+  } else if (mainBusyOp) {
+    reason = `Main checkout has an in-progress git ${mainBusyOp} operation. Finish or abort it first.`;
   } else if (!mainHead.branch) {
     reason = `Main checkout is on a detached HEAD. Check out "${diff.baseBranch}" there before landing.`;
   } else if (mainHead.branch !== diff.baseBranch) {
@@ -549,7 +546,7 @@ export async function finishFastForward(
     throw new CheckpointError(400, 'Invalid commit OID');
   }
 
-  const verifiedSource = await resolveVerifiedRepo(cwd);
+  const verifiedSource = await resolveVerifiedRepo(cwd, { requireRepoRoot: false });
   const main = await resolveMainCheckout(verifiedSource.repo);
   if (!main) {
     throw new CheckpointError(400, 'This session is not running in a linked git worktree');
@@ -589,11 +586,10 @@ export async function finishFastForward(
       throw new CheckpointError(409, `${input.expectedBaseBranch} moved since preview. Refresh before landing.`);
     }
 
-    // Refuse if main checkout has any in-progress git state (merge, rebase, cherry-pick, revert).
-    for (const marker of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply']) {
-      if (existsSync(join(verifiedMain.repo.gitDir, marker))) {
-        throw new CheckpointError(409, 'Main checkout has an in-progress git operation. Finish or abort it first.');
-      }
+    // Refuse if main checkout has any in-progress git state (merge, rebase, cherry-pick, revert, conflicted squash).
+    const mainBusyOp = await detectGitBusyOperation(verifiedMain.repo.gitDir);
+    if (mainBusyOp) {
+      throw new CheckpointError(409, `Main checkout has an in-progress git ${mainBusyOp} operation. Finish or abort it first.`);
     }
 
     const [sourceDirty, mainDirty, sourceHasSubmodules, mainHasSubmodules] = await Promise.all([

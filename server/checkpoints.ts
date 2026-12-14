@@ -21,7 +21,7 @@ import { basename, dirname, join } from 'node:path';
 import type { Changes, CheckpointList, CommitResult, RevertResult, TurnCheckpoint } from '../shared/types.ts';
 import { computeWorkingTreeStateToken, diffTracked, MAX_FILES } from './changes.ts';
 import { confinedRemove, confinedRmdir, writeFreshFileConfined } from './checkoutLock.ts';
-import { findRepo, insideTree, isolated, readHead, readSafe, usesReftable, type Repo } from './isolatedGit.ts';
+import { detectGitBusyOperation, findRepo, insideTree, isolated, readHead, readSafe, usesReftable, type Repo } from './isolatedGit.ts';
 import { auditRepoConfig, gitWorktreeSeatbeltProfile, WorktreeError } from './worktrees.ts';
 
 const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -185,8 +185,8 @@ export interface VerifiedRepo {
   configText: string;
 }
 
-/** Verifies ownership, non-reftable, non-commitless, and safe git config before any mutating git command. */
-export async function resolveVerifiedRepo(cwd: string): Promise<VerifiedRepo> {
+/** Verifies ownership, repo-root boundary (ancestor-repo refusal), non-reftable, non-commitless, and safe git config before any mutating git command. */
+export async function resolveVerifiedRepo(cwd: string, opts?: { requireRepoRoot?: boolean }): Promise<VerifiedRepo> {
   const realCwd = await realpath(cwd).catch(() => cwd);
   const repo = await findRepo(realCwd);
   if (!repo) throw new CheckpointError(400, 'That folder is not in a git repository');
@@ -204,6 +204,12 @@ export async function resolveVerifiedRepo(cwd: string): Promise<VerifiedRepo> {
   const rootSt = rootReal ? await lstat(rootReal).catch(() => undefined) : undefined;
   if (!rootReal || !rootSt?.isDirectory()) {
     throw new CheckpointError(400, 'Could not resolve repository working tree root');
+  }
+  if (opts?.requireRepoRoot !== false && realCwd !== rootReal) {
+    throw new CheckpointError(
+      400,
+      'Refusing git operation: working folder is a subdirectory of an ancestor git repository rather than the repository top level.',
+    );
   }
 
   const gitDirReal = await realpath(repo.gitDir).catch(() => undefined);
@@ -994,6 +1000,10 @@ export async function restoreCheckpoint(cwd: string, sessionId: string, turn: nu
 
   return withWorkspaceLease(verified.commonReal, async () => {
     const { repo } = verified;
+    const busyOp = await detectGitBusyOperation(repo.gitDir);
+    if (busyOp) {
+      throw new CheckpointError(409, `Repository has an in-progress git ${busyOp} operation. Finish or abort it first.`);
+    }
     const baseEnv: Record<string, string> = {
       GIT_DIR: repo.gitDir,
       GIT_WORK_TREE: repo.root,
@@ -1201,6 +1211,10 @@ export async function commitChanges(
 
   return withWorkspaceLease(verified.commonReal, async () => {
     const { repo, configText } = verified;
+    const busyOp = await detectGitBusyOperation(repo.gitDir);
+    if (busyOp) {
+      throw new CheckpointError(409, `Repository has an in-progress git ${busyOp} operation. Finish or abort it first.`);
+    }
     const head = await readHead(repo);
     if (!head.commit) {
       throw new CheckpointError(400, 'This git repository has no commits yet');
