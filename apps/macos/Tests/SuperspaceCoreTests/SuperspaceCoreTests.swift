@@ -8582,4 +8582,383 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         XCTAssertTrue(state.canSuspendTo0Hz, "Expanded Ambient Sky must settle cleanly to 0Hz idle suspension")
     }
+
+    // MARK: - Wave-2 M8: Follow Living Proof + Companion Orb Expressive Envelopes & Quick-Actions Popover
+
+    func testFollowLivingProofAdaptiveChoreographyAndFocusOwnershipAutoDetach() throws {
+        // 1. Deterministic ProofSignalKind priority ranking
+        XCTAssertEqual(ProofSignalKind.swiftuiPreview.priorityRank, ProofSignalKind.macApp.priorityRank)
+        XCTAssertGreaterThan(ProofSignalKind.swiftuiPreview.priorityRank, ProofSignalKind.simulator.priorityRank)
+        XCTAssertGreaterThan(ProofSignalKind.simulator.priorityRank, ProofSignalKind.artifact.priorityRank)
+        XCTAssertGreaterThan(ProofSignalKind.artifact.priorityRank, ProofSignalKind.diffs.priorityRank)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.activeSessionId = "sess-a"
+        state.sessions = [
+            SessionItem(id: "sess-a", title: "Session A", projectName: "Superspace", cwd: "/tmp/a", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 100, pendingCount: 0),
+            SessionItem(id: "sess-b", title: "Session B", projectName: "Superspace", cwd: "/tmp/b", backend: "codex", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 200, pendingCount: 0)
+        ]
+        let art1 = SpaceArtifact(
+            id: "art-1", kind: "surface", title: "Latency Report", content: "{}",
+            sessionId: "sess-a", updatedAt: 100, surfacePayload: NativeSurfacePayload(subtitle: "Fresh", blocks: [])
+        )
+        let art2 = SpaceArtifact(
+            id: "art-2", kind: "document", title: "Design Spec", content: "# Spec",
+            sessionId: "sess-a", updatedAt: 200, surfacePayload: nil
+        )
+        state.spaceArtifacts = [art1, art2]
+        state.selectedArtifactId = art2.id
+        state.companionSlots = [.terminal]
+
+        // 2. Follow is strictly opt-in (OFF by default): never steals focus or mutates occupied slots
+        XCTAssertFalse(state.followProofEnabled)
+        let followedWhenOff = controller.onProofSignalArrived(kind: .swiftuiPreview, label: "DashboardCard", sessionId: "sess-a")
+        XCTAssertFalse(followedWhenOff, "Follow OFF must never auto-surface slots")
+        XCTAssertEqual(state.companionSlots, [.terminal], "Follow OFF must preserve user's occupied slots")
+        XCTAssertEqual(state.pendingPeekOffer?.title, "DashboardCard")
+        XCTAssertEqual(state.pendingPeekOffer?.kind, "swiftui")
+
+        // Lower-priority signal (.diffs) must NOT downgrade an already-pending higher-priority offer (.swiftuiPreview)
+        let lowerOffer = controller.onProofSignalArrived(kind: .diffs, label: "2 changed files", sessionId: "sess-a")
+        XCTAssertFalse(lowerOffer)
+        XCTAssertEqual(state.pendingPeekOffer?.title, "DashboardCard", "Lower-priority signal must not overwrite higher-priority peek offer")
+
+        // 3. Turn Follow ON via .toggleFollowProof -> surfaces matching proof slots, whispers, and glances orb
+        controller.handle(action: .toggleFollowProof)
+        XCTAssertTrue(state.followProofEnabled)
+        XCTAssertEqual(state.composerStatusNote, "Follow on")
+
+        let followedArtifact = controller.onProofSignalArrived(
+            kind: .artifact, label: "Latency Report", artifactId: "art-1", sessionId: "sess-a"
+        )
+        XCTAssertTrue(followedArtifact)
+        XCTAssertEqual(state.selectedArtifactId, "art-1")
+        XCTAssertTrue(state.companionSlots.contains(.surface))
+        XCTAssertEqual(state.composerStatusNote, "Following · Latency Report")
+        XCTAssertNotNil(state.stageGlanceTarget, "Follow surfacing must trigger triggerProofReadyGlance()")
+        XCTAssertGreaterThan(state.stageGlanceTarget?.x ?? 0, 0.4)
+
+        // Identical duplicate signal is deduplicated cleanly
+        XCTAssertFalse(controller.onProofSignalArrived(
+            kind: .artifact, label: "Latency Report", artifactId: "art-1", sessionId: "sess-a"
+        ), "Identical consecutive proof signal must deduplicate")
+
+        // SwiftUI / Mac App / Simulator / Diffs all surface cleanly when Follow is ON
+        XCTAssertTrue(controller.onProofSignalArrived(kind: .macApp, label: "PreviewApp", sessionId: "sess-a"))
+        XCTAssertTrue(state.companionSlots.contains(.swiftui))
+        XCTAssertEqual(state.swiftuiPreviewMode, .macApp)
+        XCTAssertEqual(state.composerStatusNote, "Following · PreviewApp")
+
+        XCTAssertTrue(controller.onProofSignalArrived(kind: .simulator, label: "iPhone 16 Pro", sessionId: "sess-a"))
+        XCTAssertEqual(state.swiftuiPreviewMode, .simulator)
+
+        XCTAssertTrue(controller.onProofSignalArrived(kind: .diffs, label: "3 changed files", sessionId: "sess-a"))
+        XCTAssertTrue(state.companionSlots.contains(.diffs))
+
+        // 4. Safety guard: host-owned blocking runtime approval prevents Follow from hijacking focus!
+        state.pendingRequests = [
+            PendingRequestModel(requestId: "req-block", kind: "permission", toolName: "Bash", inputSummary: "rm -rf /tmp/x")
+        ]
+        let slotsBeforeApproval = state.companionSlots
+        XCTAssertFalse(controller.onProofSignalArrived(kind: .swiftuiPreview, label: "BlockedProof", sessionId: "sess-a"))
+        XCTAssertEqual(state.companionSlots, slotsBeforeApproval, "Blocking runtime approval must prevent Follow from hijacking slots")
+        state.pendingRequests = []
+
+        // Safety guard: modal sheets & Voice Mode prevent Follow from hijacking focus!
+        state.newSessionSheet.isOpen = true
+        XCTAssertFalse(controller.onProofSignalArrived(kind: .swiftuiPreview, label: "SheetBlocked", sessionId: "sess-a"))
+        state.newSessionSheet.isOpen = false
+
+        state.voiceModeActive = true
+        XCTAssertFalse(controller.onProofSignalArrived(kind: .swiftuiPreview, label: "VoiceBlocked", sessionId: "sess-a"))
+        state.voiceModeActive = false
+
+        // 5. Strict Focus-Ownership Auto-Detach on manual user navigation
+        XCTAssertTrue(state.followProofEnabled)
+        controller.handle(action: .selectSession("sess-b"))
+        XCTAssertFalse(state.followProofEnabled, "Manual session switch must auto-pause Follow")
+        XCTAssertEqual(state.composerStatusNote, "Follow paused")
+
+        controller.handle(action: .toggleFollowProof)
+        XCTAssertTrue(state.followProofEnabled)
+        controller.handle(action: .selectArtifact("art-2"))
+        XCTAssertFalse(state.followProofEnabled, "Manual artifact selection must auto-pause Follow")
+        XCTAssertEqual(state.composerStatusNote, "Follow paused")
+
+        controller.handle(action: .toggleFollowProof)
+        XCTAssertTrue(state.followProofEnabled)
+        controller.handle(action: .toggleSlot(.diffs))
+        XCTAssertFalse(state.followProofEnabled, "Manual slot toggle/dismiss must auto-pause Follow")
+        XCTAssertEqual(state.composerStatusNote, "Follow paused")
+
+        controller.handle(action: .toggleFollowProof)
+        XCTAssertTrue(state.followProofEnabled)
+        controller.toggleSettingsSheet()
+        XCTAssertFalse(state.followProofEnabled, "Manual Settings open must auto-pause Follow")
+        XCTAssertEqual(state.composerStatusNote, "Follow paused")
+
+        // 6. Quiet borderless Follow pill renders in both Flow header and atmospheric top ribbon (Dark & Light parity)
+        if let device = MTLCreateSystemDefaultDevice() {
+            state.companionSlots = [.flow]
+            state.snapSpaceSlotTransitions()
+            state.menuBarRevealSpring.snap(to: 1.0)
+            state.followProofEnabled = true
+            let atlas = CoreTextAtlas(device: device)
+            let sel = NativeTextSelectionController()
+            let ctx = RenderContext(atlas: atlas, selection: sel)
+            for lightMode in [false, true] {
+                state.lightModeTarget = lightMode
+                state.themeSpring.snap(to: lightMode ? 1.0 : 0.0)
+                let scene = SceneBuilder.build(
+                    ctx: ctx,
+                    state: state,
+                    chatVirtualizer: ChatVirtualizer(),
+                    commandPalette: CommandPaletteController(),
+                    webProvider: StubWebProvider(),
+                    terminalProvider: StubTerminalProvider(),
+                    imageCache: ChatImageTextureCache(device: device),
+                    isRemoteTerminalConnected: false,
+                    remoteTerminalStatusLabel: nil,
+                    windowW: 1440,
+                    windowH: 900,
+                    scale: 2.0,
+                    useNativeOverlayComposer: false,
+                    onRequestSessionImage: nil
+                )
+                let followHits = scene.hitRegions.filter {
+                    if case .toggleFollowProof = $0.action { return true }
+                    return false
+                }
+                XCTAssertGreaterThanOrEqual(
+                    followHits.count, 2,
+                    "Both Flow header and top ribbon must expose quiet borderless Follow toggle (\(lightMode ? "Light" : "Dark"))"
+                )
+            }
+        }
+    }
+
+    func testLivingOrbDecisionZeroPulseAndErrorWinceEnvelopesSettleTo0Hz() throws {
+        // 1. Expressivity scaling (.quiet: 0.35x < .balanced: 1.0x < .playful: 1.35x) & finite timers <= 1.2s
+        XCTAssertEqual(LivingOrbExpressivity.quiet.envelopeScale, 0.35, accuracy: 0.001)
+        XCTAssertEqual(LivingOrbExpressivity.balanced.envelopeScale, 1.0, accuracy: 0.001)
+        XCTAssertEqual(LivingOrbExpressivity.playful.envelopeScale, 1.35, accuracy: 0.001)
+
+        func measurePeakPitchAndSquash(
+            trigger: (LivingOrbAnimator) -> Void,
+            expressivity: LivingOrbExpressivity
+        ) -> (peakPitchDelta: Float, peakSquashDelta: Float, settled: Bool) {
+            let anim = LivingOrbAnimator(initialProjection: .eyes)
+            anim.expressivity = expressivity
+            // Settle initial springs cleanly before triggering finite envelope
+            for _ in 0..<120 { anim.step(dt: 1.0 / 60.0) }
+            trigger(anim)
+            XCTAssertTrue(anim.isAnimating, "Trigger must mark animator active")
+            XCTAssertLessThanOrEqual(anim.decisionZeroPulseDuration, 1.2, "Decision Zero pulse timer must stay <= 1.2s")
+            XCTAssertLessThanOrEqual(anim.errorWinceDuration, 1.2, "Error wince timer must stay <= 1.2s")
+
+            var maxPitch: Float = 0
+            var maxSquash: Float = 0
+            var reachedSettled = false
+            for _ in 0..<180 {
+                anim.step(dt: 1.0 / 60.0)
+                maxPitch = max(maxPitch, abs(anim.headPitch))
+                maxSquash = max(maxSquash, abs(anim.eyeSquash - 1.0))
+                if anim.decisionZeroPulseRemaining == 0
+                    && anim.errorWinceRemaining == 0
+                    && !anim.isAnimating
+                    && anim.isSettled {
+                    reachedSettled = true
+                    break
+                }
+            }
+            return (maxPitch, maxSquash, reachedSettled)
+        }
+
+        let dzQuiet = measurePeakPitchAndSquash(trigger: { $0.triggerDecisionZeroPulse() }, expressivity: .quiet)
+        let dzBalanced = measurePeakPitchAndSquash(trigger: { $0.triggerDecisionZeroPulse() }, expressivity: .balanced)
+        let dzPlayful = measurePeakPitchAndSquash(trigger: { $0.triggerDecisionZeroPulse() }, expressivity: .playful)
+
+        XCTAssertGreaterThan(dzQuiet.peakSquashDelta, 0.005)
+        XCTAssertLessThan(dzQuiet.peakSquashDelta, dzBalanced.peakSquashDelta)
+        XCTAssertLessThan(dzBalanced.peakSquashDelta, dzPlayful.peakSquashDelta)
+        XCTAssertTrue(dzQuiet.settled && dzBalanced.settled && dzPlayful.settled, "Decision Zero pulse must settle cleanly to 0Hz")
+
+        let ewQuiet = measurePeakPitchAndSquash(trigger: { $0.triggerErrorWince() }, expressivity: .quiet)
+        let ewBalanced = measurePeakPitchAndSquash(trigger: { $0.triggerErrorWince() }, expressivity: .balanced)
+        let ewPlayful = measurePeakPitchAndSquash(trigger: { $0.triggerErrorWince() }, expressivity: .playful)
+
+        XCTAssertGreaterThan(ewQuiet.peakPitchDelta, 0.005)
+        XCTAssertLessThan(ewQuiet.peakPitchDelta, ewBalanced.peakPitchDelta)
+        XCTAssertLessThan(ewBalanced.peakPitchDelta, ewPlayful.peakPitchDelta)
+        XCTAssertTrue(ewQuiet.settled && ewBalanced.settled && ewPlayful.settled, "Error wince must settle cleanly to 0Hz")
+
+        // 2. End-to-end WorkspaceState / WorkspaceController wiring + 0Hz idle suspension
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.companionExpressivity = .balanced
+        state.ambientPointerHovering = true
+        for _ in 0..<180 { state.stepSprings(dt: 1.0 / 60.0) }
+
+        // Transitioning Flow from pending decision -> Decision Zero triggers decisionZeroPulse
+        let pendingItem = FlowItemModel(
+            id: "dec:d1", kind: .decision, sessionId: "s1", sessionTitle: "Build", projectName: "Superspace",
+            backend: "claude", revision: "1", title: "Pick shader", summary: "Compare two options",
+            createdAt: 100, defaultToNo: false, requestId: nil, artifactId: nil, proof: nil, snoozedUntil: nil
+        )
+        state.applyFlowSnapshot(FlowSnapshotModel(
+            generatedAt: 100, focus: pendingItem, decisions: [pendingItem], snoozed: [],
+            streams: [], outcomes: [], workingCount: 1, needsYouCount: 0, openDecisionCount: 1
+        ))
+        state.applyFlowSnapshot(FlowSnapshotModel(
+            generatedAt: 200, focus: nil, decisions: [], snoozed: [],
+            streams: [], outcomes: [], workingCount: 1, needsYouCount: 0, openDecisionCount: 0
+        ))
+        XCTAssertGreaterThan(state.skyOrbAnimator.decisionZeroPulseRemaining, 0.5, "Transitioning into Decision Zero must trigger Decision Zero pulse")
+        XCTAssertFalse(state.canSuspendTo0Hz, "Active Decision Zero pulse must animate until settled")
+
+        for _ in 0..<240 { state.stepSprings(dt: 1.0 / 60.0) }
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        XCTAssertEqual(state.skyOrbAnimator.decisionZeroPulseRemaining, 0)
+        XCTAssertTrue(state.canSuspendTo0Hz, "Workspace must suspend cleanly to 0Hz after Decision Zero pulse")
+
+        // Transitioning Mac App / SwiftUI build into .error triggers errorWince and settles to 0Hz
+        controller.notifyMacAppBuildPhaseChanged(.compiling)
+        controller.notifyMacAppBuildPhaseChanged(.error)
+        XCTAssertGreaterThan(state.skyOrbAnimator.errorWinceRemaining, 0.4, "Mac App build error must trigger empathetic orb wince")
+        XCTAssertFalse(state.canSuspendTo0Hz)
+
+        for _ in 0..<240 { state.stepSprings(dt: 1.0 / 60.0) }
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        XCTAssertEqual(state.skyOrbAnimator.errorWinceRemaining, 0)
+        XCTAssertTrue(state.canSuspendTo0Hz, "Workspace must suspend cleanly to 0Hz after error wince")
+    }
+
+    func testCompanionOrbQuickActionsPopoverViewportClampingClickAbsorptionAndActions() throws {
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: true)
+        let isolatedPrefsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-m8-orb-menu-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: isolatedPrefsURL) }
+        let controller = WorkspaceController(state: state)
+        controller.preferencesURL = isolatedPrefsURL
+
+        // 1. Clicking the Companion Orb preserves poke physics AND toggles the quick-actions popover
+        XCTAssertFalse(state.showOrbQuickMenu)
+        controller.handleTapCompanionOrb(atNormalizedOffset: CGPoint(x: 0.25, y: 0.0))
+        XCTAssertTrue(state.showOrbQuickMenu, "Tapping Companion Orb in main workspace must open quick-actions popover")
+
+        // 2. Render in BOTH Dark Obsidian and Light Opal across normal + extreme edge/narrow viewports
+        if let device = MTLCreateSystemDefaultDevice() {
+            let atlas = CoreTextAtlas(device: device)
+            let sel = NativeTextSelectionController()
+            let ctx = RenderContext(atlas: atlas, selection: sel)
+
+            let testCases: [(w: Float, h: Float, light: Bool, orbCenter: CGPoint?, label: String)] = [
+                (1440, 900, false, nil, "Dark 1440x900"),
+                (1440, 900, true, nil, "Light 1440x900"),
+                (380, 260, false, CGPoint(x: 370, y: 250), "Dark narrow bottom-right corner clamp"),
+                (380, 260, true, CGPoint(x: 8, y: 8), "Light narrow top-left corner clamp")
+            ]
+
+            for tc in testCases {
+                state.lightModeTarget = tc.light
+                state.themeSpring.snap(to: tc.light ? 1.0 : 0.0)
+                if let customCenter = tc.orbCenter {
+                    state.lastSkyOrbCenterPt = customCenter
+                }
+                let scene = SceneBuilder.build(
+                    ctx: ctx,
+                    state: state,
+                    chatVirtualizer: ChatVirtualizer(),
+                    commandPalette: CommandPaletteController(),
+                    webProvider: StubWebProvider(),
+                    terminalProvider: StubTerminalProvider(),
+                    imageCache: ChatImageTextureCache(device: device),
+                    isRemoteTerminalConnected: false,
+                    remoteTerminalStatusLabel: nil,
+                    windowW: tc.w,
+                    windowH: tc.h,
+                    scale: 2.0,
+                    useNativeOverlayComposer: false,
+                    onRequestSessionImage: nil
+                )
+
+                let popRect = try XCTUnwrap(scene.orbQuickMenuRectPt, "Popover rect must be emitted for \(tc.label)")
+                XCTAssertGreaterThanOrEqual(popRect.minX, 11.9, "Popover minX must respect 12pt inset (\(tc.label))")
+                XCTAssertGreaterThanOrEqual(popRect.minY, 11.9, "Popover minY must respect 12pt inset (\(tc.label))")
+                XCTAssertLessThanOrEqual(popRect.maxX, CGFloat(tc.w) - 11.9, "Popover maxX must stay clamped inside viewport (\(tc.label))")
+                XCTAssertLessThanOrEqual(popRect.maxY, CGFloat(tc.h) - 11.9, "Popover maxY must stay clamped inside viewport (\(tc.label))")
+
+                // Click-absorbing backdrop must exist and precede all 5 interactive row hit regions
+                let dismissIdx = try XCTUnwrap(scene.hitRegions.lastIndex(where: {
+                    if case .dismissOrbQuickMenu = $0.action { return true }
+                    return false
+                }), "Full-viewport click-absorbing dismiss backdrop must be registered (\(tc.label))")
+                let dismissHit = scene.hitRegions[dismissIdx]
+                XCTAssertEqual(dismissHit.rectPt, CGRect(x: 0, y: 0, width: CGFloat(tc.w), height: CGFloat(tc.h)))
+
+                let rowHits = Array(scene.hitRegions[(dismissIdx + 1)...])
+                XCTAssertEqual(rowHits.count, 5, "Popover must expose exactly 5 interactive rows above the click-absorbing backdrop")
+                // Verify clicking outside the popover resolves topHitRegion -> .dismissOrbQuickMenu (never leaks to chat/artifacts)
+                let outsidePt = CGPoint(x: 4, y: 4)
+                let topOutside = scene.hitRegions.last(where: { $0.rectPt.contains(outsidePt) })
+                if case .dismissOrbQuickMenu = topOutside?.action {
+                    // Absorbed cleanly
+                } else {
+                    XCTFail("Outside click must be absorbed by .dismissOrbQuickMenu instead of passing through (\(tc.label))")
+                }
+            }
+        }
+
+        // 3. Dispatch all 5 quick actions end-to-end
+        // 3a) Vessel finish cycle persists immediately to AppPreferences!
+        XCTAssertEqual(state.companionVesselFinish, .obsidian)
+        controller.handle(action: .cycleOrbVesselFinish)
+        XCTAssertEqual(state.companionVesselFinish, .mercury)
+        XCTAssertEqual(state.skyOrbAnimator.vesselFinish, .mercury)
+        XCTAssertEqual(AppPreferences.load(from: isolatedPrefsURL).companionVesselFinish, .mercury)
+        controller.handle(action: .cycleOrbVesselFinish)
+        XCTAssertEqual(state.companionVesselFinish, .quartz)
+        controller.handle(action: .cycleOrbVesselFinish)
+        XCTAssertEqual(state.companionVesselFinish, .bronze)
+        controller.handle(action: .cycleOrbVesselFinish)
+        XCTAssertEqual(state.companionVesselFinish, .obsidian)
+
+        // 3b) Follow toggle
+        XCTAssertFalse(state.followProofEnabled)
+        controller.handle(action: .toggleFollowProof)
+        XCTAssertTrue(state.followProofEnabled)
+
+        // 3c) Flow action opens Flow and dismisses popover
+        state.showOrbQuickMenu = true
+        state.companionSlots = []
+        controller.handle(action: .toggleSlot(.flow))
+        XCTAssertTrue(state.companionSlots.contains(.flow))
+        XCTAssertFalse(state.showOrbQuickMenu)
+
+        // 3d) Voice action enters Ari Voice Mode and dismisses popover
+        state.showOrbQuickMenu = true
+        controller.handle(action: .enterVoiceMode)
+        XCTAssertTrue(state.voiceModeActive)
+        XCTAssertFalse(state.showOrbQuickMenu)
+        controller.handle(action: .exitVoiceMode)
+
+        // 3e) Companion settings opens Settings directly to .companion category and dismisses popover
+        state.showOrbQuickMenu = true
+        controller.handle(action: .openCompanionSettings)
+        XCTAssertTrue(state.companionSlots.contains(.settings))
+        XCTAssertEqual(state.selectedSettingsCategory, .companion)
+        XCTAssertFalse(state.showOrbQuickMenu)
+
+        // 3f) Dismiss action & 0Hz idle suspension with open popover
+        state.companionSlots = []
+        state.snapSpaceSlotTransitions()
+        state.composerStatusNote = nil
+        state.showOrbQuickMenu = true
+        for _ in 0..<240 { state.stepSprings(dt: 1.0 / 60.0) }
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
+        XCTAssertTrue(state.canSuspendTo0Hz, "Static orb quick-actions popover must preserve 0Hz idle suspension")
+        controller.handle(action: .dismissOrbQuickMenu)
+        XCTAssertFalse(state.showOrbQuickMenu)
+    }
 }

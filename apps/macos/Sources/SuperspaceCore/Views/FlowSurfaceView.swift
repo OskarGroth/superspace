@@ -124,6 +124,54 @@ public enum FlowSurfaceView {
             ctx.hitRegions.append(HitRegion(rectPt: segRects[1], action: .setFlowDisplayMode(.overview), accessibilityLabel: "Flow Overview mode"))
         }
 
+        // Quiet borderless monochrome `Follow` toggle pill (`borderWidth: 0`, elevated neutral fill when ON, never amber)
+        let followOn = state.followProofEnabled
+        let followLabel = "Follow"
+        let followRole: FontRole = followOn ? .medium : .regular
+        let followTextW = Float(atlas.measureWidth(text: followLabel, role: followRole, sizePt: 11.5))
+        let followDotSpace: Float = followOn ? 10.0 : 0.0
+        let followW: Float = followTextW + followDotSpace + 20.0
+        let followH: Float = 26
+        let followX = segX - followW - 8
+        let followY = headerY + 4
+        if followX >= leftX + 48 {
+            let followRect = CGRect(x: CGFloat(followX), y: CGFloat(followY), width: CGFloat(followW), height: CGFloat(followH))
+            let isHoveringFollow = state.hoverPointPt.map { followRect.contains($0) } ?? false
+            let followFill: SIMD4<Float> = followOn
+                ? mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.19 : 0.15), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.15 : 0.115), pal.light)
+                : mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.095 : 0.055), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.080 : 0.045), pal.light)
+            ctx.addSolidRect(
+                x: followX, y: followY, w: followW, h: followH,
+                radius: followH * 0.5, fill: followFill,
+                border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clip
+            )
+            var tx = followX + 10
+            if followOn {
+                ctx.addSolidRect(
+                    x: tx, y: followY + (followH - 5.0) * 0.5, w: 5.0, h: 5.0,
+                    radius: 2.5, fill: pal.textPrimary,
+                    opacity: alpha * 0.90, clipPx: clip
+                )
+                tx += followDotSpace
+            }
+            ctx.drawLine(
+                followLabel,
+                x: tx, y: followY + 6.0,
+                role: followRole, sizePt: 11.5,
+                color: followOn ? pal.textPrimary : pal.textMuted,
+                opacity: alpha * (followOn ? 0.96 : 0.84),
+                clipPx: clip
+            )
+            if canHit {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: followRect,
+                    action: .toggleFollowProof,
+                    accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof"
+                ))
+            }
+        }
+
         let bodyTopY = headerY + headerH + 8
         let bodyH = max(60, fh - (topOffset + headerH + 8))
         let bodyClip = SIMD4<Float>(fx * scale, bodyTopY * scale, fw * scale, bodyH * scale)

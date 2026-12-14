@@ -385,18 +385,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         swiftuiBridge.onStateChanged = { [weak self] in
             guard let self else { return }
-            self.state.swiftuiBuildPhase = self.swiftuiBridge.buildPhase
-            self.state.markDirty()
+            self.controller.notifySwiftUIBuildPhaseChanged(self.swiftuiBridge.buildPhase)
             self.requestRender()
         }
         swiftuiBridge.liveMacAppRunner.onStateChanged = { [weak self] phase, pid, note, diags, rawErr in
             guard let self else { return }
-            self.state.macAppBuildPhase = phase
             self.state.macAppRunningPID = pid
             self.state.macAppStatusNote = note
             self.state.macAppBuildDiagnostics = diags
             self.state.macAppRawErrorOutput = rawErr
-            self.state.markDirty()
+            self.controller.notifyMacAppBuildPhaseChanged(phase)
             self.requestRender()
         }
         state.swiftuiIsRemoteHost = client.isTailnetHost
@@ -430,6 +428,30 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.state.markDirty()
                 self.requestRender()
             }
+            // Opt-in Follow Living Proof: smoothly follow newly presented artifacts without clobbering when OFF.
+            if self.state.followProofEnabled,
+               let aid = autoPresentId, !aid.isEmpty,
+               let art = self.state.resolvedSpaceArtifact(id: aid) {
+                let kind: ProofSignalKind = (art.kind == "swiftui") ? .swiftuiPreview : .artifact
+                self.controller.onProofSignalArrived(
+                    kind: kind,
+                    label: art.title,
+                    artifactId: art.id,
+                    sessionId: self.state.activeSessionId
+                )
+                self.requestRender()
+            }
+        }
+        client.onSessionChangesUpdated = { [weak self] sid, changes in
+            guard let self else { return }
+            guard self.state.followProofEnabled, !changes.files.isEmpty else { return }
+            let noun = changes.files.count == 1 ? "changed file" : "changed files"
+            self.controller.onProofSignalArrived(
+                kind: .diffs,
+                label: "\(changes.files.count) \(noun)",
+                sessionId: sid
+            )
+            self.requestRender()
         }
         state.onRefreshAppWindows = { [weak self] in
             guard let self else { return }
@@ -4223,6 +4245,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 controller.toggleCommandPalette()
             }
             return true
+        case "f" where flags.contains(.shift):
+            guard !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !renderer.commandPalette.isOpen,
+                  !state.settingsOpen,
+                  !state.companionSlots.contains(.settings),
+                  !state.voiceModeActive else {
+                return false
+            }
+            controller.handle(action: .toggleFollowProof)
+            return true
         case "f":
             // Never steal ⌘F from active modals or an already-open thread Find bar
             if !state.newSessionSheet.isOpen
@@ -5388,6 +5421,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 }
                 return
             }
+        }
+
+        if event.keyCode == 53 && state.showOrbQuickMenu
+            && !state.newSessionSheet.isOpen && !state.pairHostSheet.isOpen && !renderer.commandPalette.isOpen {
+            controller.handle(action: .dismissOrbQuickMenu)
+            return
         }
 
         if event.keyCode == 53 && state.voiceModeActive

@@ -644,6 +644,16 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "flow-close", title: explicit ?? "Close Flow", approvalSnapshot: nil)
         case .toggleFlowShowSnoozed:
             return ButtonDescriptor(key: "flow-toggle-snoozed", title: explicit ?? "Toggle Snoozed Items", approvalSnapshot: nil)
+        case .toggleFollowProof:
+            return ButtonDescriptor(key: "follow-proof-toggle", title: explicit ?? (state.followProofEnabled ? "Follow Living Proof On" : "Follow Living Proof"), approvalSnapshot: nil)
+        case .toggleOrbQuickMenu:
+            return ButtonDescriptor(key: "orb-quick-menu-toggle", title: explicit ?? "Companion Quick Actions", approvalSnapshot: nil)
+        case .dismissOrbQuickMenu:
+            return ButtonDescriptor(key: "orb-quick-menu-dismiss", title: explicit ?? "Dismiss Companion Quick Actions", approvalSnapshot: nil)
+        case .cycleOrbVesselFinish:
+            return ButtonDescriptor(key: "orb-vessel-cycle", title: explicit ?? "Vessel · \(state.companionVesselFinish.label)", approvalSnapshot: nil)
+        case .openCompanionSettings:
+            return ButtonDescriptor(key: "orb-companion-settings", title: explicit ?? "Companion Settings", approvalSnapshot: nil)
         }
     }
 
@@ -905,6 +915,11 @@ final class WorkspaceAccessibilityBridge {
         case (.dismissPendingPeekOffer, .dismissPendingPeekOffer): return true
         case (.closeFlowSlot, .closeFlowSlot): return true
         case (.toggleFlowShowSnoozed, .toggleFlowShowSnoozed): return true
+        case (.toggleFollowProof, .toggleFollowProof): return true
+        case (.toggleOrbQuickMenu, .toggleOrbQuickMenu): return true
+        case (.dismissOrbQuickMenu, .dismissOrbQuickMenu): return true
+        case (.cycleOrbVesselFinish, .cycleOrbVesselFinish): return true
+        case (.openCompanionSettings, .openCompanionSettings): return true
         default:
             return false
         }

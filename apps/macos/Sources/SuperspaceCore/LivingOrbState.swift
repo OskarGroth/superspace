@@ -207,6 +207,15 @@ public enum LivingOrbExpressivity: String, CaseIterable, Codable, Equatable, Sen
         }
     }
 
+    /// Finite micro-presence envelope amplitude multiplier (`Quiet: 0.35x`, `Balanced: 1.0x`, `Playful: 1.35x`).
+    public var envelopeScale: Float {
+        switch self {
+        case .quiet: return 0.35
+        case .balanced: return 1.0
+        case .playful: return 1.35
+        }
+    }
+
     public init(from decoder: Decoder) throws {
         let single = try decoder.singleValueContainer()
         if let raw = try? single.decode(String.self),
@@ -1152,7 +1161,16 @@ public final class LivingOrbAnimator {
     public private(set) var emoteB: LivingOrbEmote = .curious
     public var eyeColor: LivingOrbEyeColor = .glacier
     public var vesselFinish: LivingOrbVesselFinish = .obsidian
+    public var expressivity: LivingOrbExpressivity = .balanced
     public private(set) var emoteMorph: Float = 1.0
+
+    // Finite micro-presence envelopes (strictly <= 1.2s, decaying cleanly to 0 for 0Hz idle suspension)
+    public private(set) var decisionZeroPulseRemaining: Float = 0
+    public private(set) var decisionZeroPulseDuration: Float = 0
+    private var decisionZeroPulseScale: Float = 1.0
+    public private(set) var errorWinceRemaining: Float = 0
+    public private(set) var errorWinceDuration: Float = 0
+    private var errorWinceScale: Float = 1.0
 
     public private(set) var headYaw: Float = 0
     public private(set) var headPitch: Float = 0
@@ -1418,10 +1436,58 @@ public final class LivingOrbAnimator {
         squashVel = max(-5.0, min(5.0, squashVel + 0.55))
     }
 
-    /// True when all choreography beats, SDF morphs, emote blends, head springs, squash spring, and blink impulses
+    /// Warm serene breathe envelope (`<= 1.2s`) when Flow reaches Decision Zero ("All clear").
+    /// Amplitude scales by `expressivity` (`.quiet`: 0.35x, `.balanced`: 1.0x, `.playful`: 1.35x)
+    /// and decays strictly to 0 so `isAnimating` returns `false` and 0Hz idle suspension stays intact.
+    public func triggerDecisionZeroPulse(expressivity overrideExpressivity: LivingOrbExpressivity? = nil) {
+        let scale = (overrideExpressivity ?? expressivity).envelopeScale
+        let duration: Float = 1.05
+        decisionZeroPulseDuration = duration
+        decisionZeroPulseRemaining = duration
+        decisionZeroPulseScale = scale
+        pitchVel = max(-3.5, min(3.5, pitchVel + 0.55 * scale))
+        squashVel = max(-5.0, min(5.0, squashVel + 0.95 * scale))
+    }
+
+    /// Gentle empathetic micro-dip envelope (`<= 1.2s`) when a command or build enters an error state.
+    /// Amplitude scales by `expressivity` (`.quiet`: 0.35x, `.balanced`: 1.0x, `.playful`: 1.35x)
+    /// and decays strictly to 0 so `isAnimating` returns `false` and 0Hz idle suspension stays intact.
+    public func triggerErrorWince(expressivity overrideExpressivity: LivingOrbExpressivity? = nil) {
+        let scale = (overrideExpressivity ?? expressivity).envelopeScale
+        let duration: Float = 0.85
+        errorWinceDuration = duration
+        errorWinceRemaining = duration
+        errorWinceScale = scale
+        pitchVel = max(-3.5, min(3.5, pitchVel - 0.95 * scale))
+        rollVel = max(-3.5, min(3.5, rollVel + 0.65 * scale))
+        squashVel = max(-5.0, min(5.0, squashVel - 1.35 * scale))
+        triggerAnticipationBlink()
+    }
+
+    /// Current `[0...1]` normalized Decision Zero breathe envelope amplitude (0 when settled).
+    public var decisionZeroPulseLevel: Float {
+        guard decisionZeroPulseRemaining > 0.001, decisionZeroPulseDuration > 0.001 else { return 0 }
+        let u = max(0.0, min(1.0, 1.0 - (decisionZeroPulseRemaining / decisionZeroPulseDuration)))
+        return sin(u * Float.pi) * decisionZeroPulseScale
+    }
+
+    /// Current `[0...1]` normalized Error Wince micro-dip envelope amplitude (0 when settled).
+    public var errorWinceLevel: Float {
+        guard errorWinceRemaining > 0.001, errorWinceDuration > 0.001 else { return 0 }
+        let u = max(0.0, min(1.0, 1.0 - (errorWinceRemaining / errorWinceDuration)))
+        return sin(u * Float.pi) * errorWinceScale
+    }
+
+    /// True while any morph, choreography, finite micro-presence envelope, blink, or physical spring is active.
+    public var isAnimating: Bool {
+        !isSettled
+    }
+
+    /// True when all choreography beats, SDF morphs, emote blends, finite envelopes, head springs, squash spring, and blink impulses
     /// have settled so the native compositor can suspend cleanly to 0Hz idle.
     public var isSettled: Bool {
         if hasActiveChoreography { return false }
+        if decisionZeroPulseRemaining > 0.001 || errorWinceRemaining > 0.001 { return false }
         if projA != projB && morph < 0.999 { return false }
         if emoteA != emoteB && emoteMorph < 0.999 { return false }
         if blinkTimer > 0.001 || blink > 0.004 || pendingDoubleBlinkDelay > 0.001 { return false }
@@ -1481,18 +1547,37 @@ public final class LivingOrbAnimator {
             }
         }
 
+        // 2B. Advance finite micro-presence envelopes (strictly bounded <= 1.2s, decaying cleanly to 0)
+        if decisionZeroPulseRemaining > 0 {
+            decisionZeroPulseRemaining = max(0, decisionZeroPulseRemaining - dt)
+            if decisionZeroPulseRemaining <= 0.0005 {
+                decisionZeroPulseRemaining = 0
+                decisionZeroPulseDuration = 0
+            }
+        }
+        if errorWinceRemaining > 0 {
+            errorWinceRemaining = max(0, errorWinceRemaining - dt)
+            if errorWinceRemaining <= 0.0005 {
+                errorWinceRemaining = 0
+                errorWinceDuration = 0
+            }
+        }
+
         // 3. 2nd-order spring physics: fast gaze lead (k=185) ahead of 3D head turn (k=68)
+        let dzEnv = decisionZeroPulseLevel
+        let ewEnv = errorWinceLevel
         let (effLookX, effLookY) = effectiveLookTarget
         let tgtYaw = effLookX * 0.42
-        let tgtPitch = effLookY * 0.28
-        let tgtRoll = desiredRoll(for: emoteB) + effLookX * 0.06
+        let tgtPitch = effLookY * 0.28 + dzEnv * 0.045 - ewEnv * 0.075
+        let tgtRoll = desiredRoll(for: emoteB) + effLookX * 0.06 + ewEnv * 0.055
+        let tgtSquash = max(0.75, min(1.25, 1.0 + dzEnv * 0.055 - ewEnv * 0.065))
         stepSpring(pos: &headYaw, vel: &yawVel, target: tgtYaw, k: 68.0, d: 13.5, dt: dt)
         stepSpring(pos: &headPitch, vel: &pitchVel, target: tgtPitch, k: 68.0, d: 13.5, dt: dt)
         stepSpring(pos: &headRoll, vel: &rollVel, target: tgtRoll, k: 54.0, d: 12.0, dt: dt)
 
         stepSpring(pos: &eyeGazeX, vel: &gazeVelX, target: effLookX, k: 185.0, d: 21.0, dt: dt)
         stepSpring(pos: &eyeGazeY, vel: &gazeVelY, target: effLookY, k: 185.0, d: 21.0, dt: dt)
-        stepSpring(pos: &eyeSquash, vel: &squashVel, target: 1.0, k: 215.0, d: 14.5, dt: dt)
+        stepSpring(pos: &eyeSquash, vel: &squashVel, target: tgtSquash, k: 215.0, d: 14.5, dt: dt)
         eyeSquash = max(0.70, min(1.30, eyeSquash))
 
         // 4. Organic biological dual-lid blink cycle with occasional Pixar double-blink (active while Eyes visible)
