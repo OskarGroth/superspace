@@ -807,6 +807,161 @@ public extension SuperspaceClient {
         }
     }
 
+    /// Builds the canonical `POST /api/artifacts/:id/review` payload for reviewable `document`/plan artifacts.
+    /// Maps `"request_changes"` -> server-canonical `"changes_requested"`, attaches `expectedRevision`,
+    /// and generates a safe deterministic idempotency `clientId` (`/^[\w:-]{1,120}$/`).
+    static func buildDocumentReviewPayload(
+        artifactId: String,
+        action: String,
+        note: String? = nil,
+        expectedRevision: Int,
+        clientId: String? = nil
+    ) -> (action: String, clientId: String, body: [String: Any]) {
+        let normalizedAction: String = (action == "request_changes" || action == "changes_requested")
+            ? "changes_requested"
+            : "approve"
+        let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedClientId: String = {
+            if let existing = clientId?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                return String(existing.prefix(120))
+            }
+            let safeArt = artifactId.map { ch -> Character in
+                (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == ":")) ? ch : "_"
+            }
+            let raw = "native-doc-\(String(safeArt))-\(expectedRevision)-\(normalizedAction)"
+            return String(raw.prefix(120))
+        }()
+
+        var body: [String: Any] = [
+            "action": normalizedAction,
+            "expectedRevision": expectedRevision,
+            "clientId": resolvedClientId
+        ]
+        if let trimmedNote, !trimmedNote.isEmpty {
+            body["note"] = String(trimmedNote.prefix(2000))
+        }
+        return (normalizedAction, resolvedClientId, body)
+    }
+
+    /// Submits a human-authenticated review (`"approve"` or `"changes_requested"`) for a reviewable `document` artifact
+    /// via `POST /api/artifacts/:id/review` with `Origin` + pairing headers (`makeAuthenticatedPost`).
+    /// Handles `delivered == false` by surfacing a calm retry banner strictly scoped to `(artifactId, revision)`.
+    @discardableResult
+    func submitDocumentReview(
+        artifactId: String,
+        action: String,
+        note: String? = nil,
+        expectedRevision: Int,
+        retryClientId: String? = nil
+    ) async -> Bool {
+        guard let encoded = Self.encodePathSegment(artifactId),
+              let url = URL(string: "/api/artifacts/\(encoded)/review", relativeTo: baseURL) else {
+            return false
+        }
+        let built = Self.buildDocumentReviewPayload(
+            artifactId: artifactId,
+            action: action,
+            note: note,
+            expectedRevision: expectedRevision,
+            clientId: retryClientId
+        )
+        let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if built.action == "changes_requested" && (trimmedNote?.isEmpty != false) && retryClientId == nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.composerStatusNote = "Add a brief note describing the requested changes"
+                s.composerStatusExpiry = s.elapsedTime + 2.8
+                s.markDirty()
+            }
+            return false
+        }
+
+        let submitKey = "\(artifactId)#\(expectedRevision)"
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self?.state else { return }
+            s.documentReviewSubmittingKey = submitKey
+            s.markDirty()
+        }
+
+        let req = makeAuthenticatedPost(url: url, body: built.body)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if code >= 200 && code < 300 {
+                let delivered = (obj?["delivered"] as? Bool) ?? true
+                let deliveryError = obj?["deliveryError"] as? String
+                let artObj = obj?["artifact"] as? [String: Any]
+                let updatedRevision = (artObj?["revision"] as? Int)
+                    ?? (artObj?["revision"] as? Double).map { Int($0) }
+                    ?? expectedRevision
+                let pendingDelivery = (artObj?["reviewPendingDelivery"] as? Bool) ?? !delivered
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    if s.documentReviewSubmittingKey == submitKey {
+                        s.documentReviewSubmittingKey = nil
+                    }
+                    if pendingDelivery {
+                        s.documentReviewRetryBanner = DocumentReviewPendingRetry(
+                            artifactId: artifactId,
+                            revision: updatedRevision,
+                            action: built.action,
+                            note: trimmedNote,
+                            clientId: built.clientId,
+                            errorMessage: deliveryError
+                        )
+                        s.documentReviewFeedbackOpenForKey = nil
+                        s.composerStatusNote = "Review saved — waiting for session delivery"
+                    } else {
+                        if s.documentReviewRetryBanner?.artifactId == artifactId {
+                            s.documentReviewRetryBanner = nil
+                        }
+                        s.documentReviewFeedbackOpenForKey = nil
+                        s.documentReviewNoteEditor.setText("", selectEnd: true, recordUndo: false)
+                        s.composerStatusNote = (built.action == "approve") ? "Approved — proceeding" : "Changes requested"
+                    }
+                    s.composerStatusExpiry = s.elapsedTime + 3.0
+                    s.markDirty()
+                }
+                await fetchSpaceSnapshot()
+                _ = await fetchFlowSnapshot()
+                return !pendingDelivery
+            }
+
+            let errMsg = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                if s.documentReviewSubmittingKey == submitKey {
+                    s.documentReviewSubmittingKey = nil
+                }
+                if code == 409 {
+                    s.documentReviewFeedbackOpenForKey = nil
+                    s.composerStatusNote = "Document updated — refreshing"
+                } else {
+                    s.composerStatusNote = (errMsg?.isEmpty == false)
+                        ? errMsg!
+                        : "Could not submit review (HTTP \(code))"
+                }
+                s.composerStatusExpiry = s.elapsedTime + 3.2
+                s.markDirty()
+            }
+            await fetchSpaceSnapshot()
+            _ = await fetchFlowSnapshot()
+            return false
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                if s.documentReviewSubmittingKey == submitKey {
+                    s.documentReviewSubmittingKey = nil
+                }
+                s.composerStatusNote = "Could not reach host to submit review"
+                s.composerStatusExpiry = s.elapsedTime + 3.0
+                s.markDirty()
+            }
+            return false
+        }
+    }
+
     internal func scheduleDebouncedFlowRefresh() {
         let prevTask: Task<Void, Never>? = stateLock.withLock {
             let old = flowDebounceTask

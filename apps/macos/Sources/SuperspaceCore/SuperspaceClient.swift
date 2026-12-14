@@ -326,6 +326,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     public var onAttentionChanged: (() -> Void)?
     public var onSpaceArtifactsUpdated: ((String?) -> Void)?
     public var onSessionChangesUpdated: ((String, SessionChangesModel) -> Void)?
+    public var onSessionFilesUpdated: (() -> Void)?
 
     /// Optional hook called on the main queue when `/api/sessions` SSE connects or reconnects.
     public var onSessionsConnected: (() -> Void)?
@@ -372,6 +373,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var orchestrationFetchGen: UInt64 = 0
     internal var flowFetchGen: UInt64 = 0
     internal var flowDebounceTask: Task<Void, Never>?
+    private var sessionFilesFetchGen: UInt64 = 0
+    private var filePreviewFetchGen: UInt64 = 0
+    private var sessionFilesDebounceTask: Task<Void, Never>?
     private var outboxBySession: [String: [OutboxMessage]] = [:]
     private var confirmedServerEntryIdsBySession: [String: Set<String>] = [:]
 
@@ -637,16 +641,21 @@ public final class SuperspaceClient: @unchecked Sendable {
         let prevSession: Task<Void, Never>?
         let prevSpaces: Task<Void, Never>?
         let prevFlowDebounce: Task<Void, Never>?
+        let prevSessionFilesDebounce: Task<Void, Never>?
         stateLock.lock()
         sessionSelectionGen &+= 1
+        sessionFilesFetchGen &+= 1
+        filePreviewFetchGen &+= 1
         prevEvents = eventsTask
         prevSession = sessionStreamTask
         prevSpaces = spacesTask
         prevFlowDebounce = flowDebounceTask
+        prevSessionFilesDebounce = sessionFilesDebounceTask
         eventsTask = nil
         sessionStreamTask = nil
         spacesTask = nil
         flowDebounceTask = nil
+        sessionFilesDebounceTask = nil
         oldSession = _session
         _sessionInvalidated = true
         stateLock.unlock()
@@ -654,6 +663,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevSession?.cancel()
         prevSpaces?.cancel()
         prevFlowDebounce?.cancel()
+        prevSessionFilesDebounce?.cancel()
         oldSession.invalidateAndCancel()
     }
 
@@ -688,8 +698,12 @@ public final class SuperspaceClient: @unchecked Sendable {
         _firstSessionId = nil
         _endedRequestIds.removeAll()
         flowFetchGen &+= 1
+        sessionFilesFetchGen &+= 1
+        filePreviewFetchGen &+= 1
         let prevFlowTask = flowDebounceTask
+        let prevFilesTask = sessionFilesDebounceTask
         flowDebounceTask = nil
+        sessionFilesDebounceTask = nil
         allowDemo = _allowDemoFallback
         stateLock.unlock()
 
@@ -697,6 +711,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevSession?.cancel()
         prevSpaces?.cancel()
         prevFlowTask?.cancel()
+        prevFilesTask?.cancel()
         oldSession.invalidateAndCancel()
 
         if !allowDemo {
@@ -776,6 +791,15 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.activePermissionMode = "default"
             s.sessionChanges = nil
             s.selectedDiffFilePath = nil
+            s.sessionFiles = []
+            s.sessionFilesSessionId = nil
+            s.filePreview = nil
+            s.filePreviewLoadingPath = nil
+            s.fileViewerScrollSpring.snap(to: 0)
+            s.fileViewerScrollY = 0
+            s.documentReviewFeedbackOpenForKey = nil
+            s.documentReviewSubmittingKey = nil
+            s.documentReviewRetryBanner = nil
             s.spaceArtifacts = []
             s.selectedArtifactId = nil
             s.previewStatus = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
@@ -1045,15 +1069,20 @@ public final class SuperspaceClient: @unchecked Sendable {
             return
         }
         sessionSelectionGen &+= 1
+        sessionFilesFetchGen &+= 1
+        filePreviewFetchGen &+= 1
         let myGen = sessionSelectionGen
         _streamedSessionId = sessionId
         _activeSessionId = sessionId
         _endedRequestIds.removeAll()
         let prevStream = sessionStreamTask
+        let prevFilesDebounce = sessionFilesDebounceTask
         sessionStreamTask = nil
+        sessionFilesDebounceTask = nil
         stateLock.unlock()
 
         prevStream?.cancel()
+        prevFilesDebounce?.cancel()
 
         // Synchronously apply on main thread so calling `sendMessage` in the same runloop turn
         // always observes the newly selected `state.activeSessionId`.
@@ -1153,6 +1182,14 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.pendingDiffSelectLastHunkPath = nil
             s.diffScrollSpring.snap(to: 0)
             s.diffScrollY = 0
+            if s.sessionFilesSessionId != sessionId {
+                s.sessionFiles = []
+                s.sessionFilesSessionId = nil
+            }
+            s.filePreview = nil
+            s.filePreviewLoadingPath = nil
+            s.fileViewerScrollSpring.snap(to: 0)
+            s.fileViewerScrollY = 0
         }
         s.inlineVisualHTML = nil
         s.scrollSpring.snap(to: 0)
@@ -2092,6 +2129,206 @@ public final class SuperspaceClient: @unchecked Sendable {
         guard !sessionId.hasPrefix("offline-") else { return }
         Task { [weak self] in
             await self?.performFetchChanges(sessionId: sessionId, file: file)
+        }
+    }
+
+    // MARK: - Workspace File Search & Read-Only File Preview (`GET /api/sessions/:id/files` & `/file?meta=1`)
+
+    /// Decodes either a bare JSON string array (`["src/a.swift"]`, as returned by `server/main.ts`)
+    /// or an object wrapper (`{ "files": ["src/a.swift"] }`).
+    public static func parseSessionFiles(_ data: Data) -> [String]? {
+        if let arr = try? JSONDecoder().decode([String].self, from: data) {
+            return arr
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let files = obj["files"] as? [String] {
+            return files
+        }
+        return nil
+    }
+
+    /// Decodes `FilePreviewMeta` from `GET /api/sessions/:id/file?meta=1`.
+    public static func parseFilePreview(_ data: Data) -> FilePreviewModel? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let path = obj["path"] as? String, !path.isEmpty,
+              let kind = obj["kind"] as? String, !kind.isEmpty else {
+            return nil
+        }
+        let name = obj["name"] as? String
+        let mime = (obj["mime"] as? String) ?? "text/plain"
+        let language = obj["language"] as? String
+        let size = (obj["size"] as? Int) ?? Int((obj["size"] as? Double) ?? 0)
+        let truncated = (obj["truncated"] as? Bool) ?? false
+        let rawText = obj["text"] as? String
+        let lines: [String]
+        if let rawText {
+            let normalized = rawText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            lines = normalized.isEmpty ? [] : normalized.components(separatedBy: "\n")
+        } else {
+            lines = []
+        }
+        return FilePreviewModel(
+            path: path,
+            name: name,
+            kind: kind,
+            mime: mime,
+            language: language,
+            size: size,
+            truncated: truncated,
+            lines: lines,
+            error: nil
+        )
+    }
+
+    /// Debounces live query fetches while typing in `⌘P` Quick File Picker.
+    public func scheduleSessionFilesFetch(sessionId: String, query: String) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        let prevTask: Task<Void, Never>? = stateLock.withLock {
+            let old = sessionFilesDebounceTask
+            sessionFilesDebounceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                guard !Task.isCancelled, let self else { return }
+                _ = await self.fetchSessionFiles(sessionId: sessionId, query: query)
+            }
+            return old
+        }
+        prevTask?.cancel()
+    }
+
+    /// Fetches matching relative file paths for a session (`GET /api/sessions/:id/files?q=...`).
+    /// Commits strictly on main thread iff origin, active session, and fetch sequence still match.
+    @discardableResult
+    public func fetchSessionFiles(sessionId: String, query: String = "") async -> [String]? {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"),
+              let encodedSid = Self.encodePathSegment(sessionId),
+              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/files"
+        comps.queryItems = [URLQueryItem(name: "q", value: query)]
+        guard let url = comps.url else { return nil }
+
+        let reqOrigin = originString
+        let myGen: UInt64 = stateLock.withLock {
+            sessionFilesFetchGen &+= 1
+            return sessionFilesFetchGen
+        }
+
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let files = Self.parseSessionFiles(data) else {
+                return nil
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let s = self.state else { return }
+                guard self.originString == reqOrigin else { return }
+                guard s.activeSessionId == sessionId else { return }
+                let isLatest = self.stateLock.withLock { self.sessionFilesFetchGen == myGen }
+                guard isLatest else { return }
+                s.sessionFiles = files
+                s.sessionFilesSessionId = sessionId
+                s.markDirty()
+                self.onSessionFilesUpdated?()
+            }
+            return files
+        } catch {
+            return nil
+        }
+    }
+
+    /// Fetches verified read-only workspace file preview metadata & inline text (`GET /api/sessions/:id/file?path=...&meta=1`).
+    /// Commits strictly on main thread iff origin, `state.activeSessionId == sessionId`, and latest request sequence match.
+    @discardableResult
+    public func fetchFilePreview(sessionId: String, path: String) async -> FilePreviewModel? {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), !path.isEmpty,
+              let encodedSid = Self.encodePathSegment(sessionId),
+              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/file"
+        comps.queryItems = [
+            URLQueryItem(name: "path", value: path),
+            URLQueryItem(name: "meta", value: "1")
+        ]
+        guard let url = comps.url else { return nil }
+
+        let reqOrigin = originString
+        let myGen: UInt64 = stateLock.withLock {
+            filePreviewFetchGen &+= 1
+            return filePreviewFetchGen
+        }
+
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let result: FilePreviewModel
+            if status == 200, let parsed = Self.parseFilePreview(data) {
+                result = parsed
+            } else {
+                let errMsg: String = {
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let msg = obj["error"] as? String, !msg.isEmpty {
+                        return msg
+                    }
+                    if status == 403 { return "Access to restricted file is forbidden" }
+                    if status == 404 { return "File not found in workspace" }
+                    if status == 413 { return "File exceeds preview size limit" }
+                    if status == 415 { return "Unsupported file type for preview" }
+                    return status > 0 ? "Could not open file (HTTP \(status))" : "Could not open file"
+                }()
+                result = FilePreviewModel(
+                    path: path,
+                    kind: "error",
+                    mime: "text/plain",
+                    size: 0,
+                    truncated: false,
+                    lines: [],
+                    error: errMsg
+                )
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let s = self.state else { return }
+                guard self.originString == reqOrigin else { return }
+                guard s.activeSessionId == sessionId else { return }
+                let isLatest = self.stateLock.withLock { self.filePreviewFetchGen == myGen }
+                guard isLatest else { return }
+                s.filePreview = result
+                s.filePreviewLoadingPath = nil
+                s.fileViewerScrollSpring.snap(to: 0)
+                s.fileViewerScrollY = 0
+                s.markDirty()
+            }
+            return result
+        } catch {
+            let errModel = FilePreviewModel(
+                path: path,
+                kind: "error",
+                mime: "text/plain",
+                size: 0,
+                truncated: false,
+                lines: [],
+                error: "Could not load file from host"
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let s = self.state else { return }
+                guard self.originString == reqOrigin else { return }
+                guard s.activeSessionId == sessionId else { return }
+                let isLatest = self.stateLock.withLock { self.filePreviewFetchGen == myGen }
+                guard isLatest else { return }
+                s.filePreview = errModel
+                s.filePreviewLoadingPath = nil
+                s.markDirty()
+            }
+            return errModel
         }
     }
 
@@ -4098,6 +4335,12 @@ public final class SuperspaceClient: @unchecked Sendable {
         let previousRevision: Int? = (rawPrevRev ?? 0) >= 1 ? rawPrevRev : nil
         let rawReviewState = (dict["reviewState"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reviewState: String? = (rawReviewState?.isEmpty == false) ? rawReviewState : nil
+        let requestFeedback = (dict["requestFeedback"] as? Bool) ?? false
+        let rawReviewNote = (dict["reviewNote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reviewNote: String? = (rawReviewNote?.isEmpty == false) ? rawReviewNote : nil
+        let rawReviewClientId = (dict["reviewClientId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reviewClientId: String? = (rawReviewClientId?.isEmpty == false) ? rawReviewClientId : nil
+        let reviewPendingDelivery = (dict["reviewPendingDelivery"] as? Bool) ?? false
         var surfacePayload: NativeSurfacePayload? = nil
         if kind == "surface", let cData = content.data(using: .utf8) {
             surfacePayload = parseSurfacePayload(cData)
@@ -4114,7 +4357,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             appearance: appearance,
             revision: revision,
             previousRevision: previousRevision,
-            reviewState: reviewState
+            reviewState: reviewState,
+            requestFeedback: requestFeedback,
+            reviewNote: reviewNote,
+            reviewClientId: reviewClientId,
+            reviewPendingDelivery: reviewPendingDelivery
         )
     }
 

@@ -666,6 +666,26 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "orb-vessel-cycle", title: explicit ?? "Vessel · \(state.companionVesselFinish.label)", approvalSnapshot: nil)
         case .openCompanionSettings:
             return ButtonDescriptor(key: "orb-companion-settings", title: explicit ?? "Companion Settings", approvalSnapshot: nil)
+        case .openWorkspaceFile(let path):
+            return ButtonDescriptor(key: "open-file-\(path)", title: explicit ?? "Open \(path)", approvalSnapshot: nil)
+        case .askAgentFileViewer(let s, let e):
+            return ButtonDescriptor(key: "file-ask-agent-\(s)-\(e)", title: explicit ?? "Ask agent", approvalSnapshot: nil)
+        case .closeFileViewer:
+            return ButtonDescriptor(key: "file-viewer-close", title: explicit ?? "Close file viewer", approvalSnapshot: nil)
+        case .submitDocumentReview(let artId, let act, let rev):
+            return ButtonDescriptor(key: "doc-review-\(artId)-\(act)-\(rev)", title: explicit ?? (act == "approve" ? "Proceed" : "Send feedback"), approvalSnapshot: nil)
+        case .openDocumentReviewFeedback(let artId, let rev):
+            return ButtonDescriptor(key: "doc-review-open-\(artId)-\(rev)", title: explicit ?? "Request changes", approvalSnapshot: nil)
+        case .cancelDocumentReviewFeedback:
+            return ButtonDescriptor(key: "doc-review-cancel", title: explicit ?? "Cancel", approvalSnapshot: nil)
+        case .focusDocumentReviewNote:
+            return ButtonDescriptor(key: "doc-review-note", title: explicit ?? "Feedback note", approvalSnapshot: nil)
+        case .retryDocumentReviewDelivery(let artId, let rev):
+            return ButtonDescriptor(key: "doc-review-retry-\(artId)-\(rev)", title: explicit ?? "Retry delivery", approvalSnapshot: nil)
+        case .setWebPreviewViewportMode(let mode):
+            return ButtonDescriptor(key: "web-viewport-\(mode.rawValue)", title: explicit ?? "\(mode.label) viewport", approvalSnapshot: nil)
+        case .snapWebPreviewToChat:
+            return ButtonDescriptor(key: "web-snap-to-chat", title: explicit ?? "Snap to Chat", approvalSnapshot: nil)
         }
     }
 
@@ -746,6 +766,7 @@ final class WorkspaceAccessibilityBridge {
         case .requestCrossModelHandoff(let backend): return "Handoff to \(backend)"
         case .forkActiveSession: return "Fork Active Session"
         case .undoArtifactChange(_, let rev, _): return "Undo Artifact Change (Rev \(rev))"
+        case .openWorkspaceFile(let path): return "Open File \(path)"
         }
     }
 
@@ -932,6 +953,19 @@ final class WorkspaceAccessibilityBridge {
         case (.dismissOrbQuickMenu, .dismissOrbQuickMenu): return true
         case (.cycleOrbVesselFinish, .cycleOrbVesselFinish): return true
         case (.openCompanionSettings, .openCompanionSettings): return true
+        case (.openWorkspaceFile(let a), .openWorkspaceFile(let b)): return a == b
+        case (.askAgentFileViewer(let s1, let e1), .askAgentFileViewer(let s2, let e2)): return s1 == s2 && e1 == e2
+        case (.closeFileViewer, .closeFileViewer): return true
+        case (.submitDocumentReview(let a1, let c1, let r1), .submitDocumentReview(let a2, let c2, let r2)):
+            return a1 == a2 && c1 == c2 && r1 == r2
+        case (.openDocumentReviewFeedback(let a1, let r1), .openDocumentReviewFeedback(let a2, let r2)):
+            return a1 == a2 && r1 == r2
+        case (.cancelDocumentReviewFeedback, .cancelDocumentReviewFeedback): return true
+        case (.focusDocumentReviewNote, .focusDocumentReviewNote): return true
+        case (.retryDocumentReviewDelivery(let a1, let r1), .retryDocumentReviewDelivery(let a2, let r2)):
+            return a1 == a2 && r1 == r2
+        case (.setWebPreviewViewportMode(let a), .setWebPreviewViewportMode(let b)): return a == b
+        case (.snapWebPreviewToChat, .snapWebPreviewToChat): return true
         default:
             return false
         }

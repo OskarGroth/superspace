@@ -9197,4 +9197,479 @@ final class SuperspaceCoreTests: XCTestCase {
             XCTAssertNotNil(renderer.renderToTexture(state: s, sizePt: CGSize(width: 780, height: 820), backingScale: 2.0, captureToPNGPath: path))
         }
     }
+
+    // MARK: - Wave-3 Milestone 9: Zero-Tab-Out Code & Plan Craft
+
+    func testMilestone9CommandPaletteFileModeAndFileViewerRenderAndAskAgentNeverAutoSends() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        // 1. Server JSON decoders (`GET /api/sessions/:id/files` & `GET /api/sessions/:id/file?meta=1`)
+        let bareArrayJSON = Data(#"["apps/macos/Sources/SuperspaceCore/Views/FileViewerView.swift","server/filePreview.ts","README.md"]"#.utf8)
+        XCTAssertEqual(
+            SuperspaceClient.parseSessionFiles(bareArrayJSON),
+            ["apps/macos/Sources/SuperspaceCore/Views/FileViewerView.swift", "server/filePreview.ts", "README.md"]
+        )
+        let wrappedObjJSON = Data(#"{"files":["src/index.ts","src/app.ts"]}"#.utf8)
+        XCTAssertEqual(SuperspaceClient.parseSessionFiles(wrappedObjJSON), ["src/index.ts", "src/app.ts"])
+
+        let codePreviewJSON = Data(#"{"path":"src/demo.swift","name":"demo.swift","kind":"code","mime":"text/plain; charset=utf-8","size":128,"truncated":true,"text":"import Foundation\nfunc greet() -> String {\n    return \"hello\"\n}"}"#.utf8)
+        let decodedCode = try XCTUnwrap(SuperspaceClient.parseFilePreview(codePreviewJSON))
+        XCTAssertEqual(decodedCode.path, "src/demo.swift")
+        XCTAssertEqual(decodedCode.kind, "code")
+        XCTAssertEqual(decodedCode.language, "swift")
+        XCTAssertTrue(decodedCode.truncated)
+        XCTAssertEqual(decodedCode.lines.count, 4)
+
+        let imagePreviewJSON = Data(#"{"path":"assets/logo.png","name":"logo.png","kind":"image","mime":"image/png","size":24576}"#.utf8)
+        let decodedImage = try XCTUnwrap(SuperspaceClient.parseFilePreview(imagePreviewJSON))
+        XCTAssertEqual(decodedImage.kind, "image")
+        XCTAssertFalse(decodedImage.isInlineTextKind)
+        XCTAssertTrue(decodedImage.lines.isEmpty)
+
+        // 2. Command Palette `⌘P` File Mode filtering & selection
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.activeSessionId = "sess-m9"
+        state.sessionFiles = [
+            "apps/macos/Sources/SuperspaceCore/Views/FileViewerView.swift",
+            "apps/macos/Sources/SuperspaceCore/Views/NativeSurfaceView.swift",
+            "server/filePreview.ts",
+            "README.md"
+        ]
+        let palette = CommandPaletteController()
+        let spy = TerminalBlockSpyDelegate()
+        let controller = WorkspaceController(state: state, selection: selection, commandPalette: palette, hostDelegate: spy)
+
+        controller.openFilePicker()
+        XCTAssertTrue(palette.isOpen)
+        XCTAssertTrue(palette.isFileMode)
+        XCTAssertEqual(palette.results.count, 4)
+
+        controller.updateCommandPaletteQuery("fvv")
+        XCTAssertEqual(palette.selectedItem()?.action, .openWorkspaceFile("apps/macos/Sources/SuperspaceCore/Views/FileViewerView.swift"))
+
+        // Render CommandPaletteView in File Mode (Dark & Light) without crashing or emitting keycaps
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            let palBounds = CommandPaletteView.renderPalette(ctx: ctx, palette: palette, state: state, windowW: 1280, windowH: 800)
+            XCTAssertGreaterThan(palBounds.height, 80)
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .executePaletteItem(.openWorkspaceFile("apps/macos/Sources/SuperspaceCore/Views/FileViewerView.swift")) = $0.action {
+                    return true
+                }
+                return false
+            }))
+        }
+
+        // Selecting a file opens `.fileViewer` companion slot and closes the palette
+        let chosen = try XCTUnwrap(palette.selectedItem())
+        controller.executePaletteCommand(chosen.action)
+        XCTAssertFalse(palette.isOpen)
+        XCTAssertFalse(palette.isFileMode)
+        XCTAssertTrue(state.companionSlots.contains(.fileViewer))
+
+        // 3. FileViewerView rendering (Dark & Light parity, borderless controls, clipped hit regions, syntax highlighting)
+        let bigLines: [String] = (1...120).map { i in
+            "public let line\(i) = \"\(String(repeating: "a", count: 55))\" // comment \(i)"
+        }
+        state.filePreview = FilePreviewModel(
+            path: "Sources/LargeSample.swift",
+            kind: "code",
+            mime: "text/plain",
+            language: "swift",
+            size: 9_600,
+            truncated: false,
+            lines: bigLines
+        )
+        state.filePreviewLoadingPath = nil
+
+        let slotRect = CGRect(x: 420, y: 20, width: 520, height: 600)
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            let maxScroll = FileViewerView.render(
+                ctx: ctx,
+                state: state,
+                rectPt: slotRect,
+                isFullscreenSlot: false,
+                expClamped: 0,
+                alpha: 1.0
+            )
+            XCTAssertGreaterThan(maxScroll, 100)
+
+            // Borderless controls invariant
+            let bordered = ctx.layerUI[ctx.activeLayer.rawValue].filter { $0.params0.z == 0 && $0.params0.y > 0.01 }
+            XCTAssertTrue(bordered.isEmpty, "FileViewerView controls must remain borderless")
+
+            // Hit regions exist and stay strictly clipped inside slotRect
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .copyTextWithBadge(text: "Sources/LargeSample.swift", badgeId: _) = $0.action { return true }
+                return false
+            }))
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .askAgentFileViewer = $0.action { return true }
+                return false
+            }))
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .closeFileViewer = $0.action { return true }
+                return false
+            }))
+            for hit in ctx.hitRegions {
+                XCTAssertTrue(slotRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt))
+            }
+            XCTAssertFalse(ctx.layerText[ctx.activeLayer.rawValue].isEmpty, "Syntax-highlighted code glyphs must be emitted")
+        }
+
+        // 4. `Ask agent` drafts bounded excerpt (<= 80 lines, <= 4,000 chars, path:Lstart-Lend) and NEVER auto-sends!
+        let oversizedDraft = FileViewerView.formatAskAgentExcerpt(
+            filePath: "Sources/LargeSample.swift",
+            language: "swift",
+            lines: bigLines,
+            startLine: 1,
+            endLine: 120
+        )
+        XCTAssertLessThanOrEqual(oversizedDraft.count, FileViewerView.maxAskAgentChars)
+        XCTAssertTrue(oversizedDraft.hasPrefix("In `Sources/LargeSample.swift:L1-L80`:\n```swift\n"))
+        let excerptBodyLines = oversizedDraft.components(separatedBy: "\n").filter { $0.hasPrefix("public let line") }
+        XCTAssertLessThanOrEqual(excerptBodyLines.count, FileViewerView.maxAskAgentLines)
+
+        controller.handle(action: .askAgentFileViewer(startLine: 5, endLine: 120))
+        XCTAssertEqual(state.focusTarget, .composer)
+        XCTAssertEqual(spy.focusComposerCalls, 1)
+        XCTAssertEqual(spy.submitComposerCalls, 0, "Ask agent in FileViewerView must NEVER auto-send")
+        XCTAssertTrue(state.composerEditor.text.contains("Sources/LargeSample.swift:L5-L84"))
+        XCTAssertLessThanOrEqual(state.composerEditor.text.count, FileViewerView.maxAskAgentChars)
+
+        // 5. Binary/image kind renders read-only metadata summary without `Ask agent`
+        state.filePreview = decodedImage
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = FileViewerView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .askAgentFileViewer = $0.action { return true }
+            return false
+        }), "Binary/image preview must not expose Ask agent code excerpt")
+    }
+
+    func testMilestone9NativeDocumentReviewBarStatesPayloadAndRevisionScopedRetry() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.companionSlots = [.surface]
+        let spy = TerminalBlockSpyDelegate()
+        let controller = WorkspaceController(state: state, selection: selection, hostDelegate: spy)
+
+        let openPlan = SpaceArtifact(
+            id: "art-plan-1",
+            kind: "document",
+            title: "Wave 3 Rollout Plan",
+            content: "# Rollout Plan\n\nShip zero-tab-out file inspection and responsive preview.",
+            sessionId: "sess-plan",
+            updatedAt: 1_760_000_000_000,
+            surfacePayload: nil,
+            revision: 4,
+            reviewState: "review",
+            requestFeedback: true
+        )
+        XCTAssertTrue(NativeSurfaceView.isDocumentReviewable(openPlan))
+
+        let withdrawnDoc = SpaceArtifact(
+            id: "art-plan-w",
+            kind: "document",
+            title: "Withdrawn",
+            content: "Withdrawn",
+            sessionId: nil,
+            updatedAt: 0,
+            surfacePayload: nil,
+            revision: 1,
+            reviewState: "withdrawn",
+            requestFeedback: true
+        )
+        XCTAssertFalse(NativeSurfaceView.isDocumentReviewable(withdrawnDoc))
+
+        state.spaceArtifacts = [openPlan]
+        state.selectedArtifactId = openPlan.id
+        let slotRect = CGRect(x: 420, y: 20, width: 520, height: 620)
+
+        // 1. Open state renders `Proceed` and `Request changes` in Dark & Light
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = NativeSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .submitDocumentReview(artifactId: "art-plan-1", action: "approve", expectedRevision: 4) = $0.action {
+                    return true
+                }
+                return false
+            }), "Open reviewable document must expose Proceed button with expectedRevision")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .openDocumentReviewFeedback(artifactId: "art-plan-1", revision: 4) = $0.action {
+                    return true
+                }
+                return false
+            }), "Open reviewable document must expose Request changes button")
+            for hit in ctx.hitRegions {
+                XCTAssertTrue(slotRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt))
+            }
+        }
+
+        // 2. Clicking `Request changes` toggles feedback note well; `Send feedback` activates only with non-empty note
+        controller.handle(action: .openDocumentReviewFeedback(artifactId: "art-plan-1", revision: 4))
+        XCTAssertEqual(state.documentReviewFeedbackOpenForKey, "art-plan-1#4")
+        XCTAssertEqual(state.focusTarget, .documentReviewNote)
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = NativeSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .focusDocumentReviewNote = $0.action { return true }
+            return false
+        }))
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .cancelDocumentReviewFeedback = $0.action { return true }
+            return false
+        }))
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .submitDocumentReview(artifactId: "art-plan-1", action: "changes_requested", expectedRevision: 4) = $0.action {
+                return true
+            }
+            return false
+        }), "Send feedback must remain disabled while note is empty")
+
+        state.documentReviewNoteEditor.setText("Tighten the 390pt viewport clamp edge case", selectEnd: true)
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 1.0)
+        _ = NativeSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .submitDocumentReview(artifactId: "art-plan-1", action: "changes_requested", expectedRevision: 4) = $0.action {
+                return true
+            }
+            return false
+        }), "Send feedback must become clickable once a feedback note is entered")
+
+        controller.handle(action: .cancelDocumentReviewFeedback)
+        XCTAssertNil(state.documentReviewFeedbackOpenForKey)
+        XCTAssertEqual(state.focusTarget, .none)
+
+        // 3. Payload contract (`expectedRevision`, `clientId`, action mapping)
+        let reqChangesPayload = SuperspaceClient.buildDocumentReviewPayload(
+            artifactId: "art-plan-1",
+            action: "request_changes",
+            note: "Add light-mode contrast check",
+            expectedRevision: 4
+        )
+        XCTAssertEqual(reqChangesPayload.action, "changes_requested")
+        XCTAssertEqual(reqChangesPayload.body["action"] as? String, "changes_requested")
+        XCTAssertEqual(reqChangesPayload.body["expectedRevision"] as? Int, 4)
+        XCTAssertEqual(reqChangesPayload.body["note"] as? String, "Add light-mode contrast check")
+        XCTAssertEqual(reqChangesPayload.body["clientId"] as? String, reqChangesPayload.clientId)
+        XCTAssertFalse(reqChangesPayload.clientId.isEmpty)
+        XCTAssertLessThanOrEqual(reqChangesPayload.clientId.count, 120)
+
+        let approvePayload = SuperspaceClient.buildDocumentReviewPayload(
+            artifactId: "art-plan-1",
+            action: "approve",
+            note: nil,
+            expectedRevision: 4
+        )
+        XCTAssertEqual(approvePayload.body["action"] as? String, "approve")
+        XCTAssertNil(approvePayload.body["note"])
+
+        // 4. `delivered == false` retry banner is strictly scoped to `(artifactId, revision)`
+        let approvedPending = SpaceArtifact(
+            id: "art-plan-1",
+            kind: "document",
+            title: "Wave 3 Rollout Plan",
+            content: "# Rollout Plan\n\nApproved text.",
+            sessionId: "sess-plan",
+            updatedAt: 1_760_000_000_000,
+            surfacePayload: nil,
+            revision: 5,
+            reviewState: "approved",
+            requestFeedback: true
+        )
+        state.spaceArtifacts = [approvedPending]
+        state.documentReviewRetryBanner = DocumentReviewPendingRetry(
+            artifactId: "art-plan-1",
+            revision: 5,
+            action: "approve",
+            note: nil,
+            clientId: "native-doc-art-plan-1-4-approve",
+            errorMessage: "Bound session is offline"
+        )
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = NativeSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .retryDocumentReviewDelivery(artifactId: "art-plan-1", revision: 5) = $0.action { return true }
+            return false
+        }), "Retry banner must render when (artifactId, revision) matches")
+
+        // Advance document to revision 6 -> stale rev-5 retry banner must disappear cleanly
+        let newerRev = SpaceArtifact(
+            id: "art-plan-1",
+            kind: "document",
+            title: "Wave 3 Rollout Plan",
+            content: "# Rollout Plan v6",
+            sessionId: "sess-plan",
+            updatedAt: 1_760_000_001_000,
+            surfacePayload: nil,
+            revision: 6,
+            reviewState: "changes_requested",
+            requestFeedback: true,
+            reviewNote: "Updated architecture note"
+        )
+        state.spaceArtifacts = [newerRev]
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = NativeSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .retryDocumentReviewDelivery = $0.action { return true }
+            return false
+        }), "Stale delivered==false retry banner must NOT appear for a newer artifact revision")
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .submitDocumentReview(artifactId: "art-plan-1", action: "approve", expectedRevision: 6) = $0.action {
+                return true
+            }
+            return false
+        }), "changes_requested state must expose Proceed button for current revision")
+    }
+
+    func testMilestone9WebPreviewResponsiveDesktopIphoneAndSnapToChat() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        // 1. Pure viewport geometry math (`Desktop` vs centered `390pt` `iPhone`, clamped when narrow)
+        let wideSlot = CGRect(x: 600, y: 40, width: 720, height: 800)
+        XCTAssertEqual(SceneBuilder.computeWebViewportRect(in: wideSlot, mode: .desktop), wideSlot)
+
+        let iphoneWide = SceneBuilder.computeWebViewportRect(in: wideSlot, mode: .iphone)
+        XCTAssertEqual(iphoneWide.width, 390, accuracy: 0.01)
+        XCTAssertEqual(iphoneWide.height, 800, accuracy: 0.01)
+        XCTAssertEqual(iphoneWide.midX, wideSlot.midX, accuracy: 0.01)
+        XCTAssertEqual(iphoneWide.minX, 600 + (720 - 390) * 0.5, accuracy: 0.01)
+
+        let narrowSlot = CGRect(x: 400, y: 40, width: 320, height: 700)
+        let iphoneNarrow = SceneBuilder.computeWebViewportRect(in: narrowSlot, mode: .iphone)
+        XCTAssertEqual(iphoneNarrow.width, 320, accuracy: 0.01)
+        XCTAssertEqual(iphoneNarrow.minX, 400, accuracy: 0.01)
+
+        // 2. Full SceneBuilder + SkyOverlayView top ribbon controls & controller actions (Dark & Light)
+        final class MockWebProvider: WebTextureProvider {
+            var isRunning: Bool = true
+            var isAvailable: Bool = true
+            var latestTexture: MTLTexture? = nil
+            var latestSizePx: (Int, Int) = (0, 0)
+            var frameCount: UInt64 = 12
+            var statusNote: String = ""
+        }
+        final class MockTerminalProvider: TerminalSurfaceProvider {
+            var isRunning: Bool = false
+            var title: String = "zsh"
+            func resize(cols: Int, rows: Int) {}
+            func snapshot() -> TerminalSnapshot {
+                TerminalSnapshot(
+                    cols: 80,
+                    rows: 24,
+                    lines: [],
+                    cursorRow: 0,
+                    cursorCol: 0,
+                    cursorVisible: false,
+                    title: "zsh",
+                    scrollbackCount: 0
+                )
+            }
+            func snapshot(scrollOffsetLines: Int) -> TerminalSnapshot { snapshot() }
+            func blocksSnapshot() -> [TerminalCommandBlock] { [] }
+            func adjacentPromptScrollOffset(fromCurrentScrollLines: Int, direction: Int) -> Int? { nil }
+        }
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        state.companionSlots = [.web]
+        state.menuBarRevealSpring.snap(to: 1.0)
+        state.snapSpaceSlotTransitions()
+        let spy = TerminalBlockSpyDelegate()
+        let controller = WorkspaceController(state: state, selection: selection, hostDelegate: spy)
+        let webProvider = MockWebProvider()
+        let termProvider = MockTerminalProvider()
+        let chatVirtualizer = ChatVirtualizer()
+        let palette = CommandPaletteController()
+        let imageCache = ChatImageTextureCache(device: device)
+
+        for lightVal: Double in [0.0, 1.0] {
+            state.themeSpring.snap(to: lightVal)
+            let scene = SceneBuilder.build(
+                ctx: ctx,
+                state: state,
+                chatVirtualizer: chatVirtualizer,
+                commandPalette: palette,
+                webProvider: webProvider,
+                terminalProvider: termProvider,
+                imageCache: imageCache,
+                isRemoteTerminalConnected: false,
+                remoteTerminalStatusLabel: nil,
+                windowW: 1440,
+                windowH: 900,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                onRequestSessionImage: nil
+            )
+            XCTAssertTrue(scene.hitRegions.contains(where: {
+                if case .setWebPreviewViewportMode(.desktop) = $0.action { return true }
+                return false
+            }))
+            XCTAssertTrue(scene.hitRegions.contains(where: {
+                if case .setWebPreviewViewportMode(.iphone) = $0.action { return true }
+                return false
+            }))
+            XCTAssertTrue(scene.hitRegions.contains(where: {
+                if case .snapWebPreviewToChat = $0.action { return true }
+                return false
+            }))
+            XCTAssertGreaterThan(scene.webSlotGeo?.rectPt.width ?? 0, 500)
+        }
+
+        // Toggle to iPhone -> OSR lifecycle synced & SceneBuilder emits exact centered 390pt web viewport!
+        controller.handle(action: .setWebPreviewViewportMode(.iphone))
+        XCTAssertEqual(state.webPreviewViewportMode, .iphone)
+        let iphoneScene = SceneBuilder.build(
+            ctx: ctx,
+            state: state,
+            chatVirtualizer: chatVirtualizer,
+            commandPalette: palette,
+            webProvider: webProvider,
+            terminalProvider: termProvider,
+            imageCache: imageCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertEqual(iphoneScene.webSlotGeo?.rectPt.width ?? 0, 390.0, accuracy: 0.01)
+        XCTAssertEqual(iphoneScene.webSlotSizePt?.width ?? 0, 390.0, accuracy: 0.01)
+
+        // Snap to Chat invokes callback and NEVER auto-sends!
+        var snapCount = 0
+        state.onSnapWebPreviewToChat = { snapCount += 1 }
+        controller.handle(action: .snapWebPreviewToChat)
+        XCTAssertEqual(snapCount, 1)
+        XCTAssertEqual(spy.submitComposerCalls, 0, "Snap to Chat must NEVER auto-send")
+    }
 }

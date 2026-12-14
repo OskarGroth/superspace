@@ -610,40 +610,131 @@ public enum SkyOverlayView {
                     }
                 }
 
-                // When Live Web Preview (`.web`) is open, surface detected dev ports cleanly inside the
+                // When Live Web Preview (`.web`) is open, surface detected dev ports, borderless responsive
+                // viewport switcher (`Desktop | iPhone`), and 1-click `Snap to Chat` cleanly inside the
                 // hover-revealed top ribbon (never floating on top of or clipping the webpage itself!).
-                if webSlotRectPt != nil && webSlotOpacity > 0.3 && !state.previewStatus.ports.isEmpty {
-                    let filteredPorts = state.previewStatus.ports.filter {
-                        !$0.command.localizedCaseInsensitiveContains("ControlCenter")
-                    }
-                    let portsToShow = filteredPorts.isEmpty ? state.previewStatus.ports : filteredPorts
-                    for p in portsToShow.prefix(3) {
-                        let isAct = state.previewStatus.activePort == p.port
-                        let lbl = ":\(p.port) \(p.command)"
-                        let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 11.0, maxWidthPt: 110)
-                        let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 11.0))
-                        if lx + pw > leftMaxX { break }
-                        ctx.drawLine(
-                            shortLbl,
-                            x: lx, y: textY + 0.5,
-                            role: .monoMedium, sizePt: 11.0,
-                            color: isAct ? pal.goodGreen : quietTextCol,
-                            opacity: easeAlpha * (isAct ? 0.96 : 0.62)
-                        )
-                        if isAct {
-                            let barW: Float = 10
-                            ctx.addSolidRect(
-                                x: lx + (pw - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
-                                radius: 0.75, fill: pal.goodGreen, opacity: easeAlpha * 0.90
-                            )
+                if webSlotRectPt != nil && webSlotOpacity > 0.3 {
+                    if !state.previewStatus.ports.isEmpty {
+                        let filteredPorts = state.previewStatus.ports.filter {
+                            !$0.command.localizedCaseInsensitiveContains("ControlCenter")
                         }
+                        let portsToShow = filteredPorts.isEmpty ? state.previewStatus.ports : filteredPorts
+                        for p in portsToShow.prefix(3) {
+                            let isAct = state.previewStatus.activePort == p.port
+                            let lbl = ":\(p.port) \(p.command)"
+                            let shortLbl = atlas.truncateSingleLine(text: lbl, role: .monoMedium, sizePt: 11.0, maxWidthPt: 110)
+                            let pw = Float(atlas.measureWidth(text: shortLbl, role: .monoMedium, sizePt: 11.0))
+                            if lx + pw > leftMaxX { break }
+                            ctx.drawLine(
+                                shortLbl,
+                                x: lx, y: textY + 0.5,
+                                role: .monoMedium, sizePt: 11.0,
+                                color: isAct ? pal.goodGreen : quietTextCol,
+                                opacity: easeAlpha * (isAct ? 0.96 : 0.62)
+                            )
+                            if isAct {
+                                let barW: Float = 10
+                                ctx.addSolidRect(
+                                    x: lx + (pw - barW) * 0.5, y: rowMidY + 9.0, w: barW, h: 1.5,
+                                    radius: 0.75, fill: pal.goodGreen, opacity: easeAlpha * 0.90
+                                )
+                            }
+                            if canHit {
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: CGRect(x: CGFloat(lx - 6), y: 0, width: CGFloat(pw + 12), height: CGFloat(hitH)),
+                                    action: .activatePreviewPort(p.port)
+                                ))
+                            }
+                            lx += pw + 16
+                        }
+                    }
+
+                    // Compact borderless `Desktop | iPhone` responsive viewport toggle
+                    let modes: [WebPreviewViewportMode] = [.desktop, .iphone]
+                    let segPadX: Float = 9.0
+                    let segWidths: [Float] = modes.map { mode in
+                        Float(atlas.measureWidth(text: mode.label, role: .medium, sizePt: 11.2)) + segPadX * 2
+                    }
+                    let trackPad: Float = 2.0
+                    let trackW: Float = segWidths.reduce(0, +) + trackPad * 2
+                    let trackH: Float = 22.0
+                    let trackY: Float = rowMidY - trackH * 0.5
+                    let trackFill = mixColor(
+                        SIMD4<Float>(1, 1, 1, 0.065),
+                        SIMD4<Float>(0.07, 0.07, 0.08, 0.060),
+                        light
+                    )
+                    let activeSegFill = mixColor(
+                        SIMD4<Float>(1, 1, 1, 0.16),
+                        SIMD4<Float>(1, 1, 1, 0.88),
+                        light
+                    )
+                    if lx + trackW <= leftMaxX {
+                        ctx.addSolidRect(
+                            x: lx, y: trackY, w: trackW, h: trackH,
+                            radius: trackH * 0.5, fill: trackFill,
+                            border: .zero, borderWidth: 0,
+                            opacity: easeAlpha
+                        )
+                        var segX = lx + trackPad
+                        for (idx, mode) in modes.enumerated() {
+                            let sw = segWidths[idx]
+                            let isSelected = (state.webPreviewViewportMode == mode)
+                            let segRect = CGRect(x: CGFloat(segX), y: CGFloat(trackY + trackPad), width: CGFloat(sw), height: CGFloat(trackH - trackPad * 2))
+                            if isSelected {
+                                ctx.addSolidRect(
+                                    x: segX, y: trackY + trackPad, w: sw, h: trackH - trackPad * 2,
+                                    radius: (trackH - trackPad * 2) * 0.5, fill: activeSegFill,
+                                    border: .zero, borderWidth: 0,
+                                    opacity: easeAlpha
+                                )
+                            }
+                            ctx.drawLine(
+                                mode.label,
+                                x: segX + segPadX, y: trackY + 4.2,
+                                role: isSelected ? .medium : .regular, sizePt: 11.2,
+                                color: isSelected ? activeTextCol : quietTextCol,
+                                opacity: easeAlpha * (isSelected ? 0.96 : 0.72)
+                            )
+                            if canHit {
+                                ctx.hitRegions.append(HitRegion(
+                                    rectPt: CGRect(x: segRect.minX, y: 0, width: segRect.width, height: CGFloat(hitH)),
+                                    action: .setWebPreviewViewportMode(mode),
+                                    accessibilityLabel: "\(mode.label) viewport"
+                                ))
+                            }
+                            segX += sw
+                        }
+                        lx += trackW + 10
+                    }
+
+                    // Quiet borderless `Snap to Chat` pill (single-shot IOSurface PNG capture -> pending attachments, NEVER auto-sends)
+                    let snapLabel = "Snap to Chat"
+                    let snapTextW = Float(atlas.measureWidth(text: snapLabel, role: .medium, sizePt: 11.2))
+                    let snapW = snapTextW + 18.0
+                    let snapH: Float = 22.0
+                    let snapY: Float = rowMidY - snapH * 0.5
+                    if lx + snapW <= leftMaxX {
+                        ctx.addSolidRect(
+                            x: lx, y: snapY, w: snapW, h: snapH,
+                            radius: snapH * 0.5, fill: trackFill,
+                            border: .zero, borderWidth: 0,
+                            opacity: easeAlpha
+                        )
+                        ctx.drawLine(
+                            snapLabel,
+                            x: lx + 9.0, y: snapY + 4.2,
+                            role: .medium, sizePt: 11.2,
+                            color: activeTextCol, opacity: easeAlpha * 0.90
+                        )
                         if canHit {
                             ctx.hitRegions.append(HitRegion(
-                                rectPt: CGRect(x: CGFloat(lx - 6), y: 0, width: CGFloat(pw + 12), height: CGFloat(hitH)),
-                                action: .activatePreviewPort(p.port)
+                                rectPt: CGRect(x: CGFloat(lx - 4), y: 0, width: CGFloat(snapW + 8), height: CGFloat(hitH)),
+                                action: .snapWebPreviewToChat,
+                                accessibilityLabel: "Snap web preview to chat"
                             ))
                         }
-                        lx += pw + 16
+                        lx += snapW + 14
                     }
                 }
 
