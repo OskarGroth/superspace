@@ -14346,4 +14346,88 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(state.heroCompanionVisible)
         XCTAssertEqual(state.heroOrbFlightSpring.target, 1.0, accuracy: 0.0001)
     }
+
+    func testStateDirStrictIsolationNeverTouchesSharedApplicationSupport() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-state-dir-iso-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let stateDirPath = tmpDir.path
+        let origin = "http://127.0.0.1:4397"
+
+        // 1. All store URLs resolve strictly inside `stateDir`
+        let hostsURL = SuperspaceClient.hostsStoreURL(stateDir: stateDirPath)
+        let targetURL = SuperspaceClient.metalTargetStoreURL(stateDir: stateDirPath)
+        let outboxURL = SuperspaceClient.outboxStoreURL(forOrigin: origin, stateDir: stateDirPath)
+        let prefsURL = AppPreferences.preferencesFileURL(stateDir: stateDirPath)
+
+        XCTAssertTrue(hostsURL.path.hasPrefix(stateDirPath))
+        XCTAssertTrue(targetURL.path.hasPrefix(stateDirPath))
+        XCTAssertTrue(outboxURL.path.hasPrefix(stateDirPath))
+        XCTAssertEqual(prefsURL?.path, tmpDir.appendingPathComponent("preferences.json").path)
+        XCTAssertNil(AppPreferences.preferencesFileURL(stateDir: nil))
+        XCTAssertNil(AppPreferences.preferencesFileURL(stateDir: "   "))
+
+        // 2. Reading saved target from an empty isolated stateDir returns nil (NEVER falls back to shared Application Support!)
+        XCTAssertNil(SuperspaceClient.readSavedDesktopTargetURL(stateDir: stateDirPath))
+
+        // 3. Saving and reading target.json with `stateDir` stays strictly inside `stateDir`
+        SuperspaceClient.saveMetalTargetURL(origin, stateDir: stateDirPath)
+        XCTAssertEqual(SuperspaceClient.readSavedDesktopTargetURL(stateDir: stateDirPath), origin)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: targetURL.path))
+
+        // 4. Outbox persistence with `stateDir` stays strictly inside `stateDir`
+        let msg = OutboxMessage(
+            clientId: "cid-iso-1",
+            sessionId: "sess-iso-1",
+            text: "isolated outbox check",
+            attachments: [],
+            status: .failed("offline")
+        )
+        XCTAssertTrue(SuperspaceClient.writePersistedOutbox(["sess-iso-1": [msg]], to: outboxURL))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outboxURL.path))
+        let loadedOutbox = SuperspaceClient.loadPersistedOutbox(from: outboxURL)
+        XCTAssertEqual(loadedOutbox["sess-iso-1"]?.first?.text, "isolated outbox check")
+
+        // 5. `offlineOnly` client performs zero disk writes when `pairHost` is invoked
+        let offlineDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-offline-iso-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: offlineDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: offlineDir) }
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4396")!, demoMode: false)
+        let offlineClient = try SuperspaceClient(
+            baseURL: URL(string: "http://127.0.0.1:4396")!,
+            stateDir: offlineDir.path,
+            state: state,
+            offlineOnly: true
+        )
+        XCTAssertEqual(offlineClient.stateDir, offlineDir.path, "offlineOnly must retain stateDir instead of discarding it to nil")
+        let exp = expectation(description: "offlineOnly switchHostAndPair returns without disk writes")
+        Task {
+            _ = await offlineClient.switchHostAndPair(hostURLString: origin, secretInput: "")
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5.0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: SuperspaceClient.metalTargetStoreURL(stateDir: offlineDir.path).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: SuperspaceClient.hostsStoreURL(stateDir: offlineDir.path).path))
+
+        // 6. Symlinked stateDir or symlinked target.json / preferences.json must NEVER redirect reads or writes
+        let realSecretDir = tmpDir.appendingPathComponent("real-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: realSecretDir, withIntermediateDirectories: true)
+        SuperspaceClient.saveMetalTargetURL("http://127.0.0.1:4399", stateDir: realSecretDir.path)
+        let symlinkDir = tmpDir.appendingPathComponent("symlink-state-dir")
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realSecretDir)
+        XCTAssertNil(SuperspaceClient.readSavedDesktopTargetURL(stateDir: symlinkDir.path), "Symlinked stateDir must be rejected")
+
+        let symlinkLeafDir = tmpDir.appendingPathComponent("symlink-leaf-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkLeafDir, withIntermediateDirectories: true)
+        let realPrefsFile = realSecretDir.appendingPathComponent("preferences.json")
+        var customPrefs = AppPreferences()
+        customPrefs.lightMode = true
+        customPrefs.save(to: realPrefsFile)
+        let symlinkPrefsFile = symlinkLeafDir.appendingPathComponent("preferences.json")
+        try FileManager.default.createSymbolicLink(at: symlinkPrefsFile, withDestinationURL: realPrefsFile)
+        XCTAssertFalse(AppPreferences.load(from: symlinkPrefsFile).lightMode, "Symlinked preferences.json must be rejected")
+    }
 }

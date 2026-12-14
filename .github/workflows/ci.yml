@@ -27,7 +27,31 @@ jobs:
       - run: npm run lint
       - run: npm run build
       - run: npm run site:build
-      - run: npx vitest run test/pairing.test.ts test/fileViewerAutocomplete.test.ts test/stateDir.test.ts test/sessionTree.test.ts
+      - run: >
+          npx vitest run --testTimeout=15000
+          test/pairing.test.ts
+          test/fileViewerAutocomplete.test.ts
+          test/stateDir.test.ts
+          test/sessionTree.test.ts
+          test/profiles.test.ts
+          test/quota.test.ts
+          test/quotaCarryover.test.ts
+          test/threadSwitch.test.ts
+          test/approvalSafety.test.ts
+          test/missions.test.ts
+          test/flow.test.ts
+          test/permissionModes.test.ts
+          test/outbox.test.ts
+          test/db.test.ts
+          test/transcript.test.ts
+          test/sandbox.test.ts
+          test/workspace.test.ts
+          test/webFlow.test.ts
+          test/webSettings.test.ts
+          test/presence.test.ts
+          test/briefs.test.ts
+          test/clientDevices.test.ts
+          test/orchestration.test.ts
 
   macos:
     name: Native macOS (Swift + Metal)

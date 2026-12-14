@@ -588,7 +588,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         self._baseURL = baseURL
         self._session = initialSession
         self._redirectDelegate = initialDelegate
-        self.stateDir = offlineOnly ? nil : stateDir
+        let trimmedStateDir = stateDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.stateDir = (trimmedStateDir?.isEmpty == false) ? trimmedStateDir : nil
         self.state = state
         self.offlineOnly = offlineOnly
         self._allowDemoFallback = offlineOnly || Self.cliRequestsDemoMode()
@@ -598,7 +599,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
 
         if !self._allowDemoFallback && !offlineOnly {
-            let loaded = Self.loadPersistedOutboxEnvelope(from: Self.outboxStoreURL(forOrigin: origin))
+            let loaded = Self.loadPersistedOutboxEnvelope(from: Self.outboxStoreURL(forOrigin: origin, stateDir: self.stateDir))
             self.outboxBySession = loaded.outboxBySession
             self.confirmedServerEntryIdsBySession = loaded.confirmedEntryIdsBySession
         }
@@ -695,7 +696,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// same-origin `URLSession`, persisting `SuperspaceMetal/target.json` (`0600`), and clearing stale UI state.
     private func switchBaseURL(to newURL: URL) {
         let newOrigin = Self.canonicalOrigin(for: newURL)
-        let (newSession, newDelegate) = Self.makeURLSession(allowedOrigin: newOrigin)
+        let (newSession, newDelegate) = Self.makeURLSession(allowedOrigin: newOrigin, offlineOnly: offlineOnly)
 
         let oldSession: URLSession
         let prevEvents: Task<Void, Never>?
@@ -742,8 +743,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevFilesTask?.cancel()
         oldSession.invalidateAndCancel()
 
-        if !allowDemo {
-            let loaded = Self.loadPersistedOutboxEnvelope(from: Self.outboxStoreURL(forOrigin: newOrigin))
+        if !allowDemo && !offlineOnly {
+            let loaded = Self.loadPersistedOutboxEnvelope(from: Self.outboxStoreURL(forOrigin: newOrigin, stateDir: self.stateDir))
             stateLock.lock()
             if Self.canonicalOrigin(for: _baseURL) == newOrigin {
                 outboxBySession = loaded.outboxBySession
@@ -757,7 +758,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             stateLock.unlock()
         }
 
-        Self.saveMetalTargetURL(newOrigin)
+        if !offlineOnly {
+            Self.saveMetalTargetURL(newOrigin, stateDir: self.stateDir)
+        }
 
         let updateMain = { [weak self] in
             guard let self, let s = self.state else { return }
@@ -3310,8 +3313,54 @@ public final class SuperspaceClient: @unchecked Sendable {
             ?? FileManager.default.temporaryDirectory
     }
 
-    private static var hostsStoreURL: URL {
-        appSupportBaseURL
+    private static func normalizedStateDirURL(_ stateDir: String?) -> URL? {
+        guard let raw = stateDir?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: raw, isDirectory: true)
+    }
+
+    /// Rejects symlinks on the parent directory (if it already exists) and verifies a readable file is a regular non-symlink file.
+    private static func isSafeReadableFile(_ url: URL) -> Bool {
+        let dir = url.deletingLastPathComponent()
+        var dirSt = stat()
+        guard lstat(dir.path, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        return true
+    }
+
+    /// Ensures the destination directory exists and is a real directory (not a symlink).
+    /// Only applies `0700` to directories created by Superspace itself or the default app-owned `Application Support/Superspace` folder,
+    /// avoiding mutating permissions on a pre-existing caller-supplied `stateDir`.
+    private static func ensureSafeWritableDirectory(_ dir: URL, isCallerSuppliedStateDir: Bool) -> Bool {
+        let fm = FileManager.default
+        var st = stat()
+        if lstat(dir.path, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+            if !isCallerSuppliedStateDir {
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            }
+            return true
+        }
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            var createdSt = stat()
+            return lstat(dir.path, &createdSt) == 0 && (createdSt.st_mode & S_IFMT) == S_IFDIR
+        } catch {
+            return false
+        }
+    }
+
+    public static func hostsStoreURL(stateDir: String? = nil) -> URL {
+        if let dir = normalizedStateDirURL(stateDir) {
+            return dir.appendingPathComponent("hosts.json")
+        }
+        return appSupportBaseURL
             .appendingPathComponent("Superspace", isDirectory: true)
             .appendingPathComponent("hosts.json")
     }
@@ -3322,8 +3371,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             .appendingPathComponent("hosts.json")
     }
 
-    private static var metalTargetStoreURL: URL {
-        appSupportBaseURL
+    public static func metalTargetStoreURL(stateDir: String? = nil) -> URL {
+        if let dir = normalizedStateDirURL(stateDir) {
+            return dir.appendingPathComponent("target.json")
+        }
+        return appSupportBaseURL
             .appendingPathComponent("Superspace", isDirectory: true)
             .appendingPathComponent("target.json")
     }
@@ -3340,8 +3392,12 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Per-origin disk persistence path for durable outbox records (`0600` permissions).
-    public static func outboxStoreURL(forOrigin origin: String) -> URL {
-        appSupportBaseURL
+    /// When `stateDir` is set, stores strictly inside `stateDir` so QA/test runs never touch shared Application Support.
+    public static func outboxStoreURL(forOrigin origin: String, stateDir: String? = nil) -> URL {
+        if let dir = normalizedStateDirURL(stateDir) {
+            return dir.appendingPathComponent("outbox.\(originHash(for: origin)).json")
+        }
+        return appSupportBaseURL
             .appendingPathComponent("Superspace", isDirectory: true)
             .appendingPathComponent("outbox.\(originHash(for: origin)).json")
     }
@@ -3351,7 +3407,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// `.failed("Interrupted — retry")` so the user can retry cleanly. Decodes legacy plain
     /// `[String: [OutboxMessage]]` payloads seamlessly if present.
     public static func loadPersistedOutboxEnvelope(from url: URL) -> PersistedOutboxEnvelope {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+        guard isSafeReadableFile(url),
+              let data = try? Data(contentsOf: url), !data.isEmpty else {
             return PersistedOutboxEnvelope()
         }
         let decoder = JSONDecoder()
@@ -3405,7 +3462,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         let fm = FileManager.default
         let nonEmpty = snapshot.filter { !$0.value.isEmpty }
         if nonEmpty.isEmpty {
-            if fm.fileExists(atPath: url.path) {
+            if isSafeReadableFile(url) {
                 do {
                     try fm.removeItem(at: url)
                 } catch {
@@ -3416,10 +3473,20 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
 
         let dir = url.deletingLastPathComponent()
-        do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        } catch {
+        var existingDirSt = stat()
+        let dirExisted = (lstat(dir.path, &existingDirSt) == 0)
+        if dirExisted && (existingDirSt.st_mode & S_IFMT) != S_IFDIR {
+            return false
+        }
+        if !dirExisted {
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            } catch {
+                return false
+            }
+        }
+        var leafSt = stat()
+        if lstat(url.path, &leafSt) == 0 && (leafSt.st_mode & S_IFMT) != S_IFREG {
             return false
         }
 
@@ -3474,7 +3541,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Synchronously persists the latest outbox envelope on `outboxPersistQueue` with `fsync` + atomic `rename`.
     /// Must NOT be called while holding `stateLock`.
     private func persistOutboxSynchronously() -> Bool {
-        let url = Self.outboxStoreURL(forOrigin: originString)
+        guard !offlineOnly else { return true }
+        let url = Self.outboxStoreURL(forOrigin: originString, stateDir: self.stateDir)
         return outboxPersistQueue.sync {
             let (snapshot, confirmed, demoMode): ([String: [OutboxMessage]], [String: Set<String>], Bool) = self.stateLock.withLock {
                 (self.outboxBySession, self.confirmedServerEntryIdsBySession, self._allowDemoFallback)
@@ -3485,12 +3553,12 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Must be called while holding `stateLock`. Enqueues an ordered atomic `0600` write off-thread,
-    /// strictly skipped when `allowDemoFallback == true`.
+    /// strictly skipped when `allowDemoFallback == true` or `offlineOnly == true`.
     private func schedulePersistOutboxLocked() {
-        guard !_allowDemoFallback else { return }
+        guard !_allowDemoFallback && !offlineOnly else { return }
         let fallbackSnapshot = outboxBySession
         let fallbackConfirmed = confirmedServerEntryIdsBySession
-        let url = Self.outboxStoreURL(forOrigin: Self.canonicalOrigin(for: _baseURL))
+        let url = Self.outboxStoreURL(forOrigin: Self.canonicalOrigin(for: _baseURL), stateDir: self.stateDir)
         outboxPersistQueue.async { [weak self] in
             let snapshot: [String: [OutboxMessage]]
             let confirmed: [String: Set<String>]
@@ -3510,12 +3578,18 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     private func loadStoredKey(forOrigin origin: String) -> String? {
-        if let data = try? Data(contentsOf: Self.hostsStoreURL),
+        guard !offlineOnly else { return nil }
+        let url = Self.hostsStoreURL(stateDir: self.stateDir)
+        if Self.isSafeReadableFile(url),
+           let data = try? Data(contentsOf: url),
            let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String],
            let key = dict[origin] {
             return key
         }
-        if let legacyData = try? Data(contentsOf: Self.legacyHostsStoreURL),
+        // Only fall back to legacy Application Support store when not isolated via `stateDir`.
+        if Self.normalizedStateDirURL(self.stateDir) == nil,
+           Self.isSafeReadableFile(Self.legacyHostsStoreURL),
+           let legacyData = try? Data(contentsOf: Self.legacyHostsStoreURL),
            let dict = try? JSONSerialization.jsonObject(with: legacyData) as? [String: String],
            let key = dict[origin] {
             return key
@@ -3524,18 +3598,23 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     private func saveStoredKey(_ key: String, forOrigin origin: String) {
-        let fm = FileManager.default
-        let url = Self.hostsStoreURL
+        guard !offlineOnly else { return }
+        let isIsolated = Self.normalizedStateDirURL(self.stateDir) != nil
+        let url = Self.hostsStoreURL(stateDir: self.stateDir)
         let dir = url.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        guard Self.ensureSafeWritableDirectory(dir, isCallerSuppliedStateDir: isIsolated) else { return }
+        var leafSt = stat()
+        if lstat(url.path, &leafSt) == 0 && (leafSt.st_mode & S_IFMT) != S_IFREG { return }
 
         var dict: [String: String] = [:]
-        if let legacyData = try? Data(contentsOf: Self.legacyHostsStoreURL),
+        if !isIsolated,
+           Self.isSafeReadableFile(Self.legacyHostsStoreURL),
+           let legacyData = try? Data(contentsOf: Self.legacyHostsStoreURL),
            let legacy = try? JSONSerialization.jsonObject(with: legacyData) as? [String: String] {
             dict = legacy
         }
-        if let data = try? Data(contentsOf: url),
+        if Self.isSafeReadableFile(url),
+           let data = try? Data(contentsOf: url),
            let existing = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
             for (k, v) in existing { dict[k] = v }
         }
@@ -3568,14 +3647,14 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    /// Atomically persists SuperspaceMetal's own chosen host URL to
-    /// `~/Library/Application Support/SuperspaceMetal/target.json` (`0600`), never mutating `Superspace/desktop-target.json`.
-    private static func saveMetalTargetURL(_ origin: String) {
-        let fm = FileManager.default
-        let url = metalTargetStoreURL
+    /// Atomically persists Superspace's chosen host URL (`0600`), isolated under `stateDir` when provided.
+    public static func saveMetalTargetURL(_ origin: String, stateDir: String? = nil) {
+        let isIsolated = normalizedStateDirURL(stateDir) != nil
+        let url = metalTargetStoreURL(stateDir: stateDir)
         let dir = url.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        guard ensureSafeWritableDirectory(dir, isCallerSuppliedStateDir: isIsolated) else { return }
+        var leafSt = stat()
+        if lstat(url.path, &leafSt) == 0 && (leafSt.st_mode & S_IFMT) != S_IFREG { return }
 
         guard let out = try? JSONSerialization.data(
             withJSONObject: ["url": origin],
@@ -3611,17 +3690,21 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     private static func readValidatedTargetURL(from fileURL: URL) -> String? {
-        guard let data = try? Data(contentsOf: fileURL),
+        guard isSafeReadableFile(fileURL),
+              let data = try? Data(contentsOf: fileURL),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let urlStr = obj["url"] as? String,
               let normalized = normalizeAndValidateHostURL(urlStr) else { return nil }
         return canonicalOrigin(for: normalized)
     }
 
-    /// Reads Superspace's own saved host target (`Application Support/Superspace/target.json`) first,
-    /// then falls back read-only to legacy `SuperspaceMetal/target.json` and `Superspace/desktop-target.json`.
-    public static func readSavedDesktopTargetURL() -> String? {
-        if let target = readValidatedTargetURL(from: metalTargetStoreURL) {
+    /// Reads Superspace's own saved host target (`target.json`), strictly isolated inside `stateDir` when set.
+    /// Falls back read-only to legacy `SuperspaceMetal/target.json` and `Superspace/desktop-target.json` only when unisolated.
+    public static func readSavedDesktopTargetURL(stateDir: String? = nil) -> String? {
+        if normalizedStateDirURL(stateDir) != nil {
+            return readValidatedTargetURL(from: metalTargetStoreURL(stateDir: stateDir))
+        }
+        if let target = readValidatedTargetURL(from: metalTargetStoreURL()) {
             return target
         }
         if let legacyMetalTarget = readValidatedTargetURL(from: legacyMetalTargetStoreURL) {
@@ -3634,6 +3717,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     private func verifyPairingSecret() async {
+        guard !offlineOnly else { return }
         let currentBase = baseURL
         let currentOrigin = Self.canonicalOrigin(for: currentBase)
         let currentIsTailnet: Bool = {
@@ -3660,8 +3744,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         if !currentIsTailnet {
             let port = currentBase.port ?? 4317
             let candidateDir: String
-            if let explicit = stateDir, !explicit.isEmpty {
-                candidateDir = explicit
+            if let explicitDir = Self.normalizedStateDirURL(stateDir) {
+                candidateDir = explicitDir.path
             } else if port == 4317 {
                 candidateDir = Self.appSupportBaseURL.appendingPathComponent("Superspace", isDirectory: true).path
             } else {
@@ -3670,8 +3754,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                     .appendingPathComponent("port-\(port)", isDirectory: true).path
             }
 
-            let secretPath = (candidateDir as NSString).appendingPathComponent("secret")
-            if let rawSecret = try? String(contentsOfFile: secretPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+            let secretURL = URL(fileURLWithPath: candidateDir, isDirectory: true).appendingPathComponent("secret")
+            if Self.isSafeReadableFile(secretURL),
+               let rawSecret = try? String(contentsOfFile: secretURL.path, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                rawSecret.count == 64,
                await proveSecretMatchesHost(rawSecret) {
                 if originString == currentOrigin {

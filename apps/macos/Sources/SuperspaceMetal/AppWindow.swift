@@ -4442,7 +4442,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.isDraggingAmbientCapsule = false
             NSCursor.arrow.set()
             if didMove {
-                state.currentPreferences.save()
+                state.currentPreferences.save(to: controller.preferencesURL)
             } else if let action = deferredAction {
                 updatePreviewIntent(forAction: action)
                 controller.handle(action: action)

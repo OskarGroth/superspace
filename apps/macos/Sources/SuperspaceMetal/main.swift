@@ -7,10 +7,8 @@ import SuperspaceCore
 // MARK: - CLI Configuration
 
 struct LaunchConfig {
-    var urlString: String =
-        ProcessInfo.processInfo.environment["SUPERSPACE_URL"]
-        ?? SuperspaceClient.readSavedDesktopTargetURL()
-        ?? "http://localhost:4317"
+    var urlString: String = "http://localhost:4317"
+    var hasExplicitHostURL: Bool = false
     var stateDir: String? = ProcessInfo.processInfo.environment["SUPERSPACE_STATE_DIR"]
     var pairCode: String? = nil
     var showHud: Bool = false
@@ -18,6 +16,7 @@ struct LaunchConfig {
     var startInOSSpace: Bool = false
     var benchmarkMode: Bool = false
     var verifyAXMode: Bool = false
+    var demoMode: Bool = false
     var captureDir: String? = nil
     var recordDemoDir: String? = nil
     var scaleOverride: CGFloat? = nil
@@ -26,54 +25,85 @@ struct LaunchConfig {
 
     static func parse(_ args: [String]) -> LaunchConfig {
         var cfg = LaunchConfig()
+        var explicitURL: String? = nil
         var customWidth = false
         var customHeight = false
         var i = 1
         while i < args.count {
             let a = args[i]
-            switch a {
-            case "--url", "--host":
-                if i + 1 < args.count { cfg.urlString = args[i + 1]; i += 1 }
-            case "--state-dir":
-                if i + 1 < args.count { cfg.stateDir = args[i + 1]; i += 1 }
-            case "--pair":
-                if i + 1 < args.count { cfg.pairCode = args[i + 1]; i += 1 }
-            case "--hud":
-                cfg.showHud = true
-            case "--show-menubar":
-                cfg.showMenuBar = true
-            case "--os-space":
-                cfg.startInOSSpace = true
-            case "--benchmark":
+            if a.hasPrefix("--url=") {
+                explicitURL = String(a.dropFirst("--url=".count))
+            } else if a.hasPrefix("--host=") {
+                explicitURL = String(a.dropFirst("--host=".count))
+            } else if a.hasPrefix("--state-dir=") {
+                cfg.stateDir = String(a.dropFirst("--state-dir=".count))
+            } else if a.hasPrefix("--benchmark=") {
                 cfg.benchmarkMode = true
-            case "--verify-ax":
-                cfg.verifyAXMode = true
-            case "--capture-dir":
-                if i + 1 < args.count { cfg.captureDir = args[i + 1]; i += 1 }
-            case "--record-demo":
-                if i + 1 < args.count { cfg.recordDemoDir = args[i + 1]; i += 1 }
-            case "--scale":
-                if i + 1 < args.count, let v = Double(args[i + 1]), v >= 1.0 && v <= 3.0 {
-                    cfg.scaleOverride = CGFloat(v)
-                    i += 1
+            } else if a.hasPrefix("--capture-dir=") {
+                cfg.captureDir = String(a.dropFirst("--capture-dir=".count))
+            } else if a.hasPrefix("--record-demo=") {
+                cfg.recordDemoDir = String(a.dropFirst("--record-demo=".count))
+            } else {
+                switch a {
+                case "--url", "--host":
+                    if i + 1 < args.count { explicitURL = args[i + 1]; i += 1 }
+                case "--state-dir":
+                    if i + 1 < args.count { cfg.stateDir = args[i + 1]; i += 1 }
+                case "--pair":
+                    if i + 1 < args.count { cfg.pairCode = args[i + 1]; i += 1 }
+                case "--hud":
+                    cfg.showHud = true
+                case "--show-menubar":
+                    cfg.showMenuBar = true
+                case "--os-space":
+                    cfg.startInOSSpace = true
+                case "--benchmark":
+                    cfg.benchmarkMode = true
+                case "--verify-ax":
+                    cfg.verifyAXMode = true
+                case "--demo", "--demo-approval":
+                    cfg.demoMode = true
+                case "--capture-dir":
+                    if i + 1 < args.count { cfg.captureDir = args[i + 1]; i += 1 }
+                case "--record-demo":
+                    if i + 1 < args.count { cfg.recordDemoDir = args[i + 1]; i += 1 }
+                case "--scale":
+                    if i + 1 < args.count, let v = Double(args[i + 1]), v >= 1.0 && v <= 3.0 {
+                        cfg.scaleOverride = CGFloat(v)
+                        i += 1
+                    }
+                case "--width":
+                    if i + 1 < args.count, let v = Double(args[i + 1]) {
+                        cfg.width = CGFloat(v)
+                        customWidth = true
+                        i += 1
+                    }
+                case "--height":
+                    if i + 1 < args.count, let v = Double(args[i + 1]) {
+                        cfg.height = CGFloat(v)
+                        customHeight = true
+                        i += 1
+                    }
+                default:
+                    break
                 }
-            case "--width":
-                if i + 1 < args.count, let v = Double(args[i + 1]) {
-                    cfg.width = CGFloat(v)
-                    customWidth = true
-                    i += 1
-                }
-            case "--height":
-                if i + 1 < args.count, let v = Double(args[i + 1]) {
-                    cfg.height = CGFloat(v)
-                    customHeight = true
-                    i += 1
-                }
-            default:
-                break
             }
             i += 1
         }
+        // Single-source-of-truth harness detection shared with `SuperspaceClient.cliRequestsDemoMode`.
+        if SuperspaceClient.cliRequestsDemoMode(arguments: args) {
+            cfg.demoMode = true
+        }
+        let isHarness = cfg.benchmarkMode || cfg.verifyAXMode || cfg.demoMode || cfg.captureDir != nil || cfg.recordDemoDir != nil
+        let envURL = ProcessInfo.processInfo.environment["SUPERSPACE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyEnvURL = (envURL?.isEmpty == false) ? envURL : nil
+        cfg.hasExplicitHostURL = (explicitURL != nil || nonEmptyEnvURL != nil)
+        let trimmedStateDir = cfg.stateDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+        cfg.stateDir = (trimmedStateDir?.isEmpty == false) ? trimmedStateDir : nil
+        cfg.urlString = explicitURL
+            ?? nonEmptyEnvURL
+            ?? (isHarness ? nil : SuperspaceClient.readSavedDesktopTargetURL(stateDir: cfg.stateDir))
+            ?? "http://localhost:4317"
         // Default `--record-demo` to 1280×800 (16:10) unless caller specifies explicit dimensions
         if cfg.recordDemoDir != nil {
             if !customWidth { cfg.width = 1280 }
@@ -129,16 +159,24 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.menuBarPinnedOpen = true
             wsState.syncMenuBarSpring(immediate: true)
         }
-        let isAutomatedHarness = config.benchmarkMode || config.verifyAXMode || config.captureDir != nil || config.recordDemoDir != nil
+        let isAutomatedHarness = config.benchmarkMode || config.verifyAXMode || config.demoMode || config.captureDir != nil || config.recordDemoDir != nil
+        let harnessTempDir: URL? = (isAutomatedHarness && config.stateDir == nil)
+            ? FileManager.default.temporaryDirectory
+                .appendingPathComponent("superspace-harness-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+            : nil
+        let effectiveStateDir: String? = config.stateDir ?? harnessTempDir?.path
+        // Automated harnesses run strictly offline unless the caller explicitly passed a target `--url` (e.g. throwaway demo host).
+        let runOfflineOnly = config.verifyAXMode || (isAutomatedHarness && !config.hasExplicitHostURL)
+        let isolatedPrefsURL: URL? = AppPreferences.preferencesFileURL(stateDir: effectiveStateDir)
         if !isAutomatedHarness {
-            let savedPrefs = AppPreferences.load()
+            let savedPrefs = AppPreferences.load(from: isolatedPrefsURL)
             wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
             wsState.ambientAnchorNormX = savedPrefs.ambientAnchorNormX
             wsState.ambientAnchorNormY = savedPrefs.ambientAnchorNormY
             wsState.ambientOrbPositionsByDisplay = savedPrefs.ambientOrbPositionsByDisplay ?? [:]
             wsState.fiveFingerSpaceGesture = savedPrefs.fiveFingerSpaceGesture
             wsState.autoCheckUpdates = savedPrefs.autoCheckUpdates
-            wsState.preferencesParked = AppPreferences.hasParkedPreferences()
+            wsState.preferencesParked = AppPreferences.hasParkedPreferences(for: isolatedPrefsURL)
             wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
             wsState.wakePhrase = savedPrefs.wakePhrase
             wsState.voiceAutoSend = savedPrefs.voiceAutoSend
@@ -166,12 +204,12 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
         do {
             let apiClient = try SuperspaceClient(
                 baseURL: hostURL,
-                stateDir: config.verifyAXMode ? nil : config.stateDir,
+                stateDir: effectiveStateDir,
                 state: wsState,
-                offlineOnly: config.verifyAXMode
+                offlineOnly: runOfflineOnly
             )
             self.client = apiClient
-            if !config.verifyAXMode {
+            if !runOfflineOnly {
                 apiClient.start(initialPairCode: effectiveInitialPairCode)
             }
 
@@ -181,6 +219,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
                 startInOSPlane: startInOSPlane
             )
             let mView = try MetalWorkspaceView(frame: win.contentLayoutRect, device: device, state: wsState, client: apiClient)
+            mView.controller.preferencesURL = isolatedPrefsURL
             mView.launchStartTime = launchStartTime
             mView.autoresizingMask = [.width, .height]
             win.contentView = mView
