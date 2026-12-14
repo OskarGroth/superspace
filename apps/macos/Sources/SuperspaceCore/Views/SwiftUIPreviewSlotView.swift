@@ -914,7 +914,7 @@ public enum SwiftUIPreviewSlotView {
                     : "Agent granted · Revoke"
                 items.append(ToolbarItem(
                     label: grantLabel,
-                    tone: .amber,
+                    tone: .neutral,
                     action: .swiftuiRevokeSimGrant(grantId: grant.id)
                 ))
             } else {

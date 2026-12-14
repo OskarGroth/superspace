@@ -737,6 +737,10 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.pendingPeekOffer = nil
             s.lastAnnouncedPulseItem = nil
             s.withdrawnBannerItem = nil
+            s.simGrants = []
+            s.selectedSimulatorUDID = nil
+            s.swiftpmExecutableTargets = []
+            s.selectedMacAppTargetId = nil
             s.toolOutputsById = [:]
             s.toolInputsById = [:]
             s.toolDiffHunksById = [:]

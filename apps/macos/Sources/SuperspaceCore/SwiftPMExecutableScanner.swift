@@ -51,27 +51,32 @@ public enum SwiftPMExecutableScanner {
         }
     }
 
-    /// Parses valid `.executableTarget(name: "...")` target names from raw `Package.swift` source.
+    /// Parses valid executable product names (`.executable(name: "...")`, preferred) and
+    /// `.executableTarget(name: "...")` names from raw `Package.swift` source.
     /// Comments and multiline string literals are masked out before matching.
     public static func parseExecutableTargetNames(from manifestSource: String) -> [String] {
         guard !manifestSource.isEmpty else { return [] }
         let masked = SwiftUISourceExtractor.maskCommentsAndMultilineStrings(manifestSource)
-        // Matches `.executableTarget(` followed by optional whitespace/newlines and `name:` `"..."`
-        guard let regex = try? NSRegularExpression(
-            pattern: #"\.executableTarget\s*\(\s*name\s*:\s*"([^"\r\n]+)""#,
-            options: []
-        ) else {
-            return []
-        }
         let ns = masked as NSString
-        let matches = regex.matches(in: masked, range: NSRange(location: 0, length: ns.length))
         var seen: Set<String> = []
         var result: [String] = []
-        for match in matches where match.numberOfRanges >= 2 {
-            let candidate = ns.substring(with: match.range(at: 1))
-            guard isValidTargetName(candidate), !seen.contains(candidate) else { continue }
-            seen.insert(candidate)
-            result.append(candidate)
+
+        // Prefer declared executable products first (matches `swift build --product <name>`),
+        // then fall back to `.executableTarget(name:)` when no explicit executable product is listed.
+        let patterns = [
+            #"\.executable\s*\(\s*name\s*:\s*"([^"\r\n]+)""#,
+            #"\.executableTarget\s*\(\s*name\s*:\s*"([^"\r\n]+)""#
+        ]
+        for (idx, pattern) in patterns.enumerated() {
+            if idx == 1 && !result.isEmpty { break }
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { continue }
+            let matches = regex.matches(in: masked, range: NSRange(location: 0, length: ns.length))
+            for match in matches where match.numberOfRanges >= 2 {
+                let candidate = ns.substring(with: match.range(at: 1))
+                guard isValidTargetName(candidate), !seen.contains(candidate) else { continue }
+                seen.insert(candidate)
+                result.append(candidate)
+            }
         }
         return result
     }
@@ -142,8 +147,8 @@ public enum SwiftPMExecutableScanner {
     }
 
     private static func readBoundedManifest(atPath path: String, rootReal: String, rootPrefix: String) -> String? {
-        // Verify the manifest file itself is not a symlink (and stays strictly within rootReal via F_GETPATH)
-        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
+        // Use O_NONBLOCK | O_NOFOLLOW before fstat so a malicious FIFO named Package.swift can NEVER hang the UI!
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
 

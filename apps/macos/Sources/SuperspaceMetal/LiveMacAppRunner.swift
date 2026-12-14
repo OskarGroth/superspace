@@ -112,47 +112,47 @@ final class LiveMacAppRunner: @unchecked Sendable {
         targetSizePt: CGSize,
         scale: CGFloat
     ) {
+        // Always retire any previously running app or build BEFORE validation so failures never orphan a running child!
+        stop()
+
         guard SwiftPMExecutableScanner.isValidTargetName(targetName) else {
             publishError(runKey: nil, note: "Invalid SwiftPM target name", diagnostics: [], rawError: "Invalid target name: \(targetName)")
             return
         }
 
-        let canonicalPkgDir = Self.canonicalRealPath(packageDir)
-        if let wsRoot = workspaceRoot, !wsRoot.isEmpty {
-            let canonicalRoot = Self.canonicalRealPath(wsRoot)
-            let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
-            guard canonicalPkgDir == canonicalRoot || canonicalPkgDir.hasPrefix(rootPrefix) else {
-                publishError(runKey: nil, note: "Blocked: package directory escapes active workspace", diagnostics: [], rawError: "Package path outside active workspace.")
-                return
-            }
+        // Fail CLOSED when workspaceRoot is missing: never run packages without a verified local workspace boundary.
+        guard let wsRoot = workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines), !wsRoot.isEmpty else {
+            publishError(runKey: nil, note: "Blocked: no active local workspace directory", diagnostics: [], rawError: "Active local workspace root is required.")
+            return
         }
 
-        let manifestPath = (canonicalPkgDir as NSString).appendingPathComponent("Package.swift")
-        guard FileManager.default.fileExists(atPath: manifestPath) else {
-            publishError(runKey: nil, note: "Package.swift not found in selected directory", diagnostics: [], rawError: "Missing Package.swift at \(canonicalPkgDir)")
+        let canonicalRoot = Self.canonicalRealPath(wsRoot)
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
+        let canonicalPkgDir = Self.canonicalRealPath(packageDir)
+        guard canonicalPkgDir == canonicalRoot || canonicalPkgDir.hasPrefix(rootPrefix) else {
+            publishError(runKey: nil, note: "Blocked: package directory escapes active workspace", diagnostics: [], rawError: "Package path outside active workspace.")
+            return
+        }
+
+        // Fresh symlink-safe, FIFO-safe manifest re-validation through SwiftPMExecutableScanner!
+        let freshTargets = SwiftPMExecutableScanner.scanExecutableTargets(in: canonicalRoot)
+        guard freshTargets.contains(where: { Self.canonicalRealPath($0.packageDir) == canonicalPkgDir && $0.name == targetName }) else {
+            publishError(runKey: nil, note: "Blocked: target not verified in Package.swift", diagnostics: [], rawError: "Target \(targetName) is not declared in a verified manifest inside \(canonicalRoot).")
             return
         }
 
         let runKey = SwiftUISourceExtractor.macAppRunKey(packageDir: packageDir, targetName: targetName)
 
-        // Terminate any prior build or live child process cleanly before starting a fresh build.
-        let (myGen, prevBuild, prevApp) = lock.withLock { () -> (UInt64, Process?, Process?) in
+        let myGen: UInt64 = lock.withLock {
             generation &+= 1
-            let b = activeBuildProcess
-            let a = runningAppProcess
-            activeBuildProcess = nil
-            runningAppProcess = nil
             _activeRunKey = runKey
             _buildPhase = .compiling
             _runningPID = nil
             _statusNote = "Running swift build --product \(targetName)…"
             _diagnostics = []
             _rawErrorOutput = ""
-            return (generation, b, a)
+            return generation
         }
-        captureBridge.stopCapture()
-        Self.terminateProcessGracefully(prevBuild)
-        Self.terminateProcessGracefully(prevApp)
         notifyStateOnMain(phase: .compiling, pid: nil, note: "Running swift build --product \(targetName)…", diagnostics: [], rawError: "")
 
         let safeTargetSize = CGSize(width: max(320, targetSizePt.width), height: max(240, targetSizePt.height))
@@ -516,9 +516,9 @@ final class LiveMacAppRunner: @unchecked Sendable {
         proc.terminate()
         if pid > 0 {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
-                if Darwin.kill(pid, 0) == 0 {
-                    Darwin.kill(pid, SIGKILL)
-                }
+                // Re-verify `proc.isRunning` before escalating to SIGKILL so a recycled PID can never be killed!
+                guard proc.isRunning else { return }
+                Darwin.kill(pid, SIGKILL)
             }
         }
     }

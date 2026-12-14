@@ -494,39 +494,46 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         state.onSnapCapturedAppWindow = { [weak self] in
             guard let self else { return }
-            guard let png = self.appWindowBridge.captureCurrentFramePNG(), !png.isEmpty else {
-                self.state.composerStatusNote = "No live window frame available"
-                self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
-                self.state.markDirty()
-                self.requestRender()
-                return
-            }
             let rawApp = self.state.capturedAppWindow?.appName ?? "window"
-            let safeBase = rawApp
-                .lowercased()
-                .replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-            let fileName = (safeBase.isEmpty ? "window" : safeBase) + "-snapshot.png"
-            switch AttachmentValidator.validateAndCreate(
-                name: fileName,
-                mimeType: "image/png",
-                data: png,
-                existing: self.state.pendingAttachments
-            ) {
-            case .success(let att):
-                self.state.pendingAttachments.append(att)
-                if att.isImage {
-                    self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+            let bridge = self.appWindowBridge
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let png = bridge.captureCurrentFramePNG()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    guard let png, !png.isEmpty else {
+                        self.state.composerStatusNote = "No live window frame available"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                        self.state.markDirty()
+                        self.requestRender()
+                        return
+                    }
+                    let safeBase = rawApp
+                        .lowercased()
+                        .replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                    let fileName = (safeBase.isEmpty ? "window" : safeBase) + "-snapshot.png"
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: png,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.state.pendingAttachments.append(att)
+                        if att.isImage {
+                            self.renderer.imageCache.insertImageData(att.rawData, forKey: "pending/\(att.id)", maxDimension: 128)
+                        }
+                        self.state.composerStatusNote = "Window snapshot attached"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
+                        self.controller.setFocus(.composer)
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                    }
+                    self.state.markDirty()
+                    self.requestRender()
                 }
-                self.state.composerStatusNote = "Window snapshot attached"
-                self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
-                self.controller.setFocus(.composer)
-            case .failure(let err):
-                self.state.composerStatusNote = err.localizedDescription
-                self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
             }
-            self.state.markDirty()
-            self.requestRender()
         }
         terminalPTY.onOutput = { [weak self] in
             self?.requestRender()
