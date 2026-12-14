@@ -2400,7 +2400,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if let vp = renderer.lastScene?.swiftuiTextureViewportRectPt ?? renderer.lastScene?.swiftuiSlotRectPt {
             swiftuiBridge.updateViewport(sizePt: vp.size, scale: scale)
         }
-        swiftuiBridge.updateAppearance(lightMode: state.lightModeTarget)
+        swiftuiBridge.updateAppearance(lightMode: state.effectiveSwiftUIPreviewLightMode)
     }
 
     func selectPreviewURL(_ url: URL) {

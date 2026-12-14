@@ -1471,6 +1471,34 @@ public enum HitAction {
     case toggleReviewLinePin(sessionId: String, source: ReviewPinModel.Source, path: String, lineSide: String, lineNumber: Int, snippet: String)
     case insertReviewPinsToDraft
     case clearReviewPins
+    case swiftuiCycleAppearanceOverride
+}
+
+public enum SwiftUIPreviewAppearanceMode: String, Codable, Equatable, CaseIterable, Sendable {
+    case match
+    case dark
+    case light
+
+    public var label: String {
+        switch self {
+        case .match: return "Match"
+        case .dark: return "Dark"
+        case .light: return "Light"
+        }
+    }
+
+    /// Smart 1-click cycle: from `.match`, jumps immediately to the OPPOSITE of the workspace theme
+    /// so click 1 always produces an instant visible preview change with zero no-op clicks.
+    public func next(workspaceIsLight: Bool) -> SwiftUIPreviewAppearanceMode {
+        switch self {
+        case .match:
+            return workspaceIsLight ? .dark : .light
+        case .light:
+            return workspaceIsLight ? .match : .dark
+        case .dark:
+            return workspaceIsLight ? .light : .match
+        }
+    }
 }
 
 // MARK: - Multi-Line Review Pinning Models
@@ -2473,6 +2501,20 @@ public final class WorkspaceState: @unchecked Sendable {
     public var swiftuiSimulators: [SimulatorDeviceInfo] = []
     public var selectedSimulatorUDID: String? = nil
     public var simulatorAppearanceLight: Bool? = nil
+    /// Live appearance override for SwiftUI Artifacts and `#Previews` (`.match` follows workspace theme).
+    public var swiftuiAppearanceOverride: SwiftUIPreviewAppearanceMode = .match
+
+    /// Effective Dark/Light appearance sent to `SwiftUIPreviewBridge` without clobbering user overrides.
+    public var effectiveSwiftUIPreviewLightMode: Bool {
+        if swiftuiPreviewMode == .simulator, let simLight = simulatorAppearanceLight {
+            return simLight
+        }
+        switch swiftuiAppearanceOverride {
+        case .match: return lightModeTarget
+        case .dark: return false
+        case .light: return true
+        }
+    }
     /// Active host-owned human Simulator grants (`GET /api/swiftui/simulators/grants`).
     public var simGrants: [SimGrantModel] = []
     /// Discovered local SwiftPM `.executableTarget` items for the active session's cwd (never auto-executed).

@@ -2172,6 +2172,16 @@ public final class WorkspaceController {
             state.clearCurrentReviewPins()
             state.markDirty()
 
+        case .swiftuiCycleAppearanceOverride:
+            state.swiftuiAppearanceOverride = state.swiftuiAppearanceOverride.next(workspaceIsLight: state.lightModeTarget)
+            hostDelegate?.setSwiftUISimulatorAppearance(lightMode: state.effectiveSwiftUIPreviewLightMode)
+            let modeDesc = state.swiftuiAppearanceOverride == .match
+                ? "Preview appearance: Match workspace"
+                : "Preview appearance: \(state.swiftuiAppearanceOverride.label)"
+            state.composerStatusNote = modeDesc
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.markDirty()
+
         case .artifactArea:
             break
         }

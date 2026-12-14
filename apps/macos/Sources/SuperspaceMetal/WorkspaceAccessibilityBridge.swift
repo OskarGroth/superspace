@@ -726,6 +726,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "review-pins-insert", title: explicit ?? "Insert pinned lines into draft", approvalSnapshot: nil)
         case .clearReviewPins:
             return ButtonDescriptor(key: "review-pins-clear", title: explicit ?? "Clear pinned review lines", approvalSnapshot: nil)
+        case .swiftuiCycleAppearanceOverride:
+            return ButtonDescriptor(key: "swiftui-appearance-cycle", title: explicit ?? "Cycle preview appearance", approvalSnapshot: nil)
         }
     }
 
@@ -1034,6 +1036,7 @@ final class WorkspaceAccessibilityBridge {
             return sid1 == sid2 && src1 == src2 && p1 == p2 && side1 == side2 && ln1 == ln2
         case (.insertReviewPinsToDraft, .insertReviewPinsToDraft): return true
         case (.clearReviewPins, .clearReviewPins): return true
+        case (.swiftuiCycleAppearanceOverride, .swiftuiCycleAppearanceOverride): return true
         default:
             return false
         }

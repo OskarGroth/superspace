@@ -11448,4 +11448,46 @@ final class SuperspaceCoreTests: XCTestCase {
             }), "FileViewerView must render Review Pin Tray when pins exist")
         }
     }
+
+    func testM17SwiftUIPreviewAppearanceOverrideSmartCycleAndEffectiveLightMode() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        let selection = NativeTextSelectionController()
+        let ctrl = WorkspaceController(state: state, selection: selection)
+
+        // Dark Obsidian workspace: Match (false) -> click 1 jumps immediately to Light (true) -> Dark (false) -> Match (false)
+        state.setLightMode(false)
+        state.swiftuiPreviewMode = .projectPreview
+        XCTAssertEqual(state.swiftuiAppearanceOverride, .match)
+        XCTAssertFalse(state.effectiveSwiftUIPreviewLightMode)
+
+        ctrl.handle(action: .swiftuiCycleAppearanceOverride)
+        XCTAssertEqual(state.swiftuiAppearanceOverride, .light)
+        XCTAssertTrue(state.effectiveSwiftUIPreviewLightMode)
+
+        ctrl.handle(action: .swiftuiCycleAppearanceOverride)
+        XCTAssertEqual(state.swiftuiAppearanceOverride, .dark)
+        XCTAssertFalse(state.effectiveSwiftUIPreviewLightMode)
+
+        ctrl.handle(action: .swiftuiCycleAppearanceOverride)
+        XCTAssertEqual(state.swiftuiAppearanceOverride, .match)
+        XCTAssertFalse(state.effectiveSwiftUIPreviewLightMode)
+
+        // Light Opal workspace: Match (true) -> click 1 jumps immediately to Dark (false) -> Light (true) -> Match (true)
+        state.setLightMode(true)
+        XCTAssertTrue(state.effectiveSwiftUIPreviewLightMode)
+        ctrl.handle(action: .swiftuiCycleAppearanceOverride)
+        XCTAssertEqual(state.swiftuiAppearanceOverride, .dark)
+        XCTAssertFalse(state.effectiveSwiftUIPreviewLightMode)
+        ctrl.handle(action: .swiftuiCycleAppearanceOverride)
+        XCTAssertEqual(state.swiftuiAppearanceOverride, .light)
+        XCTAssertTrue(state.effectiveSwiftUIPreviewLightMode)
+        ctrl.handle(action: .swiftuiCycleAppearanceOverride)
+        XCTAssertEqual(state.swiftuiAppearanceOverride, .match)
+        XCTAssertTrue(state.effectiveSwiftUIPreviewLightMode)
+
+        // Simulator override remains honored independently without being clobbered by workspace theme
+        state.swiftuiPreviewMode = .simulator
+        state.simulatorAppearanceLight = false
+        XCTAssertFalse(state.effectiveSwiftUIPreviewLightMode)
+    }
 }

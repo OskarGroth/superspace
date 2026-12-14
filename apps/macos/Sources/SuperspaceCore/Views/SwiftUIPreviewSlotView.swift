@@ -172,6 +172,9 @@ public enum SwiftUIPreviewSlotView {
                 drawRightPill(state.swiftuiShowSource ? "Preview" : "Code", active: state.swiftuiShowSource, action: .swiftuiToggleShowSource)
                 if isApproved && !state.swiftuiShowSource && phase == .running && hasLiveTex {
                     drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap SwiftUI preview to chat")
+                    let isOverridden = state.swiftuiAppearanceOverride != .match
+                    let appLabel = isOverridden ? state.swiftuiAppearanceOverride.label : (state.lightModeTarget ? "Light" : "Dark")
+                    drawRightPill(appLabel, active: isOverridden, action: .swiftuiCycleAppearanceOverride, accessibilityLabel: "Preview appearance: \(state.swiftuiAppearanceOverride.label)")
                 }
                 if let undo = state.undoableArtifactEdit, undo.artifactId == art.id {
                     drawRightPill("Undo", active: false, action: .undoArtifactRevision(artifactId: undo.artifactId, targetRevision: undo.previousRevision, expectedRevision: undo.currentRevision))
@@ -186,6 +189,9 @@ public enum SwiftUIPreviewSlotView {
                 }
                 if phase == .running && hasLiveTex {
                     drawRightPill("Snap", active: false, action: .snapSwiftUIPreviewToChat, accessibilityLabel: "Snap SwiftUI preview to chat")
+                    let isOverridden = state.swiftuiAppearanceOverride != .match
+                    let appLabel = isOverridden ? state.swiftuiAppearanceOverride.label : (state.lightModeTarget ? "Light" : "Dark")
+                    drawRightPill(appLabel, active: isOverridden, action: .swiftuiCycleAppearanceOverride, accessibilityLabel: "Preview appearance: \(state.swiftuiAppearanceOverride.label)")
                 }
             } else {
                 drawRightPill("Scan", active: false, action: .swiftuiRefreshProjectPreviews)
