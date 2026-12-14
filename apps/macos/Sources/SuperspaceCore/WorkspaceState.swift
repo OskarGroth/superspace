@@ -3196,6 +3196,7 @@ public final class WorkspaceState: @unchecked Sendable {
                 let wouldOverflowSlots = !companionSlots.contains(needed) && companionSlots.count >= 2 && !canReplaceScratchpad
                 if wouldOverflowSlots || slotAlreadyOccupiedByOtherContent {
                     pendingPeekOffer = (artifactId: art.id, title: art.title, kind: art.kind)
+                    triggerProofReadyGlance()
                     markDirty()
                     return
                 }
@@ -3205,8 +3206,8 @@ public final class WorkspaceState: @unchecked Sendable {
             if pendingPeekOffer?.artifactId == art.id {
                 pendingPeekOffer = nil
             }
-            // Glance subtly rightward toward the newly materialized artifact on the open stage
-            triggerStageGlance(normX: 0.68, normY: 0.08, duration: 2.2)
+            // Finite proof-ready glance + completion nod toward the newly materialized artifact
+            triggerProofReadyGlance()
             if undoableArtifactEdit?.artifactId != art.id {
                 undoableArtifactEdit = nil
             }

@@ -3989,7 +3989,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.toggleCommandPalette()
             return true
         case "f":
-            if state.companionSlots.contains(.settings) && !state.composerFocused && !state.terminalFocused {
+            // Never steal ⌘F from active modals or an already-open thread Find bar
+            if !state.newSessionSheet.isOpen
+                && !state.pairHostSheet.isOpen
+                && !renderer.commandPalette.isOpen
+                && !renderer.selection.searchOpen
+                && state.companionSlots.contains(.settings)
+                && !state.composerFocused
+                && !state.terminalFocused {
                 controller.focusSettingsSearch()
             } else {
                 controller.toggleFindBar()
@@ -5630,6 +5637,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if state.webSlotFocused && osrBridge.isRunning {
             if !pasteStr.isEmpty {
                 osrBridge.sendPaste(pasteStr)
+            }
+            return
+        }
+        if state.settingsSearchFocused && state.companionSlots.contains(.settings) {
+            if !pasteStr.isEmpty {
+                let singleLine = pasteStr.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                state.settingsSearchQuery = String((state.settingsSearchQuery + singleLine).prefix(80))
+                state.settingsScrollY = 0
+                state.settingsScrollSpring.snap(to: 0)
+                state.markDirty()
             }
             return
         }

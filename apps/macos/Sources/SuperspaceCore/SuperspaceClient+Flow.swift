@@ -643,12 +643,24 @@ public extension SuperspaceClient {
             ]
         )
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code >= 200 && code < 300 {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let delivered = (obj?["delivered"] as? Bool) ?? true
+                let artObj = obj?["artifact"] as? [String: Any]
+                let pendingDelivery = (artObj?["reviewPendingDelivery"] as? Bool) ?? !delivered
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    s.composerStatusNote = pendingDelivery
+                        ? "Choice saved — waiting for session delivery"
+                        : "Choice confirmed"
+                    s.composerStatusExpiry = s.elapsedTime + 3.0
+                    s.markDirty()
+                }
                 await fetchSpaceSnapshot()
                 _ = await fetchFlowSnapshot()
-                return true
+                return !pendingDelivery
             }
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }

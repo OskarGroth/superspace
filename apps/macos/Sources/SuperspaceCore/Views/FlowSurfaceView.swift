@@ -462,26 +462,22 @@ public enum FlowSurfaceView {
             )
             cy += cardH + 8
         } else if item.kind == .approval || item.kind == .plan || item.kind == .question {
-            // Runtime approval / plan / question: require exact session, requestId, kind, and revision match
-            // (never fall back to `pendingRequests.first` which could expose another request's controls!).
+            // Runtime approval / plan / question: FAIL CLOSED — require exact session, requestId, known kind,
+            // AND non-empty matching revision before rendering inline actionable controls!
             let matchedPending: PendingRequestModel? = {
                 guard state.activeSessionId == item.sessionId,
-                      let rid = item.requestId, !rid.isEmpty else { return nil }
+                      let rid = item.requestId, !rid.isEmpty,
+                      !item.revision.isEmpty else { return nil }
                 return state.pendingRequests.first { req in
-                    guard req.requestId == rid else { return false }
-                    let kindMatches: Bool = {
-                        switch item.kind {
-                        case .plan: return req.kind == "plan"
-                        case .question: return req.kind == "question"
-                        case .approval: return req.kind != "plan" && req.kind != "question"
-                        default: return false
-                        }
-                    }()
-                    guard kindMatches else { return false }
-                    if !item.revision.isEmpty, let reqRev = req.revision, !reqRev.isEmpty {
-                        return reqRev == item.revision
+                    guard req.requestId == rid,
+                          let reqRev = req.revision, !reqRev.isEmpty,
+                          reqRev == item.revision else { return false }
+                    switch item.kind {
+                    case .plan: return req.kind == "plan"
+                    case .question: return req.kind == "question"
+                    case .approval: return req.kind == "tool" || req.kind == "permission" || req.kind == "approval"
+                    default: return false
                     }
-                    return true
                 }
             }()
 

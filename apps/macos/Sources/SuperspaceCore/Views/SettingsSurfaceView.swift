@@ -1150,7 +1150,8 @@ public enum SettingsSurfaceView {
 
         case .backdropAtmosphere:
             let styles: [BackdropStyle] = [.void, .aurora]
-            let selectedIdx = styles.firstIndex(of: backdrop.style) ?? 0
+            // Never falsely highlight Void when a legacy saved Contours backdrop is active (-1 = none selected).
+            let selectedIdx = styles.firstIndex(of: backdrop.style) ?? -1
             let rects = UIPrimitives.drawSegmentedControl(
                 ctx: ctx,
                 labels: styles.map(\.label),
@@ -1754,8 +1755,9 @@ public enum SettingsSurfaceView {
         switch mode {
         case "super", "bypassPermissions": return 0
         case "auto": return 1
+        case "default": return 2
         case "plan": return 3
-        default: return 2 // "default" / "Ask"
+        default: return -1 // e.g. "acceptEdits" — never understate privileges by highlighting "Ask"
         }
     }
 }

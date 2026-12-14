@@ -511,10 +511,24 @@ public final class WorkspaceController {
                 if !state.companionSlots.contains(.flow) {
                     state.toggleCompanionSlot(.flow)
                 }
+                if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
+                    state.activeFullscreenSlotIndex = flowIdx
+                }
                 state.toggleSpaceSummon()
                 hostDelegate?.syncPresentationMode(summoning: true)
             } else {
                 state.toggleCompanionSlot(kind)
+            }
+            // Clear stale Settings focus whenever Settings leaves the stage (prevents Return falling through to composer)
+            if !state.companionSlots.contains(.settings) {
+                state.settingsSearchFocused = false
+                if state.focusTarget == .settings {
+                    setFocus(.none)
+                }
+            }
+            // Clear stale Flow proof ownership whenever that slot leaves the layout
+            if let peeked = state.flowPeekedSlotKind, !state.companionSlots.contains(peeked) {
+                state.flowPeekedSlotKind = nil
             }
             if kind == .flow {
                 if state.companionSlots.contains(.flow) {
@@ -1189,7 +1203,13 @@ public final class WorkspaceController {
                 )
                 peekFlowProof(proof)
             } else {
+                let hadAppWindow = state.hasAppWindowSlotOpen
                 state.selectArtifact(offer.artifactId)
+                if hadAppWindow && !state.hasAppWindowSlotOpen {
+                    state.selectedAppWindowID = nil
+                    state.capturedAppWindow = nil
+                    state.onStopAppWindowCapture?()
+                }
                 hostDelegate?.syncOSRLifecycle()
                 state.markDirty()
             }
@@ -1306,12 +1326,14 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .setPermissionMode(let mode):
-            state.activePermissionMode = mode
-            if let sid = activeSessionId {
-                client?.setPermissionMode(sessionId: sid, mode: mode)
+            if let sid = activeSessionId, let client {
+                // Keep UI honest: wait for host HTTP 2xx ack before updating `activePermissionMode` so rejected changes never stick
+                client.setPermissionMode(sessionId: sid, mode: mode)
+            } else {
+                state.activePermissionMode = mode
+                state.composerStatusNote = "Mode: \(permissionModeLabel(mode))"
+                state.composerStatusExpiry = state.elapsedTime + 2.5
             }
-            state.composerStatusNote = "Mode: \(permissionModeLabel(mode))"
-            state.composerStatusExpiry = state.elapsedTime + 2.5
             state.markDirty()
 
         case .setVoiceHoldToTalk(let enabled):

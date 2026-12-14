@@ -3984,15 +3984,11 @@ public final class SuperspaceClient: @unchecked Sendable {
         Task { [weak self] in
             guard let self,
                   let url = URL(string: "/api/workspace/mutate", relativeTo: self.baseURL) else { return }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            self.applyAuthHeaders(to: &req)
             let payload: [String: Any] = [
                 "spaceId": "main",
                 "patch": ["environment": trimmed]
             ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            let req = self.makeAuthenticatedPost(url: url, body: payload)
             _ = try? await self.session.data(for: req)
         }
     }
@@ -4029,11 +4025,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
 
             guard let url = targetURL else { return }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            self.applyAuthHeaders(to: &req)
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            let req = self.makeAuthenticatedPost(url: url, body: body)
 
             do {
                 let (data, resp) = try await self.session.data(for: req)

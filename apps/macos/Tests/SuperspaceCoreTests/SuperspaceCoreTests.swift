@@ -2184,7 +2184,11 @@ final class SuperspaceCoreTests: XCTestCase {
         let prefsURL = tmpDir.appendingPathComponent("preferences.json")
 
         let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let isolatedPrefsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-test-settings-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: isolatedPrefsURL) }
         let controller = WorkspaceController(state: state)
+        controller.preferencesURL = isolatedPrefsURL
         controller.preferencesURL = prefsURL
 
         var voiceChangeCallbacks = 0
@@ -6147,7 +6151,11 @@ final class SuperspaceCoreTests: XCTestCase {
 
     func testFocusOwnershipNonClobberingPendingPeekOffer() throws {
         let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let isolatedPrefsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-test-settings-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: isolatedPrefsURL) }
         let controller = WorkspaceController(state: state)
+        controller.preferencesURL = isolatedPrefsURL
 
         // Occupy both companion slots with Flow + Diffs
         state.companionSlots = [.flow, .diffs]
@@ -6401,7 +6409,11 @@ final class SuperspaceCoreTests: XCTestCase {
         let prefsURL = tmpDir.appendingPathComponent("preferences.json")
 
         let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let isolatedPrefsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-test-settings-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: isolatedPrefsURL) }
         let controller = WorkspaceController(state: state)
+        controller.preferencesURL = isolatedPrefsURL
         controller.preferencesURL = prefsURL
 
         controller.handle(action: .settingsSurfaceAction(.setCompanionVesselFinish(.bronze)))
@@ -6523,7 +6535,11 @@ final class SuperspaceCoreTests: XCTestCase {
         let sel = NativeTextSelectionController()
         let ctx = RenderContext(atlas: atlas, selection: sel)
         let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        let isolatedPrefsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-test-settings-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: isolatedPrefsURL) }
         let controller = WorkspaceController(state: state)
+        controller.preferencesURL = isolatedPrefsURL
 
         var auditionedPersona: VoiceReplyPersona? = nil
         state.onAuditionVoicePersona = { persona in

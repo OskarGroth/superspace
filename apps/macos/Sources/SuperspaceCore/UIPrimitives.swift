@@ -873,7 +873,7 @@ public enum UIPrimitives {
                 role: .regular,
                 sizePt: 11.1,
                 color: pal.textMuted,
-                opacity: opacity * 0.86,
+                opacity: opacity * mixFloat(0.90, 0.96, pal.light),
                 clipPx: clipPx
             )
         }
