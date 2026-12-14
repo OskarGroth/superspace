@@ -43,6 +43,7 @@ import {
   speakWebVoicePulse,
   stepFlowItemId,
   stopWebVoicePulse,
+  syncFlowWithdrawnArtifacts,
   toggleShowSnoozed,
   unsnoozeFlow,
 } from '../state/flow.ts';
@@ -60,6 +61,7 @@ interface FetchedRuntimeLive {
   revision: string;
   snapshotSeq: number;
   resumeSeq: number;
+  pendingVersion: string;
   live: LiveState | null;
   error?: string;
 }
@@ -189,6 +191,14 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const prevId = createMemo(() => stepFlowItemId(decisions(), selectedItem()?.id ?? null, -1));
   const nextId = createMemo(() => stepFlowItemId(decisions(), selectedItem()?.id ?? null, 1));
 
+  // Reconcile late-arriving artifact withdrawals when Flow removed an item before its artifact update arrived.
+  createEffect(
+    () => props.artifacts,
+    (arts) => {
+      syncFlowWithdrawnArtifacts(arts);
+    },
+  );
+
   // Clear local decision submission error when focused item or revision changes.
   createEffect(
     () => {
@@ -202,19 +212,26 @@ export function FlowSurface(props: FlowSurfaceProps) {
     },
   );
 
-  // Fetch fresh `/api/sessions/:id/live` strictly for host-owned runtime request items.
+  // Fetch fresh `/api/sessions/:id/live` strictly for host-owned runtime request items when visible in Focus mode.
   createEffect(
     () => {
       const cur = selectedItem();
+      const inFocus = displayMode() === 'focus';
       const needsLive = Boolean(
-        cur && (cur.kind === 'approval' || cur.kind === 'plan' || cur.kind === 'question') && cur.sessionId && cur.requestId,
+        inFocus &&
+          cur &&
+          (cur.kind === 'approval' || cur.kind === 'plan' || cur.kind === 'question') &&
+          cur.sessionId &&
+          cur.requestId,
       );
+      const pendingVersion = cur?.sessionId ? (props.sessions.get(cur.sessionId)?.pendingVersion ?? '') : '';
       return {
         sessionId: needsLive ? cur!.sessionId : '',
         requestId: needsLive ? (cur!.requestId ?? '') : '',
         revision: needsLive ? cur!.revision : '',
         snapshotSeq: props.snapshotSeq,
         resumeSeq: resumeSeq(),
+        pendingVersion,
         connected: props.connected,
       };
     },
@@ -242,6 +259,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
               revision: params.revision,
               snapshotSeq: params.snapshotSeq,
               resumeSeq: params.resumeSeq,
+              pendingVersion: params.pendingVersion,
               live,
             });
             setLoadingLive(false);
@@ -254,6 +272,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
               revision: params.revision,
               snapshotSeq: params.snapshotSeq,
               resumeSeq: params.resumeSeq,
+              pendingVersion: params.pendingVersion,
               live: null,
               error: (err as Error)?.message || 'Could not load request details',
             });
@@ -264,15 +283,23 @@ export function FlowSurface(props: FlowSurfaceProps) {
     },
   );
 
-  // Strict identity & revision matching: NEVER show stale controls for a different request or revision.
+  // Strict identity, visibility, wake-resume, and revision matching: NEVER arm or show stale controls.
   const matchedPendingRequest = createMemo<PendingRequest | undefined>(() => {
+    if (displayMode() !== 'focus') return undefined;
     const cur = selectedItem();
     const f = fetchedLive();
     if (!cur || !f || !props.connected) return undefined;
     if (f.sessionId !== cur.sessionId || f.requestId !== cur.requestId || f.revision !== cur.revision) {
       return undefined;
     }
-    if (f.snapshotSeq !== props.snapshotSeq) return undefined;
+    const curPendingVersion = props.sessions.get(cur.sessionId)?.pendingVersion ?? '';
+    if (
+      f.snapshotSeq !== props.snapshotSeq ||
+      f.resumeSeq !== resumeSeq() ||
+      f.pendingVersion !== curPendingVersion
+    ) {
+      return undefined;
+    }
     const req = f.live?.pending?.find((p) => p.requestId === cur.requestId);
     if (!req) return undefined;
     const reqRev = req.revision ?? String(req.since);
@@ -281,11 +308,12 @@ export function FlowSurface(props: FlowSurfaceProps) {
   });
 
   const activePendingKey = createMemo(() => {
-    if (anchoredOutcome()) return '';
+    if (displayMode() !== 'focus' || anchoredOutcome()) return '';
     const cur = selectedItem();
+    const f = fetchedLive();
     const req = matchedPendingRequest();
-    if (!cur || !req) return '';
-    return `${cur.sessionId}::${req.requestId}::${req.revision ?? ''}`;
+    if (!cur || !f || !req) return '';
+    return `${cur.sessionId}::${req.requestId}::${req.revision ?? ''}::${f.snapshotSeq}::${f.resumeSeq}::${f.pendingVersion}`;
   });
 
   // Preserve 450ms post-mount arming guard for runtime approvals so clicks can never misfire.
@@ -322,11 +350,37 @@ export function FlowSurface(props: FlowSurfaceProps) {
     ];
   });
 
-  // Structured Decision artifact & payload for the currently focused item.
-  const focusedDecisionArtifact = createMemo<Artifact | undefined>(() => {
+  // Structured Decision artifact & payload strictly bound to the focused Flow item's revision.
+  const rawFocusedDecisionArtifact = createMemo<Artifact | undefined>(() => {
     const cur = selectedItem();
     if (!cur || cur.kind !== 'decision' || !cur.artifactId) return undefined;
     return props.artifacts.get(cur.artifactId);
+  });
+
+  const focusedDecisionRevisionMismatch = createMemo(() => {
+    const cur = selectedItem();
+    const art = rawFocusedDecisionArtifact();
+    if (!cur || cur.kind !== 'decision' || !art) return false;
+    return String(art.revision) !== String(cur.revision);
+  });
+
+  // Trigger Flow resync if the artifact store moved ahead of the Flow snapshot revision.
+  createEffect(
+    () => {
+      const cur = selectedItem();
+      const art = rawFocusedDecisionArtifact();
+      if (!cur || !art || !focusedDecisionRevisionMismatch()) return '';
+      return `${cur.id}::${cur.revision}::${art.revision}`;
+    },
+    (mismatchKey) => {
+      if (mismatchKey) void refreshFlow(props.artifacts);
+    },
+  );
+
+  const focusedDecisionArtifact = createMemo<Artifact | undefined>(() => {
+    const art = rawFocusedDecisionArtifact();
+    if (!art || focusedDecisionRevisionMismatch()) return undefined;
+    return art;
   });
 
   const focusedDecisionPayload = createMemo(() => {
@@ -334,7 +388,14 @@ export function FlowSurface(props: FlowSurfaceProps) {
     return parseDecisionPayload(art?.content);
   });
 
-  const focusedDecisionWithdrawn = createMemo(() => isConfirmedWithdrawnArtifact(focusedDecisionArtifact()));
+  const focusedDecisionKey = createMemo(() => {
+    const art = focusedDecisionArtifact();
+    const p = focusedDecisionPayload();
+    if (!art || !p) return '';
+    return `${art.id}#${art.revision}`;
+  });
+
+  const focusedDecisionWithdrawn = createMemo(() => isConfirmedWithdrawnArtifact(rawFocusedDecisionArtifact()));
 
   const focusedDecisionSelectedOption = createMemo<string | undefined>(() => {
     const art = focusedDecisionArtifact();
@@ -353,11 +414,14 @@ export function FlowSurface(props: FlowSurfaceProps) {
   });
 
   const activeDecisionRetry = createMemo<PendingDecisionRetry | undefined>(() => {
-    const local = decRetry();
-    if (local) return local;
     const art = focusedDecisionArtifact();
+    if (!art || focusedDecisionWithdrawn()) return undefined;
+    const local = decRetry();
+    if (local && local.artifactId === art.id && local.body.expectedRevision === art.revision) {
+      return local;
+    }
     const p = focusedDecisionPayload();
-    if (!art || !art.reviewPendingDelivery || !art.reviewClientId || !p?.selectedOptionId) return undefined;
+    if (!art.reviewPendingDelivery || !art.reviewClientId || !p?.selectedOptionId) return undefined;
     return {
       artifactId: art.id,
       body: {
@@ -375,7 +439,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
     target: { id: string; revision: number; sessionId?: string },
     body: ReviewSubmitBody,
   ) => {
-    if (decBusy()) return;
+    if (decBusy() || !props.connected) return;
     setDecBusy(true);
     setDecError(undefined);
     try {
@@ -387,7 +451,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
           message: `Decision saved, but could not notify the session: ${res.deliveryError ?? 'session unavailable'}`,
         });
       } else {
-        setDecRetry(undefined);
+        setDecRetry((prev) => (prev && prev.artifactId === target.id ? undefined : prev));
         clearDecisionDraft(target.id, target.revision);
       }
       await refreshFlow(props.artifacts);
@@ -399,9 +463,16 @@ export function FlowSurface(props: FlowSurfaceProps) {
   };
 
   const handleConfirmDecision = async () => {
+    if (!props.connected || decBusy() || focusedDecisionWithdrawn() || focusedDecisionRevisionMismatch()) return;
+    const cur = selectedItem();
     const art = focusedDecisionArtifact();
     const optionId = focusedDecisionSelectedOption();
-    if (!art || !optionId || decBusy() || focusedDecisionWithdrawn()) return;
+    if (!cur || !art || !optionId) return;
+    if (String(art.revision) !== String(cur.revision)) {
+      setDecError('Decision updated — reviewing the latest revision.');
+      void refreshFlow(props.artifacts);
+      return;
+    }
     const note = focusedDecisionNote().trim();
     await submitDecisionBody(art, {
       action: 'decide',
@@ -983,12 +1054,25 @@ export function FlowSurface(props: FlowSurfaceProps) {
                                   </>
                                 }
                               >
-                                {/* Agent-authored structured Decision (strictly monochrome, never amber) */}
+                                {/* Agent-authored structured Decision (strictly monochrome, revision-keyed) */}
                                 <Show
-                                  when={focusedDecisionPayload()}
+                                  when={focusedDecisionKey()}
+                                  keyed
                                   fallback={
                                     <>
                                       <h2 class="flow-card-title">{item().title}</h2>
+                                      <Show when={focusedDecisionRevisionMismatch()}>
+                                        <div class="flow-banner" role="status">
+                                          <span>Syncing latest decision revision…</span>
+                                          <button
+                                            type="button"
+                                            class="flow-quiet-btn"
+                                            onClick={() => void refreshFlow(props.artifacts)}
+                                          >
+                                            Refresh
+                                          </button>
+                                        </div>
+                                      </Show>
                                       <Show when={item().summary}>
                                         <p class="flow-card-summary">{item().summary}</p>
                                       </Show>
@@ -1006,124 +1090,133 @@ export function FlowSurface(props: FlowSurfaceProps) {
                                     </>
                                   }
                                 >
-                                  {(payload) => (
-                                    <>
-                                      <h2 class="flow-card-title">{payload().question}</h2>
-                                      <Show when={payload().reason}>
-                                        {(reason) => <p class="flow-card-summary">{reason()}</p>}
-                                      </Show>
+                                  {(_revKey) => (
+                                    <Show when={focusedDecisionPayload()}>
+                                      {(payload) => (
+                                        <>
+                                          <h2 class="flow-card-title">{payload().question}</h2>
+                                          <Show when={payload().reason}>
+                                            {(reason) => <p class="flow-card-summary">{reason()}</p>}
+                                          </Show>
 
-                                      <Show when={payload().artifactId}>
-                                        {(compId) => (
-                                          <div class="flow-dec-actions">
-                                            <button
-                                              type="button"
-                                              class="flow-quiet-btn"
-                                              onClick={() => props.onOpenArtifact(compId())}
-                                            >
-                                              Peek comparison
-                                            </button>
-                                          </div>
-                                        )}
-                                      </Show>
-
-                                      <Show
-                                        when={!focusedDecisionWithdrawn()}
-                                        fallback={
-                                          <div class="flow-dec-withdrawn" role="status">
-                                            <span class="flow-dec-withdrawn-title">Resolved by worker</span>
-                                            <Show when={payload().withdrawnReason}>
-                                              {(reason) => (
-                                                <p class="flow-dec-withdrawn-reason">{reason()}</p>
-                                              )}
-                                            </Show>
-                                          </div>
-                                        }
-                                      >
-                                        <div
-                                          class="flow-dec-options"
-                                          role="radiogroup"
-                                          aria-label={payload().question}
-                                        >
-                                          <For each={payload().options}>
-                                            {(opt) => {
-                                              const isSelected = createMemo(
-                                                () => focusedDecisionSelectedOption() === opt.id,
-                                              );
-                                              return (
+                                          <Show when={payload().artifactId}>
+                                            {(compId) => (
+                                              <div class="flow-dec-actions">
                                                 <button
                                                   type="button"
-                                                  role="radio"
-                                                  aria-checked={isSelected() ? 'true' : 'false'}
-                                                  class={['flow-dec-option', { 'is-selected': isSelected() }]}
-                                                  disabled={decBusy()}
-                                                  onClick={() => {
-                                                    const art = focusedDecisionArtifact();
-                                                    if (art) setDecisionDraft(art.id, art.revision, opt.id);
-                                                  }}
+                                                  class="flow-quiet-btn"
+                                                  onClick={() => props.onOpenArtifact(compId())}
                                                 >
-                                                  <span class="flow-dec-radio" aria-hidden="true">
-                                                    <Show when={isSelected()}>
-                                                      <span class="flow-dec-radio-dot" />
-                                                    </Show>
-                                                  </span>
-                                                  <span class="flow-dec-opt-body">
-                                                    <span class="flow-dec-opt-top">
-                                                      <span class="flow-dec-opt-label">{opt.label}</span>
-                                                      <Show when={opt.recommended}>
-                                                        <span class="flow-dec-rec">Recommended</span>
-                                                      </Show>
-                                                    </span>
-                                                    <Show when={opt.description}>
-                                                      {(desc) => (
-                                                        <span class="flow-dec-opt-desc">{desc()}</span>
-                                                      )}
-                                                    </Show>
-                                                  </span>
+                                                  Peek comparison
                                                 </button>
-                                              );
-                                            }}
-                                          </For>
-                                        </div>
+                                              </div>
+                                            )}
+                                          </Show>
 
-                                        <input
-                                          type="text"
-                                          class="flow-dec-note"
-                                          placeholder="Optional note for the agent…"
-                                          value={focusedDecisionNote()}
-                                          disabled={decBusy()}
-                                          onInput={(e) => {
-                                            const art = focusedDecisionArtifact();
-                                            if (art) setDecisionNote(art.id, art.revision, e.currentTarget.value);
-                                          }}
-                                          onKeyDown={(e) => {
-                                            if (e.key === 'Enter' && !e.isComposing) {
-                                              e.preventDefault();
-                                              void handleConfirmDecision();
+                                          <Show
+                                            when={!focusedDecisionWithdrawn()}
+                                            fallback={
+                                              <div class="flow-dec-withdrawn" role="status">
+                                                <span class="flow-dec-withdrawn-title">Resolved by worker</span>
+                                                <Show when={payload().withdrawnReason}>
+                                                  {(reason) => (
+                                                    <p class="flow-dec-withdrawn-reason">{reason()}</p>
+                                                  )}
+                                                </Show>
+                                              </div>
                                             }
-                                          }}
-                                        />
-
-                                        <div class="flow-dec-actions">
-                                          <button
-                                            type="button"
-                                            class="flow-primary-btn"
-                                            disabled={decBusy() || !focusedDecisionSelectedOption() || !props.connected}
-                                            onClick={() => void handleConfirmDecision()}
                                           >
-                                            {decBusy() ? 'Saving…' : 'Confirm choice'}
-                                          </button>
-                                        </div>
-
-                                        <Show when={decError()}>
-                                          {(msg) => (
-                                            <div class="flow-banner is-error" role="alert">
-                                              <span>{msg()}</span>
+                                            <div
+                                              class="flow-dec-options"
+                                              role="radiogroup"
+                                              aria-label={payload().question}
+                                            >
+                                              <For each={payload().options}>
+                                                {(opt) => {
+                                                  const isSelected = createMemo(
+                                                    () => focusedDecisionSelectedOption() === opt.id,
+                                                  );
+                                                  return (
+                                                    <button
+                                                      type="button"
+                                                      role="radio"
+                                                      aria-checked={isSelected() ? 'true' : 'false'}
+                                                      class={['flow-dec-option', { 'is-selected': isSelected() }]}
+                                                      disabled={decBusy()}
+                                                      onClick={() => {
+                                                        const art = focusedDecisionArtifact();
+                                                        if (art) setDecisionDraft(art.id, art.revision, opt.id);
+                                                      }}
+                                                    >
+                                                      <span class="flow-dec-radio" aria-hidden="true">
+                                                        <Show when={isSelected()}>
+                                                          <span class="flow-dec-radio-dot" />
+                                                        </Show>
+                                                      </span>
+                                                      <span class="flow-dec-opt-body">
+                                                        <span class="flow-dec-opt-top">
+                                                          <span class="flow-dec-opt-label">{opt.label}</span>
+                                                          <Show when={opt.recommended}>
+                                                            <span class="flow-dec-rec">Recommended</span>
+                                                          </Show>
+                                                        </span>
+                                                        <Show when={opt.description}>
+                                                          {(desc) => (
+                                                            <span class="flow-dec-opt-desc">{desc()}</span>
+                                                          )}
+                                                        </Show>
+                                                      </span>
+                                                    </button>
+                                                  );
+                                                }}
+                                              </For>
                                             </div>
-                                          )}
-                                        </Show>
-                                      </Show>
-                                    </>
+
+                                            <input
+                                              type="text"
+                                              class="flow-dec-note"
+                                              placeholder="Optional note for the agent…"
+                                              value={focusedDecisionNote()}
+                                              disabled={decBusy()}
+                                              onInput={(e) => {
+                                                const art = focusedDecisionArtifact();
+                                                if (art) setDecisionNote(art.id, art.revision, e.currentTarget.value);
+                                              }}
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter' && !e.isComposing && props.connected) {
+                                                  e.preventDefault();
+                                                  void handleConfirmDecision();
+                                                }
+                                              }}
+                                            />
+
+                                            <div class="flow-dec-actions">
+                                              <button
+                                                type="button"
+                                                class="flow-primary-btn"
+                                                disabled={
+                                                  decBusy() ||
+                                                  !focusedDecisionSelectedOption() ||
+                                                  !props.connected ||
+                                                  focusedDecisionRevisionMismatch()
+                                                }
+                                                onClick={() => void handleConfirmDecision()}
+                                              >
+                                                {decBusy() ? 'Saving…' : 'Confirm choice'}
+                                              </button>
+                                            </div>
+
+                                            <Show when={decError()}>
+                                              {(msg) => (
+                                                <div class="flow-banner is-error" role="alert">
+                                                  <span>{msg()}</span>
+                                                </div>
+                                              )}
+                                            </Show>
+                                          </Show>
+                                        </>
+                                      )}
+                                    </Show>
                                   )}
                                 </Show>
                               </Show>

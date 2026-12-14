@@ -83,6 +83,7 @@ import { UserMenu } from './UserMenu.tsx';
 import {
   ColumnsIcon,
   GitDiffIcon,
+  LayersIcon,
   PanelLeftIcon,
   PlusIcon,
   SearchIcon,
@@ -653,11 +654,11 @@ export function OrbitalStage(props: OrbitalStageProps) {
     const targetItem = orbitalItems().find((i) => i.artifact.id === artifactId);
     if (targetItem) {
       const slot = buildSlotForItem(targetItem);
+      // Peek strictly without mutating durable WorkspaceSpec / Undo history or evicting companions.
       if (solved().capacity === 1) {
         setTransientSlot(slot);
       } else {
-        const { slots, mode } = toggleStackSlot(effectiveSlots(), slot, primarySlot(), activeSpec().mode);
-        props.onMutateWorkspace?.({ slots, mode });
+        enterImmersive(slot);
       }
       return;
     }
@@ -673,8 +674,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
     if (solved().capacity === 1) {
       setTransientSlot(slot);
     } else {
-      const { slots, mode } = toggleStackSlot(effectiveSlots(), slot, primarySlot(), activeSpec().mode);
-      props.onMutateWorkspace?.({ slots, mode });
+      enterImmersive(slot);
     }
   };
 
@@ -691,8 +691,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
       if (solved().capacity === 1) {
         setTransientSlot(slot);
       } else {
-        const { slots, mode } = toggleStackSlot(effectiveSlots(), slot, primarySlot(), activeSpec().mode);
-        props.onMutateWorkspace?.({ slots, mode });
+        enterImmersive(slot);
       }
       return;
     }
@@ -1281,7 +1280,10 @@ export function OrbitalStage(props: OrbitalStageProps) {
                 else openFlow('focus');
               }}
             >
-              <Show when={flowNeedsYouCount() > 0}>
+              <Show
+                when={flowNeedsYouCount() > 0}
+                fallback={<LayersIcon size={13} />}
+              >
                 <span class="orbital-triage-dot" aria-hidden="true" />
               </Show>
               <span class="orbital-tool-label">Flow</span>
@@ -1360,6 +1362,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
               fallbackSessionId={diffSessionId()}
               onSelectSession={focusSession}
               onOpenCompanionSession={handleOpenCompanionSession}
+              onPeekArtifact={handleOpenArtifact}
               onReturnToThread={activeTransient() ? () => clearTransientSlot() : undefined}
               onUpdateContent={(artId, content) => props.onUpdateContent(artId, content)}
               onTogglePin={handleTogglePin}

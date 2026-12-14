@@ -138,7 +138,7 @@ export function DecisionPane(props: {
   const [pendingRetry, setPendingRetry] = createSignal<ReviewSubmitBody | undefined>(undefined);
   const [deliveryWarn, setDeliveryWarn] = createSignal<string | undefined>(undefined);
 
-  // Clear local draft selection whenever the decision artifact or its revision changes.
+  // Clear local draft & retry state whenever the decision artifact or its revision changes.
   createEffect(
     () => `${props.artifact.id}#${props.artifact.revision}`,
     () => {
@@ -146,6 +146,8 @@ export function DecisionPane(props: {
       setNote('');
       setReopening(false);
       setError(undefined);
+      setPendingRetry(undefined);
+      setDeliveryWarn(undefined);
     },
     { defer: true },
   );
@@ -158,6 +160,7 @@ export function DecisionPane(props: {
   });
 
   const durableRetryBody = createMemo<ReviewSubmitBody | undefined>(() => {
+    if (isWithdrawn()) return undefined;
     const local = pendingRetry();
     if (local) return local;
     if (!props.artifact.reviewPendingDelivery || !props.artifact.reviewClientId) return undefined;
@@ -173,6 +176,7 @@ export function DecisionPane(props: {
   });
 
   const durableDeliveryWarn = createMemo(() => {
+    if (isWithdrawn()) return undefined;
     if (deliveryWarn()) return deliveryWarn();
     if (props.artifact.reviewPendingDelivery) {
       return 'Decision saved, but the session has not received it yet.';

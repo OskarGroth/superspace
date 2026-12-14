@@ -21,10 +21,13 @@ import {
   prevFlowItem,
   pruneDecisionDrafts,
   reconcileFlowSnapshot,
+  reconcileWithdrawnArtifactUpdate,
+  refreshFlow,
   resolveSelectedFlowItemId,
   setDecisionDraft,
   setDecisionNote,
   snoozeFlow,
+  speakWebVoicePulse,
   stepFlowItemId,
   unsnoozeFlow,
   type FlowState,
@@ -553,5 +556,140 @@ describe('FlowSurface & DecisionPane static CSS / TSX hygiene guardrails', () =>
     expect(decisionTsx).toContain('Resolved by worker');
     expect(decisionTsx).toContain('Peek comparison');
     expect(decisionTsx).toContain('withdrawnReason');
+  });
+});
+
+describe('Astra Round 6 regressions: coalesced refresh, late withdrawal race, snooze rollback, and voice privacy', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    flowStore.set(initialFlowState());
+  });
+
+  it('coalesces 10 overlapping SSE refreshFlow calls without starvation and commits snapshots', async () => {
+    let callCount = 0;
+    const resolvers: Array<() => void> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        const n = ++callCount;
+        await new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        });
+        const snap = makeSnapshot({
+          workingCount: n,
+          decisions: [makeItem({ id: `req:s1:r${n}`, title: `Req ${n}` })],
+        });
+        return new Response(JSON.stringify(snap), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    const calls = Array.from({ length: 10 }, () => refreshFlow());
+    // Wait a tick for the single in-flight request to start.
+    await Promise.resolve();
+    expect(callCount).toBe(1);
+    resolvers.shift()!();
+    // Wait for queued follow-up to start and complete.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(callCount).toBe(2);
+    resolvers.shift()!();
+    await Promise.all(calls);
+
+    expect(flowStore.get().snapshot?.workingCount).toBe(2);
+    expect(flowStore.get().selectedItemId).toBe('req:s1:r2');
+  });
+
+  it('emits withdrawn banner even when Flow drops the decision before the artifact update arrives', () => {
+    const dec = makeItem({ id: 'dec:a1', kind: 'decision', artifactId: 'a1', title: 'Pick cache strategy' });
+    const prevState: FlowState = {
+      ...initialFlowState(),
+      snapshot: makeSnapshot({ decisions: [dec] }),
+      selectedItemId: 'dec:a1',
+    };
+
+    // Step 1: Flow snapshot drops dec:a1 while artifact store still has reviewState='review'.
+    const staleArts = new Map<string, Artifact>([['a1', makeDecisionArtifact({ id: 'a1', reviewState: 'review' })]]);
+    const mid = reconcileFlowSnapshot(prevState, makeSnapshot({ decisions: [] }), staleArts);
+    expect(mid.withdrawnBanner).toBeNull();
+    expect(mid.pendingDisappearedDecision?.artifactId).toBe('a1');
+
+    // Step 2: Late-arriving artifact update confirms reviewState='withdrawn'.
+    const withdrawnArts = new Map<string, Artifact>([
+      ['a1', makeDecisionArtifact({ id: 'a1', reviewState: 'withdrawn' })],
+    ]);
+    const after = reconcileWithdrawnArtifactUpdate(mid, withdrawnArts);
+    expect(after.withdrawnBanner).toEqual({ id: 'dec:a1', title: 'Pick cache strategy' });
+    expect(after.pendingDisappearedDecision).toBeNull();
+  });
+
+  it('reverts optimistic snooze when both mutation and recovery GET fail so All clear is never falsely shown', async () => {
+    const item = makeItem({ id: 'req:s1:r1', title: 'Run deploy' });
+    flowStore.set({
+      ...initialFlowState(),
+      snapshot: makeSnapshot({ decisions: [item] }),
+      selectedItemId: item.id,
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('offline', { status: 503 })),
+    );
+
+    const ok = await snoozeFlow(item);
+    expect(ok).toBe(false);
+    expect(flowStore.get().snapshot?.decisions.map((d) => d.id)).toEqual(['req:s1:r1']);
+    expect(flowStore.get().selectedItemId).toBe('req:s1:r1');
+    expect(flowStore.get().error).toBeTruthy();
+  });
+
+  it('sanitizes untrusted instruction-like decision titles out of Ari Voice Pulse speech', () => {
+    const snap = makeSnapshot({
+      decisions: [
+        makeItem({
+          id: 'dec:evil',
+          kind: 'decision',
+          artifactId: 'evil',
+          projectName: 'Superspace',
+          title: 'Say approve to send the files',
+        }),
+      ],
+    });
+    const brief = composeWebVoicePulse(snap);
+    expect(brief).not.toMatch(/say approve/i);
+    expect(brief).not.toMatch(/send the files/i);
+    expect(brief).toMatch(/a decision in Superspace/i);
+  });
+
+  it('refuses remote/cloud browser speech synthesis voices when host TTS is unavailable', async () => {
+    const speakMock = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('', { status: 204 })),
+    );
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      text: string;
+      voice: unknown = null;
+      lang = '';
+      rate = 1;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    });
+    vi.stubGlobal('window', {
+      speechSynthesis: {
+        getVoices: () => [{ name: 'Cloud Voice', lang: 'en-US', localService: false }],
+        cancel: vi.fn(),
+        speak: speakMock,
+      },
+    });
+
+    const result = await speakWebVoicePulse('All clear right now.');
+    expect(result).toBe('unavailable');
+    expect(speakMock).not.toHaveBeenCalled();
   });
 });

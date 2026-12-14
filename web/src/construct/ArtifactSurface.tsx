@@ -209,6 +209,7 @@ export interface ArtifactSurfaceProps {
   onUpdateContent: (content: string) => Promise<void>;
   onSelectSession?: (sessionId: string) => void;
   onOpenCompanionSession?: (sessionId: string) => void;
+  onPeekArtifact?: (artifactId: string) => void;
   onReview?: ReviewSubmitFn;
   onSendIntent?: (sourceTitle: string, intent: ArtifactIntent, expectedTargetSessionId?: string) => void;
   targetSessionId?: string;
@@ -376,7 +377,14 @@ export function ArtifactSurface(props: ArtifactSurfaceProps) {
           </Match>
           <Match when={props.artifact.kind === 'decision'}>
             <Show when={props.artifact.id} keyed>
-              {(_decId) => <DecisionPane artifact={props.artifact} mode="pane" onReview={props.onReview} />}
+              {(_decId) => (
+                <DecisionPane
+                  artifact={props.artifact}
+                  mode="pane"
+                  onReview={props.onReview}
+                  onPeekArtifact={props.onPeekArtifact}
+                />
+              )}
             </Show>
           </Match>
           <Match when={props.artifact.kind === 'visual'}>

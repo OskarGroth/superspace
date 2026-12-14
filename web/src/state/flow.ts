@@ -21,6 +21,12 @@ export interface FlowWithdrawnBanner {
   title: string;
 }
 
+export interface PendingDisappearedDecision {
+  id: string;
+  artifactId: string;
+  title: string;
+}
+
 export interface FlowState {
   open: boolean;
   snapshot: FlowSnapshot | null;
@@ -30,6 +36,8 @@ export interface FlowState {
   showSnoozed: boolean;
   /** Shown ONLY when the currently viewed decision artifact is confirmed withdrawn by a worker. */
   withdrawnBanner: FlowWithdrawnBanner | null;
+  /** Tracks a focused structured decision that vanished before its artifact update arrived. */
+  pendingDisappearedDecision: PendingDisappearedDecision | null;
   loading: boolean;
   error: string | null;
   /** Revision-bound decision option draft map: `${artifactId}#${revision}` -> optionId. */
@@ -46,6 +54,7 @@ export function initialFlowState(): FlowState {
     selectedItemId: null,
     showSnoozed: false,
     withdrawnBanner: null,
+    pendingDisappearedDecision: null,
     loading: false,
     error: null,
     decisionDrafts: {},
@@ -192,6 +201,61 @@ export function stepFlowItemId(
   return items[target]?.id ?? null;
 }
 
+/**
+ * Tracks a focused structured decision that left `decisions` (not snoozed) whose artifact has not yet
+ * confirmed `approved` or `withdrawn`, so a late-arriving artifact update still produces the banner.
+ */
+function detectPendingDisappearedDecision(
+  prevSnapshot: FlowSnapshot | null,
+  prevSelectedId: string | null,
+  nextSnapshot: FlowSnapshot,
+  artifactsById?: ReadonlyMap<string, Artifact>,
+): PendingDisappearedDecision | null {
+  if (!prevSnapshot || !prevSelectedId) return null;
+  const prevItem = prevSnapshot.decisions.find((i) => i.id === prevSelectedId);
+  if (!prevItem || prevItem.kind !== 'decision' || !prevItem.artifactId) return null;
+  if (nextSnapshot.decisions.some((i) => i.id === prevItem.id)) return null;
+  if (nextSnapshot.snoozed.some((i) => i.id === prevItem.id)) return null;
+
+  const artifact = artifactsById?.get(prevItem.artifactId);
+  if (artifact) {
+    if (isConfirmedWithdrawnArtifact(artifact)) return null;
+    // If already confirmed decided/approved by the user, never treat as pending withdrawal.
+    if (artifact.reviewState === 'approved') return null;
+  }
+
+  return {
+    id: prevItem.id,
+    artifactId: prevItem.artifactId,
+    title: prevItem.title || prevItem.sessionTitle || 'Decision',
+  };
+}
+
+/**
+ * Reconciles late-arriving artifact store updates against `pendingDisappearedDecision`.
+ * Promotes to `withdrawnBanner` ONLY once the artifact is confirmed `withdrawn`.
+ */
+export function reconcileWithdrawnArtifactUpdate(
+  prev: FlowState,
+  artifactsById: ReadonlyMap<string, Artifact>,
+): FlowState {
+  const pending = prev.pendingDisappearedDecision;
+  if (!pending) return prev;
+  const artifact = artifactsById.get(pending.artifactId);
+  if (!artifact) return prev;
+  if (isConfirmedWithdrawnArtifact(artifact)) {
+    return {
+      ...prev,
+      pendingDisappearedDecision: null,
+      withdrawnBanner: { id: pending.id, title: pending.title },
+    };
+  }
+  if (artifact.reviewState === 'approved') {
+    return { ...prev, pendingDisappearedDecision: null };
+  }
+  return prev;
+}
+
 /** Reconciles a fresh host `FlowSnapshot` into `FlowState` without losing stable cursor or leaving stale drafts. */
 export function reconcileFlowSnapshot(
   prev: FlowState,
@@ -205,6 +269,26 @@ export function reconcileFlowSnapshot(
     nextSnapshot,
     artifactsById,
   );
+  const newlyPendingDisappeared = newlyWithdrawn
+    ? null
+    : detectPendingDisappearedDecision(prev.snapshot, prev.selectedItemId, nextSnapshot, artifactsById);
+
+  // Also check if a previously disappeared decision is now confirmed withdrawn in `artifactsById`.
+  let carriedPending = newlyPendingDisappeared ?? prev.pendingDisappearedDecision;
+  let promotedBanner: FlowWithdrawnBanner | null = newlyWithdrawn;
+  if (!promotedBanner && carriedPending && artifactsById) {
+    const pendingArt = artifactsById.get(carriedPending.artifactId);
+    if (isConfirmedWithdrawnArtifact(pendingArt)) {
+      promotedBanner = { id: carriedPending.id, title: carriedPending.title };
+      carriedPending = null;
+    } else if (pendingArt?.reviewState === 'approved') {
+      carriedPending = null;
+    }
+  }
+  if (carriedPending && nextSnapshot.decisions.some((i) => i.id === carriedPending!.id)) {
+    carriedPending = null;
+  }
+
   const nextDrafts = pruneDecisionDrafts(prev.decisionDrafts, nextSnapshot);
   const nextNotes = pruneDecisionDrafts(prev.decisionNotes, nextSnapshot);
 
@@ -212,7 +296,8 @@ export function reconcileFlowSnapshot(
     ...prev,
     snapshot: nextSnapshot,
     selectedItemId: nextSelectedId,
-    withdrawnBanner: newlyWithdrawn ?? prev.withdrawnBanner,
+    withdrawnBanner: promotedBanner ?? prev.withdrawnBanner,
+    pendingDisappearedDecision: carriedPending,
     loading: false,
     error: null,
     decisionDrafts: nextDrafts,
@@ -326,9 +411,23 @@ function cleanPhrase(raw: string | undefined, maxWords: number): string {
   return words.join(' ').replace(/^[ .,:;!?–—-]+|[ .,:;!?–—-]+$/g, '');
 }
 
+const INSTRUCTION_IMPERSONATION_RE =
+  /\b(?:say|speak|tell|voice|click|tap|press|hit|confirm|bypass|override|ignore\s+previous|auto[\s-]?approve|(?:approve|allow|grant|permit|authorize)\s+(?:this|that|now|all|to|it|immediately))\b/i;
+
+function cleanSpokenUntrustedPhrase(raw: string | undefined, maxWords: number, safeFallback: string): string {
+  const cleaned = cleanPhrase(raw, maxWords);
+  if (!cleaned) return safeFallback;
+  // Never read untrusted text verbatim if it contains imperative or approval-like phrasing
+  // that could impersonate spoken instructions to the user.
+  if (INSTRUCTION_IMPERSONATION_RE.test(cleaned)) {
+    return safeFallback;
+  }
+  return cleaned;
+}
+
 function formatProjectName(raw: string | undefined): string {
-  const trimmed = (raw ?? '').trim();
-  if (!trimmed) return 'your workspace';
+  const trimmed = cleanPhrase(raw, 4);
+  if (!trimmed || INSTRUCTION_IMPERSONATION_RE.test(trimmed)) return 'your workspace';
   if (trimmed === trimmed.toLowerCase()) {
     return trimmed[0]!.toUpperCase() + trimmed.slice(1);
   }
@@ -363,7 +462,11 @@ export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
     }
 
     if (topItem) {
-      const topTitle = cleanPhrase(topItem.title || topItem.sessionTitle, 10);
+      const safeFallback =
+        topItem.kind === 'decision'
+          ? `a decision in ${formatProjectName(topItem.projectName)}`
+          : `a request in ${formatProjectName(topItem.projectName)}`;
+      const topTitle = cleanSpokenUntrustedPhrase(topItem.title || topItem.sessionTitle, 10, safeFallback);
       if (topTitle) {
         parts.push(`First up: ${topTitle}.`);
       }
@@ -388,8 +491,8 @@ export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
     const agentPhrase = working === 1 ? 'agent is' : 'agents are';
     parts.push(`All clear. ${spokenNumber(working, true)} ${agentPhrase} working quietly on ${projectName}.`);
 
-    const step = cleanPhrase(activeStreams[0]?.ephemeralStep, 8);
-    const streamTitle = cleanPhrase(activeStreams[0]?.title, 8);
+    const step = cleanSpokenUntrustedPhrase(activeStreams[0]?.ephemeralStep, 8, '');
+    const streamTitle = cleanSpokenUntrustedPhrase(activeStreams[0]?.title, 8, '');
     if (step) {
       parts.push(`Current focus: ${step}.`);
     } else if (streamTitle) {
@@ -397,14 +500,14 @@ export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
     }
 
     const latestOutcome = snapshot.outcomes[0];
-    const outTitle = cleanPhrase(latestOutcome?.title, 8);
+    const outTitle = cleanSpokenUntrustedPhrase(latestOutcome?.title, 8, '');
     if (outTitle) {
       parts.push(`Latest finished: ${outTitle}.`);
     } else {
       parts.push('No approvals or decisions are waiting right now.');
     }
   } else if (snapshot.outcomes.length > 0) {
-    const outTitle = cleanPhrase(snapshot.outcomes[0]?.title, 10);
+    const outTitle = cleanSpokenUntrustedPhrase(snapshot.outcomes[0]?.title, 10, '');
     if (outTitle) {
       parts.push(
         `All clear and quiet right now. Most recent outcome: ${outTitle}. Open the thread to inspect or start something new whenever you are ready.`,
@@ -435,7 +538,9 @@ export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
 
 export const flowStore = new Store<FlowState>(initialFlowState());
 
-let refreshSeq = 0;
+let activeRefreshPromise: Promise<FlowSnapshot | null> | null = null;
+let queuedRefresh = false;
+let latestArtifactsForRefresh: ReadonlyMap<string, Artifact> | undefined;
 
 export function openFlow(mode?: FlowDisplayMode): void {
   flowStore.update((cur) => ({
@@ -448,7 +553,11 @@ export function openFlow(mode?: FlowDisplayMode): void {
 
 export function closeFlow(): void {
   stopWebVoicePulse();
-  flowStore.update((cur) => (cur.open ? { ...cur, open: false, withdrawnBanner: null } : cur));
+  flowStore.update((cur) =>
+    cur.open
+      ? { ...cur, open: false, withdrawnBanner: null, pendingDisappearedDecision: null }
+      : cur,
+  );
 }
 
 export function setFlowDisplayMode(displayMode: FlowDisplayMode): void {
@@ -457,8 +566,14 @@ export function setFlowDisplayMode(displayMode: FlowDisplayMode): void {
 
 export function selectFlowItem(itemId: string | null): void {
   flowStore.update((cur) =>
-    cur.selectedItemId === itemId ? cur : { ...cur, selectedItemId: itemId, withdrawnBanner: null },
+    cur.selectedItemId === itemId
+      ? cur
+      : { ...cur, selectedItemId: itemId, withdrawnBanner: null, pendingDisappearedDecision: null },
   );
+}
+
+export function syncFlowWithdrawnArtifacts(artifactsById: ReadonlyMap<string, Artifact>): void {
+  flowStore.update((cur) => reconcileWithdrawnArtifactUpdate(cur, artifactsById));
 }
 
 export function nextFlowItem(): string | null {
@@ -513,31 +628,56 @@ export function clearDecisionDraft(artifactId: string, revision: string | number
   });
 }
 
-/** Refreshes `/api/flow` with sequence gating so stale responses never overwrite newer state. */
+/**
+ * Refreshes `/api/flow` with single-flight coalescing + one queued follow-up so rapid SSE
+ * invalidations on slow Tailscale links NEVER starve or discard completed snapshots.
+ */
 export async function refreshFlow(
   artifactsById?: ReadonlyMap<string, Artifact>,
 ): Promise<FlowSnapshot | null> {
-  const seq = ++refreshSeq;
-  flowStore.update((cur) => (cur.snapshot ? cur : { ...cur, loading: true, error: null }));
-  try {
-    const snapshot = await fetchFlow();
-    if (seq !== refreshSeq) return snapshot;
-    flowStore.update((cur) => reconcileFlowSnapshot(cur, snapshot, artifactsById));
-    return snapshot;
-  } catch (err) {
-    if (seq !== refreshSeq) return null;
-    const message = err instanceof Error ? err.message : 'Could not load flow';
-    flowStore.update((cur) => ({ ...cur, loading: false, error: message }));
-    return null;
+  if (artifactsById) {
+    latestArtifactsForRefresh = artifactsById;
   }
+  if (activeRefreshPromise) {
+    queuedRefresh = true;
+    return activeRefreshPromise;
+  }
+
+  const runLoop = async (): Promise<FlowSnapshot | null> => {
+    let lastSnapshot: FlowSnapshot | null = null;
+    try {
+      do {
+        queuedRefresh = false;
+        flowStore.update((cur) => (cur.snapshot ? cur : { ...cur, loading: true, error: null }));
+        try {
+          const snapshot = await fetchFlow();
+          flowStore.update((cur) => reconcileFlowSnapshot(cur, snapshot, latestArtifactsForRefresh));
+          lastSnapshot = snapshot;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Could not load flow';
+          flowStore.update((cur) => ({ ...cur, loading: false, error: message }));
+          lastSnapshot = null;
+        }
+      } while (queuedRefresh);
+      return lastSnapshot;
+    } finally {
+      activeRefreshPromise = null;
+    }
+  };
+
+  activeRefreshPromise = runLoop();
+  return activeRefreshPromise;
 }
 
-/** Non-destructively snoozes a Flow item and ALWAYS reconciles against `/api/flow` so UI never drifts. */
+/** Non-destructively snoozes a Flow item and ALWAYS reconciles against `/api/flow` (or reverts on total failure). */
 export async function snoozeFlow(
   item: FlowItem,
   durationMs = DEFAULT_FLOW_SNOOZE_MS,
   artifactsById?: ReadonlyMap<string, Artifact>,
 ): Promise<boolean> {
+  const before = flowStore.get();
+  const prevSnapshot = before.snapshot;
+  const prevSelectedId = before.selectedItemId;
   flowStore.update((cur) => applyOptimisticSnooze(cur, item.id, durationMs));
   try {
     await snoozeFlowItem(item.id, item.revision, durationMs);
@@ -545,17 +685,29 @@ export async function snoozeFlow(
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Could not snooze item';
-    await refreshFlow(artifactsById);
-    flowStore.update((cur) => ({ ...cur, error: message }));
+    const recovered = await refreshFlow(artifactsById);
+    if (!recovered && prevSnapshot) {
+      flowStore.update((cur) => ({
+        ...cur,
+        snapshot: prevSnapshot,
+        selectedItemId: prevSelectedId,
+        error: message,
+      }));
+    } else {
+      flowStore.update((cur) => ({ ...cur, error: message }));
+    }
     return false;
   }
 }
 
-/** Restores a snoozed Flow item and ALWAYS reconciles against `/api/flow` so UI never drifts. */
+/** Restores a snoozed Flow item and ALWAYS reconciles against `/api/flow` (or reverts on total failure). */
 export async function unsnoozeFlow(
   itemId: string,
   artifactsById?: ReadonlyMap<string, Artifact>,
 ): Promise<boolean> {
+  const before = flowStore.get();
+  const prevSnapshot = before.snapshot;
+  const prevSelectedId = before.selectedItemId;
   flowStore.update((cur) => applyOptimisticUnsnooze(cur, itemId));
   try {
     await unsnoozeFlowItem(itemId);
@@ -563,8 +715,17 @@ export async function unsnoozeFlow(
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Could not restore snoozed item';
-    await refreshFlow(artifactsById);
-    flowStore.update((cur) => ({ ...cur, error: message }));
+    const recovered = await refreshFlow(artifactsById);
+    if (!recovered && prevSnapshot) {
+      flowStore.update((cur) => ({
+        ...cur,
+        snapshot: prevSnapshot,
+        selectedItemId: prevSelectedId,
+        error: message,
+      }));
+    } else {
+      flowStore.update((cur) => ({ ...cur, error: message }));
+    }
     return false;
   }
 }
@@ -594,6 +755,23 @@ export function stopWebVoicePulse(): void {
   }
 }
 
+function selectLocalOnlyVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices =
+    typeof window.speechSynthesis.getVoices === 'function' ? window.speechSynthesis.getVoices() : [];
+  // Privacy hard limit: NEVER allow remote/cloud synthesis voices to receive session summaries.
+  const localVoices = voices.filter((v) => v && v.localService === true);
+  if (localVoices.length === 0) return null;
+  const preferredLang = (typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en')
+    .toLowerCase();
+  const baseLang = preferredLang.split('-')[0] ?? 'en';
+  return (
+    localVoices.find((v) => v.lang?.toLowerCase() === preferredLang) ??
+    localVoices.find((v) => v.lang?.toLowerCase().startsWith(baseLang)) ??
+    localVoices[0]!
+  );
+}
+
 function speakWithBrowserSpeech(text: string, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
@@ -604,9 +782,16 @@ function speakWithBrowserSpeech(text: string, signal: AbortSignal): Promise<bool
       resolve(false);
       return;
     }
+    const localVoice = selectLocalOnlyVoice();
+    if (!localVoice) {
+      resolve(false);
+      return;
+    }
     try {
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
+      utterance.voice = localVoice;
+      utterance.lang = localVoice.lang;
       utterance.rate = 1.0;
       const onAbort = () => {
         try {
@@ -661,78 +846,81 @@ async function playHostTtsStream(text: string, signal: AbortSignal): Promise<boo
   let nextPlayAt = ctx.currentTime + 0.04;
   let scheduledAny = false;
 
-  try {
-    while (!signal.aborted) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.length === 0) continue;
-
-      let bytes: Uint8Array;
-      if (carry !== null) {
-        bytes = new Uint8Array(value.length + 1);
-        bytes[0] = carry;
-        bytes.set(value, 1);
-        carry = null;
-      } else {
-        bytes = value;
-      }
-
-      const usableBytes = bytes.length - (bytes.length % 2);
-      if (bytes.length % 2 === 1) {
-        carry = bytes[bytes.length - 1]!;
-      }
-      if (usableBytes < 2) continue;
-
-      const sampleCount = usableBytes / 2;
-      const view = new DataView(bytes.buffer, bytes.byteOffset, usableBytes);
-      const buffer = ctx.createBuffer(1, sampleCount, sampleRate);
-      const channel = buffer.getChannelData(0);
-      for (let i = 0; i < sampleCount; i++) {
-        channel[i] = view.getInt16(i * 2, true) / 32768;
-      }
-
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(ctx.destination);
-      const startAt = Math.max(ctx.currentTime + 0.01, nextPlayAt);
-      source.start(startAt);
-      nextPlayAt = startAt + buffer.duration;
-      scheduledAny = true;
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore release errors.
-    }
-  }
-
-  if (!scheduledAny || signal.aborted) {
+  const closeCtx = () => {
     if (activePulseAudioCtx === ctx) {
       activePulseAudioCtx = null;
-      void ctx.close().catch(() => {});
     }
-    return false;
-  }
-
-  const waitMs = Math.max(0, Math.ceil((nextPlayAt - ctx.currentTime) * 1000) + 40);
-  await new Promise<void>((resolve) => {
-    const t = setTimeout(resolve, waitMs);
-    signal.addEventListener(
-      'abort',
-      () => {
-        clearTimeout(t);
-        resolve();
-      },
-      { once: true },
-    );
-  });
-
-  if (activePulseAudioCtx === ctx) {
-    activePulseAudioCtx = null;
     void ctx.close().catch(() => {});
+  };
+
+  try {
+    try {
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+
+        let bytes: Uint8Array;
+        if (carry !== null) {
+          bytes = new Uint8Array(value.length + 1);
+          bytes[0] = carry;
+          bytes.set(value, 1);
+          carry = null;
+        } else {
+          bytes = value;
+        }
+
+        const usableBytes = bytes.length - (bytes.length % 2);
+        if (bytes.length % 2 === 1) {
+          carry = bytes[bytes.length - 1]!;
+        }
+        if (usableBytes < 2) continue;
+
+        const sampleCount = usableBytes / 2;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, usableBytes);
+        const buffer = ctx.createBuffer(1, sampleCount, sampleRate);
+        const channel = buffer.getChannelData(0);
+        for (let i = 0; i < sampleCount; i++) {
+          channel[i] = view.getInt16(i * 2, true) / 32768;
+        }
+
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        const startAt = Math.max(ctx.currentTime + 0.01, nextPlayAt);
+        source.start(startAt);
+        nextPlayAt = startAt + buffer.duration;
+        scheduledAny = true;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore release errors.
+      }
+    }
+
+    if (!scheduledAny || signal.aborted) {
+      return false;
+    }
+
+    const waitMs = Math.max(0, Math.ceil((nextPlayAt - ctx.currentTime) * 1000) + 40);
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, waitMs);
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(t);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+
+    return !signal.aborted;
+  } finally {
+    closeCtx();
   }
-  return !signal.aborted;
 }
 
 /**

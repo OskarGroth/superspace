@@ -170,6 +170,8 @@ export interface DeclarativeStageProps {
   onSelectSession: (sessionId: string) => void;
   /** Opens a companion session (e.g. a newly started Second Opinion) beside the active thread on desktop, or navigates on phone. */
   onOpenCompanionSession?: (sessionId: string) => void;
+  /** Opens a comparison or proof artifact cleanly without mutating workspace history. */
+  onPeekArtifact?: (artifactId: string) => void;
   /** Returns to the active thread on capacity-1 viewports after adding a review note to the composer draft. */
   onReturnToThread?: () => void;
   onUpdateContent: (artifactId: string, content: string) => Promise<void>;
@@ -1069,6 +1071,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                                 widgetCtx={props.widgetCtx}
                                 onSelectSession={props.onSelectSession}
                                 onOpenCompanionSession={props.onOpenCompanionSession}
+                                onPeekArtifact={props.onPeekArtifact}
                                 onUpdateContent={(content) => props.onUpdateContent(artId, content)}
                               />
                             )}
@@ -1105,6 +1108,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                                 missionCtx={props.missionCtx}
                                 widgetCtx={props.widgetCtx}
                                 onSelectSession={props.onSelectSession}
+                                onPeekArtifact={props.onPeekArtifact}
                                 onUpdateContent={(content) => props.onUpdateContent(artId, content)}
                                 onSendIntent={props.onSendIntent}
                                 targetSessionId={props.targetSessionId}
