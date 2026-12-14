@@ -524,6 +524,13 @@ public enum DiffFileHash {
         hash = hash &* fnvPrime
     }
 
+    /// True iff this diff file has verifiable content loaded (never binary or unloaded on-demand placeholders).
+    public static func hasVerifiableContent(for file: ChangedFileModel) -> Bool {
+        if file.binary { return false }
+        if !file.hunks.isEmpty { return true }
+        return file.added == 0 && file.removed == 0
+    }
+
     public static func contentHash(for file: ChangedFileModel) -> String {
         var h = fnvOffsetBasis
         update(&h, string: file.path)
@@ -1751,7 +1758,10 @@ public final class WorkspaceState: @unchecked Sendable {
         return DiffFileHash.reviewKey(sessionId: sid, filePath: filePath)
     }
 
+    public var pendingDiffSelectLastHunkPath: String? = nil
+
     public func isDiffFileReviewed(_ file: ChangedFileModel) -> Bool {
+        guard DiffFileHash.hasVerifiableContent(for: file) else { return false }
         let key = diffReviewKey(for: file.path)
         guard let stored = reviewedDiffFiles[key] else { return false }
         return stored == DiffFileHash.contentHash(for: file)
@@ -2119,10 +2129,12 @@ public final class WorkspaceState: @unchecked Sendable {
         } else if previousKey.isEmpty && ambientOrbPositionsByDisplay.isEmpty,
                   let legacyX = ambientAnchorNormX,
                   let legacyY = ambientAnchorNormY {
-            // Preserve legacy single-display preference on first launch after upgrade
+            // Preserve legacy single-display preference on first launch after upgrade AND seed the per-display map
+            // so switching Display A -> Display B -> Display A retains Display A's original anchor.
             let pt = AmbientAnchorPoint(x: legacyX, y: legacyY)
             ambientAnchorNormX = pt.x
             ambientAnchorNormY = pt.y
+            ambientOrbPositionsByDisplay[trimmed] = pt
         } else {
             ambientAnchorNormX = nil
             ambientAnchorNormY = nil

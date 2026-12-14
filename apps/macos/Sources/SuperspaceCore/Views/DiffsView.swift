@@ -205,7 +205,10 @@ public enum DiffsView {
             let prevGlyphW = Float(atlas.measureWidth(text: "‹", role: .medium, sizePt: 12))
             ctx.drawLine("‹", x: navX + (stepW - prevGlyphW) * 0.5, y: controlsY + 2.5, role: .medium, sizePt: 12, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
             if alpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: prevRect, action: .stepDiffHunk(-1), accessibilityLabel: "Previous diff hunk"))
+                let clipped = prevRect.intersection(rectPt)
+                if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .stepDiffHunk(-1), accessibilityLabel: "Previous diff hunk"))
+                }
             }
             navX += stepW + 5
 
@@ -224,7 +227,10 @@ public enum DiffsView {
             let nextGlyphW = Float(atlas.measureWidth(text: "›", role: .medium, sizePt: 12))
             ctx.drawLine("›", x: navX + (stepW - nextGlyphW) * 0.5, y: controlsY + 2.5, role: .medium, sizePt: 12, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
             if alpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: nextRect, action: .stepDiffHunk(1), accessibilityLabel: "Next diff hunk"))
+                let clipped = nextRect.intersection(rectPt)
+                if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .stepDiffHunk(1), accessibilityLabel: "Next diff hunk"))
+                }
             }
             navX += stepW + 8
 
@@ -244,7 +250,10 @@ public enum DiffsView {
                 )
                 ctx.drawLine(nextUnrevLbl, x: navX + 8, y: controlsY + 3.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
                 if alpha > 0.5 {
-                    ctx.hitRegions.append(HitRegion(rectPt: nuRect, action: .jumpToNextUnreviewedDiffFile, accessibilityLabel: "Jump to next unreviewed file"))
+                    let clipped = nuRect.intersection(rectPt)
+                    if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                        ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .jumpToNextUnreviewedDiffFile, accessibilityLabel: "Jump to next unreviewed file"))
+                    }
                 }
                 navX += nextUnrevW + 8
             }
@@ -288,10 +297,12 @@ public enum DiffsView {
             }()
 
             if state.diffFilesExpanded || singleRowFitsAll {
-                // Render ALL files wrapping cleanly across rows (never dropping files!)
+                // Render files wrapping cleanly across rows; if a very large PR exceeds available header height,
+                // keep the active file window visible and surface remaining count with quick step hint (never silently drop).
                 var cx = innerX
                 var cy = nextRowY
-                let maxChipsAreaBottom = ay + ah - 88
+                let maxChipsAreaBottom = max(nextRowY + chipH, ay + ah - 88)
+                var drawnCount = 0
                 for item in allChipInfos {
                     if cx > innerX && cx + item.info.width > innerX + innerW {
                         cx = innerX
@@ -316,15 +327,20 @@ public enum DiffsView {
                         clipPx: clipPx
                     )
                     if alpha > 0.5 {
-                        ctx.hitRegions.append(HitRegion(rectPt: cRect, action: .selectDiffFile(item.file.path)))
+                        let clipped = cRect.intersection(rectPt)
+                        if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .selectDiffFile(item.file.path)))
+                        }
                     }
                     cx += item.info.width + chipGap
+                    drawnCount += 1
                 }
 
-                // Borderless `Collapse` toggle when expanded beyond single row
+                let hiddenOverflow = max(0, allChipInfos.count - drawnCount)
+                // Borderless `Collapse` toggle (plus remaining overflow indicator if > viewport)
                 if state.diffFilesExpanded && !singleRowFitsAll {
-                    let collapseLbl = "Collapse"
-                    let collapseW = Float(atlas.measureWidth(text: collapseLbl, role: .medium, sizePt: 10.5)) + 16
+                    let collapseLbl = hiddenOverflow > 0 ? "+\(hiddenOverflow) more · Collapse" : "Collapse"
+                    let collapseW = min(innerW, Float(atlas.measureWidth(text: collapseLbl, role: .medium, sizePt: 10.5)) + 16)
                     if cx > innerX && cx + collapseW > innerX + innerW {
                         cx = innerX
                         cy += chipH + chipRowGap
@@ -336,12 +352,16 @@ public enum DiffsView {
                         opacity: alpha, clipPx: clipPx
                     )
                     ctx.drawLine(
-                        collapseLbl, x: cx + 8, y: cy + 4.5,
+                        atlas.truncateSingleLine(text: collapseLbl, role: .medium, sizePt: 10.5, maxWidthPt: CGFloat(max(24, collapseW - 14))),
+                        x: cx + 8, y: cy + 4.5,
                         role: .medium, sizePt: 10.5,
                         color: pal.textSecondary, opacity: alpha, clipPx: clipPx
                     )
                     if alpha > 0.5 {
-                        ctx.hitRegions.append(HitRegion(rectPt: toggleRect, action: .toggleDiffFilesExpanded, accessibilityLabel: "Collapse file list"))
+                        let clipped = toggleRect.intersection(rectPt)
+                        if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .toggleDiffFilesExpanded, accessibilityLabel: "Collapse file list"))
+                        }
                     }
                 }
                 chipsBottomY = cy + chipH + 8
@@ -371,7 +391,10 @@ public enum DiffsView {
                         clipPx: clipPx
                     )
                     if alpha > 0.5 {
-                        ctx.hitRegions.append(HitRegion(rectPt: cRect, action: .selectDiffFile(item.file.path)))
+                        let clipped = cRect.intersection(rectPt)
+                        if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .selectDiffFile(item.file.path)))
+                        }
                     }
                     cx += drawnW + chipGap
                 }
@@ -389,7 +412,10 @@ public enum DiffsView {
                     color: pal.textSecondary, opacity: alpha, clipPx: clipPx
                 )
                 if alpha > 0.5 {
-                    ctx.hitRegions.append(HitRegion(rectPt: toggleRect, action: .toggleDiffFilesExpanded, accessibilityLabel: expandLbl))
+                    let clipped = toggleRect.intersection(rectPt)
+                    if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                        ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .toggleDiffFilesExpanded, accessibilityLabel: expandLbl))
+                    }
                 }
                 chipsBottomY = cy + chipH + 8
             }
@@ -399,9 +425,18 @@ public enum DiffsView {
         let bodyTop = changes.files.isEmpty ? (headerY + 32) : chipsBottomY
         ctx.addSolidRect(x: innerX, y: bodyTop - 4, w: innerW, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: clipPx)
 
-        let bodyH = max(60, (ay + ah) - bodyTop - 6)
-        let bodyRect = CGRect(x: CGFloat(ax), y: CGFloat(bodyTop), width: CGFloat(aw), height: CGFloat(bodyH))
-        let bodyClipPx = SIMD4<Float>(ax * scale, bodyTop * scale, aw * scale, bodyH * scale)
+        let rawBodyH = max(0, (ay + ah) - bodyTop - 6)
+        let bodyRect = CGRect(x: CGFloat(ax), y: CGFloat(bodyTop), width: CGFloat(max(0, aw)), height: CGFloat(rawBodyH)).intersection(rectPt)
+        guard !bodyRect.isNull && bodyRect.width > 12 && bodyRect.height > 8 else {
+            return 0
+        }
+        let bodyH = Float(bodyRect.height)
+        let bodyClipPx = SIMD4<Float>(
+            Float(bodyRect.minX) * scale,
+            Float(bodyRect.minY) * scale,
+            Float(bodyRect.width) * scale,
+            Float(bodyRect.height) * scale
+        )
 
         let filesToRender: [ChangedFileModel] = {
             if let sel = selectedPath, let match = changes.files.first(where: { $0.path == sel }) {
@@ -438,7 +473,8 @@ public enum DiffsView {
             // File path label + quiet borderless monochrome `Mark reviewed` / `✓ Reviewed` toggle pill
             if scrollVP.isVisible(y: contentCursor, height: fileHeaderHeightPt) {
                 let drawY = bodyTop + contentCursor - scrollVP.scrollOffset
-                let revLabel = isReviewed ? "✓ Reviewed" : "Mark reviewed"
+                let canReview = DiffFileHash.hasVerifiableContent(for: file)
+                let revLabel = canReview ? (isReviewed ? "✓ Reviewed" : "Mark reviewed") : (file.binary ? "Binary" : "Load to review")
                 let revW = Float(atlas.measureWidth(text: revLabel, role: .medium, sizePt: 10.5)) + 16
                 let revH: Float = 20
                 let revX = innerX + innerW - revW
@@ -451,19 +487,19 @@ public enum DiffsView {
 
                 ctx.addSolidRect(
                     x: revX, y: drawY, w: revW, h: revH, radius: 10,
-                    fill: isReviewed ? pal.activePillFill : subtleChipFill,
+                    fill: (canReview && isReviewed) ? pal.activePillFill : subtleChipFill,
                     border: .zero, borderWidth: 0,
-                    opacity: alpha, clipPx: bodyClipPx
+                    opacity: alpha * (canReview ? 1.0 : 0.65), clipPx: bodyClipPx
                 )
                 ctx.drawLine(
                     revLabel, x: revX + 8, y: drawY + 3.5,
                     role: .medium, sizePt: 10.5,
-                    color: isReviewed ? pal.textPrimary : pal.textSecondary,
+                    color: (canReview && isReviewed) ? pal.textPrimary : (canReview ? pal.textSecondary : pal.textMuted),
                     opacity: alpha, clipPx: bodyClipPx
                 )
 
                 let clippedRevRect = revRect.intersection(bodyRect)
-                if alpha > 0.5 && !clippedRevRect.isNull && clippedRevRect.width >= 4 && clippedRevRect.height >= 4 {
+                if alpha > 0.5 && (canReview || !file.binary) && !clippedRevRect.isNull && clippedRevRect.width >= 4 && clippedRevRect.height >= 4 {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: clippedRevRect,
                         action: .toggleDiffFileReviewed(file.path),

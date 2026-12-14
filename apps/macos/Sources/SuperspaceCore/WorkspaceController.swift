@@ -2435,6 +2435,18 @@ public final class WorkspaceController {
               let file = changes.files.first(where: { $0.path == path }) else {
             return false
         }
+        guard DiffFileHash.hasVerifiableContent(for: file) else {
+            if !file.binary, let sid = activeSessionId {
+                client?.fetchChanges(sessionId: sid, file: file.path)
+                state.composerStatusNote = "Loading diff before marking reviewed…"
+                state.composerStatusExpiry = state.elapsedTime + 2.2
+            } else {
+                state.composerStatusNote = "Binary diffs cannot be hash-verified as reviewed"
+                state.composerStatusExpiry = state.elapsedTime + 2.4
+            }
+            state.markDirty()
+            return false
+        }
         let key = state.diffReviewKey(for: file.path)
         let currentHash = DiffFileHash.contentHash(for: file)
         let nowReviewed: Bool
@@ -2496,18 +2508,18 @@ public final class WorkspaceController {
         let targetFile = changes.files[targetFileIdx]
         state.selectedDiffFilePath = targetFile.path
         state.activeDiffHunkIndex = targetHunkIdx
+        let needsLazyLoad = targetFile.hunks.isEmpty && !targetFile.binary
+        state.pendingDiffSelectLastHunkPath = (switchedFile && dir < 0 && needsLazyLoad) ? targetFile.path : nil
 
         let rawTargetY = Double(DiffsView.hunkContentOffsetY(in: targetFile, hunkIndex: targetHunkIdx))
         if switchedFile {
-            state.diffMaxScrollY = max(state.diffMaxScrollY, rawTargetY)
             state.diffScrollSpring.snap(to: rawTargetY)
             state.diffScrollY = rawTargetY
-            if let sid = activeSessionId, targetFile.hunks.isEmpty && !targetFile.binary {
+            if let sid = activeSessionId, needsLazyLoad {
                 client?.fetchChanges(sessionId: sid, file: targetFile.path)
             }
         } else {
             let clampedY = state.diffMaxScrollY > 0 ? min(state.diffMaxScrollY, rawTargetY) : rawTargetY
-            state.diffMaxScrollY = max(state.diffMaxScrollY, clampedY)
             state.diffScrollSpring.animate(to: clampedY)
             state.diffScrollY = clampedY
         }

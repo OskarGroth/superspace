@@ -1373,6 +1373,44 @@ public enum SkyOverlayView {
                         action: .focusComposer
                     ))
                 }
+
+                // Surface transient status/permission whispers (e.g. Screen Recording denial or "Snapped Safari")
+                // above the capsule whenever the composer already holds a draft so feedback is NEVER hidden!
+                if !state.composerEditor.isEmpty,
+                   let statusNote = state.composerStatusNote,
+                   !statusNote.isEmpty,
+                   state.elapsedTime < state.composerStatusExpiry,
+                   pillContentReveal > 0.5 {
+                    let noteText = atlas.truncateSingleLine(
+                        text: statusNote,
+                        role: .medium,
+                        sizePt: 11.0,
+                        maxWidthPt: CGFloat(max(80, cw - 36))
+                    )
+                    let noteW = Float(atlas.measureWidth(text: noteText, role: .medium, sizePt: 11.0)) + 20
+                    let noteH: Float = 22
+                    let noteX = cx + (cw - noteW) * 0.5
+                    let noteY = max(8, cy - noteH - 8)
+                    let toastFill = mixColor(
+                        SIMD4<Float>(0.10, 0.11, 0.14, 0.90),
+                        SIMD4<Float>(0.96, 0.96, 0.98, 0.94),
+                        light
+                    )
+                    ctx.addSolidRect(
+                        x: noteX, y: noteY, w: noteW, h: noteH, radius: 11,
+                        fill: toastFill, border: .zero, borderWidth: 0,
+                        opacity: pillContentReveal
+                    )
+                    ctx.drawLine(
+                        noteText,
+                        x: noteX + 10,
+                        y: noteY + 4.5,
+                        role: .medium,
+                        sizePt: 11.0,
+                        color: pal.textSecondary,
+                        opacity: pillContentReveal
+                    )
+                }
             }
         }
 

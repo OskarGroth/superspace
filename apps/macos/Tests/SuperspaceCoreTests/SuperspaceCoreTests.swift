@@ -8581,5 +8581,28 @@ final class SuperspaceCoreTests: XCTestCase {
             state.stepSprings(dt: 1.0 / 120.0)
         }
         XCTAssertTrue(state.canSuspendTo0Hz, "Expanded Ambient Sky must settle cleanly to 0Hz idle suspension")
+
+        // E) Astra Round 8 regressions: binary/unloaded diff refusal + legacy anchor Display A -> B -> A preservation
+        let regState = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        regState.activeSessionId = "sess-a8"
+        let binFile = ChangedFileModel(path: "logo.png", oldPath: nil, status: "M", hunks: [], added: 0, removed: 0, binary: true, tier: nil)
+        let unloadedFile = ChangedFileModel(path: "Big.swift", oldPath: nil, status: "M", hunks: [], added: 20, removed: 5, binary: false, tier: nil)
+        regState.sessionChanges = SessionChangesModel(git: true, branch: "main", files: [binFile, unloadedFile], note: nil)
+        let regCtrl = WorkspaceController(state: regState)
+        XCTAssertFalse(regCtrl.toggleDiffFileReviewed(path: "logo.png"), "Binary files must not be falsely hash-marked reviewed")
+        XCTAssertFalse(regState.isDiffFileReviewed(binFile))
+        XCTAssertFalse(regCtrl.toggleDiffFileReviewed(path: "Big.swift"), "Unloaded diffs with empty hunks must not be falsely hash-marked reviewed")
+        XCTAssertFalse(regState.isDiffFileReviewed(unloadedFile))
+
+        // Legacy anchor seeded on first display switch so A -> B -> A preserves Display A's original anchor
+        let legacyState = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        legacyState.ambientAnchorNormX = 0.22
+        legacyState.ambientAnchorNormY = 0.77
+        legacyState.setActiveDisplayKey("display-A")
+        legacyState.setActiveDisplayKey("display-B")
+        legacyState.commitAmbientAnchor(normX: 0.85, normY: 0.15)
+        legacyState.setActiveDisplayKey("display-A")
+        XCTAssertEqual(legacyState.ambientAnchorNormX ?? -1, 0.22, accuracy: 0.001, "Display A legacy anchor must survive A -> B -> A round-trip")
+        XCTAssertEqual(legacyState.ambientAnchorNormY ?? -1, 0.77, accuracy: 0.001)
     }
 }

@@ -1148,6 +1148,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         } else {
             s.sessionChanges = nil
             s.selectedDiffFilePath = nil
+            s.activeDiffHunkIndex = 0
+            s.pendingDiffSelectLastHunkPath = nil
             s.diffScrollSpring.snap(to: 0)
             s.diffScrollY = 0
         }
@@ -2128,8 +2130,20 @@ public final class SuperspaceClient: @unchecked Sendable {
                 let validFiles = s.sessionChanges?.files ?? []
                 if s.selectedDiffFilePath == nil || !validFiles.contains(where: { $0.path == s.selectedDiffFilePath }) {
                     s.selectedDiffFilePath = validFiles.first?.path
+                    s.activeDiffHunkIndex = 0
+                    s.pendingDiffSelectLastHunkPath = nil
                     s.diffScrollSpring.snap(to: 0)
                     s.diffScrollY = 0
+                } else if let pendingPath = s.pendingDiffSelectLastHunkPath,
+                          pendingPath == s.selectedDiffFilePath,
+                          let loaded = validFiles.first(where: { $0.path == pendingPath }),
+                          !loaded.hunks.isEmpty {
+                    let lastIdx = loaded.hunks.count - 1
+                    s.activeDiffHunkIndex = lastIdx
+                    s.pendingDiffSelectLastHunkPath = nil
+                    let offsetY = Double(DiffsView.hunkContentOffsetY(in: loaded, hunkIndex: lastIdx))
+                    s.diffScrollSpring.snap(to: offsetY)
+                    s.diffScrollY = offsetY
                 }
                 s.markDirty()
             }

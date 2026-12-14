@@ -1390,11 +1390,9 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
                     validList.append(win)
                 }
 
-                // Pick frontmost external window:
-                // 1) Frontmost z-ordered window matching `activeExternalPID`
-                // 2) Highest z-ordered valid external window overall
-                // 3) Largest valid window for `activeExternalPID` (fallback)
-                // 4) Largest valid external window
+                // Strictly bind capture to the exact intended frontmost external application (`activeExternalPID`).
+                // Fail closed when that target has no eligible on-screen standard window — NEVER fall back to
+                // an unrelated background application's private window.
                 var chosen: SCWindow? = nil
                 if let targetPID = activeExternalPID {
                     for wid in zOrderedWindowIDs {
@@ -1403,22 +1401,11 @@ final class ScreenCaptureWindowBridge: NSObject, AppWindowTextureProvider, SCStr
                             break
                         }
                     }
-                }
-                if chosen == nil {
-                    for wid in zOrderedWindowIDs {
-                        if let win = validByID[wid] {
-                            chosen = win
-                            break
-                        }
+                    if chosen == nil {
+                        chosen = validList
+                            .filter { $0.owningApplication?.processID == targetPID }
+                            .max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
                     }
-                }
-                if chosen == nil, let targetPID = activeExternalPID {
-                    chosen = validList
-                        .filter { $0.owningApplication?.processID == targetPID }
-                        .max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
-                }
-                if chosen == nil {
-                    chosen = validList.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
                 }
 
                 guard let targetWindow = chosen else {

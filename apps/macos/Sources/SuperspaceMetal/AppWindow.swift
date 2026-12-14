@@ -158,6 +158,28 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var ambientDragCenterOffset: CGPoint = .zero
     private var ambientDragDeferredAction: HitAction? = nil
     private var ambientDragFocusComposerOnTap: Bool = false
+    private var ambientSnapGeneration: UInt64 = 0
+
+    private var hasBlockingModalOpen: Bool {
+        renderer.commandPalette.isOpen
+            || state.settingsOpen
+            || state.newSessionSheet.isOpen
+            || state.pairHostSheet.isOpen
+            || state.voiceModeActive
+    }
+
+    private func isAmbientExplicitActionButton(hit: HitRegion?, capsuleRect capRect: CGRect) -> Bool {
+        guard let hit else { return false }
+        switch hit.action {
+        case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
+             .removePendingAttachment, .toggleSlot, .stageClipboardContext, .snapFrontmostExternalApp:
+            return true
+        case .toggleSpaceSummon:
+            return state.ambientPillSpring.position >= 0.45 && hit.rectPt.midX > capRect.minX + 64
+        default:
+            return false
+        }
+    }
 
     private var isCollapsedAmbientSky: Bool {
         state.presentationMode == .osPlane && state.spaceSummonSpring.position < 0.15
@@ -539,19 +561,57 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         controller.onStageClipboardContext = { [weak self] in
             guard let self else { return }
             let pb = NSPasteboard.general
-            let res = AttachmentDropHelper.extractFromPasteboard(pb, existing: self.state.pendingAttachments)
-            if !res.added.isEmpty || res.error != nil {
-                self.addPendingAttachments(res.added, error: res.error)
-                if !res.added.isEmpty {
+            // Strict image-or-text extraction ONLY for Ambient Clipboard (explicitly ignores copied Finder file URLs
+            // so a copied 20 MiB PDF or large file never bypasses the 8,000-char text staging cap!).
+            var rawImageData: Data? = nil
+            var imageMime = "image/png"
+            var imageExt = "png"
+            if let png = pb.data(forType: .png), !png.isEmpty {
+                rawImageData = png
+            } else if let tiff = pb.data(forType: .tiff), !tiff.isEmpty,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let converted = rep.representation(using: .png, properties: [:]) {
+                rawImageData = converted
+            } else if let jpeg = pb.data(forType: NSPasteboard.PasteboardType("public.jpeg")), !jpeg.isEmpty {
+                rawImageData = jpeg
+                imageMime = "image/jpeg"
+                imageExt = "jpg"
+            }
+
+            if let imgData = rawImageData {
+                let res = AttachmentValidator.validateAndCreate(
+                    name: "clipboard.\(imageExt)",
+                    mimeType: imageMime,
+                    data: imgData,
+                    existing: self.state.pendingAttachments
+                )
+                switch res {
+                case .success(let att):
+                    self.addPendingAttachments([att], error: nil)
                     self.state.ambientPointerHovering = true
                     self.state.syncAmbientPillSpring()
-                    self.controller.setFocus(.composer)
+                    self.state.composerStatusNote = "Staged clipboard image"
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                    if !self.hasBlockingModalOpen {
+                        self.controller.setFocus(.composer)
+                    }
+                case .failure(let err):
+                    self.state.composerStatusNote = err.localizedDescription
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                    self.state.markDirty()
                 }
                 self.requestRender()
                 return
             }
-            if let text = pb.string(forType: .string) {
+
+            // Ignore pure Finder file URL pastes (which also put filenames on `.string` in some apps) unless plain text exists without file URLs.
+            let hasFileURL = (pb.types?.contains(.fileURL) == true)
+            if !hasFileURL, let text = pb.string(forType: .string) {
                 _ = self.controller.stageClipboardText(text)
+            } else if hasFileURL {
+                self.state.composerStatusNote = "Copy text or an image (drag files into chat to attach)"
+                self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                self.state.markDirty()
             } else {
                 self.state.composerStatusNote = "Clipboard is empty"
                 self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
@@ -561,9 +621,19 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         controller.onSnapFrontmostExternalApp = { [weak self] in
             guard let self else { return }
+            self.ambientSnapGeneration &+= 1
+            let snapGen = self.ambientSnapGeneration
+            let initiatingSessionId = self.state.activeSessionId
+            let initiatingHostURL = self.state.hostURL
             let preferredPID = self.spaceSurfaceController.lastExternalFrontmostPID
             self.appWindowBridge.captureFrontmostExternalWindowPNG(preferredPID: preferredPID) { [weak self] result in
                 guard let self else { return }
+                // Discard stale async completions if session, host, or a newer snap superseded this request.
+                guard self.ambientSnapGeneration == snapGen,
+                      self.state.activeSessionId == initiatingSessionId,
+                      self.state.hostURL == initiatingHostURL else {
+                    return
+                }
                 switch result {
                 case .success(let payload):
                     let safeBase = payload.appName
@@ -586,7 +656,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         self.state.syncAmbientPillSpring()
                         self.state.composerStatusNote = "Snapped \(payload.appName)"
                         self.state.composerStatusExpiry = self.state.elapsedTime + 2.8
-                        self.controller.setFocus(.composer)
+                        if !self.hasBlockingModalOpen {
+                            self.controller.setFocus(.composer)
+                        }
                     case .failure(let err):
                         self.state.composerStatusNote = err.localizedDescription
                         self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
@@ -3274,17 +3346,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                       let capRect = renderer.lastScene?.capsuleRectPt,
                       capRect.insetBy(dx: -4, dy: -4).contains(pt) {
                 let hit = topHitRegion(at: pt)
-                let isExplicitActionButton: Bool = {
-                    guard let hit else { return false }
-                    switch hit.action {
-                    case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute, .removePendingAttachment, .toggleSlot:
-                        return true
-                    case .toggleSpaceSummon:
-                        return state.ambientPillSpring.position >= 0.45 && hit.rectPt.midX > capRect.minX + 64
-                    default:
-                        return false
-                    }
-                }()
+                let isExplicitActionButton = isAmbientExplicitActionButton(hit: hit, capsuleRect: capRect)
                 if isExplicitActionButton {
                     NSCursor.arrow.set()
                 } else if let hit, case .focusComposer = hit.action, !state.voiceModeActive, !state.composerEditor.isEmpty {
@@ -3455,18 +3517,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
            let capRect = renderer.lastScene?.capsuleRectPt,
            capRect.insetBy(dx: -8, dy: -8).contains(pt) {
             let region = topHitRegion(at: pt)
-            let isExplicitButton: Bool = {
-                guard let region else { return false }
-                switch region.action {
-                case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
-                     .removePendingAttachment, .toggleSlot, .stageClipboardContext, .snapFrontmostExternalApp:
-                    return true
-                case .toggleSpaceSummon:
-                    return state.ambientPillSpring.position >= 0.45 && region.rectPt.midX > capRect.minX + 64
-                default:
-                    return false
-                }
-            }()
+            let isExplicitButton = isAmbientExplicitActionButton(hit: region, capsuleRect: capRect)
             let isEditingExistingDraft: Bool = {
                 guard let region, case .focusComposer = region.action else { return false }
                 return !state.voiceModeActive && !state.composerEditor.isEmpty
@@ -5038,9 +5089,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         let existingTrimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // P0 privacy guard: NEVER auto-send voice dictation when staged screenshots/clipboard attachments exist!
         let shouldAutoSend = autoSendEligible
             && state.voiceAutoSend
             && existingTrimmed.isEmpty
+            && state.pendingAttachments.isEmpty
             && state.pendingRequests.isEmpty
 
         if shouldAutoSend {
