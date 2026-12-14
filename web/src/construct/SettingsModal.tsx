@@ -23,16 +23,22 @@ import {
 } from '../state/settingsSearch.ts';
 import { fetchTranscribeStatus, type TranscribeStatusClient } from '../VoiceButton.tsx';
 import {
+  applyCompanionPreset,
   backgroundStore,
   COMPANION_EXPRESSIVITY_LEVELS,
   COMPANION_EYE_COLORS,
+  COMPANION_IDLE_STYLES,
+  COMPANION_PRESETS,
   COMPANION_VESSEL_FINISHES,
   expressivityStore,
   eyeColorStore,
+  matchingCompanionPreset,
+  orbIdleStyleStore,
   setBackgroundStyle,
   setCompanionExpressivity,
   setCompanionEyeColor,
   setCompanionVesselFinish,
+  setOrbIdleStyle,
   setTheme,
   themeStore,
   vesselFinishStore,
@@ -136,6 +142,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const activeEyeColor = fromStore(eyeColorStore);
   const activeVesselFinish = fromStore(vesselFinishStore);
   const activeExpressivity = fromStore(expressivityStore);
+  const activeIdleStyle = fromStore(orbIdleStyleStore);
   const activeDefaultMode = fromStore(defaultPermissionModeStore);
 
   const bridge = desktopBridge();
@@ -144,6 +151,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const [activeCategory, setActiveCategory] = createSignal<SettingsCategoryId>('general');
   const [searchQuery, setSearchQuery] = createSignal('');
   const [previewEmote, setPreviewEmote] = createSignal<PresenceEmote>('curious');
+  const [previewOverrideEyes, setPreviewOverrideEyes] = createSignal(false);
   const [appIconMode, setAppIconMode] = createSignal<AppIconMode>('system');
   const [modeBusy, setModeBusy] = createSignal(false);
   const [modeError, setModeError] = createSignal<string>();
@@ -225,6 +233,14 @@ export function SettingsModal(props: SettingsModalProps) {
 
   const activeExpressivityLabel = createMemo(
     () => COMPANION_EXPRESSIVITY_LEVELS.find((e) => e.id === activeExpressivity())?.label ?? 'Balanced',
+  );
+
+  const activeIdleStyleMeta = createMemo(
+    () => COMPANION_IDLE_STYLES.find((s) => s.id === activeIdleStyle()) ?? COMPANION_IDLE_STYLES[0]!,
+  );
+
+  const activePreset = createMemo(() =>
+    matchingCompanionPreset(activeVesselFinish(), activeIdleStyle(), activeExpressivity()),
   );
 
   const qrSvg = createMemo(() => {
@@ -516,37 +532,89 @@ export function SettingsModal(props: SettingsModalProps) {
     <div class="smodal-card">
       <div class="smodal-orb-stage">
         <div class="smodal-orb-well" aria-label="Live Companion Orb preview">
-          <LivingOrb projection="eyes" emote={previewEmote()} size={72} />
+          <LivingOrb
+            projection={previewOverrideEyes() ? 'eyes' : 'calm'}
+            emote={previewEmote()}
+            size={72}
+          />
         </div>
         <div class="smodal-orb-meta">
           <div>
             <div class="smodal-orb-heading">Living Glass Companion</div>
             <div class="smodal-orb-spec">
-              {`${activeVesselLabel()} · ${activeEyeLabel()} · ${activeExpressivityLabel()}`}
+              {`${activeVesselLabel()} · ${activeIdleStyleMeta().label} · ${activeEyeLabel()} · ${activeExpressivityLabel()}`}
             </div>
           </div>
           <div class="smodal-emote-row" role="radiogroup" aria-label="Preview companion expression">
+            <Show when={activeIdleStyle() !== 'eyes'}>
+              <button
+                type="button"
+                role="radio"
+                tabindex={!previewOverrideEyes() ? 0 : -1}
+                aria-checked={!previewOverrideEyes() ? 'true' : 'false'}
+                class={['smodal-emote-chip', { 'is-active': !previewOverrideEyes() }]}
+                onClick={() => setPreviewOverrideEyes(false)}
+                onKeyDown={(e) => {
+                  const items = ['rest', ...PREVIEW_EMOTES.map((x) => x.id)];
+                  handleRadioGroupKeyDown(e, items, 'rest', (next) => {
+                    if (next === 'rest') {
+                      setPreviewOverrideEyes(false);
+                    } else {
+                      setPreviewEmote(next as PresenceEmote);
+                      setPreviewOverrideEyes(true);
+                    }
+                  });
+                }}
+              >
+                At rest
+              </button>
+            </Show>
             <For each={PREVIEW_EMOTES}>
-              {(em) => (
-                <button
-                  type="button"
-                  role="radio"
-                  tabindex={previewEmote() === em.id ? 0 : -1}
-                  aria-checked={previewEmote() === em.id ? 'true' : 'false'}
-                  class={['smodal-emote-chip', { 'is-active': previewEmote() === em.id }]}
-                  onClick={() => setPreviewEmote(em.id)}
-                  onKeyDown={(e) =>
-                    handleRadioGroupKeyDown(
-                      e,
-                      PREVIEW_EMOTES.map((x) => x.id),
-                      previewEmote(),
-                      (next) => setPreviewEmote(next),
-                    )
-                  }
-                >
-                  {em.label}
-                </button>
-              )}
+              {(em) => {
+                const isSelected = () =>
+                  (activeIdleStyle() === 'eyes' || previewOverrideEyes()) &&
+                  previewEmote() === em.id;
+                return (
+                  <button
+                    type="button"
+                    role="radio"
+                    tabindex={isSelected() ? 0 : -1}
+                    aria-checked={isSelected() ? 'true' : 'false'}
+                    class={['smodal-emote-chip', { 'is-active': isSelected() }]}
+                    onClick={() => {
+                      setPreviewEmote(em.id);
+                      if (activeIdleStyle() !== 'eyes') setPreviewOverrideEyes(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (activeIdleStyle() !== 'eyes') {
+                        const items = ['rest', ...PREVIEW_EMOTES.map((x) => x.id)];
+                        handleRadioGroupKeyDown(
+                          e,
+                          items,
+                          previewOverrideEyes() ? previewEmote() : 'rest',
+                          (next) => {
+                            if (next === 'rest') {
+                              setPreviewOverrideEyes(false);
+                            } else {
+                              setPreviewEmote(next as PresenceEmote);
+                              setPreviewOverrideEyes(true);
+                            }
+                          },
+                        );
+                        return;
+                      }
+                      handleRadioGroupKeyDown(
+                        e,
+                        PREVIEW_EMOTES.map((x) => x.id),
+                        previewEmote(),
+                        (next) => setPreviewEmote(next),
+                      );
+                    }}
+                  >
+                    {em.label}
+                  </button>
+                );
+              }}
             </For>
           </div>
         </div>
@@ -837,6 +905,115 @@ export function SettingsModal(props: SettingsModalProps) {
                     </span>
                     <span class="smodal-visual-hint">{opt.hint}</span>
                   </div>
+                </button>
+              )}
+            </For>
+          </div>
+        </div>
+      </Match>
+
+      <Match when={id === 'companion-presets'}>
+        <div class="smodal-row-stacked">
+          <div class="smodal-row-head">
+            <div class="smodal-row-copy">
+              <span id="settings-presets-label" class="smodal-row-title">
+                Presets
+              </span>
+              <span class="smodal-row-desc">
+                Curated vessel, idle style, and expressivity combinations
+              </span>
+            </div>
+            <span class="smodal-row-meta">{activePreset()?.label ?? 'Custom'}</span>
+          </div>
+          <div
+            class="smodal-preset-grid"
+            role="radiogroup"
+            aria-labelledby="settings-presets-label"
+          >
+            <For each={COMPANION_PRESETS}>
+              {(preset, idx) => {
+                const isSelected = () => activePreset()?.id === preset.id;
+                return (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected() ? 'true' : 'false'}
+                    tabindex={isSelected() || (!activePreset() && idx() === 0) ? 0 : -1}
+                    class={['smodal-preset-pill', { 'is-active': isSelected() }]}
+                    style={{ '--preset-swatch': preset.swatch }}
+                    onClick={() => {
+                      applyCompanionPreset(preset.id);
+                      setPreviewOverrideEyes(false);
+                    }}
+                    onKeyDown={(e) => {
+                      const len = COMPANION_PRESETS.length;
+                      let nextIdx = -1;
+                      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx() + 1) % len;
+                      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = (idx() - 1 + len) % len;
+                      else if (e.key === 'Home') nextIdx = 0;
+                      else if (e.key === 'End') nextIdx = len - 1;
+                      if (nextIdx < 0) return;
+                      e.preventDefault();
+                      const nextPreset = COMPANION_PRESETS[nextIdx];
+                      if (!nextPreset) return;
+                      applyCompanionPreset(nextPreset.id);
+                      setPreviewOverrideEyes(false);
+                      const radios =
+                        e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                      radios?.[nextIdx]?.focus();
+                    }}
+                  >
+                    <span class="smodal-preset-dot" aria-hidden="true" />
+                    <span class="smodal-preset-copy">
+                      <span class="smodal-preset-name">{preset.label}</span>
+                      <span class="smodal-preset-sub">{preset.description}</span>
+                    </span>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </div>
+      </Match>
+
+      <Match when={id === 'companion-idle-style'}>
+        <div class="smodal-row">
+          <div class="smodal-row-copy">
+            <span id="settings-idle-style-label" class="smodal-row-title">
+              Idle style
+            </span>
+            <span class="smodal-row-desc">{activeIdleStyleMeta().description}</span>
+          </div>
+          <div
+            class="smodal-row-control smodal-segmented"
+            role="radiogroup"
+            aria-labelledby="settings-idle-style-label"
+          >
+            <For each={COMPANION_IDLE_STYLES}>
+              {(style) => (
+                <button
+                  type="button"
+                  role="radio"
+                  tabindex={activeIdleStyle() === style.id ? 0 : -1}
+                  aria-checked={activeIdleStyle() === style.id ? 'true' : 'false'}
+                  class={['smodal-seg-btn', { 'is-active': activeIdleStyle() === style.id }]}
+                  onClick={() => {
+                    setOrbIdleStyle(style.id);
+                    setPreviewOverrideEyes(false);
+                  }}
+                  onKeyDown={(e) =>
+                    handleRadioGroupKeyDown(
+                      e,
+                      COMPANION_IDLE_STYLES.map((x) => x.id),
+                      activeIdleStyle(),
+                      (next) => {
+                        setOrbIdleStyle(next);
+                        setPreviewOverrideEyes(false);
+                      },
+                    )
+                  }
+                >
+                  {style.label}
                 </button>
               )}
             </For>
@@ -1366,7 +1543,7 @@ export function SettingsModal(props: SettingsModalProps) {
                     <div class="smodal-empty">
                       <div class="smodal-empty-title">No matching settings</div>
                       <div class="smodal-empty-sub">
-                        Try searching for theme, vessel, eyes, permission, push, or pairing.
+                        Try searching for theme, preset, horizon, eclipse, vessel, eyes, permission, push, or pairing.
                       </div>
                       <button
                         type="button"

@@ -10,10 +10,12 @@ import {
   COMPANION_VESSEL_FINISHES,
   expressivityStore,
   eyeColorStore,
+  orbIdleStyleStore,
   vesselFinishStore,
   type CompanionExpressivity,
   type CompanionEyeColor,
   type CompanionVesselFinish,
+  type OrbIdleStyle,
 } from './theme.ts';
 
 interface VesselPalette {
@@ -152,6 +154,7 @@ export interface LivingOrbProps {
   class?: string;
   vesselFinish?: CompanionVesselFinish;
   expressivity?: CompanionExpressivity;
+  idleStyle?: OrbIdleStyle;
 }
 
 function isLightTheme(): boolean {
@@ -188,12 +191,21 @@ function drawLivingOrbFrame(
   eyeColor: CompanionEyeColor,
   vesselFinish: CompanionVesselFinish,
   expressivity: CompanionExpressivity,
+  idleStyle: OrbIdleStyle,
 ): void {
   const cx = size * 0.5;
   const cy = size * 0.5;
   const r = size * 0.46;
   const vesselPal = VESSEL_PALETTES[vesselFinish] ?? VESSEL_PALETTES.obsidian;
   const tEff = t * expressivityRate(expressivity);
+  const isRestingIdle = proj === 'calm';
+  const effectiveProj: WebOrbProjection | 'horizon' = isRestingIdle
+    ? idleStyle === 'eyes'
+      ? 'eyes'
+      : idleStyle === 'eclipse'
+        ? 'eclipse'
+        : 'horizon'
+    : proj;
 
   ctx.clearRect(0, 0, size, size);
   ctx.save();
@@ -247,7 +259,7 @@ function drawLivingOrbFrame(
   }
 
   // 2. Projection layer
-  if (proj === 'needs_you') {
+  if (effectiveProj === 'needs_you') {
     const ph1 = (t * 0.36) % 1;
     const ph2 = (t * 0.36 + 0.5) % 1;
     for (const ph of [ph1, ph2]) {
@@ -274,7 +286,7 @@ function drawLivingOrbFrame(
     ctx.beginPath();
     ctx.arc(cx - r * 0.025, cy - r * 0.028, Math.max(0.7, r * 0.032), 0, Math.PI * 2);
     ctx.fill();
-  } else if (proj === 'eyes') {
+  } else if (effectiveProj === 'eyes') {
     const sep = r * 0.32;
     const eyeW = Math.max(1.8, r * 0.145);
     const eyeH = Math.max(2.6, r * 0.235);
@@ -505,7 +517,7 @@ function drawLivingOrbFrame(
     };
     drawEye(-1);
     drawEye(1);
-  } else if (proj === 'progress') {
+  } else if (effectiveProj === 'progress') {
     const ringR = r * 0.58;
     ctx.strokeStyle = light ? 'rgba(59, 130, 246, 0.16)' : 'rgba(255, 255, 255, 0.14)';
     ctx.lineWidth = Math.max(1.5, r * 0.1);
@@ -545,10 +557,10 @@ function drawLivingOrbFrame(
       ctx.arc(cx, cy, ringR, head, head + Math.PI * 0.85);
       ctx.stroke();
     }
-  } else if (proj === 'thinking' || proj === 'eclipse') {
-    const coreR = r * (proj === 'eclipse' ? 0.44 : 0.36 * (1 + 0.04 * Math.sin(tEff * 2.0)));
-    const ox = proj === 'eclipse' ? Math.sin(tEff * 0.6) * r * 0.05 : Math.cos(tEff * 1.3) * r * 0.035;
-    const oy = proj === 'eclipse' ? Math.cos(tEff * 0.5) * r * 0.025 : Math.sin(tEff * 1.1) * r * 0.035;
+  } else if (effectiveProj === 'thinking') {
+    const coreR = r * 0.36 * (1 + 0.04 * Math.sin(tEff * 2.0));
+    const ox = Math.cos(tEff * 1.3) * r * 0.035;
+    const oy = Math.sin(tEff * 1.1) * r * 0.035;
     const halo = ctx.createRadialGradient(cx - ox * 1.1, cy - oy * 1.1, coreR * 0.72, cx, cy, coreR * 1.65);
     if (light) {
       halo.addColorStop(0, 'rgba(56, 189, 248, 0.85)');
@@ -580,7 +592,180 @@ function drawLivingOrbFrame(
     ctx.beginPath();
     ctx.arc(cx + ox, cy + oy, coreR, 0, Math.PI * 2);
     ctx.fill();
-  } else if (proj === 'eureka') {
+  } else if (effectiveProj === 'eclipse') {
+    // Sculptural obsidian lunar ring & diamond-ring corona (0Hz stationary when resting idle or reduced motion)
+    const sunX = cx - r * 0.05;
+    const sunY = cy - r * 0.03;
+    const sunR = r * 0.455;
+    const moonX = isRestingIdle
+      ? cx + r * 0.05
+      : cx + r * (0.045 + 0.035 * Math.sin(tEff * 0.6));
+    const moonY = isRestingIdle
+      ? cy + r * 0.025
+      : cy + r * (0.02 + 0.022 * Math.cos(tEff * 0.5));
+    const moonR = r * 0.425;
+
+    // 1) Radiant lunar corona wash
+    const corona = ctx.createRadialGradient(sunX, sunY, sunR * 0.76, sunX, sunY, sunR * 1.68);
+    if (light) {
+      corona.addColorStop(0, 'rgba(72, 138, 245, 0.72)');
+      corona.addColorStop(0.42, 'rgba(126, 98, 232, 0.38)');
+      corona.addColorStop(0.76, 'rgba(218, 128, 186, 0.16)');
+      corona.addColorStop(1, 'rgba(218, 128, 186, 0)');
+    } else {
+      corona.addColorStop(0, 'rgba(255, 228, 166, 0.90)');
+      corona.addColorStop(0.42, 'rgba(112, 192, 255, 0.56)');
+      corona.addColorStop(0.78, 'rgba(54, 96, 224, 0.18)');
+      corona.addColorStop(1, 'rgba(42, 72, 186, 0)');
+    }
+    ctx.fillStyle = corona;
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, sunR * 1.68, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2) Crisp luminous corona ring
+    ctx.save();
+    const ringGrad = ctx.createLinearGradient(sunX - sunR, sunY - sunR, sunX + sunR, sunY + sunR);
+    if (light) {
+      ringGrad.addColorStop(0, 'rgba(255, 255, 255, 0.96)');
+      ringGrad.addColorStop(0.45, 'rgba(92, 152, 250, 0.88)');
+      ringGrad.addColorStop(1, 'rgba(148, 118, 236, 0.58)');
+    } else {
+      ringGrad.addColorStop(0, 'rgba(255, 248, 226, 0.98)');
+      ringGrad.addColorStop(0.5, 'rgba(255, 210, 130, 0.84)');
+      ringGrad.addColorStop(1, 'rgba(116, 188, 255, 0.52)');
+    }
+    ctx.strokeStyle = ringGrad;
+    ctx.lineWidth = Math.max(1.2, r * 0.072);
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    // 3) Sculptural 3D obsidian lunar disc
+    const moon = ctx.createRadialGradient(
+      moonX - moonR * 0.28,
+      moonY - moonR * 0.30,
+      moonR * 0.08,
+      moonX,
+      moonY,
+      moonR,
+    );
+    if (light) {
+      moon.addColorStop(0, '#3a4254');
+      moon.addColorStop(0.55, '#191e2b');
+      moon.addColorStop(1, '#0b0e16');
+    } else {
+      moon.addColorStop(0, '#293142');
+      moon.addColorStop(0.55, '#0b0e17');
+      moon.addColorStop(1, '#030408');
+    }
+    ctx.fillStyle = moon;
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, moonR, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = light ? 'rgba(255, 255, 255, 0.24)' : 'rgba(255, 244, 218, 0.22)';
+    ctx.lineWidth = Math.max(0.6, r * 0.026);
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, moonR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 4) Diamond-ring lens kiss flare on the leading tangent
+    const dx = sunX - moonX;
+    const dy = sunY - moonY;
+    const dist = Math.hypot(dx, dy) || 1;
+    const kissX = sunX + (dx / dist) * sunR;
+    const kissY = sunY + (dy / dist) * sunR;
+    const flareR = Math.max(2.4, r * 0.24);
+    const flare = ctx.createRadialGradient(kissX, kissY, 0, kissX, kissY, flareR);
+    if (light) {
+      flare.addColorStop(0, 'rgba(255, 255, 255, 0.98)');
+      flare.addColorStop(0.35, 'rgba(130, 192, 255, 0.72)');
+      flare.addColorStop(1, 'rgba(130, 192, 255, 0)');
+    } else {
+      flare.addColorStop(0, 'rgba(255, 253, 244, 0.98)');
+      flare.addColorStop(0.35, 'rgba(255, 224, 152, 0.68)');
+      flare.addColorStop(1, 'rgba(255, 200, 120, 0)');
+    }
+    ctx.fillStyle = flare;
+    ctx.beginPath();
+    ctx.arc(kissX, kissY, flareR, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (effectiveProj === 'horizon') {
+    // Serene glowing equatorial pearl horizon ribbon (0Hz calm, Dark Obsidian & Light Opal parity)
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(-0.10);
+
+    const traceHorizon = () => {
+      const steps = 32;
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const u = (i / steps) * 2 - 1;
+        const env = Math.cos(u * Math.PI * 0.5);
+        const y = Math.sin(u * 2.5 - 0.5) * r * 0.044 * env;
+        const x = u * r * 0.96;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+    };
+
+    // 1) Soft atmospheric equatorial glow
+    const glowGrad = ctx.createLinearGradient(-r * 0.96, 0, r * 0.96, 0);
+    if (light) {
+      glowGrad.addColorStop(0, 'rgba(56, 132, 242, 0)');
+      glowGrad.addColorStop(0.24, 'rgba(56, 132, 242, 0.24)');
+      glowGrad.addColorStop(0.5, 'rgba(42, 68, 136, 0.34)');
+      glowGrad.addColorStop(0.76, 'rgba(148, 108, 226, 0.24)');
+      glowGrad.addColorStop(1, 'rgba(148, 108, 226, 0)');
+    } else {
+      glowGrad.addColorStop(0, 'rgba(116, 198, 255, 0)');
+      glowGrad.addColorStop(0.24, 'rgba(128, 204, 255, 0.34)');
+      glowGrad.addColorStop(0.5, 'rgba(246, 250, 255, 0.52)');
+      glowGrad.addColorStop(0.76, 'rgba(238, 204, 158, 0.36)');
+      glowGrad.addColorStop(1, 'rgba(238, 204, 158, 0)');
+    }
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = glowGrad;
+    ctx.lineWidth = Math.max(2.6, r * 0.28);
+    traceHorizon();
+    ctx.stroke();
+
+    // 2) Luminous chromatic horizon ribbon
+    const ribbonGrad = ctx.createLinearGradient(-r * 0.94, 0, r * 0.94, 0);
+    if (light) {
+      ribbonGrad.addColorStop(0, 'rgba(46, 166, 242, 0.20)');
+      ribbonGrad.addColorStop(0.22, '#2f9cf0');
+      ribbonGrad.addColorStop(0.5, '#253969');
+      ribbonGrad.addColorStop(0.78, '#7b5ee0');
+      ribbonGrad.addColorStop(1, 'rgba(214, 114, 174, 0.20)');
+    } else {
+      ribbonGrad.addColorStop(0, 'rgba(92, 200, 255, 0.22)');
+      ribbonGrad.addColorStop(0.24, '#7fd4ff');
+      ribbonGrad.addColorStop(0.5, '#f5f9ff');
+      ribbonGrad.addColorStop(0.76, '#f0cc9c');
+      ribbonGrad.addColorStop(1, 'rgba(110, 154, 255, 0.22)');
+    }
+    ctx.strokeStyle = ribbonGrad;
+    ctx.lineWidth = Math.max(1.4, r * 0.115);
+    traceHorizon();
+    ctx.stroke();
+
+    // 3) Crisp pearl specular spine
+    const spineGrad = ctx.createLinearGradient(-r * 0.88, 0, r * 0.88, 0);
+    spineGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+    spineGrad.addColorStop(0.25, light ? 'rgba(244, 248, 255, 0.55)' : 'rgba(255, 255, 255, 0.72)');
+    spineGrad.addColorStop(0.5, light ? 'rgba(255, 255, 255, 0.88)' : 'rgba(255, 255, 255, 0.96)');
+    spineGrad.addColorStop(0.75, light ? 'rgba(244, 248, 255, 0.55)' : 'rgba(255, 255, 255, 0.72)');
+    spineGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.strokeStyle = spineGrad;
+    ctx.lineWidth = Math.max(0.75, r * 0.044);
+    traceHorizon();
+    ctx.stroke();
+
+    ctx.restore();
+  } else if (effectiveProj === 'eureka') {
     // Clean Sculpted 3D Liquid-Glass Lightbulb (`Eureka` — iconic bulb + glowing filament + soft warm aura, zero busy rays)
     const pulse = 0.5 + 0.5 * Math.sin(tEff * 3.4);
     const by = cy - r * 0.16;
@@ -638,7 +823,7 @@ function drawLivingOrbFrame(
     ctx.lineTo(cx + br * 0.24, by + br * 2.10);
     ctx.stroke();
     ctx.restore();
-  } else if (proj === 'raindrop') {
+  } else if (effectiveProj === 'raindrop') {
     const drawRipple = (phase: number, ox: number, oy: number) => {
       const ph = (((tEff * 0.42 + phase) % 1) + 1) % 1;
       const life = Math.sin(ph * Math.PI);
@@ -673,8 +858,8 @@ function drawLivingOrbFrame(
     drawRipple(0.28, -0.14, 0.10);
     drawRipple(0.78, 0.14, -0.10);
   } else {
-    const amp = proj === 'calm' ? r * 0.05 : r * (proj === 'listening' ? 0.24 : 0.17);
-    const freq = proj === 'helix' ? 4.2 : proj === 'listening' ? 3.2 : 2.1;
+    const amp = r * (effectiveProj === 'listening' ? 0.24 : 0.17);
+    const freq = effectiveProj === 'helix' ? 4.2 : effectiveProj === 'listening' ? 3.2 : 2.1;
     const grad = ctx.createLinearGradient(cx - r, cy, cx + r, cy);
     if (light) {
       grad.addColorStop(0, '#2ebef8');
@@ -707,9 +892,7 @@ function drawLivingOrbFrame(
       ctx.restore();
     };
     drawWave(0, 0.92, Math.max(1.5, r * 0.14));
-    if (proj !== 'calm') {
-      drawWave(Math.PI, 0.55, Math.max(1.0, r * 0.08));
-    }
+    drawWave(Math.PI, 0.55, Math.max(1.0, r * 0.08));
   }
 
   // 3. Upper specular dome & Fresnel rim
@@ -740,24 +923,33 @@ export function LivingOrb(props: LivingOrbProps) {
   const activeEyeColor = fromStore(eyeColorStore);
   const activeVesselFinish = fromStore(vesselFinishStore);
   const activeExpressivity = fromStore(expressivityStore);
+  const orbIdleStyle = fromStore(orbIdleStyleStore);
 
   const resolvedFinish = () => props.vesselFinish ?? activeVesselFinish();
   const resolvedExpressivity = () => props.expressivity ?? activeExpressivity();
+  const resolvedIdleStyle = () => props.idleStyle ?? orbIdleStyle();
   const resolvedSwatch = () =>
     COMPANION_VESSEL_FINISHES.find((f) => f.id === resolvedFinish())?.swatch ?? '#2e3038';
 
   createEffect(
-    () => ({
-      projection: props.projection,
-      emote: props.emote ?? 'curious',
-      progress: props.progress,
-      size: props.size ?? 22,
-      // Subscribe to `activeEyeColor()` ONLY while rendering `eyes` so eye-color changes
-      // never dispose or restart protected `needs_you` / `eureka` / wave animations.
-      eyeColor: props.projection === 'eyes' ? activeEyeColor() : 'glacier',
-      vesselFinish: resolvedFinish(),
-      expressivity: resolvedExpressivity(),
-    }),
+    () => {
+      const projection = props.projection;
+      // Subscribe to `resolvedIdleStyle()` ONLY while rendering `calm` (idle) and to `activeEyeColor()`
+      // ONLY while rendering eyes so customization changes never interrupt protected active animations.
+      const idleStyle: OrbIdleStyle = projection === 'calm' ? resolvedIdleStyle() : 'eyes';
+      const usesEyeColor =
+        projection === 'eyes' || (projection === 'calm' && idleStyle === 'eyes');
+      return {
+        projection,
+        emote: props.emote ?? 'curious',
+        progress: props.progress,
+        size: props.size ?? 22,
+        eyeColor: usesEyeColor ? activeEyeColor() : ('glacier' as CompanionEyeColor),
+        vesselFinish: resolvedFinish(),
+        expressivity: resolvedExpressivity(),
+        idleStyle,
+      };
+    },
     (cfg) => {
       const el = canvas;
       if (!el) return;
@@ -799,6 +991,7 @@ export function LivingOrb(props: LivingOrbProps) {
           cfg.eyeColor,
           cfg.vesselFinish,
           cfg.expressivity,
+          cfg.idleStyle,
         );
         ctx.restore();
       };
@@ -889,9 +1082,11 @@ export function LivingOrb(props: LivingOrbProps) {
       }}
       data-vessel-finish={resolvedFinish()}
       data-expressivity={resolvedExpressivity()}
+      data-idle-style={resolvedIdleStyle()}
       class={[
         'living-orb-canvas',
         `orb-vessel-${resolvedFinish()}`,
+        `orb-idle-${resolvedIdleStyle()}`,
         {
           'orb-expressivity-quiet': resolvedExpressivity() === 'quiet',
           'orb-expressivity-balanced': resolvedExpressivity() === 'balanced',
