@@ -29,7 +29,7 @@
 
 <br />
 
-<img src="docs/assets/hero-desktop.png" alt="Superspace macOS workspace with multi-agent Constellation, living Obsidian Fold backdrop, and Ari Companion Orb" width="960" />
+<img src="docs/assets/hero-desktop.png" alt="Superspace macOS workspace with multi-agent Constellation, living Aurora backdrop, and Ari Companion Orb" width="960" />
 
 </div>
 

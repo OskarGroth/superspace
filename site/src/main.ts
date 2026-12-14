@@ -14,8 +14,8 @@ let currentStageKey = 'constellation';
 const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; mobile?: boolean }> = {
   constellation: {
     src: '/hero-desktop.png',
-    alt: 'Superspace pure-Metal workspace with multi-agent Constellation over Obsidian Fold, rich Markdown, and Ari Companion Orb',
-    caption: 'Multi-agent Constellation over living Obsidian Fold shaders, with parallel workers, blind audits, and step-by-step replay.',
+    alt: 'Superspace pure-Metal workspace with multi-agent Constellation over living Aurora, rich Markdown, and Ari Companion Orb',
+    caption: 'Multi-agent Constellation over living Aurora shaders, with parallel workers, blind audits, and step-by-step replay.',
   },
   ari: {
     src: '/hero-ari.png',
@@ -29,7 +29,7 @@ const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; m
   },
   approval: {
     src: '/hero-approval.png',
-    alt: 'Flow Focus mode presenting a single agent decision over living Obsidian Fold',
+    alt: 'Flow Focus mode presenting a single agent decision over living Aurora',
     caption: 'Adaptive Flow surfaces the single decision that matters now, keeping approvals explicit and the canvas uncluttered.',
   },
   multislot: {
@@ -39,8 +39,8 @@ const STAGE_VIEWS: Record<string, { src: string; alt: string; caption: string; m
   },
   light: {
     src: '/hero-daylight.png',
-    alt: 'Superspace Light Opal appearance with Opal Horizon backdrop and Constellation Replay scrubber mid-run',
-    caption: 'Full Dark Obsidian and Light Opal parity rendered directly on Metal with pearlescent Opal Horizon optics.',
+    alt: 'Superspace Light Opal appearance with Aurora backdrop and Constellation Replay scrubber mid-run',
+    caption: 'Full Dark Obsidian and Light Opal parity rendered directly on Metal with pearlescent Aurora optics.',
   },
   mobile: {
     src: '/hero-mobile.png',
