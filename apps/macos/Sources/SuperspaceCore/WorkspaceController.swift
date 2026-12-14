@@ -71,6 +71,16 @@ public extension WorkspaceHostDelegate {
     func sendSwiftUIDiagnosticsToAgent() {}
 }
 
+/// Keyboard navigation commands routed to the Adaptive Flow Surface when open and no text input is focused.
+public enum FlowKeyCommand: Equatable, Sendable {
+    case nextItem
+    case prevItem
+    case peekProof
+    case snooze
+    case openThread
+    case escape
+}
+
 /// Single canonical action & focus coordinator for the Superspace native workspace.
 /// Owns mutually exclusive `FocusTarget` transitions, safe permission-mode cycling,
 /// session-switch terminal reset, outbox retry, and unified `HitAction` / `PaletteCommandID` dispatch.
@@ -477,7 +487,16 @@ public final class WorkspaceController {
             }
             let hadAppWindow = state.hasAppWindowSlotOpen
             state.toggleCompanionSlot(kind)
-            if kind == .diffs, let sid = activeSessionId {
+            if kind == .flow {
+                if state.companionSlots.contains(.flow) {
+                    if let snap = state.effectiveFlowSnapshot, state.selectedFlowItemId == nil {
+                        state.selectedFlowItemId = state.navigableFlowIds(in: snap).first
+                    }
+                    if let client {
+                        Task { _ = await client.fetchFlowSnapshot() }
+                    }
+                }
+            } else if kind == .diffs, let sid = activeSessionId {
                 client?.fetchChanges(sessionId: sid)
             } else if kind == .orchestration, state.companionSlots.contains(.orchestration), let sid = activeSessionId {
                 client?.fetchOrchestration(sessionId: sid)
@@ -1046,6 +1065,117 @@ public final class WorkspaceController {
             hostDelegate?.sendSwiftUIDiagnosticsToAgent()
             state.markDirty()
 
+        case .setFlowDisplayMode(let mode):
+            if state.flowDisplayMode != mode {
+                state.flowDisplayMode = mode
+                state.flowScrollSpring.snap(to: 0)
+                state.flowScrollY = 0
+                if let snap = state.effectiveFlowSnapshot {
+                    let ids = state.navigableFlowIds(in: snap)
+                    if let cur = state.selectedFlowItemId, ids.contains(cur) {
+                        // Keep stable ID
+                    } else {
+                        state.selectedFlowItemId = ids.first
+                    }
+                }
+                state.markDirty()
+            }
+
+        case .selectFlowItem(let itemId):
+            state.selectedFlowItemId = itemId
+            state.markDirty()
+
+        case .snoozeFlowItem(let itemId, let revision, let durationMs):
+            state.recentlyActedFlowItemIds.insert(itemId)
+            optimisticallySnoozeFlowItem(itemId: itemId, durationMs: durationMs)
+            state.composerStatusNote = "Snoozed for 15m"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.markDirty()
+            if let client {
+                Task { _ = await client.snoozeFlowItem(itemId: itemId, revision: revision, durationMs: durationMs) }
+            }
+
+        case .unsnoozeFlowItem(let itemId):
+            optimisticallyUnsnoozeFlowItem(itemId: itemId)
+            state.markDirty()
+            if let client {
+                Task { _ = await client.unsnoozeFlowItem(itemId: itemId) }
+            }
+
+        case .peekFlowProof(let proof):
+            peekFlowProof(proof)
+
+        case .selectDecisionOption(let artifactId, let optionId):
+            state.selectedDecisionOptions[artifactId] = optionId
+            state.markDirty()
+
+        case .submitDecisionChoice(let artifactId, let optionId, let expectedRevision):
+            state.recentlyActedFlowItemIds.insert("decision:\(artifactId)")
+            state.selectedDecisionOptions[artifactId] = optionId
+            if client == nil || (state.demoMode && !state.connected) {
+                optimisticallyResolveDecision(artifactId: artifactId, optionId: optionId)
+                state.composerStatusNote = "Choice confirmed"
+                state.composerStatusExpiry = state.elapsedTime + 2.2
+                state.markDirty()
+            } else if let client {
+                let targetState = state
+                Task { [weak targetState] in
+                    let ok = await client.submitDecisionChoice(
+                        artifactId: artifactId,
+                        optionId: optionId,
+                        expectedRevision: expectedRevision
+                    )
+                    if ok {
+                        DispatchQueue.main.async {
+                            guard let targetState else { return }
+                            targetState.composerStatusNote = "Choice confirmed"
+                            targetState.composerStatusExpiry = targetState.elapsedTime + 2.2
+                            targetState.markDirty()
+                        }
+                    }
+                }
+            }
+
+        case .peekComparisonArtifact(let artifactId):
+            let kind = state.resolvedSpaceArtifact(id: artifactId)?.kind
+            let proof = FlowProofRefModel(
+                kind: .artifact,
+                label: "Comparison",
+                sessionId: activeSessionId ?? "",
+                artifactId: artifactId,
+                artifactKind: kind
+            )
+            peekFlowProof(proof)
+
+        case .acceptPendingPeekOffer:
+            guard let offer = state.pendingPeekOffer else { return }
+            state.pendingPeekOffer = nil
+            if state.companionSlots.contains(.flow) {
+                let proof = FlowProofRefModel(
+                    kind: offer.kind == "swiftui" ? .swiftui : .artifact,
+                    label: offer.title,
+                    sessionId: activeSessionId ?? "",
+                    artifactId: offer.artifactId,
+                    artifactKind: offer.kind
+                )
+                peekFlowProof(proof)
+            } else {
+                state.selectArtifact(offer.artifactId)
+                hostDelegate?.syncOSRLifecycle()
+                state.markDirty()
+            }
+
+        case .dismissPendingPeekOffer:
+            state.pendingPeekOffer = nil
+            state.markDirty()
+
+        case .closeFlowSlot:
+            closeFlowSlot()
+
+        case .toggleFlowShowSnoozed:
+            state.flowShowSnoozed.toggle()
+            state.markDirty()
+
         case .artifactArea:
             break
         }
@@ -1355,5 +1485,349 @@ public final class WorkspaceController {
         _ = state.pokeCompanionOrb(atNormalizedOffset: offset)
         hostDelegate?.performCompanionHaptic()
         state.markDirty()
+    }
+
+    // MARK: - Adaptive Flow Surface Helpers & Keyboard Velocity
+
+    private func closeFlowSlot() {
+        let hadWeb = state.hasWebSlotOpen
+        state.companionSlots.removeAll { $0 == .flow }
+        if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
+            state.setFullscreen(false)
+        }
+        state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+        if hadWeb != state.hasWebSlotOpen {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+        state.markDirty()
+    }
+
+    /// Opens a proof companion slot beside `.flow` without ever clobbering `.flow`.
+    private func openProofSlotBesideFlow(_ targetSlot: CompanionSlotKind) {
+        let hadWeb = state.hasWebSlotOpen
+        if state.companionSlots.contains(.flow) {
+            if targetSlot == .flow { return }
+            state.companionSlots = [.flow, targetSlot]
+            state.activeFullscreenSlotIndex = 1
+        } else if !state.companionSlots.contains(targetSlot) {
+            if state.companionSlots.count < 2 {
+                state.companionSlots.append(targetSlot)
+                state.activeFullscreenSlotIndex = state.companionSlots.count - 1
+            } else {
+                state.companionSlots[1] = targetSlot
+                state.activeFullscreenSlotIndex = 1
+            }
+        } else if let idx = state.companionSlots.firstIndex(of: targetSlot) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        if targetSlot == .web {
+            state.sceneMode = .webOSR
+        } else if targetSlot == .surface {
+            state.sceneMode = .nativeSurface
+        }
+        if hadWeb != state.hasWebSlotOpen || targetSlot == .web {
+            state.onWebContentChanged?()
+        }
+        hostDelegate?.syncOSRLifecycle()
+        hostDelegate?.syncTerminalLifecycle()
+    }
+
+    private func peekFlowProof(_ proof: FlowProofRefModel) {
+        if state.focusTarget == .composer {
+            setFocus(.none)
+        }
+        switch proof.kind {
+        case .diffs:
+            openProofSlotBesideFlow(.diffs)
+            if !proof.sessionId.isEmpty {
+                client?.fetchChanges(sessionId: proof.sessionId)
+            }
+        case .artifact:
+            if let aid = proof.artifactId, !aid.isEmpty {
+                // Ensure demo artifact is materialized in spaceArtifacts when peeking in demo mode
+                if state.demoMode,
+                   !state.spaceArtifacts.contains(where: { $0.id == aid }),
+                   let demoArt = state.resolvedSpaceArtifact(id: aid) {
+                    state.spaceArtifacts.append(demoArt)
+                }
+                state.selectedArtifactId = aid
+                state.artifactScrollSpring.snap(to: 0)
+                state.artifactScrollY = 0
+                let kind = proof.artifactKind ?? state.resolvedSpaceArtifact(id: aid)?.kind
+                if kind == "visual" || kind == "preview" {
+                    openProofSlotBesideFlow(.web)
+                } else if kind == "swiftui" {
+                    state.selectedSwiftUIArtifactId = aid
+                    state.swiftuiPreviewMode = .artifact
+                    openProofSlotBesideFlow(.swiftui)
+                } else {
+                    openProofSlotBesideFlow(.surface)
+                }
+            } else {
+                openProofSlotBesideFlow(.surface)
+            }
+        case .swiftui:
+            if let aid = proof.artifactId, !aid.isEmpty {
+                state.selectedSwiftUIArtifactId = aid
+                state.swiftuiPreviewMode = .artifact
+            } else {
+                state.swiftuiPreviewMode = .projectPreview
+                if !proof.sessionId.isEmpty {
+                    client?.fetchSwiftUIPreviews(sessionId: proof.sessionId)
+                }
+            }
+            openProofSlotBesideFlow(.swiftui)
+        case .simulator:
+            state.swiftuiPreviewMode = .simulator
+            openProofSlotBesideFlow(.swiftui)
+            hostDelegate?.refreshLocalSwiftUISimulators()
+        case .preview:
+            openProofSlotBesideFlow(.web)
+            if let port = proof.port, port > 0 {
+                handle(action: .activatePreviewPort(port))
+            }
+        case .constellation:
+            openProofSlotBesideFlow(.orchestration)
+            if !proof.sessionId.isEmpty {
+                client?.fetchOrchestration(sessionId: proof.sessionId)
+            }
+        }
+        state.markDirty()
+    }
+
+    private func optimisticallySnoozeFlowItem(itemId: String, durationMs: Int) {
+        guard let snap = state.effectiveFlowSnapshot else { return }
+        guard let idx = snap.decisions.firstIndex(where: { $0.id == itemId }) else { return }
+        var nextDecisions = snap.decisions
+        let removed = nextDecisions.remove(at: idx)
+        let snoozedCopy = FlowItemModel(
+            id: removed.id,
+            kind: removed.kind,
+            sessionId: removed.sessionId,
+            sessionTitle: removed.sessionTitle,
+            projectName: removed.projectName,
+            backend: removed.backend,
+            revision: removed.revision,
+            title: removed.title,
+            summary: removed.summary,
+            createdAt: removed.createdAt,
+            defaultToNo: removed.defaultToNo,
+            requestId: removed.requestId,
+            artifactId: removed.artifactId,
+            proof: removed.proof,
+            snoozedUntil: Date().timeIntervalSince1970 * 1000.0 + Double(durationMs)
+        )
+        var nextSnoozed = snap.snoozed.filter { $0.id != itemId }
+        nextSnoozed.insert(snoozedCopy, at: 0)
+        let updated = FlowSnapshotModel(
+            generatedAt: snap.generatedAt,
+            focus: nextDecisions.first,
+            decisions: nextDecisions,
+            snoozed: nextSnoozed,
+            streams: snap.streams,
+            outcomes: snap.outcomes,
+            workingCount: snap.workingCount,
+            needsYouCount: max(0, nextDecisions.count),
+            openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
+        )
+        state.flowSnapshot = updated
+        if state.selectedFlowItemId == itemId || state.selectedFlowItemId == nil {
+            state.selectedFlowItemId = nextDecisions.first?.id
+        }
+    }
+
+    private func optimisticallyUnsnoozeFlowItem(itemId: String) {
+        guard let snap = state.effectiveFlowSnapshot else { return }
+        guard let idx = snap.snoozed.firstIndex(where: { $0.id == itemId }) else { return }
+        var nextSnoozed = snap.snoozed
+        let restored = nextSnoozed.remove(at: idx)
+        let activeCopy = FlowItemModel(
+            id: restored.id,
+            kind: restored.kind,
+            sessionId: restored.sessionId,
+            sessionTitle: restored.sessionTitle,
+            projectName: restored.projectName,
+            backend: restored.backend,
+            revision: restored.revision,
+            title: restored.title,
+            summary: restored.summary,
+            createdAt: restored.createdAt,
+            defaultToNo: restored.defaultToNo,
+            requestId: restored.requestId,
+            artifactId: restored.artifactId,
+            proof: restored.proof,
+            snoozedUntil: nil
+        )
+        var nextDecisions = snap.decisions.filter { $0.id != itemId }
+        nextDecisions.insert(activeCopy, at: 0)
+        let updated = FlowSnapshotModel(
+            generatedAt: snap.generatedAt,
+            focus: nextDecisions.first,
+            decisions: nextDecisions,
+            snoozed: nextSnoozed,
+            streams: snap.streams,
+            outcomes: snap.outcomes,
+            workingCount: snap.workingCount,
+            needsYouCount: nextDecisions.count,
+            openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
+        )
+        state.flowSnapshot = updated
+        state.selectedFlowItemId = activeCopy.id
+    }
+
+    private func optimisticallyResolveDecision(artifactId: String, optionId: String) {
+        if let existing = state.resolvedSpaceArtifact(id: artifactId),
+           let payload = DecisionPayloadModel.parse(from: existing.content) {
+            let resolvedPayload = DecisionPayloadModel(
+                question: payload.question,
+                reason: payload.reason,
+                options: payload.options,
+                artifactId: payload.artifactId,
+                sessionIds: payload.sessionIds,
+                selectedOptionId: optionId,
+                customNote: payload.customNote,
+                resolvedAt: Date().timeIntervalSince1970 * 1000.0,
+                resolvedBy: "human",
+                withdrawnAt: nil,
+                withdrawnReason: nil,
+                withdrawnBy: nil
+            )
+            if let encoded = try? JSONEncoder().encode(resolvedPayload),
+               let jsonStr = String(data: encoded, encoding: .utf8) {
+                let updatedArt = SpaceArtifact(
+                    id: existing.id,
+                    kind: existing.kind,
+                    title: existing.title,
+                    content: jsonStr,
+                    sessionId: existing.sessionId,
+                    updatedAt: Date().timeIntervalSince1970 * 1000.0,
+                    surfacePayload: nil,
+                    interactive: existing.interactive,
+                    appearance: existing.appearance,
+                    revision: existing.revision + 1,
+                    previousRevision: existing.revision,
+                    reviewState: "approved"
+                )
+                if let idx = state.spaceArtifacts.firstIndex(where: { $0.id == artifactId }) {
+                    state.spaceArtifacts[idx] = updatedArt
+                } else {
+                    state.spaceArtifacts.append(updatedArt)
+                }
+            }
+        }
+        if let snap = state.effectiveFlowSnapshot {
+            let itemId = "decision:\(artifactId)"
+            let nextDecisions = snap.decisions.filter { $0.id != itemId && $0.artifactId != artifactId }
+            let updated = FlowSnapshotModel(
+                generatedAt: snap.generatedAt,
+                focus: nextDecisions.first,
+                decisions: nextDecisions,
+                snoozed: snap.snoozed,
+                streams: snap.streams,
+                outcomes: snap.outcomes,
+                workingCount: snap.workingCount,
+                needsYouCount: nextDecisions.count,
+                openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
+            )
+            state.flowSnapshot = updated
+            if state.selectedFlowItemId == itemId {
+                state.selectedFlowItemId = nextDecisions.first?.id
+            }
+        }
+    }
+
+    /// Keyboard velocity handler for Adaptive Flow Surface (`J`/`↓`, `K`/`↑`, `Space`, `H`, `Return`, `Esc`).
+    /// Active ONLY when `.flow` slot is open and neither composer, command palette, find bar,
+    /// modal sheet, nor bounded foreign viewport is focused.
+    @discardableResult
+    public func handleFlowKeyCommand(_ command: FlowKeyCommand) -> Bool {
+        guard state.companionSlots.contains(.flow) else { return false }
+        guard state.focusTarget == .none,
+              !commandPalette.isOpen,
+              !state.newSessionSheet.isOpen,
+              !state.pairHostSheet.isOpen,
+              !selection.searchOpen,
+              !state.voiceModeActive else {
+            return false
+        }
+
+        switch command {
+        case .escape:
+            // Close peeked proof slot first (keeping Flow open), or close Flow when it's the only slot!
+            if state.companionSlots.count > 1 {
+                let hadWeb = state.hasWebSlotOpen
+                state.companionSlots.removeAll { $0 != .flow }
+                state.activeFullscreenSlotIndex = 0
+                if hadWeb != state.hasWebSlotOpen {
+                    state.onWebContentChanged?()
+                }
+                hostDelegate?.syncOSRLifecycle()
+                hostDelegate?.syncTerminalLifecycle()
+                state.markDirty()
+            } else {
+                closeFlowSlot()
+            }
+            return true
+
+        case .nextItem, .prevItem:
+            guard let snap = state.effectiveFlowSnapshot else { return false }
+            let ids = state.navigableFlowIds(in: snap)
+            guard !ids.isEmpty else { return false }
+            let delta = (command == .nextItem) ? 1 : -1
+            if let cur = state.selectedFlowItemId, let idx = ids.firstIndex(of: cur) {
+                let nextIdx = (idx + delta + ids.count) % ids.count
+                state.selectedFlowItemId = ids[nextIdx]
+            } else {
+                state.selectedFlowItemId = (delta > 0) ? ids.first : ids.last
+            }
+            state.markDirty()
+            return true
+
+        case .peekProof:
+            guard let snap = state.effectiveFlowSnapshot else { return false }
+            if state.flowDisplayMode == .overview {
+                let sid = state.selectedFlowItemId ?? state.navigableFlowIds(in: snap).first
+                if let stream = snap.streams.first(where: { $0.sessionId == sid }),
+                   let proof = stream.proof {
+                    handle(action: .peekFlowProof(proof))
+                    return true
+                }
+                return false
+            } else {
+                if let item = state.resolvedFocusedFlowItem(in: snap), let proof = item.proof {
+                    handle(action: .peekFlowProof(proof))
+                    return true
+                }
+                return false
+            }
+
+        case .snooze:
+            guard let snap = state.effectiveFlowSnapshot else { return false }
+            guard state.flowDisplayMode == .focus,
+                  let item = state.resolvedFocusedFlowItem(in: snap),
+                  item.snoozedUntil == nil else {
+                return false
+            }
+            handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
+            return true
+
+        case .openThread:
+            guard let snap = state.effectiveFlowSnapshot else { return false }
+            if state.flowDisplayMode == .overview {
+                if let sid = state.selectedFlowItemId ?? state.navigableFlowIds(in: snap).first, !sid.isEmpty {
+                    handle(action: .selectSession(sid))
+                    return true
+                }
+                return false
+            } else {
+                if let item = state.resolvedFocusedFlowItem(in: snap), !item.sessionId.isEmpty {
+                    handle(action: .selectSession(item.sessionId))
+                    return true
+                }
+                return false
+            }
+        }
     }
 }

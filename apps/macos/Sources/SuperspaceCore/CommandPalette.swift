@@ -536,6 +536,7 @@ public final class CommandPaletteController {
 
     private func keywordsForSlot(_ slot: CompanionSlotKind) -> String {
         switch slot {
+        case .flow: return "flow focus overview decisions triage queue inbox snooze streams"
         case .diffs: return "git diff changes review hunks patch"
         case .terminal: return "pty shell zsh bash console cli"
         case .surface: return "native surface artifact tier1 blocks"
