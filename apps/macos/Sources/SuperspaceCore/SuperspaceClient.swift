@@ -3811,10 +3811,14 @@ public final class SuperspaceClient: @unchecked Sendable {
         if rootChanged {
             s.orchestrationReplayStep = nil
             s.orchestrationReplayPlaying = false
+            s.selectedOrchestrationEventId = nil
             s.orchestrationScrollY = 0
             s.orchestrationScrollSpring.snap(to: 0)
             s.selectedOrchestrationNodeId = snap.nodes.contains(where: { $0.id == sessionId }) ? sessionId : snap.rootSessionId
         } else {
+            if let selEvId = s.selectedOrchestrationEventId, !snap.events.contains(where: { $0.id == selEvId }) {
+                s.selectedOrchestrationEventId = nil
+            }
             if let sel = s.selectedOrchestrationNodeId, !snap.nodes.contains(where: { $0.id == sel }) {
                 s.selectedOrchestrationNodeId = snap.rootSessionId
             } else if s.selectedOrchestrationNodeId == nil {

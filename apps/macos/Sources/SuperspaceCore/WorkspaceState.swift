@@ -972,6 +972,7 @@ public enum HitAction {
     case voiceModeToggleCaptions
     case voiceModeTogglePeek
     case voiceModeCyclePersona
+    case triggerVoicePulse
     case toggleSettings
     case closeSettings
     case shutdownOSR
@@ -984,6 +985,9 @@ public enum HitAction {
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
     case toggleCommandPalette
+    case exitPaletteActionPanel
+    case toggleSidebarSubtree(String)
+    case toggleSidebarArtifactsExpanded
 
     // Live macOS App Window Capture actions
     case selectAppWindow(UInt32)
@@ -994,6 +998,7 @@ public enum HitAction {
 
     // Constellation (Multi-Agent Orchestration) actions
     case selectOrchestrationNode(String)
+    case selectOrchestrationEvent(String?)
     case openOrchestrationThread(String)
     case setOrchestrationReplayStep(Int?)
     case toggleOrchestrationReplayPlay
@@ -1576,6 +1581,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onSpeakEntry: ((String, String) -> Void)?
     public var onStopSpeaking: (() -> Void)?
     public var onAuditionVoicePersona: ((VoiceReplyPersona) -> Void)?
+    public var onTriggerVoicePulse: ((String) -> Void)?
     public var settingsOpen: Bool = false
     public var selectedSettingsCategory: SettingsCategory = .general
     public var settingsSearchQuery: String = ""
@@ -1617,12 +1623,17 @@ public final class WorkspaceState: @unchecked Sendable {
     // Constellation (Multi-Agent Orchestration) state
     public var orchestrationSnapshot: OrchestrationSnapshotModel? = nil
     public var selectedOrchestrationNodeId: String? = nil
+    public var selectedOrchestrationEventId: String? = nil
     public var orchestrationReplayStep: Int? = nil // nil = Live; 0..<events.count = scrubbing historical step
     public var orchestrationReplayPlaying: Bool = false
     public var orchestrationReplayAdvanceAt: Double = 0
     public var orchestrationScrollY: Double = 0
     public var orchestrationMaxScrollY: Double = 0
     public var orchestrationScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+
+    // Lineage Sidebar collapsible subtrees & expandable Artifacts state
+    public var collapsedSidebarRootIds: Set<String> = []
+    public var sidebarArtifactsExpanded: Bool = false
 
     // Adaptive Flow Surface & Interactive Decision Card state (stable-ID cursor, never list index!)
     public var flowSnapshot: FlowSnapshotModel? = nil
@@ -4263,6 +4274,53 @@ public final class WorkspaceState: @unchecked Sendable {
         }
         let sessionWaiting = sessions.filter { $0.needsAttention }.count
         return max(sessionWaiting, pendingRequests.count)
+    }
+
+    /// Composes a concise spoken Ari Voice Pulse briefing from the host-owned Flow snapshot
+    /// (or falls back cleanly to live session/request counts when Flow has not hydrated yet).
+    public func composeVoicePulseBrief() -> String {
+        if let snap = effectiveFlowSnapshot {
+            return snap.composeVoicePulseBrief()
+        }
+        let workingStreams = sessions.filter { $0.status == "working" }.map { s in
+            FlowStreamModel(
+                sessionId: s.id,
+                title: s.title,
+                projectName: s.projectName,
+                backend: s.backend,
+                state: .working,
+                summary: s.glance ?? s.agentNote ?? "",
+                ephemeralStep: s.glance
+            )
+        }
+        let syntheticFocus: FlowItemModel? = pendingRequests.first.map { req in
+            FlowItemModel(
+                id: "req:\(req.requestId)",
+                kind: req.kind == "plan" ? .plan : (req.kind == "question" ? .question : .approval),
+                sessionId: activeSessionId ?? "",
+                sessionTitle: activeSession?.title ?? "Session",
+                projectName: activeSession?.projectName ?? "Superspace",
+                backend: activeSession?.backend,
+                revision: req.revision ?? "1",
+                title: ApprovalCardView.formattedHeaderTitle(for: req),
+                summary: req.description ?? req.inputSummary,
+                createdAt: 0,
+                defaultToNo: req.defaultToNo,
+                requestId: req.requestId
+            )
+        }
+        let fallback = FlowSnapshotModel(
+            generatedAt: 0,
+            focus: syntheticFocus,
+            decisions: syntheticFocus.map { [$0] } ?? [],
+            snoozed: [],
+            streams: workingStreams,
+            outcomes: [],
+            workingCount: workingStreams.count,
+            needsYouCount: flowNeedsYouCount,
+            openDecisionCount: 0
+        )
+        return fallback.composeVoicePulseBrief()
     }
 
     /// Companion slot kind opened specifically as a Flow proof peek so Escape only closes Flow-owned proof slots.

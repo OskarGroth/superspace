@@ -361,12 +361,14 @@ public enum UIPrimitives {
         y: Float,
         maxW: Float,
         opacity: Float = 1.0,
-        clipPx: SIMD4<Float> = .zero
+        clipPx: SIMD4<Float> = .zero,
+        singularUnit: String = "line",
+        pluralUnit: String = "lines"
     ) -> CGRect {
         let pal = ctx.pal
         let label = isExpanded
             ? "Show less"
-            : "Show more · \(hiddenLineCount) \(hiddenLineCount == 1 ? "line" : "lines")"
+            : "Show more · \(hiddenLineCount) \(hiddenLineCount == 1 ? singularUnit : pluralUnit)"
         let sizePt: CGFloat = 10.8
         let role: FontRole = .medium
         let padX: Float = 8

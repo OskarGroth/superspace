@@ -802,7 +802,14 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .voiceModeTogglePeek:
-            if state.hasPeekableCompanionSlot {
+            if !state.voiceModePeekVisible, state.pendingPeekOffer != nil {
+                handle(action: .acceptPendingPeekOffer)
+                if state.hasPeekableCompanionSlot {
+                    state.voiceModePeekVisible = true
+                    state.syncVoiceModePeekSpring()
+                }
+                state.markDirty()
+            } else if state.hasPeekableCompanionSlot {
                 state.voiceModePeekVisible.toggle()
                 if !state.voiceModePeekVisible {
                     setFocus(.none)
@@ -819,6 +826,14 @@ public final class WorkspaceController {
             state.onVoicePreferencesChanged?()
             state.composerStatusNote = "Voice: \(state.voiceReplyPersona.displayName)"
             state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+
+        case .triggerVoicePulse:
+            let brief = state.composeVoicePulseBrief()
+            state.voiceModeLastSpokenText = brief
+            state.composerStatusNote = "Voice Pulse"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.onTriggerVoicePulse?(brief)
             state.markDirty()
 
         case .toggleSettings:
@@ -879,6 +894,23 @@ public final class WorkspaceController {
         case .toggleCommandPalette:
             toggleCommandPalette()
 
+        case .exitPaletteActionPanel:
+            if commandPalette.exitActionPanel() {
+                state.markDirty()
+            }
+
+        case .toggleSidebarSubtree(let rootId):
+            if state.collapsedSidebarRootIds.contains(rootId) {
+                state.collapsedSidebarRootIds.remove(rootId)
+            } else {
+                state.collapsedSidebarRootIds.insert(rootId)
+            }
+            state.markDirty()
+
+        case .toggleSidebarArtifactsExpanded:
+            state.sidebarArtifactsExpanded.toggle()
+            state.markDirty()
+
         case .selectAppWindow(let windowID):
             if state.focusTarget == .composer {
                 setFocus(.none)
@@ -919,6 +951,17 @@ public final class WorkspaceController {
 
         case .selectOrchestrationNode(let nodeId):
             state.selectedOrchestrationNodeId = nodeId
+            state.markDirty()
+
+        case .selectOrchestrationEvent(let eventId):
+            state.selectedOrchestrationEventId = eventId
+            if let eid = eventId,
+               let snap = state.orchestrationSnapshot ?? (state.demoMode ? WorkspaceState.demoOrchestrationSnapshot : nil),
+               let ev = snap.events.first(where: { $0.id == eid }) {
+                if let focus = ev.toSession ?? ev.fromSession {
+                    state.selectedOrchestrationNodeId = focus
+                }
+            }
             state.markDirty()
 
         case .openOrchestrationThread(let sessionId):
@@ -1460,6 +1503,18 @@ public final class WorkspaceController {
             } else {
                 setFocus(.settings)
             }
+        case .openSettingsCategory(let category):
+            state.selectedSettingsCategory = category
+            state.settingsSearchQuery = ""
+            state.settingsSearchFocused = false
+            if !state.companionSlots.contains(.settings) {
+                openSettingsSlot()
+            } else {
+                setFocus(.settings)
+                state.settingsScrollSpring.snap(to: 0)
+                state.settingsScrollY = 0
+                state.markDirty()
+            }
         case .toggleVoice:
             handle(action: .toggleVoice)
         case .toggleVoiceMode:
@@ -1473,6 +1528,58 @@ public final class WorkspaceController {
             handle(action: .toggleSlot(.appWindow))
         case .captureAppWindow(let windowID):
             handle(action: .selectAppWindow(windowID))
+        case .focusAppWindow(let windowID):
+            if windowID > 0 {
+                handle(action: .selectAppWindow(windowID))
+            }
+            handle(action: .focusCapturedApp)
+        case .requestSessionBlindReview(let sid, let backend):
+            if state.activeSessionId != sid {
+                handle(action: .selectSession(sid))
+            }
+            if let client, !sid.isEmpty {
+                client.requestBlindReview(sessionId: sid, targetBackend: backend)
+            } else {
+                state.composerStatusNote = "Blind second opinion (\(backend)) requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+        case .openSessionDiffs(let sid):
+            if state.activeSessionId != sid {
+                handle(action: .selectSession(sid))
+            }
+            if !state.companionSlots.contains(.diffs) {
+                handle(action: .toggleSlot(.diffs))
+            } else {
+                client?.fetchChanges(sessionId: sid)
+                state.markDirty()
+            }
+        case .openSessionConstellation(let sid):
+            if state.activeSessionId != sid {
+                handle(action: .selectSession(sid))
+            }
+            if !state.companionSlots.contains(.orchestration) {
+                handle(action: .toggleSlot(.orchestration))
+            } else {
+                client?.fetchOrchestration(sessionId: sid)
+                state.markDirty()
+            }
+        case .archiveSession(let sid):
+            if let client, !sid.isEmpty {
+                client.archiveSession(sessionId: sid)
+            } else {
+                state.sessions.removeAll { $0.id == sid }
+                if state.activeSessionId == sid {
+                    state.activeSessionId = state.sessions.first?.id
+                }
+                state.markDirty()
+            }
+        case .openArtifactFullscreen(let aid):
+            handle(action: .selectArtifact(aid))
+            if !state.isFullscreenTarget {
+                state.setFullscreen(true)
+            }
+            state.markDirty()
         case .loadChatStressTest:
             let payload = StressTestFixtures.makeHeavyChatThread(turnCount: 200)
             commandPalette.close()
@@ -1567,6 +1674,75 @@ public final class WorkspaceController {
                 state.composerStatusExpiry = state.elapsedTime + 2.8
                 state.markDirty()
             }
+        }
+    }
+
+    /// Dispatches a strictly safe Ari Voice Pulse navigation/triage command.
+    /// HARD SECURITY INVARIANT: Never approves, denies, or resolves runtime approvals or decisions.
+    @discardableResult
+    public func handleVoicePulseCommand(_ command: VoicePulseCommand) -> Bool {
+        switch command {
+        case .briefMe:
+            handle(action: .triggerVoicePulse)
+            return true
+
+        case .peekProof:
+            if state.pendingPeekOffer != nil {
+                handle(action: .acceptPendingPeekOffer)
+                if state.voiceModeActive && state.hasPeekableCompanionSlot {
+                    state.voiceModePeekVisible = true
+                    state.syncVoiceModePeekSpring()
+                }
+                state.markDirty()
+                return true
+            }
+            if let snap = state.effectiveFlowSnapshot,
+               let item = state.resolvedFocusedFlowItem(in: snap) ?? snap.focus ?? snap.decisions.first,
+               let proof = item.proof {
+                handle(action: .peekFlowProof(proof))
+                if state.voiceModeActive && state.hasPeekableCompanionSlot {
+                    state.voiceModePeekVisible = true
+                    state.syncVoiceModePeekSpring()
+                }
+                state.markDirty()
+                return true
+            }
+            if state.hasPeekableCompanionSlot {
+                if state.voiceModeActive {
+                    state.voiceModePeekVisible = true
+                    state.syncVoiceModePeekSpring()
+                }
+                state.markDirty()
+                return true
+            }
+            handle(action: .toggleSlot(.diffs))
+            if state.voiceModeActive && state.hasPeekableCompanionSlot {
+                state.voiceModePeekVisible = true
+                state.syncVoiceModePeekSpring()
+            }
+            state.markDirty()
+            return true
+
+        case .snoozeCurrent:
+            if let snap = state.effectiveFlowSnapshot,
+               let item = state.resolvedFocusedFlowItem(in: snap) ?? snap.focus ?? snap.decisions.first,
+               item.snoozedUntil == nil {
+                handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
+                return true
+            }
+            return false
+
+        case .openCurrentThread:
+            if let snap = state.effectiveFlowSnapshot,
+               let item = state.resolvedFocusedFlowItem(in: snap) ?? snap.focus ?? snap.decisions.first,
+               !item.sessionId.isEmpty {
+                handle(action: .selectSession(item.sessionId))
+            }
+            if state.voiceModeActive {
+                handle(action: .exitVoiceMode)
+            }
+            state.markDirty()
+            return true
         }
     }
 
