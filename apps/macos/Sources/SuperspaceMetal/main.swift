@@ -37,6 +37,8 @@ struct LaunchConfig {
                 explicitURL = String(a.dropFirst("--host=".count))
             } else if a.hasPrefix("--state-dir=") {
                 cfg.stateDir = String(a.dropFirst("--state-dir=".count))
+            } else if a.hasPrefix("--benchmark=") {
+                cfg.benchmarkMode = true
             } else if a.hasPrefix("--capture-dir=") {
                 cfg.captureDir = String(a.dropFirst("--capture-dir=".count))
             } else if a.hasPrefix("--record-demo=") {
@@ -88,8 +90,10 @@ struct LaunchConfig {
             }
             i += 1
         }
-        // Resolve host URL AFTER `--state-dir` and harness flags are parsed so isolated/harness runs
-        // never read the user's shared Application Support target.
+        // Single-source-of-truth harness detection shared with `SuperspaceClient.cliRequestsDemoMode`.
+        if SuperspaceClient.cliRequestsDemoMode(arguments: args) {
+            cfg.demoMode = true
+        }
         let isHarness = cfg.benchmarkMode || cfg.verifyAXMode || cfg.demoMode || cfg.captureDir != nil || cfg.recordDemoDir != nil
         let envURL = ProcessInfo.processInfo.environment["SUPERSPACE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nonEmptyEnvURL = (envURL?.isEmpty == false) ? envURL : nil
