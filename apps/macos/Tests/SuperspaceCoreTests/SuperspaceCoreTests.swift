@@ -5863,7 +5863,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.selectedFlowItemId, "approval:req-2", "Cursor must survive by stable ID when an earlier item disappears")
         XCTAssertNil(state.withdrawnBannerItem, "Non-focused removal must not flash withdrawn banner")
 
-        // Now withdraw currently focused item B ("approval:req-2") by worker: banner appears and selection advances to C
+        // Disappearing runtime approval must NOT falsely attribute resolution to a worker (no false "Resolved by worker" banner)
         let snap3 = FlowSnapshotModel(
             generatedAt: snap1.generatedAt + 2000,
             focus: snap1.decisions[2],
@@ -5876,7 +5876,76 @@ final class SuperspaceCoreTests: XCTestCase {
             openDecisionCount: 0
         )
         state.applyFlowSnapshot(snap3)
-        XCTAssertEqual(state.withdrawnBannerItem?.id, "approval:req-2")
+        XCTAssertNil(state.withdrawnBannerItem, "Disappearing runtime approval must not falsely show 'Resolved by worker'")
+        XCTAssertEqual(state.selectedFlowItemId, "hold:sess-3")
+
+        // Now test a confirmed withdrawn decision artifact: banner appears cleanly and settles back to 0Hz!
+        let openDecArt = SpaceArtifact(
+            id: "dec-live-1",
+            kind: "decision",
+            title: "Cache policy",
+            content: #"{"question":"Pick cache","options":[{"id":"a","label":"LRU"},{"id":"b","label":"LFU"}]}"#,
+            sessionId: "sess-1",
+            updatedAt: 100,
+            surfacePayload: nil,
+            revision: 1,
+            reviewState: "review"
+        )
+        let withdrawnDecArt = SpaceArtifact(
+            id: "dec-live-1",
+            kind: "decision",
+            title: "Cache policy",
+            content: #"{"question":"Pick cache","options":[{"id":"a","label":"LRU"},{"id":"b","label":"LFU"}],"withdrawnAt":1760000190000,"withdrawnReason":"Worker resolved."}"#,
+            sessionId: "sess-1",
+            updatedAt: 200,
+            surfacePayload: nil,
+            revision: 2,
+            reviewState: "withdrawn"
+        )
+        let decItem = FlowItemModel(
+            id: "dec:dec-live-1",
+            kind: .decision,
+            sessionId: "sess-1",
+            sessionTitle: "Cache",
+            projectName: "superspace",
+            backend: "claude",
+            revision: "1",
+            title: "Cache policy",
+            summary: "Pick cache",
+            createdAt: 100,
+            defaultToNo: false,
+            requestId: nil,
+            artifactId: "dec-live-1",
+            proof: nil,
+            snoozedUntil: nil
+        )
+        state.spaceArtifacts = [openDecArt]
+        state.applyFlowSnapshot(FlowSnapshotModel(
+            generatedAt: snap1.generatedAt + 3000,
+            focus: decItem,
+            decisions: [decItem, snap1.decisions[2]],
+            snoozed: [],
+            streams: snap1.streams,
+            outcomes: [],
+            workingCount: 2,
+            needsYouCount: 1,
+            openDecisionCount: 1
+        ))
+        state.selectedFlowItemId = decItem.id
+        // Agent withdraws the decision artifact
+        state.spaceArtifacts = [withdrawnDecArt]
+        state.applyFlowSnapshot(FlowSnapshotModel(
+            generatedAt: snap1.generatedAt + 4000,
+            focus: snap1.decisions[2],
+            decisions: [snap1.decisions[2]],
+            snoozed: [],
+            streams: snap1.streams,
+            outcomes: [],
+            workingCount: 2,
+            needsYouCount: 1,
+            openDecisionCount: 0
+        ))
+        XCTAssertEqual(state.withdrawnBannerItem?.id, "dec:dec-live-1")
         XCTAssertEqual(state.selectedFlowItemId, "hold:sess-3")
         XCTAssertFalse(state.canSuspendTo0Hz, "Active withdrawn banner must keep animation alive until settled")
 
@@ -5939,7 +6008,7 @@ final class SuperspaceCoreTests: XCTestCase {
             isFullscreenSlot: false, expClamped: 0, alpha: 1.0
         )
         let optionHits = ctx.hitRegions.filter {
-            if case .selectDecisionOption(let aid, _) = $0.action { return aid == "dec-1" }
+            if case .selectDecisionOption(let aid, _) = $0.action { return aid == "dec-1#5" }
             return false
         }
         let peekHits = ctx.hitRegions.filter {
@@ -5954,8 +6023,8 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(peekHits.count, 1)
         XCTAssertEqual(submitHitsBefore.count, 0, "Confirm choice must stay disabled until an option is selected")
 
-        // 2. After selecting an option: Confirm choice emits submitDecisionChoice with expectedRevision == 5
-        state.selectedDecisionOptions["dec-1"] = "opt-a"
+        // 2. After selecting an option at revision 5: Confirm choice emits submitDecisionChoice with expectedRevision == 5
+        state.selectedDecisionOptions["dec-1#5"] = "opt-a"
         ctx.clearFrameLists()
         ctx.beginFrame(scale: 2.0, light: 1.0) // Light Opal parity!
         _ = NativeSurfaceView.render(
@@ -5973,6 +6042,31 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(submitHitsAfter.first?.0, "dec-1")
         XCTAssertEqual(submitHitsAfter.first?.1, "opt-a")
         XCTAssertEqual(submitHitsAfter.first?.2, 5)
+
+        // 2b. Bumping artifact revision invalidates prior draft selection (cannot submit stale selection on new option meanings)
+        let rev6Art = SpaceArtifact(
+            id: "dec-1",
+            kind: "decision",
+            title: "Persistence choice",
+            content: openJSON,
+            sessionId: "sess-1",
+            updatedAt: 150,
+            surfacePayload: nil,
+            revision: 6,
+            reviewState: "review"
+        )
+        state.spaceArtifacts = [rev6Art]
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 1.0)
+        _ = NativeSurfaceView.render(
+            ctx: ctx, state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 560, height: 700),
+            isFullscreenSlot: false, expClamped: 0, alpha: 1.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains {
+            if case .submitDecisionChoice = $0.action { return true }
+            return false
+        }, "Selection must clear when artifact revision changes")
 
         // 3. Withdrawn decision: options disabled (0 selectDecisionOption) and 0 submitDecisionChoice
         let withdrawnJSON = """
@@ -6121,15 +6215,19 @@ final class SuperspaceCoreTests: XCTestCase {
 
     func testFlowSurfaceMetalSceneDarkAndLightParityAndKeyboardVelocity() throws {
         let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: true)
+        state.companionSlots = []
         let controller = WorkspaceController(state: state)
 
         // Toggle Flow open (⌘1 path)
         controller.handle(action: .toggleSlot(.flow))
-        XCTAssertTrue(state.companionSlots.contains(.flow))
+        XCTAssertEqual(state.companionSlots, [.flow])
         for _ in 0..<60 { state.stepSprings(dt: 1.0 / 60.0) }
         state.menuBarRevealSpring.snap(to: 1.0)
 
-        // Keyboard velocity: J/K navigates by stable ID, Space peeks proof beside Flow, Esc closes proof first then Flow
+        // Host-owned runtime needs-you count stays separate from structured agent decisions
+        XCTAssertEqual(state.flowNeedsYouCount, 1)
+
+        // Keyboard velocity: J/K navigates by stable ID, Space peeks proof beside Flow, Esc closes ONLY Flow-owned proof first then Flow
         XCTAssertEqual(state.selectedFlowItemId, SuperspaceClient.demoFlowSnapshot.decisions[0].id)
         XCTAssertTrue(controller.handleFlowKeyCommand(.nextItem))
         XCTAssertEqual(state.selectedFlowItemId, SuperspaceClient.demoFlowSnapshot.decisions[1].id)
@@ -6138,8 +6236,10 @@ final class SuperspaceCoreTests: XCTestCase {
 
         XCTAssertTrue(controller.handleFlowKeyCommand(.peekProof))
         XCTAssertEqual(state.companionSlots, [.flow, .surface], "Space peek must open proof beside Flow without clobbering Flow")
-        XCTAssertTrue(controller.handleFlowKeyCommand(.escape), "First Esc must close peeked proof while keeping Flow open")
+        XCTAssertEqual(state.flowPeekedSlotKind, .surface)
+        XCTAssertTrue(controller.handleFlowKeyCommand(.escape), "First Esc must close Flow-owned peeked proof while keeping Flow open")
         XCTAssertEqual(state.companionSlots, [.flow])
+        XCTAssertNil(state.flowPeekedSlotKind)
 
         // Keyboard snooze (H) moves first item to snoozed and advances selection
         XCTAssertTrue(controller.handleFlowKeyCommand(.snooze))

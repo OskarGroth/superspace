@@ -3433,8 +3433,13 @@ export class Messaging extends EventEmitter {
       const briefAt = brief.turnAt ?? brief.createdAt;
       const rawDigest = rawReply ? computeReplyDigest(rawReply) : undefined;
       const matchesDigest = Boolean(brief.replyDigest && rawDigest && brief.replyDigest === rawDigest);
-      const matchesTime = turnAt === undefined || (briefAt !== undefined && briefAt >= turnAt);
-      if (matchesDigest || matchesTime) {
+      if (turnAt !== undefined) {
+        // Require the committed brief to belong to this turn (never let an older turn's identical "Done" digest override turnAt).
+        const matchesTime = briefAt !== undefined && briefAt >= turnAt;
+        if (matchesTime && (!brief.replyDigest || !rawDigest || matchesDigest)) {
+          return brief.text;
+        }
+      } else if (matchesDigest) {
         return brief.text;
       }
     }

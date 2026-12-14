@@ -366,8 +366,15 @@ public enum ApprovalCardView {
         width: Float,
         alpha: Float,
         clipPx: SIMD4<Float>,
+        hitClipRect: CGRect? = nil,
         interactive: Bool = true
     ) -> Float {
+        func appendClippedHit(_ rect: CGRect, action: HitAction, label: String? = nil) {
+            guard interactive && alpha > 0.5 else { return }
+            let clipped = hitClipRect.map { rect.intersection($0) } ?? rect
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
         let pal = ctx.pal
         let atlas = ctx.atlas
         let padX: Float = 14
@@ -404,6 +411,99 @@ public enum ApprovalCardView {
             ? atlas.wrapLines(text: MarkdownParser.cleanInlineMarkdown(req.plan ?? req.description ?? "Review execution plan."), role: .regular, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 10)
             : []
 
+        // Pre-compute wrapped question option rows and wrapped action button rows so narrow widths
+        // NEVER silently drop options or required Deny/Allow buttons.
+        struct InlineBtnSpec {
+            let label: String
+            let fill: SIMD4<Float>
+            let textColor: SIMD4<Float>
+            let action: HitAction
+            let width: Float
+        }
+
+        let primaryFill = mixColor(SIMD4<Float>(0.96, 0.96, 0.97, 0.97), SIMD4<Float>(0.09, 0.09, 0.10, 0.95), pal.light)
+        let primaryText = mixColor(SIMD4<Float>(0.05, 0.05, 0.06, 0.98), SIMD4<Float>(0.98, 0.98, 0.99, 0.98), pal.light)
+        let neutralFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.062), pal.light)
+        let denyProminentFill = SIMD4<Float>(0.86, 0.26, 0.32, 0.92)
+        let whiteText = SIMD4<Float>(1, 1, 1, 0.98)
+
+        let snapRev = req.revision
+        let snapEnded = req.ended
+
+        var btnSpecs: [InlineBtnSpec] = []
+        func pushBtn(_ label: String, _ fill: SIMD4<Float>, _ textColor: SIMD4<Float>, _ action: HitAction) {
+            let bw = min(innerW, Float(atlas.measureWidth(text: label, role: .semibold, sizePt: 11.5)) + 20)
+            btnSpecs.append(InlineBtnSpec(label: label, fill: fill, textColor: textColor, action: action, width: bw))
+        }
+        if snapEnded {
+            pushBtn("Dismiss", neutralFill, pal.textPrimary, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: true))
+        } else if req.kind == "plan" {
+            pushBtn("Ask", primaryFill, primaryText, .approveRequest(requestId: req.requestId, remember: nil, mode: "default", revision: snapRev, ended: false))
+            pushBtn("Accept edits", neutralFill, pal.textPrimary, .approveRequest(requestId: req.requestId, remember: nil, mode: "acceptEdits", revision: snapRev, ended: false))
+            pushBtn("Auto", neutralFill, pal.textPrimary, .approveRequest(requestId: req.requestId, remember: nil, mode: "auto", revision: snapRev, ended: false))
+            pushBtn("Deny", neutralFill, pal.textSecondary, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+        } else if req.kind == "question" {
+            pushBtn("Submit", primaryFill, primaryText, .submitQuestionAnswers(requestId: req.requestId, revision: snapRev, ended: false))
+            pushBtn("Dismiss", neutralFill, pal.textMuted, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+        } else {
+            if req.defaultToNo {
+                pushBtn("Deny", denyProminentFill, whiteText, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+                pushBtn("Allow", neutralFill, pal.textPrimary, .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+            } else {
+                pushBtn("Allow", primaryFill, primaryText, .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+                pushBtn("Deny", neutralFill, pal.textSecondary, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+            }
+            if req.sessionRule != nil {
+                pushBtn("Session", neutralFill, pal.textSecondary, .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
+            }
+            if req.alwaysRule != nil && !req.suppressAlwaysAllowRule {
+                pushBtn("Always", neutralFill, pal.textSecondary, .approveRequest(requestId: req.requestId, remember: "always", mode: nil, revision: snapRev, ended: false))
+            }
+            if req.canCancelTurn {
+                pushBtn("Cancel", neutralFill, pal.textMuted, .denyRequest(requestId: req.requestId, cancel: true, revision: snapRev, ended: false))
+            }
+        }
+
+        // Compute wrapped button row count
+        var actionRows: [[InlineBtnSpec]] = []
+        var curRow: [InlineBtnSpec] = []
+        var curRowW: Float = 0
+        for b in btnSpecs {
+            let need = curRow.isEmpty ? b.width : (curRowW + 7 + b.width)
+            if !curRow.isEmpty && need > innerW {
+                actionRows.append(curRow)
+                curRow = [b]
+                curRowW = b.width
+            } else {
+                curRow.append(b)
+                curRowW = need
+            }
+        }
+        if !curRow.isEmpty { actionRows.append(curRow) }
+
+        // Compute wrapped question heights for ALL questions (never silently dropping required questions or options)
+        var questionOptionRowCounts: [Int] = []
+        var totalQuestionH: Float = 0
+        if req.kind == "question" {
+            for q in req.questions {
+                let qLines = atlas.wrapLines(text: q.question, role: .medium, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 3)
+                var optRows = 1
+                var ox: Float = 0
+                for opt in q.options {
+                    let ow = min(innerW, Float(atlas.measureWidth(text: opt.label, role: .medium, sizePt: 11)) + 18)
+                    if ox > 0 && ox + ow > innerW {
+                        optRows += 1
+                        ox = ow + 6
+                    } else {
+                        ox += ow + 6
+                    }
+                }
+                questionOptionRowCounts.append(optRows)
+                totalQuestionH += Float(max(1, qLines.count)) * 17 + Float(optRows) * 30 + 6
+            }
+        }
+
+        let actionBlockH: Float = Float(max(1, actionRows.count)) * 33 + 12
         var bodyH: Float = 14 + Float(max(1, headerLines.count)) * 18 + 6
         if req.ended { bodyH += 24 }
         if hasBadges { bodyH += 24 }
@@ -415,13 +515,8 @@ public enum ApprovalCardView {
         } else if !detailLines.isEmpty {
             bodyH += Float(detailLines.count) * 16 + (hasTruncatedOverflow ? 16 : 0) + 14 + 10
         }
-        if req.kind == "question" {
-            for q in req.questions.prefix(2) {
-                let qLines = atlas.wrapLines(text: q.question, role: .medium, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 2)
-                bodyH += Float(qLines.count) * 17 + 34
-            }
-        }
-        bodyH += 44
+        bodyH += totalQuestionH
+        bodyH += actionBlockH
 
         UIPrimitives.drawSettingsGroup(
             ctx: ctx,
@@ -520,87 +615,57 @@ public enum ApprovalCardView {
 
         if req.kind == "question" {
             let draft = state.questionDraftAnswers[req.requestId] ?? [:]
-            for q in req.questions.prefix(2) {
-                let qLines = atlas.wrapLines(text: q.question, role: .medium, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 2)
+            for q in req.questions {
+                let qLines = atlas.wrapLines(text: q.question, role: .medium, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 3)
                 for ql in qLines {
                     ctx.drawLine(ql, x: x + padX, y: cy, role: .medium, sizePt: 12, color: pal.textPrimary, opacity: alpha * 0.95, clipPx: clipPx)
                     cy += 17
                 }
                 var ox = x + padX
+                var oy = cy + 2
                 let selectedVal = draft[q.question] ?? ""
-                for opt in q.options.prefix(4) {
-                    let ow = Float(atlas.measureWidth(text: opt.label, role: .medium, sizePt: 11)) + 18
-                    if ox + ow > x + width - padX { break }
+                for opt in q.options {
+                    let fittedOpt = atlas.truncateSingleLine(text: opt.label, role: .medium, sizePt: 11, maxWidthPt: CGFloat(max(30, innerW - 18)))
+                    let ow = min(innerW, Float(atlas.measureWidth(text: fittedOpt, role: .medium, sizePt: 11)) + 18)
+                    if ox > x + padX && ox + ow > x + width - padX {
+                        ox = x + padX
+                        oy += 30
+                    }
                     let isPicked = selectedVal.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.contains(opt.label)
-                    let oRect = CGRect(x: CGFloat(ox), y: CGFloat(cy + 2), width: CGFloat(ow), height: 24)
+                    let oRect = CGRect(x: CGFloat(ox), y: CGFloat(oy), width: CGFloat(ow), height: 24)
                     ctx.addSolidRect(
-                        x: ox, y: cy + 2, w: ow, h: 24, radius: 12,
+                        x: ox, y: oy, w: ow, h: 24, radius: 12,
                         fill: isPicked ? mixColor(SIMD4<Float>(1, 1, 1, 0.18), SIMD4<Float>(0.09, 0.09, 0.10, 0.14), pal.light) : pal.activePillFill,
                         border: .zero, borderWidth: 0, opacity: alpha * (req.ended ? 0.55 : 1.0), clipPx: clipPx
                     )
-                    ctx.drawLine(opt.label, x: ox + 9, y: cy + 7.5, role: .medium, sizePt: 11, color: pal.textPrimary, opacity: alpha * (req.ended ? 0.55 : 1.0), clipPx: clipPx)
-                    if interactive && !req.ended && alpha > 0.5 {
-                        ctx.hitRegions.append(HitRegion(rectPt: oRect, action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label, revision: req.revision, ended: false)))
+                    ctx.drawLine(fittedOpt, x: ox + 9, y: oy + 5.5, role: .medium, sizePt: 11, color: pal.textPrimary, opacity: alpha * (req.ended ? 0.55 : 1.0), clipPx: clipPx)
+                    if !req.ended {
+                        appendClippedHit(
+                            oRect,
+                            action: .selectQuestionOption(requestId: req.requestId, question: q.question, option: opt.label, revision: req.revision, ended: false),
+                            label: opt.label
+                        )
                     }
                     ox += ow + 6
                 }
-                cy += 32
+                cy = oy + 32
             }
         }
 
-        // Exact same action row & safety invariants as floating `ApprovalCardView`
-        var bx = x + padX
-        let btnY = y + bodyH - 38
+        // Exact same action row & safety invariants as floating `ApprovalCardView`, wrapping cleanly on narrow widths
+        var rowY = y + bodyH - actionBlockH + 4
         let btnH: Float = 26
-
-        func addActionButton(label: String, fill: SIMD4<Float>, textColor: SIMD4<Float>, action: HitAction) {
-            let bw = Float(atlas.measureWidth(text: label, role: .semibold, sizePt: 11.5)) + 20
-            guard bx + bw <= x + width - 10 else { return }
-            let rect = CGRect(x: CGFloat(bx), y: CGFloat(btnY), width: CGFloat(bw), height: CGFloat(btnH))
-            ctx.addSolidRect(x: bx, y: btnY, w: bw, h: btnH, radius: 8, fill: fill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
-            ctx.drawLine(label, x: bx + 10, y: btnY + 6, role: .semibold, sizePt: 11.5, color: textColor, opacity: alpha, clipPx: clipPx)
-            if interactive && alpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(rectPt: rect, action: action, accessibilityLabel: label))
+        for row in actionRows {
+            var bx = x + padX
+            for b in row {
+                let rect = CGRect(x: CGFloat(bx), y: CGFloat(rowY), width: CGFloat(b.width), height: CGFloat(btnH))
+                ctx.addSolidRect(x: bx, y: rowY, w: b.width, h: btnH, radius: 8, fill: b.fill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+                let fittedLbl = atlas.truncateSingleLine(text: b.label, role: .semibold, sizePt: 11.5, maxWidthPt: CGFloat(max(20, b.width - 14)))
+                ctx.drawLine(fittedLbl, x: bx + 10, y: rowY + 6, role: .semibold, sizePt: 11.5, color: b.textColor, opacity: alpha, clipPx: clipPx)
+                appendClippedHit(rect, action: b.action, label: b.label)
+                bx += b.width + 7
             }
-            bx += bw + 7
-        }
-
-        let primaryFill = mixColor(SIMD4<Float>(0.96, 0.96, 0.97, 0.97), SIMD4<Float>(0.09, 0.09, 0.10, 0.95), pal.light)
-        let primaryText = mixColor(SIMD4<Float>(0.05, 0.05, 0.06, 0.98), SIMD4<Float>(0.98, 0.98, 0.99, 0.98), pal.light)
-        let neutralFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.062), pal.light)
-        let denyProminentFill = SIMD4<Float>(0.86, 0.26, 0.32, 0.92)
-        let whiteText = SIMD4<Float>(1, 1, 1, 0.98)
-
-        let snapRev = req.revision
-        let snapEnded = req.ended
-
-        if snapEnded {
-            addActionButton(label: "Dismiss", fill: neutralFill, textColor: pal.textPrimary, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: true))
-        } else if req.kind == "plan" {
-            addActionButton(label: "Ask", fill: primaryFill, textColor: primaryText, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "default", revision: snapRev, ended: false))
-            addActionButton(label: "Accept edits", fill: neutralFill, textColor: pal.textPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "acceptEdits", revision: snapRev, ended: false))
-            addActionButton(label: "Auto", fill: neutralFill, textColor: pal.textPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: "auto", revision: snapRev, ended: false))
-            addActionButton(label: "Deny", fill: neutralFill, textColor: pal.textSecondary, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
-        } else if req.kind == "question" {
-            addActionButton(label: "Submit", fill: primaryFill, textColor: primaryText, action: .submitQuestionAnswers(requestId: req.requestId, revision: snapRev, ended: false))
-            addActionButton(label: "Dismiss", fill: neutralFill, textColor: pal.textMuted, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
-        } else {
-            if req.defaultToNo {
-                addActionButton(label: "Deny", fill: denyProminentFill, textColor: whiteText, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
-                addActionButton(label: "Allow", fill: neutralFill, textColor: pal.textPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
-            } else {
-                addActionButton(label: "Allow", fill: primaryFill, textColor: primaryText, action: .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
-                addActionButton(label: "Deny", fill: neutralFill, textColor: pal.textSecondary, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
-            }
-            if req.sessionRule != nil {
-                addActionButton(label: "Session", fill: neutralFill, textColor: pal.textSecondary, action: .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
-            }
-            if req.alwaysRule != nil && !req.suppressAlwaysAllowRule {
-                addActionButton(label: "Always", fill: neutralFill, textColor: pal.textSecondary, action: .approveRequest(requestId: req.requestId, remember: "always", mode: nil, revision: snapRev, ended: false))
-            }
-            if req.canCancelTurn {
-                addActionButton(label: "Cancel", fill: neutralFill, textColor: pal.textMuted, action: .denyRequest(requestId: req.requestId, cancel: true, revision: snapRev, ended: false))
-            }
+            rowY += 33
         }
 
         return bodyH

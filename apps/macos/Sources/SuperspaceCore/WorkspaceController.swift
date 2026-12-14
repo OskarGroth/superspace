@@ -1110,8 +1110,8 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .submitDecisionChoice(let artifactId, let optionId, let expectedRevision):
-            state.recentlyActedFlowItemIds.insert("decision:\(artifactId)")
-            state.selectedDecisionOptions[artifactId] = optionId
+            state.recentlyActedFlowItemIds.insert("dec:\(artifactId)")
+            state.selectedDecisionOptions["\(artifactId)#\(expectedRevision)"] = optionId
             if client == nil || (state.demoMode && !state.connected) {
                 optimisticallyResolveDecision(artifactId: artifactId, optionId: optionId)
                 state.composerStatusNote = "Choice confirmed"
@@ -1504,13 +1504,19 @@ public final class WorkspaceController {
         state.markDirty()
     }
 
-    /// Opens a proof companion slot beside `.flow` without ever clobbering `.flow`.
+    /// Opens a proof companion slot beside `.flow` without ever clobbering `.flow`,
+    /// tracking Flow-owned proof slots explicitly and tearing down `.appWindow` capture if replaced.
     private func openProofSlotBesideFlow(_ targetSlot: CompanionSlotKind) {
         let hadWeb = state.hasWebSlotOpen
+        let hadAppWindow = state.companionSlots.contains(.appWindow)
         if state.companionSlots.contains(.flow) {
             if targetSlot == .flow { return }
+            let alreadyHadTarget = state.companionSlots.contains(targetSlot)
             state.companionSlots = [.flow, targetSlot]
             state.activeFullscreenSlotIndex = 1
+            if !alreadyHadTarget {
+                state.flowPeekedSlotKind = targetSlot
+            }
         } else if !state.companionSlots.contains(targetSlot) {
             if state.companionSlots.count < 2 {
                 state.companionSlots.append(targetSlot)
@@ -1519,8 +1525,14 @@ public final class WorkspaceController {
                 state.companionSlots[1] = targetSlot
                 state.activeFullscreenSlotIndex = 1
             }
+            state.flowPeekedSlotKind = targetSlot
         } else if let idx = state.companionSlots.firstIndex(of: targetSlot) {
             state.activeFullscreenSlotIndex = idx
+        }
+        if hadAppWindow && !state.companionSlots.contains(.appWindow) {
+            state.selectedAppWindowID = nil
+            state.capturedAppWindow = nil
+            state.onStopAppWindowCapture?()
         }
         if targetSlot == .web {
             state.sceneMode = .webOSR
@@ -1537,6 +1549,13 @@ public final class WorkspaceController {
     private func peekFlowProof(_ proof: FlowProofRefModel) {
         if state.focusTarget == .composer {
             setFocus(.none)
+        }
+        // For cross-session proofs whose backing view binds to the active session, switch cleanly first
+        // so changes/orchestration fetches are never discarded for non-active sessions.
+        if (proof.kind == .diffs || proof.kind == .constellation || proof.kind == .swiftui),
+           !proof.sessionId.isEmpty,
+           proof.sessionId != activeSessionId {
+            handle(action: .selectSession(proof.sessionId))
         }
         switch proof.kind {
         case .diffs:
@@ -1621,6 +1640,9 @@ public final class WorkspaceController {
         )
         var nextSnoozed = snap.snoozed.filter { $0.id != itemId }
         nextSnoozed.insert(snoozedCopy, at: 0)
+        let runtimeNeedsCount = nextDecisions.filter {
+            $0.kind == .approval || $0.kind == .plan || $0.kind == .question || $0.kind == .hold
+        }.count
         let updated = FlowSnapshotModel(
             generatedAt: snap.generatedAt,
             focus: nextDecisions.first,
@@ -1629,7 +1651,7 @@ public final class WorkspaceController {
             streams: snap.streams,
             outcomes: snap.outcomes,
             workingCount: snap.workingCount,
-            needsYouCount: max(0, nextDecisions.count),
+            needsYouCount: runtimeNeedsCount,
             openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
         )
         state.flowSnapshot = updated
@@ -1662,6 +1684,9 @@ public final class WorkspaceController {
         )
         var nextDecisions = snap.decisions.filter { $0.id != itemId }
         nextDecisions.insert(activeCopy, at: 0)
+        let runtimeNeedsCount = nextDecisions.filter {
+            $0.kind == .approval || $0.kind == .plan || $0.kind == .question || $0.kind == .hold
+        }.count
         let updated = FlowSnapshotModel(
             generatedAt: snap.generatedAt,
             focus: nextDecisions.first,
@@ -1670,7 +1695,7 @@ public final class WorkspaceController {
             streams: snap.streams,
             outcomes: snap.outcomes,
             workingCount: snap.workingCount,
-            needsYouCount: nextDecisions.count,
+            needsYouCount: runtimeNeedsCount,
             openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
         )
         state.flowSnapshot = updated
@@ -1718,8 +1743,11 @@ public final class WorkspaceController {
             }
         }
         if let snap = state.effectiveFlowSnapshot {
-            let itemId = "decision:\(artifactId)"
+            let itemId = "dec:\(artifactId)"
             let nextDecisions = snap.decisions.filter { $0.id != itemId && $0.artifactId != artifactId }
+            let runtimeNeedsCount = nextDecisions.filter {
+                $0.kind == .approval || $0.kind == .plan || $0.kind == .question || $0.kind == .hold
+            }.count
             let updated = FlowSnapshotModel(
                 generatedAt: snap.generatedAt,
                 focus: nextDecisions.first,
@@ -1728,7 +1756,7 @@ public final class WorkspaceController {
                 streams: snap.streams,
                 outcomes: snap.outcomes,
                 workingCount: snap.workingCount,
-                needsYouCount: nextDecisions.count,
+                needsYouCount: runtimeNeedsCount,
                 openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count
             )
             state.flowSnapshot = updated
@@ -1741,6 +1769,8 @@ public final class WorkspaceController {
     /// Keyboard velocity handler for Adaptive Flow Surface (`J`/`↓`, `K`/`↑`, `Space`, `H`, `Return`, `Esc`).
     /// Active ONLY when `.flow` slot is open and neither composer, command palette, find bar,
     /// modal sheet, nor bounded foreign viewport is focused.
+    /// Consumes recognized Flow shortcuts while Flow owns keyboard navigation so unavailable actions
+    /// never fall through to submit an unrelated composer draft or type characters into the composer.
     @discardableResult
     public func handleFlowKeyCommand(_ command: FlowKeyCommand) -> Bool {
         guard state.companionSlots.contains(.flow) else { return false }
@@ -1755,11 +1785,21 @@ public final class WorkspaceController {
 
         switch command {
         case .escape:
-            // Close peeked proof slot first (keeping Flow open), or close Flow when it's the only slot!
-            if state.companionSlots.count > 1 {
+            // Close ONLY a Flow-owned peeked proof slot first (never remove unrelated user-opened slots!),
+            // then close Flow itself.
+            if let peeked = state.flowPeekedSlotKind,
+               peeked != .flow,
+               state.companionSlots.contains(peeked) {
                 let hadWeb = state.hasWebSlotOpen
-                state.companionSlots.removeAll { $0 != .flow }
-                state.activeFullscreenSlotIndex = 0
+                let hadAppWindow = (peeked == .appWindow)
+                state.companionSlots.removeAll { $0 == peeked }
+                state.flowPeekedSlotKind = nil
+                state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
+                if hadAppWindow {
+                    state.selectedAppWindowID = nil
+                    state.capturedAppWindow = nil
+                    state.onStopAppWindowCapture?()
+                }
                 if hadWeb != state.hasWebSlotOpen {
                     state.onWebContentChanged?()
                 }
@@ -1767,14 +1807,15 @@ public final class WorkspaceController {
                 hostDelegate?.syncTerminalLifecycle()
                 state.markDirty()
             } else {
+                state.flowPeekedSlotKind = nil
                 closeFlowSlot()
             }
             return true
 
         case .nextItem, .prevItem:
-            guard let snap = state.effectiveFlowSnapshot else { return false }
+            guard let snap = state.effectiveFlowSnapshot else { return true }
             let ids = state.navigableFlowIds(in: snap)
-            guard !ids.isEmpty else { return false }
+            guard !ids.isEmpty else { return true }
             let delta = (command == .nextItem) ? 1 : -1
             if let cur = state.selectedFlowItemId, let idx = ids.firstIndex(of: cur) {
                 let nextIdx = (idx + delta + ids.count) % ids.count
@@ -1786,48 +1827,41 @@ public final class WorkspaceController {
             return true
 
         case .peekProof:
-            guard let snap = state.effectiveFlowSnapshot else { return false }
+            guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.flowDisplayMode == .overview {
                 let sid = state.selectedFlowItemId ?? state.navigableFlowIds(in: snap).first
                 if let stream = snap.streams.first(where: { $0.sessionId == sid }),
                    let proof = stream.proof {
                     handle(action: .peekFlowProof(proof))
-                    return true
                 }
-                return false
             } else {
                 if let item = state.resolvedFocusedFlowItem(in: snap), let proof = item.proof {
                     handle(action: .peekFlowProof(proof))
-                    return true
                 }
-                return false
             }
+            return true
 
         case .snooze:
-            guard let snap = state.effectiveFlowSnapshot else { return false }
-            guard state.flowDisplayMode == .focus,
-                  let item = state.resolvedFocusedFlowItem(in: snap),
-                  item.snoozedUntil == nil else {
-                return false
+            guard let snap = state.effectiveFlowSnapshot else { return true }
+            if state.flowDisplayMode == .focus,
+               let item = state.resolvedFocusedFlowItem(in: snap),
+               item.snoozedUntil == nil {
+                handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
             }
-            handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
             return true
 
         case .openThread:
-            guard let snap = state.effectiveFlowSnapshot else { return false }
+            guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.flowDisplayMode == .overview {
                 if let sid = state.selectedFlowItemId ?? state.navigableFlowIds(in: snap).first, !sid.isEmpty {
                     handle(action: .selectSession(sid))
-                    return true
                 }
-                return false
             } else {
                 if let item = state.resolvedFocusedFlowItem(in: snap), !item.sessionId.isEmpty {
                     handle(action: .selectSession(item.sessionId))
-                    return true
                 }
-                return false
             }
+            return true
         }
     }
 }

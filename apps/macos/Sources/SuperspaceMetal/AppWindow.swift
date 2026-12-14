@@ -3998,6 +3998,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             return true
         case "1":
+            guard !controller.commandPalette.isOpen,
+                  !state.newSessionSheet.isOpen,
+                  !state.pairHostSheet.isOpen,
+                  !state.voiceModeActive else {
+                return false
+            }
             controller.handle(action: .toggleSlot(.flow))
             return true
         case "d":

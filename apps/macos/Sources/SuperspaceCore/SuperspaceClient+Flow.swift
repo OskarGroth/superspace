@@ -597,10 +597,10 @@ public extension SuperspaceClient {
         do {
             let (_, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard code >= 200 && code < 300 else { return false }
             _ = await fetchFlowSnapshot()
-            return true
+            return code >= 200 && code < 300
         } catch {
+            _ = await fetchFlowSnapshot()
             return false
         }
     }
@@ -611,14 +611,18 @@ public extension SuperspaceClient {
               let url = URL(string: "/api/flow/snooze/\(encoded)", relativeTo: baseURL) else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
+        req.setValue(originString, forHTTPHeaderField: "Origin")
+        if let devId = clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
         applyAuthHeaders(to: &req)
         do {
             let (_, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard code >= 200 && code < 300 else { return false }
             _ = await fetchFlowSnapshot()
-            return true
+            return code >= 200 && code < 300
         } catch {
+            _ = await fetchFlowSnapshot()
             return false
         }
     }
@@ -628,12 +632,14 @@ public extension SuperspaceClient {
         guard let encoded = Self.encodePathSegment(artifactId),
               !optionId.isEmpty,
               let url = URL(string: "/api/artifacts/\(encoded)/review", relativeTo: baseURL) else { return false }
+        let stableClientId = "native-dec-\(artifactId)-\(expectedRevision)-\(optionId)"
         let req = makeAuthenticatedPost(
             url: url,
             body: [
-                "decision": "approved",
-                "selectedOptionId": optionId,
-                "expectedRevision": expectedRevision
+                "action": "decide",
+                "optionId": optionId,
+                "expectedRevision": expectedRevision,
+                "clientId": stableClientId
             ]
         )
         do {
@@ -652,10 +658,8 @@ public extension SuperspaceClient {
                 s.composerStatusExpiry = s.elapsedTime + 3.0
                 s.markDirty()
             }
-            if code == 409 {
-                await fetchSpaceSnapshot()
-                _ = await fetchFlowSnapshot()
-            }
+            await fetchSpaceSnapshot()
+            _ = await fetchFlowSnapshot()
             return false
         } catch {
             return false

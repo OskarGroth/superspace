@@ -226,6 +226,29 @@ const driver = new Driver({
 // Coalesced Adaptive Flow SSE invalidation notifications (throttled cleanly so rapid events never flood).
 const flowSnoozes = new FlowSnoozeStore(db);
 let flowBroadcastTimer: NodeJS.Timeout | undefined;
+let flowSnoozeWakeTimer: NodeJS.Timeout | undefined;
+function scheduleNextSnoozeWake(): void {
+  if (flowSnoozeWakeTimer) {
+    clearTimeout(flowSnoozeWakeTimer);
+    flowSnoozeWakeTimer = undefined;
+  }
+  const now = Date.now();
+  const active = flowSnoozes.listAll();
+  if (active.length === 0) return;
+  let earliest = Infinity;
+  for (const s of active) {
+    if (s.snoozedUntil > now && s.snoozedUntil < earliest) earliest = s.snoozedUntil;
+  }
+  if (!Number.isFinite(earliest)) return;
+  // Cap single timer delay at 24h (well below Node's 32-bit signed int limit).
+  const delayMs = Math.max(50, Math.min(earliest - now + 25, 24 * 60 * 60 * 1000));
+  flowSnoozeWakeTimer = setTimeout(() => {
+    flowSnoozeWakeTimer = undefined;
+    scheduleFlowBroadcast();
+    scheduleNextSnoozeWake();
+  }, delayMs);
+  flowSnoozeWakeTimer.unref();
+}
 function scheduleFlowBroadcast(): void {
   if (flowBroadcastTimer) return;
   flowBroadcastTimer = setTimeout(() => {
@@ -235,6 +258,7 @@ function scheduleFlowBroadcast(): void {
   }, 60);
   flowBroadcastTimer.unref();
 }
+scheduleNextSnoozeWake();
 
 // Coalesced Space SSE notifications (prevents refresh floods during rapid agent/drag updates).
 const spaceBroadcastTimers = new Map<string, NodeJS.Timeout>();
@@ -399,8 +423,9 @@ const messaging = new Messaging(driver, {
   withdrawDecision: (caller, callId, { id, reason, expectedRevision }) => {
     const res = spaces.withdrawDecision({ id, reason, expectedRevision, callerSession: caller, callId });
     if (!res.replayed) {
+      // Broadcast withdrawals as plain space/flow invalidations only (never fromAgent auto-presentation).
       for (const sid of res.spaceIds) {
-        scheduleSpaceBroadcast(sid, { artifactId: res.artifact.id, sessionId: caller, kind: 'decision', fromAgent: true });
+        scheduleSpaceBroadcast(sid);
       }
       scheduleFlowBroadcast();
     }
@@ -1794,6 +1819,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       revision: body?.revision,
       durationMs: body?.durationMs,
     });
+    scheduleNextSnoozeWake();
     scheduleFlowBroadcast();
     return json(res, { ok: true, snooze });
   }
@@ -2839,6 +2865,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         return json(res, { error: 'Invalid itemId' }, 400);
       }
       flowSnoozes.unsnooze(itemId);
+      scheduleNextSnoozeWake();
       scheduleFlowBroadcast();
       return json(res, { ok: true });
     } catch (err) {

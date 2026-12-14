@@ -25,17 +25,27 @@ public enum NativeSurfaceView {
         width: Float,
         alpha: Float,
         clipPx: SIMD4<Float>,
+        hitClipRect: CGRect? = nil,
         interactive: Bool = true
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
         var cy = y
 
+        func appendClippedHit(_ rect: CGRect, action: HitAction, label: String) {
+            guard interactive && alpha > 0.5 else { return }
+            let clipped = hitClipRect.map { rect.intersection($0) } ?? rect
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
+
         let isWithdrawn = (artifact.reviewState == "withdrawn") || (payload.withdrawnAt != nil)
         let isResolved = !isWithdrawn && (artifact.reviewState == "approved" || (payload.selectedOptionId?.isEmpty == false))
+        // Bind draft selection strictly to (artifact.id, artifact.revision) so option edits at a new revision clear stale choices.
+        let revSelectionKey = "\(artifact.id)#\(artifact.revision)"
         let chosenOptionId: String? = isResolved
             ? payload.selectedOptionId
-            : state.selectedDecisionOptions[artifact.id]
+            : state.selectedDecisionOptions[revSelectionKey]
 
         // 1. Status badge for withdrawn or decided state
         if isWithdrawn {
@@ -159,13 +169,7 @@ public enum NativeSurfaceView {
                 amberAccent: false,
                 clipPx: clipPx
             )
-            if interactive && alpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(
-                    rectPt: chipRect,
-                    action: .peekComparisonArtifact(compId),
-                    accessibilityLabel: "Peek comparison"
-                ))
-            }
+            appendClippedHit(chipRect, action: .peekComparisonArtifact(compId), label: "Peek comparison")
             cy += 32
         }
 
@@ -308,13 +312,13 @@ public enum NativeSurfaceView {
                     }
                 }
 
-                if interactive && !isWithdrawn && !isResolved && alpha > 0.5 {
+                if !isWithdrawn && !isResolved {
                     let rowRect = CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(item.rowHeight))
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: rowRect,
-                        action: .selectDecisionOption(artifactId: artifact.id, optionId: item.option.id),
-                        accessibilityLabel: item.option.label
-                    ))
+                    appendClippedHit(
+                        rowRect,
+                        action: .selectDecisionOption(artifactId: revSelectionKey, optionId: item.option.id),
+                        label: item.option.label
+                    )
                 }
 
                 ry += item.rowHeight
@@ -336,16 +340,16 @@ public enum NativeSurfaceView {
                 enabled: canSubmit,
                 clipPx: clipPx
             )
-            if interactive && canSubmit, let selectedId = chosenOptionId, alpha > 0.5 {
-                ctx.hitRegions.append(HitRegion(
-                    rectPt: ctaRect,
+            if canSubmit, let selectedId = chosenOptionId {
+                appendClippedHit(
+                    ctaRect,
                     action: .submitDecisionChoice(
                         artifactId: artifact.id,
                         optionId: selectedId,
                         expectedRevision: artifact.revision
                     ),
-                    accessibilityLabel: ctaLabel
-                ))
+                    label: ctaLabel
+                )
             }
             cy += ctaH + 10
         }
@@ -722,6 +726,7 @@ public enum NativeSurfaceView {
                 width: contentW,
                 alpha: alpha,
                 clipPx: artClip,
+                hitClipRect: rectPt,
                 interactive: true
             )
             cursorY += consumed + 12

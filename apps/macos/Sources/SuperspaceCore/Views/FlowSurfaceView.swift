@@ -127,6 +127,14 @@ public enum FlowSurfaceView {
         let bodyTopY = headerY + headerH + 8
         let bodyH = max(60, fh - (topOffset + headerH + 8))
         let bodyClip = SIMD4<Float>(fx * scale, bodyTopY * scale, fw * scale, bodyH * scale)
+        let bodyViewportRect = CGRect(x: CGFloat(fx), y: CGFloat(bodyTopY), width: CGFloat(fw), height: CGFloat(bodyH))
+
+        func appendBodyHit(_ rect: CGRect, action: HitAction, label: String) {
+            guard canHit else { return }
+            let clipped = rect.intersection(bodyViewportRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
 
         guard let snapshot = state.effectiveFlowSnapshot else {
             // Serene empty state while connecting or before any Flow snapshot has arrived
@@ -206,6 +214,7 @@ public enum FlowSurfaceView {
                     width: contentW,
                     alpha: alpha,
                     clipPx: bodyClip,
+                    hitClipRect: bodyViewportRect,
                     canHit: canHit
                 )
             } else {
@@ -261,9 +270,7 @@ public enum FlowSurfaceView {
                             x: bx, y: by, w: bw, h: 28,
                             tone: .neutral, clipPx: bodyClip
                         )
-                        if canHit {
-                            ctx.hitRegions.append(HitRegion(rectPt: rect, action: btn.action, accessibilityLabel: btn.label))
-                        }
+                        appendBodyHit(rect, action: btn.action, label: btn.label)
                         bx += bw + 8
                     }
                     cursorY += 42
@@ -300,9 +307,7 @@ public enum FlowSurfaceView {
                             x: leftX + contentW - btnW - 10, y: ry + 11, w: btnW, h: 28,
                             tone: .neutral, clipPx: bodyClip
                         )
-                        if canHit {
-                            ctx.hitRegions.append(HitRegion(rectPt: uRect, action: .unsnoozeFlowItem(sItem.id), accessibilityLabel: "Unsnooze \(sItem.title)"))
-                        }
+                        appendBodyHit(uRect, action: .unsnoozeFlowItem(sItem.id), label: "Unsnooze \(sItem.title)")
                     }
                     cursorY += groupH + 16
                 }
@@ -339,6 +344,7 @@ public enum FlowSurfaceView {
                         width: contentW,
                         alpha: alpha,
                         clipPx: bodyClip,
+                        hitClipRect: bodyViewportRect,
                         canHit: canHit
                     )
                     cursorY += laneH + 16
@@ -382,11 +388,19 @@ public enum FlowSurfaceView {
         width: Float,
         alpha: Float,
         clipPx: SIMD4<Float>,
+        hitClipRect: CGRect,
         canHit: Bool
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
         var cy = y
+
+        func appendHit(_ rect: CGRect, action: HitAction, label: String) {
+            guard canHit else { return }
+            let clipped = rect.intersection(hitClipRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
 
         // Context line: sentence-case project + session title, plus subtle "1 of N" position readout
         let queuePosText: String? = {
@@ -406,17 +420,19 @@ public enum FlowSurfaceView {
             sizePt: 11.8,
             maxWidthPt: CGFloat(max(60, width - posW - 14))
         )
-        // Semantic warm amber beacon dot strictly for actionable needs-you items
-        let isActionable = (item.kind == .approval || item.kind == .plan || item.kind == .question || item.kind == .decision || item.kind == .hold)
-        if isActionable {
+        // Semantic warm amber beacon dot strictly for host-owned runtime needs-you items (never agent-authored decisions!)
+        let isRuntimeNeedsYou = (item.kind == .approval || item.kind == .plan || item.kind == .question || item.kind == .hold)
+        let isStructuredDecision = (item.kind == .decision)
+        if isRuntimeNeedsYou || isStructuredDecision {
+            let dotFill = isRuntimeNeedsYou ? pal.warnAmber : pal.textSecondary
             ctx.addSolidRect(
                 x: x, y: cy + 4.5, w: 6, h: 6,
-                radius: 3, fill: pal.warnAmber, opacity: alpha * 0.94, clipPx: clipPx
+                radius: 3, fill: dotFill, opacity: alpha * (isRuntimeNeedsYou ? 0.94 : 0.72), clipPx: clipPx
             )
         }
         ctx.drawLine(
             fittedContext,
-            x: x + (isActionable ? 12 : 0), y: cy,
+            x: x + ((isRuntimeNeedsYou || isStructuredDecision) ? 12 : 0), y: cy,
             role: .medium, sizePt: 11.8,
             color: pal.textMuted, opacity: alpha * 0.92, clipPx: clipPx
         )
@@ -442,19 +458,31 @@ public enum FlowSurfaceView {
                 artifact: art,
                 payload: payload,
                 x: x, y: cy, width: width,
-                alpha: alpha, clipPx: clipPx, interactive: canHit
+                alpha: alpha, clipPx: clipPx, hitClipRect: hitClipRect, interactive: canHit
             )
             cy += cardH + 8
         } else if item.kind == .approval || item.kind == .plan || item.kind == .question {
-            // Runtime approval / plan / question: delegate to canonical `ApprovalCardView.renderInline`
-            // whenever the live `PendingRequestModel` is loaded for the matching session!
+            // Runtime approval / plan / question: require exact session, requestId, kind, and revision match
+            // (never fall back to `pendingRequests.first` which could expose another request's controls!).
             let matchedPending: PendingRequestModel? = {
-                guard state.activeSessionId == item.sessionId else { return nil }
-                if let rid = item.requestId,
-                   let exact = state.pendingRequests.first(where: { $0.requestId == rid }) {
-                    return exact
+                guard state.activeSessionId == item.sessionId,
+                      let rid = item.requestId, !rid.isEmpty else { return nil }
+                return state.pendingRequests.first { req in
+                    guard req.requestId == rid else { return false }
+                    let kindMatches: Bool = {
+                        switch item.kind {
+                        case .plan: return req.kind == "plan"
+                        case .question: return req.kind == "question"
+                        case .approval: return req.kind != "plan" && req.kind != "question"
+                        default: return false
+                        }
+                    }()
+                    guard kindMatches else { return false }
+                    if !item.revision.isEmpty, let reqRev = req.revision, !reqRev.isEmpty {
+                        return reqRev == item.revision
+                    }
+                    return true
                 }
-                return state.pendingRequests.first
             }()
 
             if let liveReq = matchedPending {
@@ -463,7 +491,7 @@ public enum FlowSurfaceView {
                     req: liveReq,
                     state: state,
                     x: x, y: cy, width: width,
-                    alpha: alpha, clipPx: clipPx, interactive: canHit
+                    alpha: alpha, clipPx: clipPx, hitClipRect: hitClipRect, interactive: canHit
                 )
                 cy += inlineH + 14
             } else {
@@ -498,13 +526,7 @@ public enum FlowSurfaceView {
                     x: x, y: cy, w: reviewW, h: 32,
                     enabled: true, clipPx: clipPx
                 )
-                if canHit {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: reviewRect,
-                        action: .selectSession(item.sessionId),
-                        accessibilityLabel: reviewLabel
-                    ))
-                }
+                appendHit(reviewRect, action: .selectSession(item.sessionId), label: reviewLabel)
                 cy += 44
             }
         } else {
@@ -560,9 +582,7 @@ public enum FlowSurfaceView {
                 x: bx, y: by, w: min(width, bw), h: btnH,
                 tone: .neutral, clipPx: clipPx
             )
-            if canHit {
-                ctx.hitRegions.append(HitRegion(rectPt: rect, action: fa.action, accessibilityLabel: fa.label))
-            }
+            appendHit(rect, action: fa.action, label: fa.label)
             bx += min(width, bw) + 8
         }
         cy = by + btnH + 14
@@ -583,11 +603,19 @@ public enum FlowSurfaceView {
         width: Float,
         alpha: Float,
         clipPx: SIMD4<Float>,
+        hitClipRect: CGRect,
         canHit: Bool
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
         var cy = y
+
+        func appendHit(_ rect: CGRect, action: HitAction, label: String) {
+            guard canHit else { return }
+            let clipped = rect.intersection(hitClipRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
+        }
 
         UIPrimitives.drawFieldLabel(
             ctx: ctx,
@@ -647,13 +675,11 @@ public enum FlowSurfaceView {
             let actionsStartX = x + width - 12 - actionsTotalW
 
             // Row selection hit region (registered first so trailing action buttons take precedence in reverse hit order)
-            if canHit {
-                ctx.hitRegions.append(HitRegion(
-                    rectPt: CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(rowH)),
-                    action: .selectFlowItem(stream.sessionId),
-                    accessibilityLabel: stream.title
-                ))
-            }
+            appendHit(
+                CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(rowH)),
+                action: .selectFlowItem(stream.sessionId),
+                label: stream.title
+            )
 
             // Status dot
             ctx.addSolidRect(
@@ -722,9 +748,7 @@ public enum FlowSurfaceView {
                     x: ax, y: ay, w: peekW, h: 26,
                     tone: .neutral, clipPx: clipPx
                 )
-                if canHit {
-                    ctx.hitRegions.append(HitRegion(rectPt: pRect, action: .peekFlowProof(proof), accessibilityLabel: "Peek \(proof.label)"))
-                }
+                appendHit(pRect, action: .peekFlowProof(proof), label: "Peek \(proof.label)")
                 ax += peekW + actionsGap
             }
             let oRect = UIPrimitives.drawQuietButton(
@@ -732,9 +756,7 @@ public enum FlowSurfaceView {
                 x: ax, y: ay, w: openW, h: 26,
                 tone: .subtle, clipPx: clipPx
             )
-            if canHit {
-                ctx.hitRegions.append(HitRegion(rectPt: oRect, action: .selectSession(stream.sessionId), accessibilityLabel: "Open \(stream.title)"))
-            }
+            appendHit(oRect, action: .selectSession(stream.sessionId), label: "Open \(stream.title)")
         }
 
         cy += groupH

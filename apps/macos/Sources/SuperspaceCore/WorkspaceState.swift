@@ -3104,9 +3104,18 @@ public final class WorkspaceState: @unchecked Sendable {
                 if art.kind == "surface" || art.kind == "document" || art.kind == "decision" { return .surface }
                 return nil
             }()
-            if let needed = targetSlotKind, !companionSlots.contains(needed) {
+            // Focus ownership invariant: NEVER silently clobber an occupied slot or a user's currently open
+            // non-scratchpad artifact when a different background artifact arrives — offer a quiet Peek pill instead.
+            if let needed = targetSlotKind {
+                let isSameArtifact = (selectedArtifactId == art.id) || (needed == .swiftui && selectedSwiftUIArtifactId == art.id)
+                let slotAlreadyOccupiedByOtherContent: Bool = {
+                    guard companionSlots.contains(needed), !isSameArtifact else { return false }
+                    if needed == .surface && isShowingScratchpad { return false }
+                    return true
+                }()
                 let canReplaceScratchpad = (needed == .web && companionSlots.contains(.surface) && isShowingScratchpad)
-                if companionSlots.count >= 2 && !canReplaceScratchpad {
+                let wouldOverflowSlots = !companionSlots.contains(needed) && companionSlots.count >= 2 && !canReplaceScratchpad
+                if wouldOverflowSlots || slotAlreadyOccupiedByOtherContent {
                     pendingPeekOffer = (artifactId: art.id, title: art.title, kind: art.kind)
                     markDirty()
                     return
@@ -4167,13 +4176,17 @@ public final class WorkspaceState: @unchecked Sendable {
         flowSnapshot ?? (demoMode ? SuperspaceClient.demoFlowSnapshot : nil)
     }
 
+    /// Host-owned runtime needs-you count ONLY (never merges agent-authored structured decisions into amber attention).
     public var flowNeedsYouCount: Int {
         if let snap = effectiveFlowSnapshot {
-            return max(snap.needsYouCount, snap.decisions.count)
+            return snap.needsYouCount
         }
         let sessionWaiting = sessions.filter { $0.needsAttention }.count
         return max(sessionWaiting, pendingRequests.count)
     }
+
+    /// Companion slot kind opened specifically as a Flow proof peek so Escape only closes Flow-owned proof slots.
+    public var flowPeekedSlotKind: CompanionSlotKind? = nil
 
     public func resolvedSpaceArtifact(id: String) -> SpaceArtifact? {
         if let found = spaceArtifacts.first(where: { $0.id == id }) {
@@ -4257,9 +4270,13 @@ public final class WorkspaceState: @unchecked Sendable {
                 // Stable-ID survival: keep cursor pinned to the exact same item even when earlier items disappear.
             } else {
                 if let prevItem = prevFocusedItem,
+                   prevItem.kind == .decision,
                    !nextDecisionIds.contains(prevItem.id),
                    !nextSnoozedIds.contains(prevItem.id),
-                   !recentlyActedFlowItemIds.contains(prevItem.id) {
+                   !recentlyActedFlowItemIds.contains(prevItem.id),
+                   let artId = prevItem.artifactId,
+                   let art = resolvedSpaceArtifact(id: artId),
+                   art.reviewState == "withdrawn" || (DecisionPayloadModel.parse(from: art.content)?.withdrawnAt != nil) {
                     withdrawnBannerItem = (id: prevItem.id, title: prevItem.title, shownAt: elapsedTime)
                     flowBannerSpring.snap(to: 0.05)
                     flowBannerSpring.animate(to: 1.0)

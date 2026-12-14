@@ -1206,7 +1206,8 @@ export class Spaces {
           const prov = this.db.sql
             .prepare('SELECT caller FROM artifact_calls WHERE artifact_id = ? ORDER BY rowid ASC LIMIT 1')
             .get(row.id) as { caller: string } | undefined;
-          if (prov && prov.caller !== caller) continue;
+          // Require an immutable agent creator record — never let an agent overwrite human-created decisions.
+          if (!prov || prov.caller !== caller) continue;
 
           const changed = row.content !== serializedContent || row.title !== title;
           const nextRev = changed ? row.revision + 1 : row.revision;
@@ -1331,12 +1332,12 @@ export class Spaces {
         throw new DriveError(400, 'Only decision artifacts can be withdrawn.');
       }
 
-      // Immutable creator provenance check: only the creating session may withdraw.
+      // Immutable creator provenance check: require an explicit artifact_calls creator record matching callerSession
+      // (never fall back to session_id, so agents cannot withdraw human-created decisions bound to a session).
       const provenance = this.db.sql
         .prepare('SELECT caller FROM artifact_calls WHERE artifact_id = ? ORDER BY rowid ASC LIMIT 1')
         .get(existing.id) as { caller: string } | undefined;
-      const creator = provenance?.caller ?? existing.sessionId;
-      if (!creator || creator !== callerSession) {
+      if (!provenance || provenance.caller !== callerSession) {
         throw new DriveError(403, 'Only the session that created this decision can withdraw it.');
       }
 
