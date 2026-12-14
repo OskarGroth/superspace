@@ -24,7 +24,7 @@
 - **Ideas adapted:**
   - Unified multi-model backend abstraction (`server/backends.ts`) driving official installed CLIs/SDKs side by side.
   - Mid-thread model handoff, cross-model blind review workflows, isolated per-thread git worktrees, and streamlined diff review.
-  - Decoupled host + web UI + optional Electron macOS desktop wrapper (`desktop/`).
+  - Decoupled host + web UI architecture (which Superspace pairs with its pure Swift + Metal native macOS flagship in `apps/macos/` and Solid 2 web/iPhone remote).
 - **Superspace's design choice:** Self-hosted Tailscale Serve with `tailscale whois` device verification, single-use 60-second QR pairing, and zero telemetry.
 
 ## Official local agent harnesses
