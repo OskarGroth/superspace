@@ -422,6 +422,50 @@ public enum OrchestrationView {
         )
 
         ctx.drawLine("Constellation", x: leftX, y: curY + 3, role: .semibold, sizePt: 15, color: pal.textPrimary, opacity: alpha, clipPx: clipPx)
+        let titleW = Float(atlas.measureWidth(text: "Constellation", role: .semibold, sizePt: 15))
+        let headerLeftMinX = leftX + titleW + 12
+        var headerRightX = closeX - 10
+
+        // Quiet borderless 1-click Cross-Model Council pill — visible ONLY on active non-review sessions
+        if let activeSess = state.activeSession,
+           (activeSess.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
+            let isLaunching = state.councilLaunchingSessionIds.contains(activeSess.id)
+            let councilLabel = isLaunching ? "Launching…" : "Council"
+            let councilTextW = Float(atlas.measureWidth(text: councilLabel, role: .medium, sizePt: 11.0))
+            let councilW = councilTextW + 20
+            let councilX = headerRightX - councilW
+            if councilX >= headerLeftMinX {
+                let councilY = curY + 2
+                let councilH: Float = 24
+                let councilFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, isLaunching ? 0.045 : 0.072),
+                    SIMD4<Float>(0.07, 0.07, 0.08, isLaunching ? 0.042 : 0.062),
+                    pal.light
+                )
+                ctx.addSolidRect(
+                    x: councilX, y: councilY, w: councilW, h: councilH,
+                    radius: 12, fill: councilFill, border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clipPx
+                )
+                ctx.drawLine(
+                    councilLabel,
+                    x: councilX + 10, y: councilY + 5.5,
+                    role: .medium, sizePt: 11.0,
+                    color: isLaunching ? pal.textMuted : pal.textPrimary,
+                    opacity: alpha * (isLaunching ? 0.80 : 0.92),
+                    clipPx: clipPx
+                )
+                if !isLaunching {
+                    appendClippedHit(
+                        CGRect(x: CGFloat(councilX), y: CGFloat(councilY), width: CGFloat(councilW), height: CGFloat(councilH)),
+                        clipTo: rectPt,
+                        action: .launchCouncil(sessionId: activeSess.id),
+                        label: "Launch cross-model council"
+                    )
+                }
+                headerRightX = councilX - 10
+            }
+        }
 
         guard let snap = snapshot else {
             curY += headerH + 28
@@ -444,7 +488,7 @@ public enum OrchestrationView {
             return 0
         }
 
-        // Right-aligned live summary text beside close button
+        // Right-aligned live summary text beside Council / close button (cleanly clipped so it never crowds title)
         let statusLine: String
         let statusColor: SIMD4<Float>
         if state.orchestrationReplayStep != nil {
@@ -461,8 +505,16 @@ public enum OrchestrationView {
             statusLine = "\(snap.nodes.count) agents · idle"
             statusColor = pal.textMuted
         }
-        let statusW = Float(atlas.measureWidth(text: statusLine, role: .medium, sizePt: 11.5))
-        ctx.drawLine(statusLine, x: closeX - statusW - 12, y: curY + 6, role: .medium, sizePt: 11.5, color: statusColor, opacity: alpha * 0.90, clipPx: clipPx)
+        let statusAvailW = headerRightX - headerLeftMinX
+        if statusAvailW >= 48 {
+            let fittedStatus = atlas.truncateSingleLine(
+                text: statusLine,
+                role: .medium, sizePt: 11.5,
+                maxWidthPt: CGFloat(statusAvailW)
+            )
+            let statusW = Float(atlas.measureWidth(text: fittedStatus, role: .medium, sizePt: 11.5))
+            ctx.drawLine(fittedStatus, x: headerRightX - statusW, y: curY + 6, role: .medium, sizePt: 11.5, color: statusColor, opacity: alpha * 0.90, clipPx: clipPx)
+        }
         curY += headerH
 
         // Optional compact Goal strip (zero ALL-CAPS, borderless flat tonal actions)

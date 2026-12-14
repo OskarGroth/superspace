@@ -700,6 +700,16 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "web-snap-to-chat", title: explicit ?? "Snap to Chat", approvalSnapshot: nil)
         case .snapSwiftUIPreviewToChat:
             return ButtonDescriptor(key: "swiftui-snap-to-chat", title: explicit ?? "Snap to Chat", approvalSnapshot: nil)
+        case .openReviewForwardPanel:
+            return ButtonDescriptor(key: "review-forward-open", title: explicit ?? "Send findings", approvalSnapshot: nil)
+        case .closeReviewForwardPanel:
+            return ButtonDescriptor(key: "review-forward-close", title: explicit ?? "Cancel", approvalSnapshot: nil)
+        case .refreshReviewForwardInfo:
+            return ButtonDescriptor(key: "review-forward-refresh", title: explicit ?? "Refresh", approvalSnapshot: nil)
+        case .confirmReviewForward:
+            return ButtonDescriptor(key: "review-forward-confirm", title: explicit ?? "Confirm send findings", approvalSnapshot: nil)
+        case .launchCouncil(let sid):
+            return ButtonDescriptor(key: "council-launch:\(sid)", title: explicit ?? "Launch cross-model council", approvalSnapshot: nil)
         }
     }
 
@@ -781,6 +791,7 @@ final class WorkspaceAccessibilityBridge {
         case .forkActiveSession: return "Fork Active Session"
         case .undoArtifactChange(_, let rev, _): return "Undo Artifact Change (Rev \(rev))"
         case .openWorkspaceFile(let path): return "Open File \(path)"
+        case .launchCouncil: return "Launch cross-model council"
         }
     }
 
@@ -997,6 +1008,11 @@ final class WorkspaceAccessibilityBridge {
         case (.setWebPreviewViewportMode(let a), .setWebPreviewViewportMode(let b)): return a == b
         case (.snapWebPreviewToChat, .snapWebPreviewToChat): return true
         case (.snapSwiftUIPreviewToChat, .snapSwiftUIPreviewToChat): return true
+        case (.openReviewForwardPanel, .openReviewForwardPanel): return true
+        case (.closeReviewForwardPanel, .closeReviewForwardPanel): return true
+        case (.refreshReviewForwardInfo, .refreshReviewForwardInfo): return true
+        case (.confirmReviewForward, .confirmReviewForward): return true
+        case (.launchCouncil(let s1), .launchCouncil(let s2)): return s1 == s2
         default:
             return false
         }

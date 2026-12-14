@@ -38,6 +38,7 @@ public enum PaletteAction: Equatable {
     case forkActiveSession
     case undoArtifactChange(artifactId: String, targetRevision: Int, expectedRevision: Int)
     case openWorkspaceFile(String)
+    case launchCouncil(sessionId: String)
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -607,7 +608,20 @@ public final class CommandPaletteController {
 
         // 5. Cross-Model Orchestration Commands (when an active non-review session exists)
         var orchCommands: [(id: String, title: String, subtitle: String, shortcut: String?, action: PaletteAction, keywords: String, priority: Int)] = []
-        if let active = state.activeSession, (active.reviewOf?.isEmpty != false) {
+        if let active = state.activeSession, (active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
+            let councilItem = PaletteItem(
+                id: "cmd:council:\(active.id)",
+                title: "Launch cross-model council",
+                subtitle: "Spawn blind auditors across other signed-in model families",
+                category: "Agents",
+                shortcut: nil,
+                action: .launchCouncil(sessionId: active.id)
+            )
+            list.append(Candidate(
+                item: councilItem,
+                keywords: "council blind audit second opinion cross model review",
+                basePriority: 84
+            ))
             let allBackends: [(id: String, label: String)] = [
                 ("claude", "Claude"),
                 ("codex", "Codex"),

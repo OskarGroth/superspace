@@ -1948,6 +1948,121 @@ public final class WorkspaceController {
         case .snapSwiftUIPreviewToChat:
             state.onSnapSwiftUIPreviewToChat?()
 
+        case .openReviewForwardPanel:
+            guard let active = state.activeSession,
+                  let reviewOf = active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !reviewOf.isEmpty,
+                  state.livePhase != "working",
+                  state.livePhase != "starting" else {
+                return
+            }
+            state.reviewForwardOpen = true
+            state.reviewForwardError = nil
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                state.reviewForwardLoading = true
+                state.markDirty()
+                Task {
+                    _ = await client.fetchReviewForwardInfo(
+                        sessionId: active.id,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen,
+                        preserveError: false
+                    )
+                }
+            } else {
+                state.markDirty()
+            }
+
+        case .closeReviewForwardPanel:
+            guard !state.reviewForwardSending else { return }
+            client?.invalidateReviewForwardGenerations()
+            state.reviewForwardOpen = false
+            state.reviewForwardLoading = false
+            state.reviewForwardError = nil
+            state.markDirty()
+
+        case .refreshReviewForwardInfo:
+            guard !state.reviewForwardLoading,
+                  !state.reviewForwardSending,
+                  let active = state.activeSession,
+                  let reviewOf = active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !reviewOf.isEmpty else {
+                return
+            }
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                state.reviewForwardLoading = true
+                state.reviewForwardError = nil
+                state.markDirty()
+                Task {
+                    _ = await client.fetchReviewForwardInfo(
+                        sessionId: active.id,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen,
+                        preserveError: false
+                    )
+                }
+            } else {
+                state.markDirty()
+            }
+
+        case .confirmReviewForward:
+            guard state.reviewForwardOpen,
+                  !state.reviewForwardLoading,
+                  !state.reviewForwardSending,
+                  let active = state.activeSession,
+                  let info = state.reviewForwardInfo,
+                  info.sessionId == active.id,
+                  info.blockedReason == nil,
+                  let digest = info.replyDigest, !digest.isEmpty else {
+                return
+            }
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                state.reviewForwardSending = true
+                state.reviewForwardError = nil
+                state.markDirty()
+                Task {
+                    _ = await client.submitForwardReview(
+                        sessionId: active.id,
+                        info: info,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
+            } else {
+                state.reviewForwardError = "Forwarding findings requires a live host connection."
+                state.markDirty()
+            }
+
+        case .launchCouncil(let sessionId):
+            guard !sessionId.isEmpty,
+                  !state.councilLaunchingSessionIds.contains(sessionId) else {
+                return
+            }
+            if let known = state.sessions.first(where: { $0.id == sessionId }),
+               let reviewOf = known.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reviewOf.isEmpty {
+                return
+            }
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                state.councilLaunchingSessionIds.insert(sessionId)
+                state.markDirty()
+                Task {
+                    _ = await client.launchCouncil(
+                        sessionId: sessionId,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
+            } else {
+                state.composerStatusNote = "Cross-model council requires live host"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+            }
+
         case .artifactArea:
             break
         }
@@ -2379,6 +2494,9 @@ public final class WorkspaceController {
 
         case .openWorkspaceFile(let path):
             handle(action: .openWorkspaceFile(path))
+
+        case .launchCouncil(let sessionId):
+            handle(action: .launchCouncil(sessionId: sessionId))
         }
     }
 
